@@ -6365,26 +6365,12 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         """
         reconcile_res = await self._reconcile_state()
 
-        # Market and market-range orders fill immediately and cannot be cancelled.
-        cancellable = {
-            int(self._ProtoOAOrderType.LIMIT),
-            int(self._ProtoOAOrderType.STOP),
-            int(self._ProtoOAOrderType.STOP_LIMIT),
-        }
         cancelled = 0
         unidentified: list[str] = []
         failed: list[str] = []
         unknown: list[str] = []
         # `ProtoOAReconcileRes` names the repeated field `order`, not `orders`.
-        for order in getattr(reconcile_res, "order", []) or []:
-            try:
-                order_type = int(getattr(order, "orderType", 0) or 0)
-            except (TypeError, ValueError):
-                order_type = 0
-            if order_type not in cancellable:
-                continue
-            if not self._is_working_order(order):
-                continue
+        for order in self._cancellable_working_orders(reconcile_res):
             if wanted is not None:
                 order_symbol = self._order_symbol_name(order)
                 if not order_symbol:
@@ -6399,34 +6385,13 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             if order_id is None:
                 unidentified.append(f"order:{getattr(order, 'orderId', None)!r}")
                 continue
-            try:
-                await self._cancel_order_id(order_id)
-            except CTraderApiError as exc:
-                # `CTraderAuthTerminalError` is a RuntimeError, not a CTraderApiError, so an
-                # auth-terminal failure still propagates and ends the sweep - correct, because
-                # the connection is no longer usable and the remaining cancels would fail too.
-                self._raise_terminal_auth_from_api_error(exc)
-                failed.append(str(order_id))
-                logger.warning(
-                    "cTrader refused to cancel order %s: %s. Continuing the sweep - the "
-                    "remaining orders still need cancelling.",
-                    order_id,
-                    exc,
-                )
-                continue
-            except CTraderUnknownOutcomeError as exc:
-                # The broker answered in a way that cannot be classified: the
-                # cancel may or may not have landed. Record it unknown -
-                # never done, never refused - and keep cancelling: leaving
-                # the other orders resting is the unsafe direction.
-                unknown.append(str(order_id))
-                logger.warning(
-                    "cTrader cancel of order %s returned an execution event "
-                    "whose outcome cannot be classified: %s. Recording it "
-                    "unknown and continuing the sweep.",
-                    order_id,
-                    exc,
-                )
+            item = await self._cancel_detached_order(order_id)
+            if item is not None:
+                bucket, item_ref = item
+                if bucket == "failed":
+                    failed.append(item_ref)
+                else:
+                    unknown.append(item_ref)
                 continue
             cancelled += 1
         return ControlOutcome(
@@ -6435,6 +6400,70 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             failed=tuple(failed),
             unknown=tuple(unknown),
         )
+
+    def _cancellable_working_orders(self, reconcile_res: Any) -> Iterator[Any]:
+        """The orders in a reconcile snapshot this client may send a cancel for.
+
+        Market and market-range orders fill immediately and cannot be
+        cancelled, and `STOP_LOSS_TAKE_PROFIT` must never be: it is a live
+        position's stop and target, and a blanket cancel would strip the risk
+        controls off a position the flatten has not closed yet. Only ACCEPTED
+        orders count as working, so a filled or already-cancelled order - whose
+        cancel the broker refuses - is not sent at all.
+        """
+        cancellable = {
+            int(self._ProtoOAOrderType.LIMIT),
+            int(self._ProtoOAOrderType.STOP),
+            int(self._ProtoOAOrderType.STOP_LIMIT),
+        }
+        for order in getattr(reconcile_res, "order", []) or []:
+            try:
+                order_type = int(getattr(order, "orderType", 0) or 0)
+            except (TypeError, ValueError):
+                order_type = 0
+            if order_type not in cancellable:
+                continue
+            if not self._is_working_order(order):
+                continue
+            yield order
+
+    async def _cancel_detached_order(self, order_id: int) -> tuple[str, str] | None:
+        """Cancel one detached order: its outcome bucket, or ``None`` when done.
+
+        ``("failed", id)`` for a broker refusal and ``("unknown", id)`` for an
+        answer that cannot be classified - the cancel may or may not have
+        landed, so the item is neither done nor refused - and ``None`` when the
+        broker confirmed the cancel. A terminal auth failure raises out of here
+        and ends the sweep, which is correct: the connection is no longer
+        usable and the remaining cancels would fail too.
+        """
+        try:
+            await self._cancel_order_id(order_id)
+        except CTraderApiError as exc:
+            # `CTraderAuthTerminalError` is a RuntimeError, not a CTraderApiError,
+            # so an auth-terminal failure still propagates and ends the sweep.
+            self._raise_terminal_auth_from_api_error(exc)
+            logger.warning(
+                "cTrader refused to cancel order %s: %s. Continuing the sweep - the "
+                "remaining orders still need cancelling.",
+                order_id,
+                exc,
+            )
+            return "failed", str(order_id)
+        except CTraderUnknownOutcomeError as exc:
+            # The broker answered in a way that cannot be classified: the
+            # cancel may or may not have landed. Record it unknown -
+            # never done, never refused - and keep cancelling: leaving
+            # the other orders resting is the unsafe direction.
+            logger.warning(
+                "cTrader cancel of order %s returned an execution event "
+                "whose outcome cannot be classified: %s. Recording it "
+                "unknown and continuing the sweep.",
+                order_id,
+                exc,
+            )
+            return "unknown", str(order_id)
+        return None
 
     def _order_symbol_name(self, order: Any) -> str:
         """The order's symbol name, or ``""`` when it cannot be resolved.
@@ -7041,16 +7070,22 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         unidentified: list[str] = []
         failed: list[str] = []
         unknown: list[str] = []
+        # Every unsuccessful bucket is named in the outcome, because a caller
+        # cannot tell a complete sweep from a partial one by the count alone.
+        not_closed: dict[str, list[str]] = {
+            "unidentified": unidentified,
+            "failed": failed,
+            "unknown": unknown,
+        }
         for position in positions:
             position_id = self._positive_int(getattr(position, "positionId", 0))
             position_symbol = self._position_symbol_name(position, symbol_id_to_name)
             if not position_symbol:
-                position_ref = (
-                    position_id
-                    if position_id is not None
-                    else getattr(position, "positionId", None)
+                unknown.append(
+                    "position:"
+                    + repr(self._position_ref(position, position_id))
+                    + ":symbol-unmapped"
                 )
-                unknown.append(f"position:{position_ref!r}:symbol-unmapped")
                 continue
             if position_symbol not in wanted:
                 continue
@@ -7059,12 +7094,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 closed += 1
                 if position_id is not None:
                     closed_ids.add(position_id)
-            elif bucket == "unidentified":
-                unidentified.append(label)
-            elif bucket == "failed":
-                failed.append(label)
-            else:
-                unknown.append(label)
+                continue
+            not_closed.get(bucket, unknown).append(label)
         return (
             ControlOutcome(
                 completed=closed,
@@ -7073,6 +7104,15 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 unknown=tuple(unknown),
             ),
             closed_ids,
+        )
+
+    @staticmethod
+    def _position_ref(position: Any, position_id: int | None) -> object:
+        """The position's id as best it can be read, for an outcome label."""
+        return (
+            position_id
+            if position_id is not None
+            else getattr(position, "positionId", None)
         )
 
     def _position_symbol_name(
