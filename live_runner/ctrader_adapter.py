@@ -2951,6 +2951,15 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     unresolved.append(f"{label}:order-list-unreadable")
                     continue
                 openers = await self._position_opener_identities(orders)
+            except (
+                CTraderAuthTerminalError,
+                CTraderConnectionLostError,
+            ):
+                # Session teardown and terminal auth belong to the
+                # listener's reconnect/auth handling - folding them into a
+                # per-position ``unresolved`` would only mask the outage
+                # behind WARNINGs while the account cannot be read at all.
+                raise
             except Exception as exc:  # except-kind: money-decision
                 # WARNING, not ERROR: this fires once per position per pass
                 # while the broker read stays broken, and the daemon-level

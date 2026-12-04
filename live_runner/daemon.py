@@ -4319,11 +4319,12 @@ async def _enforce_stopped_deployments(
                         },
                     )
                 else:
-                    # One ERROR per episode is not enough on a money path: a
-                    # refused stop leaves the deployment's own orders and
-                    # positions live, so every pass keeps a WARNING until an
-                    # operator resolves the shared account - the same
-                    # cadence the scoped blockers use.
+                    # The episode's first refusal already logged ERROR (the
+                    # ``shared_account_stop_refusals`` gate above); every
+                    # later pass keeps a WARNING because a refused stop
+                    # leaves this deployment's own orders and positions
+                    # live - loud every tick, ERROR once per episode, the
+                    # same cadence the scoped blockers use.
                     logger.warning(
                         "STOPPED deployment %s still unenforced: shared "
                         "account %s cannot prove per-position ownership "

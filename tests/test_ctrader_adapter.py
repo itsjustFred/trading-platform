@@ -7327,3 +7327,36 @@ def test_signal_id_for_position_order_never_repoints_a_named_client_order_id(
         == "resolved-signal"
     )
     assert broker_lookups == [("46736452", "556")]
+
+
+def test_resolve_owned_positions_reraises_terminal_auth_and_lost_connection(
+    monkeypatch,
+) -> None:
+    """A terminal auth failure or a lost session on one position's order
+    list must propagate out of ``resolve_owned_positions``: folding it into
+    a per-position ``unresolved`` would mask the outage behind WARNINGs
+    while the whole account is unreadable."""
+    import uuid as _uuid
+
+    from live_runner.ctrader_adapter import (
+        CTraderAuthTerminalError,
+        CTraderConnectionLostError,
+    )
+
+    for exc in (
+        CTraderAuthTerminalError("token revoked", error_code="AUTH"),
+        CTraderConnectionLostError("socket closed"),
+    ):
+        adapter = _positions_adapter(
+            [_open_position(position_id=10, volume=500)]
+        )
+
+        async def _fetch(position_id, _exc=exc, **kwargs):
+            raise _exc
+
+        monkeypatch.setattr(adapter, "_fetch_position_orders", _fetch)
+
+        with pytest.raises(type(exc)):
+            asyncio.run(
+                adapter.resolve_owned_positions({str(_uuid.uuid4())})
+            )
