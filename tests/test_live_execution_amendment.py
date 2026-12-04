@@ -65,7 +65,9 @@ def db(monkeypatch):
     return engine, signal_id
 
 
-def _execution(signal_id: str, qty: float) -> LiveExecution:
+def _execution(
+    signal_id: str, qty: float, *, position_id: int | None = None
+) -> LiveExecution:
     return LiveExecution(
         signal_id=uuid.UUID(signal_id),
         actual_price=261.7,
@@ -74,6 +76,7 @@ def _execution(signal_id: str, qty: float) -> LiveExecution:
         timestamp=datetime(2026, 9, 25, 10, 0, tzinfo=timezone.utc),
         broker_order_id="450566f0-6dd5-401e-8544-47da2895aa55",
         dedupe_key="ctrader:deal:26533115",
+        broker_position_id=position_id,
     )
 
 
@@ -213,6 +216,56 @@ def test_an_amendment_supplies_a_price_the_first_row_lacked(db):
     assert float(stored) == pytest.approx(261.7), (
         "the amendment left the execution priced at zero even though it carried a real price"
     )
+
+
+def _stored_position_id(engine):
+    with Session(engine) as session:
+        return session.exec(
+            text("select broker_position_id from live_executions")
+        ).scalar()
+
+
+def test_a_growing_amendment_backfills_a_missing_broker_position_id(db):
+    """#422: a fill first stored before the column existed (NULL) gains the
+    ``deal.positionId`` its growing amendment carries."""
+    engine, signal_id = db
+    save_live_execution_up_to_cumulative(_execution(signal_id, 1.0), 1.0)
+
+    save_live_execution_up_to_cumulative(
+        _execution(signal_id, 3.0, position_id=42), 3.0
+    )
+
+    assert _stored_position_id(engine) == 42
+
+
+def test_an_amendment_never_overwrites_a_recorded_broker_position_id(db):
+    """The backfill is fill-missing-only: a row that already carries a
+    position id keeps it even when the amendment reports a different one."""
+    engine, signal_id = db
+    save_live_execution_up_to_cumulative(
+        _execution(signal_id, 1.0, position_id=7), 1.0
+    )
+
+    save_live_execution_up_to_cumulative(
+        _execution(signal_id, 3.0, position_id=42), 3.0
+    )
+
+    assert _stored_position_id(engine) == 7
+
+
+def test_a_same_quantity_redelivery_backfills_nothing(db):
+    """The backfill rides the amendment branch only: an unchanged redelivery
+    hits ``delta <= 0`` and returns before any column is touched, so the docs'
+    "only when an amendment grows the fill" is the whole claim."""
+    engine, signal_id = db
+    save_live_execution_up_to_cumulative(_execution(signal_id, 1.0), 1.0)
+
+    returned = save_live_execution_up_to_cumulative(
+        _execution(signal_id, 1.0, position_id=42), 1.0
+    )
+
+    assert returned == 0.0
+    assert _stored_position_id(engine) is None
 
 
 def test_commission_is_added_only_for_the_incremental_slice(db):

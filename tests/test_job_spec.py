@@ -183,6 +183,12 @@ def test_single_job_spec_flag(store):
         {"slippage": "auto", "slippage_bps": 5.0},
         {"signal_exit_fill": "market"},
         {"signal_exit_fill": "open"},  # removed lookahead mode (#153)
+        {"rules": "refuse"},
+        {"rules": {"unknown_rule": {}}},
+        {"rules": {"broker_volume": {"mode": "bogus"}}},
+        {"rules": {"broker_volume": {"min_volume": -1}}},
+        {"rules": {"broker_volume": {"volume_step": 0}}},
+        {"rules": {"broker_volume": {"extra_key": 1}}},
         {"unexpected_key": True},
     ],
 )
@@ -566,6 +572,52 @@ def test_run_job_engine_config_carries_spec_fields(store, tmp_path, monkeypatch)
     assert full["meta"]["data"]["execution_context"]["data_source"] == "testsrc"
 
 
+def test_run_job_rules_reach_engine_config(store, tmp_path, monkeypatch):
+    """#431: the spec's ``rules`` section lands on the ``BacktestConfig`` the
+    engine runs with, and the refusal counter is published in stats.json."""
+    data_root, sha = store
+    captured = _spy_on_native_run(monkeypatch)
+    spec = _spec(
+        sha,
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 0.5,
+                "volume_step": 0.1,
+            }
+        },
+    )
+    result = run_job(spec, tmp_path / "out", data_dir=data_root)
+
+    rules = captured["config"].rules
+    assert rules is not None
+    assert rules.broker_volume is not None
+    assert rules.broker_volume.mode == "refuse"
+    assert rules.broker_volume.min_volume == 0.5
+    assert rules.broker_volume.volume_step == 0.1
+
+    # The resolved single-job spec (job.json) echoes the rules block, and
+    # stats.json carries the refusal counter on every run.
+    job_json = json.loads(result.spec_path.read_text(encoding="utf-8"))
+    assert job_json["rules"]["broker_volume"]["mode"] == "refuse"
+    stats = json.loads(result.stats_path.read_text(encoding="utf-8"))
+    assert "broker_volume_refusals" in stats
+
+
+def test_run_job_without_rules_leaves_engine_rules_unset(
+    store, tmp_path, monkeypatch
+):
+    """Default (no ``rules``) is today's behaviour: ``config.rules`` stays
+    ``None`` and nothing about sizing changes."""
+    data_root, sha = store
+    captured = _spy_on_native_run(monkeypatch)
+    result = run_job(_spec(sha), tmp_path / "out", data_dir=data_root)
+    assert captured["config"].rules is None
+    # Rule-free stats stay byte-identical: no refusals key is published.
+    stats = json.loads(result.stats_path.read_text(encoding="utf-8"))
+    assert "broker_volume_refusals" not in stats
+
+
 def test_run_job_signal_exit_fill_spec_field(store, tmp_path, monkeypatch):
     """``signal_exit_fill`` is an optional spec field (#541 deferred item):
     unset resolves to the engine default (``next_open`` on native); an
@@ -841,6 +893,29 @@ def test_job_dir_name_digest_is_16_hex(store):
     name = rjob._job_dir_name(job, strategy_path)
     digest = name.rsplit("__", 1)[1]
     assert re.fullmatch(r"[0-9a-f]{16}", digest), name
+
+
+def test_job_payload_excludes_unset_optional_fields(store):
+    """Unset optional spec fields must not enter the canonical payload:
+    ``None``-valued keys would change every job's output-dir digest whenever
+    a new optional field is added to ``JobSpec`` (#566)."""
+    _data_root, sha = store
+    job = expand_jobs(_spec(sha))[0]
+    payload = json.loads(rjob._canonical_job_payload(job))
+    assert payload, "canonical payload must not be empty"
+    assert all(value is not None for value in payload.values())
+
+
+def test_job_payload_keeps_explicit_falsy_values(store):
+    """Only ``None`` is "unset": an explicit ``0.0`` must stay in the digest
+    payload, or adding/removing it would silently move the job dir."""
+    _data_root, sha = store
+    job = expand_jobs(
+        _spec(sha, risk_per_trade_pct=0.0, slippage="bps", slippage_bps=0.0)
+    )[0]
+    payload = json.loads(rjob._canonical_job_payload(job))
+    assert payload["risk_per_trade_pct"] == 0.0
+    assert payload["slippage_bps"] == 0.0
 
 
 def test_run_jobs_dedupes_identical_jobs_across_specs(store, tmp_path):

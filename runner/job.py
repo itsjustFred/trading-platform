@@ -68,6 +68,7 @@ from runner.engines.base import (
     BacktestConfig,
     resolve_strategy_parameters,
 )
+from runner.engines.rules import BacktestRuleSet
 from runner.fees import resolve_fee_model
 from runner.run_request import EngineRunRequest, build_engine_run
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
@@ -310,6 +311,11 @@ class JobSpec(BaseModel):
     slippage: Literal["none", "zero", "spread", "bps", "auto"] | None = None
     slippage_bps: float | None = Field(None, ge=0.0)
     slippage_default_bps: float | None = Field(None, ge=0.0)
+    #: #431 configurable rule set applied by the engine — ``broker_volume``
+    #: today (live-parity minimum volume / lot step, or legacy round-up).
+    #: ``None`` reproduces legacy behaviour exactly. Shape is validated by
+    #: ``BacktestRuleSet``; unknown rule names are rejected.
+    rules: BacktestRuleSet | None = None
 
     @field_validator("strategy")
     @classmethod
@@ -425,8 +431,18 @@ class JobSpec(BaseModel):
 
 
 def _canonical_job_payload(job: JobSpec) -> str:
-    """Deterministic JSON of a single-job spec (dedupe keys and digests)."""
-    payload = job.model_dump(mode="python", by_alias=True)
+    """Deterministic JSON of a single-job spec (dedupe keys and digests).
+
+    Top-level ``None`` values — unset optional fields — are excluded: a spec
+    that omits an optional field and one that sets it later must not move
+    every existing job's output-dir digest (#566).
+    """
+    # Excluding ``None`` changed digests once; #565-era job dirs get new names and are recomputed.
+    payload = {
+        key: value
+        for key, value in job.model_dump(mode="python", by_alias=True).items()
+        if value is not None
+    }
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
 
 
@@ -909,6 +925,7 @@ def run_job(
             data_dir=str(data_root),
             data_source=job.data.source,
             parameters=parameters,
+            rules=job.rules,
         )
     )
     assert_slippage_supported(engine.name, parameters)

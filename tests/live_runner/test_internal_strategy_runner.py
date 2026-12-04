@@ -2965,20 +2965,16 @@ def _two_symbol_lot_setup(
 
 
 def _lot_map_grace_clock(runner: InternalStrategyRunner) -> list[float]:
-    """Swap the runner's durable-flag grace for a manually advanced clock.
+    """Install a manually advanced clock on the runner's flag grace.
 
     Returns the mutable ``[now]`` so a test can fast-forward past the
     60 s / 2-observation window between ``run_once`` passes (#422 S2).
-    The tick-cadence gap bound matches the runner's own grace.
+    Only the clock is patched - the grace keeps the runner's own
+    ``max_gap_seconds``, so a mutant that drops or widens the
+    tick-cadence gap bound dies here (#551).
     """
-    import live_runner.internal_strategy_runner as runner_mod
-    from live_runner.ledger.flag_grace import UnresolvedFlagGrace
-
     now = [1_000.0]
-    runner._lot_map_grace = UnresolvedFlagGrace(
-        max_gap_seconds=runner_mod._LOT_MAP_GRACE_MAX_GAP_SECONDS,
-        clock=lambda: now[0],
-    )
+    runner._lot_map_grace._clock = lambda: now[0]
     return now
 
 
@@ -3326,6 +3322,128 @@ def test_lot_position_map_unprovable_pass_keeps_the_grace_episode(
             BASE + timedelta(seconds=85 + 15 * step),
         )
         assert sent == []
+    assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
+
+
+def _proven_mismatch_guard_rig(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[
+    InternalStrategyRunner,
+    _PositionMappingAdapter,
+    list[float],
+    list[dict[str, Any]],
+    list[Any],
+    LiveDeploymentConfig,
+]:
+    """Rig for the lot/position-map grace tests: two open lots on N1 (at
+    cap), N2 free, entry-b proven unmapped. Returns
+    ``(runner, adapter, now, flags, sent, deployment)`` with the grace
+    clock installed."""
+    flags = _two_symbol_lot_setup(
+        monkeypatch, {"N1": ["entry-a", "entry-b"]}
+    )
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    now = _lot_map_grace_clock(runner)
+    deployment = _deployment(
+        symbols=["N1", "N2"], settings={"internal_max_open_per_symbol": 2}
+    )
+    # entry-b resolves to no open position: proven mismatch.
+    adapter = _PositionMappingAdapter(mapping={"entry-a": 101})
+    return runner, adapter, now, flags, sent, deployment
+
+
+def test_lot_position_map_grace_restarts_after_an_observation_gap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#551: the orphan guard bounds the gap between observations so passes
+    separated by an unobserved stretch cannot count toward one episode. A
+    proven mismatch, then a gap beyond the bound, then a proven mismatch
+    again does not flag on the second pass - the episode restarted, with a
+    warning so the reset is observable - and flags once the condition
+    persists for another full grace window."""
+    import logging
+
+    import live_runner.internal_strategy_runner as runner_mod
+
+    runner, adapter, now, flags, sent, deployment = _proven_mismatch_guard_rig(
+        tmp_path, monkeypatch
+    )
+    deployments = [deployment]
+
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=70))
+    assert sent == []
+    assert flags == []
+
+    # A gap beyond the tick-cadence bound restarts the episode, so this
+    # proven mismatch is a first observation again - not a flag.
+    now[0] += runner_mod._LOT_MAP_GRACE_MAX_GAP_SECONDS + 1.0
+    with caplog.at_level(logging.WARNING):
+        _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=85))
+    assert sent == []
+    assert flags == []
+    assert "grace episode restarted" in caplog.text
+
+    # The restarted episode earns the flag after 60 s of consecutive passes.
+    now[0] += 60.0
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=100))
+    assert sent == []
+    assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
+
+
+def test_lot_position_map_flag_survives_slow_runner_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#551: the gap bound is generous enough that slow ``run_once`` passes
+    cannot starve the flag - observations 90 s apart are beyond main's
+    4-tick (60 s) bound but inside the new one, so they still count toward
+    one episode and the flag lands once 60 s of wall time has passed."""
+    runner, adapter, now, flags, sent, deployment = _proven_mismatch_guard_rig(
+        tmp_path, monkeypatch
+    )
+    deployments = [deployment]
+
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=70))
+    assert sent == []
+    assert flags == []
+
+    # Two more proven mismatches 90 s apart: each gap is beyond the old
+    # 60 s bound but inside the new one, and the second observation
+    # already spans the 60 s grace window.
+    now[0] += 90.0
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=160))
+    assert sent == []
+    assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
+
+    # A further slow pass keeps the same episode: still exactly one flag.
+    now[0] += 90.0
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=250))
+    assert sent == []
+    assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
+
+
+def test_lot_position_map_episode_continues_across_a_gap_inside_the_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#551: the widened bound must actually be used - observations 120 s
+    apart are beyond the old 4-tick (60 s) bound but inside the new one,
+    so they still count as one episode and the flag lands on the second
+    pass."""
+    runner, adapter, now, flags, sent, deployment = _proven_mismatch_guard_rig(
+        tmp_path, monkeypatch
+    )
+    deployments = [deployment]
+
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=70))
+    assert sent == []
+    assert flags == []
+
+    now[0] += 120.0
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=190))
+    assert sent == []
     assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
 
 

@@ -23,8 +23,12 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from runner.engines.base import BacktestConfig, EngineAdapter
-from runner.engines.contract import default_signal_exit_fill_for_engine
+from runner.engines.contract import (
+    default_signal_exit_fill_for_engine,
+    normalize_signal_exit_fill,
+)
 from runner.engines.registry import get_engine
+from runner.engines.rules import BacktestRuleSet
 
 
 @dataclass(frozen=True)
@@ -64,6 +68,10 @@ class EngineRunRequest:
     data_dir: str = ""
     data_source: str = ""
     parameters: Mapping[str, Any] = field(default_factory=dict)
+    #: #431 rule set (``rules.broker_volume`` today). ``None`` is the
+    #: default and reproduces legacy behaviour exactly; a plain mapping is
+    #: validated into :class:`BacktestRuleSet` like ``BacktestConfig`` does.
+    rules: BacktestRuleSet | Mapping[str, Any] | None = None
 
 
 def build_backtest_config(
@@ -83,10 +91,46 @@ def build_backtest_config(
     # engine name — the same ``getattr(engine, "name", "")`` tolerance the
     # grid/matrix cell runners had inline.
     engine_label = str(getattr(engine, "name", "") or request.engine_name or "")
-    signal_exit_fill = (
-        str(request.signal_exit_fill or "").strip().lower()
-        or default_signal_exit_fill_for_engine(engine_label)
+    rules = (
+        BacktestRuleSet.model_validate(request.rules)
+        if isinstance(request.rules, Mapping)
+        else request.rules
     )
+    if rules is not None:
+        configured_rules = {
+            name
+            for name in type(rules).model_fields
+            if getattr(rules, name) is not None
+        }
+        if configured_rules and not getattr(engine, "supports_rules", False):
+            # #431: a declared rule set must never be silently ignored — an
+            # engine that cannot apply it would book results the run did not
+            # ask for. Only the native engine supports rules today.
+            raise ValueError(
+                f"engine {engine_label!r} does not apply backtest rules "
+                f"({', '.join(sorted(configured_rules))}); only 'native' does"
+            )
+        # The coarse flag alone is not enough: ``BacktestRuleSet`` will grow
+        # sibling rules (``loss_breaker``, drawdown, …) before every engine
+        # implements them, and a configured-but-unimplemented rule would
+        # pass the gate above while touching no sizing or exit path. Each
+        # configured rule must be one the engine declares it applies.
+        unsupported = configured_rules - set(
+            getattr(engine, "supported_rule_names", ())
+        )
+        if unsupported:
+            raise ValueError(
+                f"engine {engine_label!r} does not implement backtest rule(s) "
+                f"{', '.join(sorted(unsupported))} — refusing a run whose "
+                "declared rules would be silently ignored"
+            )
+    if request.signal_exit_fill is None:
+        signal_exit_fill = default_signal_exit_fill_for_engine(engine_label)
+    else:
+        # Only ``None`` means "the engine's declared default": a blank or
+        # non-string value must fail loudly (the optimizer's snapshot guard
+        # does the same), not silently resolve to the default (#566).
+        signal_exit_fill = normalize_signal_exit_fill(request.signal_exit_fill)
     return BacktestConfig(
         strategy_name=request.strategy_name,
         symbols=list(request.symbols),
@@ -108,6 +152,7 @@ def build_backtest_config(
         data_dir=request.data_dir,
         data_source=request.data_source,
         parameters=dict(request.parameters),
+        rules=rules,
     )
 
 
