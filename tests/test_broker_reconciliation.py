@@ -1721,6 +1721,9 @@ def test_hedged_cross_attribution_is_reported_per_deployment(
     assert detail["symbol"] == "AAPL"
     assert detail["broker_position_id"] == 101
     assert set(detail["deployment_ids"]) == {DEPLOYMENT_ID, deployment_b}
+    # Both reasons fire: two lots claim the position and both deployments'
+    # recorded fills name it - which reason fired is the operator's evidence.
+    assert detail["reasons"] == ["multiple_lots", "persisted_multiple_deployments"]
     extra = [
         f for f in report.position_findings if f.kind == "position_without_ledger_lot"
     ]
@@ -2054,6 +2057,413 @@ def test_unreadable_account_type_logs_and_keeps_the_per_symbol_check(
     )
 
 
+def test_account_type_read_failure_logs_and_skips_the_position_check(
+    isolated_db, tmp_path, caplog
+) -> None:
+    """``account_type()`` raising is an unreadable read: the pass is skipped
+    (the per-symbol floor is what still runs) and says so instead of silently
+    dropping the per-position check."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+
+    class _RaisingAccountType(FakeHedgedAdapter):
+        async def account_type(self) -> str | None:
+            raise RuntimeError("trader account read failed")
+
+    deployment = _deployment()
+    adapter = _RaisingAccountType(
+        positions=[_position_row(101, 10.0)], orders=[], stops_supported=False
+    )
+    manager = _manager(tmp_path, [])
+
+    with caplog.at_level("WARNING"):
+        report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    assert report.position_findings == ()
+    assert report.findings == ()
+    assert report.ok is True
+    assert any(
+        getattr(record, "data", {}).get("alert")
+        == "broker_reconciliation_account_type_unreadable"
+        for record in caplog.records
+    )
+
+
+class _HedgedWithoutResolverAdapter(FakeAdapter):
+    """A proven-hedging account whose adapter declares no exit-target resolver.
+
+    The per-position check is per-symbol only: an adapter that cannot name a
+    lot's position is not something the reconciler can fail closed on per lot,
+    and the net-per-symbol floor still runs.
+    """
+
+    async def account_type(self) -> str | None:
+        return "hedged"
+
+
+def test_hedged_adapter_without_the_resolver_stays_per_symbol_only(
+    isolated_db, tmp_path
+) -> None:
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+
+    deployment = _deployment()
+    adapter = _HedgedWithoutResolverAdapter(
+        positions=[_position_row(101, 10.0)], orders=[], stops_supported=False
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    assert report.position_findings == ()
+    assert report.ok is True
+
+
+def test_position_attribution_ambiguous_is_reported(isolated_db, tmp_path) -> None:
+    """One entry recorded under two broker position ids cannot be attributed:
+    the lot stays unverified instead of the first id winning silently."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    signal_id = _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
+    )
+    _fill_position(signal_id, broker_order_id="ord-a2", qty=10.0, position_id=102)
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0), _position_row(102, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    ambiguous = [
+        f
+        for f in report.position_findings
+        if f.kind == "position_attribution_ambiguous"
+    ]
+    assert len(ambiguous) == 1
+    assert ambiguous[0].detail["signal_id"] == signal_id
+    assert ambiguous[0].detail["broker_position_ids"] == [101, 102]
+    assert report.ok is False
+
+
+def test_persisted_fills_naming_another_deployment_is_cross_attribution(
+    isolated_db, tmp_path
+) -> None:
+    """Position 201 is claimed by deployment A's lot (through the opener
+    resolver) while deployment B's recorded fills name it: one position, two
+    deployments' evidence - the reason is what tells an operator which."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    deployment_b = _second_deployment(database)
+    lot_signal_id = _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+    _entry_signal(deployment_b, qty=10.0, broker_order_id="ord-b", position_id=201)
+    exit_signal_id, _ = save_live_signal(
+        make_live_signal(
+            id=uuid4(),
+            deployment_id=deployment_b,
+            symbol="AAPL",
+            action="sell",
+            theoretical_price=100.0,
+            timestamp=datetime.now(timezone.utc),
+            metadata={"broker_order_id": "ord-x", "qty": 10.0, "exit_only": True},
+        )
+    )
+    _fill_position(exit_signal_id, broker_order_id="ord-x", qty=10.0, position_id=None)
+
+    deployments = [_deployment(), _deployment(deployment_id=deployment_b)]
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(201, 10.0)],
+        orders=[],
+        stops_supported=False,
+        position_targets={lot_signal_id: 201},
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, deployments, {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    cross = [
+        f for f in report.position_findings if f.kind == "position_cross_attribution"
+    ]
+    assert len(cross) == 1
+    detail = cross[0].detail
+    assert detail["broker_position_id"] == 201
+    assert detail["reasons"] == ["persisted_other_deployment"]
+    assert detail["deployment_ids"] == sorted([DEPLOYMENT_ID, deployment_b])
+    assert detail["signal_ids"] == [lot_signal_id]
+    assert report.ok is False
+
+
+def test_anonymous_position_rows_are_findings(isolated_db, tmp_path) -> None:
+    """A broker position row without a usable ``position_id`` can be claimed
+    by no lot: it is reported as an unclaimed position with
+    ``broker_position_id: None`` instead of being dropped."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[
+            _position_row(101, 10.0),
+            {"symbol": "AAPL", "qty": 0.0},
+            {"symbol": "AAPL", "qty": 0.0, "position_id": "not-an-id"},
+        ],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    extra = [
+        f for f in report.position_findings if f.kind == "position_without_ledger_lot"
+    ]
+    assert len(extra) == 2
+    assert {f.detail["broker_position_id"] for f in extra} == {None}
+    assert {f.detail["broker_qty"] for f in extra} == {0.0}
+    assert {f.kind for f in report.position_findings} == {
+        "position_without_ledger_lot"
+    }
+
+
+def test_non_positive_resolver_answer_leaves_the_lot_missing(
+    isolated_db, tmp_path
+) -> None:
+    """The resolver answering 0 (or a negative id) names no position: the lot
+    is missing one rather than claiming a position id that cannot exist."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    signal_id = _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+        position_targets={signal_id: 0},
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    missing = [
+        f for f in report.position_findings if f.kind == "position_lot_missing"
+    ]
+    assert len(missing) == 1
+    assert missing[0].detail["broker_position_id"] is None
+    assert "resolved_via" not in missing[0].detail
+
+
+def test_open_lots_stop_at_the_fill_tolerance_floor(isolated_db) -> None:
+    """A residual of exactly ``_EXIT_FILL_TOLERANCE`` is a closed lot: the
+    boundary is strict, so a dust remainder never reads as an open position."""
+    from shared.database import _EXIT_FILL_TOLERANCE, list_live_account_open_position_lots
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    signal_id, _ = save_live_signal(
+        make_live_signal(
+            id=uuid4(),
+            deployment_id=DEPLOYMENT_ID,
+            symbol="AAPL",
+            action="buy",
+            theoretical_price=100.0,
+            timestamp=datetime.now(timezone.utc),
+            metadata={"broker_order_id": "ord-a"},
+        )
+    )
+    # A residual of exactly the floor: a dust remainder, not an open lot.
+    _fill(signal_id, broker_order_id="ord-a", qty=2 * _EXIT_FILL_TOLERANCE)
+    exit_signal_id, _ = save_live_signal(
+        make_live_signal(
+            id=uuid4(),
+            deployment_id=DEPLOYMENT_ID,
+            symbol="AAPL",
+            action="sell",
+            theoretical_price=100.0,
+            timestamp=datetime.now(timezone.utc),
+            metadata={
+                "broker_order_id": "ord-x",
+                "exit_only": True,
+                "exit_target_signal_id": signal_id,
+            },
+        )
+    )
+    _fill(exit_signal_id, broker_order_id="ord-x", qty=_EXIT_FILL_TOLERANCE)
+
+    lots = list_live_account_open_position_lots(ACCOUNT_ID)
+
+    assert lots == []
+
+
+def test_open_position_lots_require_an_account_id(isolated_db) -> None:
+    from shared.database import list_live_account_open_position_lots
+
+    for account_id in ("", None):
+        with pytest.raises(ValueError):
+            list_live_account_open_position_lots(account_id)
+
+
+def test_position_row_helpers_reject_unparseable_values() -> None:
+    """A position row whose qty or position id cannot be parsed is unreadable,
+    not zero: the parse failures surface as findings, not as a match."""
+    from live_runner.broker_reconciliation import BrokerReconciliationManager
+
+    assert BrokerReconciliationManager._position_row_qty({"qty": "abc"}) is None
+    assert BrokerReconciliationManager._position_row_qty({"qty": True}) is None
+    assert BrokerReconciliationManager._position_row_qty({"qty": float("nan")}) is None
+    assert BrokerReconciliationManager._position_row_qty({"qty": None}) is None
+    assert BrokerReconciliationManager._position_row_qty({"qty": 2.0}) == 2.0
+    assert BrokerReconciliationManager._position_row_id({"position_id": "abc"}) is None
+    assert BrokerReconciliationManager._position_row_id({"position_id": 0}) is None
+    assert BrokerReconciliationManager._position_row_id({"position_id": -1}) is None
+    assert BrokerReconciliationManager._position_row_id({"position_id": 7}) == 7
+
+
+def test_per_position_defensive_branches_fail_closed(isolated_db, tmp_path, monkeypatch) -> None:
+    """The account path fails closed BEFORE these branches - an unreadable
+    broker snapshot, an invalid ledger action or a ledger read error each stop
+    the whole per-position check there - so they are exercised directly: the
+    per-position pass must still fail closed per lot instead of passing."""
+    from live_runner import broker_reconciliation
+    from live_runner.broker_reconciliation import (
+        BrokerReconciliationConfig,
+        BrokerStateSnapshot,
+    )
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    config = BrokerReconciliationConfig()
+    manager = _manager(tmp_path, [])
+
+    async def per_position(adapter, snapshot, *, pending=None):
+        return await manager._position_findings(
+            account_id=ACCOUNT_ID,
+            adapter=adapter,
+            snapshot=snapshot,
+            config=config,
+            pending=set() if pending is None else pending,
+        )
+
+    hedged = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)], orders=[], stops_supported=False
+    )
+
+    # An unreadable snapshot returns no position findings at all: the pass
+    # itself is the unreadable one.
+    unreadable = BrokerStateSnapshot(error="positions unreadable: boom")
+    assert asyncio.run(per_position(hedged, unreadable)) == []
+
+    # A lot whose stored action is neither buy nor sell cannot be signed
+    # against the broker volume: a mismatch, not a silent pass.
+    signal_id = _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
+    )
+    legacy_signal_id = _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-b", position_id=None
+    )
+    original_open_lots = broker_reconciliation.list_live_account_open_position_lots
+    # The module imported the helper directly, so its own binding is what the
+    # pass reads.
+    monkeypatch.setattr(
+        broker_reconciliation,
+        "list_live_account_open_position_lots",
+        lambda account_id: [
+            {
+                "deployment_id": DEPLOYMENT_ID,
+                "symbol": "AAPL",
+                "signal_id": signal_id,
+                "action": "hold",
+                "qty": 10.0,
+            }
+        ],
+    )
+    snapshot = BrokerStateSnapshot(positions=(_position_row(101, 10.0),))
+    findings = asyncio.run(per_position(hedged, snapshot))
+    mismatch = [f for f in findings if f.kind == "position_lot_qty_mismatch"]
+    assert len(mismatch) == 1
+    assert mismatch[0].detail["ledger_qty"] is None
+    assert mismatch[0].detail["broker_qty"] == 10.0
+    assert mismatch[0].detail["resolved_via"] == "persisted"
+
+    # A broker qty that cannot be parsed is the same failure from the other
+    # side.
+    monkeypatch.setattr(
+        broker_reconciliation,
+        "list_live_account_open_position_lots",
+        lambda account_id: [
+            {
+                "deployment_id": DEPLOYMENT_ID,
+                "symbol": "AAPL",
+                "signal_id": signal_id,
+                "action": "buy",
+                "qty": 10.0,
+            }
+        ],
+    )
+    unparseable = BrokerStateSnapshot(
+        positions=({"symbol": "AAPL", "qty": "abc", "position_id": 101},)
+    )
+    findings = asyncio.run(per_position(hedged, unparseable))
+    mismatch = [f for f in findings if f.kind == "position_lot_qty_mismatch"]
+    assert len(mismatch) == 1
+    assert mismatch[0].detail["broker_qty"] is None
+    assert mismatch[0].detail["ledger_qty"] == 10.0
+
+    # A ledger read failure is an unreadable attribution, not a skipped pass.
+    def boom(account_id: str):
+        raise RuntimeError("database is down")
+
+    monkeypatch.setattr(broker_reconciliation, "list_live_account_open_position_lots", boom)
+    findings = asyncio.run(per_position(hedged, snapshot))
+    assert [f.kind for f in findings] == ["position_attribution_unreadable"]
+    assert "ledger read failed" in findings[0].detail["error"]
+
+    # An in-flight read the pass itself started (a hung resolver read): the
+    # budget check skips the rest of the pass and fails closed per lot. The
+    # lot with a persisted id still resolves; the legacy lot does not.
+    monkeypatch.setattr(
+        broker_reconciliation, "list_live_account_open_position_lots", original_open_lots
+    )
+
+    async def with_in_flight_read() -> list:
+        still_running: set[asyncio.Task] = {
+            asyncio.ensure_future(asyncio.Event().wait())
+        }
+        try:
+            return await manager._position_findings(
+                account_id=ACCOUNT_ID,
+                adapter=hedged,
+                snapshot=snapshot,
+                config=config,
+                pending=still_running,
+            )
+        finally:
+            for task in still_running:
+                task.cancel()
+
+    findings = asyncio.run(with_in_flight_read())
+    assert [f.kind for f in findings] == ["position_attribution_unreadable"]
+    assert "resolver budget exhausted" in findings[0].detail["error"]
+    assert findings[0].detail["signal_id"] == legacy_signal_id
+
+
 def test_list_live_broker_position_attributions(isolated_db) -> None:
     """The batch query returns each recorded (signal, deployment, position)
     triple once, across deployments and fill types on the account."""
@@ -2076,3 +2486,21 @@ def test_list_live_broker_position_attributions(isolated_db) -> None:
     }
     assert (signal_a, DEPLOYMENT_ID, 101) in triples
     assert (signal_b, deployment_b, 102) in triples
+
+    # A signal whose fills recorded the same position twice still answers with
+    # one triple, and a row with no position id (or a non-positive one) is not
+    # an attribution at all.
+    _fill_position(signal_a, broker_order_id="ord-a", qty=5.0, position_id=101)
+    _fill_position(signal_b, broker_order_id="ord-b2", qty=5.0, position_id=0)
+    _fill_position(signal_b, broker_order_id="ord-b3", qty=5.0, position_id=None)
+
+    rows = list_live_broker_position_attributions(ACCOUNT_ID)
+    triples = [
+        (row["signal_id"], row["deployment_id"], row["broker_position_id"])
+        for row in rows
+    ]
+    assert len(triples) == len(set(triples))
+    assert sorted(triples) == sorted(
+        {(signal_a, DEPLOYMENT_ID, 101), (signal_b, deployment_b, 102)}
+    )
+    assert all(triple[2] > 0 for triple in triples)
