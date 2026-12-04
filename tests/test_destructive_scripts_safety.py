@@ -368,6 +368,11 @@ def test_regenerate_sizing_fallback_ignores_pynecore_fixed_risk(
         # Gross-equivalent declarations agree with the override and pass.
         ({"fees": "zero", "slippage": "none"}, []),
         ({"slippage": "none"}, []),
+        # Null/empty spellings resolve as absent in the engines' own
+        # resolvers, so they are not conflicts either.
+        ({"fee_model": None}, []),
+        ({"slippage_defaults": {}}, []),
+        ({"slippage_model": None}, []),
     ],
 )
 def test_regenerate_refuses_strategy_declared_cost_model(
@@ -629,6 +634,54 @@ def test_restore_backups_migrates_legacy_target_schema(
         }
     assert {"tags", "equity_curve", "sharpe_ratio", "p_value"} <= columns
     assert (legacy_dir / "backtests" / "bt-seed.trades.json").exists()
+
+
+def test_restore_backups_replaces_existing_target_rows(
+    isolated_db, tmp_path
+):
+    """Restore must clear the target's backtest tables first: a stale row in
+    ``backtests.db`` is replaced by the snapshot, not left alongside it."""
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = _seed_corpus(isolated_db, tmp_path)
+    other_dir = tmp_path / "other"
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+
+    script._dump_sqlite_backup(script._existing_db_path(), backup_dir)
+    script._backup_json_files(backtests_dir, backup_dir)
+
+    other_dir.mkdir()
+    target_db = other_dir / "backtests.db"
+    script._ensure_sqlite_schema(target_db)
+    snapshot = backup_dir / "backtests.db"
+    with sqlite3.connect(target_db) as connection:
+        connection.execute(f"ATTACH DATABASE '{snapshot}' AS src")
+        columns = [
+            row[1]
+            for row in connection.execute("PRAGMA src.table_info(backtests)")
+        ]
+        quoted = ", ".join(f'"{column}"' for column in columns)
+        select_exprs = ", ".join(
+            "'stale-row'" if column == "id" else f'"{column}"' for column in columns
+        )
+        connection.execute(
+            f'INSERT INTO "backtests" ({quoted}) '
+            f'SELECT {select_exprs} FROM "src"."backtests"'
+        )
+        assert connection.execute("SELECT id FROM backtests").fetchall() == [
+            ("stale-row",)
+        ]
+
+    sqlite_restored, json_restored = script.restore_backups(
+        backup_dir, data_dir=other_dir
+    )
+
+    assert (sqlite_restored, json_restored) == (1, 1)
+    with sqlite3.connect(target_db) as connection:
+        assert connection.execute("SELECT id FROM backtests").fetchall() == [
+            ("bt-seed",)
+        ]
 
 
 def test_restore_backups_leaves_corpus_untouched_on_schema_mismatch(
