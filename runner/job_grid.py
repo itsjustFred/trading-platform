@@ -50,6 +50,7 @@ from shared import ohlcv_store
 from shared.constants import DATA_DIR
 from shared.strategy_registry import (
     DEFAULT_STRATEGIES_DIR,
+    StrategyEntry,
     find_strategy_entry,
     iter_strategy_entries,
 )
@@ -60,8 +61,8 @@ from shared.strategy_registry import (
 _JOB_EXPRESSIBLE_ENGINES = frozenset({"native", "platform"})
 
 
-def _spec_strategy_slug(strategy: str) -> str | None:
-    """The registry slug a cell's ``strategy`` value resolves to, or None.
+def _spec_strategy_entry(strategy: str) -> StrategyEntry | None:
+    """The registry entry a cell's ``strategy`` value resolves to, or None.
 
     Accepts a registry slug/alias directly, or a path inside the strategies
     tree (matched against each entry's resolved file path) so callers that
@@ -74,7 +75,7 @@ def _spec_strategy_slug(strategy: str) -> str | None:
         return None
     entry = find_strategy_entry(text)
     if entry is not None:
-        return entry.slug
+        return entry
     candidate = Path(text).expanduser()
     if not candidate.is_absolute():
         candidate = (Path.cwd() / candidate)
@@ -87,7 +88,7 @@ def _spec_strategy_slug(strategy: str) -> str | None:
     for entry in iter_strategy_entries(DEFAULT_STRATEGIES_DIR):
         try:
             if entry.file_path.resolve() == resolved:
-                return entry.slug
+                return entry
         except OSError:
             continue
     return None
@@ -229,9 +230,22 @@ def cell_job_spec(
     """
     if str(engine_name or "").strip().lower() not in _JOB_EXPRESSIBLE_ENGINES:
         return None
-    slug = _spec_strategy_slug(strategy)
-    if slug is None:
+    entry = _spec_strategy_entry(strategy)
+    if entry is None:
         return None
+    # The spec carries only the slug; ``run_job`` resolves it through
+    # ``find_strategy_entry``, which returns the FIRST alias match. Two
+    # same-stem files in different directories share a slug — without
+    # this round-trip a path request for the second file would silently
+    # run the first. Mismatch means inexpressible: keep the legacy path,
+    # which resolves the caller's own value.
+    resolved_entry = find_strategy_entry(entry.slug, DEFAULT_STRATEGIES_DIR)
+    if (
+        resolved_entry is None
+        or resolved_entry.file_path.resolve() != entry.file_path.resolve()
+    ):
+        return None
+    slug = entry.slug
     range_start = _iso_date(start)
     range_end = _iso_date(end)
     if range_start is None or range_end is None:

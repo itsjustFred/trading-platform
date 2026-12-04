@@ -126,6 +126,41 @@ def test_cell_job_spec_accepts_strategy_path_inside_strategies_dir(store):
     assert spec.strategy == "example_sma"
 
 
+def test_cell_job_spec_none_on_strategy_slug_collision(
+    store, tmp_path, monkeypatch
+):
+    """Two registry entries can share a slug (same-stem files in different
+    directories). The spec carries only the slug and ``run_job`` resolves
+    it through ``find_strategy_entry`` — FIRST alias match wins — so a
+    path request for the second file would silently run the first.
+    ``cell_job_spec`` must refuse (legacy path) instead."""
+    data_root, _sha = store
+    first = tmp_path / "a" / "foo.py"
+    second = tmp_path / "b" / "foo.py"
+    for path in (first, second):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("STRATEGY_META = {'name': 'foo'}\n", encoding="utf-8")
+    entry_first = SimpleNamespace(slug="foo", file_path=first)
+    entry_second = SimpleNamespace(slug="foo", file_path=second)
+    monkeypatch.setattr(
+        job_grid,
+        "iter_strategy_entries",
+        lambda *a, **k: [entry_first, entry_second],
+    )
+
+    def fake_find(identifier, *a, **k):
+        return entry_first if identifier == "foo" else None
+
+    monkeypatch.setattr(job_grid, "find_strategy_entry", fake_find)
+    # The requested file is the SECOND entry; the slug round-trip would
+    # resolve to the first — inexpressible, keep the legacy path.
+    assert cell_job_spec(**_cell_kwargs(data_root, strategy=str(second))) is None
+    # The first entry round-trips to itself — still expressible.
+    spec = cell_job_spec(**_cell_kwargs(data_root, strategy=str(first)))
+    assert spec is not None
+    assert spec.strategy == "foo"
+
+
 @pytest.mark.parametrize("engine_name", ["lean", "pynecore", "fake_engine", ""])
 def test_cell_job_spec_none_for_non_native_engine(store, engine_name):
     data_root, _sha = store
@@ -315,6 +350,10 @@ def test_job_cell_matches_legacy_engine_run(store, tmp_path):
     # engine's own stats verbatim — same keys, same values, no canonical
     # extras leaking into cell payloads (full-dict equality, not a subset).
     assert job_result.engine_stats == legacy.stats
+    # And it must be a pre-merge SNAPSHOT, not a reference to the merged
+    # dict — rebinding it to ``result.stats`` would leak canonical
+    # metrics into every routed cell payload.
+    assert job_result.engine_stats is not job_result.stats
 
 
 def test_cell_from_job_result_matches_grid_tester_payload(store):
