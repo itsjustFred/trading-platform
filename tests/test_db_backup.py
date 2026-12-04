@@ -545,6 +545,20 @@ def test_daemon_lock_path_is_the_shared_single_spelling(db_path: Path) -> None:
     )
 
 
+def test_daemon_lock_path_resolves_a_symlinked_database(
+    db_path: Path, tmp_path: Path
+) -> None:
+    """A symlinked database must select the *target's* lock file - the same
+    one the daemon's ``realpath`` resolution takes - or a backup could probe
+    a lock no daemon holds while the real database is locked."""
+    alias = tmp_path / "alias.db"
+    alias.symlink_to(db_path)
+    resolved = db_path.resolve()
+    assert db_backup.daemon_lock_path(alias) == resolved.with_name(
+        f"{resolved.name}.lock"
+    )
+
+
 def test_lock_probe_sees_a_held_lock(db_path: Path, tmp_path: Path) -> None:
     lock_path = db_backup.daemon_lock_path(db_path)
     held, _authoritative = db_backup.probe_single_instance_lock(lock_path)

@@ -76,6 +76,7 @@ from live_runner.daemon_supervisor import (
     WorkerJoinTimeout,
     daemon_lock_path,
     join_default_executor,
+    require_cpython_asyncio_loop,
     shutdown_cleanup,
     supervise_loop_tasks,
     sync_services_loop,
@@ -5535,6 +5536,10 @@ async def run_daemon(
         cleanup_timeout=cleanup_timeout_seconds,
         worker_join_timeout=worker_join_timeout_seconds,
     )
+    # ``join_default_executor`` reads the loop's private ``_default_executor``
+    # at shutdown and fails closed when it is absent - refuse a foreign loop
+    # policy once at boot, before the lock, not at every shutdown.
+    require_cpython_asyncio_loop()
     initialize_runtime()
     # Ops alert channel (#304): ERROR records and explicit `alert=` records are
     # pushed to OPS_ALERT_WEBHOOK_URL when configured; unset disables it and the

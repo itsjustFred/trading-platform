@@ -35,7 +35,7 @@ from sqlalchemy import (
     text,
     update,
 )
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Field, Session, SQLModel, create_engine, select
 from sqlmodel.sql.expression import SelectOfScalar
@@ -290,11 +290,12 @@ def database_file_for_url(url: str) -> Path:
     The parser edge cases this mirrors - ``file:`` URI authority rules,
     ``uri=true`` gating, ``#`` and ``%XX`` handling - are pinned by
     ``TestEngineParity`` in ``tests/live_runner/test_daemon_supervisor.py``,
-    which creates real engines and the files they open. A SQLAlchemy or
-    driver upgrade that changes what the engine receives must update both
-    sides together: if this resolver and the driver disagree, the
-    single-instance lock sits beside a file the daemon is not trading - a
-    lock that excludes nobody.
+    which creates real engines and the files they open. For the dominant
+    plain-path spelling there is also a runtime check below: the filename
+    must equal what ``make_url`` hands the driver, so a SQLAlchemy upgrade
+    that splits the URL differently refuses at startup instead of moving
+    the lock. ``file:`` URIs are exempt - the resolver decodes them the way
+    the driver does, which ``make_url`` deliberately does not.
     """
     url = url.strip()
     if not _is_sqlite_url(url):
@@ -325,6 +326,28 @@ def database_file_for_url(url: str) -> Path:
             f"DATABASE_URL {_redact_url_credentials(url)!r} has no SQLite file "
             "path; refusing to guess one"
         )
+    # Runtime parity for the dominant spelling: when the URL carries no
+    # ``file:`` prefix, SQLAlchemy's own parser must hand the driver the same
+    # filename this resolver did. A dialect or driver upgrade that splits the
+    # URL differently fails here - at startup, before the lock is taken -
+    # instead of silently moving the lock beside a file the daemon is not
+    # trading. ``file:`` URIs are exempt by design: this resolver decodes them
+    # the way the driver does, which ``make_url`` deliberately does not, so the
+    # engine-parity tests in ``TestEngineParity`` are their enforcement.
+    url_head = url.split("?", 1)[0]
+    raw_part = url_head.split("///", 1)[1] if "///" in url_head else ""
+    if raw_part and not raw_part.startswith("file:"):
+        try:
+            engine_file = make_url(url).database
+        except Exception:  # except-kind: loop-survival - fail closed below
+            engine_file = None
+        if engine_file != raw_file:
+            raise DatabaseFileUnresolvableError(
+                f"DATABASE_URL {_redact_url_credentials(url)!r} resolves to "
+                f"{raw_file!r} here but SQLAlchemy's parser hands the driver "
+                f"{engine_file!r}; refusing to place the single-instance lock "
+                "beside a file the engine may not open"
+            )
     return Path(raw_file).resolve()
 
 

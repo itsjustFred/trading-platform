@@ -444,6 +444,67 @@ class TestPhaseBudgets:
             f"saw {[r.getMessage() for r in phase_log.records]}"
         )
 
+    def test_signal_archive_write_errors_during_cleanup_fail_the_run(
+        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A record whose write fails is still counted ``completed`` by the
+        archive's writer, so ``pending`` reads zero while the audit trail
+        lost it. The shutdown must fail on the write-error delta across this
+        cleanup, not report a clean exit 0."""
+
+        class _FailingArchive:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def close(self, timeout: float | None = None) -> None:
+                pass
+
+            def stats(self) -> dict[str, int]:
+                self.calls += 1
+                stats = _empty_archive_stats()
+                # Baseline read at cleanup start: clean. Final read: two
+                # records lost to write errors during the drain.
+                stats["write_errors"] = 0 if self.calls == 1 else 2
+                return stats
+
+        archive = _FailingArchive()
+        monkeypatch.setattr(supervisor, "get_signal_archive", lambda: archive)
+
+        assert asyncio.run(_cleanup()) is False
+        assert any(
+            record.levelno >= logging.ERROR
+            and getattr(record, "data", {}).get("alert")
+            == "signal_archive_records_lost"
+            for record in phase_log.records
+        ), (
+            "no ERROR record with the signal_archive_records_lost alert key; "
+            f"saw {[r.getMessage() for r in phase_log.records]}"
+        )
+
+    def test_signal_archive_write_errors_from_before_cleanup_do_not_fail(
+        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The write-error check is a delta across this cleanup: a record
+        lost before the stop was already ERROR-logged when it happened, and
+        must not fail every later shutdown."""
+
+        class _HistoricallyFailingArchive:
+            def close(self, timeout: float | None = None) -> None:
+                pass
+
+            def stats(self) -> dict[str, int]:
+                stats = _empty_archive_stats()
+                stats["write_errors"] = 5
+                return stats
+
+        monkeypatch.setattr(
+            supervisor,
+            "get_signal_archive",
+            lambda: _HistoricallyFailingArchive(),
+        )
+
+        assert asyncio.run(_cleanup()) is True
+
     @pytest.mark.timeout(30)
     def test_release_reactor_overrun_is_bounded_and_recorded(
         self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
@@ -660,22 +721,33 @@ class TestShutdownGuards:
                 worker_join_timeout=bad_timeout,
             )
 
-    def test_a_renamed_phase_budget_fails_before_the_drain(
-        self, monkeypatch: pytest.MonkeyPatch
+    def test_a_renamed_phase_budget_table_falls_back_instead_of_raising(
+        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A ``SHUTDOWN_PHASE_BUDGETS`` rename the body does not mirror must
-        fail loudly at the top of the sequence, not as a ``KeyError`` midway."""
+        not raise inside the shutdown ``finally``: the ``ValueError`` would
+        skip the drain and mask an in-flight crash's verdict. The cleanup
+        falls back to the uniform per-phase budget, every phase still runs,
+        and the drift is logged at ERROR. ``run_daemon`` still refuses the
+        same drift at entry, before the lock."""
         monkeypatch.setattr(
             supervisor,
             "SHUTDOWN_PHASE_BUDGETS",
             (("cancel_loops_renamed", PHASE_BUDGET),),
         )
 
-        async def _probe() -> None:
-            with pytest.raises(ValueError, match="out of sync"):
-                await _cleanup()
+        async def _probe() -> bool:
+            return await _cleanup(cleanup_timeout=None)
 
-        asyncio.run(_probe())
+        assert asyncio.run(_probe()) is True
+        assert any(
+            record.levelno >= logging.ERROR
+            and "budget" in record.getMessage()
+            for record in phase_log.records
+        ), (
+            "no ERROR record for the drifted budget table; "
+            f"saw {[r.getMessage() for r in phase_log.records]}"
+        )
 
     def test_shutdown_phase_names_match_the_budget_table(self) -> None:
         """``SHUTDOWN_PHASE_NAMES`` is the guard's spelling of the phase
@@ -864,6 +936,36 @@ class TestWorkerJoin:
             f"saw {[r.getMessage() for r in phase_log.records]}"
         )
 
+    def test_require_cpython_asyncio_loop_accepts_the_running_loop(self) -> None:
+        async def _probe() -> None:
+            supervisor.require_cpython_asyncio_loop()
+
+        asyncio.run(_probe())
+
+    def test_require_cpython_asyncio_loop_refuses_a_foreign_loop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A loop policy change (uvloop is in requirements) must fail once at
+        ``run_daemon`` entry, not turn every graceful stop into a
+        ``WorkerJoinTimeout`` that keeps the lock until process death."""
+
+        class _ForeignLoop:
+            pass
+
+        _ForeignLoop.__module__ = "uvloop.loop"
+
+        async def _probe() -> None:
+            # Patched only around the synchronous check: no ``await`` between
+            # the patch and the call, so the runner's own loop machinery is
+            # never asked for a running loop it did not create.
+            monkeypatch.setattr(
+                asyncio, "get_running_loop", lambda: _ForeignLoop()
+            )
+            with pytest.raises(RuntimeError, match="asyncio event loop"):
+                supervisor.require_cpython_asyncio_loop()
+
+        asyncio.run(_probe())
+
 
 class TestLockPath:
     """The single-instance lock sits beside the file SQLAlchemy really opens."""
@@ -955,6 +1057,46 @@ class TestLockPath:
             database_file_for_url("sqlite://")
         assert "no SQLite file path" in str(excinfo.value)
         assert "in-memory" not in str(excinfo.value)
+
+    def test_engine_parity_divergence_refuses_at_resolution(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Runtime parity for plain paths: if SQLAlchemy's parser ever hands
+        the driver a different filename than this resolver computed, startup
+        refuses rather than placing the single-instance lock beside a file
+        the daemon is not trading."""
+        import shared.database as database
+        from shared.database import (
+            DatabaseFileUnresolvableError,
+            database_file_for_url,
+        )
+
+        class _DivergentURL:
+            database = "/somewhere/else.db"
+
+        monkeypatch.setattr(database, "make_url", lambda url: _DivergentURL())
+        with pytest.raises(
+            DatabaseFileUnresolvableError, match="hands the driver"
+        ):
+            database_file_for_url("sqlite:////tmp/real.db")
+
+    def test_file_uri_spellings_skip_the_make_url_parity_check(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``file:`` URIs are exempt from the ``make_url`` comparison: this
+        resolver decodes them the way the driver does, which ``make_url``
+        deliberately does not - the engine-parity tests are their
+        enforcement."""
+        import shared.database as database
+        from shared.database import database_file_for_url
+
+        class _DivergentURL:
+            database = "file:anything-at-all"
+
+        monkeypatch.setattr(database, "make_url", lambda url: _DivergentURL())
+        target = tmp_path / "uri target.db"
+        url = f"sqlite:///file:{target}?uri=true"
+        assert database_file_for_url(url) == target.resolve()
 
     def test_a_non_localhost_file_uri_authority_is_refused(self) -> None:
         """``file://evil.example.com/db.db?uri=true`` names no local file:

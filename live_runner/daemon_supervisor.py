@@ -368,16 +368,54 @@ async def shutdown_cleanup(
     ``active_adapters`` is mutated: the mapping is cleared once the disconnect
     phase starts so a timed-out phase cannot leave the caller believing its
     adapters are still live. Callers must not inspect it after this returns.
+
+    Budget validation is split deliberately: out-of-range numeric overrides
+    still raise for direct callers, but a drifted phase table fails soft.
+    ``run_daemon`` refuses both at entry, before the lock - yet this function
+    also runs inside the shutdown ``finally``, where a ``ValueError`` would
+    skip the drain and mask an in-flight crash's verdict. On table drift the
+    cleanup falls back to a uniform per-phase budget so every phase still
+    runs under a deadline; the refusal is logged as an ERROR.
     """
-    validate_shutdown_budgets(
-        drain_timeout=drain_timeout, cleanup_timeout=cleanup_timeout
-    )
-    # Built and validated at call time by ``shutdown_phase_budgets``: a test
-    # or embedder that scales the named budgets sees its values here, and a
-    # drifted table fails before the drain (``validate_shutdown_budgets``
-    # already ran the same check at entry for the daemon path).
-    budgets = shutdown_phase_budgets(cleanup_timeout)
+    if cleanup_timeout is not None and not (
+        0 < cleanup_timeout <= DEFAULT_CLEANUP_TIMEOUT_SECONDS
+    ):
+        # An out-of-range override is a caller bug, not table drift: refuse
+        # it with the canonical message before the fail-soft path below can
+        # mistake the over-budget uniform budgets for a drifted table.
+        validate_shutdown_budgets(
+            drain_timeout=drain_timeout, cleanup_timeout=cleanup_timeout
+        )
+    try:
+        # Built and validated at call time by ``shutdown_phase_budgets``: a
+        # test or embedder that scales the named budgets sees its values
+        # here, and a drifted table fails before the drain.
+        budgets = shutdown_phase_budgets(cleanup_timeout)
+    except ValueError as exc:
+        logger.error(
+            "Shutdown phase budget table drifted during cleanup; falling "
+            "back to the uniform per-phase budget so the drain still runs",
+            extra={"data": {"phase": "budgets", "error": str(exc)}},
+        )
+        per_phase = (
+            cleanup_timeout
+            if cleanup_timeout is not None
+            and 0 < cleanup_timeout <= DEFAULT_CLEANUP_TIMEOUT_SECONDS
+            else DEFAULT_CLEANUP_TIMEOUT_SECONDS
+        )
+        budgets = {name: per_phase for name in SHUTDOWN_PHASE_NAMES}
+        if not 0 < drain_timeout <= DEFAULT_DRAIN_TIMEOUT_SECONDS:
+            drain_timeout = DEFAULT_DRAIN_TIMEOUT_SECONDS
+    else:
+        validate_shutdown_budgets(
+            drain_timeout=drain_timeout, cleanup_timeout=cleanup_timeout
+        )
     ok = True
+    # Baseline for the archive-loss check at the end: the archive's counters
+    # are cumulative for the process, so only the delta across this cleanup
+    # says what *this* shutdown lost - a record lost before the stop was
+    # already ERROR-logged when it happened.
+    archive_baseline = get_signal_archive().stats()
     # 1. Let the broker work that is already in flight finish: an order
     #    submission a listener task owns, a trailing-stop amendment, a stopped
     #    deployment's cancel/flatten sweep, a kill-switch sweep. All of them
@@ -530,20 +568,32 @@ async def shutdown_cleanup(
     # ``pending`` is the load-bearing key: a stats mapping without it must
     # fail loudly here, not read as zero and pass the loss check silently.
     pending = archive_stats["pending"]
+    # ``write_errors`` is a delta across this cleanup, not the cumulative
+    # counter: a record whose write fails is still counted ``completed`` by
+    # the writer, so ``pending`` reads zero while the audit trail lost it.
+    # Only errors raised during this shutdown fail the run - one lost before
+    # the stop was already ERROR-logged when it happened. The ``alert`` key
+    # gives monitoring a distinct event class: exit 1 keeps meaning "broker
+    # outcome may be unknown", this one means "audit trail only".
+    write_errors = (
+        archive_stats.get("write_errors", 0)
+        - archive_baseline.get("write_errors", 0)
+    )
     closed_refused = archive_stats.get("closed_refused", 0)
     dropped = archive_stats.get("dropped", 0)
     archive_data = {
         "phase": "close_archive",
         "pending": pending,
+        "write_errors": write_errors,
         "closed_refused": closed_refused,
         "dropped": dropped,
         "written": archive_stats.get("written", 0),
-        "write_errors": archive_stats.get("write_errors", 0),
+        "alert": "signal_archive_records_lost",
     }
-    if pending:
+    if pending or write_errors:
         ok = False
         logger.error(
-            "Shutdown is losing queued signal archive records",
+            "Shutdown lost signal archive records",
             extra={"data": archive_data},
         )
     else:
@@ -621,6 +671,27 @@ class WorkerJoinTimeout(RuntimeError):
     may still write to the one database this process was allowed to touch, so the lock stays held
     and the operating system releases it when this process dies (see ``run_daemon``).
     """
+
+
+def require_cpython_asyncio_loop() -> None:
+    """Refuse to run the daemon on a non-asyncio event loop.
+
+    ``join_default_executor`` reads the loop's private ``_default_executor``
+    at shutdown and fails closed when it is absent. That attribute is a
+    CPython asyncio implementation detail: a foreign loop policy (uvloop is
+    in ``requirements.txt``) or a CPython rename would turn every graceful
+    stop into a ``WorkerJoinTimeout`` that keeps the single-instance lock
+    until process death - so the check runs once here, at ``run_daemon``
+    entry before the lock, instead of at every shutdown.
+    """
+    loop = asyncio.get_running_loop()
+    if not type(loop).__module__.startswith("asyncio."):
+        raise RuntimeError(
+            "the live daemon requires a CPython asyncio event loop; got "
+            f"{type(loop).__module__}.{type(loop).__qualname__} - a loop "
+            "policy change must be validated against the shutdown worker "
+            "join before the daemon runs under it"
+        )
 
 
 def join_default_executor(timeout: float) -> None:
