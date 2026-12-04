@@ -56,6 +56,7 @@ def _run_grid_cell(
     risk_per_trade_pct: float,
 ) -> dict[str, Any]:
     """Run a single grid cell and classify it as success / no_trades / error."""
+    pin_fallback = False
     try:
         require_generated_strategy_approval(strategy_path)
         # Expressible cells run through the job-spec entry point (#556):
@@ -89,6 +90,7 @@ def _run_grid_cell(
                     symbol, timeframe, exc,
                 )
                 job_result = None
+                pin_fallback = True
         if job_result is not None:
             # ``cell_stats`` is the engine's own stats dict — identical to
             # what the legacy ``engine.run`` path below returns. The job
@@ -124,11 +126,17 @@ def _run_grid_cell(
     except Exception as exc:  # noqa: BLE001  # except-kind: loop-survival - cell error row
         return {"status": "error", "error": str(exc)}
 
-    return _cell_from_stats(
+    cell = _cell_from_stats(
         result.stats if result.stats else {},
         has_trades=bool(result.trades),
         trade_count=len(result.trades),
     )
+    # Marks the DEGRADED case only: a spec was built and its pin failed
+    # mid-run, so this cell ran unpinned. Never-expressible cells carry
+    # no marker — they are legacy by design, not degraded.
+    if pin_fallback:
+        cell["pin_fallback"] = True
+    return cell
 
 
 def _cell_from_stats(

@@ -121,6 +121,7 @@ def run_strategy_grid(
                     risk_per_trade_pct=risk_per_trade_pct,
                 )
                 job_result = None
+                pin_fallback = False
                 if spec is not None:
                     try:
                         job_result = run_cell_job(spec)
@@ -136,6 +137,7 @@ def run_strategy_grid(
                             symbol, timeframe, exc,
                         )
                         job_result = None
+                        pin_fallback = True
                 if job_result is not None:
                     # ``cell_stats`` mirrors ``result.stats`` on the
                     # legacy path below — the canonical merge must not add
@@ -181,7 +183,7 @@ def run_strategy_grid(
                             continue
                     return None
 
-                results_matrix[symbol][timeframe] = {
+                cell = {
                     "status": "success",
                     "sharpe": _num_or_none("sharpe", "sharpe_ratio"),
                     "cagr": _num_or_none("cagr"),
@@ -190,6 +192,12 @@ def run_strategy_grid(
                     "total_trades": _num_or_none("total_trades"),
                     "net_profit_pct": _derive_net_profit_pct(stats.get("total_return")),
                 }
+                # Marks the DEGRADED case only: a spec was built and its
+                # pin failed mid-run, so this cell ran unpinned.
+                # Never-expressible cells carry no marker.
+                if pin_fallback:
+                    cell["pin_fallback"] = True
+                results_matrix[symbol][timeframe] = cell
             except Exception as e:  # except-kind: loop-survival - error recorded in output
                 logger.exception("Matrix cell failed: %s/%s", symbol, timeframe)
                 results_matrix[symbol][timeframe] = {

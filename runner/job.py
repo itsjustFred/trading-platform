@@ -544,7 +544,10 @@ def manifest_sha256(data_root: str | Path, source: str) -> str:
     timeframe — a refresh of an unrelated symbol invalidates every spec
     pinned to that source). What it does NOT cover: file contents. An
     in-place rewrite that keeps rows, bounds and columns identical — e.g.
-    a price correction — hashes the same and passes the pin.
+    a price correction — hashes the same and passes the pin;
+    ``run_job`` additionally fingerprints the dataset files it reads
+    (``_dataset_content_pin``) and refuses to persist when they changed
+    mid-run.
     """
     path = ohlcv_store.manifest_path(data_root, source)
     try:
@@ -567,6 +570,77 @@ def verify_manifest_pin(
             f"manifest_sha={str(manifest_sha).strip().lower()} but "
             f"{ohlcv_store.manifest_path(data_root, source)} hashes to "
             f"{actual}; re-sync the data or update the spec"
+        )
+
+
+def _dataset_content_pin(
+    data_root: Path,
+    symbol: str,
+    timeframe: str,
+    source: str,
+    *,
+    intrabar_timeframe: str | None = None,
+) -> dict[str, tuple[int, int] | None]:
+    """Fingerprint of the dataset files a run reads: ``(mtime_ns, size)``
+    per parquet segment, keyed by resolved path — the same file list
+    ``ohlcv_store.read_frame`` loads (``entry.segments or (entry.path,)``)
+    for the base timeframe and, when ``modeling_resolution`` selects one,
+    the intrabar timeframe.
+
+    The manifest pin proves the DECLARATION (rows/bounds/columns per
+    file); it cannot see an in-place rewrite that keeps that shape —
+    e.g. the downloader's ``keep="last"`` re-file of an already-covered
+    window. Comparing this fingerprint before and after ``engine.run``
+    catches exactly that: any rewrite bumps ``mtime_ns`` (and usually
+    ``size``), so a dataset that changed mid-run fails the re-verify
+    instead of persisting trades computed on drifted data. A file that
+    cannot be stat'ed fingerprints as ``None`` — disappearance is itself
+    a change signal.
+    """
+    pin: dict[str, tuple[int, int] | None] = {}
+    candidates = [timeframe]
+    if intrabar_timeframe and intrabar_timeframe != timeframe:
+        candidates.append(intrabar_timeframe)
+    for candidate in candidates:
+        try:
+            entry = ohlcv_store.find_dataset(
+                data_root, symbol, candidate, data_source=source
+            )
+        except (ValueError, OSError):
+            continue
+        if (
+            entry is None
+            or str(entry.source).strip().lower() != source.strip().lower()
+        ):
+            continue
+        for path in list(entry.segments) or [entry.path]:
+            try:
+                stat = path.stat()
+                pin[str(path.resolve())] = (stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                pin[str(path.resolve())] = None
+    return pin
+
+
+def verify_dataset_content_pin(
+    before: dict[str, tuple[int, int] | None],
+    after: dict[str, tuple[int, int] | None],
+    *,
+    symbol: str,
+    source: str,
+) -> None:
+    """Fail loudly when a dataset file changed while the engine ran."""
+    if before != after:
+        changed = sorted(
+            path
+            for path in set(before) | set(after)
+            if before.get(path) != after.get(path)
+        )
+        raise ManifestMismatchError(
+            f"OHLCV dataset content changed during the run for "
+            f"{symbol} under source {source!r}: {changed[:3]} "
+            f"(manifest declaration unchanged — an in-place rewrite "
+            "bypasses the manifest pin); re-sync the data and re-run"
         )
 
 
@@ -890,6 +964,21 @@ def run_job(
             "unpinned data"
         )
 
+    # Content fingerprint of the exact files the engine is about to read
+    # (base + intrabar datasets). The manifest pin covers the declaration
+    # only; an in-place rewrite that keeps rows/bounds/columns identical
+    # passes it, so the post-run re-verify below also compares this.
+    intrabar_tf = engine_contract.resolve_intrabar_timeframe(
+        timeframe, job.modeling_resolution
+    )
+    content_pin = _dataset_content_pin(
+        data_root,
+        symbol,
+        timeframe,
+        job.data.source,
+        intrabar_timeframe=intrabar_tf,
+    )
+
     # ``fills: bid_ask`` is a contract, not a hope: the spec declares buys
     # fill at ask and sells at bid, which is only true when the loaded frame
     # is two-sided. Probe the exact frame the engine will load (same store
@@ -954,6 +1043,18 @@ def run_job(
     # loudly (grid cells fall back to the unpinned legacy path) instead
     # of saving trades computed on partially rewritten data.
     verify_manifest_pin(data_root, job.data.source, job.data.manifest_sha)
+    verify_dataset_content_pin(
+        content_pin,
+        _dataset_content_pin(
+            data_root,
+            symbol,
+            timeframe,
+            job.data.source,
+            intrabar_timeframe=intrabar_tf,
+        ),
+        symbol=symbol,
+        source=job.data.source,
+    )
     # Snapshot the engine's own stats BEFORE the canonical merge below —
     # grid/matrix cell runners consume ``engine_stats`` so routed cells
     # report exactly what the legacy direct ``engine.run`` path returned.

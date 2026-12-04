@@ -621,6 +621,7 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
         data_root=data_dir,
     )
     backtest_result: BacktestResult | None = None
+    pin_fallback = False
     if spec is not None:
         # run_job writes its own artifact layout into a scratch dir; the
         # cell contract below re-persists the SAME BacktestResult at the
@@ -641,6 +642,7 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
                     "Grid cell %s/%s fell back to the legacy path: %s",
                     symbol, timeframe, exc,
                 )
+                pin_fallback = True
             else:
                 backtest_result = BacktestResult.load(job_result.result_path)
         if backtest_result is not None:
@@ -755,6 +757,11 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
     return {
         "grid_identity": identity["fingerprint"],
         **({"auto_downloaded_data": downloaded} if downloaded else {}),
+        # Marks the DEGRADED case only: a spec was built and its pin
+        # failed mid-run, so this cell ran unpinned. Cells that were
+        # never expressible carry no marker — they are legacy by design,
+        # not degraded.
+        **({"pin_fallback": True} if pin_fallback else {}),
     }
 
 

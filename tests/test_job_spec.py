@@ -342,6 +342,43 @@ def test_run_job_manifest_mismatch_before_engine(store, tmp_path):
     assert not out.exists()
 
 
+def test_run_job_detects_dataset_content_change_mid_run(
+    store, tmp_path, monkeypatch
+):
+    """The manifest pin hashes the DECLARATION only — an in-place rewrite
+    that keeps rows/bounds/columns identical passes it. ``run_job`` must
+    also fingerprint the dataset files it reads and refuse to persist
+    when they changed during ``engine.run``."""
+    data_root, sha = store
+    spec = _spec(sha)
+    entry = ohlcv_store.find_dataset(
+        data_root, "PARITY", "1h", data_source="testsrc"
+    )
+    assert entry is not None
+    paths = list(entry.segments) or [entry.path]
+
+    real_build = rjob.build_engine_run
+
+    def _build(*args, **kwargs):
+        engine, config = real_build(*args, **kwargs)
+        real_run = engine.run
+
+        def _run(cfg, strategy_path, **kw):
+            # A sibling refresh re-files the dataset in place: identical
+            # bytes, new mtime — the manifest hash cannot see it.
+            for path in paths:
+                path.write_bytes(path.read_bytes())
+            return real_run(cfg, strategy_path, **kw)
+
+        monkeypatch.setattr(engine, "run", _run)
+        return engine, config
+
+    monkeypatch.setattr(rjob, "build_engine_run", _build)
+
+    with pytest.raises(ManifestMismatchError, match="content"):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
+
+
 def test_run_job_missing_dataset_under_pinned_source(store, tmp_path):
     data_root, sha = store
     spec = _spec(sha, symbols=["NOTTHERE"])

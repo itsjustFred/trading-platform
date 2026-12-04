@@ -730,6 +730,10 @@ def test_grid_cell_falls_back_to_legacy_on_manifest_mismatch(
 
     assert engine.calls == 1
     assert cell["status"] == "no_trades"
+    # The degraded cell is marked so a grid summary can count how many
+    # cells ran unpinned — absent on pinned-routed and designed-legacy
+    # cells alike.
+    assert cell["pin_fallback"] is True
     # WARNING, not INFO: the cell record cannot tell a pinned artifact
     # from an unpinned one, so a degraded pin must be loud.
     assert any(
@@ -787,6 +791,7 @@ def test_matrix_cell_falls_back_to_legacy_on_manifest_mismatch(
     cell = result["results"]["JGRIDFB2"]["1h"]
     assert cell["status"] == "success"
     assert cell["total_trades"] == 0.0
+    assert cell["pin_fallback"] is True
     assert any(
         "fell back to the legacy path" in record.getMessage()
         and record.levelno == logging.WARNING
@@ -945,6 +950,7 @@ def test_backtest_grid_cell_falls_back_to_legacy_on_manifest_mismatch(
 
     assert len(calls) == 1
     assert record["status"] == "ok", record.get("error")
+    assert record["pin_fallback"] is True
     assert Path(record["output"]).is_file()
 
 
@@ -1027,6 +1033,39 @@ def test_venue_context_keys_cover_every_execution_context_read():
     assert read_keys == set(stats_module.VENUE_CONTEXT_KEYS) | {"symbols"}
     # And the strip set must not name keys stats.py never reads.
     assert stats_module.VENUE_CONTEXT_KEYS <= read_keys
+
+
+def test_venue_context_guard_covers_meta_data_fallback_reads():
+    """``_result_venue_context``/``book_asset_class`` also read venue
+    inputs off the TOP-LEVEL ``meta.data`` fallbacks (``source``,
+    ``data_dir``, ``asset_class``, ``timeframes``) — the strip only
+    touches ``execution_context``, so a routed artifact carrying a
+    top-level venue key the legacy artifact lacks would still switch
+    the annualisation convention. This guard pins the exact set of
+    ``meta_data.get`` keys those two functions read: a new venue
+    fallback added to stats.py fails here until it is dispositioned
+    (stripped, proven identical on both paths, or exempted)."""
+    import re
+
+    import runner.stats as stats_module
+
+    source = Path(stats_module.__file__).read_text()
+    venue_source = ""
+    for fn in ("_result_venue_context", "book_asset_class"):
+        match = re.search(
+            rf"\ndef {fn}\(.*?(?=\ndef |\Z)", source, re.DOTALL
+        )
+        assert match is not None, fn
+        venue_source += match.group(0)
+    meta_keys = set(re.findall(r'meta_data\.get\("(\w+)"\)', venue_source))
+    assert meta_keys == {
+        "asset_class",
+        "data_dir",
+        "execution_context",
+        "source",
+        "symbols",
+        "timeframes",
+    }
 
 
 def test_no_runner_reads_canonical_stats_off_a_job_result():
@@ -1120,6 +1159,9 @@ def test_routed_cell_strips_venue_inputs_from_execution_context(
     )
     record = bg.run_one_backtest_in_process(request)
     assert record["status"] == "ok", record.get("error")
+    # A cleanly pinned routed cell carries no degradation marker —
+    # ``pin_fallback`` means "pin attempted and failed".
+    assert "pin_fallback" not in record
 
     payload = json.loads(Path(record["output"]).read_text())
     execution_context = payload["meta"]["data"]["execution_context"]
@@ -1176,6 +1218,9 @@ def test_backtest_grid_cell_falls_back_for_non_native_engine(
 
     assert record["status"] == "failed"
     assert "fake engine marker" in record["error"]
+    # ``cell_job_spec`` returned None — the cell was never pin-eligible,
+    # so it is legacy by design and carries no degradation marker.
+    assert "pin_fallback" not in record
 
 
 # ─── Persisted artifact parity: legacy vs job path ────────────────────────────
