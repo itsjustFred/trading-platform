@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING
 
 from live_runner.broker_order_conflicts import enforce_broker_order_conflict_halts
 from live_runner.shutdown import (
+    CLEANUP_PHASE_COUNT,
     DEFAULT_CLEANUP_TIMEOUT_SECONDS,
     DEFAULT_DRAIN_TIMEOUT_SECONDS,
     WORKER_JOIN_TIMEOUT_SECONDS,
@@ -137,6 +138,44 @@ SHUTDOWN_PHASE_NAMES: frozenset[str] = frozenset(
 )
 
 
+def shutdown_phase_budgets(cleanup_timeout: float | None) -> dict[str, float]:
+    """The per-phase budget mapping :func:`shutdown_cleanup` spends.
+
+    Built at call time so a scaled :data:`SHUTDOWN_PHASE_BUDGETS` (tests,
+    embedders) is honoured. The table is validated here - phase names and
+    summed worst case - so :func:`validate_shutdown_budgets` refuses a
+    drifted table at ``run_daemon`` entry, before the lock and long before
+    the shutdown ``finally``: a ``ValueError`` raised inside that ``finally``
+    would mask an in-flight crash and skip the drain. The name check is
+    deliberately *not* derived from ``SHUTDOWN_PHASE_BUDGETS``: ``budgets``
+    is built from that table, so comparing it to itself would be
+    tautological - :data:`SHUTDOWN_PHASE_NAMES` is the second spelling the
+    literal ``budgets[...]`` lookups in ``shutdown_cleanup`` rely on, and
+    ``test_shutdown_phase_names_match_the_budget_table`` pins the two
+    spellings together.
+    """
+    budgets = (
+        dict(SHUTDOWN_PHASE_BUDGETS)
+        if cleanup_timeout is None
+        else {name: cleanup_timeout for name, _ in SHUTDOWN_PHASE_BUDGETS}
+    )
+    if set(budgets) != SHUTDOWN_PHASE_NAMES:
+        raise ValueError(
+            "shutdown phase budgets out of sync with shutdown_cleanup: "
+            f"{sorted(budgets)}"
+        )
+    worst_case = CLEANUP_PHASE_COUNT * DEFAULT_CLEANUP_TIMEOUT_SECONDS
+    total = sum(budgets.values())
+    if total > worst_case:
+        raise ValueError(
+            f"shutdown phase budgets sum to {total}s, over the documented "
+            f"worst case of {worst_case}s; a larger per-phase budget needs "
+            "``TimeoutStopSec``, the runbook and the budget contract raised "
+            "together, or systemd SIGKILLs the daemon before it reports"
+        )
+    return budgets
+
+
 def validate_shutdown_budgets(
     *,
     drain_timeout: float,
@@ -178,6 +217,12 @@ def validate_shutdown_budgets(
             f"budget (0 < worker_join_timeout <= {WORKER_JOIN_TIMEOUT_SECONDS}); "
             f"got {worker_join_timeout!r}"
         )
+    # The phase table is part of the same contract: refuse a drifted or
+    # over-budget table here, at entry - ``run_daemon`` and
+    # ``_run_daemon_locked`` both call this before their ``try``/``finally`` -
+    # so it can never raise from inside the shutdown ``finally`` and mask an
+    # in-flight crash or skip the drain.
+    shutdown_phase_budgets(cleanup_timeout)
 
 
 async def bounded_phase(
@@ -323,22 +368,11 @@ async def shutdown_cleanup(
     validate_shutdown_budgets(
         drain_timeout=drain_timeout, cleanup_timeout=cleanup_timeout
     )
-    # Built at call time, not import time: a test or embedder that scales the
-    # named budgets must see its values here.
-    budgets = (
-        dict(SHUTDOWN_PHASE_BUDGETS)
-        if cleanup_timeout is None
-        else {name: cleanup_timeout for name, _ in SHUTDOWN_PHASE_BUDGETS}
-    )
-    # The literal ``budgets[...]`` lookups below are the second spelling of the
-    # phase names in ``SHUTDOWN_PHASE_BUDGETS``: a rename on one side must fail
-    # here, before the drain, not as a ``KeyError`` halfway through the sequence.
-    # A real raise, not ``assert``: an ``-O`` run must not strip the guard.
-    if set(budgets) != SHUTDOWN_PHASE_NAMES:
-        raise ValueError(
-            f"shutdown phase budgets out of sync with shutdown_cleanup: "
-            f"{sorted(budgets)}"
-        )
+    # Built and validated at call time by ``shutdown_phase_budgets``: a test
+    # or embedder that scales the named budgets sees its values here, and a
+    # drifted table fails before the drain (``validate_shutdown_budgets``
+    # already ran the same check at entry for the daemon path).
+    budgets = shutdown_phase_budgets(cleanup_timeout)
     ok = True
     # 1. Let the broker work that is already in flight finish: an order
     #    submission a listener task owns, a trailing-stop amendment, a stopped
@@ -489,14 +523,17 @@ async def shutdown_cleanup(
     # ``queued``) is the count: the queue can also hold the close sentinel,
     # which is not a record.
     archive_stats = get_signal_archive().stats()
-    pending = archive_stats.get("pending", 0)
+    # ``pending`` is the load-bearing key: a stats mapping without it must
+    # fail loudly here, not read as zero and pass the loss check silently.
+    pending = archive_stats["pending"]
     closed_refused = archive_stats.get("closed_refused", 0)
+    dropped = archive_stats.get("dropped", 0)
     archive_data = {
         "phase": "close_archive",
         "pending": pending,
         "closed_refused": closed_refused,
+        "dropped": dropped,
         "written": archive_stats.get("written", 0),
-        "dropped": archive_stats.get("dropped", 0),
         "write_errors": archive_stats.get("write_errors", 0),
     }
     if pending:
@@ -505,14 +542,22 @@ async def shutdown_cleanup(
             "Shutdown is losing queued signal archive records",
             extra={"data": archive_data},
         )
-    elif closed_refused:
-        # Records refused because the archive was already closed are dropped
-        # by design, but they are still records the audit trail lost: loud,
-        # without failing a shutdown that otherwise completed.
-        logger.error(
-            "Signal archive refused records after it was closed during shutdown",
-            extra={"data": archive_data},
-        )
+    else:
+        # Records refused because the archive was already closed, or dropped
+        # while its queue was full, are lost by design - but they are still
+        # records the audit trail lost: loud, without failing a shutdown that
+        # otherwise completed (exit 1 is reserved for work that may still be
+        # in flight at the broker).
+        if closed_refused:
+            logger.error(
+                "Signal archive refused records after it was closed during shutdown",
+                extra={"data": archive_data},
+            )
+        if dropped:
+            logger.error(
+                "Signal archive dropped records while its queue was full",
+                extra={"data": archive_data},
+            )
     return ok
 
 

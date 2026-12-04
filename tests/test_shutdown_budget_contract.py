@@ -216,6 +216,10 @@ def test_the_runbook_states_the_budget_the_code_actually_has() -> None:
     assert float(alert_flush.group(1)) == SHUTDOWN_FLUSH_SECONDS, (
         "the documented alert flush must be the computed one"
     )
+    assert "RestartPreventExitStatus=5" in section, (
+        "the runbook must tell hand-written units to refuse restarting an "
+        "exit-5 configuration refusal, like the generated unit does"
+    )
 
 
 def test_the_exit_path_is_bounded_and_short() -> None:

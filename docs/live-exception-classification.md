@@ -143,7 +143,7 @@ These broad handlers landed on main while this classification was in review, and
 | `daemon_supervisor.py` | `enforce_broker_order_conflict_halts` call in `sync_services_loop` | loop-survival | ERROR alert logged, next tick retries |
 | `daemon.py` | startup failure in `_run_daemon_locked` (logs and re-raises) | money-decision | ERROR record for the alert sink, exception propagates |
 | `daemon.py` | crash handler in `_run_daemon_locked` (logs, captures, re-raises) | money-decision | ERROR record + Sentry capture, exception propagates |
-| `daemon.py` | signal-archive close in the `_run_daemon_locked` shutdown `finally` | loop-survival | WARNING logged during shutdown, nothing trades after |
+| `daemon.py` | signal-archive close in the `_run_daemon_locked` shutdown `finally` | loop-survival | close_archive phase budget; records still pending at cleanup end fail the run (exit 1), records refused after close or dropped on a full queue log ERROR |
 | `signal_archive.py` | archive enqueue/serialize/write/record, outcome sink | loop-survival | archive is observational; a dropped record trades nothing |
 
 ## `runner/` and `risk/` handlers

@@ -413,6 +413,37 @@ class TestPhaseBudgets:
             f"saw {[r.getMessage() for r in phase_log.records]}"
         )
 
+    def test_signal_archive_dropped_records_are_loud_not_fatal(
+        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Records dropped while the archive queue was full are lost by
+        design - but like post-close refusals they are still audit-trail
+        loss, so the shutdown says so at ERROR without failing a cleanup
+        that completed (exit 1 stays reserved for in-flight broker work)."""
+
+        class _DroppingArchive:
+            def close(self, timeout: float | None = None) -> None:
+                pass
+
+            def stats(self) -> dict[str, int]:
+                stats = _empty_archive_stats()
+                stats["dropped"] = 4
+                return stats
+
+        monkeypatch.setattr(
+            supervisor, "get_signal_archive", lambda: _DroppingArchive()
+        )
+
+        assert asyncio.run(_cleanup()) is True
+        assert any(
+            record.levelno >= logging.ERROR
+            and "dropped" in record.getMessage()
+            for record in phase_log.records
+        ), (
+            "no ERROR record for the dropped records; "
+            f"saw {[r.getMessage() for r in phase_log.records]}"
+        )
+
     @pytest.mark.timeout(30)
     def test_release_reactor_overrun_is_bounded_and_recorded(
         self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
@@ -481,6 +512,86 @@ class TestPhaseBudgets:
         assert ok is False
         _assert_bounded_and_named(phase_log, "stop_scheduler", started)
         assert adapter.disconnect_calls == 1, "later phases must still run"
+
+
+class TestBoundedPhaseAndCancel:
+    """Unit pins for ``bounded_phase`` and ``cancel_and_wait``: every outcome
+    a phase can end in must map to the right ``ok`` bit, and a task that
+    ignores its first cancel gets a second one."""
+
+    def test_bounded_phase_reports_a_cancelled_phase_as_failed(self) -> None:
+        """A phase cancelled from outside is not a clean phase: ``ok`` must
+        stay ``False`` so the daemon exits ``EXIT_CLEANUP_TIMEOUT``."""
+
+        async def _probe() -> bool:
+            inner = asyncio.ensure_future(asyncio.sleep(3600))
+            phase = asyncio.ensure_future(
+                supervisor.bounded_phase(inner, timeout=30.0, phase="probe")
+            )
+            await asyncio.sleep(0)
+            inner.cancel()
+            return await phase
+
+        assert asyncio.run(_probe()) is False
+
+    def test_bounded_phase_reports_an_internal_timeout_as_failed(self) -> None:
+        """``cancel_and_wait`` and the bounded reactor release report their own
+        deadline as ``TimeoutError``: that is a timed-out phase, not a crash -
+        and not a success."""
+
+        async def _probe() -> bool:
+            async def _inner() -> None:
+                raise TimeoutError("inner deadline")
+
+            return await supervisor.bounded_phase(
+                _inner(), timeout=30.0, phase="probe"
+            )
+
+        assert asyncio.run(_probe()) is False
+
+    def test_cancel_and_wait_raises_a_tasks_shutdown_error(self) -> None:
+        """A loop or listener that ends in an error while it is being
+        cancelled did not stop cleanly: the phase must not report success."""
+
+        async def _crash_on_cancel() -> None:
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                raise RuntimeError("crashed while cancelling") from None
+
+        async def _probe() -> None:
+            task = asyncio.ensure_future(_crash_on_cancel())
+            await asyncio.sleep(0)  # let the task reach its sleep first
+            with pytest.raises(RuntimeError, match="crashed while cancelling"):
+                await supervisor.cancel_and_wait([task], timeout=5.0)
+
+        asyncio.run(_probe())
+
+    def test_a_task_that_ignores_its_first_cancel_gets_a_second(self) -> None:
+        """The phase is over at its deadline: a task still running gets a
+        second cancel before ``TimeoutError`` is raised, so nothing keeps
+        running unobserved after the budget."""
+        ignored = False
+
+        async def _stubborn() -> None:
+            nonlocal ignored
+            while True:
+                try:
+                    await asyncio.sleep(3600)
+                except asyncio.CancelledError:
+                    if ignored:
+                        raise
+                    ignored = True
+
+        async def _probe() -> asyncio.Task[None]:
+            task = asyncio.ensure_future(_stubborn())
+            await asyncio.sleep(0)  # let the task reach its sleep first
+            with pytest.raises(TimeoutError):
+                await supervisor.cancel_and_wait([task], timeout=0.05)
+            return task
+
+        task = asyncio.run(_probe())
+        assert task.cancelling() >= 2
 
 
 class TestShutdownGuards:
@@ -574,6 +685,23 @@ class TestShutdownGuards:
         assert set(dict(supervisor.SHUTDOWN_PHASE_BUDGETS)) == set(
             supervisor.SHUTDOWN_PHASE_NAMES
         )
+
+    def test_phase_budgets_over_the_documented_worst_case_are_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Raising one phase's budget past the summed worst case would let
+        systemd SIGKILL the daemon before it reports - the runtime refuses
+        the drift the budget-contract test also pins."""
+        inflated = tuple(
+            (name, DEFAULT_CLEANUP_TIMEOUT_SECONDS * 30)
+            for name, _ in supervisor.SHUTDOWN_PHASE_BUDGETS
+        )
+        monkeypatch.setattr(supervisor, "SHUTDOWN_PHASE_BUDGETS", inflated)
+
+        with pytest.raises(ValueError, match="worst case"):
+            supervisor.validate_shutdown_budgets(
+                drain_timeout=DRAIN_BUDGET, cleanup_timeout=None
+            )
 
 
 class TestSuperviseLoopTasks:
@@ -828,6 +956,17 @@ class TestLockPath:
         assert "no SQLite file path" in str(excinfo.value)
         assert "in-memory" not in str(excinfo.value)
 
+    def test_a_non_localhost_file_uri_authority_is_refused(self) -> None:
+        """``file://evil.example.com/db.db?uri=true`` names no local file:
+        SQLite itself refuses non-localhost authorities, so the resolver must
+        not invent ``/db.db`` for the lock to sit beside."""
+        from shared.database import DatabaseFileUnresolvableError, database_file_for_url
+
+        with pytest.raises(DatabaseFileUnresolvableError):
+            database_file_for_url(
+                "sqlite:///file://evil.example.com/db.db?uri=true"
+            )
+
     def test_database_lock_path_resolves_a_symlinked_database(
         self, tmp_path: Path
     ) -> None:
@@ -898,6 +1037,23 @@ class TestRunDaemonRefusal:
                     worker_join_timeout_seconds=WORKER_JOIN_TIMEOUT_SECONDS + 1
                 )
             )
+
+    def test_a_drifted_phase_budget_table_refuses_before_the_lock(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The phase table is validated at entry like the numeric budgets: a
+        drifted ``SHUTDOWN_PHASE_BUDGETS`` must fail before the lock, never
+        from inside the shutdown ``finally`` where it could mask a crash and
+        skip the drain."""
+        import live_runner.daemon as daemon
+
+        inflated = tuple(
+            (name, DEFAULT_CLEANUP_TIMEOUT_SECONDS * 30)
+            for name, _ in supervisor.SHUTDOWN_PHASE_BUDGETS
+        )
+        monkeypatch.setattr(supervisor, "SHUTDOWN_PHASE_BUDGETS", inflated)
+        with pytest.raises(ValueError, match="worst case"):
+            asyncio.run(daemon.run_daemon())
 
     def test_run_daemon_locked_validates_budgets_before_starting(self) -> None:
         """``_run_daemon_locked`` repeats the budget validation for callers

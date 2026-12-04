@@ -564,6 +564,40 @@ def test_check_daemon_reports_lock_and_scan(tmp_path: Path) -> None:
     assert isinstance(check.processes, tuple)
 
 
+def test_verify_backup_rejects_a_failed_quick_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A backup whose ``PRAGMA quick_check`` is not ``ok`` must be refused:
+    restoring it could corrupt the live database."""
+    backup = tmp_path / "corrupt.db"
+    backup.touch()
+
+    class _Result:
+        def __init__(self, value: object) -> None:
+            self._value = value
+
+        def fetchone(self):
+            return (self._value,)
+
+        def fetchall(self):
+            return []
+
+    class _Conn:
+        def execute(self, sql: str, *args: object) -> _Result:
+            if "quick_check" in sql:
+                return _Result("corrupt")
+            if "page_count" in sql:
+                return _Result(1)
+            return _Result(None)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(db_backup, "_connect_read", lambda path: _Conn())
+    with pytest.raises(db_backup.BackupVerificationError, match="quick_check"):
+        db_backup.verify_backup(backup)
+
+
 def test_check_daemon_reports_a_held_single_instance_lock(db_path: Path) -> None:
     """``check_daemon`` must surface a held lock through the real probe: it is
     the restore guard's only database-scoped daemon signal (#313)."""

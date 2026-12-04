@@ -260,6 +260,15 @@ def database_file_for_url(url: str) -> Path:
     (``sqlite://``, ``:memory:``, a ``mode=memory`` URI) or is not SQLite at
     all: there is no file to act on, and guessing one would be a lock that
     excludes nobody.
+
+    The parser edge cases this mirrors - ``file:`` URI authority rules,
+    ``uri=true`` gating, ``#`` and ``%XX`` handling - are pinned by
+    ``TestEngineParity`` in ``tests/live_runner/test_daemon_supervisor.py``,
+    which creates real engines and the files they open. A SQLAlchemy or
+    driver upgrade that changes what the engine receives must update both
+    sides together: if this resolver and the driver disagree, the
+    single-instance lock sits beside a file the daemon is not trading - a
+    lock that excludes nobody.
     """
     url = url.strip()
     if not _is_sqlite_url(url):
