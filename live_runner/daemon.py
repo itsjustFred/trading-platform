@@ -40,6 +40,7 @@ if __name__ == "__main__":
 
 from live_runner.account_order_lock import (
     AccountOrderLockTimeoutError,
+    account_lock_held_by_current_task,
     account_order_lock,
     account_order_placement,
 )
@@ -2363,10 +2364,11 @@ async def _deployment_open_positions_count(
     # The precondition the prose above states, made executable: this call rewrites
     # the adapter's position maps, so it belongs inside the account's
     # order-placement section. It cannot take the lock itself (both production
-    # callers already hold it, and the lock is non-reentrant), so an unlocked
-    # caller is refused loudly here instead of silently racing a sibling
-    # submission's exit resolver against a half-rewritten map.
-    if not account_order_lock(deployment.account_id).locked():
+    # callers already hold it, and the lock is non-reentrant), so it checks owner
+    # identity - not merely ``asyncio.Lock.locked()``, which a sibling's section
+    # satisfies - and an unlocked caller is refused loudly here instead of
+    # silently racing that sibling's exit resolver against a half-rewritten map.
+    if not account_lock_held_by_current_task(deployment.account_id):
         raise DeploymentAttributionError(
             f"Position attribution for deployment '{deployment.id}' on account "
             f"'{deployment.account_id}' ran without the account "

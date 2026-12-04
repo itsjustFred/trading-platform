@@ -489,6 +489,49 @@ def test_attribution_without_the_order_placement_lock_is_refused(
     assert adapter.lock_held == []
 
 
+def test_attribution_refuses_while_a_sibling_holds_the_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The guard is owner-aware, not merely ``locked()``.
+
+    A caller that forgot the account's order-placement section while a
+    sibling's is running would satisfy a ``Lock.locked()`` check and read the
+    adapter's position maps outside the serialised section. Holding the lock is
+    not enough: THIS task has to hold it."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=2)
+    adapter = _LockProbeAdapter(
+        positions=_positions(1.0),
+        account_type_value="hedged",
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(100,), unresolved=()
+        ),
+    )
+    _siblings(monkeypatch, [deployment, _other_deployment()])
+    _entry_ids(monkeypatch, ["entry-signal-1"])
+
+    async def _run_beside_a_sibling_section() -> None:
+        async def _hold() -> None:
+            async with account_order_placement(ACCOUNT):
+                await asyncio.sleep(0.05)
+
+        holder = asyncio.create_task(_hold())
+        # Let the sibling's section acquire the lock first.
+        await asyncio.sleep(0.01)
+        assert account_order_lock(ACCOUNT).locked()
+        # The lock-free caller, exactly the shape a new call site would have.
+        with pytest.raises(
+            daemon.DeploymentAttributionError, match="without the account"
+        ):
+            await daemon.prepare_order_with_risk(
+                adapter, deployment, _signal(deployment)
+            )
+        await holder
+
+    asyncio.run(_run_beside_a_sibling_section())
+
+    assert adapter.lock_held == []
+
+
 def test_omitted_deployment_count_cannot_guess_the_cap() -> None:
     """A caller that measured the account but not this deployment's share.
 
