@@ -309,14 +309,24 @@ class EntryGate:
         # ``daemon._deployment_open_positions_count`` for the attribution
         # rules and for the order-placement lock its ``resolve_owned_positions``
         # call requires (this step runs inside the lock the leased submission
-        # path holds); it fails closed like the unreadable-quantity case above.
+        # path holds). Bounded like the other broker read above: attribution
+        # costs one broker round-trip per open position, so a large book must
+        # not stretch the account's order-placement section - it would refuse
+        # this account's exits, not just its entries. A timeout fails closed
+        # through the same DeploymentAttributionError path as an unreadable
+        # read rather than sizing on a guess. It fails closed like the
+        # unreadable-quantity case above either way.
         try:
-            self._deployment_positions_count, self._deployment_positions_basis = (
-                await daemon._deployment_open_positions_count(
+            (
+                self._deployment_positions_count,
+                self._deployment_positions_basis,
+            ) = await asyncio.wait_for(
+                daemon._deployment_open_positions_count(
                     self.adapter,
                     self.deployment,
                     account_positions_count=self._open_positions_count,
-                )
+                ),
+                timeout=daemon.PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS,
             )
         except daemon.DeploymentAttributionError as exc:
             daemon.logger.error(

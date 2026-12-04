@@ -375,6 +375,37 @@ def test_sibling_positions_do_not_consume_the_deployment_budget(
     assert qty > 0
 
 
+def test_unresolved_position_leaves_the_account_cap_the_real_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The documented consequence of the unresolved rule, pinned explicitly.
+
+    A position the adapter cannot classify as owned-or-foreign understates this
+    deployment's cap by exactly itself, so the account cap - which counts every
+    open position - is the bound that still holds. On the same book the entry
+    goes out while the deployment cap is loose and is refused once the account
+    cap is full."""
+    shared_book = dict(owned=(), foreign=(101,), unresolved=(
+        "position-id:102:no-opening-order",
+    ))
+
+    open_deployment = _deployment(max_positions=10, max_deployment_positions=1)
+    _, qty = _prepare(
+        _shared_hedged(monkeypatch, open_deployment, **shared_book), open_deployment
+    )
+    assert qty > 0
+
+    full_account = _deployment(max_positions=3, max_deployment_positions=1)
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _prepare(
+            _shared_hedged(monkeypatch, full_account, **shared_book), full_account
+        )
+
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count == 3
+    assert excinfo.value.limit == 3
+
+
 def test_unresolved_attribution_is_logged_not_silently_dropped(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,

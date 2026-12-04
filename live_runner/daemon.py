@@ -2426,6 +2426,16 @@ async def prepare_order_with_risk(
     Raises :class:`UnreadableBrokerPositionQtyError` (after an operator alert)
     when a broker position row states no readable quantity (#263): the entry
     is refused rather than sized as if the account were flat.
+
+    Locking: on a shared proven-hedged book this reads and rewrites the
+    adapter's position maps (``resolve_owned_positions``), so the caller must
+    hold the account's order-placement lock (``account_order_placement``)
+    around the whole read-through-submit section - exactly as the scoped
+    STOPPED sweep does. Both production callers
+    (``_prepare_claim_and_submit_signal_locked`` and ``submit_order_with_risk``)
+    already hold it; a new caller must too, and
+    ``_deployment_open_positions_count`` deliberately does not take it, because
+    the lock is a plain non-reentrant ``asyncio.Lock`` the callers already hold.
     """
     # Runtime init (``initialize_runtime``: Sentry + ``ensure_log_dir``)
     # deliberately stays OFF this path - a logging failure here could refuse

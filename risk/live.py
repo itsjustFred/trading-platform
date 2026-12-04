@@ -224,4 +224,10 @@ def deployment_position_limits(
             minimum=1,
         )
     )
-    return DeploymentPositionLimits(account=account, deployment=deployment)
+    # A deployment cap at or above the account cap resolves to the account
+    # cap, which is what the docstring promises and what every existing
+    # deployment (which never sets the key) gets. Clamping here rather than
+    # leaving the raw value in place makes the "can never bind first"
+    # invariant true by construction for every reader, instead of resting on
+    # the caller checking the account cap first.
+    return DeploymentPositionLimits(account=account, deployment=min(deployment, account))
