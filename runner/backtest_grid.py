@@ -635,7 +635,8 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
             # broker-calendar caches) where the legacy artifact used the
             # symbol-shape heuristics. A routed cell must persist exactly what
             # the legacy path produced, so the venue-context inputs are dropped
-            # before stats are recomputed — the provenance keys themselves stay.
+            # before the shared ``merge_canonical_stats`` call at the end of
+            # this function — the provenance keys themselves stay.
             meta_data = (
                 backtest_result.meta.data
                 if isinstance(backtest_result.meta.data, dict)

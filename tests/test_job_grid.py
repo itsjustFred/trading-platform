@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -413,6 +414,94 @@ def test_run_strategy_grid_keeps_legacy_path_for_other_engines(
 
     assert engine.calls == 1
     assert result["status"] == "error"
+
+
+def test_grid_cell_falls_back_to_legacy_on_manifest_mismatch(monkeypatch):
+    """``grid_tester._run_grid_cell`` must apply the same
+    ``ManifestMismatchError`` fallback as ``backtest_grid``: a manifest
+    rewrite between pin and verify falls through to the legacy engine
+    path instead of becoming a cell error."""
+    import runner.grid_tester as grid_tester_module
+
+    _write_data_dir_store("JGRIDFB")
+
+    def _boom(spec, **kwargs):
+        raise rjob.ManifestMismatchError("manifest changed mid-run")
+
+    monkeypatch.setattr(grid_tester_module, "run_cell_job", _boom)
+
+    class FakeEngine:
+        name = "native"
+
+        def __init__(self):
+            self.calls = 0
+
+        def run(self, config, strategy_path, progress_callback=None):
+            self.calls += 1
+            return SimpleNamespace(stats={"total_trades": 0}, trades=[])
+
+    engine = FakeEngine()
+    strategy_path = str(rjob.resolve_strategy_path("example_sma"))
+    cell = grid_tester_module._run_grid_cell(
+        engine,
+        strategy_path,
+        strategy_slug="example_sma",
+        symbol="JGRIDFB",
+        timeframe="1h",
+        start="2024-01-01",
+        end="2024-03-31",
+        capital=100_000.0,
+        risk_per_trade_pct=0.01,
+    )
+
+    assert engine.calls == 1
+    assert cell["status"] == "no_trades"
+
+
+def test_matrix_cell_falls_back_to_legacy_on_manifest_mismatch(
+    monkeypatch, tmp_path
+):
+    """``backtest_matrix.run_strategy_grid`` applies the same
+    ``ManifestMismatchError`` fallback: the cell runs the legacy engine
+    path instead of recording a cell error."""
+    import runner.backtest_matrix as matrix_module
+
+    _write_data_dir_store("JGRIDFB2")
+
+    def _boom(spec, **kwargs):
+        raise rjob.ManifestMismatchError("manifest changed mid-run")
+
+    class FakeEngine:
+        name = "native"
+
+        def __init__(self):
+            self.calls = 0
+
+        def run(self, config, strategy_path, progress_callback=None):
+            self.calls += 1
+            return SimpleNamespace(stats={"total_trades": 0}, trades=[])
+
+    engine = FakeEngine()
+    monkeypatch.setattr(matrix_module, "run_cell_job", _boom)
+    monkeypatch.setattr(matrix_module, "get_engine", lambda name: engine)
+    monkeypatch.setattr(
+        matrix_module, "GRID_RESULTS_DIR", tmp_path / "grid_results"
+    )
+    monkeypatch.setattr(matrix_module, "save_grid_result", lambda **kw: None)
+
+    result = matrix_module.run_strategy_grid(
+        strategy_slug="example_sma",
+        symbols=["JGRIDFB2"],
+        timeframes=["1h"],
+        start="2024-01-01",
+        end="2024-03-31",
+        engine_name="native",
+    )
+
+    assert engine.calls == 1
+    cell = result["results"]["JGRIDFB2"]["1h"]
+    assert cell["status"] == "success"
+    assert cell["total_trades"] == 0.0
 
 
 # ─── backtest_grid in-process cell routing ────────────────────────────────────

@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from runner.approval_gate import require_generated_strategy_approval
 from runner.cli import get_engine
+from runner.job import ManifestMismatchError
 from runner.job_grid import cell_job_spec, run_cell_job
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared.constants import DATA_DIR
@@ -70,8 +71,16 @@ def _run_grid_cell(
             capital=capital,
             risk_per_trade_pct=risk_per_trade_pct,
         )
+        job_result = None
         if spec is not None:
-            job_result = run_cell_job(spec)
+            try:
+                job_result = run_cell_job(spec)
+            except ManifestMismatchError:
+                # A concurrent data refresh rewrote the manifest between
+                # the spec pin and run_job's re-verify — same fallback as
+                # ``backtest_grid``: the unpinned legacy path below.
+                job_result = None
+        if job_result is not None:
             # ``engine_stats`` is the engine's own stats dict — identical to
             # what the legacy ``engine.run`` path below returns. The job
             # path's canonical merge must not leak extra metrics into cell

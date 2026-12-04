@@ -42,6 +42,7 @@ from runner.backtest_grid import (
     run_backtest_grid,
 )
 from runner.engines.base import resolve_legacy_max_position_kwarg
+from runner.job import ManifestMismatchError
 from runner.job_grid import cell_job_spec, run_cell_job
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import assert_slippage_supported
@@ -119,8 +120,17 @@ def run_strategy_grid(
                     capital=capital,
                     risk_per_trade_pct=risk_per_trade_pct,
                 )
+                job_result = None
                 if spec is not None:
-                    job_result = run_cell_job(spec)
+                    try:
+                        job_result = run_cell_job(spec)
+                    except ManifestMismatchError:
+                        # A concurrent data refresh rewrote the manifest
+                        # between the spec pin and run_job's re-verify —
+                        # same fallback as ``backtest_grid``: the unpinned
+                        # legacy path below.
+                        job_result = None
+                if job_result is not None:
                     # ``engine_stats`` mirrors ``result.stats`` on the
                     # legacy path below — the canonical merge must not add
                     # metrics to routed cells that inexpressible cells
