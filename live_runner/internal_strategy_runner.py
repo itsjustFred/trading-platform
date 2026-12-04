@@ -2636,8 +2636,30 @@ class InternalStrategyRunner:
                 ):
                     paused_adapter = adapters.get(str(deployment.account_id))
                     if paused_adapter is not None:
-                        await self._sweep_paused_pending_entries(
+                        if await self._sweep_paused_pending_entries(
                             paused_adapter, deployment, reason="paused"
+                        ):
+                            self._report_once(
+                                str(deployment.id),
+                                "unmanaged_pending_sweep",
+                                "Internal deployment is paused; its resting "
+                                "pending entries were cancelled because "
+                                "nothing manages them",
+                                deployment_id=str(deployment.id),
+                            )
+                    else:
+                        # No adapter can serve the sweep, but a GTC pending
+                        # placed before the pause may still rest at the
+                        # broker — name the gap once instead of skipping
+                        # silently (#562 pre-mortem).
+                        self._report_once(
+                            str(deployment.id),
+                            "paused_pending_no_adapter",
+                            "Internal deployment is paused but its account "
+                            "has no connected adapter; resting pending "
+                            "entries cannot be cancelled and may fill "
+                            "unmanaged",
+                            deployment_id=str(deployment.id),
                         )
                 continue
             if not _internal_runner_opted_in(deployment):

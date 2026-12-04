@@ -5164,6 +5164,75 @@ def test_unmanaged_sweep_warns_per_cancelled_pending(
     assert data["broker_order_id"] == "old-bo"
 
 
+def test_paused_pending_sweep_reports_when_no_adapter_can_serve(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 pre-mortem (severe): a PAUSED deployment whose account has no
+    connected adapter cannot run the pending sweep at all — a GTC pending it
+    placed earlier may still rest at the broker and fill unmanaged. The gap
+    must be named once, not skipped silently."""
+    import logging
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment(status="PAUSED")
+    _persist_resting_pending(database, str(deployment.id), action="buy")
+    path = _strategy_file(tmp_path, META)
+    _sent, _submit = _collect()
+    runner = _runner(_submit, path=path, module=_module_with(_pending_entry_strategy))
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            runner.run_once(
+                [deployment], {}, now=BASE + timedelta(seconds=70)
+            )
+        )
+
+    reports = [
+        r
+        for r in caplog.records
+        if "no connected adapter" in r.getMessage()
+        and (getattr(r, "data", None) or {}).get("deployment_id")
+        == str(deployment.id)
+    ]
+    assert len(reports) == 1, (
+        f"paused deployment with no adapter produced no gap report: "
+        f"{[(r.levelname, r.getMessage()) for r in caplog.records]}"
+    )
+
+
+def test_paused_pending_sweep_reports_the_retirement_once(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 pre-mortem (minor): the PAUSED branch discarded the sweep's
+    return, so a deployment whose pendings were retired got only the
+    per-cancel WARNINGs and none of the deployment-scoped retirement report
+    the other unmanaged branches emit."""
+    import logging
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment(status="PAUSED")
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    with caplog.at_level(logging.ERROR):
+        _run_with_db(
+            tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+        )
+
+    assert adapter.cancelled == [{old_id, "old-bo"}]
+    reports = [
+        r
+        for r in caplog.records
+        if "resting pending entries were cancelled" in r.getMessage()
+        and (getattr(r, "data", None) or {}).get("deployment_id")
+        == str(deployment.id)
+    ]
+    assert len(reports) == 1, (
+        f"paused sweep retired a pending with no retirement report: "
+        f"{[(r.levelname, r.getMessage()) for r in caplog.records]}"
+    )
+
+
 @pytest.mark.parametrize("old_action", ["buy", "sell"])
 def test_outstanding_expiry_cancel_stays_counted_and_refuses(
     isolated_db, tmp_path, old_action
