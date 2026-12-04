@@ -383,6 +383,32 @@ def test_deployment_cap_below_owned_count_refuses(
     assert excinfo.value.count == 2
 
 
+def test_zero_quantity_position_never_inflates_the_deployment_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both caps are measured on the account cap's own rule.
+
+    ``resolve_owned_positions`` classifies every OPEN row while
+    ``_count_open_broker_positions`` skips a row that states no usable
+    quantity, so the attributed count can come out higher. The "attributed <=
+    account" invariant is enforced here, not just asserted in a comment: a
+    closed-but-still-OPEN row cannot consume deployment budget the account
+    count does not give it."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=1)
+    adapter = _shared_hedged(monkeypatch, deployment, owned=(100, 101))
+    adapter.positions = [
+        {"symbol": "SYM0", "qty": 0.0, "position_id": 100},
+        {"symbol": "SYM1", "qty": 1.0, "position_id": 101},
+    ]
+
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _prepare(adapter, deployment)
+
+    assert excinfo.value.scope == "deployment"
+    assert excinfo.value.count == 1
+    assert excinfo.value.limit == 1
+
+
 # ── attribution that cannot be read refuses the entry ────────────────────────
 
 
@@ -497,3 +523,30 @@ def test_deployment_cap_defaults_to_the_account_cap() -> None:
     account_cap, deployment_cap = deployment_position_limits({})
     assert account_cap == RiskConfig().max_positions
     assert deployment_cap == RiskConfig().max_positions
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {},
+        {"max_positions": 7},
+        {"max_positions": 7, "max_deployment_positions": 3},
+        {"max_positions": "9"},
+        {"max_risk_per_trade": 0.02},
+    ],
+)
+def test_account_cap_matches_the_risk_config_it_backstops(
+    settings: dict[str, Any],
+) -> None:
+    """The account cap this resolver reads is the one the risk engine reads.
+
+    ``RiskConfig.from_settings`` is the documented single place live risk
+    settings resolve, so an alias, clamp or env override added there must not
+    leave the cap check on a different value - that drift would silently relax
+    the account cap while the engine backstop still enforced the configured one.
+    """
+    from risk.config import RiskConfig
+    from risk.live import deployment_position_limits
+
+    account, _deployment_cap = deployment_position_limits(settings)
+    assert account == RiskConfig.from_settings(settings).max_positions

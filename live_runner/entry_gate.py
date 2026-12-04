@@ -307,7 +307,9 @@ class EntryGate:
         # #422: the per-deployment share of the open book, for
         # ``max_deployment_positions`` - see
         # ``daemon._deployment_open_positions_count`` for the attribution
-        # rules; it fails closed like the unreadable-quantity case above.
+        # rules and for the order-placement lock its ``resolve_owned_positions``
+        # call requires (this step runs inside the lock the leased submission
+        # path holds); it fails closed like the unreadable-quantity case above.
         try:
             self._deployment_positions_count = (
                 await daemon._deployment_open_positions_count(

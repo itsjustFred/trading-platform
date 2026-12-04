@@ -2250,6 +2250,17 @@ async def _deployment_open_positions_count(
       no capability or a failed read - raises
       :class:`DeploymentAttributionError`: the entry is refused rather than
       sized on a guess.
+
+    ``resolve_owned_positions`` reads and rewrites the adapter's position maps,
+    so the adapter contract requires the caller to hold the account's
+    order-placement lock for the whole call - exactly like the scoped STOPPED
+    sweep, which takes the lock around its resolve+close. This function
+    deliberately does NOT take it: ``account_order_lock`` is a plain
+    non-reentrant ``asyncio.Lock`` per account, and both production callers
+    (``_prepare_claim_and_submit_signal_locked`` and ``submit_order_with_risk``,
+    via ``prepare_order_with_risk``) already hold it, so acquiring here would
+    deadlock until the bounded wait expires. A new call site must hold the
+    lock instead.
     """
     if account_positions_count is None:
         return None
@@ -2291,7 +2302,13 @@ async def _deployment_open_positions_count(
             f"'{deployment.id}' on hedged account '{deployment.account_id}': "
             f"{exc!r}; the per-deployment position cap cannot be measured."
         ) from exc
-    return len(resolution.owned_position_ids)
+    # The account count is the bounded set: ``_count_open_broker_positions``
+    # skips a row that states no usable quantity, while
+    # ``resolve_owned_positions`` classifies every OPEN row, so the attributed
+    # count can come out higher. Enforcing the documented "attributed <=
+    # account" invariant here rather than only asserting it in a comment keeps
+    # both caps measured on the account cap's own rule.
+    return min(len(resolution.owned_position_ids), account_positions_count)
 
 
 async def _resolve_account_balance(
