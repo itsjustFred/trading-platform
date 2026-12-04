@@ -2330,6 +2330,96 @@ class _HedgedWithoutResolverAdapter(FakeAdapter):
         return "hedged"
 
 
+@pytest.mark.parametrize(
+    "account_type,alert",
+    [
+        ("spread_betting", None),
+        ("hedging_typo", "broker_reconciliation_account_type_unknown"),
+    ],
+)
+def test_unknown_account_type_is_logged_and_skips(
+    isolated_db, tmp_path, caplog, account_type, alert
+) -> None:
+    """A type this build does not know means the hedged/netted contract
+    drifted: the pass stops running and says so with the observed value, while
+    the documented netted/spread_betting scope stays silent."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        account_type=account_type,
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    with caplog.at_level("WARNING"):
+        report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    assert report.position_findings == ()
+    assert report.ok is True
+    fired = [
+        record
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert")
+        == "broker_reconciliation_account_type_unknown"
+    ]
+    if alert is None:
+        assert fired == []
+    else:
+        assert len(fired) == 1
+        assert fired[0].data["account_type"] == account_type
+
+
+def test_a_hung_resolver_read_never_makes_the_net_pass_unreadable(
+    isolated_db, tmp_path
+) -> None:
+    """The report-only phase holds its in-flight reads in their own set, so a
+    hung opener-resolver order-list read cannot make the NET pass unreadable
+    and count a streak that halts entries on a book that reconciled clean. It
+    still fails closed: every lot that needed the resolver stays unverified."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    async def run_with_an_in_flight_resolver_read():
+        still_running: set[asyncio.Task] = {
+            asyncio.ensure_future(asyncio.Event().wait())
+        }
+        manager._position_pending_reads[ACCOUNT_ID] = still_running
+        try:
+            return await manager.reconcile_once([deployment], {ACCOUNT_ID: adapter})
+        finally:
+            for task in still_running:
+                task.cancel()
+
+    reports = asyncio.run(run_with_an_in_flight_resolver_read())
+    report = reports[ACCOUNT_ID]
+
+    assert report.unreadable is False
+    assert report.findings == ()
+    assert report.consecutive_mismatches == 0
+    assert {f.kind for f in report.position_findings} == {
+        "position_attribution_unreadable",
+        "position_without_ledger_lot",
+    }
+
+
 def test_hedged_adapter_without_the_resolver_stays_per_symbol_only(
     isolated_db, tmp_path
 ) -> None:
@@ -2675,6 +2765,30 @@ def test_per_position_defensive_branches_fail_closed(isolated_db, tmp_path, monk
     assert non_finite[0].detail["lot_qty"] is None
     assert non_finite[0].detail["ledger_qty"] is None
     json.dumps([f.to_dict() for f in findings])
+
+    # A position row whose adapter renamed its quantity key reads as an
+    # unparseable qty: loud findings on the first pass, never a silent
+    # mis-attribution.
+    monkeypatch.setattr(
+        broker_reconciliation,
+        "list_live_account_open_position_lots",
+        lambda account_id: [
+            {
+                "deployment_id": DEPLOYMENT_ID,
+                "symbol": "AAPL",
+                "signal_id": signal_id,
+                "action": "buy",
+                "qty": 10.0,
+            }
+        ],
+    )
+    renamed = BrokerStateSnapshot(
+        positions=({"symbol": "AAPL", "volume": 10.0, "position_id": 101},)
+    )
+    findings = asyncio.run(per_position(hedged, renamed))
+    mismatch = [f for f in findings if f.kind == "position_lot_qty_mismatch"]
+    assert len(mismatch) == 1
+    assert mismatch[0].detail["broker_qty"] is None
 
     # A ledger read failure is an unreadable attribution, not a skipped pass.
     def boom(account_id: str):

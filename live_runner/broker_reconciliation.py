@@ -84,6 +84,15 @@ RECONCILIATION_REPORT_FILENAME = "broker_reconciliation_report.json"
 #: constants so a typo cannot split one logical value across findings.
 RESOLVED_VIA_PERSISTED = "persisted"
 RESOLVED_VIA_RESOLVER = "resolver"
+#: The account type that runs the per-position pass, mirroring the values
+#: ``BaseLiveAdapter.account_type`` documents (cTrader reports
+#: hedged/netted/spread_betting). A named constant so an adapter reporting a
+#: further variant shows up as an unknown type rather than as a string typo.
+HEDGED_ACCOUNT_TYPE = "hedged"
+#: Account types this build knows are NOT hedging: the per-position pass is
+#: per-symbol only on those by design, so they stay silent. Anything else an
+#: adapter reports is a contract drift the operator should see.
+KNOWN_NON_HEDGED_ACCOUNT_TYPES = frozenset({"netted", "spread_betting"})
 #: Upper bound on one broker read (positions, working orders, protective
 #: stops). A hung call must surface as an unreadable pass, not stall the loop
 #: forever with a stale report and no alert.
@@ -958,6 +967,14 @@ class BrokerReconciliationManager:
         # non-empty set means a worker thread is still alive: the next pass
         # for that account is unreadable instead of stacking more threads.
         self._pending_reads: dict[str, set[asyncio.Task[Any]]] = {}
+        # The report-only per-position phase's in-flight reads, kept apart from
+        # ``_pending_reads`` on purpose: a hung order-list read there must not
+        # make the NET pass unreadable and count a streak that halts entries
+        # on a book that reconciled clean. It keeps the same anti-stacking job
+        # (a still-running resolver read skips the rest of that phase and
+        # fails closed per lot) and is pruned with the other per-account
+        # state.
+        self._position_pending_reads: dict[str, set[asyncio.Task[Any]]] = {}
 
     @property
     def report_path(self) -> Path:
@@ -1170,7 +1187,29 @@ class BrokerReconciliationManager:
                     }
                 },
             )
-        if account_type != "hedged":
+        if account_type != HEDGED_ACCOUNT_TYPE:
+            if (
+                account_type is not None
+                and account_type not in KNOWN_NON_HEDGED_ACCOUNT_TYPES
+            ):
+                # netted/spread_betting are documented scope (per-symbol
+                # only). A type this build does not know means the contract
+                # drifted - an adapter edit, a new broker variant - and the
+                # pass would silently stop running on accounts it should
+                # cover, so the observed value is logged instead.
+                logger.warning(
+                    "Broker reconciliation saw an unknown account type "
+                    f"{account_type!r}; per-position check skipped",
+                    extra={
+                        "data": {
+                            "alert": (
+                                "broker_reconciliation_account_type_unknown"
+                            ),
+                            "account_id": account_id,
+                            "account_type": account_type,
+                        }
+                    },
+                )
             return []
         if not adapter_implements(
             adapter, BaseLiveAdapter.resolve_exit_position_target
@@ -1525,6 +1564,21 @@ class BrokerReconciliationManager:
             )
             for row in anonymous_rows
         )
+        # The per-pass shape of the check, so a long-lived ledger that grows
+        # the query and the pass with it is visible in the log rather than
+        # silently delaying every other account's pass.
+        logger.info(
+            "Broker reconciliation per-position pass complete",
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "open_lots": len(ordered_lots),
+                    "attribution_rows": len(attributions),
+                    "resolver_lookups": resolver_lookups,
+                    "position_findings": len(findings),
+                }
+            },
+        )
         return findings
 
     async def reconcile_account(
@@ -1547,6 +1601,11 @@ class BrokerReconciliationManager:
             pending = self._pending_reads.setdefault(account_id, set())
             for done_task in [task for task in pending if task.done()]:
                 pending.discard(done_task)
+            position_pending = self._position_pending_reads.setdefault(
+                account_id, set()
+            )
+            for done_task in [task for task in position_pending if task.done()]:
+                position_pending.discard(done_task)
             if pending:
                 # A previous read's worker thread is still alive (a hung broker
                 # call the timeout could not reclaim). Starting another pass
@@ -1600,7 +1659,7 @@ class BrokerReconciliationManager:
                         adapter=adapter,
                         snapshot=snapshot,
                         config=config,
-                        pending=pending,
+                        pending=position_pending,
                     )
                 except Exception as exc:  # except-kind: money-decision
                     logger.warning(
@@ -1621,20 +1680,22 @@ class BrokerReconciliationManager:
                         )
                     ]
 
-        # ONE expression drives the entire halt state machine: the streak, the
-        # halt condition and its release. The advertised "feed per-position
-        # findings into the streak" policy change would be an edit of exactly
-        # this line - and an edit that widened only half of it (halt without
-        # release, or release without halt) could refuse entries indefinitely
-        # on an account whose net book is clean. Position findings are
-        # report-only on purpose (#422 step 5), so they are NOT part of it.
+        # ONE expression feeds the entire halt state machine. The streak is
+        # the only drift-derived state the halt and its release both read
+        # (``should_halt`` is ``streak >= threshold``, release is ``streak ==
+        # 0``), so the advertised "feed per-position findings into the streak"
+        # policy change has exactly ONE line to edit - and an edit that
+        # reached only the halt, or only the release, could refuse entries
+        # indefinitely on an account whose net book is clean. Position
+        # findings are report-only on purpose (#422 step 5): they never enter
+        # ``net_drift``.
         net_drift = bool(findings)
         streak = self._streaks.get(account_id, 0) + 1 if net_drift else 0
         self._streaks[account_id] = streak
 
         halted: list[str] = []
         active = self._active_deployments(deployments)
-        should_halt = net_drift and streak >= config.consecutive_mismatches and bool(active)
+        should_halt = streak >= config.consecutive_mismatches and bool(active)
         if should_halt:
             for deployment in active:
                 deployment_id = str(deployment.id)
@@ -1685,7 +1746,7 @@ class BrokerReconciliationManager:
                             error=str(exc),
                         )
                     )
-        elif not net_drift:
+        elif streak == 0:
             # A clean pass releases a halt the reconciler itself set. The
             # helper only clears a marker it owns, so an operator's own flag
             # (or a halt on a deployment that left ACTIVE/PAUSED) is untouched.
@@ -1814,6 +1875,10 @@ class BrokerReconciliationManager:
             self._reports.pop(account_id, None)
         for account_id in [a for a in self._pending_reads if a not in by_account]:
             self._pending_reads.pop(account_id, None)
+        for account_id in [
+            a for a in self._position_pending_reads if a not in by_account
+        ]:
+            self._position_pending_reads.pop(account_id, None)
         self.write_report()
         return reports
 

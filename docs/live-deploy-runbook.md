@@ -820,16 +820,21 @@ accounts whose type cannot be proven reconcile per-symbol only.
 
 A skipped per-position pass is never silent: a proven-hedging account whose
 account type cannot be read logs
-`alert=broker_reconciliation_account_type_unreadable`, and one whose adapter
+`alert=broker_reconciliation_account_type_unreadable`, one whose adapter
 cannot resolve exit position targets logs
 `alert=broker_reconciliation_position_check_unsupported` (only cTrader runs
-the pass today, and it implements the resolver). The halt-bearing report
-fields stay `consecutive_mismatches` and `entries_halted_deployment_ids`;
-`mismatches: true` on its own means this pass found drift and nothing more.
+the pass today, and it implements the resolver), and an account type this
+build does not know logs `alert=broker_reconciliation_account_type_unknown`
+with the observed value. The halt-bearing report fields stay
+`consecutive_mismatches` and `entries_halted_deployment_ids`; `mismatches:
+true` on its own means this pass found drift and nothing more, and a pass
+logs its shape (open lots, attribution rows, resolver lookups, findings) at
+INFO so a growing ledger is visible.
 
 The opener resolver may read a position's order list at the broker, so one
-pass makes at most 10 such reads (plus a 60s deadline for the whole phase);
-lots the budget cannot reach are reported as
+pass makes at most 10 resolver calls - one call can read several positions'
+order lists of that symbol, each bounded by its own broker timeout and the
+phase's 60s deadline. Lots the budget cannot reach are reported as
 `position_attribution_unreadable` - named by symbol and signal id - rather
 than silently passing, and the report returns to clean once the legacy lots
 close.
@@ -843,6 +848,12 @@ both PR body and this section name it, and an opener read is what would catch
 it. Two broker rows for one position id are reported as
 `position_attribution_unreadable` rather than letting one position vanish
 from the pass.
+
+`position_lot_qty_mismatch` compares the ledger's own residual attribution
+with the broker's position volume: on a hedged book an unattributed
+deployment-level exit reduces the OLDEST lot in the ledger while the broker
+closes whichever position it closes, so such a finding is a lead to verify
+with an opener read before acting, not proof on its own.
 
 Settings live in deployment `settings` (see `live_deployments.example.yaml`).
 Broker state is account-level, so the strictest values across an account's
