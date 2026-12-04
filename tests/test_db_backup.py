@@ -122,6 +122,16 @@ def test_backup_refuses_a_missing_database(db_path: Path, backup_dir: Path) -> N
         db_backup.backup_db(db_path, backup_dir)
 
 
+def test_main_refuses_a_database_url_with_no_sqlite_file(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The resolver's refusal reaches the CLI: a non-SQLite ``DATABASE_URL``
+    exits 1 with its message, never a guessed ``DATA_DIR`` default."""
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pw@localhost/trading")
+    assert db_backup.main(["backup"]) == 1
+    assert "SQLite" in capsys.readouterr().err
+
+
 def test_backup_rotates_to_keep_newest(db_path: Path, backup_dir: Path) -> None:
     _make_db(db_path, [1.0], ["m1"])
     created = [db_backup.backup_db(db_path, backup_dir, keep=2).path for _ in range(3)]
