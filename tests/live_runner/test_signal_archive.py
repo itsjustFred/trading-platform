@@ -108,6 +108,18 @@ def test_record_after_close_is_ignored(archive: SignalArchive) -> None:
     assert archive.written == before
 
 
+def test_records_refused_after_close_are_counted(archive: SignalArchive) -> None:
+    """A post-close record is dropped by design but counted: a shutdown reads
+    ``closed_refused`` instead of a quiet ``pending == 0`` while the audit
+    trail silently shrank."""
+    archive.close(timeout=2.0)
+    archive.record({"type": "x", "late": True})
+    archive.record({"type": "x", "late": True})
+    stats = archive.stats()
+    assert stats["closed_refused"] == 2
+    assert stats["pending"] == 0
+
+
 def test_unwritable_dir_counts_errors_not_raises(monkeypatch, tmp_path) -> None:
     # Point DATA_DIR at a path that cannot be created as a directory.
     blocker = tmp_path / "blocker"

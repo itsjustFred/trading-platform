@@ -36,6 +36,7 @@ def _empty_archive_stats() -> dict[str, int]:
     return {
         "queued": 0,
         "pending": 0,
+        "closed_refused": 0,
         "written": 0,
         "dropped": 0,
         "write_errors": 0,
@@ -342,6 +343,7 @@ class TestPhaseBudgets:
                 return {
                     "queued": 3,
                     "pending": 3,
+                    "closed_refused": 0,
                     "written": 10,
                     "dropped": 0,
                     "write_errors": 0,
@@ -355,6 +357,36 @@ class TestPhaseBudgets:
         assert asyncio.run(_cleanup()) is False
         assert "close_archive" in phase_log.phase_errors, (
             f"no ERROR record naming close_archive; saw {phase_log.phase_errors}"
+        )
+
+    def test_signal_archive_records_refused_after_close_are_loud_not_fatal(
+        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A record refused because the archive was already closed is dropped
+        by design - but it is still a record the audit trail lost, so the
+        shutdown says so at ERROR without failing a cleanup that completed."""
+
+        class _RefusingArchive:
+            def close(self, timeout: float | None = None) -> None:
+                pass
+
+            def stats(self) -> dict[str, int]:
+                stats = _empty_archive_stats()
+                stats["closed_refused"] = 2
+                return stats
+
+        monkeypatch.setattr(
+            supervisor, "get_signal_archive", lambda: _RefusingArchive()
+        )
+
+        assert asyncio.run(_cleanup()) is True
+        assert any(
+            record.levelno >= logging.ERROR
+            and "refused" in record.getMessage()
+            for record in phase_log.records
+        ), (
+            "no ERROR record for the refused records; "
+            f"saw {[r.getMessage() for r in phase_log.records]}"
         )
 
     @pytest.mark.timeout(30)
@@ -640,13 +672,14 @@ class TestWorkerJoin:
             release.set()
             loop.close()
 
-    def test_a_loop_without_a_default_executor_logs_the_skipped_join(
+    def test_a_loop_without_a_default_executor_fails_closed(
         self, phase_log: _PhaseLogCapture
     ) -> None:
         """A foreign loop object has no ``_default_executor`` to join, so the
-        worker join cannot run - and the lock is released on the assumption no
-        ``to_thread`` work is still writing. The skip must be loud, not silent:
-        an operator has to see that the join never happened."""
+        worker join cannot verify the workers are done. Releasing the lock
+        unverified is the overlap it exists to prevent, so the join raises
+        ``WorkerJoinTimeout`` - the lock stays held until the OS releases it -
+        and the skip is loud, not silent."""
 
         async def _probe() -> None:
             loop = asyncio.get_running_loop()
@@ -655,7 +688,8 @@ class TestWorkerJoin:
             # restored before the runner closes the loop, which reads it too.
             delattr(loop, "_default_executor")
             try:
-                supervisor.join_default_executor(0.05)
+                with pytest.raises(supervisor.WorkerJoinTimeout):
+                    supervisor.join_default_executor(0.05)
             finally:
                 loop._default_executor = None  # type: ignore[attr-defined]
 
@@ -665,7 +699,7 @@ class TestWorkerJoin:
             and "worker" in record.getMessage().lower()
             for record in phase_log.records
         ), (
-            "no ERROR record for the skipped join; "
+            "no ERROR record for the unverifiable join; "
             f"saw {[r.getMessage() for r in phase_log.records]}"
         )
 

@@ -124,6 +124,9 @@ class SignalArchive:
         # The close sentinel is not a record and is never counted here.
         self.enqueued = 0
         self.completed = 0
+        # Records refused because the archive was already closed: dropped by
+        # design, but counted so a shutdown can see the audit trail shrank.
+        self.closed_refused = 0
 
     # -- producer side -----------------------------------------------------
 
@@ -137,6 +140,7 @@ class SignalArchive:
             # already decided is the end of the stream.
             with self._state_lock:
                 if self._closed:
+                    self.closed_refused += 1
                     return
                 self._queue.put_nowait(dict(record))
                 self.enqueued += 1
@@ -303,8 +307,12 @@ class SignalArchive:
             "queued": self._queue.qsize(),
             # Records accepted but not yet finished by the writer. ``queued``
             # alone cannot answer "what would exit lose": it also counts the
-            # close sentinel, which is not a record.
-            "pending": self.enqueued - self.completed,
+            # close sentinel, which is not a record. ``max`` because the writer
+            # does not take ``_state_lock``: it can finish a record in the
+            # window between ``put_nowait`` and ``enqueued += 1``, making the
+            # raw difference transiently negative.
+            "pending": max(0, self.enqueued - self.completed),
+            "closed_refused": self.closed_refused,
         }
 
 

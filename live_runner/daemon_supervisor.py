@@ -66,11 +66,11 @@ def daemon_lock_path() -> Path:
     """The single-instance lock file: a sibling of the SQLite file this daemon trades (#310).
 
     Resolved through ``shared.database.live_db_path`` - the file SQLAlchemy really opens
-    (``DATABASE_URL`` when it names a SQLite file, ``DATA_DIR/backtests.db`` otherwise),
-    already canonicalised through ``realpath`` so a symlinked database or data directory
-    selects one lock, not two. A ``DATABASE_URL`` that names no file unambiguously raises
-    ``DatabaseFileUnresolvableError``: the daemon refuses to start rather than take a lock
-    beside a database it is not trading.
+    (``DATABASE_URL`` when it names a SQLite file, ``DATA_DIR/backtests.db`` when no
+    ``DATABASE_URL`` is set), already canonicalised through ``realpath`` so a symlinked
+    database or data directory selects one lock, not two. A ``DATABASE_URL`` that names no
+    file unambiguously raises ``DatabaseFileUnresolvableError``: the daemon refuses to start
+    rather than take a lock beside a database it is not trading.
     """
     return database_lock_path(live_db_path())
 
@@ -479,19 +479,28 @@ async def shutdown_cleanup(
     # which is not a record.
     archive_stats = get_signal_archive().stats()
     pending = archive_stats.get("pending", 0)
+    closed_refused = archive_stats.get("closed_refused", 0)
+    archive_data = {
+        "phase": "close_archive",
+        "pending": pending,
+        "closed_refused": closed_refused,
+        "written": archive_stats.get("written", 0),
+        "dropped": archive_stats.get("dropped", 0),
+        "write_errors": archive_stats.get("write_errors", 0),
+    }
     if pending:
         ok = False
         logger.error(
             "Shutdown is losing queued signal archive records",
-            extra={
-                "data": {
-                    "phase": "close_archive",
-                    "pending": pending,
-                    "written": archive_stats.get("written", 0),
-                    "dropped": archive_stats.get("dropped", 0),
-                    "write_errors": archive_stats.get("write_errors", 0),
-                }
-            },
+            extra={"data": archive_data},
+        )
+    elif closed_refused:
+        # Records refused because the archive was already closed are dropped
+        # by design, but they are still records the audit trail lost: loud,
+        # without failing a shutdown that otherwise completed.
+        logger.error(
+            "Signal archive refused records after it was closed during shutdown",
+            extra={"data": archive_data},
         )
     return ok
 
@@ -573,20 +582,26 @@ def join_default_executor(timeout: float) -> None:
         # CPython's loop object stores the executor it created for ``to_thread`` under a private
         # attribute, so this is the one spelling of the check available. ``None`` means CPython
         # has simply not created one yet (or this join already ran): nothing to join, nothing to
-        # report. An attribute absent altogether is a foreign loop implementation - and if it
-        # runs ``to_thread`` on a pool this code cannot see, the lock is about to be released
-        # while workers may still be writing. That must be loud, never a silent skip.
+        # report. An attribute absent altogether is a foreign loop implementation:
+        # ``to_thread`` work on it would sit on a pool this code cannot see, so
+        # the join cannot verify the workers are done and the lock must not be
+        # released unverified - the same fail-closed outcome as an expired
+        # budget, kept until the OS releases it on process death.
         if not hasattr(loop, "_default_executor"):
             logger.error(
                 "Live daemon cannot join its worker threads: the event loop does not expose a "
-                "default executor, so ``asyncio.to_thread`` work may still be running when the "
-                "single-instance lock is released",
+                "default executor, so ``asyncio.to_thread`` work may still be running; the "
+                "single-instance lock stays held",
                 extra={
                     "data": {
                         "loop_type": type(loop).__name__,
-                        "single_instance_lock": "released_unverified",
+                        "single_instance_lock": "kept",
                     }
                 },
+            )
+            raise WorkerJoinTimeout(
+                "the event loop does not expose a default executor, so the "
+                "daemon's worker threads cannot be verified stopped"
             )
         return
     finished = threading.Event()
