@@ -6714,7 +6714,9 @@ def test_resolve_owned_positions_unproven_positions_are_outstanding(
         "position-id:11:openers-not-exclusive",
         "position-id:13:unattributed-opener",
         "position-id:14:order-list-unreadable",
-        "position-id:15:no-opening-order",
+        # The fixture carries no openTimestamp, so the broker-default window
+        # may have missed the opener: the label names that root cause.
+        "position-id:15:no-opening-order:open-timestamp-unreadable",
         "position-id:16:unattributed-opener",
     }
     # The one provably-foreign position is named, not silently skipped, and
@@ -6928,6 +6930,23 @@ def test_cancel_orders_by_symbol_reports_a_cross_symbol_ref_collision(monkeypatc
 
     assert cancelled == []
     assert outcome.unidentified == ("order:7",)
+
+
+def test_cancel_orders_by_symbol_ignores_a_terminal_cross_symbol_collision(
+    monkeypatch,
+) -> None:
+    """A filled/cancelled order whose stale id collides with another
+    symbol's ref cannot still fill, so it must not block the stamp."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
+        [_book_order(7, symbol_id=200, status=2)],
+    )
+
+    outcome = asyncio.run(adapter.cancel_orders_by_symbol({"EURUSD": {"7"}}))
+
+    assert cancelled == []
+    assert outcome.unidentified == ()
+    assert outcome.complete is True
 
 
 def test_cancel_orders_by_symbol_never_cancels_a_foreign_client_order_id(monkeypatch) -> None:

@@ -2956,10 +2956,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 )
                 unresolved.append(f"{label}:row-unreadable{symbol_hint}")
                 continue
+            order_window = self._position_order_window(position)
             try:
                 orders = await self._position_orders_for_exit_target(
                     position_id,
-                    order_window=self._position_order_window(position),
+                    order_window=order_window,
                 )
                 if orders is None:
                     unresolved.append(f"{label}:order-list-unreadable")
@@ -2994,7 +2995,15 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             }
             has_unattributed_opener = len(resolved) != len(openers)
             if not openers:
-                unresolved.append(f"{label}:no-opening-order")
+                # A ``None`` window means the position's openTimestamp was
+                # unreadable and the broker-default "recent" list may simply
+                # have missed a months-old opener: name that root cause in
+                # the unresolved label so the escalation ERROR says WHY the
+                # stamp is blocked, not just that it is (#422 review).
+                window_hint = (
+                    ":open-timestamp-unreadable" if order_window is None else ""
+                )
+                unresolved.append(f"{label}:no-opening-order{window_hint}")
             elif resolved & owned_signal_ids:
                 if resolved <= owned_signal_ids and not has_unattributed_opener:
                     owned_ids.append(position_id)
@@ -6468,6 +6477,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             order_label = (
                 f"order:{order_id if order_id is not None else client_order_id}"
             )
+            is_working = self._is_working_order(order)
+            try:
+                order_type = int(getattr(order, "orderType", 0) or 0)
+            except (TypeError, ValueError):
+                order_type = 0
             matched_by_client = bool(
                 refs and client_order_id and client_order_id in refs
             )
@@ -6479,10 +6493,18 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 # cross-symbol id collision: it cannot be proven this sweep's
                 # to cancel, and skipping it silently would let a still-working
                 # order rest while the outcome reads complete (#422). An order
-                # no ref names at all is simply not ours.
+                # no ref names at all is simply not ours - and neither is a
+                # terminal order or an SL/TP protection leg, which cannot
+                # still fill and would otherwise block the stamp forever on a
+                # stale numeric collision.
                 if (
-                    (order_id is not None and str(order_id) in all_refs)
-                    or (client_order_id and client_order_id in all_refs)
+                    is_working
+                    and order_type
+                    != int(self._ProtoOAOrderType.STOP_LOSS_TAKE_PROFIT)
+                    and (
+                        (order_id is not None and str(order_id) in all_refs)
+                        or (client_order_id and client_order_id in all_refs)
+                    )
                 ):
                     unidentified.append(order_label)
                 continue
@@ -6493,12 +6515,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 # working orderId, and that order's clientOrderId names a
                 # signal this deployment does not own.
                 continue
-            if not self._is_working_order(order):
+            if not is_working:
                 continue
-            try:
-                order_type = int(getattr(order, "orderType", 0) or 0)
-            except (TypeError, ValueError):
-                order_type = 0
             if order_type not in cancellable:
                 if order_type == int(
                     self._ProtoOAOrderType.STOP_LOSS_TAKE_PROFIT
