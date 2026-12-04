@@ -46,6 +46,8 @@ __all__ = [
     "BarSpreadSlippage",
     "FixedBpsSlippage",
     "SLIPPAGE_CAPABLE_ENGINES",
+    "SLIPPAGE_COST_PARAM_KEYS",
+    "SLIPPAGE_TUNING_PARAM_KEYS",
     "SlippageModel",
     "ZeroSlippage",
     "assert_slippage_supported",
@@ -159,6 +161,25 @@ _BPS_SPELLINGS = frozenset({"bps", "fixed", "fixed_bps"})
 #: Any future external spread-surcharge parameter must be added here or the
 #: two-sided strip in TradeEngine._resolve_two_sided_slippage will not see it.
 EXTERNAL_SPREAD_PARAMS = ("spread_price_col",)
+
+#: Tuning keys ``_slippage_params_declare_cost`` treats as cost
+#: declarations — the fallback-bps spellings ``resolve_slippage_model``
+#: also rejects beside ``slippage='none'``/numeric ``slippage``.
+SLIPPAGE_TUNING_PARAM_KEYS = (
+    "slippage_bps",
+    "slippage_default_bps",
+    "slippage_defaults",
+)
+
+#: Every parameter key that declares a slippage cost — the primary
+#: ``slippage_model``/``slippage`` spellings plus the tuning keys.
+#: Exported so gross-overriding callers (backtest regeneration) detect the
+#: same set instead of mirroring it.
+SLIPPAGE_COST_PARAM_KEYS = (
+    "slippage_model",
+    "slippage",
+    *SLIPPAGE_TUNING_PARAM_KEYS,
+)
 
 #: Engines that apply a fill-price slippage model (#130 scope: the native
 #: engine and signal replay — the engines #318 keeps). Every other engine
@@ -628,7 +649,7 @@ def _slippage_params_declare_cost(params: dict[str, Any]) -> bool:
             return any(
                 _fallback_key_present(params, key)
                 or (key == "slippage_bps" and params.get(key) is not None)
-                for key in ("slippage_bps", "slippage_default_bps", "slippage_defaults")
+                for key in SLIPPAGE_TUNING_PARAM_KEYS
             )
         return True
     if explicit is not None:
@@ -636,7 +657,7 @@ def _slippage_params_declare_cost(params: dict[str, Any]) -> bool:
     return any(
         _fallback_key_present(params, key)
         or (key == "slippage_bps" and params.get(key) is not None)
-        for key in ("slippage_bps", "slippage_default_bps", "slippage_defaults")
+        for key in SLIPPAGE_TUNING_PARAM_KEYS
     )
 
 

@@ -35,7 +35,7 @@ from sqlalchemy import (
     text,
     update,
 )
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Field, Session, SQLModel, create_engine, select
 from sqlmodel.sql.expression import SelectOfScalar
@@ -2054,9 +2054,15 @@ def _describe_foreign_key_violations(connection: Connection, violations: list) -
 
 
 @contextmanager
-def _schema_migration_connection() -> Iterator[Connection]:
-    """Run SQLite schema changes with FK DDL disabled, then validate before commit."""
-    with get_engine().connect() as connection:
+def _schema_migration_connection(engine: Engine | None = None) -> Iterator[Connection]:
+    """Run SQLite schema changes with FK DDL disabled, then validate before commit.
+
+    ``engine`` defaults to the live engine from ``get_engine()``; callers
+    migrating a database file other than the live one (the regeneration
+    restore path) pass an engine bound to that file so the same migration
+    steps run against it.
+    """
+    with (engine if engine is not None else get_engine()).connect() as connection:
         foreign_keys_enabled = int(
             connection.execute(text("PRAGMA foreign_keys")).scalar_one()
         )
@@ -3062,8 +3068,8 @@ def _migrate_live_submission_claim_uniqueness(connection: Connection) -> None:
     )
 
 
-def _migrate_schema() -> None:
-    with _schema_migration_connection() as connection:
+def _migrate_schema(engine: Engine | None = None) -> None:
+    with _schema_migration_connection(engine) as connection:
         # The column migrations must stay ahead of the backfill: `_backfill_smoke_deployments`
         # inserts a `live_deployments` row naming `signal_source`, `settings` and friends, which do
         # not exist on a legacy table until `_add_live_deployment_columns` has run.
