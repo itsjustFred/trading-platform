@@ -6637,7 +6637,15 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         # sibling-flattened id linger as a stale open before.
         try:
             book_positions = await self._fetch_open_positions()
-        except Exception:  # except-kind: money-decision
+        except Exception as exc:  # except-kind: money-decision
+            # The fallback cannot see sibling opens/closes that landed during
+            # the close round-trips; the next sweep's resolve refreshes the
+            # maps anyway, but the divergence is worth a log line.
+            logger.warning(
+                "cTrader post-close position refetch failed; rebuilding the "
+                "book maps from the pre-close snapshot minus own closes: %r",
+                exc,
+            )
             book_positions = [
                 position
                 for position in positions

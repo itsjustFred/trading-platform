@@ -553,9 +553,12 @@ deployment, the daemon first asks the adapter to prove the account hedges
   symbol". A position that cannot be proven foreign-or-owned counts as
   outstanding: the deployment stays unstamped (`stopped_enforced_at` stays
   empty) and the sweep retries next tick, logging an ERROR with
-  `alert=stopped_scoped_unresolved` naming the unattributed positions. The
-  orphaned-protection sweep is unchanged — it only touches protections
-  whose position is already gone.
+  `alert=stopped_scoped_unresolved` naming the unattributed positions. A
+  working order a ref names but the broker will not let us cancel (e.g. a
+  MARKET entry resting on a partial fill) is reported `unknown` and keeps
+  the deployment unstamped until it resolves - fail closed, retried each
+  tick. The orphaned-protection sweep is unchanged — it only touches
+  protections whose position is already gone.
 - On a netted or unproven account the account-wide refusal stands: nothing
   is cancelled or closed, the deployment stays unstamped, and one ERROR with
   `alert=stopped_shared_account_refused` (naming the deployment, account and

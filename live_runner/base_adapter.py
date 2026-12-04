@@ -374,7 +374,10 @@ class ControlOutcome:
 
     Every field except ``completed`` is a ``tuple[str, ...]`` outcome bucket;
     ``_merge_control_outcomes`` folds them by field name, so a new bucket must
-    keep that shape to merge correctly.
+    keep that shape to merge correctly. Outcomes must be exactly
+    ``ControlOutcome``, not a subclass: the scoped merge rejects subclasses
+    because a subclass bucket would be silently dropped from the fold the
+    stamp gate reads.
     """
 
     completed: int = 0
