@@ -544,7 +544,9 @@ class OwnedPositionsResolution:
         if unclassified:
             raise ValueError(
                 "OwnedPositionsResolution field(s) not classified for the "
-                f"stamp gate: {sorted(unclassified)}"
+                f"stamp gate: {sorted(unclassified)}; add new buckets to "
+                "_OWNED_RESOLUTION_NEUTRAL_FIELDS (provably not ours) or "
+                "_OWNED_RESOLUTION_BLOCKING_FIELDS (outstanding)"
             )
 
     @property

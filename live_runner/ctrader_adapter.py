@@ -6514,6 +6514,12 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 # stored broker_order_id can equal a sibling deployment's
                 # working orderId, and that order's clientOrderId names a
                 # signal this deployment does not own.
+                logger.debug(
+                    "cTrader scoped cancel skips order %s: foreign "
+                    "clientOrderId %s",
+                    order_id,
+                    client_order_id,
+                )
                 continue
             if not is_working:
                 continue
