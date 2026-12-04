@@ -134,7 +134,10 @@ documented here.
   sub-minimum volume counts as a refusal: a RiskEngine rejection
   (`missing_stop`, `max_positions`, …) returns before the rule runs, and
   a zero produced by the leverage/free-margin clamp is a margin
-  rejection, not a broker-volume one. The resolved grid is denominated
+  rejection, not a broker-volume one. The rule binds at the fill-time
+  re-size only — every order type's creation-time size is an estimate
+  priced at the signal close, so it never floors, raises, or counts
+  there. The resolved grid is denominated
   in the fixed-risk sizing unit; on a run whose declared tick pair makes
   that unit lots (`tick_value / tick_size == units_per_lot`, the MT5
   convention), the pct path applies the `pip_value`-converted copy in

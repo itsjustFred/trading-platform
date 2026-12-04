@@ -1201,7 +1201,7 @@ class TradeEngine:
         take_profit_price: float | None = None,
         stop_distance: float | None = None,
         exclude_order: Order | None = None,
-        pending_estimate: bool = False,
+        creation_estimate: bool = False,
     ) -> float:
         self._last_sizing = None
         # #347: two different denominators now. The per-position exposure cap
@@ -1248,15 +1248,16 @@ class TradeEngine:
         # idiom and keeps falling through unchanged.
         risk_amount = _configured_risk_amount(self.config.parameters)
 
-        # #431: the ``broker_volume`` rule does not apply to a pending
-        # entry's creation-time estimate — the fill re-sizes the order and
-        # the rule binds there, so flooring/raising/counting on the
-        # estimate would diverge from live, which sizes once at the fill.
-        # The pct path applies the base-unit copy of the grid (converted
-        # by ``pip_value`` at resolution); the fixed-risk branch applies
-        # the grid in its own sizing unit.
-        volume_rule = None if pending_estimate else self._broker_volume
-        pct_rule = None if pending_estimate else self._broker_volume_pct_grid
+        # #431: the ``broker_volume`` rule does not apply to an order's
+        # creation-time estimate — EVERY order type (MARKET included) is
+        # re-sized at the fill price, and the rule binds there, so
+        # flooring/raising/counting on the estimate would diverge from
+        # live, which sizes once at the fill. The pct path applies the
+        # base-unit copy of the grid (converted by ``pip_value`` at
+        # resolution); the fixed-risk branch applies the grid in its own
+        # sizing unit.
+        volume_rule = None if creation_estimate else self._broker_volume
+        pct_rule = None if creation_estimate else self._broker_volume_pct_grid
         self._last_volume_grid = None
 
         if risk_amount > 0 and stop_loss_price is not None:
@@ -2074,10 +2075,13 @@ class TradeEngine:
             direction=direction,
             take_profit_price=take_profit,
             stop_distance=stop_distance,
-            # A pending entry's creation-time size is only an estimate —
-            # the fill re-sizes it (and applies ``rules.broker_volume``
-            # there), so the rule must not bind or count on the estimate.
-            pending_estimate=order_type != OrderType.MARKET,
+            # Every creation-time size is an estimate — MARKET and pending
+            # orders are ALL re-sized at the fill price, where
+            # ``rules.broker_volume`` binds (and counts refusals). The rule
+            # must not bind or count on the estimate: a signal-close size
+            # below the minimum can clear it at the fill price, and live
+            # never sees the estimate at all.
+            creation_estimate=True,
         )
         if qty <= 0:
             # #347: a zero size is usually the free-margin leverage clamp

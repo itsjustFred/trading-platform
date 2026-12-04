@@ -1537,3 +1537,56 @@ def test_refuse_mode_trades_a_size_exactly_on_the_minimum():
     )
     assert quantity == pytest.approx(0.01)
     assert engine._broker_volume_refusals == 0
+
+
+def test_market_order_binds_the_rule_at_the_fill_not_the_estimate():
+    # Code-review BLOCKER: a MARKET order's creation-time size is an
+    # estimate priced at the signal bar's close — the fill re-sizes at
+    # the next open. A gap that shrinks the stop distance must let an
+    # estimate-below-minimum order fill: the rule binds only at the
+    # fill price, exactly like live sizing once at submission.
+    # Estimate: close 100, sl 90 -> distance 10 -> ~100 units < 600.
+    # Fill: open 91.5, sl 90 -> distance 1.5 -> ~666 units >= 600.
+    bars = [
+        *_flat_bars(1),
+        (91.5, 92.0, 91.2, 91.7),
+        *_flat_bars(4),
+    ]
+    result = _run_entries(
+        _ohlcv_frame(bars),
+        {0: {"sl_price": 90.0}},
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 600.0,
+                "volume_step": 1.0,
+            }
+        },
+    )
+    assert len(result.trades) == 1
+    assert result.stats[BROKER_VOLUME_REFUSALS_KEY] == 0
+
+
+def test_broker_volume_rule_model_rejects_non_positive_fields():
+    # Mutation gap: the pydantic ``gt=0`` constraints reject a
+    # non-positive grid at spec load, before any engine runs.
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        BrokerVolumeRule(mode="refuse", min_volume=0.0)
+    with pytest.raises(ValidationError):
+        BrokerVolumeRule(mode="refuse", volume_step=-0.01)
+
+
+def test_replay_rejects_an_unknown_stamp_mode():
+    # Mutation gap: a stamp whose mode is neither refuse nor round_up
+    # must fail loudly like any other malformed stamp.
+    from runner.engines._shared import replay_shared_equity
+
+    trade = _replay_trade(
+        1, "AAA", 2000.0, "2024-01-01T00:00:00+00:00",
+        "2024-01-02T00:00:00+00:00", exit_price=100.25,
+        grid={"mode": "clamp", "min_volume": 1000.0, "volume_step": 1000.0},
+    )
+    with pytest.raises(ValueError, match="broker_volume"):
+        replay_shared_equity([trade], 100_000.0)

@@ -179,12 +179,15 @@ broker grid floored to 0. A RiskEngine rejection (`missing_stop`,
 `max_positions`, …) returns before the rule runs — `round_up` cannot
 resurrect it at the minimum and `refuse` does not count it — and a zero
 produced by the leverage/free-margin clamp is a margin rejection, not a
-broker-volume refusal. A pending entry's creation-time size is only an
-estimate: the rule does not apply to it, and binds at the fill re-size
-instead — so an estimate that would have been refused can no longer
-skip order creation. A fill-time refusal is counted **twice by design**:
-once in `broker_volume_refusals` and once in
-`pending_entry_orders.skipped` (the fill produced no trade). The
+broker-volume refusal. Every order's creation-time size is only an
+estimate priced at the signal bar's close — MARKET and pending orders
+are all re-sized at the fill price: the rule does not apply to the
+estimate, and binds at the fill re-size instead — so an estimate that
+would have been refused can no longer skip order creation. A fill-time
+refusal on a pending entry is counted **twice by design**: once in
+`broker_volume_refusals` and once in `pending_entry_orders.skipped` (the
+fill produced no trade); a MARKET fill-time drop is logged but not in
+the pending-entry stats. The
 resolved grid and its per-field provenance are published on
 `result.meta.data["rules"]["broker_volume"][symbol]` so two ruled runs
 are comparable from the result alone. Every ruled position also carries
