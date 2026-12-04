@@ -423,23 +423,22 @@ def replay_shared_equity(
         basis = _trade_equity_basis(trade, initial_capital)
         orig_qty = float(trade.quantity or 0.0)
         proportional = bool((trade.meta or {}).get("equity_proportional_sizing", True))
+        # #431: a ruled trade's re-scaled volume must stay on the broker
+        # grid the sizing path enforced — the replay's equity re-scale is
+        # a raw ratio, exactly like the leverage/exposure cap the sizing
+        # path re-floors. ``refuse`` drops a trade that lands below the
+        # minimum (live never books it); ``round_up`` lifts it, mirroring
+        # the pre-cap raise. A non-positive re-scale (shared equity went
+        # negative) is a drop too — no broker accepts a negative volume,
+        # and ``floor_qty_to_step`` refuses one outright.
+        volume_grid = (
+            _volume_grid_from_meta(trade)
+            if proportional and basis > 0 and orig_qty > 0
+            else None
+        )
         if proportional and basis > 0:
             unit_coeff = orig_qty / basis
             new_qty = unit_coeff * shared
-            # #431: a ruled trade's re-scaled volume must stay on the
-            # broker grid the sizing path enforced — the replay's equity
-            # re-scale is a raw ratio, exactly like the leverage/exposure
-            # cap the sizing path re-floors. ``refuse`` drops a trade
-            # that lands below the minimum (live never books it);
-            # ``round_up`` lifts it, mirroring the pre-cap raise. A
-            # non-positive re-scale (shared equity went negative) is a
-            # drop too — no broker accepts a negative volume, and
-            # ``floor_qty_to_step`` refuses one outright.
-            volume_grid = (
-                _volume_grid_from_meta(trade)
-                if orig_qty > 0 and proportional
-                else None
-            )
             if volume_grid is not None:
                 grid_mode, grid_min, grid_step = volume_grid
                 if new_qty <= 0:
@@ -466,7 +465,12 @@ def replay_shared_equity(
             leg_pnl = sign * (float(leg.price or 0.0) - float(trade.entry_price or 0.0)) * leg_qty
             leg.pnl = round(leg_pnl, 2)
             new_pnl += leg_pnl
-        trade.quantity = round(new_qty, 4)
+        # A grid-stamped quantity is already decimal-exact on the broker
+        # step — ``round(..., 4)`` would push a step finer than 1e-4 back
+        # off the grid the replay just enforced.
+        trade.quantity = (
+            new_qty if volume_grid is not None else round(new_qty, 4)
+        )
         trade.pnl = round(new_pnl, 2)
         if trade.fees is not None:
             trade.fees = round(float(trade.fees) * scale, 2)

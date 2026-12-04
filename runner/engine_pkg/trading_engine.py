@@ -135,14 +135,15 @@ def _configured_risk_amount(parameters: dict[str, Any]) -> float:
     return _sizing_value("fixed_risk_amount", raw, 0.0)
 
 
-def _declared_pip_value(parameters: dict[str, Any]) -> float | None:
+def _declared_contract_value(parameters: dict[str, Any]) -> float | None:
     """``tick_value / tick_size`` when fixed-risk sizing declares the pair.
 
-    This ratio is the engine's unit contract: one fixed-risk size unit
-    earns ``pip_value`` account-currency per 1.0 price move, while the
-    pct path pins ``pip_value = 1.0`` — so ``pip_value`` is exactly the
-    factor converting a grid denominated in fixed-risk units (lots under
-    the MT5 convention) into the pct path's base units. ``None`` when the
+    This ratio is the engine's unit contract: the account-currency value
+    of a 1.0 price move per sizing unit (the ``pip_value`` the sizing
+    calls consume), while the pct path pins ``pip_value = 1.0`` — so it
+    is exactly the factor converting a grid denominated in fixed-risk
+    units (lots under the MT5 convention, i.e. the spec's
+    ``units_per_lot``) into the pct path's base units. ``None`` when the
     run cannot size through the fixed-risk branch (no positive
     ``fixed_risk_amount``, or the pair undeclared), in which case both
     paths share the base-unit contract and no conversion applies. An
@@ -923,10 +924,11 @@ class TradeEngine:
 
         #431: per field the precedence is rule override -> symbol-typical
         instrument spec -> the strategy's ``min_lot``/``lot_step`` sizing
-        parameter (the last only reached for symbols no spec covers). A
-        rule that resolves to no minimum AND no step is a config error —
-        it would claim a broker grid it cannot name. ``None`` (no rule
-        configured) leaves every sizing path untouched.
+        parameter (the last only reached for symbols no spec covers). The
+        spec binds only on lot-denominated runs — it is suppressed below
+        otherwise. A rule that resolves to no minimum AND no step is a
+        config error — it would claim a broker grid it cannot name.
+        ``None`` (no rule configured) leaves every sizing path untouched.
         """
         rules = getattr(self.config, "rules", None)
         rule = getattr(rules, "broker_volume", None)
@@ -943,12 +945,22 @@ class TradeEngine:
         # in base units — ``pip_value == 1.0`` there — so the table fails
         # closed for it exactly like the pct path and the undeclared
         # default pair.
-        pip_value = _declared_pip_value(params)
+        pip_value = _declared_contract_value(params)
         spec_lots_only = False
         if spec is not None and not (
             pip_value is not None
             and math.isclose(pip_value, spec.units_per_lot, rel_tol=1e-9)
         ):
+            logger.info(
+                "rules.broker_volume: MT5 spec table suppressed for %s "
+                "— declared contract value %s does not match the spec's "
+                "units_per_lot %s, so the run is not lot-denominated; "
+                "explicit min_volume/volume_step overrides or strategy "
+                "lot params are required",
+                self.symbol,
+                pip_value,
+                spec.units_per_lot,
+            )
             spec = None
             spec_lots_only = True
         sources: list[str] = []
@@ -1156,7 +1168,7 @@ class TradeEngine:
     ) -> float:
         """Count and log a ``broker_volume`` refusal, returning size 0 (#431).
 
-        Live parity (``mode: "refuse"``): a risk-sized volume below the
+        Live parity (``mode: "refuse"``): a post-cap volume below the
         broker minimum produces no trade — never an upscale beyond the
         risk budget. The count lands on
         ``result.stats["broker_volume_refusals"]``. ``min_volume`` lets

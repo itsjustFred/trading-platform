@@ -17,7 +17,9 @@ instead of upsizing it):
   ``result.stats["broker_volume_refusals"]``.
 - ``mode: "round_up"`` — the legacy backtest behaviour: a sub-minimum size
   is raised to the minimum (today's ``max(shares, min_lot)``), never
-  refused for being small.
+  refused for being small. On the pct-sizing path — which had no minimum
+  before — it is a new floor, not a replay of that path's prior
+  behaviour.
 
 ``min_volume``/``volume_step`` are optional overrides in the engine's
 sizing unit (the same unit the ``min_lot``/``lot_step`` strategy
@@ -68,7 +70,8 @@ class BrokerVolumeRule(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     #: ``"refuse"`` is live parity (sub-minimum volume -> no trade, counted);
-    #: ``"round_up"`` keeps the legacy raise-to-minimum behaviour.
+    #: ``"round_up"`` raises any sub-minimum size to the minimum on every
+    #: sizing path (on the pct path that is a new floor, not a replay).
     mode: BrokerVolumeMode = "refuse"
     #: Broker minimum submittable volume, engine sizing units. ``None``
     #: resolves from the symbol-typical spec, then the strategy's

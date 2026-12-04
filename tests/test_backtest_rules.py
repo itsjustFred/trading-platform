@@ -1376,3 +1376,106 @@ def test_replay_drops_a_ruled_trade_on_negative_shared_equity():
     )
     assert [t.id for t in trades] == [1]
     assert summary["broker_volume_dropped"] == 1
+
+
+# ─── Pre-mortem hardening on bf849970 ────────────────────────────────────────
+
+
+def test_spec_table_suppression_logs_the_reason(caplog):
+    # A suppressed spec table must say WHY — a silent suppression would
+    # leave a fail-closed run unexplained.
+    import logging
+
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(ValueError, match="incomplete broker volume grid"):
+            _engine({}, rules={"broker_volume": {"mode": "refuse"}})
+    assert "spec table suppressed" in caplog.text
+    assert "EURUSD" in caplog.text
+
+
+def test_adapter_requires_the_refusals_key_when_rule_configured(
+    tmp_path, monkeypatch
+):
+    # Pre-mortem: a publish-guard regression that drops
+    # BROKER_VOLUME_REFUSALS_KEY must not read as zero refusals — the
+    # adapter raises instead of summing a missing key as 0.
+    from types import SimpleNamespace
+
+    import runner.engines.native_adapter as native_adapter
+    from shared import ohlcv_store
+    from tests.builders import make_backtest_config
+
+    frame = _ohlcv_frame(_flat_bars(40))
+    ohlcv_store.write_frame(
+        tmp_path, "test_source", "AAA", "1h", frame, asset_class="forex"
+    )
+    strategy_path = tmp_path / "two_symbol_entry.py"
+    strategy_path.write_text(_TWO_SYMBOL_STRATEGY)
+
+    class _StubEngine:
+        def __init__(self, *args, **kwargs):
+            self.slippage_model = SimpleNamespace(
+                describe=lambda: {}
+            )
+
+        def run(self, data, strategy_fn):
+            # Deliberately no BROKER_VOLUME_REFUSALS_KEY in stats.
+            return SimpleNamespace(
+                stats={},
+                meta=SimpleNamespace(data={}),
+                trades=[],
+                drawings=[],
+            )
+
+    monkeypatch.setattr(native_adapter, "TradeEngine", _StubEngine)
+
+    config = make_backtest_config(
+        strategy_name="two_symbol_entry",
+        symbols=["AAA"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-10",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        parameters={"fees": "zero", "slippage": "none"},
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 1.0,
+                "volume_step": 1.0,
+            }
+        },
+        data_dir=str(tmp_path),
+    )
+    with pytest.raises(RuntimeError, match="broker_volume_refusals"):
+        native_adapter.NativeAdapter().run(config, str(strategy_path))
+
+
+def test_replay_fine_volume_step_survives_the_quantity_rounding():
+    # Pre-mortem: ``round(quantity, 4)`` would push a broker step finer
+    # than 1e-4 back off the grid the replay just enforced. A 0.00003
+    # step must keep its full precision: 0.123457 re-floors to
+    # 4115 * 0.00003 = 0.12345, which round(..., 4) would publish as
+    # 0.1235 — off the broker grid.
+    from runner.engines._shared import replay_shared_equity
+
+    first = _replay_trade(
+        1, "AAA", 1000.0, "2024-01-01T00:00:00+00:00",
+        "2024-01-02T00:00:00+00:00", exit_price=100.0,
+    )
+    second = _replay_trade(
+        2, "BBB", 0.123457, "2024-01-03T00:00:00+00:00",
+        "2024-01-04T00:00:00+00:00", exit_price=100.25,
+        grid={
+            "mode": "refuse",
+            "min_volume": 0.00003,
+            "volume_step": 0.00003,
+        },
+    )
+    trades, _, summary = replay_shared_equity([first, second], 100_000.0)
+    assert len(trades) == 2
+    quantity = trades[1].quantity
+    assert quantity == pytest.approx(0.12345)
+    steps = quantity / 0.00003
+    assert steps == pytest.approx(round(steps))
+    assert summary["broker_volume_dropped"] == 0

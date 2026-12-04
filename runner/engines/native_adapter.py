@@ -209,6 +209,12 @@ class NativeAdapter(EngineAdapter):
         # #431: broker_volume refusals, summed across symbols like the
         # pending-entry counters so multi-symbol runs report the total.
         broker_volume_refusals = 0
+        # The engine publishes the counter only under a configured rule —
+        # remember the rule here so a symbol whose result lacks the key
+        # fails loudly below instead of silently summing as zero refusals.
+        broker_volume_rule = getattr(
+            getattr(config, "rules", None), "broker_volume", None
+        )
         # #431/S-6: each engine publishes its resolved rule grids under
         # ``meta.data["rules"][<rule>][symbol]``; merge them here so the
         # adapter result carries every symbol's grid and provenance.
@@ -295,6 +301,15 @@ class NativeAdapter(EngineAdapter):
             }
 
             symbol_stats = symbol_result.stats or {}
+            if broker_volume_rule is not None and (
+                contract.BROKER_VOLUME_REFUSALS_KEY not in symbol_stats
+            ):
+                raise RuntimeError(
+                    f"rules.broker_volume is configured but {symbol}'s "
+                    f"engine result lacks "
+                    f"{contract.BROKER_VOLUME_REFUSALS_KEY} — refusing to "
+                    "report an all-skip run as rule-clean"
+                )
             symbol_pending = (
                 symbol_stats.get(contract.PENDING_ENTRY_ORDERS_KEY) or {}
             )
@@ -470,8 +485,7 @@ class NativeAdapter(EngineAdapter):
         # Published only when the rule is configured — same condition the
         # per-symbol engines use — so rule-free runs keep byte-identical
         # stats (golden fixtures pin that).
-        adapter_rules = getattr(config, "rules", None)
-        if getattr(adapter_rules, "broker_volume", None) is not None:
+        if broker_volume_rule is not None:
             result.stats[contract.BROKER_VOLUME_REFUSALS_KEY] = (
                 broker_volume_refusals
             )
