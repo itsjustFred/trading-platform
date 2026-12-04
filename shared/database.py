@@ -211,13 +211,19 @@ def sqlite_url_file(url: str) -> str:
     return raw_part
 
 
-def _redact_url_credentials(url: str) -> str:
-    """``scheme://user:pw@host/...`` spelled without the userinfo, for logs.
+def _url_for_refusal(url: str, *, sqlite_path: str | None = None) -> str:
+    """How ``DATABASE_URL`` is named in a refusal message - never the URL itself.
 
-    ``DATABASE_URL`` can carry credentials; a refusal message must not paste
-    them into the journal or an alert webhook.
+    A URL can carry credentials in its userinfo or secrets in its query
+    string; a refusal must not paste either into the journal, an alert
+    webhook or CLI output. A non-SQLite URL is named by its scheme only; a
+    SQLite URL by the file path the resolver extracted from it.
     """
-    return re.sub(r"(://)[^/@\s]+@", r"\1***@", url)
+    if sqlite_path is not None:
+        if sqlite_path:
+            return f"SQLite file {sqlite_path!r}"
+        return "a SQLite URL with no file path"
+    return f"scheme {urlparse(url).scheme or '(no scheme)'!r}"
 
 
 class DatabaseFileUnresolvableError(ValueError):
@@ -299,10 +305,9 @@ def database_file_for_url(url: str) -> Path:
     """
     url = url.strip()
     if not _is_sqlite_url(url):
-        scheme = urlparse(url).scheme or "(no scheme)"
         raise DatabaseFileUnresolvableError(
-            f"DATABASE_URL {_redact_url_credentials(url)!r} is not a SQLite URL "
-            f"(scheme {scheme!r}); there is no SQLite file for the daemon's "
+            f"DATABASE_URL with {_url_for_refusal(url)} is not a SQLite URL; "
+            "there is no SQLite file for the daemon's "
             "single-instance lock to sit beside"
         )
     extracted_path = sqlite_url_file(url)
@@ -310,21 +315,21 @@ def database_file_for_url(url: str) -> Path:
         not extracted_path and _sqlite_url_requests_memory_db(url)
     ):
         raise DatabaseFileUnresolvableError(
-            f"DATABASE_URL {_redact_url_credentials(url)!r} is an in-memory "
-            "SQLite database; the live daemon needs a file so its "
-            "single-instance lock has somewhere to sit"
+            f"DATABASE_URL {_url_for_refusal(url, sqlite_path=extracted_path)} "
+            "is an in-memory SQLite database; the live daemon needs a file "
+            "so its single-instance lock has somewhere to sit"
         )
     if not extracted_path:
         if _sqlite_url_has_non_localhost_authority(url):
             raise DatabaseFileUnresolvableError(
-                f"DATABASE_URL {_redact_url_credentials(url)!r} names a "
-                "non-localhost file: URI authority; SQLite accepts only an "
+                f"DATABASE_URL {_url_for_refusal(url, sqlite_path=extracted_path)} "
+                "names a non-localhost file: URI authority; SQLite accepts only an "
                 "empty or localhost authority, so there is no file for the "
                 "daemon's single-instance lock to sit beside"
             )
         raise DatabaseFileUnresolvableError(
-            f"DATABASE_URL {_redact_url_credentials(url)!r} has no SQLite file "
-            "path; refusing to guess one"
+            f"DATABASE_URL {_url_for_refusal(url, sqlite_path=extracted_path)} "
+            "has no SQLite file path; refusing to guess one"
         )
     # Runtime parity for the dominant spelling: when the URL carries no
     # ``file:`` prefix, SQLAlchemy's own parser must hand the driver the same
@@ -343,18 +348,20 @@ def database_file_for_url(url: str) -> Path:
         try:
             engine_file = make_url(url).database
         except Exception as exc:  # the engine could not parse what we accepted - fail closed
+            # The exception text is not included: SQLAlchemy's parse errors
+            # echo the URL they failed on, credentials and query included.
             raise DatabaseFileUnresolvableError(
-                f"DATABASE_URL {_redact_url_credentials(url)!r} could not be "
-                "parsed by SQLAlchemy's own URL parser "
-                f"({type(exc).__name__}: {exc}); refusing to place the "
+                f"DATABASE_URL {_url_for_refusal(url, sqlite_path=extracted_path)} "
+                "could not be parsed by SQLAlchemy's own URL parser "
+                f"({type(exc).__name__}); refusing to place the "
                 "single-instance lock beside a file the engine may not open"
             ) from exc
         if engine_file != extracted_path:
             raise DatabaseFileUnresolvableError(
-                f"DATABASE_URL {_redact_url_credentials(url)!r} resolves to "
-                f"{extracted_path!r} here but SQLAlchemy's parser hands the driver "
-                f"{engine_file!r}; refusing to place the single-instance lock "
-                "beside a file the engine may not open"
+                f"DATABASE_URL {_url_for_refusal(url, sqlite_path=extracted_path)} "
+                f"resolves to {extracted_path!r} here but SQLAlchemy's parser hands "
+                f"the driver {engine_file!r}; refusing to place the "
+                "single-instance lock beside a file the engine may not open"
             )
     return Path(extracted_path).resolve()
 

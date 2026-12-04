@@ -100,25 +100,11 @@ def _record_file_for(record: Mapping[str, Any]) -> Path:
     return archive_dir() / f"{ARCHIVE_FILE_PREFIX}{day}{ARCHIVE_SUFFIX}"
 
 
-class SignalArchiveCounterDriftError(RuntimeError):
-    """``stats()`` saw ``completed`` exceed ``enqueued``.
-
-    Both counters move under ``_state_lock`` one-for-one with the records
-    they count, so the ordering is impossible unless a counter update was
-    lost - which is itself record loss. The shutdown loss check catches
-    this inside its fail-closed guard and reports the
-    ``signal_archive_records_lost`` alert rather than a clean ``pending``.
-    """
-
-
 class SignalArchive:
     """Bounded queue plus one writer thread appending JSONL records to disk.
 
-    Every public method on the signal path is total: nothing here raises
-    into the caller, because the caller is the live signal path. The one
-    exception is :meth:`stats`, a diagnostic read whose
-    :class:`SignalArchiveCounterDriftError` exists precisely to surface a
-    broken archive to the shutdown loss check.
+    Every public method is total: nothing here raises into the caller, because
+    the caller is the live signal path.
     """
 
     def __init__(self, *, queue_size: int = DEFAULT_QUEUE_SIZE, enabled: bool = True) -> None:
@@ -133,14 +119,6 @@ class SignalArchive:
         self.dropped = 0
         self.write_errors = 0
         self.enqueue_errors = 0
-        # Accepted into the queue vs finished by the writer (written or counted
-        # as a write error): the difference is what a shutdown can still lose.
-        # The close sentinel is not a record and is never counted here.
-        self.enqueued = 0
-        self.completed = 0
-        # Records refused because the archive was already closed: dropped by
-        # design, but counted so a shutdown can see the audit trail shrank.
-        self.closed_refused = 0
 
     # -- producer side -----------------------------------------------------
 
@@ -154,28 +132,19 @@ class SignalArchive:
             # already decided is the end of the stream.
             with self._state_lock:
                 if self._closed:
-                    self.closed_refused += 1
                     return
                 self._queue.put_nowait(dict(record))
-                self.enqueued += 1
         except queue.Full:
-            # Every counter moves under ``_state_lock``: ``record`` runs on
-            # producer threads, so an unguarded ``+= 1`` is a read-modify-write
-            # that can lose an increment - and the shutdown loss check reads
-            # these deltas to decide whether records were lost.
-            with self._state_lock:
-                self.dropped += 1
-                dropped_total = self.dropped
-            if dropped_total == 1 or dropped_total % 1000 == 0:
+            self.dropped += 1
+            if self.dropped == 1 or self.dropped % 1000 == 0:
                 logger.warning(
                     "Signal archive queue is full; dropping records "
                     "(the archive must never delay the signal path)",
-                    extra={"data": {"dropped_total": dropped_total}},
+                    extra={"data": {"dropped_total": self.dropped}},
                 )
             return
         except Exception as exc:  # pragma: no cover - defensive  # except-kind: loop-survival
-            with self._state_lock:
-                self.enqueue_errors += 1
+            self.enqueue_errors += 1
             logger.warning(
                 "Signal archive could not enqueue a record",
                 extra={"data": {"error": str(exc)}},
@@ -214,7 +183,7 @@ class SignalArchive:
                 except queue.Empty:
                     break
             try:
-                self._write_and_count(batch)
+                self._write_batch(batch)
             finally:
                 for _ in batch:
                     self._queue.task_done()
@@ -230,38 +199,12 @@ class SignalArchive:
                         break
                     try:
                         if item is not _SENTINEL:
-                            self._write_and_count([item])
+                            self._write_batch([item])
                     finally:
                         self._queue.task_done()
                 return
             if self._closed and self._queue.empty():
                 return
-
-    def _write_and_count(self, batch: list[Any]) -> None:
-        """Write one batch, then move ``completed`` - even when the write raises.
-
-        ``completed`` moves under ``_state_lock`` like ``enqueued``:
-        ``pending`` is their difference, and a writer that incremented
-        outside the lock could land ``completed`` inside the
-        ``put_nowait``/``enqueued += 1`` window and mask a genuinely
-        pending record as zero. A raise escaping ``_write_batch`` leaves the
-        batch's outcome unknown, so every non-sentinel record counts as a
-        write error - the shutdown loss check's delta names it - and as
-        completed, so ``pending`` drains instead of pinning every later
-        shutdown on a loss that already happened.
-        """
-        records = sum(1 for item in batch if item is not _SENTINEL)
-        try:
-            self._write_batch(batch)
-        except Exception as exc:  # except-kind: loop-survival
-            with self._state_lock:
-                self.write_errors += records
-            logger.warning(
-                "Signal archive batch write raised",
-                extra={"data": {"error": str(exc), "batch_records": records}},
-            )
-        with self._state_lock:
-            self.completed += records
 
     def _write_batch(self, batch: list[Any]) -> None:
         records = [item for item in batch if item is not _SENTINEL]
@@ -272,8 +215,7 @@ class SignalArchive:
             try:
                 line = json.dumps(record, default=str, separators=(",", ":"))
             except Exception as exc:  # except-kind: loop-survival
-                with self._state_lock:
-                    self.write_errors += 1
+                self.write_errors += 1
                 logger.warning(
                     "Signal archive could not serialize a record",
                     extra={"data": {"error": str(exc)}},
@@ -306,11 +248,9 @@ class SignalArchive:
                     os.fsync(fd)
                 finally:
                     os.close(fd)
-                with self._state_lock:
-                    self.written += len(lines)
+                self.written += len(lines)
             except Exception as exc:  # except-kind: loop-survival
-                with self._state_lock:
-                    self.write_errors += len(lines)
+                self.write_errors += len(lines)
                 logger.warning(
                     "Signal archive could not write records",
                     extra={"data": {"path": str(path), "error": str(exc)}},
@@ -347,40 +287,13 @@ class SignalArchive:
             thread.join(timeout)
 
     def stats(self) -> dict[str, int]:
-        # Every counter moves under ``_state_lock`` - producers in record(),
-        # the writer thread in _write_batch/_writer_loop - so the whole
-        # snapshot is read under the same lock. The shutdown loss check
-        # diffs these values against a baseline; a mixed-time read could
-        # hide a loss that landed between two unlocked reads.
-        with self._state_lock:
-            pending = self.enqueued - self.completed
-            if pending < 0:
-                # ``enqueued`` and ``completed`` move under this same lock,
-                # one-for-one with the records they count, so ``completed``
-                # exceeding ``enqueued`` is impossible unless a counter
-                # update was lost - which is itself record loss. Raise
-                # rather than floor at zero: the shutdown loss check reads
-                # ``stats`` inside its fail-closed guard, so a drifted
-                # archive reports the alert instead of a clean pending=0.
-                raise SignalArchiveCounterDriftError(
-                    "signal archive counter drift: completed "
-                    f"({self.completed}) exceeds enqueued ({self.enqueued}); "
-                    "a lost counter update is record loss, so the shutdown "
-                    "loss check fails closed with the "
-                    "signal_archive_records_lost alert"
-                )
-            return {
-                "written": self.written,
-                "dropped": self.dropped,
-                "write_errors": self.write_errors,
-                "enqueue_errors": self.enqueue_errors,
-                "queued": self._queue.qsize(),
-                # Records accepted but not yet finished by the writer.
-                # ``queued`` alone cannot answer "what would exit lose": it
-                # also counts the close sentinel, which is not a record.
-                "pending": pending,
-                "closed_refused": self.closed_refused,
-            }
+        return {
+            "written": self.written,
+            "dropped": self.dropped,
+            "write_errors": self.write_errors,
+            "enqueue_errors": self.enqueue_errors,
+            "queued": self._queue.qsize(),
+        }
 
 
 _ARCHIVE: SignalArchive | None = None

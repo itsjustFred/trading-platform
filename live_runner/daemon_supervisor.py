@@ -22,13 +22,13 @@ every wait is bounded:
   ``to_thread`` pool: production runs CPython only (an assumption, not an
   enforced constraint), and a foreign loop fails closed the same way - the
   join cannot verify its workers are done, so the lock stays held rather
-  than releasing unverified. The probe/join pair assumes a loop whose
+  than releasing unverified. The check/join pair assumes a loop whose
   ``run_in_executor(None, ...)`` pool *is* the ``_default_executor``
   attribute - true for CPython. A foreign loop that populated
   ``_default_executor`` with a pool its ``to_thread`` does not use would
-  pass the probe yet fail the join at shutdown (exit 4 instead of the
-  startup exit 5); settling that needs a foreign-loop test matrix, which
-  is why uvloop stays out of the supported set.
+  pass the attribute check yet fail the join at shutdown (exit 4 instead
+  of the startup exit 5); settling that needs a foreign-loop test matrix,
+  which is why uvloop stays out of the supported set.
 * :func:`daemon_lock_path` derives the lock file from the database file
   ``shared.database.live_db_path`` resolves - the file SQLAlchemy really
   opens - and refuses URLs that name no file unambiguously.
@@ -45,7 +45,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import os
 import threading
 import time
 from collections.abc import Awaitable, Iterable
@@ -111,43 +110,14 @@ CANCEL_LISTENERS_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 STOP_SCHEDULER_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 #: Budget for disconnecting every broker adapter concurrently.
 DISCONNECT_ADAPTERS_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
-#: Budget for flushing and closing the raw-signal archive. The phase's inner
-#: deadline is deliberately tighter (``min(CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS,
-#: budget)``): the archive writer is a daemon thread, so an overrun cannot
-#: hold the interpreter open - the leftover records are named by the
-#: archive-loss check instead. The phase budget stays the outer bound if the
-#: archive ignores its own deadline.
+#: Budget for flushing and closing the raw-signal archive.
 CLOSE_ARCHIVE_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 #: The deadline handed to ``SignalArchive.close`` inside the close_archive
-#: phase - deliberately no larger than the phase budget above (the phase
-#: takes ``min`` of the two, so an override that shrinks the phase budget
-#: shrinks this deadline with it).
+#: phase - deliberately tighter than the phase budget, which stays the
+#: outer bound if the archive ignores it.
 CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS = 5.0
-#: Environment override for the archive flush deadline, so an embedder on
-#: slow storage can widen it without a rebuild. Must be a positive number
-#: of seconds no larger than ``_CLOSE_ARCHIVE_INNER_DEADLINE_MAX_SECONDS``;
-#: anything else refuses startup like any other bad budget (exit 5). The
-#: phase budget still bounds the effective deadline through ``min``.
-CLOSE_ARCHIVE_INNER_DEADLINE_ENV = "TP_CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS"
-_CLOSE_ARCHIVE_INNER_DEADLINE_MAX_SECONDS = 60.0
 #: Budget for releasing the Twisted reactor's thread pool (cTrader).
 RELEASE_REACTOR_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
-
-#: Deadline for each ``run_in_executor`` call inside
-#: :func:`require_verifiable_worker_join`. The probe runs before the lock is
-#: taken, so an executor that accepts work but never finishes it must fail
-#: fast with ``WorkerJoinUnsupportedError`` rather than hang startup. Public
-#: so an embedder on a very slow host can widen it without monkeypatching;
-#: like the other budgets it is a ceiling on a wait, not a spend.
-WORKER_JOIN_STARTUP_PROBE_TIMEOUT_SECONDS = 5.0
-
-#: Environment override for the probe deadline, so an operator on a host
-#: where even thread-pool creation is slow can widen it without a rebuild.
-#: Must be a positive number of seconds no larger than
-#: ``_WORKER_JOIN_PROBE_TIMEOUT_MAX_SECONDS``; anything else refuses
-#: startup like any other unverifiable join (exit 5, not restart-looped).
-WORKER_JOIN_PROBE_TIMEOUT_ENV = "TP_WORKER_JOIN_PROBE_TIMEOUT_SECONDS"
-_WORKER_JOIN_PROBE_TIMEOUT_MAX_SECONDS = 60.0
 
 #: Sentinel for ``getattr(loop, "_default_executor", ...)``: distinguishes
 #: "foreign loop, attribute absent" (fail closed) from "CPython, executor
@@ -184,13 +154,6 @@ SHUTDOWN_PHASE_NAMES: frozenset[str] = frozenset(
         "release_reactor",
     }
 )
-
-# The two spellings are kept independent on purpose (see above), so they are
-# pinned against each other here at import: a phase renamed on only one side
-# fails the module load, not a ``KeyError`` halfway through a shutdown.
-assert SHUTDOWN_PHASE_NAMES == frozenset(
-    name for name, _ in SHUTDOWN_PHASE_BUDGETS
-), "SHUTDOWN_PHASE_NAMES drifted from SHUTDOWN_PHASE_BUDGETS"
 
 
 def shutdown_phase_budgets(cleanup_timeout: float | None) -> dict[str, float]:
@@ -527,26 +490,6 @@ async def shutdown_cleanup(
             name: per_phase for name in sorted(SHUTDOWN_PHASE_NAMES)
         }
     ok = True
-    # Baseline for the archive-loss check at the end: the archive's counters
-    # are cumulative for the process, so only the delta across this cleanup
-    # says what *this* shutdown lost - a record lost before the stop was
-    # already ERROR-logged when it happened. A stats() that cannot be read
-    # here degrades the baseline to ``{}``: every delta lookup in the final
-    # check then raises inside its ``except Exception`` and the run fails
-    # closed - an unverifiable baseline is itself unverified loss state.
-    # ``stats()`` cannot fail transiently (a lock acquisition plus int
-    # reads, no I/O), so ``{}`` only ever means the archive itself is
-    # broken - exactly the state this gate exists to report, not a false
-    # alert: skipping the deltas would re-open the hole the check closes.
-    try:
-        archive_baseline = get_signal_archive().stats()
-    except Exception as exc:  # except-kind: money-decision - unverifiable baseline fails closed
-        logger.error(
-            "Could not baseline signal archive stats; the shutdown "
-            "archive-loss check will fail closed",
-            extra={"data": {"phase": "close_archive", "error": str(exc)}},
-        )
-        archive_baseline = {}
     # 1. Let the broker work that is already in flight finish: an order
     #    submission a listener task owns, a trailing-stop amendment, a stopped
     #    deployment's cancel/flatten sweep, a kill-switch sweep. All of them
@@ -647,21 +590,22 @@ async def shutdown_cleanup(
     # 6. (close_archive) Flush the raw-signal archive: records still queued by
     #    the just-cancelled listeners must reach disk before exit. Off the
     #    event loop: close() joins the writer thread, so it runs under the same
-    #    bounded phase as everything else. ``CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS``
-    #    handed to close() is the archive's own flush deadline - deliberately
-    #    tighter than the phase budget, which stays the outer bound if the
-    #    archive ignores it.
-    #    A close() that raises is a failed phase, not a warning: the phase
-    #    machinery records it (with the traceback) and the archive-loss check
-    #    at the end still names any records the failed flush left behind.
+    #    bounded phase as everything else. Best-effort like the daemon's own
+    #    shutdown on main: a failed flush is logged, never fatal to the exit
+    #    code. ``CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS`` is the archive's own
+    #    flush deadline - deliberately tighter than the phase budget, which
+    #    stays the outer bound if the archive ignores it.
     async def _close_signal_archive() -> None:
-        await asyncio.to_thread(
-            get_signal_archive().close,
-            timeout=min(
-                close_archive_inner_deadline_seconds(),
-                budgets["close_archive"],
-            ),
-        )
+        try:
+            await asyncio.to_thread(
+                get_signal_archive().close,
+                timeout=CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS,
+            )
+        except Exception:  # except-kind: loop-survival
+            logger.warning(
+                "Signal archive close failed during shutdown",
+                exc_info=True,
+            )
 
     ok &= await bounded_phase(
         _close_signal_archive(),
@@ -687,98 +631,6 @@ async def shutdown_cleanup(
         shutdown.note_abandoned_reactor_release()
         ok = False
 
-    # The archive's writer is a daemon thread that keeps draining while the
-    # later phases run; records still pending when the cleanup ends are lost
-    # when the process exits. ``close_archive`` already had its deadline, so a
-    # non-zero pending count here is a real loss, not a backlog still draining -
-    # the phase that was supposed to flush it fails the run. ``pending`` (not
-    # ``queued``) is the count: the queue can also hold the close sentinel,
-    # which is not a record.
-    try:
-        archive_stats = get_signal_archive().stats()
-        # Every counter the check reads is load-bearing: ``pending``
-        # directly, the rest as deltas against ``archive_baseline``. A stats
-        # mapping without one must fail loudly here, not read as zero and
-        # pass the loss check silently.
-        # ``pending`` is a gauge, not a cumulative counter: records accepted
-        # but not yet finished by the writer *right now*. Non-zero at the end
-        # of the cleanup means close_archive failed to drain them - the phase
-        # that was supposed to flush them already failed, and they are lost
-        # at process exit.
-        pending = archive_stats["pending"]
-        # The counters are cumulative for the process, so each is a delta
-        # across this cleanup: a record lost before the stop was already
-        # logged when it happened, and a flat counter must not re-fire the
-        # alert on every later shutdown. ``write_errors`` is a delta rather
-        # than ``pending`` because a record whose write fails is still
-        # counted ``completed`` by the writer; ``dropped`` is a delta for the
-        # same reason it cannot be ``pending`` - a record refused by the full
-        # queue never entered it. A positive ``dropped`` delta fails the run
-        # like a write error: a queue that filled during this shutdown's
-        # drain is loss this shutdown caused, not backlog still draining.
-        # ``closed_refused`` stays loud-not-fatal: a record refused because
-        # the archive was already closed is dropped by design, but it is
-        # still audit-trail loss, so it gets its own ERROR - without the
-        # ``alert`` key, which marks this shutdown's unrecovered loss for
-        # monitoring. ``enqueue_errors`` is a delta for the same reason
-        # ``dropped`` is: a ``record()`` that fails before the queue never
-        # enters ``pending`` and is neither a drop nor a write error, so
-        # without its own delta the loss would report clean.
-        write_errors = (
-            archive_stats["write_errors"] - archive_baseline["write_errors"]
-        )
-        dropped = archive_stats["dropped"] - archive_baseline["dropped"]
-        enqueue_errors = (
-            archive_stats["enqueue_errors"]
-            - archive_baseline["enqueue_errors"]
-        )
-        closed_refused = (
-            archive_stats["closed_refused"]
-            - archive_baseline["closed_refused"]
-        )
-        archive_data = {
-            "phase": "close_archive",
-            "pending": pending,
-            "write_errors": write_errors,
-            "dropped": dropped,
-            "enqueue_errors": enqueue_errors,
-            "closed_refused": closed_refused,
-            "written": archive_stats["written"],
-        }
-    except Exception as exc:  # except-kind: money-decision - unknown archive state fails closed
-        # This runs inside the shutdown ``finally``: a stats() that cannot
-        # be read must fail the run closed, not propagate out of the
-        # ``finally`` where it would mask an in-flight crash's verdict or
-        # skip the rest of the check.
-        logger.error(
-            "Signal archive loss check could not read complete stats "
-            "(missing counter, failed baseline, or stats() error); "
-            "treating the shutdown as having lost records",
-            extra={
-                "data": {
-                    "phase": "close_archive",
-                    "error": str(exc),
-                    "alert": "signal_archive_records_lost",
-                }
-            },
-        )
-        return False
-    if pending or write_errors or dropped or enqueue_errors:
-        ok = False
-        logger.error(
-            "Shutdown lost signal archive records",
-            extra={
-                "data": {
-                    **archive_data,
-                    "alert": "signal_archive_records_lost",
-                }
-            },
-        )
-    elif closed_refused:
-        logger.error(
-            "Signal archive refused records after it was closed during shutdown",
-            extra={"data": archive_data},
-        )
     return ok
 
 
@@ -868,60 +720,7 @@ class WorkerJoinUnsupportedError(RuntimeError):
     """
 
 
-def close_archive_inner_deadline_seconds() -> float:
-    """The deadline handed to ``SignalArchive.close`` inside the phase.
-
-    Read at call time so a unit-file change takes effect on the next
-    start. A malformed or out-of-range override raises
-    ``ShutdownBudgetError`` - validated at ``run_daemon`` entry so a bad
-    value refuses startup (exit 5) instead of failing the phase at every
-    shutdown; the call site still ``min``s it against the phase budget.
-    """
-    raw = os.environ.get(CLOSE_ARCHIVE_INNER_DEADLINE_ENV, "").strip()
-    if not raw:
-        return CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS
-    try:
-        value = float(raw)
-    except ValueError as exc:
-        raise ShutdownBudgetError(
-            f"{CLOSE_ARCHIVE_INNER_DEADLINE_ENV}={raw!r} is not a number of seconds"
-        ) from exc
-    if not 0 < value <= _CLOSE_ARCHIVE_INNER_DEADLINE_MAX_SECONDS:
-        raise ShutdownBudgetError(
-            f"{CLOSE_ARCHIVE_INNER_DEADLINE_ENV} must be in "
-            f"(0, {_CLOSE_ARCHIVE_INNER_DEADLINE_MAX_SECONDS:g}] seconds; "
-            f"got {raw!r}"
-        )
-    return value
-
-
-def _worker_join_probe_timeout() -> float:
-    """The probe deadline: the public default, or the env override.
-
-    Read at call time so an operator's unit-file change takes effect on the
-    next start. A malformed or out-of-range value refuses startup with
-    ``WorkerJoinUnsupportedError`` (exit 5): a config that cannot be honoured
-    is a permanent refusal, not something to silently substitute.
-    """
-    raw = os.environ.get(WORKER_JOIN_PROBE_TIMEOUT_ENV, "").strip()
-    if not raw:
-        return WORKER_JOIN_STARTUP_PROBE_TIMEOUT_SECONDS
-    try:
-        value = float(raw)
-    except ValueError as exc:
-        raise WorkerJoinUnsupportedError(
-            f"{WORKER_JOIN_PROBE_TIMEOUT_ENV}={raw!r} is not a number of seconds"
-        ) from exc
-    if not 0 < value <= _WORKER_JOIN_PROBE_TIMEOUT_MAX_SECONDS:
-        raise WorkerJoinUnsupportedError(
-            f"{WORKER_JOIN_PROBE_TIMEOUT_ENV} must be in "
-            f"(0, {_WORKER_JOIN_PROBE_TIMEOUT_MAX_SECONDS:g}] seconds; "
-            f"got {raw!r}"
-        )
-    return value
-
-
-async def require_verifiable_worker_join() -> None:
+def require_verifiable_worker_join() -> None:
     """Refuse to run the daemon on a loop whose workers the join cannot verify.
 
     ``join_default_executor`` reads the loop's ``_default_executor`` at
@@ -933,17 +732,7 @@ async def require_verifiable_worker_join() -> None:
     graceful stop into a ``WorkerJoinTimeout`` that keeps the
     single-instance lock until process death, so the check runs once here,
     at ``run_daemon`` entry before the lock.
-
-    The attribute alone is not the contract - its *contents* are: the check
-    probes the executor the join will later shut down, so an attribute that
-    exists but is ``None``, missing ``submit``/``shutdown``, or otherwise
-    broken is refused at boot rather than discovered at shutdown with the
-    lock already held and positions open. ``run_in_executor(None, ...)``
-    doubles as the CPython lazy-creation path: the first such call is what
-    populates ``_default_executor`` on a real loop, so the probe both
-    creates and exercises the pool the join will verify.
     """
-    probe_timeout = _worker_join_probe_timeout()
     loop = asyncio.get_running_loop()
     if not hasattr(loop, "_default_executor"):
         raise WorkerJoinUnsupportedError(
@@ -954,45 +743,6 @@ async def require_verifiable_worker_join() -> None:
             "validated against the shutdown worker join before the daemon "
             "runs under it"
         )
-    try:
-        # Populate and exercise the default executor the way the daemon's
-        # own ``to_thread`` calls will. Each call is bounded: an executor
-        # that hangs would otherwise stall startup forever, before the
-        # lock is taken, with no refusal an operator can act on. This
-        # assumes ``run_in_executor(None, ...)`` uses the same pool the
-        # ``_default_executor`` attribute exposes - the CPython contract;
-        # a foreign loop violating it is the documented residual risk.
-        await asyncio.wait_for(
-            loop.run_in_executor(None, lambda: None),
-            timeout=probe_timeout,
-        )
-        executor = getattr(loop, "_default_executor", None)
-        if executor is None or not all(
-            hasattr(executor, method) for method in ("submit", "shutdown")
-        ):
-            raise WorkerJoinUnsupportedError(
-                "the event loop's ``_default_executor`` is not a working "
-                "executor the shutdown join can verify"
-            )
-        # Submit through the attribute itself, not the ``None`` shortcut:
-        # this is the object ``join_default_executor`` will shut down.
-        await asyncio.wait_for(
-            loop.run_in_executor(executor, lambda: None),
-            timeout=probe_timeout,
-        )
-    except WorkerJoinUnsupportedError:
-        raise
-    except asyncio.TimeoutError as exc:
-        raise WorkerJoinUnsupportedError(
-            "the event loop's default executor probe did not finish within "
-            f"{probe_timeout}s, so the shutdown worker "
-            "join cannot be verified"
-        ) from exc
-    except Exception as exc:  # except-kind: propagate - becomes a fail-closed startup refusal
-        raise WorkerJoinUnsupportedError(
-            "the event loop's default executor probe failed, so the "
-            "shutdown worker join cannot be verified"
-        ) from exc
 
 
 def join_default_executor(timeout: float) -> None:

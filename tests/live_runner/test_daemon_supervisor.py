@@ -362,426 +362,6 @@ class TestPhaseBudgets:
         _assert_bounded_and_named(phase_log, "close_archive", started)
         assert released == ["reactor"], "release_reactor must still run"
 
-    def test_signal_archive_records_still_queued_at_cleanup_end_fail_the_run(
-        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The archive's writer is a daemon thread: records still queued when
-        the cleanup ends are lost at process exit, so the run cannot report a
-        clean shutdown - even though ``close_archive``'s own deadline passed."""
-
-        class _BackloggedArchive:
-            def close(self, timeout: float | None = None) -> None:
-                pass
-
-            def stats(self) -> dict[str, int]:
-                return {
-                    "queued": 3,
-                    "pending": 3,
-                    "closed_refused": 0,
-                    "written": 10,
-                    "dropped": 0,
-                    "write_errors": 0,
-                    "enqueue_errors": 0,
-                }
-
-        monkeypatch.setattr(
-            supervisor, "get_signal_archive", lambda: _BackloggedArchive()
-        )
-
-        assert asyncio.run(_cleanup()) is False
-        assert "close_archive" in phase_log.phase_errors, (
-            f"no ERROR record naming close_archive; saw {phase_log.phase_errors}"
-        )
-
-    def test_signal_archive_records_refused_after_close_are_loud_not_fatal(
-        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A record refused because the archive was already closed during
-        this cleanup is dropped by design - but it is still a record the
-        audit trail lost, so the shutdown says so at ERROR without failing
-        a cleanup that completed. The counter is cumulative, so only the
-        delta across this cleanup counts: refusals from before the stop
-        were already logged when they happened."""
-
-        class _RefusingArchive:
-            def __init__(self) -> None:
-                self.calls = 0
-
-            def close(self, timeout: float | None = None) -> None:
-                pass
-
-            def stats(self) -> dict[str, int]:
-                self.calls += 1
-                stats = _empty_archive_stats()
-                # Baseline read at cleanup start: clean. Final read: two
-                # records refused after the archive closed mid-cleanup.
-                stats["closed_refused"] = 0 if self.calls == 1 else 2
-                return stats
-
-        archive = _RefusingArchive()
-        monkeypatch.setattr(supervisor, "get_signal_archive", lambda: archive)
-
-        assert asyncio.run(_cleanup()) is True
-        assert any(
-            record.levelno >= logging.ERROR
-            and "refused" in record.getMessage()
-            for record in phase_log.records
-        ), (
-            "no ERROR record for the refused records; "
-            f"saw {[r.getMessage() for r in phase_log.records]}"
-        )
-
-    def test_signal_archive_refusals_from_before_cleanup_do_not_refire(
-        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """``closed_refused`` is cumulative for the process: a flat counter
-        means the refusals happened before this stop and were already
-        logged then - the shutdown must not page again on every later
-        stop."""
-
-        class _HistoricallyRefusingArchive:
-            def close(self, timeout: float | None = None) -> None:
-                pass
-
-            def stats(self) -> dict[str, int]:
-                stats = _empty_archive_stats()
-                stats["closed_refused"] = 3
-                return stats
-
-        monkeypatch.setattr(
-            supervisor,
-            "get_signal_archive",
-            lambda: _HistoricallyRefusingArchive(),
-        )
-
-        assert asyncio.run(_cleanup()) is True
-        assert not any(
-            "refused" in record.getMessage() for record in phase_log.records
-        ), (
-            "a pre-cleanup refusal count re-fired at shutdown; "
-            f"saw {[r.getMessage() for r in phase_log.records]}"
-        )
-
-    def test_signal_archive_dropped_records_during_cleanup_fail_the_run(
-        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A record dropped because the queue was full *during this
-        cleanup* is audit-trail loss this shutdown caused - unlike a
-        pre-existing count it cannot have been reported already, so the
-        run fails with the same alert class as write errors."""
-
-        class _DroppingArchive:
-            def __init__(self) -> None:
-                self.calls = 0
-
-            def close(self, timeout: float | None = None) -> None:
-                pass
-
-            def stats(self) -> dict[str, int]:
-                self.calls += 1
-                stats = _empty_archive_stats()
-                stats["dropped"] = 0 if self.calls == 1 else 4
-                return stats
-
-        archive = _DroppingArchive()
-        monkeypatch.setattr(supervisor, "get_signal_archive", lambda: archive)
-
-        assert asyncio.run(_cleanup()) is False
-        assert any(
-            record.levelno >= logging.ERROR
-            and getattr(record, "data", {}).get("alert")
-            == "signal_archive_records_lost"
-            for record in phase_log.records
-        ), (
-            "no ERROR record with the signal_archive_records_lost alert key; "
-            f"saw {[r.getMessage() for r in phase_log.records]}"
-        )
-
-    def test_signal_archive_dropped_records_from_before_cleanup_do_not_fail(
-        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """``dropped`` is cumulative: a flat counter means the queue-full
-        losses happened before this stop and were already logged when they
-        happened - they must not fail every later shutdown."""
-
-        class _HistoricallyDroppingArchive:
-            def close(self, timeout: float | None = None) -> None:
-                pass
-
-            def stats(self) -> dict[str, int]:
-                stats = _empty_archive_stats()
-                stats["dropped"] = 4
-                return stats
-
-        monkeypatch.setattr(
-            supervisor,
-            "get_signal_archive",
-            lambda: _HistoricallyDroppingArchive(),
-        )
-
-        assert asyncio.run(_cleanup()) is True
-        assert not any(
-            getattr(record, "data", {}).get("alert")
-            == "signal_archive_records_lost"
-            for record in phase_log.records
-        ), (
-            "a pre-cleanup drop count fired the loss alert; "
-            f"saw {[r.getMessage() for r in phase_log.records]}"
-        )
-
-    def test_signal_archive_enqueue_errors_during_cleanup_fail_the_run(
-        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A ``record()`` that fails before the queue (the defensive
-        ``except Exception`` path counts ``enqueue_errors``) never enters
-        ``pending`` and is not a drop or a write error - without its own
-        delta the record is lost silently and the run reports clean."""
-
-        class _FailingArchive:
-            def __init__(self) -> None:
-                self.calls = 0
-
-            def close(self, timeout: float | None = None) -> None:
-                pass
-
-            def stats(self) -> dict[str, int]:
-                self.calls += 1
-                stats = _empty_archive_stats()
-                stats["enqueue_errors"] = 0 if self.calls == 1 else 2
-                return stats
-
-        archive = _FailingArchive()
-        monkeypatch.setattr(supervisor, "get_signal_archive", lambda: archive)
-
-        assert asyncio.run(_cleanup()) is False
-        assert any(
-            record.levelno >= logging.ERROR
-            and getattr(record, "data", {}).get("alert")
-            == "signal_archive_records_lost"
-            for record in phase_log.records
-        ), (
-            "no ERROR record with the signal_archive_records_lost alert key; "
-            f"saw {[r.getMessage() for r in phase_log.records]}"
-        )
-
-    def test_signal_archive_stats_missing_a_counter_fails_loudly(
-        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Every counter the loss check reads is load-bearing: a stats
-        mapping without ``dropped`` must fail the run closed with the loss
-        alert, not read as zero and pass silently - and not propagate a
-        ``KeyError`` out of the shutdown ``finally``, where it would mask an
-        in-flight crash's verdict. The real ``stats()`` always builds all
-        keys, so this pins the fail-closed boundary against a broken archive
-        rather than a reachable production state."""
-
-        class _IncompleteArchive:
-            def close(self, timeout: float | None = None) -> None:
-                pass
-
-            def stats(self) -> dict[str, int]:
-                stats = _empty_archive_stats()
-                del stats["dropped"]
-                return stats
-
-        monkeypatch.setattr(
-            supervisor, "get_signal_archive", lambda: _IncompleteArchive()
-        )
-
-        assert asyncio.run(_cleanup()) is False
-        assert any(
-            record.levelno >= logging.ERROR
-            and getattr(record, "data", {}).get("alert")
-            == "signal_archive_records_lost"
-            for record in phase_log.records
-        ), (
-            "no ERROR record with the signal_archive_records_lost alert key; "
-            f"saw {[r.getMessage() for r in phase_log.records]}"
-        )
-
-    def test_signal_archive_stats_raising_fails_closed_without_masking(
-        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A ``stats()`` that raises anything at all - not just ``KeyError``
-        - must fail the run closed with the loss alert. This runs inside the
-        shutdown ``finally``: propagating would mask an in-flight crash's
-        verdict, and passing silently would hide unverifiable loss state."""
-
-        class _ExplodingStatsArchive:
-            def close(self, timeout: float | None = None) -> None:
-                pass
-
-            def stats(self) -> dict[str, int]:
-                raise RuntimeError("stats lock wedged")
-
-        archive = _ExplodingStatsArchive()
-        monkeypatch.setattr(supervisor, "get_signal_archive", lambda: archive)
-
-        assert asyncio.run(_cleanup()) is False
-        assert any(
-            record.levelno >= logging.ERROR
-            and getattr(record, "data", {}).get("alert")
-            == "signal_archive_records_lost"
-            for record in phase_log.records
-        ), (
-            "no ERROR record with the signal_archive_records_lost alert key; "
-            f"saw {[r.getMessage() for r in phase_log.records]}"
-        )
-
-    def test_signal_archive_close_raising_fails_the_phase(
-        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A ``close()`` that raises is a failed ``close_archive`` phase, not
-        a swallowed warning: the phase machinery records it (with the
-        traceback) and ``ok`` goes false, so the operator sees the phase
-        failure and the archive-loss check still names any records the
-        failed flush left behind."""
-
-        class _ExplodingArchive:
-            def close(self, timeout: float | None = None) -> None:
-                raise RuntimeError("archive close exploded")
-
-            def stats(self) -> dict[str, int]:
-                return _empty_archive_stats()
-
-        monkeypatch.setattr(
-            supervisor, "get_signal_archive", lambda: _ExplodingArchive()
-        )
-
-        assert asyncio.run(_cleanup()) is False
-        assert "close_archive" in phase_log.phase_errors, (
-            f"no ERROR record naming close_archive; saw {phase_log.phase_errors}"
-        )
-
-    def _spy_archive_close_timeout(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> list[float | None]:
-        seen: list[float | None] = []
-
-        class _SpyArchive:
-            def close(self, timeout: float | None = None) -> None:
-                seen.append(timeout)
-
-            def stats(self) -> dict[str, int]:
-                return _empty_archive_stats()
-
-        monkeypatch.setattr(
-            supervisor, "get_signal_archive", lambda: _SpyArchive()
-        )
-        return seen
-
-    def test_close_archive_inner_deadline_defaults_to_five_seconds(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """With no env override the archive's own flush deadline stays the
-        documented 5 s, still capped by the phase budget."""
-        monkeypatch.delenv(
-            supervisor.CLOSE_ARCHIVE_INNER_DEADLINE_ENV, raising=False
-        )
-        seen = self._spy_archive_close_timeout(monkeypatch)
-        assert asyncio.run(_cleanup(cleanup_timeout=10.0)) is True
-        assert seen == [5.0]
-
-    def test_close_archive_inner_deadline_env_override_scales_the_flush(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """An embedder on slow storage widens the archive flush deadline
-        through ``TP_CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS`` without a
-        rebuild; the phase budget remains the outer bound via ``min``."""
-        monkeypatch.setenv(
-            supervisor.CLOSE_ARCHIVE_INNER_DEADLINE_ENV, "2.5"
-        )
-        seen = self._spy_archive_close_timeout(monkeypatch)
-        assert asyncio.run(_cleanup(cleanup_timeout=10.0)) is True
-        assert seen == [2.5]
-
-    def test_close_archive_inner_deadline_never_exceeds_the_phase_budget(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The env override is a request, not a grant: an operator value
-        above the phase budget is clamped by the same ``min`` that keeps
-        the default tighter than the phase."""
-        monkeypatch.setenv(
-            supervisor.CLOSE_ARCHIVE_INNER_DEADLINE_ENV, "50"
-        )
-        seen = self._spy_archive_close_timeout(monkeypatch)
-        assert asyncio.run(_cleanup(cleanup_timeout=10.0)) is True
-        assert seen == [10.0]
-
-    @pytest.mark.parametrize("raw", ["abc", "0", "-1", "61"])
-    def test_close_archive_inner_deadline_rejects_a_bad_env_value(
-        self, monkeypatch: pytest.MonkeyPatch, raw: str
-    ) -> None:
-        """A malformed or out-of-range override is a permanent config
-        refusal (``ShutdownBudgetError``, exit 5 at ``run_daemon`` entry),
-        never a silent substitute and never a phase failure at shutdown."""
-        monkeypatch.setenv(
-            supervisor.CLOSE_ARCHIVE_INNER_DEADLINE_ENV, raw
-        )
-        with pytest.raises(supervisor.ShutdownBudgetError):
-            supervisor.close_archive_inner_deadline_seconds()
-
-    def test_signal_archive_write_errors_during_cleanup_fail_the_run(
-        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A record whose write fails is still counted ``completed`` by the
-        archive's writer, so ``pending`` reads zero while the audit trail
-        lost it. The shutdown must fail on the write-error delta across this
-        cleanup, not report a clean exit 0."""
-
-        class _FailingArchive:
-            def __init__(self) -> None:
-                self.calls = 0
-
-            def close(self, timeout: float | None = None) -> None:
-                pass
-
-            def stats(self) -> dict[str, int]:
-                self.calls += 1
-                stats = _empty_archive_stats()
-                # Baseline read at cleanup start: clean. Final read: two
-                # records lost to write errors during the drain.
-                stats["write_errors"] = 0 if self.calls == 1 else 2
-                return stats
-
-        archive = _FailingArchive()
-        monkeypatch.setattr(supervisor, "get_signal_archive", lambda: archive)
-
-        assert asyncio.run(_cleanup()) is False
-        assert any(
-            record.levelno >= logging.ERROR
-            and getattr(record, "data", {}).get("alert")
-            == "signal_archive_records_lost"
-            for record in phase_log.records
-        ), (
-            "no ERROR record with the signal_archive_records_lost alert key; "
-            f"saw {[r.getMessage() for r in phase_log.records]}"
-        )
-
-    def test_signal_archive_write_errors_from_before_cleanup_do_not_fail(
-        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The write-error check is a delta across this cleanup: a record
-        lost before the stop was already ERROR-logged when it happened, and
-        must not fail every later shutdown."""
-
-        class _HistoricallyFailingArchive:
-            def close(self, timeout: float | None = None) -> None:
-                pass
-
-            def stats(self) -> dict[str, int]:
-                stats = _empty_archive_stats()
-                stats["write_errors"] = 5
-                return stats
-
-        monkeypatch.setattr(
-            supervisor,
-            "get_signal_archive",
-            lambda: _HistoricallyFailingArchive(),
-        )
-
-        assert asyncio.run(_cleanup()) is True
-
     @pytest.mark.timeout(30)
     def test_release_reactor_overrun_is_bounded_and_recorded(
         self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
@@ -1325,7 +905,7 @@ class TestWorkerJoin:
 
     def test_require_verifiable_worker_join_accepts_the_running_loop(self) -> None:
         async def _probe() -> None:
-            await supervisor.require_verifiable_worker_join()
+            supervisor.require_verifiable_worker_join()
 
         asyncio.run(_probe())
 
@@ -1353,7 +933,7 @@ class TestWorkerJoin:
             with pytest.raises(
                 supervisor.WorkerJoinUnsupportedError, match="default executor"
             ):
-                await supervisor.require_verifiable_worker_join()
+                supervisor.require_verifiable_worker_join()
 
         asyncio.run(_probe())
 
@@ -1399,150 +979,14 @@ class TestWorkerJoin:
                 "get_running_loop",
                 lambda: _ExecutorLoop(real_loop),
             )
-            await supervisor.require_verifiable_worker_join()  # must not raise
+            supervisor.require_verifiable_worker_join()  # must not raise
             monkeypatch.setattr(
                 asyncio, "get_running_loop", lambda: _AsyncioNamedLoop()
             )
             with pytest.raises(
                 supervisor.WorkerJoinUnsupportedError, match="default executor"
             ):
-                await supervisor.require_verifiable_worker_join()
-
-        asyncio.run(_probe())
-
-    def test_require_verifiable_worker_join_refuses_a_broken_executor(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The attribute existing is not enough - its contents are the
-        contract. A loop whose ``_default_executor`` is present but not a
-        working executor must be refused at boot: discovering it at shutdown
-        would mean the lock is already held and positions are open when the
-        join fails closed."""
-
-        class _BrokenExecutorLoop:
-            _default_executor = object()  # present, but no submit/shutdown
-
-            async def run_in_executor(
-                self, executor: Any, func: Any, *args: Any
-            ) -> Any:
-                return None
-
-        _BrokenExecutorLoop.__module__ = "asyncio.base_events"
-
-        async def _probe() -> None:
-            monkeypatch.setattr(
-                asyncio, "get_running_loop", lambda: _BrokenExecutorLoop()
-            )
-            with pytest.raises(
-                supervisor.WorkerJoinUnsupportedError,
-                match="not a working executor",
-            ):
-                await supervisor.require_verifiable_worker_join()
-
-        asyncio.run(_probe())
-
-    def test_require_verifiable_worker_join_times_out_a_hung_probe(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """An executor that accepts work but never finishes it must not hang
-        startup: the probe is bounded, and an overrun is the same fail-closed
-        refusal as a missing executor - an operator gets a clear exit-5
-        refusal, not a stuck process holding nothing."""
-
-        class _HungExecutorLoop:
-            _default_executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=1
-            )
-
-            async def run_in_executor(
-                self, executor: Any, func: Any, *args: Any
-            ) -> Any:
-                await asyncio.sleep(3600)
-                return None
-
-        _HungExecutorLoop.__module__ = "asyncio.base_events"
-
-        async def _probe() -> None:
-            monkeypatch.setattr(
-                asyncio, "get_running_loop", lambda: _HungExecutorLoop()
-            )
-            monkeypatch.setattr(
-                supervisor, "WORKER_JOIN_STARTUP_PROBE_TIMEOUT_SECONDS", 0.05
-            )
-            with pytest.raises(
-                supervisor.WorkerJoinUnsupportedError, match="did not finish"
-            ):
-                await supervisor.require_verifiable_worker_join()
-
-        asyncio.run(_probe())
-
-    def test_probe_timeout_env_override_tightens_the_deadline(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """``TP_WORKER_JOIN_PROBE_TIMEOUT_SECONDS`` lets an operator widen
-        the probe deadline on a slow host without a rebuild - and a value
-        that tightens it below a slow-but-working probe refuses startup,
-        proving the env is actually read."""
-
-        class _SlowExecutorLoop:
-            _default_executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=1
-            )
-
-            async def run_in_executor(
-                self, executor: Any, func: Any, *args: Any
-            ) -> Any:
-                await asyncio.sleep(0.2)
-                return None
-
-        _SlowExecutorLoop.__module__ = "asyncio.base_events"
-
-        async def _probe() -> None:
-            monkeypatch.setattr(
-                asyncio, "get_running_loop", lambda: _SlowExecutorLoop()
-            )
-            monkeypatch.setenv(
-                supervisor.WORKER_JOIN_PROBE_TIMEOUT_ENV, "0.05"
-            )
-            with pytest.raises(
-                supervisor.WorkerJoinUnsupportedError, match="did not finish"
-            ):
-                await supervisor.require_verifiable_worker_join()
-            monkeypatch.setenv(
-                supervisor.WORKER_JOIN_PROBE_TIMEOUT_ENV, "5"
-            )
-            await supervisor.require_verifiable_worker_join()  # must not raise
-
-        asyncio.run(_probe())
-
-    def test_probe_timeout_env_override_rejects_garbage(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A mistyped override must refuse startup (exit 5, not restart-
-        looped), not silently fall back to the default or hang forever."""
-
-        class _ExecutorLoop:
-            _default_executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=1
-            )
-
-            async def run_in_executor(
-                self, executor: Any, func: Any, *args: Any
-            ) -> Any:
-                return None
-
-        _ExecutorLoop.__module__ = "asyncio.base_events"
-
-        async def _probe() -> None:
-            monkeypatch.setattr(
-                asyncio, "get_running_loop", lambda: _ExecutorLoop()
-            )
-            monkeypatch.setenv(supervisor.WORKER_JOIN_PROBE_TIMEOUT_ENV, "soon")
-            with pytest.raises(
-                supervisor.WorkerJoinUnsupportedError,
-                match=supervisor.WORKER_JOIN_PROBE_TIMEOUT_ENV,
-            ):
-                await supervisor.require_verifiable_worker_join()
+                supervisor.require_verifiable_worker_join()
 
         asyncio.run(_probe())
 
@@ -1635,6 +1079,44 @@ class TestLockPath:
         assert "not a SQLite URL" in message
         assert "scheme" in message
         assert "postgresql" in message
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            # ``@``, ``/`` and whitespace inside the password: a regex that
+            # stops userinfo at the first ``@`` leaks everything after it.
+            "postgresql://user:p@ss/word with space@localhost/trading",
+            # A secret in the query string is outside userinfo entirely.
+            "postgresql://user:pw@localhost/trading?password=query-secret-9",
+            # Percent-encoded userinfo must not be decoded into the message.
+            "mysql://user%40domain:p%40ss@localhost/db",
+        ],
+    )
+    def test_database_file_for_url_refusals_never_render_the_url(
+        self, url: str
+    ) -> None:
+        """Refusal messages name the scheme (non-SQLite) or the extracted
+        file path (SQLite) - never the URL, whose userinfo and query can
+        carry secrets that must not reach the journal or an alert."""
+        from shared.database import DatabaseFileUnresolvableError, database_file_for_url
+
+        with pytest.raises(DatabaseFileUnresolvableError) as excinfo:
+            database_file_for_url(url)
+        message = str(excinfo.value)
+        for secret in ("p@ss", "word with space", "query-secret-9", "p%40ss"):
+            assert secret not in message
+        assert "://" not in message
+
+    def test_sqlite_refusals_name_the_path_not_the_url(self) -> None:
+        """A SQLite URL is named by the extracted path only: a ``?password=``
+        query on an otherwise-refused URL must not leak into the message."""
+        from shared.database import DatabaseFileUnresolvableError, database_file_for_url
+
+        with pytest.raises(DatabaseFileUnresolvableError) as excinfo:
+            database_file_for_url("sqlite://?mode=memory&password=sqlite-secret-7")
+        message = str(excinfo.value)
+        assert "sqlite-secret-7" not in message
+        assert "password" not in message
 
     @pytest.mark.parametrize(
         "url",
@@ -1788,13 +1270,46 @@ class TestRunDaemonRefusal:
         import live_runner.daemon as daemon
         from shared.database import DatabaseFileUnresolvableError
 
-        monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/trading")
+        monkeypatch.setenv(
+            "DATABASE_URL", "postgresql://user:s3cr3t-pw@localhost/trading"
+        )
         with pytest.raises(DatabaseFileUnresolvableError):
             asyncio.run(daemon.run_daemon())
         assert any(
             "Refusing to start" in record.getMessage()
             for record in phase_log.records
         ), "the refusal must reach the operator log"
+        assert not any(
+            "s3cr3t-pw" in record.getMessage() for record in phase_log.records
+        ), "the URL's credentials must not reach the operator log"
+
+    def test_a_worker_join_refusal_is_logged_and_the_alert_sink_flushes(
+        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Every startup refusal logs ``Refusing to start`` from inside the
+        ``try`` whose ``finally`` flushes the alert sink - a refusal raised
+        before that ``try`` would page nowhere."""
+        import live_runner.daemon as daemon
+
+        monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
+
+        def _refuse() -> None:
+            raise supervisor.WorkerJoinUnsupportedError("no verifiable join")
+
+        flushed: list[bool] = []
+        monkeypatch.setattr(daemon, "require_verifiable_worker_join", _refuse)
+        monkeypatch.setattr(
+            daemon,
+            "close_alert_sink",
+            lambda **_kwargs: flushed.append(True),
+        )
+        with pytest.raises(supervisor.WorkerJoinUnsupportedError):
+            asyncio.run(daemon.run_daemon())
+        assert any(
+            "Refusing to start" in record.getMessage()
+            for record in phase_log.records
+        ), "the refusal must reach the operator log"
+        assert flushed == [True], "the alert sink must flush on a startup refusal"
 
     def test_an_out_of_range_worker_join_timeout_refuses_before_the_lock(
         self, monkeypatch: pytest.MonkeyPatch

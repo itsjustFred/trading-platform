@@ -84,7 +84,6 @@ from live_runner.daemon_supervisor import (
     ShutdownBudgetError,
     WorkerJoinTimeout,
     WorkerJoinUnsupportedError,
-    close_archive_inner_deadline_seconds,
     daemon_lock_path,
     disconnect_adapter,
     join_default_executor,
@@ -6178,25 +6177,30 @@ async def run_daemon(
     # single-instance lock too, so a lock refusal or a WorkerJoinTimeout ERROR
     # is flushed like every other daemon failure (#313).
     install_alert_sink()
-    # Before anything runs: a budget override that cannot honour the
-    # documented worst case fails here, never inside the shutdown ``finally``
-    # where it would mask an in-flight crash's verdict.
-    validate_shutdown_budgets(
-        drain_timeout=drain_timeout_seconds,
-        cleanup_timeout=cleanup_timeout_seconds,
-        worker_join_timeout=worker_join_timeout_seconds,
-    )
-    # Same fail-fast for the archive flush override: a malformed
-    # TP_CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS refuses startup (exit 5)
-    # instead of surfacing as a close_archive phase failure at shutdown.
-    close_archive_inner_deadline_seconds()
-    # ``join_default_executor`` reads the loop's ``_default_executor`` at
-    # shutdown and fails closed when it is absent - refuse a loop whose
-    # workers cannot be verified once at boot, before the lock. The probe is
-    # async: it runs a trivial task on the executor the join will later
-    # verify, so a present-but-broken attribute is refused here too.
-    await require_verifiable_worker_join()
     try:
+        # Before anything runs: a budget override that cannot honour the
+        # documented worst case fails here, never inside the shutdown ``finally``
+        # where it would mask an in-flight crash's verdict. Every refusal
+        # below sits inside this try so the alert sink flush in the outer
+        # ``finally`` still delivers the ERROR record - a refusal that
+        # pages nowhere is a refusal nobody sees.
+        try:
+            validate_shutdown_budgets(
+                drain_timeout=drain_timeout_seconds,
+                cleanup_timeout=cleanup_timeout_seconds,
+                worker_join_timeout=worker_join_timeout_seconds,
+            )
+        except Exception as exc:  # except-kind: propagate - startup refusal, logged then re-raised
+            logger.error("Refusing to start: %s", exc)
+            raise
+        # ``join_default_executor`` reads the loop's ``_default_executor`` at
+        # shutdown and fails closed when it is absent - refuse a loop whose
+        # workers cannot be verified once at boot, before the lock.
+        try:
+            require_verifiable_worker_join()
+        except Exception as exc:  # except-kind: propagate - startup refusal, logged then re-raised
+            logger.error("Refusing to start: %s", exc)
+            raise
         try:
             lock_path = daemon_lock_path()
         except DatabaseFileUnresolvableError as exc:
