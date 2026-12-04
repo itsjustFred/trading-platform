@@ -11828,3 +11828,80 @@ def test_clear_check_rejects_a_side_flip_and_an_unknown_side() -> None:
     assert asyncio.run(
         adapter._exit_marker_clear_is_safe(flipped, hold_plan)
     ) is False
+
+
+# #562 re-check k: the cancel loses the race to a FULL fill; the parent settles
+# ``filled`` and its bracket legs stay live, so nothing more may be placed.
+class _FullyFillsDuringCancelClient(_FakeTradingClient):
+    def cancel_order_by_id(self, order_id: str) -> None:
+        self.cancelled.append(order_id)
+        for order in self.orders:
+            if order.id == order_id:
+                # The cancel was accepted, then the remainder filled first.
+                order.filled_qty = float(order.qty)
+                order.status = "filled"
+                for leg in order.legs:
+                    leg.status = "new" if leg.order_type == "limit" else "held"
+                for position in self.positions:
+                    if position.symbol == order.symbol:
+                        position.qty = float(order.qty)
+                return
+        raise RuntimeError(f"order {order_id} not found")
+
+
+def test_cancel_that_loses_to_a_full_fill_places_no_second_protection(
+    caplog: Any,
+) -> None:
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _FullyFillsDuringCancelClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(_adapter(client).cancel_orders({entry_id}, symbol="NVDA"))
+
+    # The bracket legs (135 shares) are live and cover the whole position.
+    assert client.submitted == [], (
+        f"placed a second reducing OCO for {client.submitted[0].qty} shares "
+        "on top of the live bracket legs"
+    )
+
+
+class _ReplacedDuringCancelClient(_FakeTradingClient):
+    """After our cancel the parent settles neither canceled, expired nor
+    filled (here ``replaced``), with a partial fill."""
+
+    def cancel_order_by_id(self, order_id: str) -> None:
+        self.cancelled.append(order_id)
+        for order in self.orders:
+            if order.id == order_id:
+                order.status = "replaced"
+                return
+        raise RuntimeError(f"order {order_id} not found")
+
+
+def test_settled_parent_with_an_unexpected_status_alerts_and_places_nothing(
+    caplog: Any,
+) -> None:
+    """#562 re-check k: any terminal status other than canceled, expired or
+    filled leaves the legs' state unknown: no guessed re-protection, and a
+    CRITICAL alert."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _ReplacedDuringCancelClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(_adapter(client).cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert client.submitted == []
+    assert any(
+        record.levelname == "CRITICAL" and "settled replaced" in record.getMessage()
+        for record in caplog.records
+    )

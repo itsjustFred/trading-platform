@@ -6544,6 +6544,38 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 extra={"data": {"symbol": symbol, "order_id": order_id}},
             )
             return None
+        settled_status = _order_status(fresh)
+        if settled_status == "filled":
+            # The cancel lost the race to a full fill: a parent that settles
+            # ``filled`` keeps its bracket legs, which activate and protect the
+            # whole position. Re-protecting on top would place a second
+            # full-size reducing OCO (#562 review).
+            logger.info(
+                "Alpaca pending-entry re-protection skipped for %s: the parent "
+                "settled filled, so its bracket legs stay in force",
+                symbol,
+                extra={"data": {"symbol": symbol, "order_id": order_id}},
+            )
+            return None
+        if settled_status not in {"canceled", "expired"}:
+            # Any other terminal status after our cancel is unexpected; the
+            # legs' state is unknown, so neither guess a re-protection nor
+            # stay quiet.
+            logger.critical(
+                "ALERT: Alpaca pending entry on %s settled %s after its cancel; "
+                "the bracket legs' state is unknown and the filled shares may "
+                "be unprotected",
+                symbol,
+                settled_status,
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "order_id": order_id,
+                        "status": settled_status,
+                    }
+                },
+            )
+            return None
         try:
             filled = parse_optional(_order_attr(fresh, "filled_qty", None))
         except MoneyParseError:
