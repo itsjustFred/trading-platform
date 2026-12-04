@@ -143,6 +143,41 @@ def _cell_data_pin(
     return source, manifest_sha
 
 
+def _pinned_source_matches_legacy(
+    root: Path,
+    symbol: str,
+    timeframe: str,
+    modeling_resolution: str,
+    source: str,
+) -> bool:
+    """Whether the pinned ``source`` selects the same datasets the legacy cell loads.
+
+    A job spec pins ONE data source; the legacy cell resolves every
+    timeframe unfiltered. The spec can only express the run when the
+    pinned source selects the SAME dataset the legacy path would load -
+    for the base timeframe AND for the intrabar timeframe
+    ``modeling_resolution`` selects. Without this check a 1m intrabar
+    stored only under another source would be silently dropped on the
+    job path (``native_adapter`` filters by ``data_source``), changing
+    fills while reporting success.
+    """
+    intrabar_timeframe = resolve_intrabar_timeframe(timeframe, modeling_resolution)
+    candidates = [timeframe] + ([intrabar_timeframe] if intrabar_timeframe else [])
+    try:
+        for candidate in dict.fromkeys(candidates):
+            legacy_entry = ohlcv_store.find_dataset(root, symbol, candidate)
+            if legacy_entry is None:
+                continue  # no dataset anywhere: both paths see no frame
+            pinned_entry = ohlcv_store.find_dataset(
+                root, symbol, candidate, data_source=source
+            )
+            if pinned_entry is None or pinned_entry.path != legacy_entry.path:
+                return False
+    except (ValueError, OSError):
+        return False
+    return True
+
+
 def cell_job_spec(
     *,
     engine_name: str,
@@ -194,27 +229,9 @@ def cell_job_spec(
         return None
     source, manifest_sha = pin
 
-    # A job spec pins ONE data source; the legacy cell resolves every
-    # timeframe unfiltered. The spec can only express the run when the
-    # pinned source selects the SAME dataset the legacy path would load —
-    # for the base timeframe AND for the intrabar timeframe
-    # ``modeling_resolution`` selects. Without this check a 1m intrabar
-    # stored only under another source would be silently dropped on the
-    # job path (``native_adapter`` filters by ``data_source``), changing
-    # fills while reporting success.
-    intrabar_timeframe = resolve_intrabar_timeframe(timeframe, modeling_resolution)
-    candidates = [timeframe] + ([intrabar_timeframe] if intrabar_timeframe else [])
-    try:
-        for candidate in dict.fromkeys(candidates):
-            legacy_entry = ohlcv_store.find_dataset(root, symbol, candidate)
-            if legacy_entry is None:
-                continue  # no dataset anywhere: both paths see no frame
-            pinned_entry = ohlcv_store.find_dataset(
-                root, symbol, candidate, data_source=source
-            )
-            if pinned_entry is None or pinned_entry.path != legacy_entry.path:
-                return None
-    except (ValueError, OSError):
+    if not _pinned_source_matches_legacy(
+        root, symbol, timeframe, modeling_resolution, source
+    ):
         return None
 
     try:
