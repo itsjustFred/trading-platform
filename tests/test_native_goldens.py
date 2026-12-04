@@ -481,6 +481,40 @@ def test_regenerate_check_prints_diff_on_drift(
     assert "native_golden.json" in out
 
 
+def test_regenerate_check_prints_diff_when_trade_count_drifts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#563: --check reports drift as a diff and exit 1. A fresh run whose
+    trade count moved still carries the committed ``regenerated`` stamp
+    (``trades_after`` = the old count); that stale stamp must not make the
+    check fail validation before the diff is printed."""
+    golden_path = _stage_fake_golden(tmp_path)  # 1 trade
+    committed = json.loads(golden_path.read_text(encoding="utf-8"))
+    committed["regenerated"] = {
+        "reason": "initial pin",
+        "date": "2026-01-02",
+        "trades_before": 1,
+        "trades_after": 1,
+    }
+    golden_path.write_text(gen.canonical_golden_text(committed), encoding="utf-8")
+    _stub_regenerate_io(monkeypatch, tmp_path)
+
+    def _three(path: str | Path, data_root: object, **kwargs: object) -> dict:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        payload["expected"]["trades"] = [
+            {**payload["expected"]["trades"][0], "trade_id": i} for i in range(3)
+        ]
+        payload["expected"]["stats"]["total_trades"] = 3
+        return payload
+
+    monkeypatch.setattr(gen, "build_golden_payload", _three)
+    assert gen.regenerate(data_root=tmp_path, check=True) == 1
+    out = capsys.readouterr().out
+    assert "--- " in out and "+++ " in out and "@@" in out
+
+
 def test_golden_rejects_wrong_engine(tmp_path: Path) -> None:
     payload = _fake_golden_payload()
     payload["job"]["engine"] = "vectorbt"

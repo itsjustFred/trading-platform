@@ -443,7 +443,17 @@ def regenerate(
         # Validate the exact payload before it is serialized or diffed: a
         # non-finite number must fail here with the key named, not inside
         # json.dumps.
-        validate_golden(new_payload, path)
+        # In --check mode the fresh payload still carries the committed
+        # ``regenerated`` stamp, whose ``trades_after`` is the OLD count; a
+        # moved trade count would fail that invariant before the drift diff
+        # is printed. The stamp is only rewritten on a write, so --check
+        # validates the fresh content without it.
+        validate_golden(
+            {k: v for k, v in new_payload.items() if k != "regenerated"}
+            if check
+            else new_payload,
+            path,
+        )
         new_text = canonical_golden_text(new_payload)
         if old_text == new_text:
             continue
