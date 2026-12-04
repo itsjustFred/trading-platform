@@ -112,7 +112,9 @@ DISCONNECT_ADAPTERS_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 #: archive ignores its own deadline.
 CLOSE_ARCHIVE_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 #: The deadline handed to ``SignalArchive.close`` inside the close_archive
-#: phase - deliberately tighter than the phase budget above.
+#: phase - deliberately no larger than the phase budget above (the phase
+#: takes ``min`` of the two, so an override that shrinks the phase budget
+#: shrinks this deadline with it).
 CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS = 5.0
 #: Budget for releasing the Twisted reactor's thread pool (cTrader).
 RELEASE_REACTOR_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
@@ -481,10 +483,6 @@ async def shutdown_cleanup(
         budgets = {
             name: per_phase for name in sorted(SHUTDOWN_PHASE_NAMES)
         }
-    else:
-        validate_shutdown_budgets(
-            drain_timeout=drain_timeout, cleanup_timeout=cleanup_timeout
-        )
     ok = True
     # Baseline for the archive-loss check at the end: the archive's counters
     # are cumulative for the process, so only the delta across this cleanup
