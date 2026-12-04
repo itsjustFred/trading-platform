@@ -1684,11 +1684,13 @@ class BrokerReconciliationManager:
         # the only drift-derived state the halt and its release both read
         # (``should_halt`` is ``streak >= threshold``, release is ``streak ==
         # 0``), so the advertised "feed per-position findings into the streak"
-        # policy change has exactly ONE line to edit - and an edit that
-        # reached only the halt, or only the release, could refuse entries
-        # indefinitely on an account whose net book is clean. Position
+        # policy change has exactly ONE line to edit - THIS one - and an edit
+        # that reached only ``should_halt`` instead (halt without release)
+        # would flap halt/resume every pass on a net-clean book and then
+        # refuse entries on a release that never comes, while an edit that
+        # reached only the release would release a halt nobody set. Position
         # findings are report-only on purpose (#422 step 5): they never enter
-        # ``net_drift``.
+        # ``net_drift``. Whoever makes that policy change edits this line.
         net_drift = bool(findings)
         streak = self._streaks.get(account_id, 0) + 1 if net_drift else 0
         self._streaks[account_id] = streak

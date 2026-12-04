@@ -837,7 +837,9 @@ order lists of that symbol, each bounded by its own broker timeout and the
 phase's 60s deadline. Lots the budget cannot reach are reported as
 `position_attribution_unreadable` - named by symbol and signal id - rather
 than silently passing, and the report returns to clean once the legacy lots
-close.
+close. The order is deterministic (symbol, deployment, signal id), so the
+same earliest lots are re-tried every pass and the tail lots beyond the cap
+stay unverified - and loudly reported as such - until the book shrinks.
 
 A claim is only trusted when the position it names is an open position of the
 lot's own symbol, whichever answer named it. A persisted
