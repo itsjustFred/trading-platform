@@ -519,12 +519,13 @@ def test_attribution_refuses_while_a_sibling_holds_the_lock(
         await asyncio.sleep(0.01)
         assert account_order_lock(ACCOUNT).locked()
         # The lock-free caller, exactly the shape a new call site would have.
+        bystander_entry = daemon.prepare_order_with_risk(
+            adapter, deployment, _signal(deployment)
+        )
         with pytest.raises(
             daemon.DeploymentAttributionError, match="without the account"
         ):
-            await daemon.prepare_order_with_risk(
-                adapter, deployment, _signal(deployment)
-            )
+            await bystander_entry
         await holder
 
     asyncio.run(_run_beside_a_sibling_section())
