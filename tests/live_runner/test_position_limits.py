@@ -460,6 +460,42 @@ def test_deployment_cap_below_owned_count_refuses(
     assert excinfo.value.count == 2
 
 
+def test_deployment_cap_refusal_names_the_counting_rule() -> None:
+    """On a book that cannot be split per deployment the deployment count IS
+    the account count, and the refusal must say so.
+
+    Describing a sibling's or a manual position as "attributable to this
+    deployment" sends an operator hunting for positions the deployment does
+    not own - and a cap that looks full on foreign positions is exactly the
+    refusal an operator is most likely to "fix" by disabling the cap."""
+    deployment = _deployment(max_positions=5, max_deployment_positions=2)
+    adapter = _Adapter(positions=_positions(1.0, 1.0, 1.0))
+
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _prepare(adapter, deployment)
+
+    assert excinfo.value.scope == "deployment"
+    assert excinfo.value.basis == daemon.ACCOUNT_COUNT_BASIS
+    assert "cannot be split per deployment" in str(excinfo.value)
+    assert "attributable to this deployment" not in str(excinfo.value)
+
+
+def test_attributed_deployment_cap_refusal_names_the_counting_rule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other half of the wording: once attribution actually ran, the count
+    IS this deployment's, and the refusal says so."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=1)
+    adapter = _shared_hedged(monkeypatch, deployment, owned=(100,))
+
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _prepare(adapter, deployment)
+
+    assert excinfo.value.scope == "deployment"
+    assert excinfo.value.basis == daemon.ATTRIBUTED_BASIS
+    assert "attributable to this deployment" in str(excinfo.value)
+
+
 def test_zero_quantity_position_never_inflates_the_deployment_count(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

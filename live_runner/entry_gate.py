@@ -311,7 +311,7 @@ class EntryGate:
         # call requires (this step runs inside the lock the leased submission
         # path holds); it fails closed like the unreadable-quantity case above.
         try:
-            self._deployment_positions_count = (
+            self._deployment_positions_count, self._deployment_positions_basis = (
                 await daemon._deployment_open_positions_count(
                     self.adapter,
                     self.deployment,
@@ -482,6 +482,7 @@ class EntryGate:
             broker_max_leverage=self._broker_max_leverage,
             current_positions=self._open_positions_count,
             deployment_positions=self._deployment_positions_count,
+            deployment_positions_basis=self._deployment_positions_basis,
         )
         try:
             self._sized_qty = daemon.coerce_positive_live_qty(

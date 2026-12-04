@@ -989,7 +989,9 @@ place `RiskConfig.from_settings` has always read it):
   counts only positions attributable to this deployment. Unset (or `>=
   max_positions`) it resolves to the account cap, so a deployment that never
   sets it behaves exactly as before and the deployment cap can never bind
-  first.
+  first. The refusal names the counting rule: on a book that cannot be split
+  per deployment it says the count is the account count, and only on a shared
+  hedged book does it say the positions are attributable to this deployment.
 
 What counts as "this deployment's" depends on the book:
 

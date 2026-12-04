@@ -199,7 +199,10 @@ def deployment_position_limits(
     because that is the only place live risk settings resolve
     (``RiskConfig.from_settings``); there is no per-account settings store.
     The account cap a deployment enforces is therefore the one its own
-    settings declare, exactly as before.
+    settings declare, exactly as before. It is read through
+    ``RiskConfig.from_settings`` rather than by re-reading the key here, so an
+    alias, clamp or env override added there cannot leave this check and the
+    engine backstop on different values.
 
     ``max_deployment_positions`` is optional: unset (or ``None``) resolves
     to the account cap. Both values are positive integers; a malformed one
@@ -207,11 +210,10 @@ def deployment_position_limits(
     at dispatch.
     """
     values = settings or {}
-    account = coerce_setting_int(
-        values.get("max_positions", RiskConfig().max_positions),
-        field_name="max_positions",
-        minimum=1,
-    )
+    # The single settings -> RiskConfig mapping: the engine backstop enforces
+    # this same value, so a divergence between the two is impossible by
+    # construction rather than by convention.
+    account = RiskConfig.from_settings(values).max_positions
     raw_deployment = values.get("max_deployment_positions")
     deployment = (
         account

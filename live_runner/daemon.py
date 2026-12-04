@@ -669,6 +669,66 @@ def _validate_signal_age_before_wait(
         )
 
 
+#: The per-deployment count was measured by attribution on a shared hedged
+#: book: only positions whose openers resolve exclusively to this
+#: deployment's entry signals.
+ATTRIBUTED_BASIS = "attributed"
+#: The book cannot be split per deployment, so the ACCOUNT count was used as
+#: this deployment's count. The number is the cap's measurement either way;
+#: the basis only says which rule produced it, so a refusal cannot describe a
+#: sibling's or a manual position as this deployment's own.
+ACCOUNT_COUNT_BASIS = "account_count"
+
+
+class PositionLimitError(ValueError):
+    """An open-position cap refused a live entry (#422).
+
+    ``scope`` names which cap bound: ``"account"`` is ``max_positions`` -
+    every open broker position on the account, whoever opened it - and
+    ``"deployment"`` is ``max_deployment_positions`` - this deployment's
+    positions. ``count`` and ``limit`` carry the measured count and the cap
+    so the refusal says exactly what was full, and ``basis`` says which rule
+    measured the deployment count, because on a book that cannot be split per
+    deployment that count is the account count.
+    """
+
+    def __init__(
+        self,
+        *,
+        scope: str,
+        count: int,
+        limit: int,
+        account_id: str,
+        deployment_id: str,
+        symbol: str,
+        basis: str = ATTRIBUTED_BASIS,
+    ) -> None:
+        self.scope = scope
+        self.count = count
+        self.limit = limit
+        self.account_id = account_id
+        self.deployment_id = deployment_id
+        self.symbol = symbol
+        self.basis = basis
+        cap_key = (
+            "max_positions" if scope == "account" else "max_deployment_positions"
+        )
+        if scope == "account":
+            what = "open broker positions on the account"
+        elif basis == ACCOUNT_COUNT_BASIS:
+            what = (
+                "open broker positions on the account, counted as this "
+                "deployment's because the book cannot be split per deployment"
+            )
+        else:
+            what = "open positions attributable to this deployment"
+        super().__init__(
+            f"Refusing live entry for {symbol!r}: {count} {what} meets the "
+            f"{scope} position cap {cap_key}={limit} "
+            f"(account '{account_id}', deployment '{deployment_id}')"
+        )
+
+
 def size_live_signal_for_submission(
     signal: LiveSignal,
     deployment: LiveDeploymentConfig,
@@ -678,6 +738,7 @@ def size_live_signal_for_submission(
     pip_value: float | None = None,
     current_positions: int | None = None,
     deployment_positions: int | None = None,
+    deployment_positions_basis: str = ATTRIBUTED_BASIS,
     broker_max_leverage: float | None = None,
 ) -> LiveSignal:
     """Size a live entry with the deployment's risk config.
@@ -703,6 +764,10 @@ def size_live_signal_for_submission(
             ``current_positions`` is ``None``. Otherwise it always carries a
             count to check: the attributed one on a shared hedged book, and
             the account count everywhere else, so the cap still binds there.
+        deployment_positions_basis: How that count was measured
+            (:data:`ATTRIBUTED_BASIS` or :data:`ACCOUNT_COUNT_BASIS`). It only
+            words the refusal, so a caller that omits it still gets the correct
+            count and the correct cap - just the attributed wording.
         broker_max_leverage: The broker's maximum leverage for the account and
             symbol (#240), already resolved by the caller (``None``/unusable
             fails closed to 1x). It bounds ``max_notional_per_trade`` above 1:
@@ -728,8 +793,10 @@ def size_live_signal_for_submission(
     # refusal names which cap bound. ``max_positions`` is the ACCOUNT-wide
     # cap - every open broker position counts, whoever opened it; the risk
     # engine's own position_limit check stays as the backstop for callers
-    # that bypass this function. ``max_deployment_positions`` counts only
-    # positions attributable to this deployment.
+    # that bypass this function. ``max_deployment_positions`` counts this
+    # deployment's positions - attributed ones on a shared hedged book, the
+    # account count everywhere else, which is why ``basis`` travels with the
+    # count into the refusal.
     limits = deployment_position_limits(deployment.settings)
     if current_positions is not None and trusted_positions >= limits.account:
         raise PositionLimitError(
@@ -754,6 +821,7 @@ def size_live_signal_for_submission(
                 account_id=deployment.account_id,
                 deployment_id=str(deployment.id),
                 symbol=signal.symbol,
+                basis=deployment_positions_basis,
             )
     resolved_timeframe = (
         str(metadata.get("timeframe") or deployment.timeframe).strip() or deployment.timeframe
@@ -2073,47 +2141,6 @@ class UnreadableBrokerPositionQtyError(ValueError):
         }
 
 
-class PositionLimitError(ValueError):
-    """An open-position cap refused a live entry (#422).
-
-    ``scope`` names which cap bound: ``"account"`` is ``max_positions`` -
-    every open broker position on the account, whoever opened it - and
-    ``"deployment"`` is ``max_deployment_positions`` - only positions
-    attributable to this deployment. ``count`` and ``limit`` carry the
-    measured count and the cap so the refusal says exactly what was full.
-    """
-
-    def __init__(
-        self,
-        *,
-        scope: str,
-        count: int,
-        limit: int,
-        account_id: str,
-        deployment_id: str,
-        symbol: str,
-    ) -> None:
-        self.scope = scope
-        self.count = count
-        self.limit = limit
-        self.account_id = account_id
-        self.deployment_id = deployment_id
-        self.symbol = symbol
-        cap_key = (
-            "max_positions" if scope == "account" else "max_deployment_positions"
-        )
-        what = (
-            "open broker positions on the account"
-            if scope == "account"
-            else "open positions attributable to this deployment"
-        )
-        super().__init__(
-            f"Refusing live entry for {symbol!r}: {count} {what} meets the "
-            f"{scope} position cap {cap_key}={limit} "
-            f"(account '{account_id}', deployment '{deployment_id}')"
-        )
-
-
 class DeploymentAttributionError(RuntimeError):
     """The per-deployment open-position count could not be read (#422).
 
@@ -2226,12 +2253,14 @@ async def _deployment_open_positions_count(
     deployment: LiveDeploymentConfig,
     *,
     account_positions_count: int | None,
-) -> int | None:
-    """Open positions attributable to this deployment, for its own cap (#422).
+) -> tuple[int | None, str]:
+    """This deployment's open-position count and how it was measured (#422).
 
-    Returns ``None`` when the account count itself is unknown (the adapter
+    The count is ``None`` when the account count itself is unknown (the adapter
     cannot report positions): the caps then have nothing to check, exactly
-    as before. Otherwise:
+    as before. The basis is :data:`ACCOUNT_COUNT_BASIS` whenever the account
+    count stood in for this deployment's, and :data:`ATTRIBUTED_BASIS` once
+    ``resolve_owned_positions`` ran. Otherwise:
 
     * ``max_deployment_positions`` unset or >= ``max_positions``: the
       deployment cap can never bind before the account cap (the attributed
@@ -2270,12 +2299,12 @@ async def _deployment_open_positions_count(
     reconciliation is its backstop.
     """
     if account_positions_count is None:
-        return None
+        return None, ACCOUNT_COUNT_BASIS
     limits = deployment_position_limits(deployment.settings)
     if limits.deployment >= limits.account:
-        return account_positions_count
+        return account_positions_count, ACCOUNT_COUNT_BASIS
     if not await _adapter_proven_hedged(adapter):
-        return account_positions_count
+        return account_positions_count, ACCOUNT_COUNT_BASIS
     try:
         siblings = await asyncio.to_thread(
             list_live_deployments_for_account, deployment.account_id
@@ -2290,7 +2319,7 @@ async def _deployment_open_positions_count(
         row for row in siblings if str(row.id) != str(deployment.id)
     ]
     if not others:
-        return account_positions_count
+        return account_positions_count, ACCOUNT_COUNT_BASIS
     if not adapter_implements(adapter, BaseLiveAdapter.resolve_owned_positions):
         raise DeploymentAttributionError(
             f"Account '{deployment.account_id}' is a proven hedging book shared "
@@ -2329,7 +2358,7 @@ async def _deployment_open_positions_count(
         str(deployment.id),
         owned_count,
         len(resolution.unresolved),
-        len(getattr(resolution, "foreign_position_ids", ())),
+        len(resolution.foreign_position_ids),
         limits.account,
         limits.deployment,
         extra={
@@ -2338,15 +2367,13 @@ async def _deployment_open_positions_count(
                 "account_id": deployment.account_id,
                 "owned_positions": owned_count,
                 "unresolved_positions": len(resolution.unresolved),
-                "foreign_positions": len(
-                    getattr(resolution, "foreign_position_ids", ())
-                ),
+                "foreign_positions": len(resolution.foreign_position_ids),
                 "account_cap": limits.account,
                 "deployment_cap": limits.deployment,
             }
         },
     )
-    return owned_count
+    return owned_count, ATTRIBUTED_BASIS
 
 
 async def _resolve_account_balance(
