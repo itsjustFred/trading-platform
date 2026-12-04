@@ -2856,6 +2856,188 @@ def test_net_drift_excludes_position_findings(isolated_db, tmp_path) -> None:
     assert report.mismatches is True
 
 
+def test_budget_only_position_findings_stay_out_of_the_streak(
+    isolated_db, tmp_path
+) -> None:
+    """A healthy legacy book whose ONLY position findings are the resolver
+    budget skipping lots (more open lots than ``MAX_POSITION_RESOLVER_LOOKUPS``)
+    is net-clean: the streak and the entry halt stay where they are, so
+    folding position findings into the drift term without first filtering the
+    budget and unreadable classes is what this pins against."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    lots = MAX_POSITION_RESOLVER_LOOKUPS + 1
+    for index in range(lots):
+        _entry_signal(
+            DEPLOYMENT_ID,
+            qty=10.0,
+            broker_order_id=f"ord-{index}",
+            position_id=None,
+        )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(100 + index, 10.0) for index in range(lots)],
+        orders=[],
+        stops_supported=False,
+    )
+    halted: list[str] = []
+    manager = _manager(tmp_path, halted)
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    assert "resolver_budget_exhausted" in {
+        f.detail.get("reason") for f in report.position_findings
+    }
+    assert report.position_findings
+    assert report.findings == ()
+    assert report.consecutive_mismatches == 0
+    assert report.entries_halted_deployment_ids == ()
+    assert halted == []
+
+
+def test_a_timestamp_bearing_error_text_does_not_re_page(
+    isolated_db, tmp_path, caplog, monkeypatch
+) -> None:
+    """The finding-set signature hashes identity fields, not exception text:
+    a failing read whose message carries an elapsed time or timestamp varies
+    every pass, and hashing it would page the alert at every interval instead
+    of on change and on the bounded cadence."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    from live_runner import broker_reconciliation as broker_reconciliation_module
+
+    def unreadable_ledger(account_id: str):
+        raise RuntimeError(f"database is down for {time.monotonic()}s of waiting")
+
+    monkeypatch.setattr(
+        broker_reconciliation_module,
+        "list_live_account_open_position_lots",
+        unreadable_ledger,
+    )
+
+    with caplog.at_level("INFO"):
+        _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
+        _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
+
+    unreadable = {
+        f.detail["error"] for f in manager._reports[ACCOUNT_ID].position_findings
+    }
+    assert len(unreadable) == 1
+    paged = [
+        record
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert")
+        == "broker_reconciliation_position_mismatch"
+    ]
+    # One page for the new set; the identical set re-reads as unchanged even
+    # though its error text carries a fresh "elapsed" value every pass.
+    assert len(paged) == 1
+
+
+def test_zero_volume_position_rows_are_skipped_and_counted(
+    isolated_db, tmp_path, caplog
+) -> None:
+    """A broker row with a real position id and no volume has nothing to
+    reconcile (the net view drops it the same way), so it is skipped rather than
+    reported as a permanent unclaimed position - and counted, so the skip is
+    visible. A row whose quantity cannot be read at all is NOT "no volume": it
+    stays in the map and fails its claim loudly."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[
+            _position_row(101, 10.0),
+            _position_row(102, 0.0),
+        ],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    with caplog.at_level("INFO"):
+        report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    assert report.position_findings == ()
+    assert report.ok is True
+    shape = [
+        record
+        for record in caplog.records
+        if record.getMessage()
+        == "Broker reconciliation per-position pass complete"
+    ]
+    assert shape
+    assert shape[-1].data["zero_volume_position_rows"] == 1
+
+
+def test_a_wedged_ledger_read_fails_closed_instead_of_hanging(
+    isolated_db, tmp_path, monkeypatch
+) -> None:
+    """The two ledger reads are bounded like the broker ones: a blocked
+    database call must not hang ``reconcile_account`` - the loop catches
+    exceptions, not a hang, and every later account's pass would stall behind
+    this one with no log naming the account."""
+    from live_runner import broker_reconciliation as broker_reconciliation_module
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+
+    def wedged(account_id: str):
+        import threading
+
+        threading.Event().wait(30)
+        return []
+
+    monkeypatch.setattr(
+        broker_reconciliation_module,
+        "list_live_account_open_position_lots",
+        wedged,
+    )
+    monkeypatch.setattr(
+        broker_reconciliation_module, "POSITION_DB_READ_TIMEOUT_SECONDS", 0.05
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    # The pass completed: the read failed closed as an unreadable attribution,
+    # the net floor still ran, and the account is readable.
+    assert report.findings == ()
+    assert report.unreadable is False
+    assert report.ok is False
+    assert [f.kind for f in report.position_findings] == [
+        "position_attribution_unreadable"
+    ]
+    assert "ledger read failed" in report.position_findings[0].detail["error"]
+
+
 def test_hedged_adapter_without_the_resolver_stays_per_symbol_only(
     isolated_db, tmp_path
 ) -> None:

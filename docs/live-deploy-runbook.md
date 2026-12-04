@@ -814,8 +814,10 @@ reports, per deployment and position id:
 
 These findings page the ops alert channel with
 `alert=broker_reconciliation_position_mismatch` when the account's finding set
-CHANGES - the alert carries a digest of the set, so a second deployment's
-drift inside the sink's dedup window still pages. While the set repeats the
+CHANGES - the alert carries a digest of the set's stable identity fields, so a
+second deployment's drift inside the sink's dedup window still pages, and a
+failing read whose message carries an elapsed time or timestamp does not read
+as a change every pass. While the set repeats the
 pass logs a plain INFO line (no alert
 marker - a marker would bypass the alert sink's level floor and page every
 pass) and re-pages on a bounded cadence

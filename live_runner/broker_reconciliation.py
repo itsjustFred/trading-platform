@@ -89,6 +89,11 @@ DEFAULT_CONSECUTIVE_MISMATCHES = 2
 MIN_RECONCILIATION_INTERVAL_SECONDS = 30
 MAX_RECONCILIATION_INTERVAL_SECONDS = 86_400
 MAX_CONSECUTIVE_MISMATCHES = 10
+#: Bound on one of the per-position pass's two ledger reads. A broker read
+#: has its own request timeout; a database read can block on a lock or a scan
+#: of a grown ledger, and an unbounded one here would hang the whole
+#: sequential reconcile loop.
+POSITION_DB_READ_TIMEOUT_SECONDS = 30.0
 RECONCILIATION_REPORT_FILENAME = "broker_reconciliation_report.json"
 #: How the per-position pass answered which broker position a ledger lot
 #: owns. Persisted: the ``broker_position_id`` its fills recorded (#577),
@@ -579,6 +584,39 @@ def _position_qty_tolerance_for(
         symbol,
         config.qty_tolerance,
         include_adapter_default=config.qty_tolerance_includes_adapter_default,
+    )
+
+
+#: Detail keys left out of the finding-set signature. ``error`` carries
+#: exception text, which can vary between passes even for the same failure
+#: (an elapsed time, a timestamp, a correlation id) - hashing it would make an
+#: unchanged set read as CHANGED on every pass and flood the alert channel. Any
+#: future detail key whose value can vary between two identical passes belongs
+#: here.
+_FINDING_SIGNATURE_EXCLUDED_DETAIL_KEYS = frozenset({"error"})
+
+
+def _finding_signature(findings: list[ReconciliationFinding]) -> str:
+    """A stable digest of one pass's finding set - identity fields only.
+
+    Drive the change detection and the alert digest from this, never from the
+    raw finding dicts: a per-pass-varying value would flip the signature every
+    pass, page the alert at every interval and defeat the bounded cadence.
+    """
+    return json.dumps(
+        [
+            {
+                "kind": finding.kind,
+                "detail": {
+                    key: value
+                    for key, value in finding.detail.items()
+                    if key not in _FINDING_SIGNATURE_EXCLUDED_DETAIL_KEYS
+                },
+            }
+            for finding in findings
+        ],
+        sort_keys=True,
+        default=str,
     )
 
 
@@ -1281,11 +1319,27 @@ class BrokerReconciliationManager:
             )
             return []
         try:
-            lots = await asyncio.to_thread(
-                list_live_account_open_position_lots, account_id
+            # Database reads, bounded like the broker ones: a blocked
+            # query (lock contention, a scan on a grown ledger) must not hang
+            # ``reconcile_account`` - the loop catches exceptions, not a hang,
+            # and every later account's pass would stall behind this one with
+            # no log naming the account. A read that outlives its timeout
+            # leaves its task tracked in the report-only phase's own set, so
+            # the next pass fails the resolver path closed instead of piling
+            # threads onto a starved executor.
+            lots = await _shielded_read(
+                asyncio.to_thread(
+                    list_live_account_open_position_lots, account_id
+                ),
+                POSITION_DB_READ_TIMEOUT_SECONDS,
+                pending,
             )
-            attributions = await asyncio.to_thread(
-                list_live_broker_position_attributions, account_id
+            attributions = await _shielded_read(
+                asyncio.to_thread(
+                    list_live_broker_position_attributions, account_id
+                ),
+                POSITION_DB_READ_TIMEOUT_SECONDS,
+                pending,
             )
         except Exception as exc:  # except-kind: money-decision
             return [
@@ -1324,6 +1378,7 @@ class BrokerReconciliationManager:
         positions_by_id: dict[int, Mapping[str, Any]] = {}
         anonymous_rows: list[Mapping[str, Any]] = []
         duplicated_position_ids: list[int] = []
+        zero_volume_position_ids: list[int] = []
         for row in snapshot.positions:
             if not isinstance(row, Mapping):
                 continue
@@ -1336,6 +1391,18 @@ class BrokerReconciliationManager:
                 # from the pass silently, so the duplication is reported
                 # instead of being overwritten.
                 duplicated_position_ids.append(row_position_id)
+            elif (
+                (row_qty := self._position_row_qty(row)) is not None
+                and abs(row_qty) <= 0.0
+            ):
+                # A position the broker reports with no volume has nothing to
+                # reconcile. The net view drops zero-net symbols the same way
+                # (``_parse_positions``); keeping it here would leave a
+                # permanent unclaimed-position finding that only an operator's
+                # dust close clears. An UNPARSEABLE qty is not "no volume": a
+                # row that cannot be read stays in the map and fails the claim
+                # loudly. Counted, so the shape line still shows the skips.
+                zero_volume_position_ids.append(row_position_id)
             else:
                 positions_by_id[row_position_id] = row
 
@@ -1685,6 +1752,7 @@ class BrokerReconciliationManager:
                     "open_lots": len(ordered_lots),
                     "attribution_rows": len(attributions),
                     "attribution_rows_unparseable": unparseable_attribution_rows,
+                    "zero_volume_position_rows": len(zero_volume_position_ids),
                     "resolver_lookups": resolver_lookups,
                     "claims_via_persisted_id": claims_via_persisted,
                     "claims_via_opener_resolver": claims_via_resolver,
@@ -1931,11 +1999,7 @@ class BrokerReconciliationManager:
             # a jittering float - would flip "changed" every pass and re-fire
             # the alert at every interval, which is the fatigue this shape is
             # here to avoid; keep such values out of the finding details.
-            signature = json.dumps(
-                [finding.to_dict() for finding in position_findings],
-                sort_keys=True,
-                default=str,
-            )
+            signature = _finding_signature(position_findings)
             changed = self._position_finding_signatures.get(account_id) != signature
             self._position_finding_signatures[account_id] = signature
             unchanged_passes = 0 if changed else (
