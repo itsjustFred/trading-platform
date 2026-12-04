@@ -11,6 +11,7 @@ import pytest
 
 from live_runner.base_adapter import BrokerOrderView, ProtectiveStop
 from live_runner.broker_reconciliation import (
+    MAX_POSITION_RESOLVER_LOOKUPS,
     BrokerReconciliationManager,
     load_reconciliation_report,
 )
@@ -1943,6 +1944,114 @@ def test_hedged_attribution_error_is_a_finding(isolated_db, tmp_path) -> None:
     kinds = {finding.kind for finding in report.position_findings}
     assert "position_attribution_unreadable" in kinds
     assert report.ok is False
+
+
+def test_position_resolver_reads_are_bounded_and_fail_closed(isolated_db, tmp_path) -> None:
+    """A legacy book (every lot predates ``broker_position_id``) costs at most
+    ``MAX_POSITION_RESOLVER_LOOKUPS`` order-list reads per pass; the lots the
+    budget could not reach stay unverified instead of silently passing."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    legacy_lots = MAX_POSITION_RESOLVER_LOOKUPS + 2
+    for index in range(legacy_lots):
+        _entry_signal(
+            DEPLOYMENT_ID,
+            qty=10.0,
+            broker_order_id=f"ord-{index}",
+            position_id=None,
+        )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[
+            _position_row(100 + index, 10.0) for index in range(legacy_lots)
+        ],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    unreadable = [
+        f
+        for f in report.position_findings
+        if f.kind == "position_attribution_unreadable"
+    ]
+    assert len(adapter.resolve_calls) == MAX_POSITION_RESOLVER_LOOKUPS
+    assert len(unreadable) == legacy_lots - MAX_POSITION_RESOLVER_LOOKUPS
+    assert "resolver budget exhausted" in unreadable[0].detail["error"]
+    # Report-only, as every position finding: the net-per-symbol floor stays
+    # clean, so the streak and the entry halt are untouched.
+    assert report.ok is False
+    assert report.consecutive_mismatches == 0
+    assert report.entries_halted_deployment_ids == ()
+
+
+def test_position_mismatches_never_feed_the_streak_or_the_halt(
+    isolated_db, tmp_path
+) -> None:
+    """The served ``mismatches`` flag is deliberately wider than the streak
+    input: per-position drift marks the report but only the net-per-symbol
+    floor counts passes and halts entries (#422 step 5)."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=999
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    halted: list[str] = []
+    manager = _manager(tmp_path, halted)
+
+    report = None
+    for _ in range(3):
+        report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    assert report.position_findings
+    assert report.ok is False
+    assert report.mismatches is True
+    assert report.consecutive_mismatches == 0
+    assert report.entries_halted_deployment_ids == ()
+    assert halted == []
+
+
+def test_unreadable_account_type_logs_and_keeps_the_per_symbol_check(
+    isolated_db, tmp_path, caplog
+) -> None:
+    """A proven cTrader read that fails (``account_type()`` is ``None``) skips
+    the per-position pass by design, but says so: the skip is observable
+    instead of silent, and the net-per-symbol floor is unchanged."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=999
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        account_type=None,
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    with caplog.at_level("WARNING"):
+        report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    assert report.position_findings == ()
+    assert report.ok is True
+    assert any(
+        getattr(record, "data", {}).get("alert")
+        == "broker_reconciliation_account_type_unreadable"
+        for record in caplog.records
+    )
 
 
 def test_list_live_broker_position_attributions(isolated_db) -> None:

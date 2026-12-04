@@ -11,7 +11,12 @@ positions and working orders are account-level), the two views on a schedule:
   working list is confirmed against the broker's own order state first: a
   terminal order (expired DAY/GTC leg, cancelled IOC remainder, operator
   cancel) is not a mismatch, while working or unknown stays fail closed;
-* protective stops vs open broker positions, for adapters that can list them.
+* protective stops vs open broker positions, for adapters that can list them;
+* on a proven-hedging account, every open ledger lot mapped to exactly one
+  open broker position (#422 step 5). This pass is report-only by design: its
+  findings alert and mark the report but never feed the mismatch streak or the
+  entry halt, and its broker reads are bounded like the per-order ones (a
+  lookup cap plus one phase deadline; lots past the budget fail closed).
 
 Unreadable broker state is a mismatch (fail closed), but never flaps: a halt
 requires ``consecutive_mismatches`` (default 2) consecutive bad passes, and a
@@ -99,6 +104,21 @@ MAX_ORDER_STATE_LOOKUPS = 10
 #: has its own broker timeout, but ten slow-but-answering brokers must not
 #: serialize into a pass that takes minutes to fail closed.
 ORDER_STATE_LOOKUP_PHASE_TIMEOUT_SECONDS = 60.0
+#: Cap on opener-resolver lookups in one per-position pass (#422 step 5).
+#: Every lookup may read a position's order list at the broker, and a legacy
+#: book - lots whose entry fills predate ``live_executions.broker_position_id``
+#: (#577), the documented fallback population - would otherwise turn one
+#: ``reconcile_account`` into an unbounded number of reads and stall every
+#: other account's pass, streak and report behind it. The same bound the
+#: per-order state-lookup phase already carries. Lots the budget cannot reach
+#: fail closed as ``position_attribution_unreadable`` rather than passing
+#: silently. Persisted ids cost no lookup, so a #577-onward book is never
+#: capped at all.
+MAX_POSITION_RESOLVER_LOOKUPS = 10
+#: One deadline for the whole resolver phase, mirroring the per-order phase:
+#: ten slow-but-answering brokers must not serialize into a pass that takes
+#: minutes to fail closed.
+POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS = ORDER_STATE_LOOKUP_PHASE_TIMEOUT_SECONDS
 
 
 def _track_read_task(
@@ -199,6 +219,12 @@ class AccountReconciliationReport:
 
     @property
     def mismatches(self) -> bool:
+        # Deliberately wider than the streak input (``mismatched`` in
+        # ``reconcile_account``): the served flag means "this pass found
+        # drift", the streak means "the net-per-symbol floor found drift"
+        # and is what halts entries. Only per-symbol findings move
+        # ``consecutive_mismatches``; ``position_findings`` alert and mark the
+        # report and stop there (#422 step 5).
         return (
             self.unreadable
             or bool(self.findings)
@@ -1046,6 +1072,16 @@ class BrokerReconciliationManager:
 
     @staticmethod
     def _position_row_id(row: Mapping[str, Any]) -> int | None:
+        """The broker's per-position id from one ``get_positions`` row.
+
+        Part of the adapter's position-row contract this pass consumes by key
+        name: a cTrader row carries ``position_id`` (set only when positive,
+        so a row without it is anonymous) and the signed ``qty`` that
+        ``_position_row_qty`` reads. Renaming either key in the adapter turns
+        every position anonymous - loud ``position_without_ledger_lot`` /
+        ``position_lot_missing`` findings on the first pass - rather than
+        silently mis-attributing lots.
+        """
         raw = row.get("position_id")
         if raw is None or isinstance(raw, bool):
             return None
@@ -1062,6 +1098,7 @@ class BrokerReconciliationManager:
         adapter: BaseLiveAdapter,
         snapshot: BrokerStateSnapshot,
         config: BrokerReconciliationConfig,
+        pending: set[asyncio.Task[Any]],
     ) -> list[ReconciliationFinding]:
         """Per-deployment, per-position check on proven-hedged accounts (#422).
 
@@ -1083,6 +1120,26 @@ class BrokerReconciliationManager:
             account_type = await adapter.account_type()
         except Exception:  # except-kind: money-decision
             account_type = None
+        if account_type is None and adapter_implements(
+            adapter, BaseLiveAdapter.account_type
+        ):
+            # "Not proven hedged" skips the pass by design, but a broker whose
+            # adapter CAN report the type and reports nothing has an unreadable
+            # read, and a silently skipped check is the failure this log makes
+            # impossible: cross-attribution and volume drift would go
+            # unreported for the adapter's whole negative-cache window with no
+            # trace. Alpaca and every adapter without the concept of an account
+            # type stay silent - they are not in a degraded mode.
+            logger.warning(
+                "Broker reconciliation could not read the account type; "
+                "per-position check skipped",
+                extra={
+                    "data": {
+                        "alert": "broker_reconciliation_account_type_unreadable",
+                        "account_id": account_id,
+                    }
+                },
+            )
         if account_type != "hedged":
             return []
         if not adapter_implements(
@@ -1142,6 +1199,15 @@ class BrokerReconciliationManager:
 
         findings: list[ReconciliationFinding] = []
         claims: dict[int, list[dict[str, Any]]] = {}
+        # The resolver may read a position's order list at the broker, so the
+        # pass carries the same bounded-read contract as the per-order
+        # state-lookup phase: a lookup cap, one phase deadline, shielded reads
+        # tracked in ``pending`` (a still-running read skips the rest, a hung
+        # one fails the NEXT pass closed instead of stacking threads). A lot
+        # the budget cannot reach is unverified, never silently resolved.
+        loop = asyncio.get_running_loop()
+        resolver_deadline = loop.time() + POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS
+        resolver_lookups = 0
         ordered_lots = sorted(
             lots,
             key=lambda lot: (
@@ -1182,9 +1248,32 @@ class BrokerReconciliationManager:
                 position_id = persisted[0]
             else:
                 resolved_via = "resolver"
+                resolver_budget_left = resolver_deadline - loop.time()
+                if (
+                    resolver_lookups >= MAX_POSITION_RESOLVER_LOOKUPS
+                    or resolver_budget_left <= 0
+                    or any(not task.done() for task in pending)
+                ):
+                    findings.append(
+                        _finding(
+                            "position_attribution_unreadable",
+                            **base_detail,
+                            error=(
+                                "resolver budget exhausted: at most "
+                                f"{MAX_POSITION_RESOLVER_LOOKUPS} opener "
+                                "resolver lookups or "
+                                f"{POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS:g}s "
+                                "per pass; this lot stays unverified"
+                            ),
+                        )
+                    )
+                    continue
+                resolver_lookups += 1
                 try:
-                    resolved = await adapter.resolve_exit_position_target(
-                        symbol, signal_id
+                    resolved = await _shielded_read(
+                        adapter.resolve_exit_position_target(symbol, signal_id),
+                        min(resolver_budget_left, BROKER_READ_TIMEOUT_SECONDS),
+                        pending,
                     )
                 except Exception as exc:  # except-kind: money-decision
                     findings.append(
@@ -1251,6 +1340,14 @@ class BrokerReconciliationManager:
                         broker_qty=broker_qty,
                         ledger_qty=expected_qty,
                         qty_tolerance=tolerance,
+                        # How the lot claimed the position, so an operator can
+                        # see whether the match is only the persisted
+                        # ``broker_position_id`` (trusted without an order-list
+                        # cross-check by design, #422 step 5 scope) or a proven
+                        # opener read. A persisted match that is simply wrong
+                        # is not cross-checked: the cost rule keeps the cheap
+                        # answer.
+                        resolved_via=resolved_via,
                     )
                 )
 
@@ -1405,6 +1502,7 @@ class BrokerReconciliationManager:
                         adapter=adapter,
                         snapshot=snapshot,
                         config=config,
+                        pending=pending,
                     )
                 except Exception as exc:  # except-kind: money-decision
                     logger.warning(
