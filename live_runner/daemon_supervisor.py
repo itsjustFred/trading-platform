@@ -377,12 +377,17 @@ async def shutdown_cleanup(
     cleanup falls back to a uniform per-phase budget so every phase still
     runs under a deadline; the refusal is logged as an ERROR.
     """
-    if cleanup_timeout is not None and not (
-        0 < cleanup_timeout <= DEFAULT_CLEANUP_TIMEOUT_SECONDS
+    if (
+        not 0 < drain_timeout <= DEFAULT_DRAIN_TIMEOUT_SECONDS
+        or (
+            cleanup_timeout is not None
+            and not 0 < cleanup_timeout <= DEFAULT_CLEANUP_TIMEOUT_SECONDS
+        )
     ):
-        # An out-of-range override is a caller bug, not table drift: refuse
-        # it with the canonical message before the fail-soft path below can
-        # mistake the over-budget uniform budgets for a drifted table.
+        # Out-of-range numeric overrides are caller bugs, not table drift:
+        # refuse them with the canonical message before the fail-soft path
+        # below can see them (``validate_shutdown_budgets`` checks the
+        # numeric budgets before the table, so an override error wins).
         validate_shutdown_budgets(
             drain_timeout=drain_timeout, cleanup_timeout=cleanup_timeout
         )
@@ -406,8 +411,6 @@ async def shutdown_cleanup(
         budgets = {
             name: per_phase for name in sorted(SHUTDOWN_PHASE_NAMES)
         }
-        if not 0 < drain_timeout <= DEFAULT_DRAIN_TIMEOUT_SECONDS:
-            drain_timeout = DEFAULT_DRAIN_TIMEOUT_SECONDS
     else:
         validate_shutdown_budgets(
             drain_timeout=drain_timeout, cleanup_timeout=cleanup_timeout
@@ -679,21 +682,28 @@ class WorkerJoinTimeout(RuntimeError):
     """
 
 
-def require_cpython_asyncio_loop() -> None:
-    """Refuse to run the daemon on a non-asyncio event loop.
+def require_verifiable_worker_join() -> None:
+    """Refuse to run the daemon on a loop whose workers the join cannot verify.
 
-    ``join_default_executor`` reads the loop's private ``_default_executor``
-    at shutdown and fails closed when it is absent. That attribute is a
-    CPython asyncio implementation detail: a foreign loop policy (uvloop is
-    in ``requirements.txt``) or a CPython rename would turn every graceful
-    stop into a ``WorkerJoinTimeout`` that keeps the single-instance lock
-    until process death - so the check runs once here, at ``run_daemon``
-    entry before the lock, instead of at every shutdown.
+    ``join_default_executor`` reads the loop's ``_default_executor`` at
+    shutdown and fails closed when it is absent. CPython's asyncio loops
+    always carry the attribute (``None`` until the first ``to_thread``);
+    a foreign loop implementation does not - uvloop is in
+    ``requirements.txt``, and its ``Loop`` has no such attribute (verified
+    against the installed package). Running under one would turn every
+    graceful stop into a ``WorkerJoinTimeout`` that keeps the
+    single-instance lock until process death, so the check runs once here,
+    at ``run_daemon`` entry before the lock.
+
+    The attribute itself is the contract, not the loop's module name: any
+    loop that exposes a default executor the join can shut down and verify
+    is acceptable, and a look-alike module name proves nothing.
     """
     loop = asyncio.get_running_loop()
-    if not type(loop).__module__.startswith("asyncio."):
+    if not hasattr(loop, "_default_executor"):
         raise RuntimeError(
-            "the live daemon requires a CPython asyncio event loop; got "
+            "the live daemon requires an event loop that exposes a default "
+            "executor for ``asyncio.to_thread`` work; got "
             f"{type(loop).__module__}.{type(loop).__qualname__} - a loop "
             "policy change (uvloop is the known incompatible one) must be "
             "validated against the shutdown worker join before the daemon "

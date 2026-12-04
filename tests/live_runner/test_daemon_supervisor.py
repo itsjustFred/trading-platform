@@ -945,18 +945,20 @@ class TestWorkerJoin:
             f"saw {[r.getMessage() for r in phase_log.records]}"
         )
 
-    def test_require_cpython_asyncio_loop_accepts_the_running_loop(self) -> None:
+    def test_require_verifiable_worker_join_accepts_the_running_loop(self) -> None:
         async def _probe() -> None:
-            supervisor.require_cpython_asyncio_loop()
+            supervisor.require_verifiable_worker_join()
 
         asyncio.run(_probe())
 
-    def test_require_cpython_asyncio_loop_refuses_a_foreign_loop(
+    def test_require_verifiable_worker_join_refuses_a_foreign_loop(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A loop policy change (uvloop is in requirements) must fail once at
-        ``run_daemon`` entry, not turn every graceful stop into a
-        ``WorkerJoinTimeout`` that keeps the lock until process death."""
+        """A loop policy change (uvloop is in requirements, and its ``Loop``
+        has no ``_default_executor`` - verified against the installed
+        package) must fail once at ``run_daemon`` entry, not turn every
+        graceful stop into a ``WorkerJoinTimeout`` that keeps the lock
+        until process death."""
 
         class _ForeignLoop:
             pass
@@ -970,8 +972,39 @@ class TestWorkerJoin:
             monkeypatch.setattr(
                 asyncio, "get_running_loop", lambda: _ForeignLoop()
             )
-            with pytest.raises(RuntimeError, match="asyncio event loop"):
-                supervisor.require_cpython_asyncio_loop()
+            with pytest.raises(RuntimeError, match="default executor"):
+                supervisor.require_verifiable_worker_join()
+
+        asyncio.run(_probe())
+
+    def test_require_verifiable_worker_join_checks_the_attribute_not_the_name(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The contract is the executor attribute the join reads, not the
+        loop's module name: a foreign-looking loop that exposes
+        ``_default_executor`` passes, and an ``asyncio.*``-named loop without
+        it is refused - the module-name heuristic could get both wrong."""
+
+        class _ExecutorLoop:
+            _default_executor = None
+
+        _ExecutorLoop.__module__ = "uvloop.loop"
+
+        class _AsyncioNamedLoop:
+            pass
+
+        _AsyncioNamedLoop.__module__ = "asyncio.base_events"
+
+        async def _probe() -> None:
+            monkeypatch.setattr(
+                asyncio, "get_running_loop", lambda: _ExecutorLoop()
+            )
+            supervisor.require_verifiable_worker_join()  # must not raise
+            monkeypatch.setattr(
+                asyncio, "get_running_loop", lambda: _AsyncioNamedLoop()
+            )
+            with pytest.raises(RuntimeError, match="default executor"):
+                supervisor.require_verifiable_worker_join()
 
         asyncio.run(_probe())
 
