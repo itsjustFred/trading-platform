@@ -637,8 +637,10 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
             # broker-calendar caches) where the legacy artifact used the
             # symbol-shape heuristics. Invariant this buys: a routed cell
             # artifact must not carry the venue inputs the legacy artifact
-            # never wrote — #596 revisits this deliberately. The provenance
-            # keys themselves stay.
+            # never wrote — #596 revisits this deliberately. The
+            # ``execution_context`` dict itself stays (symbols, engine,
+            # timeframes...) and so do the other provenance keys; only
+            # ``data_dir``/``data_source`` are removed.
             meta_data = (
                 backtest_result.meta.data
                 if isinstance(backtest_result.meta.data, dict)

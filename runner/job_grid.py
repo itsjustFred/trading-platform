@@ -177,7 +177,10 @@ def _pinned_source_matches_legacy(
             pinned_entry = ohlcv_store.find_dataset(
                 root, symbol, candidate, data_source=source
             )
-            if pinned_entry is None or pinned_entry.path != legacy_entry.path:
+            if (
+                pinned_entry is None
+                or pinned_entry.path.resolve() != legacy_entry.path.resolve()
+            ):
                 return False
             if candidate == timeframe:
                 continue  # two-sidedness already probed by ``_cell_data_pin``
