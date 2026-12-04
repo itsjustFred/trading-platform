@@ -6371,29 +6371,21 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         unknown: list[str] = []
         # `ProtoOAReconcileRes` names the repeated field `order`, not `orders`.
         for order in self._cancellable_working_orders(reconcile_res):
-            if wanted is not None:
-                order_symbol = self._order_symbol_name(order)
-                if not order_symbol:
-                    # Cannot prove this working order is foreign to the
-                    # wanted symbols: record it unknown so the caller's
-                    # stamp stays closed.
-                    unknown.append(f"order:{getattr(order, 'orderId', None)!r}")
-                    continue
-                if order_symbol not in wanted:
-                    continue
-            order_id = self._positive_int(getattr(order, "orderId", 0))
-            if order_id is None:
-                unidentified.append(f"order:{getattr(order, 'orderId', None)!r}")
+            item = await self._cancel_detached_order(order, wanted)
+            if item is None:
+                cancelled += 1
                 continue
-            item = await self._cancel_detached_order(order_id)
-            if item is not None:
-                bucket, item_ref = item
-                if bucket == "failed":
-                    failed.append(item_ref)
-                else:
-                    unknown.append(item_ref)
+            bucket, item_ref = item
+            if bucket == "skipped":
+                # Another deployment's order on a symbol this sweep does not
+                # name: not this sweep's business, and not a silent one.
                 continue
-            cancelled += 1
+            if bucket == "unidentified":
+                unidentified.append(item_ref)
+            elif bucket == "failed":
+                failed.append(item_ref)
+            else:
+                unknown.append(item_ref)
         return ControlOutcome(
             completed=cancelled,
             unidentified=tuple(unidentified),
@@ -6427,16 +6419,35 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 continue
             yield order
 
-    async def _cancel_detached_order(self, order_id: int) -> tuple[str, str] | None:
-        """Cancel one detached order: its outcome bucket, or ``None`` when done.
+    async def _cancel_detached_order(
+        self, order: Any, wanted: Collection[str] | None
+    ) -> tuple[str, str] | None:
+        """Handle one working detached order: ``None`` done, else ``(bucket, item)``.
 
-        ``("failed", id)`` for a broker refusal and ``("unknown", id)`` for an
-        answer that cannot be classified - the cancel may or may not have
-        landed, so the item is neither done nor refused - and ``None`` when the
-        broker confirmed the cancel. A terminal auth failure raises out of here
-        and ends the sweep, which is correct: the connection is no longer
-        usable and the remaining cancels would fail too.
+        ``None`` when the broker confirmed the cancel. Otherwise ``bucket`` is
+        the ControlOutcome field the item belongs in: ``unidentified`` when the
+        order carries no readable id, ``skipped`` for an order outside a
+        symbol-scoped sweep, ``failed`` for a broker refusal, and ``unknown``
+        for an answer this client cannot classify (the cancel may or may not
+        have landed, so the item is neither done nor refused) - or for a symbol
+        that cannot be resolved under a symbol scope, which cannot be proven
+        foreign and must keep the caller's stamp closed instead of reading as
+        "already flat". A terminal auth failure raises out of here and ends the
+        sweep, which is correct: the connection is no longer usable and the
+        remaining cancels would fail too.
         """
+        if wanted is not None:
+            order_symbol = self._order_symbol_name(order)
+            if not order_symbol:
+                # Cannot prove this working order is foreign to the wanted
+                # symbols: report it unknown so the caller's stamp stays
+                # closed.
+                return "unknown", f"order:{getattr(order, 'orderId', None)!r}"
+            if order_symbol not in wanted:
+                return "skipped", ""
+        order_id = self._positive_int(getattr(order, "orderId", 0))
+        if order_id is None:
+            return "unidentified", f"order:{getattr(order, 'orderId', None)!r}"
         try:
             await self._cancel_order_id(order_id)
         except CTraderApiError as exc:
