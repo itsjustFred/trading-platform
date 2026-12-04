@@ -572,9 +572,10 @@ def test_omitted_deployment_count_cannot_guess_the_cap() -> None:
 
     # The guard is two-directional: half of the pair is not enough either way,
     # because it would leave the other cap unchecked while looking complete.
+    signal = _signal(equal_caps)
     with pytest.raises(ValueError, match="current_positions is required"):
         daemon.size_live_signal_for_submission(
-            _signal(equal_caps),
+            signal,
             equal_caps,
             account_balance=100_000.0,
             deployment_positions=1,

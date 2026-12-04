@@ -742,74 +742,33 @@ class PositionLimitError(ValueError):
         )
 
 
-def size_live_signal_for_submission(
+def _check_position_caps(
     signal: LiveSignal,
     deployment: LiveDeploymentConfig,
     *,
-    account_balance: float,
-    current_exposure: float = 0.0,
-    pip_value: float | None = None,
-    current_positions: int | None = None,
-    deployment_positions: int | None = None,
-    deployment_positions_basis: str = ATTRIBUTED_BASIS,
-    broker_max_leverage: float | None = None,
-) -> LiveSignal:
-    """Size a live entry with the deployment's risk config.
+    current_positions: int | None,
+    deployment_positions: int | None,
+    deployment_positions_basis: str,
+) -> None:
+    """Refuse the entry when either open-position cap is full (#422).
 
-    Levels come from :func:`risk.live.resolve_live_levels`, the one resolver the
-    submission path also uses (#125): entry is metadata ``entry_price`` else
-    ``theoretical_price``, SL/TP the shared metadata aliases. Only trade
-    descriptors (levels, ATR, timeframe) are read from the untrusted payload.
-
-    Args:
-        pip_value: Trusted account-currency P&L of one qty unit per 1.0 price
-            move (#146), from the broker or the caller. Never read from signal
-            metadata. ``None`` means 1.0, which is only right for a USD-quoted
-            share/coin in a USD account; :func:`prepare_order_with_risk`, the
-            only production caller, always passes a broker-resolved value.
-        current_positions: Open-position count from the broker. ``None`` when
-            the broker cannot report positions; the payload's
-            ``current_positions`` is never used in its place.
-        deployment_positions: Open positions attributable to THIS deployment
-            (#422), from ``_deployment_open_positions_count``. ``None`` only
-            when the account count itself is unknown - then the per-deployment
-            cap is unchecked, exactly like the account cap is when
-            ``current_positions`` is ``None``. Otherwise it always carries a
-            count to check: the attributed one on a shared hedged book, and
-            the account count everywhere else, so the cap still binds there.
-        deployment_positions_basis: How that count was measured
-            (:data:`ATTRIBUTED_BASIS` or :data:`ACCOUNT_COUNT_BASIS`). It only
-            words the refusal, so a caller that omits it still gets the correct
-            count and the correct cap - just the attributed wording.
-        broker_max_leverage: The broker's maximum leverage for the account and
-            symbol (#240), already resolved by the caller (``None``/unusable
-            fails closed to 1x). It bounds ``max_notional_per_trade`` above 1:
-            the effective notional ceiling is
-            ``min(configured, broker_max_leverage)``.
-
-    The returned metadata carries the engine's quantity/risk figures and
-    ``resolved_stop_loss``: the stop the engine actually sized on (the signal
-    stop, or the fallback it resolved). Any payload value under that key is
-    overwritten so it cannot diverge from the sized distance.
+    Split out of :func:`size_live_signal_for_submission` so sizing stays
+    about sizing: the two caps, their counting rules and the pair of counts
+    they need are one named unit. ``max_positions`` is the ACCOUNT-wide cap -
+    every open broker position counts, whoever opened it; the risk engine's
+    own position_limit check stays as the backstop for callers that bypass
+    this function. ``max_deployment_positions`` counts THIS deployment's
+    positions - attributed ones on a shared hedged book, the account count
+    everywhere else, which is why ``deployment_positions_basis`` travels with
+    the count into the refusal.
     """
-    metadata: dict[str, object] = dict(signal.metadata or {})
-    entry_price, stop_loss, take_profit = resolve_live_levels(signal)
-    # Broker truth only. A payload count is dropped, not forwarded.
-    metadata.pop("current_positions", None)
-    trusted_positions = 0
-    if current_positions is not None:
-        trusted_positions = coerce_setting_int(
+    trusted_positions = (
+        coerce_setting_int(
             current_positions, field_name="current_positions", minimum=0
         )
-        metadata["current_positions"] = trusted_positions
-    # The two open-position caps (#422), checked before any sizing math so a
-    # refusal names which cap bound. ``max_positions`` is the ACCOUNT-wide
-    # cap - every open broker position counts, whoever opened it; the risk
-    # engine's own position_limit check stays as the backstop for callers
-    # that bypass this function. ``max_deployment_positions`` counts this
-    # deployment's positions - attributed ones on a shared hedged book, the
-    # account count everywhere else, which is why ``basis`` travels with the
-    # count into the refusal.
+        if current_positions is not None
+        else 0
+    )
     limits = deployment_position_limits(deployment.settings)
     if current_positions is not None and trusted_positions >= limits.account:
         raise PositionLimitError(
@@ -872,6 +831,75 @@ def size_live_signal_for_submission(
             symbol=signal.symbol,
             basis=deployment_positions_basis,
         )
+
+
+def size_live_signal_for_submission(
+    signal: LiveSignal,
+    deployment: LiveDeploymentConfig,
+    *,
+    account_balance: float,
+    current_exposure: float = 0.0,
+    pip_value: float | None = None,
+    current_positions: int | None = None,
+    deployment_positions: int | None = None,
+    deployment_positions_basis: str = ATTRIBUTED_BASIS,
+    broker_max_leverage: float | None = None,
+) -> LiveSignal:
+    """Size a live entry with the deployment's risk config.
+
+    Levels come from :func:`risk.live.resolve_live_levels`, the one resolver the
+    submission path also uses (#125): entry is metadata ``entry_price`` else
+    ``theoretical_price``, SL/TP the shared metadata aliases. Only trade
+    descriptors (levels, ATR, timeframe) are read from the untrusted payload.
+
+    Args:
+        pip_value: Trusted account-currency P&L of one qty unit per 1.0 price
+            move (#146), from the broker or the caller. Never read from signal
+            metadata. ``None`` means 1.0, which is only right for a USD-quoted
+            share/coin in a USD account; :func:`prepare_order_with_risk`, the
+            only production caller, always passes a broker-resolved value.
+        current_positions: Open-position count from the broker. ``None`` when
+            the broker cannot report positions; the payload's
+            ``current_positions`` is never used in its place.
+        deployment_positions: Open positions attributable to THIS deployment
+            (#422), from ``_deployment_open_positions_count``. ``None`` only
+            when the account count itself is unknown - then the per-deployment
+            cap is unchecked, exactly like the account cap is when
+            ``current_positions`` is ``None``. Otherwise it always carries a
+            count to check: the attributed one on a shared hedged book, and
+            the account count everywhere else, so the cap still binds there.
+        deployment_positions_basis: How that count was measured
+            (:data:`ATTRIBUTED_BASIS` or :data:`ACCOUNT_COUNT_BASIS`). It only
+            words the refusal, so a caller that omits it still gets the correct
+            count and the correct cap - just the attributed wording.
+        broker_max_leverage: The broker's maximum leverage for the account and
+            symbol (#240), already resolved by the caller (``None``/unusable
+            fails closed to 1x). It bounds ``max_notional_per_trade`` above 1:
+            the effective notional ceiling is
+            ``min(configured, broker_max_leverage)``.
+
+    The returned metadata carries the engine's quantity/risk figures and
+    ``resolved_stop_loss``: the stop the engine actually sized on (the signal
+    stop, or the fallback it resolved). Any payload value under that key is
+    overwritten so it cannot diverge from the sized distance.
+    """
+    metadata: dict[str, object] = dict(signal.metadata or {})
+    entry_price, stop_loss, take_profit = resolve_live_levels(signal)
+    # Broker truth only. A payload count is dropped, not forwarded.
+    metadata.pop("current_positions", None)
+    trusted_positions = 0
+    if current_positions is not None:
+        trusted_positions = coerce_setting_int(
+            current_positions, field_name="current_positions", minimum=0
+        )
+        metadata["current_positions"] = trusted_positions
+    _check_position_caps(
+        signal,
+        deployment,
+        current_positions=current_positions,
+        deployment_positions=deployment_positions,
+        deployment_positions_basis=deployment_positions_basis,
+    )
     resolved_timeframe = (
         str(metadata.get("timeframe") or deployment.timeframe).strip() or deployment.timeframe
     )
