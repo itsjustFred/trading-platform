@@ -1339,10 +1339,19 @@ class TradeEngine:
             # legacy raise-to-minimum. When the rule binds, ``min_lot``/
             # ``lot_step`` are never read — resolving them through
             # ``_sizing_value`` anyway would validate (and could crash on)
-            # a shadowed value the run does not use.
+            # a shadowed value the run does not use. The same holds for a
+            # creation-time ESTIMATE under a configured rule: the estimate
+            # is raw (unfloored, unraised, unrefused) — the fill re-size
+            # applies the grid — so it must not read the shadowed strategy
+            # params either, or a strategy grid coarser than the rule's
+            # would floor the estimate to zero and silently skip order
+            # creation.
             if volume_rule is not None:
                 lot_step = volume_rule.volume_step
                 min_lot = volume_rule.min_volume
+            elif creation_estimate and self._broker_volume is not None:
+                lot_step = 0.0
+                min_lot = 0.0
             else:
                 lot_step = _sizing_value("lot_step", self.config.parameters.get("lot_step"), 0.0)
                 min_lot = _sizing_value("min_lot", self.config.parameters.get("min_lot"), 0.0)
@@ -1636,7 +1645,11 @@ class TradeEngine:
         # risk-engine path; the fixed-risk branch resolved it above. When
         # the ``broker_volume`` rule binds, the strategy ``lot_step`` is
         # shadowed and never read — skip its validation like the
-        # fixed-risk branch does for ``min_lot``/``lot_step``.
+        # fixed-risk branch does for ``min_lot``/``lot_step``. A
+        # creation-time estimate under a configured rule likewise stays
+        # raw: it must not read the shadowed ``lot_step`` (a strategy grid
+        # coarser than the rule's would floor the estimate to zero and
+        # silently skip order creation before the fill re-size runs).
         if pct_rule is not None:
             # #431 ``broker_volume`` rule on the pct path: the resolved
             # broker grid — expressed in base units via ``pip_value`` —
@@ -1650,6 +1663,11 @@ class TradeEngine:
                 shares = _floor_to_lot_grid(shares, pct_rule.volume_step)
             if pct_rule.mode == "round_up" and pct_rule.min_volume > 0:
                 shares = max(shares, pct_rule.min_volume)
+        elif creation_estimate and self._broker_volume is not None:
+            # Creation estimate under a configured rule: raw, unfloored —
+            # the fill re-size applies the grid; never read the shadowed
+            # strategy ``lot_step``.
+            lot_step = 0.0
         else:
             lot_step = _sizing_value("lot_step", self.config.parameters.get("lot_step"), 0.0)
         capped = self._apply_notional_caps(

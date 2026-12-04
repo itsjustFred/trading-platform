@@ -371,7 +371,9 @@ def replay_shared_equity(
     Proportional trades carrying ``meta["broker_volume"]`` (#431) are
     re-floored onto that grid after the re-scale; a ``refuse``-mode trade
     that lands below the minimum is dropped and counted on
-    ``summary["broker_volume_dropped"]``.
+    ``summary["broker_volume_dropped"]`` — a key published only when at
+    least one trade carried the stamp, so rule-free replays keep the
+    pre-rule key set.
     Single-symbol runs must NOT call this (identity modulo rounding — the
     adapters skip the replay when ``len(symbols) == 1``).
     """
@@ -401,6 +403,13 @@ def replay_shared_equity(
     # dropped (the broker never would have booked them); ``round_up``
     # lifts them to the minimum like the sizing path does pre-cap.
     broker_volume_dropped = 0
+    # ``broker_volume_dropped`` is published only when at least one input
+    # trade carried the ``meta["broker_volume"]`` stamp — i.e. the run was
+    # ruled — so a rule-free multi-symbol ``shared_equity`` summary keeps
+    # the pre-#431 key set.
+    ruled = any(
+        (trade.meta or {}).get("broker_volume") is not None for trade in trades
+    )
     kept: list[Trade] = []
 
     def _release_through(cutoff: str) -> None:
@@ -527,13 +536,15 @@ def replay_shared_equity(
     _release_through("~")
 
     if not kept:
-        return [], [], {
+        summary = {
             "shared_equity": True,
             "symbols_traded": [],
             "peak_open_notional_usd": 0.0,
             "peak_exposure_pct": 0.0,
-            "broker_volume_dropped": broker_volume_dropped,
         }
+        if ruled:
+            summary["broker_volume_dropped"] = broker_volume_dropped
+        return [], [], summary
     first_time = start_time or str(kept[0].entry_time)
     equity_curve: list[EquityPoint] = [
         EquityPoint(time=first_time, equity=round(float(initial_capital), 2))
@@ -560,10 +571,11 @@ def replay_shared_equity(
         "symbols_traded": sorted({t.symbol for t in kept}),
         "peak_open_notional_usd": round(peak_notional, 2),
         "peak_exposure_pct": round(peak_exposure_pct, 6),
+    }
+    if ruled:
         # #431: proportional ruled trades the replay dropped because the
         # re-scaled volume fell below the broker minimum (refuse mode) —
         # reported here since ``broker_volume_refusals`` only counts
         # sizing-time refusals.
-        "broker_volume_dropped": broker_volume_dropped,
-    }
+        summary["broker_volume_dropped"] = broker_volume_dropped
     return kept, equity_curve, summary

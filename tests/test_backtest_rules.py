@@ -939,9 +939,14 @@ def _run_entries(
 
 
 def test_round_up_does_not_resurrect_a_missing_stop_rejection():
-    # B-1 (failing-first): a RiskEngine ``missing_stop`` rejection returns
-    # position_size 0 — ``round_up`` must NOT raise that zero to the
-    # broker minimum and book a trade live would never take.
+    # B-1: a RiskEngine ``missing_stop`` rejection returns position_size
+    # 0 — ``round_up`` must NOT raise that zero to the broker minimum and
+    # book a trade live would never take. NOTE: ``engine.run`` exercises
+    # only the creation-time ESTIMATE here, where the rule is skipped by
+    # design — this pins the observable contract (no trade, no refusal
+    # count) but cannot detect removal of the RiskEngine gate itself;
+    # the rule-active (fill-time) gate is pinned by
+    # ``test_fill_time_risk_rejection_is_not_resurrected_or_counted``.
     result = _run_entries(
         _ohlcv_frame(_flat_bars(8)),
         {0: {}},
@@ -960,8 +965,12 @@ def test_round_up_does_not_resurrect_a_missing_stop_rejection():
 
 
 def test_round_up_does_not_resurrect_a_max_positions_rejection():
-    # B-1 (failing-first): the 6th entry hits ``max_positions`` (5 open);
-    # ``round_up`` must not raise the rejected zero to the minimum either.
+    # B-1: the 6th entry hits ``max_positions`` (5 open); ``round_up``
+    # must not raise the rejected zero to the minimum either. Like the
+    # missing-stop case above this runs through ``engine.run``'s
+    # creation-time estimate, where the rule is skipped — the
+    # rule-active gate is pinned by
+    # ``test_fill_time_risk_rejection_is_not_resurrected_or_counted``.
     result = _run_entries(
         _ohlcv_frame(_flat_bars(10)),
         {i: {"sl_price": 90.0} for i in range(6)},
@@ -978,9 +987,12 @@ def test_round_up_does_not_resurrect_a_max_positions_rejection():
 
 
 def test_refuse_does_not_count_a_missing_stop_rejection():
-    # B-1 (failing-first): live refuses a missing stop on the RISK reason
-    # before any volume check — the rejection is not a broker-volume
-    # refusal and must not be counted as one.
+    # B-1: live refuses a missing stop on the RISK reason before any
+    # volume check — the rejection is not a broker-volume refusal and
+    # must not be counted as one. ``engine.run`` exercises the
+    # creation-time estimate only (the rule is skipped there); the
+    # rule-active refusal-count gate is pinned by
+    # ``test_fill_time_risk_rejection_is_not_resurrected_or_counted``.
     result = _run_entries(
         _ohlcv_frame(_flat_bars(8)),
         {0: {}},
@@ -1963,3 +1975,106 @@ def test_replay_refloor_uses_the_step_not_the_minimum():
     assert len(trades) == 1
     assert trades[0].quantity == pytest.approx(0.07)
     assert summary["broker_volume_dropped"] == 0
+
+
+# ─── B-2: the creation estimate never reads shadowed strategy lot params ─────
+
+
+def test_shadowed_lot_step_does_not_zero_the_creation_estimate():
+    # B-2 (failing-first): under a configured rule the creation-time
+    # estimate must not read the strategy's shadowed ``lot_step`` — a
+    # strategy grid coarser than the rule's floored the raw 0.05 estimate
+    # to 0, so ``_create_order`` never saw the order: 0 trades AND 0
+    # refusals, while live would submit 0.05 lots. EURUSD is
+    # lot-denominated (spec grid 0.01/0.01), fixed-risk sizing with a
+    # 1.0 stop distance sizes 5000 / 1.0 * 1e-5 = 0.05.
+    result = _run_entries(
+        _ohlcv_frame(_flat_bars(8)),
+        {0: {"sl_price": 99.0}},
+        parameters={
+            "fees": "zero",
+            "slippage": "none",
+            "fixed_risk_amount": 5000.0,
+            "tick_value": 1.0,
+            "tick_size": 0.00001,
+            "cap_fixed_risk_by_leverage": False,
+            "lot_step": 1.0,
+        },
+        rules={"broker_volume": {"mode": "refuse"}},
+    )
+    assert len(result.trades) == 1
+    assert result.trades[0].quantity == pytest.approx(0.05)
+    assert result.stats[BROKER_VOLUME_REFUSALS_KEY] == 0
+
+
+def test_shadowed_min_lot_does_not_crash_the_creation_estimate():
+    # B-2 (failing-first): same shadowing on ``min_lot`` — a malformed
+    # value the rule shadows must not be validated on the fixed-risk
+    # creation estimate (``ValueError: min_lot must be a number``
+    # aborted the whole run before the fix).
+    result = _run_entries(
+        _ohlcv_frame(_flat_bars(8)),
+        {0: {"sl_price": 99.0}},
+        parameters={
+            "fees": "zero",
+            "slippage": "none",
+            "fixed_risk_amount": 5000.0,
+            "tick_value": 1.0,
+            "tick_size": 0.00001,
+            "cap_fixed_risk_by_leverage": False,
+            "min_lot": "not-a-number",
+        },
+        rules={"broker_volume": {"mode": "refuse"}},
+    )
+    assert len(result.trades) == 1
+    assert result.stats[BROKER_VOLUME_REFUSALS_KEY] == 0
+
+
+def test_shadowed_lot_step_does_not_crash_the_pct_creation_estimate():
+    # B-2 (failing-first): the pct path has the same pattern — a junk
+    # ``lot_step`` shadowed by explicit rule overrides (the pct path
+    # cannot use the lot-denominated spec table) must not be read on the
+    # creation estimate either.
+    result = _run_entries(
+        _ohlcv_frame(_flat_bars(8)),
+        {0: {"sl_price": 99.0}},
+        parameters={
+            "fees": "zero",
+            "slippage": "none",
+            "lot_step": "junk",
+        },
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 500.0,
+                "volume_step": 100.0,
+            }
+        },
+    )
+    assert len(result.trades) == 1
+    assert result.stats[BROKER_VOLUME_REFUSALS_KEY] == 0
+
+
+def test_rule_free_replay_summary_keeps_the_pre_rule_key_set():
+    # S-B: ``broker_volume_dropped`` is published only when a trade
+    # carried the ``meta["broker_volume"]`` stamp — a rule-free
+    # multi-symbol replay keeps the pre-#431 ``shared_equity`` summary
+    # key set so ``result.json`` stays byte-identical.
+    from runner.engines._shared import replay_shared_equity
+
+    first = _replay_trade(
+        1, "AAA", 1000.0, "2024-01-01T00:00:00+00:00",
+        "2024-01-02T00:00:00+00:00", exit_price=100.0,
+    )
+    second = _replay_trade(
+        2, "BBB", 2000.0, "2024-01-03T00:00:00+00:00",
+        "2024-01-04T00:00:00+00:00", exit_price=100.25,
+    )
+    trades, _, summary = replay_shared_equity([first, second], 100_000.0)
+    assert len(trades) == 2
+    assert set(summary) == {
+        "shared_equity",
+        "symbols_traded",
+        "peak_open_notional_usd",
+        "peak_exposure_pct",
+    }
