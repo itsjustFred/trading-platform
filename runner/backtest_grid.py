@@ -40,7 +40,7 @@ from runner.grid_identity import (
     identity_from_result_meta,
     identity_matches,
 )
-from runner.job import run_job
+from runner.job import ManifestMismatchError, run_job
 from runner.job_grid import cell_job_spec
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
@@ -614,25 +614,37 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
         # grid's ``{run_id}.trades.json`` path with the identity stamp, so
         # viewers and --resume see an identical artifact either way.
         with tempfile.TemporaryDirectory(prefix="tp_grid_cell_") as scratch:
-            job_result = run_job(spec, scratch, data_dir=data_dir)
-            backtest_result = BacktestResult.load(job_result.result_path)
-        # The job path records ``execution_context.data_dir``/``data_source``
-        # for stats venue-calendar resolution; the legacy cell path never
-        # wrote them, so ``merge_canonical_stats`` below would annualise
-        # Sharpe/Sortino/p_value under the manifest's asset class (and
-        # broker-calendar caches) where the legacy artifact used the
-        # symbol-shape heuristics. A routed cell must persist exactly what
-        # the legacy path produced, so the venue-context inputs are dropped
-        # before stats are recomputed — the provenance keys themselves stay.
-        meta_data = (
-            backtest_result.meta.data
-            if isinstance(backtest_result.meta.data, dict)
-            else {}
-        )
-        execution_context = meta_data.get("execution_context")
-        if isinstance(execution_context, dict):
-            execution_context.pop("data_dir", None)
-            execution_context.pop("data_source", None)
+            try:
+                job_result = run_job(spec, scratch, data_dir=data_dir)
+            except ManifestMismatchError as exc:
+                # A sibling cell's auto-download rewrote the manifest
+                # between this cell's pin and run_job's re-verify. The
+                # legacy path never pins, so fall through to it rather
+                # than fail a cell that would have run fine pre-#556.
+                logger.info(
+                    "Grid cell %s/%s fell back to the legacy path: %s",
+                    symbol, timeframe, exc,
+                )
+            else:
+                backtest_result = BacktestResult.load(job_result.result_path)
+        if backtest_result is not None:
+            # The job path records ``execution_context.data_dir``/``data_source``
+            # for stats venue-calendar resolution; the legacy cell path never
+            # wrote them, so ``merge_canonical_stats`` below would annualise
+            # Sharpe/Sortino/p_value under the manifest's asset class (and
+            # broker-calendar caches) where the legacy artifact used the
+            # symbol-shape heuristics. A routed cell must persist exactly what
+            # the legacy path produced, so the venue-context inputs are dropped
+            # before stats are recomputed — the provenance keys themselves stay.
+            meta_data = (
+                backtest_result.meta.data
+                if isinstance(backtest_result.meta.data, dict)
+                else {}
+            )
+            execution_context = meta_data.get("execution_context")
+            if isinstance(execution_context, dict):
+                execution_context.pop("data_dir", None)
+                execution_context.pop("data_source", None)
     if backtest_result is None:
         engine_adapter = get_engine(request.engine)
         # Shared request->config builder (#556): identical mapping to the one

@@ -528,6 +528,47 @@ def test_backtest_grid_cell_intrabar_timeframes_match_legacy(
     assert payload["meta"]["data"]["timeframes"] == ["1h", "1m"]
 
 
+def test_backtest_grid_cell_falls_back_to_legacy_on_manifest_mismatch(
+    store, tmp_path, monkeypatch
+):
+    """A manifest rewrite between the spec pin and ``run_job``'s re-verify
+    (a sibling cell's auto-download) must not fail a cell the legacy path
+    could run — the cell falls back to the unpinned engine path."""
+    import runner.backtest_grid as bg
+
+    data_root, _sha = store
+    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: {})
+
+    calls: list[rjob.JobSpec] = []
+
+    def _boom(spec, out, **kwargs):
+        calls.append(spec)
+        raise rjob.ManifestMismatchError("manifest changed mid-run")
+
+    monkeypatch.setattr(bg, "run_job", _boom)
+
+    strategy_path = str(rjob.resolve_strategy_path("example_sma"))
+    request = bg.CellRequest(
+        strategy=strategy_path,
+        symbol="PARITY",
+        timeframe="1h",
+        start="2024-01-01",
+        end="2024-06-30",
+        engine="native",
+        capital=100_000.0,
+        risk_pct=0.01,
+        params={"fees": "zero"},
+        output_dir=tmp_path / "cells",
+        data_dir=str(data_root),
+        save_sqlite=False,
+    )
+    record = bg.run_one_backtest_in_process(request)
+
+    assert len(calls) == 1
+    assert record["status"] == "ok", record.get("error")
+    assert Path(record["output"]).is_file()
+
+
 def test_backtest_grid_cell_falls_back_for_non_native_engine(
     store, tmp_path, monkeypatch
 ):
