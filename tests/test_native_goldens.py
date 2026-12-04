@@ -185,6 +185,8 @@ def test_regenerate_write_records_reason_in_golden(
     assert payload["regenerated"] == {
         "reason": "re-baseline after engine fix",
         "date": "2026-01-02",
+        "trades_before": 1,
+        "trades_after": 1,
     }
     stamped = golden_path.read_text(encoding="utf-8")
     # Re-running with the same reason on a later day is still a byte-level
@@ -212,6 +214,8 @@ def test_regenerate_write_records_reason_in_golden(
     assert payload["regenerated"] == {
         "reason": "re-baseline after data fix",
         "date": "2026-01-09",
+        "trades_before": 1,
+        "trades_after": 1,
     }
     # The same reason with moved content is a new re-baseline: the date
     # must reflect today, not the earlier stamp.
@@ -235,6 +239,8 @@ def test_regenerate_write_records_reason_in_golden(
     assert payload["regenerated"] == {
         "reason": "re-baseline after data fix",
         "date": "2026-02-01",
+        "trades_before": 1,
+        "trades_after": 1,
     }
 
 
@@ -404,7 +410,7 @@ def test_regenerate_check_prints_diff_on_drift(
 
     def _drifted(path: str | Path, data_root: object, **kwargs: object) -> dict:
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
-        payload["expected"]["stats"] = {"drifted": True}
+        payload["expected"]["stats"] = {"total_trades": 1, "drifted": True}
         return payload
 
     monkeypatch.setattr(gen, "build_golden_payload", _drifted)
@@ -557,7 +563,7 @@ def test_regenerate_strategy_filter_limits_set(
 
     def _drifted(path: str | Path, data_root: object, **kwargs: object) -> dict:
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
-        payload["expected"]["stats"] = {"drifted": True}
+        payload["expected"]["stats"] = {"total_trades": 1, "drifted": True}
         return payload
 
     monkeypatch.setattr(gen, "build_golden_payload", _drifted)
@@ -694,6 +700,94 @@ def test_regenerate_refuses_to_write_empty_trades(
     with pytest.raises(ValueError, match=r"expected\.trades is empty"):
         gen.regenerate(data_root=tmp_path, check=False, reason="why")
     assert golden_path.read_text(encoding="utf-8") == before
+
+
+def test_golden_rejects_non_finite_stats(tmp_path: Path) -> None:
+    """NaN/Infinity in ``expected.stats`` must fail validation naming the
+    key — otherwise ``canonical_golden_text`` dies at write time with an
+    ``Out of range float`` error that names nothing (#563)."""
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        payload = _fake_golden_payload()
+        payload["expected"]["stats"]["sharpe_ratio"] = bad
+        with pytest.raises(
+            ValueError, match=r"expected\.stats\.sharpe_ratio"
+        ):
+            gen.validate_golden(payload, tmp_path / "native_golden.json")
+    payload = _fake_golden_payload()
+    payload["expected"]["stats"]["nested"] = {"deep": float("nan")}
+    with pytest.raises(ValueError, match=r"expected\.stats\.nested\.deep"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+    payload = _fake_golden_payload()
+    payload["expected"]["stats"]["daily_returns"] = [
+        {"return": 0.1},
+        {"return": float("inf")},
+    ]
+    with pytest.raises(
+        ValueError, match=r"expected\.stats\.daily_returns\[1\]\.return"
+    ):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_golden_regenerated_trade_counts_are_validated(tmp_path: Path) -> None:
+    source = _goldens()[0]
+    payload = json.loads(source.read_text(encoding="utf-8"))
+    payload["regenerated"] = {
+        "reason": "engine fix moved exits",
+        "date": "2026-01-01",
+        "trades_before": 14,
+        "trades_after": 9,
+    }
+    assert gen.validate_golden(payload, tmp_path / "native_golden.json")
+    for key in ("trades_before", "trades_after"):
+        for bad in (-1, "3", 1.5, True):
+            payload["regenerated"] = {
+                "reason": "why",
+                "date": "2026-01-01",
+                key: bad,
+            }
+            with pytest.raises(
+                ValueError, match=rf"regenerated\.{key} must be"
+            ):
+                gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_regenerate_write_stamps_trade_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    golden_path = _stage_fake_golden(tmp_path)
+    _stub_regenerate_io(monkeypatch, tmp_path)
+
+    def _more_trades(path: str | Path, data_root: object, **kwargs: object) -> dict:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        payload["expected"]["trades"] = [{"trade_id": i} for i in range(3)]
+        payload["expected"]["stats"]["total_trades"] = 3
+        return payload
+
+    monkeypatch.setattr(gen, "build_golden_payload", _more_trades)
+    assert (
+        gen.regenerate(data_root=tmp_path, check=False, reason="why") == 0
+    )
+    payload = json.loads(golden_path.read_text(encoding="utf-8"))
+    assert payload["regenerated"]["trades_before"] == 1
+    assert payload["regenerated"]["trades_after"] == 3
+
+
+def test_regenerate_names_the_stats_key_on_non_finite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A NaN produced by ``run_job`` must surface through ``validate_golden``'s
+    key-named message, not the serializer's ``Out of range float``."""
+    _stage_fake_golden(tmp_path)
+    _stub_regenerate_io(monkeypatch, tmp_path)
+
+    def _nan_stats(path: str | Path, data_root: object, **kwargs: object) -> dict:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        payload["expected"]["stats"]["sharpe_ratio"] = float("nan")
+        return payload
+
+    monkeypatch.setattr(gen, "build_golden_payload", _nan_stats)
+    with pytest.raises(ValueError, match=r"expected\.stats\.sharpe_ratio"):
+        gen.regenerate(data_root=tmp_path, check=False, reason="why")
 
 
 def test_regenerate_validates_new_payload_before_writing(

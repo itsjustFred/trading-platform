@@ -496,9 +496,9 @@ file), the `shared/ohlcv_slice.py` hash of the consumed window, and the
 expected `trades`/`stats` produced by `run_job`. Regenerate with
 `python -m scripts.generate_native_goldens --data-dir <ohlcv-data-root>
 --reason "<why>"` (`--check` verifies without writing and needs no reason);
-a regeneration is a deliberate re-baseline, the `--reason` text is recorded
-in the golden under `regenerated`, and the PR must state why the trades
-moved.
+a regeneration is a deliberate re-baseline, the `--reason` text plus the
+`trades_before`/`trades_after` counts are recorded in the golden under
+`regenerated`, and the PR must state why the trades moved.
 
 Dataset correctness is pinned by *window*, not by file: the weekly pipeline
 appends to the parquet files, so
