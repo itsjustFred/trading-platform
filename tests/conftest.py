@@ -353,25 +353,35 @@ if _child_markers_are_genuine(os.environ):
         # sandboxed_env() returned, so a narrowed handoff must not be able to
         # drop roots this process resolved for itself (#563). The encoding is
         # JSON, not os.pathsep: a root may itself contain the separator.
-        # The value must decode to a list of path strings: json.loads also
-        # accepts a bare string or an object, and iterating one would turn the
-        # real roots into garbage and leave the real store unguarded silently.
+        # The value must decode to a non-empty list of path strings:
+        # json.loads also accepts a bare string or an object, and iterating
+        # one would turn the real roots into garbage and leave the real store
+        # unguarded silently; an empty list claims the parent resolved no
+        # roots at all, which sandboxed_env() can never write.
         # This runs inside the child's sitecustomize, where Python's site module
         # only prints an exception and starts the child anyway - unguarded. So a
-        # malformed handoff exits the child outright instead of raising.
+        # malformed handoff exits the child outright instead of raising - and
+        # the report is best-effort, because a closed stderr must not be the
+        # thing that re-opens the guard.
         try:
             _handed_roots = json.loads(_handed_data_dirs)
-        except ValueError as _exc:
+        except Exception as _exc:
             _handed_roots = _exc
-        if not isinstance(_handed_roots, list) or not all(
-            isinstance(entry, str) and entry for entry in _handed_roots
+        if (
+            not isinstance(_handed_roots, list)
+            or not _handed_roots
+            or not all(isinstance(entry, str) and entry for entry in _handed_roots)
         ):
-            sys.stderr.write(
-                f"{REAL_DATA_DIRS_ENV_VAR} must be the JSON list of path strings "
-                f"sandboxed_env() writes, got {type(_handed_roots).__name__}; "
-                "refusing to run this child with its data-dir guard unknown\n"
-            )
-            sys.stderr.flush()
+            try:
+                sys.stderr.write(
+                    f"{REAL_DATA_DIRS_ENV_VAR} must be the JSON list of path "
+                    f"strings sandboxed_env() writes, got "
+                    f"{type(_handed_roots).__name__}; refusing to run this "
+                    "child with its data-dir guard unknown\n"
+                )
+                sys.stderr.flush()
+            except Exception:
+                pass
             os._exit(70)
         _REAL_DATA_DIRS = _REAL_DATA_DIRS | frozenset(
             Path(entry) for entry in _handed_roots

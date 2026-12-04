@@ -809,6 +809,8 @@ def test_a_real_data_dir_root_containing_a_colon_survives_the_handoff(
         pytest.param(json.dumps({"root": "/some/root"}), id="json-object"),
         pytest.param(json.dumps(["/some/root", 7]), id="non-string-entry"),
         pytest.param(json.dumps(["/some/root", ""]), id="empty-entry"),
+        pytest.param(json.dumps([]), id="empty-list"),
+        pytest.param("[" * 50000 + "]" * 50000, id="deeply-nested"),
         pytest.param("/some/root:/other/root", id="not-json"),
     ],
 )
@@ -833,6 +835,29 @@ def test_a_malformed_real_data_dirs_handoff_fails_the_child_loudly(
     )
     assert completed.returncode != 0, completed.stdout + completed.stderr
     assert suite_conftest.REAL_DATA_DIRS_ENV_VAR in completed.stderr
+
+
+def test_a_malformed_handoff_still_exits_70_when_stderr_is_closed() -> None:
+    """#563 pre-mortem: the refusal must not depend on being able to write the
+    report - a closed stderr inside sitecustomize must not re-open the guard.
+    The child closes fd 2 itself before the import runs the check, so the
+    exit code is the only signal left."""
+    env = sandboxed_env()
+    env[suite_conftest.REAL_DATA_DIRS_ENV_VAR] = "not json"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os; os.close(2); import tp_test_conftest",
+        ],
+        cwd=str(_PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 70, completed.stdout + completed.stderr
 
 
 def test_sandboxed_env_drops_a_caller_supplied_real_data_dirs_override(

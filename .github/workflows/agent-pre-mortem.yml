@@ -672,9 +672,9 @@ jobs:
       # has no neutral state, so `pending` carries it - the same non-green,
       # non-red answer the quota path gives. "Mark running" never ran on this
       # path, so there is no mark of this run's to convert; the write is a new
-      # status, append-only like every other, and its description says a skip
-      # is not a pass. An earlier verdict on this head stays in the status
-      # history but is no longer the newest word.
+      # status, append-only like every other, and its description says the
+      # stage gives no verdict. An earlier verdict on this head stays in the
+      # status history but is no longer the newest word.
       - name: Report label skip
         if: needs.resolve.outputs.si_label == 'true'
         run: |
