@@ -481,11 +481,16 @@ def test_run_strategy_grid_keeps_legacy_path_for_other_engines(
     assert result["status"] == "error"
 
 
-def test_grid_cell_falls_back_to_legacy_on_manifest_mismatch(monkeypatch):
+def test_grid_cell_falls_back_to_legacy_on_manifest_mismatch(
+    monkeypatch, caplog
+):
     """``grid_tester._run_grid_cell`` must apply the same
     ``ManifestMismatchError`` fallback as ``backtest_grid``: a manifest
     rewrite between pin and verify falls through to the legacy engine
-    path instead of becoming a cell error."""
+    path instead of becoming a cell error. The fallback is logged — the
+    cell record cannot distinguish a pinned from an unpinned run."""
+    import logging
+
     import runner.grid_tester as grid_tester_module
 
     _write_data_dir_store("JGRIDFB")
@@ -507,28 +512,36 @@ def test_grid_cell_falls_back_to_legacy_on_manifest_mismatch(monkeypatch):
 
     engine = FakeEngine()
     strategy_path = str(rjob.resolve_strategy_path("example_sma"))
-    cell = grid_tester_module._run_grid_cell(
-        engine,
-        strategy_path,
-        strategy_slug="example_sma",
-        symbol="JGRIDFB",
-        timeframe="1h",
-        start="2024-01-01",
-        end="2024-03-31",
-        capital=100_000.0,
-        risk_per_trade_pct=0.01,
-    )
+    with caplog.at_level(logging.INFO, logger="runner.grid_tester"):
+        cell = grid_tester_module._run_grid_cell(
+            engine,
+            strategy_path,
+            strategy_slug="example_sma",
+            symbol="JGRIDFB",
+            timeframe="1h",
+            start="2024-01-01",
+            end="2024-03-31",
+            capital=100_000.0,
+            risk_per_trade_pct=0.01,
+        )
 
     assert engine.calls == 1
     assert cell["status"] == "no_trades"
+    assert any(
+        "fell back to the legacy path" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_matrix_cell_falls_back_to_legacy_on_manifest_mismatch(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, caplog
 ):
     """``backtest_matrix.run_strategy_grid`` applies the same
     ``ManifestMismatchError`` fallback: the cell runs the legacy engine
-    path instead of recording a cell error."""
+    path instead of recording a cell error. The fallback is logged — the
+    cell record cannot distinguish a pinned from an unpinned run."""
+    import logging
+
     import runner.backtest_matrix as matrix_module
 
     _write_data_dir_store("JGRIDFB2")
@@ -554,19 +567,24 @@ def test_matrix_cell_falls_back_to_legacy_on_manifest_mismatch(
     )
     monkeypatch.setattr(matrix_module, "save_grid_result", lambda **kw: None)
 
-    result = matrix_module.run_strategy_grid(
-        strategy_slug="example_sma",
-        symbols=["JGRIDFB2"],
-        timeframes=["1h"],
-        start="2024-01-01",
-        end="2024-03-31",
-        engine_name="native",
-    )
+    with caplog.at_level(logging.INFO, logger="runner.matrix"):
+        result = matrix_module.run_strategy_grid(
+            strategy_slug="example_sma",
+            symbols=["JGRIDFB2"],
+            timeframes=["1h"],
+            start="2024-01-01",
+            end="2024-03-31",
+            engine_name="native",
+        )
 
     assert engine.calls == 1
     cell = result["results"]["JGRIDFB2"]["1h"]
     assert cell["status"] == "success"
     assert cell["total_trades"] == 0.0
+    assert any(
+        "fell back to the legacy path" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 # ─── backtest_grid in-process cell routing ────────────────────────────────────
@@ -721,6 +739,101 @@ def test_backtest_grid_cell_falls_back_to_legacy_on_manifest_mismatch(
     assert len(calls) == 1
     assert record["status"] == "ok", record.get("error")
     assert Path(record["output"]).is_file()
+
+
+def test_backtest_grid_cell_attaches_daily_equity_exactly_once(
+    store, tmp_path, monkeypatch
+):
+    """``attach_daily_equity`` is NOT idempotent: a second pass feeds the
+    curve the first pass adopted back in as the engine curve, which
+    diverges whenever the engine curve fails the density gate. ``run_job``
+    already attaches before ``result.json`` is written, so a routed cell
+    must not attach again; the legacy path still owns its single attach."""
+    import runner.backtest_grid as bg
+
+    data_root, _sha = store
+    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: {})
+
+    calls = 0
+    real_attach = bg.attach_daily_equity
+
+    def _spy(result, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_attach(result, **kwargs)
+
+    monkeypatch.setattr(bg, "attach_daily_equity", _spy)
+
+    strategy_path = str(rjob.resolve_strategy_path("example_sma"))
+
+    def _run_cell(output_dir: Path) -> dict:
+        request = bg.CellRequest(
+            strategy=strategy_path,
+            symbol="PARITY",
+            timeframe="1h",
+            start="2024-01-01",
+            end="2024-06-30",
+            engine="native",
+            capital=100_000.0,
+            risk_pct=0.01,
+            params={"fees": "zero"},
+            output_dir=output_dir,
+            data_dir=str(data_root),
+            save_sqlite=False,
+        )
+        return bg.run_one_backtest_in_process(request)
+
+    # Routed through run_job: attach already ran inside it (job.py binds its
+    # own reference, so this spy only sees the cell body's call).
+    routed = _run_cell(tmp_path / "routed")
+    assert routed["status"] == "ok", routed.get("error")
+    assert calls == 0
+
+    # Legacy path: the cell body owns the single attach.
+    monkeypatch.setattr(bg, "cell_job_spec", lambda **kwargs: None)
+    legacy = _run_cell(tmp_path / "legacy")
+    assert legacy["status"] == "ok", legacy.get("error")
+    assert calls == 1
+
+
+def test_routed_cell_strips_venue_inputs_from_execution_context(
+    store, tmp_path, monkeypatch
+):
+    """``meta.data.execution_context`` on a routed artifact must not carry
+    ``data_dir``/``data_source`` — the venue inputs
+    ``stats._result_venue_context`` reads — because the legacy cell
+    artifact never wrote them and ``merge_canonical_stats`` would
+    annualise under the manifest asset class. The remaining provenance
+    keys stay."""
+    import runner.backtest_grid as bg
+
+    data_root, _sha = store
+    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: {})
+
+    strategy_path = str(rjob.resolve_strategy_path("example_sma"))
+    request = bg.CellRequest(
+        strategy=strategy_path,
+        symbol="PARITY",
+        timeframe="1h",
+        start="2024-01-01",
+        end="2024-06-30",
+        engine="native",
+        capital=100_000.0,
+        risk_pct=0.01,
+        params={"fees": "zero"},
+        output_dir=tmp_path / "cells",
+        data_dir=str(data_root),
+        save_sqlite=False,
+    )
+    record = bg.run_one_backtest_in_process(request)
+    assert record["status"] == "ok", record.get("error")
+
+    payload = json.loads(Path(record["output"]).read_text())
+    execution_context = payload["meta"]["data"]["execution_context"]
+    assert isinstance(execution_context, dict)
+    assert "data_dir" not in execution_context
+    assert "data_source" not in execution_context
+    assert execution_context.get("symbols")
 
 
 def test_backtest_grid_cell_falls_back_for_non_native_engine(

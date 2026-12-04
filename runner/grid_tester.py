@@ -19,7 +19,10 @@ from runner.job_grid import cell_job_spec, run_cell_job
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared.constants import DATA_DIR
 from shared.database import get_grid_results
+from shared.logging import get_logger
 from shared.strategy_registry import find_strategy_entry
+
+logger = get_logger("runner.grid_tester")
 
 GRID_RESULTS_DIR = DATA_DIR / "grid_results"
 
@@ -75,10 +78,15 @@ def _run_grid_cell(
         if spec is not None:
             try:
                 job_result = run_cell_job(spec)
-            except ManifestMismatchError:
+            except ManifestMismatchError as exc:
                 # A concurrent data refresh rewrote the manifest between
                 # the spec pin and run_job's re-verify — same fallback as
-                # ``backtest_grid``: the unpinned legacy path below.
+                # ``backtest_grid``: the unpinned legacy path below. Log it:
+                # the cell record cannot distinguish pinned from unpinned.
+                logger.info(
+                    "Grid cell %s/%s fell back to the legacy path: %s",
+                    symbol, timeframe, exc,
+                )
                 job_result = None
         if job_result is not None:
             # ``engine_stats`` is the engine's own stats dict — identical to

@@ -805,6 +805,15 @@ def _annotate_result(
     result.meta.data["job_spec"]["strategy_sha256"] = hashlib.sha256(
         contained_strategy.read_bytes()
     ).hexdigest()
+    # The manifest pin covers the manifest DECLARATION (row counts, first/
+    # last bounds, columns — see ``manifest_sha256``), not file contents:
+    # an in-place rewrite that keeps the declared shape hashes the same.
+    # Record that on the artifact so no reader mistakes ``data.manifest_sha``
+    # for a content hash.
+    result.meta.data["job_spec"]["manifest_sha_scope"] = (
+        "manifest declaration only (row counts, bounds, columns); "
+        "not a file-content hash"
+    )
 
 
 def _record_price_basis(result: BacktestResult) -> None:

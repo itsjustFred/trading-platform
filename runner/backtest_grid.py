@@ -608,6 +608,7 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
         data_root=data_dir,
     )
     backtest_result: BacktestResult | None = None
+    routed_cell = False
     if spec is not None:
         # run_job writes its own artifact layout into a scratch dir; the
         # cell contract below re-persists the SAME BacktestResult at the
@@ -627,6 +628,7 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
                 )
             else:
                 backtest_result = BacktestResult.load(job_result.result_path)
+                routed_cell = True
         if backtest_result is not None:
             # The job path records ``execution_context.data_dir``/``data_source``
             # for stats venue-calendar resolution; the legacy cell path never
@@ -703,11 +705,18 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
                 ),
             },
         )
-    # Use the resolved dates for daily equity attachment. A routed cell
-    # already ran both post-processors inside ``run_job`` before its
-    # ``result.json`` was loaded — this second application must stay
-    # idempotent or routed and legacy cells in the same grid diverge.
-    attach_daily_equity(backtest_result, start=start_date, end=end_date)
+    # ``attach_daily_equity`` is NOT idempotent: a second pass feeds the
+    # curve the first pass adopted (calendar fill or reconciled engine
+    # daily) back in as the engine curve, which diverges whenever that
+    # curve fails the density gate. A routed cell already had it applied
+    # inside ``run_job`` before ``result.json`` was written, so it must
+    # run exactly once — only the legacy/fallback path attaches here.
+    # ``merge_canonical_stats`` IS idempotent (canonical keys always win
+    # over a fresh recompute) and must run on both paths: for a routed
+    # cell it recomputes stats after the ``execution_context`` pop above
+    # stripped the venue inputs the legacy artifact never carried.
+    if not routed_cell:
+        attach_daily_equity(backtest_result, start=start_date, end=end_date)
     merge_canonical_stats(backtest_result)
     # Save to the exact path the cell record reports (result["output"]), so the
     # persisted artifact and the grid row can never diverge.

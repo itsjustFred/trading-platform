@@ -124,11 +124,16 @@ def run_strategy_grid(
                 if spec is not None:
                     try:
                         job_result = run_cell_job(spec)
-                    except ManifestMismatchError:
+                    except ManifestMismatchError as exc:
                         # A concurrent data refresh rewrote the manifest
                         # between the spec pin and run_job's re-verify —
                         # same fallback as ``backtest_grid``: the unpinned
-                        # legacy path below.
+                        # legacy path below. Log it: the cell record cannot
+                        # distinguish pinned from unpinned.
+                        logger.info(
+                            "Matrix cell %s/%s fell back to the legacy path: %s",
+                            symbol, timeframe, exc,
+                        )
                         job_result = None
                 if job_result is not None:
                     # ``engine_stats`` mirrors ``result.stats`` on the

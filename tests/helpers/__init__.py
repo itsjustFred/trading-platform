@@ -156,7 +156,7 @@ def two_sided_ohlcv_frame(*, periods: int = 1500) -> pd.DataFrame:
     tiled["timestamp"] = pd.date_range(
         "2024-01-01", periods=len(tiled), freq="1h", tz="UTC"
     )
-    return pd.DataFrame(
+    frame = pd.DataFrame(
         {
             "timestamp": tiled["timestamp"],
             "bid_open": tiled["open"],
@@ -171,6 +171,12 @@ def two_sided_ohlcv_frame(*, periods: int = 1500) -> pd.DataFrame:
             "ask_volume": tiled["volume"],
         }
     )
+    # Pin the contract explicitly: three suites share this fixture, so a
+    # drift in ``deterministic_ohlcv_frame``'s cycle must fail here loudly
+    # rather than silently re-baseline every golden built on it.
+    assert len(frame) == periods
+    assert {"bid_open", "ask_close"} <= set(frame.columns)
+    return frame
 
 
 def write_ohlcv(
