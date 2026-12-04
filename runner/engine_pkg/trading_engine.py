@@ -936,6 +936,7 @@ class TradeEngine:
             return None
         params = self.config.parameters or {}
         spec = instrument_volume_spec(self.symbol)
+        spec_units_per_lot = spec.units_per_lot if spec is not None else None
         # The spec table is denominated in MT5 LOTS. It binds only when the
         # run's fixed-risk sizing actually produces lots — a declared
         # ``tick_value``/``tick_size`` pair whose ``tick_value / tick_size``
@@ -1007,6 +1008,30 @@ class TradeEngine:
             and pip_value > 0
             else 1.0
         )
+        if (
+            spec_units_per_lot is not None
+            and not math.isclose(spec_units_per_lot, 1.0, rel_tol=1e-12)
+            and math.isclose(conv, 1.0, rel_tol=1e-12, abs_tol=1e-12)
+        ):
+            # The symbol HAS a lot spec but this run is not
+            # lot-denominated, so ``conv`` is 1 and the resolved grid —
+            # whatever its source — applies verbatim in BASE units on
+            # every sizing path. Overrides or ``min_lot``/``lot_step``
+            # params written in the lot convention (0.01) then enforce
+            # ~units_per_lot× too little while the result still claims
+            # the broker grid. Warn: the values may be intentional
+            # base units, but the ambiguity must be visible.
+            logger.warning(
+                "rules.broker_volume: %s is not lot-denominated — the "
+                "resolved grid (min_volume=%.6g, volume_step=%.6g) "
+                "applies VERBATIM in base units on every sizing path; "
+                "lot-convention values (e.g. 0.01) will not enforce the "
+                "broker minimum. Express the grid in base units or "
+                "declare tick_value/tick_size so the lot grid converts",
+                self.symbol,
+                min_volume,
+                volume_step,
+            )
         self._broker_volume_pct_grid = (
             BrokerVolumeGrid(
                 mode=grid.mode,

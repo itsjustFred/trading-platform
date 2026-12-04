@@ -1590,3 +1590,41 @@ def test_replay_rejects_an_unknown_stamp_mode():
     )
     with pytest.raises(ValueError, match="broker_volume"):
         replay_shared_equity([trade], 100_000.0)
+
+
+def test_non_lot_run_on_a_spec_symbol_warns_about_base_unit_grid(caplog):
+    # Pre-mortem: on a spec-table symbol that is NOT lot-denominated, the
+    # resolved grid applies verbatim in base units — lot-convention
+    # overrides (0.01) would enforce ~units_per_lot× too little while the
+    # result still claims the broker grid. The resolution must warn.
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        _engine(
+            {},
+            rules={
+                "broker_volume": {
+                    "mode": "refuse",
+                    "min_volume": 0.01,
+                    "volume_step": 0.01,
+                }
+            },
+        )
+    assert "applies VERBATIM in base units" in caplog.text
+
+
+def test_lot_run_on_a_spec_symbol_does_not_warn_about_base_units(caplog):
+    # The same warning must NOT fire when the run IS lot-denominated —
+    # the pct path then applies the converted copy, not verbatim units.
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        _engine(
+            {
+                "fixed_risk_amount": 500.0,
+                "tick_value": 1.0,
+                "tick_size": 0.00001,
+            },
+            rules={"broker_volume": {"mode": "refuse"}},
+        )
+    assert "applies VERBATIM in base units" not in caplog.text
