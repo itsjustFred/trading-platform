@@ -94,6 +94,29 @@ def test_cell_job_spec_builds_pinned_single_job_spec(store):
     assert spec.is_single_job
 
 
+def test_cell_job_spec_passes_warmup_start_through(store):
+    data_root, _sha = store
+    spec = cell_job_spec(**_cell_kwargs(data_root, warmup_start="2023-12-15"))
+    assert spec is not None
+    assert spec.warmup_start == "2023-12-15"
+    # The JobSpec default stays empty when callers don't ask for warmup.
+    spec_default = cell_job_spec(**_cell_kwargs(data_root))
+    assert spec_default is not None
+    assert spec_default.warmup_start == ""
+
+
+@pytest.mark.parametrize(
+    "warmup_start",
+    ["not-a-date", "2024-07-01"],  # non-ISO, and after range.from
+)
+def test_cell_job_spec_none_for_invalid_warmup_start(store, warmup_start):
+    data_root, _sha = store
+    assert (
+        cell_job_spec(**_cell_kwargs(data_root, warmup_start=warmup_start))
+        is None
+    )
+
+
 def test_cell_job_spec_accepts_strategy_path_inside_strategies_dir(store):
     data_root, _sha = store
     strategy_path = rjob.resolve_strategy_path("example_sma")
@@ -186,8 +209,14 @@ def test_job_cell_matches_legacy_engine_run(store, tmp_path):
     # ``fast_length`` overrides a STRATEGY_META default: the job path must
     # resolve it exactly like the legacy ``resolve_strategy_parameters``
     # call, so a dropped/duplicated params merge changes the trades.
+    # ``fee_rate`` sits next to ``fees: "zero"`` on purpose: params keys
+    # reach the engine verbatim on BOTH paths (``resolve_fee_model`` prefers
+    # ``fee_rate``), so the differential exercises real nonzero fee math —
+    # ``fees``/``net_pnl`` on every trade would catch a cost-resolution
+    # divergence that a zero-fee run cannot see.
     kwargs = _cell_kwargs(
-        data_root, params={"fees": "zero", "fast_length": 5}
+        data_root,
+        params={"fees": "zero", "fee_rate": 0.001, "fast_length": 5},
     )
 
     legacy = _legacy_cell_run(data_root, strategy_path, kwargs)

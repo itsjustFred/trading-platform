@@ -156,6 +156,7 @@ def cell_job_spec(
     max_position_exposure_pct: float | None = None,
     max_leverage: float | None = None,
     modeling_resolution: str = "main_timeframe",
+    warmup_start: str = "",
     data_root: str | Path = "",
 ) -> JobSpec | None:
     """Express one grid cell as a single-job spec, or ``None``.
@@ -172,7 +173,9 @@ def cell_job_spec(
     cell runners have always used (``backtest_grid`` passes its own
     ``intrabar_resolution or "open_close"`` explicitly) — NOT the
     ``JobSpec`` field default (``"open_close"``), so a migrated cell keeps
-    its exact engine config.
+    its exact engine config. ``warmup_start`` passes through to the spec
+    verbatim; an invalid value fails validation and returns ``None`` (the
+    cell keeps its legacy path, which has no warmup knob either).
     """
     if str(engine_name or "").strip().lower() not in _JOB_EXPRESSIBLE_ENGINES:
         return None
@@ -210,6 +213,7 @@ def cell_job_spec(
                 "max_position_exposure_pct": max_position_exposure_pct,
                 "max_leverage": max_leverage,
                 "modeling_resolution": modeling_resolution,
+                "warmup_start": warmup_start,
             }
         )
     except (ValueError, TypeError):
