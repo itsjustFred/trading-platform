@@ -364,7 +364,7 @@ if _child_markers_are_genuine(os.environ):
         except ValueError as _exc:
             _handed_roots = _exc
         if not isinstance(_handed_roots, list) or not all(
-            isinstance(entry, str) for entry in _handed_roots
+            isinstance(entry, str) and entry for entry in _handed_roots
         ):
             sys.stderr.write(
                 f"{REAL_DATA_DIRS_ENV_VAR} must be the JSON list of path strings "
@@ -374,7 +374,7 @@ if _child_markers_are_genuine(os.environ):
             sys.stderr.flush()
             os._exit(70)
         _REAL_DATA_DIRS = _REAL_DATA_DIRS | frozenset(
-            Path(entry) for entry in _handed_roots if entry
+            Path(entry) for entry in _handed_roots
         )
 TEST_DATA_DIR = _SESSION_ROOT / "data"
 TEST_LOG_DIR = _SESSION_ROOT / "logs"

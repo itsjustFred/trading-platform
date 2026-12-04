@@ -808,6 +808,7 @@ def test_a_real_data_dir_root_containing_a_colon_survives_the_handoff(
         pytest.param(json.dumps("/some/root:/other/root"), id="json-string"),
         pytest.param(json.dumps({"root": "/some/root"}), id="json-object"),
         pytest.param(json.dumps(["/some/root", 7]), id="non-string-entry"),
+        pytest.param(json.dumps(["/some/root", ""]), id="empty-entry"),
         pytest.param("/some/root:/other/root", id="not-json"),
     ],
 )

@@ -75,8 +75,23 @@ def test_an_unknown_stage_is_refused() -> None:
     import pytest
 
     env = _env()
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="unknown stage 'bogus'"):
         label_skip_comment.build_body("bogus", env)
+
+
+def test_missing_env_vars_render_as_empty() -> None:
+    """The workflow always sets BASE_SHA/HEAD_SHA/SKILL_PATH; when they are
+    absent the body still renders, with empty SHAs and no skill name."""
+    body = label_skip_comment.build_body("mutation", {})
+    assert "_Not analysed: base `` ... head ``._" in body
+    assert "(`` skill)_" in body
+
+
+def test_short_shas_are_not_padded_or_replaced() -> None:
+    body = label_skip_comment.build_body(
+        "premortem", _env(BASE_SHA="abc", HEAD_SHA="de")
+    )
+    assert "_Not analysed: base `abc` ... head `de`._" in body
 
 
 def test_the_skip_comment_and_the_verify_skill_state_the_same_rule() -> None:
