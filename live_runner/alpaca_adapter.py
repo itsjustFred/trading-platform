@@ -552,6 +552,17 @@ def _terminal_parent_has_fills(order: Any) -> bool:
     return filled is not None and filled > 0
 
 
+def _nested_order_by_id_filter() -> Any:
+    """``GetOrderByIdRequest(nested=True)`` when alpaca-py has it, else ``None``."""
+    try:
+        from alpaca.trading.requests import GetOrderByIdRequest
+    except ImportError:
+        # ``ImportError``, not ``ModuleNotFoundError``: a missing NAME inside
+        # an importable module raises the former, and the fallback must fire.
+        return None
+    return GetOrderByIdRequest(nested=True)
+
+
 def _exit_protection_kind(candidate: Mapping[str, Any]) -> str | None:
     """``stop``/``tp`` for a working reducing order, ``None`` when unrecognised."""
     order_type = str(candidate.get("order_type") or "")
@@ -6348,21 +6359,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             failed=tuple(failed),
         )
 
-    async def _pending_partial_fill_plan(
-        self, client: Any, order: Any, symbol: str
-    ) -> dict[str, Any] | None:
-        """The re-protection plan for a partially filled entry parent, or ``None``.
+    @staticmethod
+    def _partial_entry_filled_qty(order: Any, symbol: str) -> float | None:
+        """The whole-share quantity a partial entry fill protects, or ``None``.
 
-        Alpaca cascades a bracket/OTO parent cancel onto its legs, so a
-        pending LIMIT entry cancelled after a partial fill leaves the filled
-        shares with no stop or take-profit (#562). The plan carries exactly
-        the filled quantity and the leg levels recorded on the parent, and is
-        built BEFORE the cancel so the nested leg fetch still sees the order.
-        ``None`` for every order that is not a partially filled entry parent:
-        an unfilled pending protects no shares and must place nothing.
+        ``None`` covers every "nothing to re-protect" case: not a readable
+        positive ``filled_qty``, or a fill below one whole share (OCO/GTC
+        legs reject fractional quantities). An unreadable ``filled_qty`` only
+        warns - the protective-stop scan still alerts on the canceled leg.
         """
-        if _order_class_text(order) not in _ENTRY_ORDER_CLASSES:
-            return None
         raw_filled = _order_attr(order, "filled_qty", None)
         try:
             filled = parse_optional(raw_filled)
@@ -6394,6 +6399,37 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 },
             )
             return None
+        return qty
+
+    @staticmethod
+    def _entry_signal_id_from_client_order_id(client_order_id: str | None) -> str | None:
+        """The client order id when it is a signal UUID, else ``None``."""
+        if client_order_id is None:
+            return None
+        try:
+            UUID(client_order_id)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return client_order_id
+
+    async def _pending_partial_fill_plan(
+        self, client: Any, order: Any, symbol: str
+    ) -> dict[str, Any] | None:
+        """The re-protection plan for a partially filled entry parent, or ``None``.
+
+        Alpaca cascades a bracket/OTO parent cancel onto its legs, so a
+        pending LIMIT entry cancelled after a partial fill leaves the filled
+        shares with no stop or take-profit (#562). The plan carries exactly
+        the filled quantity and the leg levels recorded on the parent, and is
+        built BEFORE the cancel so the nested leg fetch still sees the order.
+        ``None`` for every order that is not a partially filled entry parent:
+        an unfilled pending protects no shares and must place nothing.
+        """
+        if _order_class_text(order) not in _ENTRY_ORDER_CLASSES:
+            return None
+        qty = self._partial_entry_filled_qty(order, symbol)
+        if qty is None:
+            return None
         parent_side = _order_side(order)
         if parent_side not in {"buy", "sell"}:
             return None
@@ -6415,17 +6451,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 take_profit_levels.append(
                     _positive_finite(_order_attr(leg, "limit_price", None))
                 )
-        client_order_id = _control_order_id(
-            _order_attr(order, "client_order_id")
-        )
-        entry_signal_id: str | None = None
-        if client_order_id is not None:
-            try:
-                UUID(client_order_id)
-            except (AttributeError, TypeError, ValueError):
-                pass
-            else:
-                entry_signal_id = client_order_id
         plan: dict[str, Any] = {
             "symbol": symbol,
             "side": "sell" if parent_side == "buy" else "buy",
@@ -6433,7 +6458,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             "stop_price": _single_level(stop_levels),
             "stop_limit_price": _single_level(stop_limit_levels),
             "take_profit_price": _single_level(take_profit_levels),
-            "entry_signal_id": entry_signal_id,
+            "entry_signal_id": self._entry_signal_id_from_client_order_id(
+                _control_order_id(_order_attr(order, "client_order_id"))
+            ),
         }
         if plan["stop_price"] is None:
             logger.critical(
@@ -6445,7 +6472,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     "data": {
                         "symbol": symbol,
                         "order_id": _control_order_id(_order_attr(order, "id")),
-                        "filled_qty": filled,
+                        "filled_qty": _order_attr(order, "filled_qty", None),
                     }
                 },
             )
@@ -6464,16 +6491,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         get_by_id = getattr(client, "get_order_by_id", None)
         if order_id is None or not callable(get_by_id):
             return order
-        try:
-            from alpaca.trading.requests import GetOrderByIdRequest
-        except ImportError:
-            GetOrderByIdRequest = None  # type: ignore[assignment,misc]
-        if GetOrderByIdRequest is not None:
+        nested_filter = _nested_order_by_id_filter()
+        if nested_filter is not None:
             try:
                 return await asyncio.to_thread(
                     client.get_order_by_id,
                     order_id,
-                    GetOrderByIdRequest(nested=True),
+                    nested_filter,
                 )
             except TypeError:
                 # A client double (or older alpaca-py) without the filter:
