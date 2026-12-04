@@ -1,0 +1,159 @@
+"""Tests for ``scripts/ci/backtest_job_inputs.py`` — the dispatch spec resolver (#556).
+
+Offline only: spec inputs are validated through ``runner.job.JobSpec`` and
+the fetch plan is pure data, so the "sync only what the spec needs" contract
+is pinned without R2 credentials or a runner.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from runner.job import JobSpecError, load_spec
+from scripts.ci import backtest_job_inputs as bj
+
+_VALID_SPEC = {
+    "version": 1,
+    "strategy": "gold_momentum",
+    "engine": "platform",
+    "params": {"lookback": 20},
+    "symbols": ["EURUSD", "XAUUSD"],
+    "timeframes": ["1h"],
+    "range": {"from": "2022-01-01", "to": "2025-12-31"},
+    "data": {"source": "dukascopy", "manifest_sha": "a" * 64},
+    "fills": "bid_ask",
+}
+
+
+def _write_spec(path: Path, payload: dict | None = None) -> Path:
+    path.write_text(yaml.safe_dump(payload or _VALID_SPEC), encoding="utf-8")
+    return path
+
+
+def test_resolve_file_input_loads_committed_spec(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    spec_path = _write_spec(tmp_path / "job.yaml")
+    spec, path = bj.resolve_spec_input("job.yaml")
+    assert path is not None and path.resolve() == spec_path
+    assert spec.strategy == "gold_momentum"
+    assert spec.symbols == ["EURUSD", "XAUUSD"]
+
+
+def test_resolve_inline_json_input() -> None:
+    spec, path = bj.resolve_spec_input(json.dumps(_VALID_SPEC))
+    assert path is None
+    assert spec.data.source == "dukascopy"
+    assert spec.timeframes == ["1h"]
+
+
+def test_resolve_inline_yaml_input() -> None:
+    text = yaml.safe_dump(_VALID_SPEC)
+    spec, path = bj.resolve_spec_input(text)
+    assert path is None
+    assert spec.symbols == ["EURUSD", "XAUUSD"]
+
+
+def test_resolve_rejects_invalid_spec() -> None:
+    bad = dict(_VALID_SPEC)
+    bad["data"] = {"source": "dukascopy"}  # manifest_sha missing
+    with pytest.raises(JobSpecError):
+        bj.resolve_spec_input(yaml.safe_dump(bad))
+
+
+def test_resolve_rejects_non_mapping_input() -> None:
+    with pytest.raises(JobSpecError):
+        bj.resolve_spec_input("just a string, not a spec")
+
+
+def test_resolve_missing_yaml_path_is_not_a_file() -> None:
+    # A path that does not exist falls through to inline parsing and fails
+    # there — never silently treated as a spec.
+    with pytest.raises(JobSpecError):
+        bj.resolve_spec_input("specs/does-not-exist.yaml")
+
+
+def test_materialize_inline_writes_loadable_spec(tmp_path) -> None:
+    out = tmp_path / "nested" / "job-spec.yaml"
+    spec, path = bj.materialize_spec_input(json.dumps(_VALID_SPEC), out)
+    assert path == out
+    assert out.is_file()
+    # What the workflow hands to `runner.job run` must validate unchanged.
+    assert load_spec(out).model_dump() == spec.model_dump()
+
+
+def test_materialize_file_input_stays_in_place(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    spec_path = _write_spec(tmp_path / "job.yml")
+    spec, path = bj.materialize_spec_input("job.yml", tmp_path / "ignored.yaml")
+    assert path == spec_path
+    assert not (tmp_path / "ignored.yaml").exists()
+    assert spec.strategy == "gold_momentum"
+
+
+def test_materialize_refuses_path_outside_workdir(tmp_path, monkeypatch) -> None:
+    outside = tmp_path / "outside.yaml"
+    _write_spec(outside)
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    with pytest.raises(JobSpecError, match="outside the working directory"):
+        bj.materialize_spec_input(str(outside), workdir / "job-spec.yaml")
+
+
+def test_fetch_plan_carries_only_the_specs_slices() -> None:
+    spec, _ = bj.resolve_spec_input(json.dumps(_VALID_SPEC))
+    plan = bj.fetch_plan(spec, Path("job-spec.yaml"))
+    assert plan == {
+        "spec": "job-spec.yaml",
+        "symbols": ["EURUSD", "XAUUSD"],
+        "timeframes": ["1h"],
+        "source": "dukascopy",
+        "jobs": 2,
+    }
+
+
+def test_fetch_plan_counts_expanded_jobs() -> None:
+    payload = dict(_VALID_SPEC)
+    payload["params"] = [{"lookback": 10}, {"lookback": 20}]
+    spec, _ = bj.resolve_spec_input(json.dumps(payload))
+    # 2 param sets x 2 symbols x 1 timeframe
+    assert bj.fetch_plan(spec, Path("s.yaml"))["jobs"] == 4
+
+
+def test_cli_plan_json_output(tmp_path, capsys) -> None:
+    rc = bj.main(
+        ["plan", "--input", json.dumps(_VALID_SPEC), "--spec-out", str(tmp_path / "s.yaml")]
+    )
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["symbols"] == ["EURUSD", "XAUUSD"]
+    assert plan["source"] == "dukascopy"
+
+
+def test_cli_plan_github_output(tmp_path, capsys) -> None:
+    rc = bj.main(
+        [
+            "plan",
+            "--input",
+            json.dumps(_VALID_SPEC),
+            "--spec-out",
+            str(tmp_path / "s.yaml"),
+            "--github-output",
+        ]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "symbols=EURUSD XAUUSD" in out
+    assert "timeframes=1h" in out
+    assert "source=dukascopy" in out
+    assert "jobs=2" in out
+
+
+def test_cli_plan_invalid_spec_exits_1(capsys) -> None:
+    rc = bj.main(["plan", "--input", "not: [a, mapping"])
+    assert rc == 1
+    assert "error:" in capsys.readouterr().err
