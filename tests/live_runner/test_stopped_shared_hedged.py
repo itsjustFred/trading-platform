@@ -445,7 +445,7 @@ def test_netted_shared_account_refuses_once_per_episode(
     message = errors[0].getMessage()
     assert DEPLOYMENT_ID in message
     assert ACCOUNT_ID in message
-    assert "not proven hedged" in errors[0].data["reason"]
+    assert "not hedged" in errors[0].data["reason"]
 
 
 def test_shared_account_refusal_alerts_again_on_a_new_stopped_episode(
@@ -503,6 +503,8 @@ def test_unproven_account_type_refuses_the_same_way(
         and record.data.get("alert") == "stopped_shared_account_refused"
     ]
     assert len(errors) == 1
+    # The refusal names the cause: unreadable is transient, 'netted' is not.
+    assert errors[0].data["reason"] == "account type is unreadable"
 
 
 def test_a_shared_account_without_scoped_capability_refuses(

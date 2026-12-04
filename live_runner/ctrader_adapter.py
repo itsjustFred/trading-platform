@@ -6513,7 +6513,10 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 # not carry a foreign clientOrderId: after a repoint the
                 # stored broker_order_id can equal a sibling deployment's
                 # working orderId, and that order's clientOrderId names a
-                # signal this deployment does not own.
+                # signal this deployment does not own. Skipped silently, not
+                # reported: the foreign clientOrderId proves the order is not
+                # ours, so an ``unidentified`` here would block the stamp
+                # forever on a collision that is none of this sweep's doing.
                 logger.debug(
                     "cTrader scoped cancel skips order %s: foreign "
                     "clientOrderId %s",

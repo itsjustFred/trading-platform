@@ -1338,23 +1338,22 @@ async def _ensure_no_exit_in_flight(
     ]
 
 
-async def _adapter_proven_hedged(adapter: BaseLiveAdapter) -> bool:
-    """Whether ``account_type()`` proves the account hedges positions (#422).
+async def _adapter_account_type(adapter: BaseLiveAdapter) -> str | None:
+    """The adapter's reported account type, or ``None`` when unreadable.
 
-    "Proven" means the broker explicitly reported ``"hedged"``; only that
-    answer counts. Every other adapter, an unreadable read, a raised read and
-    a non-hedging account all answer ``False`` - the netted sizing behaviour
-    then applies unchanged. Any caching of an unreadable read is the
-    adapter's own responsibility (``CTraderLiveAdapter`` negatively caches
-    for ``_ACCOUNT_TYPE_RETRY_SECONDS``); this probe calls ``account_type()``
-    on every pass and does not cache itself.
+    ``None`` covers every non-answer: the adapter has no ``account_type``,
+    the read raised, or it returned nothing usable. Any caching of an
+    unreadable read is the adapter's own responsibility
+    (``CTraderLiveAdapter`` negatively caches for ``_ACCOUNT_TYPE_RETRY_SECONDS``);
+    this probe calls ``account_type()`` on every pass and does not cache
+    itself.
     """
     if not adapter_implements(adapter, BaseLiveAdapter.account_type):
-        return False
+        return None
     try:
-        return (await adapter.account_type()) == "hedged"
+        account_type = await adapter.account_type()
     except NotImplementedError:
-        return False
+        return None
     except Exception as exc:  # except-kind: money-decision
         # WARNING, not ERROR: this probe runs on every caller (exit sizing
         # included), so during a broker outage the ERROR channel would fill
@@ -1365,7 +1364,20 @@ async def _adapter_proven_hedged(adapter: BaseLiveAdapter) -> bool:
             "the account as unproven",
             extra={"data": {"adapter": type(adapter).__name__, "error": repr(exc)}},
         )
-        return False
+        return None
+    normalized = str(account_type or "").strip()
+    return normalized or None
+
+
+async def _adapter_proven_hedged(adapter: BaseLiveAdapter) -> bool:
+    """Whether ``account_type()`` proves the account hedges positions (#422).
+
+    "Proven" means the broker explicitly reported ``"hedged"``; only that
+    answer counts. Every other adapter, an unreadable read, a raised read and
+    a non-hedging account all answer ``False`` - the netted sizing behaviour
+    then applies unchanged.
+    """
+    return await _adapter_account_type(adapter) == "hedged"
 
 
 def _pending_exit_position_id(row: Mapping[str, Any]) -> int | None:
@@ -4576,8 +4588,14 @@ async def _stopped_scoped_enforcement_block(
     ``close_positions``. Returns ``(supported, reason)``; the reason names why
     not, for the once-per-episode refusal log.
     """
-    if not await _adapter_proven_hedged(adapter):
-        return False, "account type is not proven hedged"
+    account_type = await _adapter_account_type(adapter)
+    if account_type != "hedged":
+        reason = (
+            "account type is unreadable"
+            if account_type is None
+            else f"account type is {account_type!r}, not hedged"
+        )
+        return False, reason
     missing = [
         member.__name__
         for member in (
@@ -4786,9 +4804,10 @@ async def _enforce_one_stopped_deployment_scoped(
             )
 
     # Resolve before closing: only positions whose opening orders all resolve
-    # into this deployment's own entry signals may be closed. An unreadable
-    # book raises and nothing is closed - guessing which positions are ours
-    # is exactly what this sweep exists to prevent.
+    # into this deployment's own entry signals may be closed. A book-level
+    # read failure raises and nothing is closed; a per-position failure lands
+    # in ``resolution.unresolved`` and blocks the stamp below - guessing which
+    # positions are ours is exactly what this sweep exists to prevent.
     try:
         owned_signal_ids = await asyncio.to_thread(
             list_live_deployment_entry_signal_ids, deployment_id
