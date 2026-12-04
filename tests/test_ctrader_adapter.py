@@ -6671,6 +6671,202 @@ def test_round_pending_entry_level_uses_symbol_price_digits(
     assert rounded == pytest.approx(expected)
 
 
+# ── Foreign fills (#429) ──────────────────────────────────────────────────────────────
+#
+# A second process trading the same cTrader account produces fills whose
+# clientOrderId is a UUID this daemon's database does not know - or knows only
+# under another account's deployment. The clientOrderId is only a claim; the
+# fill is booked solely when the signal it names lives on THIS account.
+
+
+def _foreign_fill_errors(caplog) -> list:
+    return [
+        record
+        for record in caplog.records
+        if record.levelname == "ERROR"
+        and "fill for a signal not owned by this account" in record.getMessage()
+    ]
+
+
+def test_a_fill_for_a_uuid_unknown_to_the_db_is_not_booked(
+    isolated_db, caplog, monkeypatch
+) -> None:
+    """#429: a well-formed UUID clientOrderId naming no signal is foreign or
+    unattributed - alerted with an alert key at ERROR severity, never
+    inserted."""
+    import logging
+
+    import live_runner.ctrader_adapter as ctrader_module
+
+    database = isolated_db[0]
+    adapter = _execution_adapter()
+    signal_id = "66666666-6666-4666-8666-666666666666"
+    event = _order_fill_event(signal_id=signal_id, executed_volume=500_000)
+    flagged: list[dict] = []
+    monkeypatch.setattr(
+        ctrader_module,
+        "flag_live_ledger_reconciliation",
+        lambda **kwargs: flagged.append(kwargs) or {},
+    )
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _rows(database) == []
+    assert [flag["cause"] for flag in flagged] == ["ctrader_foreign_order_fill"]
+    errors = _foreign_fill_errors(caplog)
+    assert len(errors) == 1
+    data = errors[0].data
+    assert data["client_order_id"] == signal_id
+    assert data["alert"] == "foreign_order_fill_not_booked"
+    assert data["alert_key"]
+
+
+def test_a_fill_for_another_accounts_signal_is_not_booked(
+    isolated_db, caplog
+) -> None:
+    """#429: the signal exists, but its deployment lives on another account -
+    booking it would corrupt that account's ledger."""
+    import logging
+    from datetime import datetime, timezone
+
+    database = isolated_db[0]
+    with database.get_session() as session:
+        session.add(database.LiveAccountModel(id="acc-2", broker="ctrader", name="acc-2"))
+        session.add(
+            database.LiveDeploymentModel(
+                id="dep-2",
+                strategy_name="other",
+                account_id="acc-2",
+                symbols_json=["EURUSD"],
+                timeframe="1m",
+            )
+        )
+        session.add(
+            database.LiveSignalModel(
+                id="77777777-7777-4777-8777-777777777777",
+                deployment_id="dep-2",
+                symbol="EURUSD",
+                action="BUY",
+                theoretical_price=1.2,
+                source="internal",
+                broker_order_id="",
+                timestamp=datetime.now(timezone.utc),
+            )
+        )
+        session.commit()
+    adapter = _execution_adapter()
+    event = _order_fill_event(
+        signal_id="77777777-7777-4777-8777-777777777777",
+        executed_volume=500_000,
+    )
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _rows(database) == []
+    assert len(_foreign_fill_errors(caplog)) == 1
+
+
+def _foreign_deal_fill_event(*, signal_id: str, deal_id: int):
+    """A deal-level foreign fill: the dedupe key is the broker deal id."""
+    return SimpleNamespace(
+        executionType=1,
+        order=SimpleNamespace(
+            orderId=45678,
+            clientOrderId=signal_id,
+            executedVolume=500_000,
+            utcLastUpdateTimestamp=1_700_000_000_000,
+        ),
+        deal=SimpleNamespace(
+            dealId=deal_id,
+            orderId=45678,
+            symbolId=1,
+            filledVolume=500_000,
+            executionPrice=1.2345,
+            executionTimestamp=1_700_000_000_000,
+            commission=0.0,
+        ),
+        HasField=lambda field: field in {"order", "deal"},
+    )
+
+
+def test_a_foreign_deal_fill_redelivery_alerts_once_per_deal(
+    isolated_db, caplog
+) -> None:
+    """#429: cTrader dedupes foreign fills per deal, not per order - a
+    redelivered deal alerts once and the log carries the deal id."""
+    import logging
+
+    database = isolated_db[0]
+    adapter = _execution_adapter()
+    signal_id = "88888888-8888-4888-8888-888888888888"
+    event = _foreign_deal_fill_event(signal_id=signal_id, deal_id=9001)
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(adapter._persist_execution_event(event))
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _rows(database) == []
+    errors = _foreign_fill_errors(caplog)
+    assert len(errors) == 1
+    data = errors[0].data
+    assert data["deal_id"] == 9001
+    assert data["alert_key"] == "foreign-fill:acc-1:deal:9001"
+
+
+def test_a_pending_entry_fill_for_another_accounts_signal_is_not_booked(
+    isolated_db, caplog
+) -> None:
+    """#521 + #527: the ownership refusal is order-type-agnostic. A resting
+    stop/limit entry's fill names its signal by clientOrderId exactly like a
+    market entry's, so a pending-entry signal persisted under another
+    account's deployment is refused and alerted, never booked."""
+    import logging
+    from datetime import datetime, timezone
+
+    database = isolated_db[0]
+    with database.get_session() as session:
+        session.add(database.LiveAccountModel(id="acc-2", broker="ctrader", name="acc-2"))
+        session.add(
+            database.LiveDeploymentModel(
+                id="dep-2",
+                strategy_name="other",
+                account_id="acc-2",
+                symbols_json=["EURUSD"],
+                timeframe="1m",
+            )
+        )
+        session.add(
+            database.LiveSignalModel(
+                id="99999999-9999-4999-8999-999999999999",
+                deployment_id="dep-2",
+                symbol="EURUSD",
+                action="BUY",
+                theoretical_price=1.2,
+                source="internal",
+                broker_order_id="",
+                timestamp=datetime.now(timezone.utc),
+                metadata_json={
+                    "pending_entry_order_type": "stop",
+                    "pending_entry_level": 1.25,
+                },
+            )
+        )
+        session.commit()
+    adapter = _execution_adapter()
+    event = _order_fill_event(
+        signal_id="99999999-9999-4999-8999-999999999999",
+        executed_volume=500_000,
+    )
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _rows(database) == []
+    assert len(_foreign_fill_errors(caplog)) == 1
+
+
 # ── #422 step 3: persisted positionId + order label ──────────────────────────
 #
 # The entry fill's ``deal.positionId`` is persisted on ``live_executions``; the

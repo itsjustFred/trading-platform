@@ -1603,7 +1603,13 @@ _CANCEL_VERIFY_INTERVAL_SECONDS = 0.5
 
 
 class AlpacaLiveAdapter(BaseLiveAdapter):
-    """Live adapter for Alpaca trading + trade update streaming."""
+    """Live adapter for Alpaca trading + trade update streaming.
+
+    ``account_id`` is mandatory for fill attribution (#429): it must be the
+    ``live_accounts.id`` this adapter trades for. The ``""`` default exists for
+    broker-mechanics tests that never stream fills; an empty value fails closed
+    (every fill is foreign and unbooked) rather than guessing an account.
+    """
 
     broker_name = "alpaca"
 
@@ -1664,9 +1670,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # exit - its OCO legs, or the lone stop/take-profit order id itself - keyed to
         # the ENTRY signal id embedded in its ``-reprotect`` client order id.
         self._bracket_leg_order_id_to_signal_id: dict[str, str] = {}
-        # Broker order ids of re-protect fills already flagged
-        # ``ledger_reconciliation_required`` this process (dedupe, like cTrader's).
-        self._flagged_reprotect_order_ids: set[str] = set()
+        # Fill flag keys already written to ``ledger_reconciliation_required``
+        # this process (dedupe across flatten/reprotect/foreign causes, like
+        # cTrader's). One flag per key: a redelivery must not re-flag the same
+        # order under a different cause.
+        self._reconciliation_flagged_ids: set[str] = set()
         # Exit re-protection watchdog driven by the trade stream (#350 review,
         # maintainer decision 2026-11-22): a terminal update on an exit order
         # whose marker is pending raises an ERROR alert - the stream never
@@ -1691,9 +1699,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # consults this marker first (#350 review). Written/read across
         # threads; dict ops are atomic under the GIL.
         self._flatten_in_flight: dict[str, tuple[float, str | None]] = {}
-        # Broker order ids of flatten fills already flagged
-        # ``ledger_reconciliation_required`` this process (dedupe).
-        self._flatten_fills_flagged: set[str] = set()
         # The earliest crypto fill is fixed history once found: the FILL-history scan behind
         # ``backfill_commissions`` runs once and later passes answer from this cache
         # instead of re-paging up to ``MAX_ACTIVITY_PAGES`` requests every pass. Only a found
@@ -2051,10 +2056,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         ``ledger_reconciliation_required`` audit row plus an ERROR alert; the
         fill is never guessed into a ledger. Once per broker order id per
         process - redeliveries and the reconcile scan see the same order again.
-        The id is marked only AFTER the audit write lands: a failed write must
-        not suppress the flag for the rest of the process.
+        ``flag_live_ledger_reconciliation`` never raises, so a failed audit
+        write is indistinguishable from a successful one and does not re-arm
+        the alert within the process.
         """
-        if broker_order_id in self._flagged_reprotect_order_ids:
+        if broker_order_id in self._reconciliation_flagged_ids:
             return
         symbol = _order_symbol(order)
         cause_stored = ledger_writer.cause_value(cause)
@@ -2069,7 +2075,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             },
             flag_live_ledger_reconciliation=flag_live_ledger_reconciliation,
         )
-        self._flagged_reprotect_order_ids.add(broker_order_id)
+        self._reconciliation_flagged_ids.add(broker_order_id)
         logger.error(
             "ALERT: Alpaca fill could not be attributed to an entry signal; "
             "the account ledger needs reconciliation",
@@ -2081,6 +2087,55 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     "cause": cause_stored,
                     "client_order_id": str(client_order_id or ""),
                     "broker_order_id": broker_order_id,
+                }
+            },
+        )
+
+    def _alert_foreign_order_fill(
+        self,
+        order: Any,
+        *,
+        client_order_id: Any,
+        broker_order_id: str,
+    ) -> None:
+        """#429: a fill whose client order id names no signal on THIS account.
+
+        A second process trading the same broker account - or a client order
+        id persisted under another account's deployment - produces fills this
+        daemon must never book: the ``live_executions`` foreign key used to be
+        the only thing stopping the unknown case, and nothing stopped the
+        other-account one. The stream cannot tell that apart from an own fill
+        whose registration was lost, so this keeps the unattributed ERROR
+        severity (#350 S1): the fill is not inserted, the account is flagged
+        for reconciliation (the broker position no ledger explains), and one
+        ERROR per broker order id per process carries a stable alert key.
+        """
+        if broker_order_id in self._reconciliation_flagged_ids:
+            return
+        symbol = _order_symbol(order)
+        ledger_writer.flag_reconciliation(
+            account_id=self.account_id,
+            symbol=symbol,
+            cause=LedgerReconciliationCause.ALPACA_FOREIGN_ORDER_FILL,
+            detail={
+                "client_order_id": str(client_order_id or ""),
+                "broker_order_id": broker_order_id,
+                "order_type": _order_type(order),
+            },
+            flag_live_ledger_reconciliation=flag_live_ledger_reconciliation,
+        )
+        self._reconciliation_flagged_ids.add(broker_order_id)
+        logger.error(
+            "fill for a signal not owned by this account (foreign or "
+            "unattributed order), not booked",
+            extra={
+                "data": {
+                    "account_id": self.account_id,
+                    "symbol": symbol,
+                    "broker_order_id": broker_order_id,
+                    "client_order_id": str(client_order_id or ""),
+                    "alert": "foreign_order_fill_not_booked",
+                    "alert_key": f"foreign-fill:{self.account_id}:{broker_order_id}",
                 }
             },
         )
@@ -9242,10 +9297,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         get_order = getattr(client, "get_order_by_id", None)
         if not callable(get_order):
             return False
+        # Fail closed: a read that raises proves nothing.
         try:
             order = await asyncio.to_thread(get_order, order_id)
         except Exception:  # except-kind: money-decision
-            # fail closed: a read that raises proves nothing
             return False
         if _order_status(order) not in _GONE_WITHOUT_EXECUTING:
             return False
@@ -9764,13 +9819,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         alert. In-memory only: a flatten fill delivered after a restart
         still alerts (fail-closed).
         """
-        # Once per broker order id across BOTH flag sets: an order already
-        # flagged unattributed must not be re-flagged as a flatten (and vice
-        # versa) on a redelivery.
-        if (
-            broker_order_id in self._flatten_fills_flagged
-            or broker_order_id in self._flagged_reprotect_order_ids
-        ):
+        # Once per flag key across every reconciliation cause: an order already
+        # flagged foreign/unattributed/flatten must not be re-flagged under a
+        # different cause on a redelivery.
+        if broker_order_id in self._reconciliation_flagged_ids:
             return
         symbol = _order_symbol(order)
         ledger_writer.flag_reconciliation(
@@ -9785,10 +9837,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             },
             flag_live_ledger_reconciliation=flag_live_ledger_reconciliation,
         )
-        self._flatten_fills_flagged.add(broker_order_id)
-        # Also mark the shared unattributed-flag set: a redelivery that can
-        # no longer match the flatten id must not escalate to the ERROR.
-        self._flagged_reprotect_order_ids.add(broker_order_id)
+        self._reconciliation_flagged_ids.add(broker_order_id)
         logger.warning(
             "Alpaca flatten fill for %s (order %s) classified for ledger "
             "reconciliation; the broker position is flat",
@@ -9871,22 +9920,23 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 )
                 return
 
-            # A UUID client order id that names no persisted signal is not a
-            # signal fill we may book: Alpaca gives each OCO leg its own
-            # UUID-shaped client order id, so a re-placed stop leg whose id
-            # registration was lost arrives here looking exactly like a signal
-            # fill. Persisting it would write an execution against a signal
-            # that does not exist; flag the account for reconciliation instead
-            # (#277's never-guess rule).
-            signal_metadata = await asyncio.to_thread(
-                get_live_signal_metadata, str(signal_uuid)
+            # #429: a fill is booked only against a signal that exists AND
+            # belongs to a deployment on this account. Alpaca gives each OCO
+            # leg its own UUID-shaped client order id, so a re-placed stop leg
+            # whose id registration was lost - or a foreign process's order on
+            # the same account - arrives here naming a signal that is unknown
+            # or another account's. Persisting it would write an execution
+            # against a signal this account does not own; flag the account for
+            # reconciliation instead (#277's never-guess rule).
+            signal_account_id = await asyncio.to_thread(
+                get_live_signal_account_id, str(signal_uuid)
             )
-            if not isinstance(signal_metadata, dict):
-                # A flatten fill can reach here before its broker order id
-                # was remembered (the stream runs on its own loop): the
-                # in-flight marker classifies it instead of the unattributed
-                # ERROR (#350 review - the decision is "never ERROR").
-                if self._flatten_in_flight_match(order):
+            if signal_account_id is None or str(signal_account_id) != str(self.account_id):
+                # Only a fill whose client order id names NO signal can be the
+                # flatten fill that outran its remembered broker order id; a
+                # signal that exists on another account is foreign and keeps
+                # the ERROR even when the marker's symbol/side match (#429).
+                if signal_account_id is None and self._flatten_in_flight_match(order):
                     self._record_flatten_fill(
                         order,
                         broker_order_id=broker_order_id,
@@ -9894,11 +9944,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                         event=event,
                     )
                     return
-                self._flag_reprotect_fill_unattributed(
+                self._alert_foreign_order_fill(
                     order,
-                    client_order_id,
-                    broker_order_id,
-                    cause=LedgerReconciliationCause.ALPACA_UNATTRIBUTED_ORDER_FILL,
+                    client_order_id=client_order_id,
+                    broker_order_id=broker_order_id,
                 )
                 return
 

@@ -60,6 +60,7 @@ from live_runner.brokers.ctrader import (
 )
 from live_runner.exit_signals import ExitBelowStepError
 from live_runner.ledger import writer as ledger_writer
+from live_runner.ledger.writer import LedgerReconciliationCause
 from live_runner.pending_entries import PendingEntrySpec, pending_entry_spec
 from live_runner.reconciliation.ctrader_scan import (
     BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
@@ -75,6 +76,7 @@ from shared.constants import DATA_DIR
 from shared.database import (
     find_live_signal_id_by_broker_order_id,
     find_live_signal_ids_by_broker_order_id,
+    flag_live_ledger_reconciliation,
     get_live_adapter_state,  # noqa: F401 - read by reconciliation.ctrader_scan via this module
     get_live_deployment,
     get_live_signal_account_id,
@@ -1686,6 +1688,10 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         # ``_on_message``; only SpotEvent is rate-limited this way (a steady
         # drip cannot flood), every other dropped payload is logged each time.
         self._dropped_foreign_account_payload_types: set[int] = set()
+        # Order/deal ids of foreign-or-unattributed fills already alerted this
+        # process (#429): a second process trading the same account redelivers
+        # its fills, and one ERROR per deal is enough.
+        self._foreign_fill_alerted_ids: set[str] = set()
         # Monotonic per-adapter suffix plus a per-adapter random token for the
         # ``clientMsgId`` ``_send_request`` puts on the wire, so a NO RESPONSE
         # log line identifies the request and two adapters can never mint the
@@ -7283,6 +7289,26 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     signal_id,
                     position_id=position_id,
                 )
+        if signal_id is not None:
+            # #429: the clientOrderId is only a claim. Book the fill solely
+            # when the signal it names exists AND belongs to a deployment on
+            # this account - a UUID persisted under another account's
+            # deployment would otherwise receive the fill (the foreign-key
+            # violation only ever covered the unknown case). Anything else is
+            # foreign or unattributed: alerted, flagged, never inserted.
+            signal_account_id = await asyncio.to_thread(
+                get_live_signal_account_id, str(signal_id)
+            )
+            if signal_account_id is None or str(signal_account_id) != str(
+                self.account_config_id
+            ):
+                self._alert_foreign_order_fill(
+                    order=order,
+                    deal=deal,
+                    order_id=order_id,
+                    client_order_id=client_order_id,
+                )
+                return
         if signal_id is None:
             # A ClosePositionReq has no clientOrderId of ours: the fill's id
             # is SDK-assigned, so the broker order id the submit persisted is
@@ -7473,6 +7499,65 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 },
             )
             return None
+
+    def _alert_foreign_order_fill(
+        self,
+        *,
+        order: Any | None,
+        deal: Any | None,
+        order_id: int | None,
+        client_order_id: str,
+    ) -> None:
+        """#429: a fill whose clientOrderId names no signal on THIS account.
+
+        A second process trading the same cTrader account - or a client order
+        id persisted under another account's deployment - produces fills this
+        daemon must never book. The stream cannot tell that apart from an own
+        fill whose registration was lost, so this keeps the unattributed ERROR
+        severity (#350 S1): the fill is not inserted, the account is flagged
+        for reconciliation (the broker position no ledger explains), and one
+        ERROR per deal - or per order when the event carries no deal - per
+        process carries a stable alert key.
+        """
+        dedupe_id = str(order_id or "") or str(client_order_id or "")
+        deal_id = _deal_id_or_none(deal)
+        if deal_id is not None:
+            dedupe_id = f"deal:{deal_id}"
+        if dedupe_id and dedupe_id in self._foreign_fill_alerted_ids:
+            return
+        symbol = (
+            self._fill_symbol_name(order_id=order_id, order=order, deal=deal) or ""
+        )
+        ledger_writer.flag_reconciliation(
+            account_id=self.account_config_id,
+            symbol=symbol,
+            cause=LedgerReconciliationCause.CTRADER_FOREIGN_ORDER_FILL,
+            detail={
+                "client_order_id": str(client_order_id or ""),
+                "order_id": str(order_id or ""),
+                "deal_id": deal_id,
+            },
+            flag_live_ledger_reconciliation=flag_live_ledger_reconciliation,
+        )
+        if dedupe_id:
+            self._foreign_fill_alerted_ids.add(dedupe_id)
+        logger.error(
+            "fill for a signal not owned by this account (foreign or "
+            "unattributed order), not booked",
+            extra={
+                "data": {
+                    "account_id": self.account_config_id,
+                    "symbol": symbol,
+                    "order_id": str(order_id or ""),
+                    "deal_id": deal_id,
+                    "client_order_id": str(client_order_id or ""),
+                    "alert": "foreign_order_fill_not_booked",
+                    "alert_key": (
+                        f"foreign-fill:{self.account_config_id}:{dedupe_id}"
+                    ),
+                }
+            },
+        )
 
     async def _exit_signal_uuid_for_order_id(
         self, order_id: int | None, *, position_id: int | None
