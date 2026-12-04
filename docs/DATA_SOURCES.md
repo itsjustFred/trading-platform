@@ -485,7 +485,9 @@ job that needs it syncs it itself.
 test under `FAIL_ON_MISSING_DATA=1` — a dataset-gated test fails loudly in
 CI rather than skipping silently (#563). The fetch list is the union of the
 native goldens' pairs and every `tests/strategies` module's
-`TEST_SYMBOL`/`TEST_TIMEFRAME` declaration, emitted as explicit
+`TEST_SYMBOL`/`TEST_TIMEFRAME` declaration (a string literal — a computed
+declaration fails the requirements run rather than silently dropping the
+module), emitted as explicit
 `(symbol, timeframe)` pairs by `scripts/ci/ohlcv_test_requirements.py`
 (`scripts/ci/native_golden_requirements.py` covers the golden half alone).
 Module pairs the weekly mirror cannot serve — anything outside the

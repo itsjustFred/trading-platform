@@ -62,12 +62,35 @@ def test_module_dataset_requirement_requires_both_constants(tmp_path: Path) -> N
     assert reqs._module_dataset_requirement(module) is None
     module.write_text("x = 1\n", encoding="utf-8")
     assert reqs._module_dataset_requirement(module) is None
-    module.write_text(
+
+
+def test_module_dataset_requirement_rejects_non_literal_gate(
+    tmp_path: Path,
+) -> None:
+    """A computed ``TEST_SYMBOL``/``TEST_TIMEFRAME`` would still engage the
+    runtime data gate while the AST scan saw nothing — the module must fail
+    the requirements run loudly instead of silently leaving the fetch set."""
+    for body in (
         'TEST_SYMBOL = compute_symbol()\nTEST_TIMEFRAME = "1h"\n',
+        'TEST_SYMBOL = "XAUUSD"\nTEST_TIMEFRAME = tf_for(symbol)\n',
+        'TEST_SYMBOL: str\nTEST_TIMEFRAME = "1h"\n',
+        'TEST_SYMBOL, OTHER = "XAUUSD", 1\nTEST_TIMEFRAME = "1h"\n',
+    ):
+        module = tmp_path / "test_computed.py"
+        module.write_text(body, encoding="utf-8")
+        with pytest.raises(ValueError, match="string literal"):
+            reqs._module_dataset_requirement(module)
+
+
+def test_module_dataset_requirement_accepts_annotated_literals(
+    tmp_path: Path,
+) -> None:
+    module = tmp_path / "test_annotated.py"
+    module.write_text(
+        'TEST_SYMBOL: str = "XAUUSD"\nTEST_TIMEFRAME: str = "1h"\n',
         encoding="utf-8",
     )
-    # Non-literal declarations are not statically known: not gated here.
-    assert reqs._module_dataset_requirement(module) is None
+    assert reqs._module_dataset_requirement(module) == ("XAUUSD", "1h")
 
 
 def _stage_repo(root: Path) -> None:

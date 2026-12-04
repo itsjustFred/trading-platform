@@ -155,7 +155,8 @@ def validate_golden(payload: Any, path: Path) -> dict[str, Any]:
         _fail(path, "expected.stats must be a mapping")
     trades = expected["trades"]
     stats = expected["stats"]
-    _require_finite_stats(stats, path)
+    _require_finite(stats, path, "expected.stats")
+    _require_finite(trades, path, "expected.trades")
     if stats.get("total_trades") != len(trades):
         _fail(
             path,
@@ -172,27 +173,27 @@ def validate_golden(payload: Any, path: Path) -> dict[str, Any]:
     return golden
 
 
-def _require_finite_stats(stats: dict[str, Any], path: Path) -> None:
-    """Reject NaN/Infinity anywhere in ``expected.stats``, naming the key.
+def _require_finite(value: Any, path: Path, what: str) -> None:
+    """Reject NaN/Infinity anywhere in ``value``, naming the key path.
 
     ``canonical_golden_text`` serializes with ``allow_nan=False``: a
-    non-finite stat would otherwise only surface at write time as an
+    non-finite number would otherwise only surface at write time as an
     ``Out of range float`` error that names nothing. Recurses so nested
-    blocks (``daily_returns`` entries, ``price_basis`` maps) are covered.
+    blocks (``daily_returns`` entries, ``price_basis`` maps, trade rows)
+    are covered.
     """
 
-    def _walk(value: Any, key: str) -> None:
-        if isinstance(value, dict):
-            for sub_key, sub_value in value.items():
+    def _walk(node: Any, key: str) -> None:
+        if isinstance(node, dict):
+            for sub_key, sub_value in node.items():
                 _walk(sub_value, f"{key}.{sub_key}")
-        elif isinstance(value, list):
-            for index, sub_value in enumerate(value):
+        elif isinstance(node, list):
+            for index, sub_value in enumerate(node):
                 _walk(sub_value, f"{key}[{index}]")
-        elif isinstance(value, float) and not math.isfinite(value):
-            _fail(path, f"expected.stats.{key} must be finite, got {value!r}")
+        elif isinstance(node, float) and not math.isfinite(node):
+            _fail(path, f"{what}{key} must be finite, got {node!r}")
 
-    for key, value in stats.items():
-        _walk(value, str(key))
+    _walk(value, "")
 
 
 def _validate_regenerated_block(golden: dict[str, Any], path: Path) -> None:

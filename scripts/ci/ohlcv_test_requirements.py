@@ -9,7 +9,9 @@ of:
 - the native goldens' ``job.symbols``/``job.timeframes`` (via
   ``scripts.ci.native_golden_requirements``), and
 - every ``tests/strategies/test_*.py`` module that declares the data gate's
-  ``TEST_SYMBOL``/``TEST_TIMEFRAME`` constants.
+  ``TEST_SYMBOL``/``TEST_TIMEFRAME`` constants as string literals — a
+  computed declaration fails the requirements run rather than silently
+  dropping the module from the fetch set.
 
 Pairs are emitted explicitly (``SYM:TF``), never as a symbols x timeframes
 cross product. Module pairs that the Dukascopy mirror cannot serve — the
@@ -67,29 +69,66 @@ STRATEGY_TESTS_GLOB = "tests/strategies/test_*.py"
 _PUBLISHED_TOKENS = frozenset(convert.TIMEFRAMES)
 
 
+_GATE_NAMES = frozenset({"TEST_SYMBOL", "TEST_TIMEFRAME"})
+
+
+def _bound_names(target: ast.expr) -> set[str]:
+    """Names an assignment target binds (``Name``/``Tuple``/``List``/``Starred``)."""
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, ast.Starred):
+        return _bound_names(target.value)
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names: set[str] = set()
+        for element in target.elts:
+            names |= _bound_names(element)
+        return names
+    return set()
+
+
 def _module_dataset_requirement(path: Path) -> tuple[str, str] | None:
     """The ``(symbol, timeframe)`` a test module's data gate declares.
 
     Mirrors ``tests/strategies/conftest.py``: the module-scope fixture only
     engages when BOTH ``TEST_SYMBOL`` and ``TEST_TIMEFRAME`` are set, so a
-    module missing either one is not dataset-gated here either.
+    module missing either one is not dataset-gated here either. A gate name
+    bound to anything but a string literal raises: the runtime gate would
+    still engage on the computed value while this scan saw nothing, which
+    would silently drop the module's pair from the fetch set.
     """
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"))
     except (OSError, SyntaxError):
         return None
     declared: dict[str, str] = {}
+    nonliteral: set[str] = set()
     for node in tree.body:
-        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+        if isinstance(node, ast.Assign):
+            value = node.value
+            targets = list(node.targets)
+        elif isinstance(node, ast.AnnAssign):
+            value = node.value
+            targets = [node.target]
+        else:
             continue
-        target = node.targets[0]
-        if (
-            isinstance(target, ast.Name)
-            and target.id in {"TEST_SYMBOL", "TEST_TIMEFRAME"}
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-        ):
-            declared[target.id] = node.value.value
+        literal: str | None = None
+        if isinstance(value, ast.Constant) and isinstance(value.value, str):
+            literal = value.value
+        for target in targets:
+            bound = _bound_names(target) & _GATE_NAMES
+            if not bound:
+                continue
+            if isinstance(target, ast.Name) and literal is not None:
+                declared[target.id] = literal
+            else:
+                nonliteral |= bound
+    if nonliteral:
+        raise ValueError(
+            f"{path}: {' and '.join(sorted(nonliteral))} must be assigned a "
+            "string literal so the requirements scan can classify the "
+            "module's data gate; a computed declaration would silently drop "
+            "the module from the fetch set"
+        )
     symbol = declared.get("TEST_SYMBOL")
     timeframe = declared.get("TEST_TIMEFRAME")
     if not symbol or not timeframe:
@@ -145,7 +184,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Print GitHub Actions output assignments instead of JSON",
     )
     args = parser.parse_args(argv)
-    req = requirements()
+    try:
+        req = requirements()
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     uncovered_modules = " ".join(req["uncovered"])
     if args.github_output:
         print(f"pairs={' '.join(req['pairs'])}")

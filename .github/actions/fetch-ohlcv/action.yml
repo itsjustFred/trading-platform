@@ -85,6 +85,10 @@ runs:
           --source "${{ inputs.source }}"
           --bucket "${{ inputs.bucket }}"
         )
+        if [ -n "${{ inputs.pairs }}" ] && { [ -n "${{ inputs.symbols }}" ] || [ -n "${{ inputs.timeframes }}" ]; }; then
+          echo "error: 'pairs' is mutually exclusive with 'symbols'/'timeframes'; pass one selection style only" >&2
+          exit 1
+        fi
         if [ -n "${{ inputs.pairs }}" ]; then
           fetch_args+=(--pairs "${{ inputs.pairs }}")
         else

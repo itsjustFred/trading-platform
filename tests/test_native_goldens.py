@@ -264,6 +264,39 @@ def test_ci_requirements_cover_exactly_the_golden_slices() -> None:
     assert req == {"pairs": ["EURUSD:1h", "XAUUSD:1h"]}
 
 
+def _stage_golden_job(
+    root: Path, strategy: str, symbols: list[str], timeframes: list[str]
+) -> None:
+    path = (
+        root / "strategies" / strategy / "reference" / "native_golden.json"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"job": {"symbols": symbols, "timeframes": timeframes}}),
+        encoding="utf-8",
+    )
+
+
+def test_requirements_pairs_stay_within_each_golden(tmp_path: Path) -> None:
+    """The symbols x timeframes product belongs to one golden's job spec,
+    not to the union across goldens: a two-timeframe golden must not drag
+    in pairs formed with another golden's symbols (#563)."""
+    _stage_golden_job(tmp_path, "aaa", ["AAA"], ["1h", "4h"])
+    _stage_golden_job(tmp_path, "bbb", ["BBB"], ["15m"])
+    assert requirements.pairs(tmp_path) == [
+        ("AAA", "1h"),
+        ("AAA", "4h"),
+        ("BBB", "15m"),
+    ]
+
+
+def test_requirements_normalizes_symbol_and_timeframe_case(
+    tmp_path: Path,
+) -> None:
+    _stage_golden_job(tmp_path, "caser", ["xauusd"], ["1H"])
+    assert requirements.pairs(tmp_path) == [("XAUUSD", "1h")]
+
+
 def test_requirements_handles_missing_symbols_timeframes(
     tmp_path: Path,
 ) -> None:
@@ -723,6 +756,26 @@ def test_golden_rejects_non_finite_stats(tmp_path: Path) -> None:
     ]
     with pytest.raises(
         ValueError, match=r"expected\.stats\.daily_returns\[1\]\.return"
+    ):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_golden_rejects_non_finite_trade_fields(tmp_path: Path) -> None:
+    """A NaN inside ``expected.trades`` fails with the key named, same as
+    stats — otherwise the serializer's ``Out of range float`` names
+    nothing (#563)."""
+    payload = _fake_golden_payload()
+    payload["expected"]["trades"] = [
+        {"trade_id": 1, "r_multiple": float("nan")}
+    ]
+    with pytest.raises(ValueError, match=r"expected\.trades\[0\]\.r_multiple"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+    payload = _fake_golden_payload()
+    payload["expected"]["trades"] = [
+        {"trade_id": 1, "nested": {"fill": float("-inf")}}
+    ]
+    with pytest.raises(
+        ValueError, match=r"expected\.trades\[0\]\.nested\.fill"
     ):
         gen.validate_golden(payload, tmp_path / "native_golden.json")
 
