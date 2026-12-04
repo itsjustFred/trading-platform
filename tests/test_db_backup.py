@@ -564,6 +564,15 @@ def test_check_daemon_reports_lock_and_scan(tmp_path: Path) -> None:
     assert isinstance(check.processes, tuple)
 
 
+def test_check_daemon_reports_a_held_single_instance_lock(db_path: Path) -> None:
+    """``check_daemon`` must surface a held lock through the real probe: it is
+    the restore guard's only database-scoped daemon signal (#313)."""
+    lock_path = db_backup.daemon_lock_path(db_path)
+    with _hold_flock(lock_path):
+        check = db_backup.check_daemon(db_path)
+    assert check.lock_held is True
+
+
 # --- CLI ---------------------------------------------------------------------
 
 

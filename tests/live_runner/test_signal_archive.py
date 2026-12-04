@@ -120,6 +120,34 @@ def test_records_refused_after_close_are_counted(archive: SignalArchive) -> None
     assert stats["pending"] == 0
 
 
+def test_pending_counts_records_the_writer_has_not_finished(
+    archive: SignalArchive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``pending`` is enqueued-minus-completed on a real archive: while the
+    writer is stuck inside ``_write_batch`` every accepted record still
+    counts, and it returns to 0 once the writer drains. A shutdown gate that
+    reads ``pending`` therefore sees real in-flight loss, not a mock."""
+    release = threading.Event()
+    real_write = archive._write_batch
+
+    def _blocking_write(batch: list) -> None:
+        release.wait(timeout=10)
+        real_write(batch)
+
+    monkeypatch.setattr(archive, "_write_batch", _blocking_write)
+    try:
+        for i in range(10):
+            archive.record({"type": "x", "i": i})
+        # ``completed`` cannot move while the writer is inside the blocked
+        # ``_write_batch``: every accepted record is still pending.
+        assert archive.stats()["pending"] == 10
+        release.set()
+        assert archive.flush(timeout=5.0)
+        assert archive.stats()["pending"] == 0
+    finally:
+        release.set()
+
+
 def test_unwritable_dir_counts_errors_not_raises(monkeypatch, tmp_path) -> None:
     # Point DATA_DIR at a path that cannot be created as a directory.
     blocker = tmp_path / "blocker"
