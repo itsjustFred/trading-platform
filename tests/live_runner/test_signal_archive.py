@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import queue
 import sys
 import threading
 import time
@@ -207,6 +208,100 @@ def test_stats_reads_the_counters_under_the_state_lock(
     while not result and time.monotonic() < deadline:
         time.sleep(0.01)
     assert result, "stats() never completed after the lock was released"
+
+
+class _LockProbe:
+    """Wraps ``archive._state_lock`` and snapshots ``enqueued``/``dropped``
+    at every acquire/release, so a test can prove a counter moved *inside*
+    a lock hold. Holding the lock externally cannot distinguish an
+    increment inside the ``with`` block from one dedented beside it - the
+    probe can: under the mutant the release snapshot still shows the old
+    value and the increment lands between holds."""
+
+    def __init__(self, archive: SignalArchive) -> None:
+        self._archive = archive
+        self._lock = archive._state_lock
+        self.events: list[tuple[str, int, int]] = []
+
+    def _snap(self, kind: str) -> None:
+        self.events.append(
+            (kind, self._archive.enqueued, self._archive.dropped)
+        )
+
+    def __enter__(self) -> "_LockProbe":
+        self._lock.acquire()
+        self._snap("acquire")
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._snap("release")
+        self._lock.release()
+
+    def acquire(self) -> None:
+        self._lock.acquire()
+        self._snap("acquire")
+
+    def release(self) -> None:
+        self._snap("release")
+        self._lock.release()
+
+
+def _counter_deltas_inside_holds(
+    probe: _LockProbe, *, dropped: bool
+) -> list[int]:
+    """``release - acquire`` for each consecutive acquire/release pair."""
+    deltas: list[int] = []
+    for earlier, later in zip(probe.events, probe.events[1:], strict=False):
+        if earlier[0] == "acquire" and later[0] == "release":
+            before = earlier[2] if dropped else earlier[1]
+            after = later[2] if dropped else later[1]
+            deltas.append(after - before)
+    return deltas
+
+
+def test_enqueued_increments_only_under_the_state_lock(
+    archive: SignalArchive,
+) -> None:
+    """``enqueued`` moves inside the same ``_state_lock`` hold as the
+    ``put_nowait``: dedented beside it, a writer finishing a record in
+    that window can cancel the pair out and ``pending`` reads zero while
+    a record is genuinely in flight."""
+    probe = _LockProbe(archive)
+    archive._state_lock = probe  # type: ignore[assignment]
+    try:
+        archive.record({"type": "x"})
+        archive.flush(timeout=5.0)
+    finally:
+        archive._state_lock = probe._lock
+    # ``enqueued`` is events[.][1]; some hold must show it go up by one.
+    assert 1 in _counter_deltas_inside_holds(probe, dropped=False), (
+        "enqueued moved outside a _state_lock hold"
+    )
+
+
+def test_dropped_increments_only_under_the_state_lock(
+    archive: SignalArchive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``dropped`` moves under ``_state_lock`` like every other counter:
+    an unguarded ``+= 1`` in the ``queue.Full`` branch is a lost update
+    waiting for the next producer storm, and the shutdown loss check diffs
+    this counter."""
+
+    def _always_full(item: object) -> None:
+        raise queue.Full
+
+    monkeypatch.setattr(archive._queue, "put_nowait", _always_full)
+    probe = _LockProbe(archive)
+    archive._state_lock = probe  # type: ignore[assignment]
+    try:
+        archive.record({"type": "x"})
+        archive.flush(timeout=5.0)
+    finally:
+        archive._state_lock = probe._lock
+    # ``dropped`` is events[.][2]; some hold must show it go up by one.
+    assert 1 in _counter_deltas_inside_holds(probe, dropped=True), (
+        "dropped moved outside a _state_lock hold"
+    )
 
 
 def test_stats_fails_loudly_on_counter_drift(archive: SignalArchive) -> None:
