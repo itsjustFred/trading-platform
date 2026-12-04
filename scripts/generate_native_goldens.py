@@ -155,8 +155,7 @@ def validate_golden(payload: Any, path: Path) -> dict[str, Any]:
         _fail(path, "expected.stats must be a mapping")
     trades = expected["trades"]
     stats = expected["stats"]
-    _require_finite(stats, path, "expected.stats")
-    _require_finite(trades, path, "expected.trades")
+    _require_finite(expected, path, "expected")
     if stats.get("total_trades") != len(trades):
         _fail(
             path,
@@ -212,6 +211,20 @@ def _validate_regenerated_block(golden: dict[str, Any], path: Path) -> None:
         value = regen[key]
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             _fail(path, f"regenerated.{key} must be a non-negative integer")
+    trades_after = regen.get("trades_after")
+    expected = golden.get("expected")
+    trades = expected.get("trades") if isinstance(expected, dict) else None
+    if (
+        isinstance(trades_after, int)
+        and not isinstance(trades_after, bool)
+        and isinstance(trades, list)
+        and trades_after != len(trades)
+    ):
+        _fail(
+            path,
+            "regenerated.trades_after must equal len(expected.trades): the "
+            "recorded re-baseline count must match the pinned baseline",
+        )
 
 
 def load_golden(path: str | Path) -> dict[str, Any]:

@@ -36,6 +36,7 @@ import argparse
 import ast
 import json
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from pathlib import Path as _path
 from typing import Any
@@ -141,11 +142,30 @@ def _nonliteral_bindings(node: ast.stmt) -> set[str]:
     return set()
 
 
+def _module_scope_statements(node: ast.AST) -> Iterator[ast.stmt]:
+    """Every statement that can bind a module attribute.
+
+    Descends into compound statements (``if``/``try``/``for``/``with``/
+    ``match`` …) — a gate declaration inside one still binds the module
+    attribute at import when the branch runs — but never into ``def`` or
+    ``class`` bodies, which bind names in their own scope. The ``def``/
+    ``class`` statement itself is still yielded so a gate-named definition
+    fails loudly.
+    """
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield child
+            continue
+        if isinstance(child, ast.stmt):
+            yield child
+        yield from _module_scope_statements(child)
+
+
 def _gate_assignments(tree: ast.Module) -> tuple[dict[str, str], set[str]]:
-    """Split top-level gate bindings into literals and non-literal names."""
+    """Split module-scope gate bindings into literals and non-literal names."""
     declared: dict[str, str] = {}
     nonliteral: set[str] = set()
-    for node in tree.body:
+    for node in _module_scope_statements(tree):
         parts = _assignment_parts(node)
         if parts is None:
             nonliteral |= _nonliteral_bindings(node)
@@ -220,12 +240,27 @@ def slice_pin_pairs(root: Path = ROOT) -> set[tuple[str, str]]:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"cannot read slice pins {path}: {exc}") from exc
-    # Timeframes are normalized to platform spelling (``4H`` → ``4h``) for
-    # ``_published``/``tf_token``.
-    return {
-        (str(s["symbol"]).upper(), str(s["timeframe"]).lower())
-        for s in payload.get("slices") or []
-    }
+    slices = payload.get("slices") or []
+    if not isinstance(slices, list):
+        raise ValueError(f"{path}: 'slices' must be a list")
+    pairs: set[tuple[str, str]] = set()
+    for index, entry in enumerate(slices):
+        if not isinstance(entry, dict):
+            raise ValueError(f"{path}: slices[{index}] must be a mapping")
+        symbol = entry.get("symbol")
+        timeframe = entry.get("timeframe")
+        if not isinstance(symbol, str) or not symbol.strip():
+            raise ValueError(
+                f"{path}: slices[{index}].symbol must be a non-empty string"
+            )
+        if not isinstance(timeframe, str) or not timeframe.strip():
+            raise ValueError(
+                f"{path}: slices[{index}].timeframe must be a non-empty string"
+            )
+        # Timeframes are normalized to platform spelling (``4H`` → ``4h``)
+        # for ``_published``/``tf_token``.
+        pairs.add((symbol.upper(), timeframe.lower()))
+    return pairs
 
 
 def _published(symbol: str, timeframe: str) -> bool:

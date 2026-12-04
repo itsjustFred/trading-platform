@@ -194,3 +194,50 @@ def test_module_dataset_requirement_warns_on_unscannable_module(
     err = capsys.readouterr().err
     assert "warning: cannot scan" in err
     assert "test_broken.py" in err
+
+
+def test_module_dataset_requirement_scans_nested_module_scope(
+    tmp_path: Path,
+) -> None:
+    """A gate declaration inside a top-level ``if`` still binds the module
+    attribute at import, so the scan must see it — and a computed one must
+    fail loudly like any other non-literal binding."""
+    module = tmp_path / "test_nested.py"
+    module.write_text(
+        'import os\n'
+        'if os.environ.get("CI"):\n'
+        '    TEST_SYMBOL = "XAUUSD"\n'
+        '    TEST_TIMEFRAME = "1h"\n',
+        encoding="utf-8",
+    )
+    assert reqs._module_dataset_requirement(module) == ("XAUUSD", "1h")
+
+    module.write_text(
+        'try:\n'
+        '    TEST_SYMBOL = compute_symbol()\n'
+        'except Exception:\n'
+        '    TEST_SYMBOL = "XAUUSD"\n'
+        'TEST_TIMEFRAME = "1h"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="string literal"):
+        reqs._module_dataset_requirement(module)
+
+
+def test_requirements_rejects_malformed_slice_pin_entries(
+    tmp_path: Path,
+) -> None:
+    """A pin entry without usable symbol/timeframe must fail naming the
+    file — a raw ``KeyError`` or a ``NONE:tf`` pair names nothing useful."""
+    _stage_repo(tmp_path)
+    pins = tmp_path / "tests" / "strategies" / "ohlcv_slice_pins.json"
+    for bad in (
+        {"slices": [{"symbol": "XAUUSD"}]},
+        {"slices": [{"symbol": None, "timeframe": "1h"}]},
+        {"slices": [{"symbol": "  ", "timeframe": "1h"}]},
+        {"slices": "not-a-list"},
+        {"slices": ["not-a-mapping"]},
+    ):
+        pins.write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(ValueError, match=r"ohlcv_slice_pins\.json"):
+            reqs.slice_pin_pairs(tmp_path)

@@ -816,7 +816,7 @@ def test_golden_regenerated_trade_counts_are_validated(tmp_path: Path) -> None:
         "reason": "engine fix moved exits",
         "date": "2026-01-01",
         "trades_before": 14,
-        "trades_after": 9,
+        "trades_after": len(payload["expected"]["trades"]),
     }
     assert gen.validate_golden(payload, tmp_path / "native_golden.json")
     for key in ("trades_before", "trades_after"):
@@ -956,3 +956,31 @@ def test_regenerate_same_reason_changed_content_redates(
         "trades_before": 3,
         "trades_after": 5,
     }
+
+
+def test_golden_rejects_trades_after_count_mismatch(tmp_path: Path) -> None:
+    """``regenerated.trades_after`` records the re-baselined trade count; a
+    value that disagrees with ``expected.trades`` makes the audit trail
+    lie, so validation must fail loudly."""
+    payload = _fake_golden_payload()
+    payload["regenerated"] = {
+        "reason": "engine fix",
+        "date": "2026-01-01",
+        "trades_after": 5,
+    }
+    with pytest.raises(ValueError, match=r"trades_after"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+    payload["regenerated"]["trades_after"] = 1
+    gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_golden_rejects_non_finite_values_anywhere_in_expected(
+    tmp_path: Path,
+) -> None:
+    """``_require_finite`` covers the whole ``expected`` mapping, not just
+    the two known sub-blocks — a future float block must fail with its key
+    named, not inside ``json.dumps``."""
+    payload = _fake_golden_payload()
+    payload["expected"]["metrics"] = {"x": float("nan")}
+    with pytest.raises(ValueError, match=r"expected\.metrics\.x"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
