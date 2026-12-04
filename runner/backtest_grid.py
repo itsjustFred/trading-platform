@@ -44,7 +44,7 @@ from runner.job import ManifestMismatchError, run_job
 from runner.job_grid import cell_job_spec
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
-from runner.stats import merge_canonical_stats
+from runner.stats import VENUE_CONTEXT_KEYS, merge_canonical_stats
 from shared import ohlcv_store
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
 from shared.database import save_result_to_sqlite
@@ -403,7 +403,20 @@ def _init_cell_result(request: CellRequest) -> dict[str, Any]:
                     extra={"data": {"run_id": run_id}},
                 )
             else:
-                attach_daily_equity(backtest_result, start=resolved_start, end=resolved_end)
+                # ``attach_daily_equity`` is not idempotent (see the cell
+                # body below): artifacts this code wrote already carry
+                # ``equity_frequency``, and re-attaching would feed the
+                # adopted curve back in as the engine curve. Older
+                # artifacts lacking the stamp still get attached here.
+                existing_meta = (
+                    backtest_result.meta.data
+                    if isinstance(backtest_result.meta.data, dict)
+                    else {}
+                )
+                if "equity_frequency" not in existing_meta:
+                    attach_daily_equity(
+                        backtest_result, start=resolved_start, end=resolved_end
+                    )
                 merge_canonical_stats(backtest_result)
                 backtest_result.save(path)
                 result.update(read_backtest_stats(path))
@@ -608,7 +621,6 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
         data_root=data_dir,
     )
     backtest_result: BacktestResult | None = None
-    routed_cell = False
     if spec is not None:
         # run_job writes its own artifact layout into a scratch dir; the
         # cell contract below re-persists the SAME BacktestResult at the
@@ -628,7 +640,6 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
                 )
             else:
                 backtest_result = BacktestResult.load(job_result.result_path)
-                routed_cell = True
         if backtest_result is not None:
             # The job path records ``execution_context.data_dir``/``data_source``
             # for stats venue-calendar resolution; the legacy cell path never
@@ -639,8 +650,10 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
             # artifact must not carry the venue inputs the legacy artifact
             # never wrote — #596 revisits this deliberately. The
             # ``execution_context`` dict itself stays (symbols, engine,
-            # timeframes...) and so do the other provenance keys; only
-            # ``data_dir``/``data_source`` are removed.
+            # timeframes...) and so do the other provenance keys; only the
+            # venue inputs ``_result_venue_context`` reads are removed —
+            # the shared ``VENUE_CONTEXT_KEYS`` set, so a future venue
+            # input is stripped here automatically.
             meta_data = (
                 backtest_result.meta.data
                 if isinstance(backtest_result.meta.data, dict)
@@ -648,8 +661,8 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
             )
             execution_context = meta_data.get("execution_context")
             if isinstance(execution_context, dict):
-                execution_context.pop("data_dir", None)
-                execution_context.pop("data_source", None)
+                for key in VENUE_CONTEXT_KEYS:
+                    execution_context.pop(key, None)
     if backtest_result is None:
         engine_adapter = get_engine(request.engine)
         # Shared request->config builder (#556): identical mapping to the one
@@ -711,13 +724,20 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
     # curve the first pass adopted (calendar fill or reconciled engine
     # daily) back in as the engine curve, which diverges whenever that
     # curve fails the density gate. A routed cell already had it applied
-    # inside ``run_job`` before ``result.json`` was written, so it must
-    # run exactly once — only the legacy/fallback path attaches here.
+    # inside ``run_job`` before ``result.json`` was written. Every attach
+    # path stamps ``meta.data["equity_frequency"]`` and no engine sets it,
+    # so deriving the skip from the artifact — not a routing flag — stays
+    # correct even if ``run_job``'s post-processing order ever changes.
     # ``merge_canonical_stats`` IS idempotent (canonical keys always win
     # over a fresh recompute) and must run on both paths: for a routed
-    # cell it recomputes stats after the ``execution_context`` pop above
-    # stripped the venue inputs the legacy artifact never carried.
-    if not routed_cell:
+    # cell it recomputes stats after the ``execution_context`` strip
+    # above removed the venue inputs the legacy artifact never carried.
+    cell_meta = (
+        backtest_result.meta.data
+        if isinstance(backtest_result.meta.data, dict)
+        else {}
+    )
+    if "equity_frequency" not in cell_meta:
         attach_daily_equity(backtest_result, start=start_date, end=end_date)
     merge_canonical_stats(backtest_result)
     # Save to the exact path the cell record reports (result["output"]), so the

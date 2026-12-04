@@ -15,7 +15,7 @@ from uuid import uuid4
 from runner.approval_gate import require_generated_strategy_approval
 from runner.cli import get_engine
 from runner.job import ManifestMismatchError
-from runner.job_grid import cell_job_spec, run_cell_job
+from runner.job_grid import cell_job_spec, cell_stats, run_cell_job
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared.constants import DATA_DIR
 from shared.database import get_grid_results
@@ -89,12 +89,12 @@ def _run_grid_cell(
                 )
                 job_result = None
         if job_result is not None:
-            # ``engine_stats`` is the engine's own stats dict — identical to
+            # ``cell_stats`` is the engine's own stats dict — identical to
             # what the legacy ``engine.run`` path below returns. The job
             # path's canonical merge must not leak extra metrics into cell
             # payloads (surfacing them deliberately is follow-up work).
             return _cell_from_stats(
-                job_result.engine_stats,
+                cell_stats(job_result),
                 has_trades=job_result.trade_count > 0,
                 trade_count=job_result.trade_count,
             )

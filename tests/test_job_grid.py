@@ -357,17 +357,18 @@ def test_job_cell_matches_legacy_engine_run(store, tmp_path):
 
 
 def test_cell_from_job_result_matches_grid_tester_payload(store):
-    """``_cell_from_stats`` on the job's ENGINE stats yields the same cell
+    """``_cell_from_stats`` on ``cell_stats`` yields the same cell
     payload the legacy direct engine path produced — canonical metrics
     stay out of grid cells in this PR."""
     from runner.grid_tester import _cell_from_stats
+    from runner.job_grid import cell_stats
 
     data_root, _sha = store
     spec = cell_job_spec(**_cell_kwargs(data_root))
     assert spec is not None
     job_result = run_cell_job(spec, data_dir=data_root)
     cell = _cell_from_stats(
-        job_result.engine_stats,
+        cell_stats(job_result),
         has_trades=job_result.trade_count > 0,
         trade_count=job_result.trade_count,
     )
@@ -376,6 +377,95 @@ def test_cell_from_job_result_matches_grid_tester_payload(store):
     # The legacy cell never saw canonical metrics; the routed cell must not
     # gain them either (follow-up issue covers surfacing them deliberately).
     assert "sharpe_ratio" not in cell
+
+
+def test_run_job_reverifies_manifest_pin_after_engine_run(store, monkeypatch):
+    """A manifest rewrite DURING ``engine.run`` must fail the job loudly:
+    ``run_job`` re-verifies the pin after the engine returns, before any
+    artifact is persisted. Without the second verify a sibling cell's
+    auto-download could swap the data under a completed run."""
+    data_root, sha = store
+    spec = cell_job_spec(**_cell_kwargs(data_root))
+    assert spec is not None
+
+    calls = iter([sha, "0" * 64])
+    monkeypatch.setattr(rjob, "manifest_sha256", lambda *a, **k: next(calls))
+
+    with pytest.raises(rjob.ManifestMismatchError):
+        run_cell_job(spec, data_dir=data_root)
+
+
+def test_grid_cell_payload_matches_legacy(monkeypatch):
+    """``grid_tester._run_grid_cell`` routed through ``run_job`` must
+    return the SAME cell payload the legacy direct ``engine.run`` path
+    produces — the stats convention is decided once in ``cell_stats``."""
+    import runner.grid_tester as grid_tester_module
+    from runner.engine_pkg import trading_engine
+    from runner.fees import ZeroFeeModel
+
+    _write_data_dir_store("JGRIDPARITY")
+    # Both paths run fee-less here; pin the same zero-fee model the
+    # ``fees: "zero"`` declaration would resolve so the engines trade.
+    monkeypatch.setattr(
+        trading_engine, "resolve_fee_model", lambda params: ZeroFeeModel()
+    )
+    engine = get_engine("native")
+    strategy_path = str(rjob.resolve_strategy_path("example_sma"))
+    kwargs = {
+        "strategy_slug": "example_sma",
+        "symbol": "JGRIDPARITY",
+        "timeframe": "1h",
+        "start": "2024-01-01",
+        "end": "2024-03-31",
+        "capital": 100_000.0,
+        "risk_per_trade_pct": 0.01,
+    }
+
+    routed = grid_tester_module._run_grid_cell(engine, strategy_path, **kwargs)
+    assert routed["status"] == "success", routed
+
+    monkeypatch.setattr(grid_tester_module, "cell_job_spec", lambda **kw: None)
+    legacy = grid_tester_module._run_grid_cell(engine, strategy_path, **kwargs)
+
+    assert routed == legacy
+
+
+def test_matrix_cell_payloads_match_legacy(monkeypatch, tmp_path):
+    """``backtest_matrix.run_strategy_grid`` routed cells must persist the
+    SAME per-cell payload the legacy path produces — stats convention is
+    decided once in ``cell_stats``."""
+    import runner.backtest_matrix as matrix_module
+    from runner.engine_pkg import trading_engine
+    from runner.fees import ZeroFeeModel
+
+    _write_data_dir_store("JGRIDMX")
+    monkeypatch.setattr(
+        trading_engine, "resolve_fee_model", lambda params: ZeroFeeModel()
+    )
+    monkeypatch.setattr(
+        matrix_module, "GRID_RESULTS_DIR", tmp_path / "grid_results"
+    )
+    monkeypatch.setattr(matrix_module, "save_grid_result", lambda **kw: None)
+
+    def _run_grid():
+        return matrix_module.run_strategy_grid(
+            strategy_slug="example_sma",
+            symbols=["JGRIDMX"],
+            timeframes=["1h"],
+            start="2024-01-01",
+            end="2024-03-31",
+            engine_name="native",
+        )
+
+    routed = _run_grid()
+    routed_cell = routed["results"]["JGRIDMX"]["1h"]
+    assert routed_cell["status"] == "success", routed_cell
+
+    monkeypatch.setattr(matrix_module, "cell_job_spec", lambda **kw: None)
+    legacy = _run_grid()
+    legacy_cell = legacy["results"]["JGRIDMX"]["1h"]
+
+    assert routed_cell == legacy_cell
 
 
 # ─── run_strategy_grid routing ────────────────────────────────────────────────
@@ -784,10 +874,15 @@ def test_backtest_grid_cell_attaches_daily_equity_exactly_once(
         return bg.run_one_backtest_in_process(request)
 
     # Routed through run_job: attach already ran inside it (job.py binds its
-    # own reference, so this spy only sees the cell body's call).
+    # own reference, so this spy only sees the cell body's call). The
+    # artifact must carry the attach stamp — the cell body's skip is
+    # derived from it, so a run_job that stopped attaching would surface
+    # here rather than as a silently bare equity curve.
     routed = _run_cell(tmp_path / "routed")
     assert routed["status"] == "ok", routed.get("error")
     assert calls == 0
+    routed_payload = json.loads(Path(routed["output"]).read_text())
+    assert "equity_frequency" in routed_payload["meta"]["data"]
 
     # Legacy path: the cell body owns the single attach.
     monkeypatch.setattr(bg, "cell_job_spec", lambda **kwargs: None)
@@ -831,8 +926,10 @@ def test_routed_cell_strips_venue_inputs_from_execution_context(
     payload = json.loads(Path(record["output"]).read_text())
     execution_context = payload["meta"]["data"]["execution_context"]
     assert isinstance(execution_context, dict)
-    assert "data_dir" not in execution_context
-    assert "data_source" not in execution_context
+    from runner.stats import VENUE_CONTEXT_KEYS
+
+    for key in VENUE_CONTEXT_KEYS:
+        assert key not in execution_context, key
     assert execution_context.get("symbols")
 
 

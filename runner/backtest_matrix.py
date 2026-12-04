@@ -43,7 +43,7 @@ from runner.backtest_grid import (
 )
 from runner.engines.base import resolve_legacy_max_position_kwarg
 from runner.job import ManifestMismatchError
-from runner.job_grid import cell_job_spec, run_cell_job
+from runner.job_grid import cell_job_spec, cell_stats, run_cell_job
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import assert_slippage_supported
 from shared.constants import DATA_DIR
@@ -136,11 +136,11 @@ def run_strategy_grid(
                         )
                         job_result = None
                 if job_result is not None:
-                    # ``engine_stats`` mirrors ``result.stats`` on the
+                    # ``cell_stats`` mirrors ``result.stats`` on the
                     # legacy path below — the canonical merge must not add
                     # metrics to routed cells that inexpressible cells
                     # (and every pre-#556 cell) never reported.
-                    stats = job_result.engine_stats
+                    stats = cell_stats(job_result)
                 else:
                     # Shared request->config builder (#556);
                     # ``signal_exit_fill`` stays unset so the builder

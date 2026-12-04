@@ -948,6 +948,12 @@ def run_job(
         raise JobSpecError("; ".join(errors))
 
     result = engine.run(config, str(strategy_path))
+    # The pre-run pin above only proves the manifest at spec start; a
+    # sibling grid cell's auto-download can rewrite it while the engine
+    # reads frames. Re-verify before persisting so a drifted run fails
+    # loudly (grid cells fall back to the unpinned legacy path) instead
+    # of saving trades computed on partially rewritten data.
+    verify_manifest_pin(data_root, job.data.source, job.data.manifest_sha)
     # Snapshot the engine's own stats BEFORE the canonical merge below —
     # grid/matrix cell runners consume ``engine_stats`` so routed cells
     # report exactly what the legacy direct ``engine.run`` path returned.

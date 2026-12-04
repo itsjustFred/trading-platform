@@ -503,6 +503,15 @@ def _ohlcv_asset_class_for(
     return entry.asset_class
 
 
+#: ``execution_context`` keys that feed venue/asset-class resolution in
+#: ``_result_venue_context``/``book_asset_class``. Cell runners that must
+#: reproduce the legacy (context-free) stats convention strip exactly
+#: these keys from a routed artifact's ``execution_context`` — a new
+#: venue input added below must be added here too, or routed cells will
+#: silently annualise under a convention legacy cells never saw.
+VENUE_CONTEXT_KEYS = frozenset({"asset_class", "data_dir", "data_source"})
+
+
 def _result_venue_context(result: BacktestResult) -> dict[str, Any]:
     """Venue/asset-class context a persisted result carries for stats (#229).
 

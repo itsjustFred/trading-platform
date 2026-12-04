@@ -293,6 +293,20 @@ def cell_job_spec(
         return None
 
 
+def cell_stats(job_result: JobResult) -> dict[str, Any]:
+    """The stats dict a grid/matrix cell reports for a routed ``JobResult``.
+
+    This is the SINGLE decision point for the cell stats convention:
+    cells report the engine's own stats — identical to what the legacy
+    direct ``engine.run`` path returned — never the canonical merge
+    ``run_job`` adds on top. ``runner.backtest_grid`` does not consume
+    this (it re-persists the full artifact instead). #596 revisits the
+    convention; changing it must happen here, once — the three cell
+    runners are kept in sync by nothing else.
+    """
+    return dict(job_result.engine_stats or {})
+
+
 def run_cell_job(
     spec: JobSpec,
     *,
