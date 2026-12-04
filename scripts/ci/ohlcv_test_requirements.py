@@ -100,18 +100,15 @@ def _assignment_parts(
 
 
 def _classify_gate_target(
-    target: ast.expr,
-    literal: str | None,
-    declared: dict[str, str],
-    nonliteral: set[str],
-) -> None:
+    target: ast.expr, literal: str | None
+) -> tuple[str | None, set[str]]:
+    """``(literal-bound gate name, non-literal gate names)`` for a target."""
     bound = _bound_names(target) & _GATE_NAMES
     if not bound:
-        return
+        return None, set()
     if isinstance(target, ast.Name) and literal is not None:
-        declared[target.id] = literal
-    else:
-        nonliteral |= bound
+        return target.id, set()
+    return None, bound
 
 
 def _imported_names(node: ast.Import | ast.ImportFrom) -> set[str]:
@@ -157,7 +154,10 @@ def _gate_assignments(tree: ast.Module) -> tuple[dict[str, str], set[str]]:
         if isinstance(value, ast.Constant) and isinstance(value.value, str):
             literal = value.value
         for target in targets:
-            _classify_gate_target(target, literal, declared, nonliteral)
+            name, bad = _classify_gate_target(target, literal)
+            if name is not None and literal is not None:
+                declared[name] = literal
+            nonliteral |= bad
     return declared, nonliteral
 
 
