@@ -699,7 +699,11 @@ def test_alpaca_stream_fill_records_order_context(monkeypatch, db) -> None:
         module, "save_live_execution", lambda execution: saved.append(execution) or True
     )
 
-    adapter = AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    # #429: the fill books only against a signal on THIS account's
+    # deployment, so the adapter must claim the fixture's account.
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id=ACCOUNT
+    )
     adapter._connected = True
     # #350: a UUID client_order_id naming no persisted signal is flagged
     # unattributed rather than booked, so the fill's signal must exist.
