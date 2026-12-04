@@ -606,8 +606,16 @@ def _dataset_content_pin(
             entry = ohlcv_store.find_dataset(
                 data_root, symbol, candidate, data_source=source
             )
-        except (ValueError, OSError):
-            continue
+        except (ValueError, OSError) as exc:
+            # Fail closed: skipping would leave this frame unfingerprinted
+            # — before/after pins would BOTH lack it, the compare would
+            # pass, and an in-place rewrite would go undetected. Only a
+            # genuine miss (``entry is None``) is skippable: no dataset
+            # means no file to drift.
+            raise ManifestMismatchError(
+                f"cannot resolve OHLCV dataset for {symbol} {candidate} "
+                f"under source {source!r}: {exc}"
+            ) from exc
         if entry is None:
             # No dataset resolved for this timeframe — there is no file
             # to fingerprint and the engine's own load will fail loudly.
@@ -968,11 +976,16 @@ def run_job(
     # against ``ohlcv/<data.source>``, so the dataset actually read must
     # come from that same source directory or the pin proves nothing.
     if str(entry.source).strip().lower() != job.data.source.strip().lower():
-        raise JobSpecError(
+        # ManifestMismatchError, not JobSpecError: this is a PIN failure,
+        # and grid cells degrade to the legacy path on exactly that
+        # exception — a JobSpecError would become a hard cell failure
+        # where the intrabar foreign-source refusal in
+        # ``_dataset_content_pin`` falls back.
+        raise ManifestMismatchError(
             f"data.source {job.data.source!r} resolved to a dataset under "
-            f"source {entry.source!r} (via asset-class/region match); the "
-            "manifest pin only covers the named source — refusing to run "
-            "unpinned data"
+            f"source {entry.source!r} (via asset-class/region match) — "
+            "not pinned source data; the manifest pin only covers the "
+            "named source, refusing to run unpinned data"
         )
 
     # Content fingerprint of the exact files the engine is about to read

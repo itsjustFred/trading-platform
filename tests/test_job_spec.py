@@ -409,6 +409,54 @@ def test_dataset_content_pin_refuses_foreign_source_entry(
         rjob._dataset_content_pin(data_root, "PARITY", "1h", "testsrc")
 
 
+def test_dataset_content_pin_fails_closed_on_find_dataset_error(
+    store, monkeypatch
+):
+    """A ``find_dataset`` error (``OSError`` — unreadable manifest, FS
+    fault) must NOT be skipped: before and after pins would both lack
+    the frame, the compare would pass, and an in-place rewrite of that
+    dataset would go undetected. Fail closed like the foreign-source
+    refusal."""
+    data_root, _sha = store
+
+    def _boom(*args, **kwargs):
+        raise OSError("manifest unreadable")
+
+    monkeypatch.setattr(ohlcv_store, "find_dataset", _boom)
+    with pytest.raises(ManifestMismatchError, match="cannot resolve"):
+        rjob._dataset_content_pin(data_root, "PARITY", "1h", "testsrc")
+
+
+def test_run_job_foreign_source_base_raises_manifest_mismatch(
+    store, tmp_path, monkeypatch
+):
+    """A base-timeframe dataset resolved via asset-class/region match to
+    a FOREIGN source is a pin failure, not a spec error: grid cells must
+    fall back to the legacy path (``ManifestMismatchError``) exactly like
+    the intrabar foreign-source refusal inside ``_dataset_content_pin`` —
+    a ``JobSpecError`` would become a hard cell failure instead."""
+    from types import SimpleNamespace
+
+    data_root, sha = store
+    real_find = ohlcv_store.find_dataset
+
+    def _foreign(root, symbol, timeframe, *, data_source=None, **kwargs):
+        entry = real_find(
+            root, symbol, timeframe, data_source=data_source, **kwargs
+        )
+        if entry is None:
+            return None
+        return SimpleNamespace(
+            source="other-src",
+            segments=entry.segments,
+            path=entry.path,
+        )
+
+    monkeypatch.setattr(ohlcv_store, "find_dataset", _foreign)
+    with pytest.raises(ManifestMismatchError, match="not pinned source"):
+        run_job(_spec(sha), tmp_path / "out", data_dir=data_root)
+
+
 def test_run_job_missing_dataset_under_pinned_source(store, tmp_path):
     data_root, sha = store
     spec = _spec(sha, symbols=["NOTTHERE"])

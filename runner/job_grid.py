@@ -10,8 +10,8 @@ pipeline as every other platform backtest.
 
 A cell is only expressible as a job spec when ALL of these hold; otherwise
 ``cell_job_spec`` returns ``None`` and the caller keeps its legacy direct
-engine path (the spec contract must never silently degrade a run the
-legacy path could execute):
+engine path (the spec contract must never degrade a run the legacy path
+could execute without an explicit, logged fallback):
 
 - the engine is ``native`` — the spec's ``platform`` engine (#490). Frozen
   engines (``lean``/``pynecore``) and test doubles stay on the legacy path
@@ -137,16 +137,30 @@ def _cell_data_pin(
     # a single-price feed keeps the legacy path instead of failing the cell.
     # An empty frame is not a refusal (the engine reports no-data itself).
     try:
-        probe = ohlcv_store.read_frame(
-            entry,
-            start=range_start.isoformat(),
-            end=range_end.isoformat(),
-        )
+        two_sided = _frame_has_two_sided_prices(entry, range_start, range_end)
     except (ValueError, OSError):
         return None
-    if not probe.empty and not frame_has_ask_side(probe):
+    if not two_sided:
         return None
     return source, manifest_sha
+
+
+def _frame_has_two_sided_prices(
+    entry: ohlcv_store.DatasetEntry,
+    range_start: date,
+    range_end: date,
+) -> bool:
+    """``fills: bid_ask`` probe shared by ``_cell_data_pin`` and
+    ``_pinned_source_matches_legacy``: an EMPTY frame is not a refusal
+    (the engine reports no-data itself); a populated frame must carry
+    ask-side prices. Read errors propagate to each caller's own
+    ``(ValueError, OSError)`` handling."""
+    frame = ohlcv_store.read_frame(
+        entry,
+        start=range_start.isoformat(),
+        end=range_end.isoformat(),
+    )
+    return frame.empty or frame_has_ask_side(frame)
 
 
 def _pinned_source_matches_legacy(
@@ -189,12 +203,9 @@ def _pinned_source_matches_legacy(
                 return False
             if candidate == timeframe:
                 continue  # two-sidedness already probed by ``_cell_data_pin``
-            intrabar_probe = ohlcv_store.read_frame(
-                pinned_entry,
-                start=range_start.isoformat(),
-                end=range_end.isoformat(),
-            )
-            if not intrabar_probe.empty and not frame_has_ask_side(intrabar_probe):
+            if not _frame_has_two_sided_prices(
+                pinned_entry, range_start, range_end
+            ):
                 return False
     except (ValueError, OSError):
         return False
