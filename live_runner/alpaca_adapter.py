@@ -6482,6 +6482,35 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
         return plan
 
+    async def _settled_parent_order(self, client: Any, order_id: Any) -> Any | None:
+        """The cancelled parent re-read by id once it reads terminal.
+
+        Up to ``_CANCEL_VERIFY_ATTEMPTS`` reads
+        ``_CANCEL_VERIFY_INTERVAL_SECONDS`` apart - the same settle budget
+        the working-book re-read uses (#569). ``None`` when the id or the
+        client read is unavailable, every read fails, or no read ever
+        reaches a terminal status.
+        """
+        get_by_id = getattr(client, "get_order_by_id", None)
+        if order_id is None or not callable(get_by_id):
+            return None
+        for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
+            try:
+                fresh = await asyncio.to_thread(get_by_id, order_id)
+            except Exception as exc:  # except-kind: money-decision
+                logger.info(
+                    "Alpaca pending-entry re-protection: order %s re-read "
+                    "failed while waiting for its cancel to settle: %r",
+                    order_id,
+                    exc,
+                )
+            else:
+                if _order_status(fresh) in _TERMINAL_ORDER_STATUSES:
+                    return fresh
+            if attempt + 1 < _CANCEL_VERIFY_ATTEMPTS:
+                await asyncio.sleep(_CANCEL_VERIFY_INTERVAL_SECONDS)
+        return None
+
     async def _settled_pending_fill_plan(
         self,
         client: Any,
@@ -6504,28 +6533,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         review). ``None`` also covers a settled parent that reports no fills.
         """
         order_id = _control_order_id(_order_attr(order, "id"))
-        get_by_id = getattr(client, "get_order_by_id", None)
-        fresh: Any = None
-        terminal = False
-        if order_id is not None and callable(get_by_id):
-            for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
-                try:
-                    fresh = await asyncio.to_thread(get_by_id, order_id)
-                except Exception as exc:  # except-kind: money-decision
-                    logger.info(
-                        "Alpaca pending-entry re-protection: order %s re-read "
-                        "failed while waiting for its cancel to settle: %r",
-                        order_id,
-                        exc,
-                    )
-                    fresh = None
-                else:
-                    if _order_status(fresh) in _TERMINAL_ORDER_STATUSES:
-                        terminal = True
-                        break
-                if attempt + 1 < _CANCEL_VERIFY_ATTEMPTS:
-                    await asyncio.sleep(_CANCEL_VERIFY_INTERVAL_SECONDS)
-        if not terminal:
+        fresh = await self._settled_parent_order(client, order_id)
+        if fresh is None:
             logger.critical(
                 "ALERT: Alpaca pending entry on %s was cancelled but its "
                 "final fill could not be confirmed - the cancel never "
