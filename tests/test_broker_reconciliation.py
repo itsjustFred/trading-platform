@@ -2682,6 +2682,112 @@ def test_unchanged_position_findings_never_page(isolated_db, tmp_path) -> None:
     assert installed is sink
 
 
+def test_a_changed_finding_set_survives_the_dedup_window(
+    isolated_db, tmp_path
+) -> None:
+    """The sink folds only top-level scope keys into an alert's dedup key, so
+    the changed-finding-set alert carries a stable digest of the set: a SECOND
+    deployment's drift on the same account inside the 300 s dedup window must
+    page rather than be suppressed as a repeat of the first."""
+    from shared import alerts
+
+    class _CountingBackend:
+        def __init__(self) -> None:
+            self.sent: list[dict] = []
+
+        def send(self, alert) -> None:
+            self.sent.append(dict(alert))
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    deployment_b = _second_deployment(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=999
+    )
+    _entry_signal(
+        deployment_b, qty=10.0, broker_order_id="ord-b", position_id=998
+    )
+
+    deployments = [_deployment(), _deployment(deployment_id=deployment_b)]
+    manager = _manager(tmp_path, [])
+
+    backend = _CountingBackend()
+    # Production defaults: a 300 s dedup window that is longer than the
+    # shortest reconciliation interval.
+    sink = alerts.AlertSink(
+        backend, dedup_seconds=alerts.DEFAULT_DEDUP_SECONDS
+    )
+    alerts.install_alert_sink(
+        sink=sink,
+        env={"OPS_ALERT_WEBHOOK_URL": "https://example.invalid/hook"},
+    )
+    try:
+        # First set: deployment B's lot has no open position while deployment
+        # A's does (101 stays unclaimed); the symbol still nets clean.
+        first_adapter = FakeHedgedAdapter(
+            positions=[_position_row(999, 10.0), _position_row(101, 10.0)],
+            orders=[],
+            stops_supported=False,
+        )
+        _reconcile(manager, deployments, {ACCOUNT_ID: first_adapter})
+        deadline = time.monotonic() + 5.0
+        while not backend.sent and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(backend.sent) == 1
+
+        # A different set inside the window (now deployment A's lot is the one
+        # missing its position) is a different digest, so it still pages.
+        second_adapter = FakeHedgedAdapter(
+            positions=[_position_row(998, 10.0), _position_row(101, 10.0)],
+            orders=[],
+            stops_supported=False,
+        )
+        _reconcile(manager, deployments, {ACCOUNT_ID: second_adapter})
+        deadline = time.monotonic() + 5.0
+        while len(backend.sent) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(backend.sent) == 2
+        assert backend.sent[0]["data"]["findings_digest"] != (
+            backend.sent[1]["data"]["findings_digest"]
+        )
+    finally:
+        alerts._reset_for_tests()
+        sink.close()
+
+
+def test_net_drift_excludes_position_findings(isolated_db, tmp_path) -> None:
+    """ONE value drives the halt machine and per-position findings never enter
+    it: report-only drift neither starts a streak nor releases/keeps a halt.
+    Whoever folds ``position_findings`` into ``net_drift`` must first filter the
+    budget/unreadable findings out, or a healthy legacy book halts entries."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=999
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    halted: list[str] = []
+    manager = _manager(tmp_path, halted)
+
+    report = None
+    for _ in range(3):
+        report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    assert report.position_findings
+    assert report.findings == ()
+    assert report.consecutive_mismatches == 0
+    assert report.entries_halted_deployment_ids == ()
+    assert halted == []
+    assert report.ok is False
+    assert report.mismatches is True
+
+
 def test_hedged_adapter_without_the_resolver_stays_per_symbol_only(
     isolated_db, tmp_path
 ) -> None:

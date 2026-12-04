@@ -857,6 +857,10 @@ it. Two broker rows for one position id are reported as
 `position_attribution_unreadable` rather than letting one position vanish
 from the pass.
 
+The per-position pass runs outside the account order-placement lock and may
+run concurrently with a live fill, so a finding on a book that is filling
+mid-pass is a lead to verify, never an action.
+
 `position_lot_qty_mismatch` compares the ledger's own residual attribution
 with the broker's position volume: on a hedged book an unattributed
 deployment-level exit reduces the OLDEST lot in the ledger while the broker

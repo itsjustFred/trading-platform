@@ -18,6 +18,18 @@ positions and working orders are account-level), the two views on a schedule:
   entry halt, and its broker reads are bounded like the per-order ones (a
   lookup cap plus one phase deadline; lots past the budget fail closed).
 
+The per-position pass reads the broker outside the account order-placement
+lock. It resolves lots through the adapter's exit-target resolver, whose
+symbol/volume maps the same pass's own ``get_positions`` just refreshed and the
+live exit path may rewrite concurrently; the maps are never pinning proof there
+either. A pass that runs concurrently with a fill can therefore answer from a
+slightly newer book and name a healthy position as missing, so a position
+finding on a book that fills mid-pass is a lead to verify, never an action.
+Its per-pass cost floor is the set of broker reads it issues: the account's
+positions, working orders and stops, the account type, and at most
+``MAX_POSITION_RESOLVER_LOOKUPS`` opener-resolver lookups for lots whose fills
+predate the persisted ``broker_position_id`` (#577).
+
 Unreadable broker state is a mismatch (fail closed), but never flaps: a halt
 requires ``consecutive_mismatches`` (default 2) consecutive bad passes, and a
 clean pass resets the streak *and* releases the halt. The halt is entry-only:
@@ -31,6 +43,7 @@ JSON report the viewer serves read-only.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -1268,11 +1281,13 @@ class BrokerReconciliationManager:
             try:
                 attr_position_id = int(row.get("broker_position_id") or 0)
             except (TypeError, ValueError):
-                # The DB helper filters non-positive ids, so a row that fails
-                # to parse here means the ledger itself disagrees about what a
-                # fill recorded. Dropping it silently would send that lot down
-                # the resolver path instead of reading as ambiguous, so it is
-                # counted and surfaced in the pass's shape line.
+                # The DB helper filters non-positive and non-integer ids, so
+                # this branch is live only if that filter is ever relaxed; a
+                # row that fails to parse here means the ledger itself
+                # disagrees about what a fill recorded. Dropping it silently
+                # would send that lot down the resolver path instead of
+                # reading as ambiguous, so it is counted and surfaced in the
+                # pass's shape line.
                 unparseable_attribution_rows += 1
                 continue
             if attr_position_id <= 0:
@@ -1393,6 +1408,27 @@ class BrokerReconciliationManager:
                                 "per pass; this lot stays unverified"
                             ),
                             reason="resolver_budget_exhausted",
+                            # WHICH bound tripped: an earlier read of this
+
+                            # pass's own phase still running (a wedged read
+
+                            # keeps tripping it until the read lands), the
+
+                            # lookup cap, or the phase deadline. They have
+
+                            # different lifetimes and an operator must be able
+
+                            # to tell them apart from the detail.
+
+                            budget_cause=(
+                                "read_in_flight"
+                                if any(not task.done() for task in pending)
+                                else (
+                                    "phase_deadline"
+                                    if resolver_budget_left <= 0
+                                    else "lookup_cap"
+                                )
+                            ),
                         )
                     )
                     continue
@@ -1714,7 +1750,10 @@ class BrokerReconciliationManager:
 
         # ``net_drift`` is the ONE drift-derived value the whole halt state
         # machine reads: the streak counts it, ``should_halt`` carries the
-        # term itself and the release is its negation. That placement is
+        # term itself and the release is its negation. Per-position findings
+        # never enter it; whoever folds them in (the advertised policy change)
+        # must first filter the budget and unreadable classes out, or a
+        # healthy legacy book past the resolver cap halts entries. That placement is
         # deliberate in both directions. Editing ONLY the halt predicate (or
         # only the release) could flap halt/resume every pass and then refuse
         # entries with a release that never comes, so a change of the drift
@@ -1861,6 +1900,17 @@ class BrokerReconciliationManager:
                         "data": {
                             "alert": "broker_reconciliation_position_mismatch",
                             "account_id": account_id,
+                            # The sink folds only top-level scope keys into an
+                            # alert's dedup key, and a nested finding list is
+                            # not one: without a digest at this level, a SECOND
+                            # deployment's drift on the same account inside the
+                            # sink's dedup window would be suppressed as a
+                            # repeat of the first. The digest is stable (the
+                            # finding set itself), so a changed set is a
+                            # different key and an unchanged one is the same.
+                            "findings_digest": hashlib.sha256(
+                                signature.encode("utf-8")
+                            ).hexdigest()[:16],
                             "findings": [
                                 finding.to_dict() for finding in position_findings
                             ],

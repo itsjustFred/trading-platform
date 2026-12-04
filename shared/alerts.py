@@ -487,9 +487,19 @@ class AlertLogHandler(logging.Handler):
                 # The same alert on a different deployment/account/symbol is a
                 # different event: fold the stable identifiers into the key so
                 # one deployment's storm cannot mute another's first alert.
+                # ``findings_digest`` (a stable digest of an alert's own finding
+                # set, set by the callers whose findings are nested) joins the
+                # scope keys so a SECOND changed set on the same account is not
+                # suppressed as a repeat of the first inside the dedup window.
                 scope = {
                     key: data.get(key)
-                    for key in ("account_id", "deployment_id", "service_id", "symbol")
+                    for key in (
+                        "account_id",
+                        "deployment_id",
+                        "service_id",
+                        "symbol",
+                        "findings_digest",
+                    )
                     if data.get(key) is not None
                 }
                 if scope:
