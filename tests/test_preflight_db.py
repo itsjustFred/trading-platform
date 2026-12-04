@@ -533,6 +533,37 @@ def test_resolve_db_path_resolves_a_relative_url_against_the_cwd(
     assert resolve_db_path() == (tmp_path / "backtests.db").resolve()
 
 
+def test_resolve_db_path_resolves_an_explicit_symlink(tmp_path: Path) -> None:
+    """``--db-path`` through a symlink names the same file the engine opens:
+    the check must look at the real path, not the alias."""
+    real = tmp_path / "real.db"
+    real.touch()
+    alias = tmp_path / "alias.db"
+    alias.symlink_to(real)
+
+    assert resolve_db_path(alias) == real.resolve()
+
+
+def test_resolve_db_path_resolves_a_symlinked_default_database(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``DATA_DIR/backtests.db`` through a symlink is checked where the file
+    really is - the same file the daemon's lock sits beside."""
+    from shared import constants
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    real = data_dir / "real.db"
+    real.touch()
+    (data_dir / "backtests.db").symlink_to(real)
+    constants.set_data_dir(data_dir)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    try:
+        assert resolve_db_path() == real.resolve()
+    finally:
+        constants.reset_data_dir()
+
+
 def test_empty_explicit_db_path_is_not_the_default(tmp_path: Path, monkeypatch) -> None:
     """``--db-path ""`` names no file; it must fail, not silently check the DATABASE_URL file."""
     real = tmp_path / "real.db"

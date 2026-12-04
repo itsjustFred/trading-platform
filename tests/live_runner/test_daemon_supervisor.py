@@ -716,6 +716,31 @@ class TestLockPath:
         expected = Path("file:live.db").resolve().with_name("file:live.db.lock")
         assert supervisor.daemon_lock_path() == expected
 
+    def test_database_file_for_url_refuses_a_non_sqlite_url_directly(self) -> None:
+        """The fail-closed guard lives in ``database_file_for_url`` itself, not
+        only in the ``live_db_path`` wrapper: a non-SQLite URL must raise, with
+        credentials redacted from the message."""
+        from shared.database import DatabaseFileUnresolvableError, database_file_for_url
+
+        with pytest.raises(DatabaseFileUnresolvableError) as excinfo:
+            database_file_for_url("postgresql://user:pw@localhost/trading")
+        assert "pw" not in str(excinfo.value)
+
+    def test_database_lock_path_resolves_a_symlinked_database(
+        self, tmp_path: Path
+    ) -> None:
+        """``database_lock_path`` canonicalises itself: a symlinked database
+        path must select the real file's lock, not a second lock beside the
+        alias."""
+        from shared.database import database_lock_path
+
+        real = tmp_path / "real.db"
+        real.touch()
+        alias = tmp_path / "alias.db"
+        alias.symlink_to(real)
+
+        assert database_lock_path(alias) == real.with_name("real.db.lock")
+
     @pytest.mark.parametrize(
         "url",
         [
@@ -771,6 +796,21 @@ class TestRunDaemonRefusal:
                     worker_join_timeout_seconds=WORKER_JOIN_TIMEOUT_SECONDS + 1
                 )
             )
+
+    def test_run_daemon_locked_validates_budgets_before_starting(self) -> None:
+        """``_run_daemon_locked`` repeats the budget validation for callers
+        that reach it directly: a bad override fails before accounts are
+        loaded or any service starts."""
+        import live_runner.daemon as daemon
+
+        async def _probe() -> None:
+            with pytest.raises(ValueError, match="drain_timeout"):
+                await daemon._run_daemon_locked(
+                    drain_timeout_seconds=DEFAULT_DRAIN_TIMEOUT_SECONDS + 1,
+                    install_signal_handlers=False,
+                )
+
+        asyncio.run(_probe())
 
 
 class TestEngineParity:
