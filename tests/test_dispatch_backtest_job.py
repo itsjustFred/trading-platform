@@ -230,6 +230,29 @@ def test_run_list_queries_display_titles(tmp_path, fake_gh) -> None:
     assert "databaseId,displayTitle" in lists[0]
 
 
+def test_run_list_filters_workflow_dispatch(tmp_path, fake_gh) -> None:
+    # Only workflow_dispatch runs may match the correlation id — a scheduled
+    # or push-triggered run of the same workflow must never be picked.
+    fake = fake_gh()
+    dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
+    lists = fake.calls_matching("run", "list")
+    assert lists
+    argv = lists[0]
+    assert argv[argv.index("--event") + 1] == "workflow_dispatch"
+
+
+def test_gh_raises_on_failure(monkeypatch) -> None:
+    # _gh must fail loudly: without check=True a failed gh call would return
+    # stderr/empty stdout and downstream parsing would misbehave silently.
+    def fake_run(*args, **kwargs):
+        assert kwargs.get("check") is True
+        raise subprocess.CalledProcessError(1, args[0] if args else [])
+
+    monkeypatch.setattr(dj.subprocess, "run", fake_run)
+    with pytest.raises(subprocess.CalledProcessError):
+        dj._gh(["run", "list"])
+
+
 def test_failed_run_downloads_partial_results_then_returns_1(
     tmp_path, fake_gh, capsys
 ) -> None:
@@ -269,6 +292,30 @@ def test_downloaded_job_json_must_match_dispatched_spec(tmp_path, fake_gh, capsy
             "summary.json": '{"run_status": "completed"}\n',
             "other_strategy__EURUSD__H1__abcdef/job.json": foreign_job_json,
         }
+    )
+    rc = dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
+    assert rc == 1
+    assert "does not match the dispatched spec" in capsys.readouterr().err
+
+
+def test_failed_run_rejects_mismatched_jobs(tmp_path, fake_gh, capsys) -> None:
+    # A failed run still uploads (if: always()), so its artifact is
+    # downloaded — but a job.json that is not one of ours must still fail
+    # verification; a failed run is no excuse to keep foreign results.
+    foreign_job = dict(_VALID_SPEC)
+    foreign_job["strategy"] = "other_strategy"
+    foreign_job_json = expand_jobs(JobSpec.model_validate(foreign_job))[
+        0
+    ].model_dump_json(by_alias=True)
+    fake_gh(
+        watch_fails=True,
+        artifact_files={
+            "summary.json": json.dumps(
+                {"run_status": "failed", "jobs": [], "failed_jobs": []}
+            )
+            + "\n",
+            "other_strategy__EURUSD__H1__abcdef/job.json": foreign_job_json,
+        },
     )
     rc = dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
     assert rc == 1

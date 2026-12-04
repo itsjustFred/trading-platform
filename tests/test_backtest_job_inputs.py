@@ -119,6 +119,15 @@ def test_resolve_refuses_path_outside_workdir(tmp_path, monkeypatch) -> None:
         bj.resolve_spec_input(str(outside))
 
 
+def test_resolve_existing_file_with_foreign_suffix_is_inline(tmp_path, monkeypatch) -> None:
+    # Only .yaml/.yml/.json name a spec file; an existing job.txt must NOT be
+    # loaded as a spec — its text is parsed as inline content and fails there.
+    monkeypatch.chdir(tmp_path)
+    _write_spec(tmp_path / "job.txt")
+    with pytest.raises(JobSpecError):
+        bj.resolve_spec_input("job.txt")
+
+
 def test_materialize_refuses_spec_out_outside_workdir(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     with pytest.raises(JobSpecError, match="outside the working directory"):

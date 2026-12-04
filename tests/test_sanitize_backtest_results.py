@@ -78,6 +78,20 @@ def test_strip_rejects_invalid_json(tmp_path) -> None:
     assert san.main([str(tmp_path)]) == 1
 
 
+def test_strip_rejects_non_object_json(tmp_path) -> None:
+    # Valid JSON that is not an object must fail loudly, not be treated as a
+    # result payload (or crash on `key in payload` for a string).
+    bad = tmp_path / "job-a" / "result.json"
+    bad.parent.mkdir(parents=True)
+    bad.write_text("[]", encoding="utf-8")
+    try:
+        san.strip_result_series(tmp_path)
+    except ValueError as exc:
+        assert "is not a JSON object" in str(exc)
+    else:  # pragma: no cover - the raise is the contract
+        raise AssertionError("expected ValueError")
+
+
 def test_cli_strips_and_reports(tmp_path, capsys) -> None:
     result_path = _write_result(tmp_path, "job-a")
     rc = san.main([str(tmp_path)])
