@@ -679,6 +679,11 @@ ATTRIBUTED_BASIS = "attributed"
 #: the basis only says which rule produced it, so a refusal cannot describe a
 #: sibling's or a manual position as this deployment's own.
 ACCOUNT_COUNT_BASIS = "account_count"
+#: No count was measured at all, so no rule produced one. Returned beside a
+#: ``None`` count, where the caps have nothing to check - a value that must
+#: never be mistaken for either of the two rules above, because a refusal
+#: built on it would describe positions that were never counted.
+UNKNOWN_BASIS = "unknown"
 
 
 class PositionLimitError(ValueError):
@@ -834,9 +839,9 @@ def size_live_signal_for_submission(
         # a configured cap.
         raise ValueError(
             "deployment_positions is required when max_deployment_positions "
-            "is below max_positions: this deployment's own open-position "
-            "count cannot be derived from the account count, which on a book "
-            "that can be split per deployment also counts its siblings'"
+            "is below max_positions: this deployment's own open-position count "
+            "cannot be derived from the account count, which on a book that can "
+            "be split per deployment also counts its siblings' positions"
         )
     if trusted_deployment_positions is not None and (
         trusted_deployment_positions >= limits.deployment
@@ -2326,7 +2331,7 @@ async def _deployment_open_positions_count(
     reconciliation is its backstop.
     """
     if account_positions_count is None:
-        return None, ACCOUNT_COUNT_BASIS
+        return None, UNKNOWN_BASIS
     limits = deployment_position_limits(deployment.settings)
     if limits.deployment >= limits.account:
         return account_positions_count, ACCOUNT_COUNT_BASIS
