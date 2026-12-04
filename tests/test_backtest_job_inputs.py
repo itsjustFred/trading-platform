@@ -38,7 +38,8 @@ def test_resolve_file_input_loads_committed_spec(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     spec_path = _write_spec(tmp_path / "job.yaml")
     spec, path = bj.resolve_spec_input("job.yaml")
-    assert path is not None and path.resolve() == spec_path
+    assert path is not None
+    assert path.resolve() == spec_path
     assert spec.strategy == "gold_momentum"
     assert spec.symbols == ["EURUSD", "XAUUSD"]
 
@@ -76,7 +77,8 @@ def test_resolve_missing_yaml_path_is_not_a_file() -> None:
         bj.resolve_spec_input("specs/does-not-exist.yaml")
 
 
-def test_materialize_inline_writes_loadable_spec(tmp_path) -> None:
+def test_materialize_inline_writes_loadable_spec(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
     out = tmp_path / "nested" / "job-spec.yaml"
     spec, path = bj.materialize_spec_input(json.dumps(_VALID_SPEC), out)
     assert path == out
@@ -104,6 +106,27 @@ def test_materialize_refuses_path_outside_workdir(tmp_path, monkeypatch) -> None
         bj.materialize_spec_input(str(outside), workdir / "job-spec.yaml")
 
 
+def test_resolve_refuses_path_outside_workdir(tmp_path, monkeypatch) -> None:
+    # resolve_spec_input is the shared gate: dispatch_backtest_job reads
+    # the returned path, so the containment check must live here, not only
+    # in materialize_spec_input.
+    outside = tmp_path / "outside.yaml"
+    _write_spec(outside)
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    with pytest.raises(JobSpecError, match="outside the working directory"):
+        bj.resolve_spec_input(str(outside))
+
+
+def test_materialize_refuses_spec_out_outside_workdir(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(JobSpecError, match="outside the working directory"):
+        bj.materialize_spec_input(
+            json.dumps(_VALID_SPEC), tmp_path.parent / "escaped.yaml"
+        )
+
+
 def test_fetch_plan_carries_only_the_specs_slices() -> None:
     spec, _ = bj.resolve_spec_input(json.dumps(_VALID_SPEC))
     plan = bj.fetch_plan(spec, Path("job-spec.yaml"))
@@ -124,7 +147,8 @@ def test_fetch_plan_counts_expanded_jobs() -> None:
     assert bj.fetch_plan(spec, Path("s.yaml"))["jobs"] == 4
 
 
-def test_cli_plan_json_output(tmp_path, capsys) -> None:
+def test_cli_plan_json_output(tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.chdir(tmp_path)
     rc = bj.main(
         ["plan", "--input", json.dumps(_VALID_SPEC), "--spec-out", str(tmp_path / "s.yaml")]
     )
@@ -134,7 +158,8 @@ def test_cli_plan_json_output(tmp_path, capsys) -> None:
     assert plan["source"] == "dukascopy"
 
 
-def test_cli_plan_github_output(tmp_path, capsys) -> None:
+def test_cli_plan_github_output(tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.chdir(tmp_path)
     rc = bj.main(
         [
             "plan",

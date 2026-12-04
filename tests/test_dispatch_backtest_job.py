@@ -115,16 +115,20 @@ def test_dispatch_sends_spec_contents_and_downloads(tmp_path, fake_gh, capsys) -
     assert len(dispatch) == 1
     argv = dispatch[0]
     assert argv[2] == dj.WORKFLOW
-    assert "--ref" in argv and "main" in argv
+    assert "--ref" in argv
+    assert "main" in argv
     spec_arg = argv[argv.index("-f") + 1]
     assert spec_arg.startswith("spec=")
     assert json.loads(spec_arg[len("spec="):])["strategy"] == "gold_momentum"
-    assert "-R" in argv and "o/r" in argv
+    assert "-R" in argv
+    assert "o/r" in argv
 
     watch = fake.calls_matching("run", "watch")
-    assert watch and watch[0][2] == str(fake.run_id)
+    assert watch
+    assert watch[0][2] == str(fake.run_id)
     download = fake.calls_matching("run", "download")
-    assert download and "--name" in download[0]
+    assert download
+    assert "--name" in download[0]
     assert download[0][download[0].index("--name") + 1] == dj.ARTIFACT_NAME
 
     # The artifact lands in the same layout run_job writes locally.
@@ -135,7 +139,8 @@ def test_dispatch_sends_spec_contents_and_downloads(tmp_path, fake_gh, capsys) -
     assert "results downloaded" in capsys.readouterr().out
 
 
-def test_file_spec_is_read_and_sent_inline(tmp_path, fake_gh) -> None:
+def test_file_spec_is_read_and_sent_inline(tmp_path, fake_gh, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
     fake = fake_gh()
     spec_path = tmp_path / "my job spec.yaml"
     spec_path.write_text(yaml.safe_dump(_VALID_SPEC), encoding="utf-8")

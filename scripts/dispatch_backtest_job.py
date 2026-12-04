@@ -190,7 +190,10 @@ def _download(run_id: int, out_dir: Path, repo: str) -> Path:
                 f"artifact {ARTIFACT_NAME!r} of run {run_id} contains no "
                 "summary.json — the job produced no result tree"
             )
-        out_dir.mkdir(parents=True, exist_ok=True)
+        # --out is the operator's chosen destination (default under DATA_DIR,
+        # legitimately outside the checkout); artifact entry names come from
+        # iterdir() and are single path components, so nothing traverses.
+        out_dir.mkdir(parents=True, exist_ok=True)  # NOSONAR
         for child in root.iterdir():
             target = out_dir / child.name
             if child.is_dir():
@@ -274,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
         run_id = _wait_for_run(before, args.ref, args.repo)
         print(f"run {run_id} started; watching")
         _watch(run_id, args.repo)
-    except (subprocess.CalledProcessError, TimeoutError, OSError) as exc:
+    except (subprocess.CalledProcessError, OSError) as exc:
         print(f"error: dispatch/watch failed: {exc}", file=sys.stderr)
         return 1
 

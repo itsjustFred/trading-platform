@@ -89,18 +89,40 @@ def _spec_from_mapping(payload: Any, *, origin: str) -> JobSpec:
         raise JobSpecError(f"invalid job spec {origin}: {details}") from exc
 
 
+def _check_within_workdir(path: Path, *, role: str, hint: str) -> Path:
+    """Resolve ``path`` and refuse it when it lands outside the working directory.
+
+    Dispatch inputs must never reach code, data or outputs outside the
+    checked-out ref — the checkout is the trust boundary for both the spec
+    file a path input names and the ``--spec-out`` an inline spec writes.
+    """
+    resolved = path.resolve()
+    root = Path.cwd().resolve()
+    if resolved != root and root not in resolved.parents:
+        raise JobSpecError(
+            f"{role} {path} resolves outside the working directory "
+            f"{root}; {hint}"
+        )
+    return resolved
+
+
 def resolve_spec_input(text: str) -> tuple[JobSpec, Path | None]:
     """Validate a dispatch spec input; return ``(spec, path_or_None)``.
 
-    A value naming an existing ``.yaml``/``.yml``/``.json`` file is loaded
-    through ``runner.job.load_spec`` (the path is returned for reuse). Any
-    other value is parsed as inline YAML/JSON — JSON is a YAML subset, so one
-    parser covers both — and validated the same way; the path slot is
-    ``None`` because nothing exists on disk yet.
+    A value naming an existing ``.yaml``/``.yml``/``.json`` file inside the
+    working directory is loaded through ``runner.job.load_spec`` (the path
+    is returned for reuse). Any other value is parsed as inline YAML/JSON —
+    JSON is a YAML subset, so one parser covers both — and validated the
+    same way; the path slot is ``None`` because nothing exists on disk yet.
     """
     raw = str(text or "")
     candidate = _spec_file_candidate(raw)
     if candidate is not None:
+        _check_within_workdir(
+            candidate,
+            role="job spec path",
+            hint="commit the spec to the dispatched ref or pass it inline",
+        )
         return load_spec(candidate), candidate
     try:
         payload = yaml.safe_load(raw)
@@ -118,20 +140,18 @@ def materialize_spec_input(text: str, spec_out: Path) -> tuple[JobSpec, Path]:
     File inputs are used in place (they must stay inside the working
     directory — a dispatch input must never name code or data outside the
     checked-out ref). Inline inputs are validated, then written to
-    ``spec_out`` as canonical YAML so the run's ``job.json`` echo and the
-    fetch plan describe exactly what executes.
+    ``spec_out`` — also inside the working directory — as canonical YAML so
+    the run's ``job.json`` echo and the fetch plan describe exactly what
+    executes.
     """
     spec, path = resolve_spec_input(text)
     if path is not None:
-        resolved = path.resolve()
-        root = Path.cwd().resolve()
-        if resolved != root and root not in resolved.parents:
-            raise JobSpecError(
-                f"job spec path {path} resolves outside the working "
-                f"directory {root}; commit the spec to the dispatched ref "
-                "or pass it inline"
-            )
-        return spec, resolved
+        return spec, path.resolve()
+    spec_out = _check_within_workdir(
+        spec_out,
+        role="spec output path",
+        hint="pass a --spec-out inside the checkout",
+    )
     payload = spec.model_dump(mode="json", by_alias=True)
     spec_out.parent.mkdir(parents=True, exist_ok=True)
     spec_out.write_text(
