@@ -1338,6 +1338,52 @@ class _LateSettlingBracketClient(_BracketPositionClient):
         return super().get_orders(filter)
 
 
+class _SlowFillingCloseClient(_FakeTradingClient):
+    """``close_position`` is accepted but its fill lands reads later (#591).
+
+    Paper 2026-12-04 (#322 re-test): the market close order has not filled
+    when the flatten's position re-read runs, so the just-closed symbol is
+    still listed for ~3 s after the close was accepted. The position stays
+    listed for ``close_fill_after_reads`` ``get_all_positions`` calls made
+    after the close, then is gone for good; ``None`` never fills.
+    """
+
+    def __init__(
+        self, *args: Any, close_fill_after_reads: int | None = 2, **kwargs: Any
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._close_fill_after_reads = close_fill_after_reads
+        self._close_in_flight = False
+        self._post_close_reads = 0
+        self._closed_symbols: set[str] = set()
+
+    def close_position(self, symbol: str, close_options: Any = None):
+        self.close_calls.append(symbol)
+        if self.close_error is not None:
+            raise self.close_error
+        if self._reserved_qty(symbol) > 0:
+            raise RuntimeError("insufficient qty available for order to be filled")
+        self._closed_symbols.add(symbol)
+        self._close_in_flight = True
+        self._post_close_reads = 0
+        return SimpleNamespace(id=str(uuid4()), symbol=symbol)
+
+    def get_all_positions(self):
+        if self._close_in_flight:
+            self._post_close_reads += 1
+            if (
+                self._close_fill_after_reads is not None
+                and self._post_close_reads > self._close_fill_after_reads
+            ):
+                self.positions = [
+                    position
+                    for position in self.positions
+                    if position.symbol not in self._closed_symbols
+                ]
+                self._close_in_flight = False
+        return list(self.positions)
+
+
 def test_flatten_succeeds_when_the_cancel_settles_inside_the_verify_window(
     monkeypatch,
 ) -> None:
@@ -1384,6 +1430,58 @@ def test_flatten_abandons_when_the_cancel_stays_listed_past_the_verify_window(
     assert problem.startswith("AAPL:orders-still-working:")
     assert client.close_calls == []
     assert client.submitted == []
+
+
+def test_flatten_succeeds_when_the_close_fills_inside_the_verify_window(
+    monkeypatch,
+) -> None:
+    """The position verify re-read waits out the close fill before reporting.
+
+    Paper 2026-12-04 (#322 re-test, #591): ``close_position`` is accepted but
+    the market close has not filled when the position re-read runs, so the
+    just-closed symbol was still listed and the sweep reported it refused
+    although the flatten itself succeeded and the book was flat seconds
+    later. A position that clears inside the bounded window must complete.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _SlowFillingCloseClient(
+        positions=[_FakePosition("AAPL", 10.0)],
+        orders=[
+            _FakeOrder(
+                "sl-1", "AAPL", "sell", order_type="stop", qty=10.0, stop_price=190.0
+            )
+        ],
+        close_fill_after_reads=2,
+    )
+
+    outcome = asyncio.run(_adapter(client).close_all_positions())
+
+    assert outcome.complete is True
+    assert outcome.failed == ()
+    assert client.cancelled == ["sl-1"]
+    assert client.close_calls == ["AAPL"]
+    assert client.positions == []
+
+
+def test_flatten_still_reports_a_position_that_never_clears(
+    monkeypatch,
+) -> None:
+    """The window is bounded: a position still open after it is still reported.
+
+    Fail-closed is unchanged - a close the broker accepted whose fill never
+    lands keeps the deployment unenforced, with the symbol named.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _SlowFillingCloseClient(
+        positions=[_FakePosition("AAPL", 10.0)], close_fill_after_reads=None
+    )
+
+    outcome = asyncio.run(_adapter(client).close_all_positions())
+
+    assert outcome.complete is False
+    assert outcome.failed == ("AAPL",)
+    assert client.close_calls == ["AAPL"]
+    assert client.positions != []
 
 
 def test_the_orphan_sweep_waits_out_a_slow_cancel_before_reporting_it(
