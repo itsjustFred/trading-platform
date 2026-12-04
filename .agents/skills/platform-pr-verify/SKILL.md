@@ -11,7 +11,7 @@ The repo has multiple PR review bots and checks running for PRs:
 - `code-review` action: Agent reviewing the code for errors first, then clarity, then spec and repo standards. Fix valid findings.
 - cubic: AI-powered code review bot. Fix valid findings.
 
-On a PR with the `strategy-integration` label, `mutation-testing` and `pre-mortem` do not run and their comments say "skipped: strategy-integration" — a skip is not a pass. Only the SonarCloud and `code-review` findings above count toward `pr-verify-pass`; every other rule in this skill stays.
+On a PR with the `strategy-integration` label, `mutation-testing` and `pre-mortem` do not run and their comments say "skipped: strategy-integration" — those stages give no verdict and have no findings to weigh. On these PRs `pr-verify-pass` counts only the SonarCloud and `code-review` findings; it is given once every check that did run is green, and every other rule in this skill stays.
 
 A PR that changes any `strategies/*/reference/native_golden.json` must state in the PR body, per golden, which trades/stats (or slice hash) moved and why — the `regenerated.reason` recorded in the golden must be explained, not just asserted. A golden diff without that statement is a finding.
 

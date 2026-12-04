@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from pathlib import Path
 
 import pytest
 
@@ -168,12 +167,12 @@ def test_a_service_sync_tick_repauses_a_resumed_conflicted_deployment(
     bad service row or a failed credential reload skipped it on every tick and only
     warned "Service sync iteration failed".
     """
-    import live_runner.daemon as daemon
+    import live_runner.daemon_supervisor as supervisor
 
     update_live_deployment_status(DEPLOYMENT_ID, "ACTIVE")
     assert get_live_deployment(DEPLOYMENT_ID).status == "ACTIVE"
 
-    monkeypatch.setattr(daemon, "list_services", lambda **_kwargs: [])
+    monkeypatch.setattr(supervisor, "list_services", lambda **_kwargs: [])
 
     async def _services_raise(_services) -> None:
         raise RuntimeError("a service row is unreadable")
@@ -185,11 +184,11 @@ def test_a_service_sync_tick_repauses_a_resumed_conflicted_deployment(
     async def _stop_after_iteration(_seconds: float) -> None:
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(daemon.asyncio, "sleep", _stop_after_iteration)
+    monkeypatch.setattr(supervisor.asyncio, "sleep", _stop_after_iteration)
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(
-            daemon.sync_services_loop(
+            supervisor.sync_services_loop(
                 _Scheduler(),
                 interval_seconds=0,
             )
@@ -202,15 +201,17 @@ def test_the_halt_enforcement_failure_is_loud_and_does_not_stop_the_tick(
     conflict, monkeypatch, caplog
 ) -> None:
     """A failed enforcement must be an ERROR, and the tick still syncs the services."""
-    import live_runner.daemon as daemon
+    import live_runner.daemon_supervisor as supervisor
 
     update_live_deployment_status(DEPLOYMENT_ID, "ACTIVE")
 
     def _blow_up() -> list[dict[str, object]]:
         raise RuntimeError("database is locked")
 
-    monkeypatch.setattr(daemon, "enforce_broker_order_conflict_halts", _blow_up)
-    monkeypatch.setattr(daemon, "list_services", lambda **_kwargs: [])
+    monkeypatch.setattr(
+        supervisor, "enforce_broker_order_conflict_halts", _blow_up
+    )
+    monkeypatch.setattr(supervisor, "list_services", lambda **_kwargs: [])
     synced: list[object] = []
 
     class _Scheduler:
@@ -220,11 +221,11 @@ def test_the_halt_enforcement_failure_is_loud_and_does_not_stop_the_tick(
     async def _stop_after_iteration(_seconds: float) -> None:
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(daemon.asyncio, "sleep", _stop_after_iteration)
+    monkeypatch.setattr(supervisor.asyncio, "sleep", _stop_after_iteration)
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(
-            daemon.sync_services_loop(
+            supervisor.sync_services_loop(
                 _Scheduler(),
                 interval_seconds=0,
             )

@@ -106,7 +106,7 @@ def test_adapter_account_type_returns_the_proven_value() -> None:
     assert asyncio.run(internal_strategy_runner._adapter_account_type(_Hedged())) == "hedged"
 
 
-# ── daemon._disconnect_adapter ──────────────────────────────────────────────
+# ── daemon.disconnect_adapter ──────────────────────────────────────────────
 #
 # An adapter with no ``disconnect`` at all is treated as already disconnected
 # (returns True, no warning). Both real adapters implement it, so this branch
@@ -115,5 +115,5 @@ def test_adapter_account_type_returns_the_proven_value() -> None:
 
 def test_disconnect_adapter_without_disconnect_is_a_noop_success() -> None:
     assert asyncio.run(
-        daemon._disconnect_adapter(_ProbeAdapter(), account_id="acct-1", reason="test")
+        daemon.disconnect_adapter(_ProbeAdapter(), account_id="acct-1", reason="test")
     ) is True
