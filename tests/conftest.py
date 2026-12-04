@@ -353,8 +353,28 @@ if _child_markers_are_genuine(os.environ):
         # sandboxed_env() returned, so a narrowed handoff must not be able to
         # drop roots this process resolved for itself (#563). The encoding is
         # JSON, not os.pathsep: a root may itself contain the separator.
+        # The value must decode to a list of path strings: json.loads also
+        # accepts a bare string or an object, and iterating one would turn the
+        # real roots into garbage and leave the real store unguarded silently.
+        # This runs inside the child's sitecustomize, where Python's site module
+        # only prints an exception and starts the child anyway - unguarded. So a
+        # malformed handoff exits the child outright instead of raising.
+        try:
+            _handed_roots = json.loads(_handed_data_dirs)
+        except ValueError as _exc:
+            _handed_roots = _exc
+        if not isinstance(_handed_roots, list) or not all(
+            isinstance(entry, str) for entry in _handed_roots
+        ):
+            sys.stderr.write(
+                f"{REAL_DATA_DIRS_ENV_VAR} must be the JSON list of path strings "
+                f"sandboxed_env() writes, got {type(_handed_roots).__name__}; "
+                "refusing to run this child with its data-dir guard unknown\n"
+            )
+            sys.stderr.flush()
+            os._exit(70)
         _REAL_DATA_DIRS = _REAL_DATA_DIRS | frozenset(
-            Path(entry) for entry in json.loads(_handed_data_dirs) if entry
+            Path(entry) for entry in _handed_roots if entry
         )
 TEST_DATA_DIR = _SESSION_ROOT / "data"
 TEST_LOG_DIR = _SESSION_ROOT / "logs"
@@ -737,8 +757,8 @@ def sandboxed_env(
     # The real DATA_DIRs as *this* process resolved them - in a child, the set it
     # adopted from its own parent, so the roots propagate unchanged down the tree.
     # JSON, not os.pathsep: a root path may itself contain the separator (#563).
-    # The order is arbitrary (frozenset-derived); consumers must treat it as a set.
-    env[REAL_DATA_DIRS_ENV_VAR] = json.dumps([str(root) for root in _REAL_DATA_DIRS])
+    # Sorted, so the encoding is deterministic; consumers still treat it as a set.
+    env[REAL_DATA_DIRS_ENV_VAR] = json.dumps(sorted(str(root) for root in _REAL_DATA_DIRS))
     if shares_sandbox:
         # The sharing flag is what makes the child inherit this session's directories instead
         # of building its own. The xdist identity belongs to the worker xdist started, never

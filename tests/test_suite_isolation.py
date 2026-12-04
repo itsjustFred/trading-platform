@@ -802,6 +802,64 @@ def test_a_real_data_dir_root_containing_a_colon_survives_the_handoff(
     assert colon_root in child_roots
 
 
+@pytest.mark.parametrize(
+    "handoff",
+    [
+        pytest.param(json.dumps("/some/root:/other/root"), id="json-string"),
+        pytest.param(json.dumps({"root": "/some/root"}), id="json-object"),
+        pytest.param(json.dumps(["/some/root", 7]), id="non-string-entry"),
+        pytest.param("/some/root:/other/root", id="not-json"),
+    ],
+)
+def test_a_malformed_real_data_dirs_handoff_fails_the_child_loudly(
+    handoff: str,
+) -> None:
+    """#563: the handoff must decode to a list of path strings. ``json.loads``
+    also accepts a bare string or an object; iterating one would turn the
+    host's real roots into one-character garbage roots and leave the real
+    store unguarded with no error - so anything else fails the child at import,
+    naming the variable."""
+    env = sandboxed_env()
+    env[suite_conftest.REAL_DATA_DIRS_ENV_VAR] = handoff
+    completed = subprocess.run(
+        [sys.executable, "-c", "import tp_test_conftest"],
+        cwd=str(_PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode != 0, completed.stdout + completed.stderr
+    assert suite_conftest.REAL_DATA_DIRS_ENV_VAR in completed.stderr
+
+
+def test_sandboxed_env_drops_a_caller_supplied_real_data_dirs_override(
+    tmp_path: Path,
+) -> None:
+    """#563: the handoff is derived state. A caller naming the variable in
+    ``sandboxed_env(...)`` overrides must not get it through - the env carries
+    this process's own roots, so the child still guards the repo data dir."""
+    decoy = tmp_path / "override-only-root"
+    env = sandboxed_env(
+        **{suite_conftest.REAL_DATA_DIRS_ENV_VAR: json.dumps([str(decoy)])}
+    )
+    handed = json.loads(env[suite_conftest.REAL_DATA_DIRS_ENV_VAR])
+    assert str(decoy) not in handed
+    assert str(suite_conftest.REPO_DATA_DIR) in handed
+
+
+def test_the_real_data_dirs_handoff_is_sorted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#563: the encoding is deterministic, so a consumer that diffs or logs
+    it never sees a set-iteration order."""
+    roots = frozenset(tmp_path / name for name in ("c", "a", "b"))
+    monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIRS", roots)
+    handed = json.loads(sandboxed_env()[suite_conftest.REAL_DATA_DIRS_ENV_VAR])
+    assert handed == sorted(str(root) for root in roots)
+
+
 def test_expand_user_expands_a_leading_tilde_via_pwd_not_home(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
