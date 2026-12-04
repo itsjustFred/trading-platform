@@ -65,7 +65,7 @@ from scripts.ci import native_golden_requirements  # noqa: E402
 from shared import ohlcv_store  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
-STRATEGY_TESTS_GLOB = "tests/strategies/test_*.py"
+STRATEGY_TESTS_GLOB = "tests/strategies/**/test_*.py"
 SLICE_PINS_PATH = "tests/strategies/ohlcv_slice_pins.json"
 
 #: Tokens the weekly Dukascopy job publishes — ``convert.TIMEFRAMES`` are

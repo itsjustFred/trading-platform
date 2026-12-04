@@ -251,3 +251,47 @@ def test_requirements_rejects_malformed_slice_pin_entries(
         pins.write_text(json.dumps(bad), encoding="utf-8")
         with pytest.raises(ValueError, match=r"ohlcv_slice_pins\.json"):
             reqs.slice_pin_pairs(tmp_path)
+
+
+def test_strategy_test_requirements_finds_gated_modules_in_subdirectories(
+    tmp_path: Path,
+) -> None:
+    """#563: pytest collects ``tests/strategies`` recursively, so a gated module
+    in a subdirectory runs in the strict step; its pair must be in the fetch
+    list too, or it fails there for missing data nobody fetched."""
+    nested = tmp_path / "tests" / "strategies" / "family"
+    nested.mkdir(parents=True)
+    (nested / "test_nested_gate.py").write_text(
+        'TEST_SYMBOL = "XAUUSD"\nTEST_TIMEFRAME = "1h"\n', encoding="utf-8"
+    )
+    assert reqs.strategy_test_requirements(tmp_path) == {
+        "tests/strategies/family/test_nested_gate.py": "XAUUSD:1h"
+    }
+
+
+def test_the_strict_data_steps_set_fail_on_missing_data() -> None:
+    """#563: the dataset-gated strategy and golden steps must run with
+    FAIL_ON_MISSING_DATA=1; dropping it would turn missing data back into a
+    silent skip with every check green."""
+    import yaml
+
+    workflow = yaml.safe_load(
+        (reqs.ROOT / ".github" / "workflows" / "ohlcv-data-tests.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    steps = [
+        step
+        for job in workflow["jobs"].values()
+        for step in job.get("steps", [])
+    ]
+    by_name = {step.get("name"): step for step in steps}
+    for name in (
+        "Strategy tests on the synced dataset",
+        "Native golden tests on the synced dataset",
+    ):
+        assert name in by_name, f"step {name!r} is missing"
+        env = by_name[name].get("env", {})
+        assert str(env.get("FAIL_ON_MISSING_DATA")) == "1", (
+            f"step {name!r} does not set FAIL_ON_MISSING_DATA=1"
+        )
