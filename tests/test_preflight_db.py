@@ -92,6 +92,7 @@ def _seed(
     account_id="alpaca-paper",
     signal_source="internal",
     signal_source_id="",
+    settings: dict | None = None,
 ) -> str:
     database.ensure_live_account(account_id, "alpaca", name=account_id)
     created = database.create_live_deployment(
@@ -105,6 +106,7 @@ def _seed(
             signal_source=signal_source,
             signal_source_id=signal_source_id,
             signal_config={"channel_id": _DISCORD_CHANNEL} if signal_source == "discord" else {},
+            settings=settings or {},
         )
     )
     return str(created.id)
@@ -979,3 +981,82 @@ def test_a_discord_db_row_with_a_discord_yaml_twin_stays_quiet(isolated_db) -> N
     report = run_db_preflight([_yaml_one("discord", "news-svc")], db_path=_db_path(database))
 
     assert report.warnings == [], report.warnings
+
+
+def test_active_internal_db_row_opted_in_does_not_warn_no_runner(isolated_db) -> None:
+    """#429: the DB row's own settings decide - an opted-in internal row with a
+    resolvable strategy is tradeable, so 'will never trade' would be false."""
+    database = isolated_db[0]
+    _seed(
+        database,
+        strategy="example_sma",
+        settings={"internal_runner_enabled": True},
+    )
+
+    report = run_db_preflight([], db_path=_db_path(database))
+
+    assert not any("will never trade" in w for w in report.warnings), report.warnings
+
+
+def test_uppercase_internal_signal_source_type_rehydrates_like_the_daemon(
+    isolated_db,
+) -> None:
+    """#429: ``to_live_deployment`` lowercases the stored type, so an
+    ``INTERNAL`` row is still the opted-in internal deployment the daemon
+    trades - not a validation failure that falls back to 'will never trade'."""
+    database = isolated_db[0]
+    _seed(
+        database,
+        strategy="example_sma",
+        settings={"internal_runner_enabled": True},
+    )
+    with sqlite3.connect(database.DB_PATH) as connection:
+        connection.execute(
+            "UPDATE live_deployments SET signal_source_type = 'INTERNAL'"
+        )
+
+    report = run_db_preflight([], db_path=_db_path(database))
+
+    assert not any("will never trade" in w for w in report.warnings), report.warnings
+
+
+def test_active_internal_db_row_without_opt_in_warns_the_runner_reason(
+    isolated_db,
+) -> None:
+    database = isolated_db[0]
+    _seed(database, strategy="example_sma")
+
+    report = run_db_preflight([], db_path=_db_path(database))
+
+    assert any("internal_runner_enabled" in w for w in report.warnings), report.warnings
+
+
+def test_db_row_that_cannot_rehydrate_is_an_error_not_a_false_untradeable_warning() -> None:
+    """#429 pre-mortem: a stored row the daemon's model rejects must fail the
+    preflight, not silently fall back to the source-level 'will never trade'."""
+    yaml_dep = _config(
+        strategy_name="example_sma",
+        account_id="alpaca-paper",
+        symbols=["AAPL"],
+        timeframe="1h",
+        signal_source="internal",
+        settings={"internal_runner_enabled": True},
+    )
+    row = preflight_db.DbDeploymentRow(
+        id="not-a-uuid",
+        strategy_name="example_sma",
+        account_id="alpaca-paper",
+        symbols=("AAPL",),
+        timeframe="1h",
+        signal_source="internal",
+        signal_source_id="",
+        signal_source_type="internal",
+        settings={"internal_runner_enabled": True},
+    )
+
+    report = preflight_db.diff_db_and_yaml(
+        [row], {"alpaca-paper"}, [yaml_dep], db_path="db"
+    )
+
+    assert any("cannot be rehydrated" in e for e in report.errors), report.errors
+    assert not any("will never trade" in w for w in report.warnings), report.warnings

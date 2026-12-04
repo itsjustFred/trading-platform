@@ -1116,6 +1116,10 @@ class LiveExecutionModel(SQLModel, table=True):
     # uniqueness constraint - `dedupe_key` is what enforces uniqueness, and indexing this would
     # invite reading it as one. Adapters with no such id leave it NULL.
     broker_fill_id: int | None = Field(default=None, nullable=True)
+    # The broker's per-position id the fill belongs to (cTrader `deal.positionId`, #422).
+    # Same contract as `broker_fill_id`: evidence, not a constraint - nullable, unindexed,
+    # and NULL both for adapters with no such id and for rows written before the column.
+    broker_position_id: int | None = Field(default=None, nullable=True)
     # Whether `actual_price` is a price the broker stated: `observed`, `sent_bad`,
     # `absent`, or - for a reconcile remainder - `derived` / `derived_unavailable`.
     # Nullable and with no database default: a row written before this column existed has no
@@ -1147,6 +1151,7 @@ class LiveExecutionModel(SQLModel, table=True):
             if execution.dedupe_key is not None
             else None,
             broker_fill_id=execution.broker_fill_id,
+            broker_position_id=execution.broker_position_id,
             actual_price_observed=execution.actual_price_observed,
             order_type=_lift_optional_text(execution.order_type),
             requested_qty=(
@@ -1177,6 +1182,7 @@ class LiveExecutionModel(SQLModel, table=True):
             broker_order_id=self.broker_order_id,
             dedupe_key=self.dedupe_key,
             broker_fill_id=self.broker_fill_id,
+            broker_position_id=self.broker_position_id,
             actual_price_observed=self.actual_price_observed,
             order_type=self.order_type,
             requested_qty=self.requested_qty,
@@ -2566,6 +2572,24 @@ def _add_live_executions_broker_fill_id(connection: Connection) -> None:
         connection.execute(text("ALTER TABLE live_executions ADD COLUMN broker_fill_id INTEGER"))
 
 
+def _add_live_executions_broker_position_id(connection: Connection) -> None:
+    """Add `live_executions.broker_position_id`, the broker's per-position id (#422).
+
+    On a hedging book every entry opens its own position, so the id the broker states on the
+    entry fill (`deal.positionId`) is the cheapest exact record of which position an entry
+    opened - the exit resolver prefers it over re-deriving the mapping with an order-list
+    read. Nullable with no default and no index: recorded evidence, not a constraint, exactly
+    like `broker_fill_id`. No-ops when the column already exists.
+    """
+    column_names = _table_column_names(connection, "live_executions")
+    if not column_names:
+        return
+    if "broker_position_id" not in column_names:
+        connection.execute(
+            text("ALTER TABLE live_executions ADD COLUMN broker_position_id INTEGER")
+        )
+
+
 def _add_live_executions_actual_price_observed(connection: Connection) -> None:
     """Add `live_executions.actual_price_observed`, the verdict on `actual_price`.
 
@@ -3249,7 +3273,9 @@ def _migrate_schema() -> None:
         _add_live_executions_broker_fill_id(connection)
         _add_live_executions_actual_price_observed(connection)
         _add_live_executions_order_context_columns(connection)
-        # Last: the rebuild copies every column, so the additive ones must already exist.
+        _add_live_executions_broker_position_id(connection)
+        # Last of the additive columns before the rebuild: the rebuild copies every column,
+        # so the additive ones must already exist.
         _make_live_executions_commission_nullable(connection)
         # Independent of the rebuild (both run in one transaction); the rebuild copies whatever
         # sign the rows hold, so the order is not load-bearing.
@@ -3948,6 +3974,12 @@ def save_live_execution_up_to_cumulative(
                     existing.actual_price = float(record.actual_price)
                     # The verdict describes the stored price, so it travels with it.
                     existing.actual_price_observed = record.actual_price_observed
+                if existing.broker_position_id is None and record.broker_position_id is not None:
+                    # Only a GROWING amendment reaches this line (delta > 0 above): a fill
+                    # first stored before the column existed (or by a build that did not
+                    # record it) gains the id its amendment carries; an unchanged
+                    # redelivery returns early and backfills nothing (#422).
+                    existing.broker_position_id = record.broker_position_id
                 session.add(existing)
                 session.commit()
                 logger.info(
@@ -4250,6 +4282,9 @@ _BROKER_CLOSE_NAMESPACE = uuid5(NAMESPACE_URL, "trading-platform/live/broker-sid
 BROKER_CLOSE_REASON_ALPACA_STOP_LEG = "alpaca_bracket_stop"
 BROKER_CLOSE_REASON_ALPACA_TARGET_LEG = "alpaca_bracket_target"
 BROKER_CLOSE_REASON_ALPACA_LEG = "alpaca_bracket_leg"
+#: The protective-stop heal's market close (#435): a ``-reprotect`` order that
+#: is not a bracket leg at all, so it must not book as ``alpaca_bracket_leg``.
+BROKER_CLOSE_REASON_ALPACA_REPROTECT_CLOSE = "alpaca_reprotect_close"
 #: A cTrader position close the platform did not submit (SL/TP, flatten, manual).
 #: cTrader does not say WHICH of those fired, so one reason covers them all; the
 #: deal -> position -> opening-order -> clientOrderId chain is what makes the
@@ -4312,6 +4347,30 @@ def live_execution_dedupe_key_exists(dedupe_key: str) -> bool:
             .limit(1)
         ).first()
     return row is not None
+
+
+def list_live_execution_broker_position_ids(signal_id: str) -> list[int]:
+    """The distinct broker position ids recorded on one signal's fills (#422).
+
+    The cTrader exit resolver prefers this persisted ``deal.positionId`` over
+    re-deriving the entry->position mapping with an order-list read. Returns
+    only positive ids; an empty list means the signal predates the column (or
+    its broker never stated one) and the caller falls back to the resolver.
+    """
+    normalized_signal_id = str(signal_id or "").strip()
+    if not normalized_signal_id:
+        return []
+    init_db()
+    with get_session() as session:
+        rows = session.exec(
+            select(LiveExecutionModel.broker_position_id)
+            .where(LiveExecutionModel.signal_id == normalized_signal_id)
+            .where(LiveExecutionModel.broker_position_id.is_not(None))
+            .distinct()
+        ).all()
+    return sorted(
+        {int(value) for value in rows if value is not None and int(value) > 0}
+    )
 
 
 def live_execution_dedupe_keys_present(dedupe_keys: Iterable[str]) -> set[str]:
@@ -7882,9 +7941,18 @@ def list_live_control_audit(
     *,
     limit: int = 100,
     target_id: str | None = None,
+    action: str | None = None,
+    created_after: datetime | None = None,
+    offset: int = 0,
 ) -> list[dict[str, Any]]:
-    """Most recent first. Read-only; there is no delete path on purpose."""
+    """Most recent first. Read-only; there is no delete path on purpose.
+
+    ``limit`` is capped at 1000 rows per page; callers needing a complete
+    window must bound it with ``created_after`` and page with ``offset`` -
+    the cap silently drops the oldest rows otherwise.
+    """
     bounded = max(1, min(int(limit or 100), 1000))
+    bounded_offset = max(0, int(offset or 0))
     init_db()
     with get_session() as session:
         statement = select(LiveControlAuditModel)
@@ -7892,8 +7960,26 @@ def list_live_control_audit(
             statement = statement.where(
                 LiveControlAuditModel.target_id == str(target_id).strip()
             )
+        if action is not None:
+            statement = statement.where(
+                LiveControlAuditModel.action == str(action).strip()
+            )
+        if created_after is not None:
+            # ``created_at`` is stored naive UTC (``_utcnow_naive``).
+            if created_after.tzinfo is not None:
+                created_after = created_after.astimezone(timezone.utc).replace(
+                    tzinfo=None
+                )
+            statement = statement.where(
+                LiveControlAuditModel.created_at >= created_after
+            )
         rows = session.exec(
-            statement.order_by(LiveControlAuditModel.created_at.desc()).limit(bounded)
+            statement.order_by(
+                LiveControlAuditModel.created_at.desc(),
+                LiveControlAuditModel.id.desc(),
+            )
+            .offset(bounded_offset)
+            .limit(bounded)
         ).all()
     return [
         {

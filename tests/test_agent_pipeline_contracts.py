@@ -3162,6 +3162,24 @@ def test_the_agent_jobs_hold_no_token_and_verify_the_tree() -> None:
         assert "git status --porcelain" in bodies, f"{name}: no tree-clean guard"
 
 
+def test_the_checkout_check_reads_the_run_steps_quota_output() -> None:
+    """The mutation job's checkout guard takes its `QUOTA` env from the run
+    step's `quota` output by name: `run_agent.sh` writes `quota=true` there on
+    the mid-run quota path, and `check_checkout.sh` accepts only the exact
+    string `true`. A renamed output or env spelling silently disables the
+    revert-and-post path, so the seam is pinned here."""
+    _, job = _agent_job(_load(MUTATION))
+    step = _find_step(job, r"^Check checkout is unchanged$")
+    env = step.get("env") or {}
+    assert env.get("QUOTA") == "${{ steps.run.outputs.quota }}", (
+        f"QUOTA env drifted from the run step's quota output: {env!r}"
+    )
+    script = _script_source("scripts/agents/check_checkout.sh")
+    assert '[[ "${QUOTA:-}" = "true" ]]' in script, (
+        "check_checkout.sh no longer accepts the exact `true` spelling"
+    )
+
+
 def _install_lines(body: str) -> list[str]:
     """Executable lines of an install body: comments and blanks dropped."""
     return [
