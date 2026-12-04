@@ -8,6 +8,7 @@ from typing import Any
 
 import pandas as pd
 
+from runner.engines.rules import BrokerVolumeGrid
 from shared.models import TradeExit
 
 
@@ -43,6 +44,15 @@ class Order:
     # private attribute — so copy/reconstruction cannot silently drop it
     # and degrade the fill-bar SL/TP check to the whole-bar fallback.
     entry_trigger_time: pd.Timestamp | None = None
+    # #431: the broker-volume grid the order's last sizing call applied
+    # (``None`` when no rule bound — e.g. a pending order's creation-time
+    # estimate, which the fill re-size replaces). The fill publishes it
+    # on the position's ``meta["broker_volume"]`` so the shared-equity
+    # replay can re-floor the re-scaled volume. A real field — not a
+    # private attribute — so copy/reconstruction cannot silently drop it
+    # and leave the replay publishing an off-grid volume (same
+    # convention as ``entry_trigger_time`` above).
+    applied_volume_grid: BrokerVolumeGrid | None = None
 
     def __post_init__(self) -> None:
         # The engine compares ``order.order_type`` against OrderType members;
