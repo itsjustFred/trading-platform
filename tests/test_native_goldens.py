@@ -887,3 +887,17 @@ def test_regenerate_validates_new_payload_before_writing(
     with pytest.raises(ValueError, match="version must be 1"):
         gen.regenerate(data_root=tmp_path, check=False, reason="why")
     assert golden_path.read_text(encoding="utf-8") == before
+
+
+def test_requirements_names_the_file_on_malformed_json(
+    tmp_path: Path,
+) -> None:
+    """A truncated golden must fail naming its path, not die inside
+    ``json.loads`` with no indication of which file broke."""
+    path = (
+        tmp_path / "strategies" / "broken" / "reference" / "native_golden.json"
+    )
+    path.parent.mkdir(parents=True)
+    path.write_text('{"job": {"symbols": [', encoding="utf-8")
+    with pytest.raises(ValueError, match=r"native_golden\.json"):
+        requirements.pairs(tmp_path)

@@ -63,8 +63,9 @@ ROOT = Path(__file__).resolve().parents[2]
 STRATEGY_TESTS_GLOB = "tests/strategies/test_*.py"
 SLICE_PINS_PATH = "tests/strategies/ohlcv_slice_pins.json"
 
-#: Tokens the weekly Dukascopy job publishes (``convert.TIMEFRAMES`` mapped
-#: through the store's file-token spelling). Scoped ``--timeframes`` runs can
+#: Tokens the weekly Dukascopy job publishes — ``convert.TIMEFRAMES`` are
+#: already the store's file tokens (``H1``, ``D1``…). Scoped
+#: ``--timeframes`` runs can
 #: add M30/MN1/TICK/S1 files ad hoc, but the requirements contract is the
 #: weekly set: a pair outside it is reported uncovered rather than fetched
 #: on the chance the file happens to exist.
@@ -215,7 +216,12 @@ def slice_pin_pairs(root: Path = ROOT) -> set[tuple[str, str]]:
     path = root / SLICE_PINS_PATH
     if not path.exists():
         return set()
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot read slice pins {path}: {exc}") from exc
+    # Timeframes are normalized to platform spelling (``4H`` → ``4h``) for
+    # ``_published``/``tf_token``.
     return {
         (str(s["symbol"]).upper(), str(s["timeframe"]).lower())
         for s in payload.get("slices") or []

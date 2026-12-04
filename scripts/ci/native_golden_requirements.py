@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -29,7 +30,10 @@ def pairs(root: Path = ROOT) -> list[tuple[str, str]]:
     """Sorted unique ``(SYMBOL, timeframe)`` pairs declared by the goldens."""
     found: set[tuple[str, str]] = set()
     for path in sorted(root.glob(GOLDEN_GLOB)):
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"cannot read golden {path}: {exc}") from exc
         job = payload.get("job") or {}
         symbols = [str(s).upper() for s in job.get("symbols") or []]
         timeframes = [str(t).lower() for t in job.get("timeframes") or []]
@@ -55,7 +59,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Print GitHub Actions output assignments instead of JSON",
     )
     args = parser.parse_args(argv)
-    req = requirements()
+    try:
+        req = requirements()
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     if args.github_output:
         print(f"pairs={' '.join(req['pairs'])}")
     else:

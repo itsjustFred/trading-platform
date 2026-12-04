@@ -170,3 +170,14 @@ def test_github_output_lists_pairs_and_uncovered_modules(
     assert out_lines[0] == "pairs=EURUSD:1h XAUUSD:1h"
     assert out_lines[1].startswith("uncovered_modules=tests/strategies/")
     assert "test_channel_breakout.py" in out_lines[1]
+
+
+def test_requirements_names_the_file_on_malformed_pins_json(
+    tmp_path: Path,
+) -> None:
+    """A malformed ``ohlcv_slice_pins.json`` fails naming its path."""
+    _stage_repo(tmp_path)
+    pins = tmp_path / "tests" / "strategies" / "ohlcv_slice_pins.json"
+    pins.write_text('{"slices": [', encoding="utf-8")
+    with pytest.raises(ValueError, match=r"ohlcv_slice_pins\.json"):
+        reqs.requirements(tmp_path)

@@ -485,7 +485,7 @@ job that needs it syncs it itself.
 test under `FAIL_ON_MISSING_DATA=1` — a dataset-gated test fails loudly in
 CI rather than skipping silently (#563). The fetch list is the union of the
 native goldens' pairs, the `ohlcv_slice_pins.json` window pins, and every
-`tests/strategies` module's
+`tests/strategies/test_*.py` module's
 `TEST_SYMBOL`/`TEST_TIMEFRAME` declaration (a string literal — a computed
 declaration fails the requirements run rather than silently dropping the
 module), emitted as explicit
