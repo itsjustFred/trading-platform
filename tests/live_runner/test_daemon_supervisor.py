@@ -597,6 +597,35 @@ class TestPhaseBudgets:
             f"saw {[r.getMessage() for r in phase_log.records]}"
         )
 
+    def test_signal_archive_stats_raising_fails_closed_without_masking(
+        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A ``stats()`` that raises anything at all - not just ``KeyError``
+        - must fail the run closed with the loss alert. This runs inside the
+        shutdown ``finally``: propagating would mask an in-flight crash's
+        verdict, and passing silently would hide unverifiable loss state."""
+
+        class _ExplodingStatsArchive:
+            def close(self, timeout: float | None = None) -> None:
+                pass
+
+            def stats(self) -> dict[str, int]:
+                raise RuntimeError("stats lock wedged")
+
+        archive = _ExplodingStatsArchive()
+        monkeypatch.setattr(supervisor, "get_signal_archive", lambda: archive)
+
+        assert asyncio.run(_cleanup()) is False
+        assert any(
+            record.levelno >= logging.ERROR
+            and getattr(record, "data", {}).get("alert")
+            == "signal_archive_records_lost"
+            for record in phase_log.records
+        ), (
+            "no ERROR record with the signal_archive_records_lost alert key; "
+            f"saw {[r.getMessage() for r in phase_log.records]}"
+        )
+
     def test_signal_archive_close_raising_fails_the_phase(
         self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1055,6 +1084,37 @@ class TestSuperviseLoopTasks:
             with pytest.raises(asyncio.CancelledError):
                 await idle
             await stop_waiter  # it completed when the stop was requested
+
+        asyncio.run(_probe())
+
+    def test_a_cancelled_loop_task_still_raises_cancelled_error(self) -> None:
+        """``supervise_loop_tasks`` catches ``BaseException`` only to drain
+        the done batch before re-raising - the exception object is raised
+        unchanged, so a cancelled worker loop reaches the caller as
+        ``CancelledError`` (the clean-cancel path), never wrapped or
+        converted into a crash."""
+
+        async def _idle() -> None:
+            await asyncio.sleep(3600)
+
+        async def _probe() -> None:
+            coordinator = _new_coordinator()
+            coordinator.bind(asyncio.get_running_loop())
+            cancelled = asyncio.ensure_future(_idle())
+            idle = asyncio.ensure_future(_idle())
+            stop_waiter = asyncio.ensure_future(coordinator.wait())
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await supervisor.supervise_loop_tasks(
+                    (cancelled, idle), stop_waiter, coordinator
+                )
+            idle.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await idle
+            stop_waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stop_waiter
 
         asyncio.run(_probe())
 

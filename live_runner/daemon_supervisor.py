@@ -469,8 +469,19 @@ async def shutdown_cleanup(
     # Baseline for the archive-loss check at the end: the archive's counters
     # are cumulative for the process, so only the delta across this cleanup
     # says what *this* shutdown lost - a record lost before the stop was
-    # already ERROR-logged when it happened.
-    archive_baseline = get_signal_archive().stats()
+    # already ERROR-logged when it happened. A stats() that cannot be read
+    # here degrades the baseline to ``{}``: every delta lookup in the final
+    # check then raises inside its ``except Exception`` and the run fails
+    # closed - an unverifiable baseline is itself unverified loss state.
+    try:
+        archive_baseline = get_signal_archive().stats()
+    except Exception as exc:  # except-kind: money-decision - unverifiable baseline fails closed
+        logger.error(
+            "Could not baseline signal archive stats; the shutdown "
+            "archive-loss check will fail closed",
+            extra={"data": {"phase": "close_archive", "error": str(exc)}},
+        )
+        archive_baseline = {}
     # 1. Let the broker work that is already in flight finish: an order
     #    submission a listener task owns, a trailing-stop amendment, a stopped
     #    deployment's cancel/flatten sweep, a kill-switch sweep. All of them
@@ -660,17 +671,18 @@ async def shutdown_cleanup(
             "closed_refused": closed_refused,
             "written": archive_stats["written"],
         }
-    except KeyError as exc:
-        # This runs inside the shutdown ``finally``: a missing counter must
-        # fail the run closed, not propagate a KeyError that would mask an
-        # in-flight crash's verdict or skip the rest of the check.
+    except Exception as exc:  # except-kind: money-decision - unknown archive state fails closed
+        # This runs inside the shutdown ``finally``: a stats() that cannot
+        # be read must fail the run closed, not propagate out of the
+        # ``finally`` where it would mask an in-flight crash's verdict or
+        # skip the rest of the check.
         logger.error(
-            "Signal archive stats are missing a counter the loss check "
-            "requires; treating the shutdown as having lost records",
+            "Signal archive stats could not be read completely; treating "
+            "the shutdown as having lost records",
             extra={
                 "data": {
                     "phase": "close_archive",
-                    "missing_key": str(exc),
+                    "error": str(exc),
                     "alert": "signal_archive_records_lost",
                 }
             },
@@ -721,9 +733,14 @@ async def supervise_loop_tasks(
             try:
                 task.result()  # re-raise a crashed loop, exactly like gather did
             except BaseException as exc:  # noqa: BLE001  # except-kind: loop-survival - collected, then re-raised after the batch is drained
-                # Keep retrieving the rest of the batch before re-raising: a
-                # second crashed loop must not be left "never retrieved" for
-                # the interpreter to warn about at shutdown.
+                # ``BaseException`` is deliberate: whatever a task died with -
+                # including ``CancelledError`` or ``GeneratorExit`` - is
+                # collected and re-raised *unchanged* below, so a cancelled
+                # loop still reaches ``run_daemon``'s ``CancelledError``
+                # handler as a cancellation, never as a crash. The catch
+                # exists only to keep retrieving the rest of this done batch
+                # first: a second crashed loop must not be left "never
+                # retrieved" for the interpreter to warn about at shutdown.
                 if failure is None:
                     failure = exc
         if failure is not None:
