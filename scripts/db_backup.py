@@ -2,7 +2,9 @@
 
 The database is ``DATA_DIR/backtests.db`` unless ``DATABASE_URL`` names a SQLite file; path
 resolution is delegated to ``live_runner.preflight_db.resolve_db_path`` so this script can never
-disagree with the preflight check or the daemon about which file is the live one.
+disagree with the preflight check or the daemon about which file is the live one. A ``DATABASE_URL``
+that names no SQLite file is refused by that resolver (the daemon refuses it too), so the script
+exits 1 rather than backing up a guessed default.
 
 Backups use the SQLite online backup API (``sqlite3.Connection.backup``), which produces a
 consistent snapshot while the daemon keeps writing - no stop is needed for a backup. Backups are

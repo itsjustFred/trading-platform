@@ -14,9 +14,10 @@ only once the arguments say "start".
 
 Exit codes: 0 (clean exit, or ``--help``), 1 (anything the daemon itself raised), 2 (argparse usage
 error), 3 (the single-instance lock is held by another daemon), 4 (the daemon's worker threads are
-still running and may still be writing, so its outcome is unknown), 130 (the conventional SIGINT
-code, when a Ctrl-C reaches the CLI - the process leaves through the same immediate exit so the
-interpreter's unbounded thread-join stays out of the path).
+still running and may still be writing, so its outcome is unknown), 5 (the daemon refused to start:
+``DATABASE_URL`` names no unambiguous SQLite file), 130 (the conventional SIGINT code, when a
+Ctrl-C reaches the CLI - the process leaves through the same immediate exit so the interpreter's
+unbounded thread-join stays out of the path).
 """
 
 from __future__ import annotations
@@ -40,6 +41,12 @@ EXIT_ALREADY_RUNNING = 3
 #: process (the OS releases it on death), so a unit with ``Restart=always`` picks the daemon up on
 #: the next pass instead of sitting on a process that no longer trades anything.
 EXIT_WORKER_JOIN_TIMEOUT = 4
+
+#: ``DATABASE_URL`` names no unambiguous SQLite file (in-memory, bare ``sqlite://``, another
+#: dialect), so the daemon refused before taking its lock. Its own code, not the crash ``1``:
+#: an operator reading the journal must not mistake a misconfiguration for a cleanup timeout or
+#: a crashed run - and a ``Restart=always`` unit retries a fixed config, not a broken one.
+EXIT_START_REFUSED = 5
 
 DAEMON_PROG = "python -m live_runner.daemon"
 
@@ -110,6 +117,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     except daemon.WorkerJoinTimeout as exc:
         print(f"error: {exc}", file=sys.stderr)
         _leave_now(EXIT_WORKER_JOIN_TIMEOUT)
+    except daemon.DatabaseFileUnresolvableError as exc:
+        # Nothing was started and no worker thread was abandoned, so a plain
+        # return is safe - the same shape as the single-instance refusal.
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_START_REFUSED
     except KeyboardInterrupt:
         # A second Ctrl-C can land while the join is still waiting on the abandoned worker
         # threads: by the time it reaches here the daemon's own cleanup has run (or given up,

@@ -5725,10 +5725,13 @@ def main() -> None:
         asyncio.set_event_loop(None)
         loop.close()
     if crashed is not None:
-        if isinstance(crashed, (SingleInstanceError, WorkerJoinTimeout)):
+        if isinstance(
+            crashed, (SingleInstanceError, WorkerJoinTimeout, DatabaseFileUnresolvableError)
+        ):
             # Not a crash: the caller maps these to their own exit codes
             # (``daemon_cli``: 3 for a held lock, 4 for an incomplete worker
-            # join). The bounded close above already ran, so re-raising here
+            # join, 5 for a DATABASE_URL that names no unambiguous SQLite
+            # file). The bounded close above already ran, so re-raising here
             # cannot strand the loop's leftovers on the interpreter.
             raise crashed
         # Before the flush, because ``logging.shutdown`` closes the handlers and

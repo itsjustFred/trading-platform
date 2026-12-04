@@ -211,6 +211,15 @@ def sqlite_url_file(url: str) -> str:
     return raw_part
 
 
+def _redact_url_credentials(url: str) -> str:
+    """``scheme://user:pw@host/...`` spelled without the userinfo, for logs.
+
+    ``DATABASE_URL`` can carry credentials; a refusal message must not paste
+    them into the journal or an alert webhook.
+    """
+    return re.sub(r"(://)[^/@\s]+@", r"\1***@", url)
+
+
 class DatabaseFileUnresolvableError(ValueError):
     """``DATABASE_URL`` does not name exactly one SQLite file the daemon can act on.
 
@@ -240,14 +249,15 @@ def database_file_for_url(url: str) -> Path:
     url = url.strip()
     if not _is_sqlite_url(url):
         raise DatabaseFileUnresolvableError(
-            f"DATABASE_URL {url!r} is not a SQLite URL; there is no SQLite file "
-            "for the daemon's single-instance lock to sit beside"
+            f"DATABASE_URL {_redact_url_credentials(url)!r} is not a SQLite URL; "
+            "there is no SQLite file for the daemon's single-instance lock to sit beside"
         )
     raw_file = sqlite_url_file(url)
     if not raw_file or raw_file == ":memory:":
         raise DatabaseFileUnresolvableError(
-            f"DATABASE_URL {url!r} has no SQLite file path (in-memory databases "
-            "and empty paths have no file); refusing to guess one"
+            f"DATABASE_URL {_redact_url_credentials(url)!r} has no SQLite file "
+            "path (in-memory databases and empty paths have no file); refusing "
+            "to guess one"
         )
     return Path(raw_file).resolve()
 
@@ -287,7 +297,10 @@ def _create_database_engine() -> Any:
     url = os.environ.get("DATABASE_URL") or _default_database_url()
     # SQLite-specific connect args (and the WAL pragma listener) are only
     # meaningful for SQLite: passing check_same_thread/timeout to another
-    # dialect is an error.
+    # dialect is an error. This factory stays dialect-agnostic on purpose -
+    # ``shared.database`` serves backtests and tools too - while the daemon's
+    # file-based single-instance lock is what refuses non-SQLite URLs
+    # (``database_file_for_url``).
     connect_args = (
         {"check_same_thread": False, "timeout": 30.0} if _is_sqlite_url(url) else {}
     )

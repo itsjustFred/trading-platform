@@ -1080,8 +1080,9 @@ exclusive OS lock in a file next to the live database (`DATA_DIR/backtests.db.lo
 `DATABASE_URL` file's sibling when one is set; the lock path is the realpath-resolved
 sibling, so a symlinked `DATA_DIR` or database file still selects one lock). A `DATABASE_URL`
 that names no SQLite file - an in-memory database, a bare `sqlite://`, or another dialect -
-makes the daemon refuse to start (a `Refusing to start: ...` ERROR, exit 1 through the crash
-path) rather than take a lock beside a database it is not trading.
+makes the daemon refuse to start (a `Refusing to start: ...` ERROR, exit 5 -
+`live_runner/daemon_cli.py::EXIT_START_REFUSED`) rather than take a lock beside a database it is
+not trading.
 A second start is refused with a clear error and
 exit code 3, and the running daemon keeps its lock. The lock is owned by the OS, so a daemon that
 was killed (even `kill -9`) releases it on death and never blocks the next start. The data

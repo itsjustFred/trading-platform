@@ -522,7 +522,8 @@ class TestRunDaemonRefusal:
         self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The refusal is logged and the error propagates: ``daemon.main``
-        maps it to ``EXIT_CRASH`` - a misconfiguration is loud, not a guess."""
+        re-raises it and ``daemon_cli`` maps it to ``EXIT_START_REFUSED`` -
+        a misconfiguration is loud, not a guess and not a crash."""
         import live_runner.daemon as daemon
         from shared.database import DatabaseFileUnresolvableError
 
@@ -545,6 +546,9 @@ class TestEngineParity:
             "sqlite+pysqlite:///{name}.db",
             "sqlite:///file:{name}.db?uri=true",
             "sqlite:///{name}.db?timeout=30",
+            # ``#`` stays verbatim in a plain path even when the query carries
+            # ``uri=true``: the flag only matters behind a ``file:`` prefix.
+            "sqlite:///{name}#frag.db?uri=true",
         ],
     )
     def test_lock_path_matches_the_file_the_engine_creates(

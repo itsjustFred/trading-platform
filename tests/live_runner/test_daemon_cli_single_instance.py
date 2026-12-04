@@ -130,6 +130,23 @@ class TestArgumentParsing:
         assert started == ["run_daemon"]
         assert exits == [0]
 
+    def test_an_unresolvable_database_url_gets_its_own_exit_code(
+        self, monkeypatch: Any, tmp_data_dir: Path, capsys: Any
+    ) -> None:
+        """A ``DATABASE_URL`` naming no SQLite file refuses with exit 5, not
+        the crash ``1``: a misconfiguration must not read as a cleanup
+        timeout, and the printed error must not echo URL credentials."""
+        migration_calls = _spy_on_migrations(monkeypatch)
+        monkeypatch.setenv("DATABASE_URL", "postgresql://user:secret@localhost/trading")
+
+        assert daemon_cli.main([]) == daemon_cli.EXIT_START_REFUSED
+
+        captured = capsys.readouterr()
+        assert "not a SQLite URL" in captured.err
+        assert "user:secret" not in captured.err
+        assert migration_calls == []
+        _assert_nothing_was_written(tmp_data_dir)
+
 
 class TestSingleInstanceGuard:
     """The guard sits in ``run_daemon``: before the first database touch and every connect."""
