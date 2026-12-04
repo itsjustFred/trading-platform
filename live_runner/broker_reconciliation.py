@@ -520,6 +520,23 @@ def _position_qty_tolerance(
     return usable_qty_tolerance(DEFAULT_QTY_TOLERANCE)
 
 
+def _position_qty_tolerance_for(
+    adapter: BaseLiveAdapter, symbol: str, config: BrokerReconciliationConfig
+) -> float:
+    """``_position_qty_tolerance`` bound to one account's effective config.
+
+    The per-symbol check and the per-position pass must drift on the same
+    number, so both read it through this one binding instead of each closing
+    over the config themselves.
+    """
+    return _position_qty_tolerance(
+        adapter,
+        symbol,
+        config.qty_tolerance,
+        include_adapter_default=config.qty_tolerance_includes_adapter_default,
+    )
+
+
 def _parse_positions(rows: Iterable[Mapping[str, Any]]) -> tuple[dict[str, float], str | None]:
     """Net signed qty per symbol, or an unreadable reason."""
     net: dict[str, float] = {}
@@ -779,12 +796,7 @@ def compare_account_state(
     }
 
     def tolerance_for(symbol: str) -> float:
-        return _position_qty_tolerance(
-            adapter,
-            symbol,
-            config.qty_tolerance,
-            include_adapter_default=config.qty_tolerance_includes_adapter_default,
-        )
+        return _position_qty_tolerance_for(adapter, symbol, config)
 
     def step_for(symbol: str) -> float | None:
         return _instrument_qty_step(adapter, symbol)
@@ -1190,12 +1202,7 @@ class BrokerReconciliationManager:
                 positions_by_id[row_position_id] = row
 
         def tolerance_for(symbol: str) -> float:
-            return _position_qty_tolerance(
-                adapter,
-                symbol,
-                config.qty_tolerance,
-                include_adapter_default=config.qty_tolerance_includes_adapter_default,
-            )
+            return _position_qty_tolerance_for(adapter, symbol, config)
 
         findings: list[ReconciliationFinding] = []
         claims: dict[int, list[dict[str, Any]]] = {}
@@ -1221,10 +1228,11 @@ class BrokerReconciliationManager:
             deployment_id = str(lot.get("deployment_id") or "")
             signal_id = str(lot.get("signal_id") or "")
             action = str(lot.get("action") or "").strip().lower()
-            try:
-                lot_qty = float(lot.get("qty") or 0.0)
-            except (TypeError, ValueError):
-                lot_qty = 0.0
+            # ``None`` on an unparseable or non-finite quantity: a NaN/Inf
+            # residual must fail the comparison below (NaN compares False to
+            # everything) and must stay JSON-safe in the served report, so it
+            # is reported instead of parsed into a float.
+            lot_qty = self._position_row_qty(lot)
             base_detail: dict[str, Any] = {
                 "account_id": account_id,
                 "deployment_id": deployment_id,
@@ -1259,7 +1267,8 @@ class BrokerReconciliationManager:
                             "position_attribution_unreadable",
                             **base_detail,
                             error=(
-                                "resolver budget exhausted: at most "
+                                f"resolver budget exhausted for {symbol} lot "
+                                f"{signal_id}: at most "
                                 f"{MAX_POSITION_RESOLVER_LOOKUPS} opener "
                                 "resolver lookups or "
                                 f"{POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS:g}s "
@@ -1290,6 +1299,7 @@ class BrokerReconciliationManager:
                             "position_lot_missing",
                             **base_detail,
                             broker_position_id=None,
+                            resolved_via=resolved_via,
                         )
                     )
                     continue
@@ -1303,6 +1313,7 @@ class BrokerReconciliationManager:
                             "position_lot_missing",
                             **base_detail,
                             broker_position_id=None,
+                            resolved_via=resolved_via,
                         )
                     )
                     continue
@@ -1321,11 +1332,13 @@ class BrokerReconciliationManager:
                 {"deployment_id": deployment_id, "signal_id": signal_id}
             )
             broker_qty = self._position_row_qty(position_row)
-            expected_qty = (
-                lot_qty
-                if action == "buy"
-                else (-lot_qty if action == "sell" else None)
-            )
+            expected_qty: float | None = None
+            if lot_qty is not None:
+                expected_qty = (
+                    lot_qty
+                    if action == "buy"
+                    else (-lot_qty if action == "sell" else None)
+                )
             tolerance = tolerance_for(symbol)
             if (
                 expected_qty is None

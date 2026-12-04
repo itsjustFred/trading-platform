@@ -2267,7 +2267,7 @@ def test_non_positive_resolver_answer_leaves_the_lot_missing(
     ]
     assert len(missing) == 1
     assert missing[0].detail["broker_position_id"] is None
-    assert "resolved_via" not in missing[0].detail
+    assert missing[0].detail["resolved_via"] == "resolver"
 
 
 def test_open_lots_stop_at_the_fill_tolerance_floor(isolated_db) -> None:
@@ -2425,6 +2425,30 @@ def test_per_position_defensive_branches_fail_closed(isolated_db, tmp_path, monk
     assert len(mismatch) == 1
     assert mismatch[0].detail["broker_qty"] is None
     assert mismatch[0].detail["ledger_qty"] == 10.0
+
+    # A non-finite lot quantity (corrupt fill row) must fail the comparison
+    # instead of slipping through it: every NaN comparison is False, so an
+    # Inf/NaN residual would otherwise "match" the broker volume and keep the
+    # report JSON-unparseable with a NaN in the detail.
+    monkeypatch.setattr(
+        broker_reconciliation,
+        "list_live_account_open_position_lots",
+        lambda account_id: [
+            {
+                "deployment_id": DEPLOYMENT_ID,
+                "symbol": "AAPL",
+                "signal_id": signal_id,
+                "action": "buy",
+                "qty": float("inf"),
+            }
+        ],
+    )
+    findings = asyncio.run(per_position(hedged, snapshot))
+    non_finite = [f for f in findings if f.kind == "position_lot_qty_mismatch"]
+    assert len(non_finite) == 1
+    assert non_finite[0].detail["lot_qty"] is None
+    assert non_finite[0].detail["ledger_qty"] is None
+    json.dumps([f.to_dict() for f in findings])
 
     # A ledger read failure is an unreadable attribution, not a skipped pass.
     def boom(account_id: str):
