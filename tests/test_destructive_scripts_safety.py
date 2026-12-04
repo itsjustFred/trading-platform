@@ -432,6 +432,99 @@ def test_regenerate_refuses_strategy_declared_cost_model(
         assert captured["request"].parameters["slippage"] == "none"
 
 
+def test_declared_slippage_without_listed_key_still_refused(monkeypatch):
+    """``slippage_declared`` can recognise a declaration that none of the
+    mirrored ``_SLIPPAGE_COST_KEYS`` name (a tuning key added to the resolver
+    later); the refusal must still fire or the gross-parity override would
+    silently discard it."""
+    from scripts import regenerate_backtests as script
+
+    monkeypatch.setattr(
+        script,
+        "slippage_declared",
+        lambda params: "slippage_spread_mult" in params,
+    )
+
+    assert script._declared_cost_keys({"slippage_spread_mult": 2.0}) == [
+        "slippage (declared)"
+    ]
+
+
+def test_regenerate_refuses_cost_declaring_strategy_before_purge(
+    isolated_db, monkeypatch, tmp_path
+):
+    """The cost-model refusal runs at plan time: a corpus containing a
+    cost-declaring strategy is refused before the snapshot/purge, so that
+    strategy keeps its existing results instead of losing them to a run
+    that exits non-zero after the purge already ran."""
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = _seed_corpus(isolated_db, tmp_path)
+
+    def write_strategy(name: str, parameters: dict) -> Path:
+        strategy_dir = tmp_path / "strategies" / name
+        strategy_dir.mkdir(parents=True)
+        strategy_path = strategy_dir / f"{name}.py"
+        strategy_path.write_text(
+            "STRATEGY_META = {"
+            f"'name': '{name}', 'parameters': {parameters!r}"
+            "}\n",
+            encoding="utf-8",
+        )
+        return strategy_path
+
+    ok_path = write_strategy("ok_strategy", {})
+    cost_path = write_strategy("cost_strategy", {"slippage": "spread"})
+
+    monkeypatch.setattr(script, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(script, "BACKTESTS_DIR", backtests_dir)
+    monkeypatch.setattr(script, "detect_strategy_type", lambda _p, _root: object())
+    monkeypatch.setattr(script, "load_strategy_meta", lambda _p, _root: {"tags": {}})
+    monkeypatch.setattr(
+        script, "_build_symbol_index", lambda _d: {"EURUSD": {"1h": [tmp_path / "x.parquet"]}}
+    )
+    monkeypatch.setattr(
+        script, "_read_parquet_date_range", lambda _p: ("2024-01-01", "2024-02-01")
+    )
+
+    ran: list[str] = []
+    monkeypatch.setattr(
+        script,
+        "_run_strategy",
+        lambda entry, _path, **_kwargs: ran.append(entry["strategy"]),
+    )
+    monkeypatch.setattr(
+        script,
+        "_snapshot_corpus",
+        lambda *_args: pytest.fail("snapshot must not run when a strategy is refused"),
+    )
+    monkeypatch.setattr(
+        script,
+        "_purge_sqlite_backtests",
+        lambda: pytest.fail("SQLite purge must not run when a strategy is refused"),
+    )
+    monkeypatch.setattr(
+        script,
+        "_purge_json_backtests",
+        lambda *_args: pytest.fail("JSON purge must not run when a strategy is refused"),
+    )
+
+    backup_dir = tmp_path / "backup"
+    with pytest.raises(SystemExit, match="cost_strategy"):
+        script.regenerate(
+            dry_run=False,
+            assume_yes=True,
+            strategies=[str(ok_path), str(cost_path)],
+            backup_dir=backup_dir,
+        )
+
+    assert ran == []
+    assert not backup_dir.exists()
+    with database.get_session() as session:
+        assert len(session.exec(select(database.BacktestRecord)).all()) == 1
+    assert (backtests_dir / "bt-seed.trades.json").exists()
+
+
 def test_restore_backups_resolves_db_from_requested_data_dir(
     isolated_db, monkeypatch, tmp_path
 ):
