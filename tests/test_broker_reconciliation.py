@@ -2102,15 +2102,150 @@ def test_reconcile_once_forgets_an_account_that_left(
 ) -> None:
     """An account that stops being reconciled does not keep its in-flight read
     set: a recreated deployment on that id must not inherit an unreadable first
-    pass it did nothing to earn."""
+    pass it did nothing to earn. A set whose read is still running stays: it is
+    the anti-stacking guard for that account's executor pool."""
     database, _engine, _data_dir = isolated_db
     _seed_db(database)
     manager = _manager(tmp_path, [])
     manager._pending_reads[ACCOUNT_ID] = set()
+    manager._position_pending_reads[ACCOUNT_ID] = set()
+    manager._pending_reads["gone-net"] = set()
+    manager._position_pending_reads["gone-position"] = set()
 
     _reconcile(manager, [], {})
 
     assert manager._pending_reads == {}
+    assert manager._position_pending_reads == {}
+
+    async def prune_with_a_read_still_running() -> None:
+        still_running: set[asyncio.Task] = {
+            asyncio.ensure_future(asyncio.Event().wait())
+        }
+        manager._pending_reads["gone-hung"] = still_running
+        manager._position_pending_reads["gone-hung-position"] = still_running
+        try:
+            await manager.reconcile_once([], {})
+        finally:
+            for task in still_running:
+                task.cancel()
+
+    asyncio.run(prune_with_a_read_still_running())
+
+    assert "gone-hung" in manager._pending_reads
+    assert "gone-hung-position" in manager._position_pending_reads
+
+
+def test_position_findings_alert_on_change_not_every_pass(
+    isolated_db, tmp_path, caplog
+) -> None:
+    """The report-only pass alerts when the account's position-finding SET
+    changes. The served report carries the set itself, so a pass whose findings
+    are unchanged - the same unverified lots past the resolver budget, the same
+    drift nobody has acted on - logs at INFO instead of re-firing every pass
+    and training the operator to ignore the alert class. A set that reappears
+    after a clean pass is a change, so it alerts again."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=999
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    def alerts() -> list:
+        return [
+            record
+            for record in caplog.records
+            if getattr(record, "data", {}).get("alert")
+            == "broker_reconciliation_position_mismatch"
+        ]
+
+    with caplog.at_level("INFO"):
+        first = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+        assert any(record.levelname == "ERROR" for record in alerts())
+        assert alerts()[-1].data["findings_changed"] is True
+
+        caplog.clear()
+        second = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+        assert alerts()
+        assert alerts()[-1].levelname == "INFO"
+        assert alerts()[-1].data["findings_changed"] is False
+        # The report still carries the findings; only the alert deduped.
+        assert second.position_findings == first.position_findings
+        assert second.ok is False
+
+        # A clean pass clears the remembered set, so the same drift alerting
+        # again is a change.
+        adapter.positions = [_position_row(999, 10.0)]
+        _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
+        caplog.clear()
+        adapter.positions = [_position_row(101, 10.0)]
+        third = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+        assert third.position_findings
+        assert alerts()[-1].levelname == "ERROR"
+
+
+def test_budget_noise_alerts_once_per_account_not_every_pass(
+    isolated_db, tmp_path, caplog
+) -> None:
+    """Budget-exhausted lots stay loudly reported in the report and the first
+    alert, but the unchanged set does not re-fire the ERROR alert every pass."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    deployment = _deployment()
+    legacy_signals = [
+        _entry_signal(
+            DEPLOYMENT_ID,
+            qty=10.0,
+            broker_order_id=f"ord-{index}",
+            position_id=None,
+        )
+        for index in range(MAX_POSITION_RESOLVER_LOOKUPS + 1)
+    ]
+    adapter = FakeHedgedAdapter(
+        positions=[
+            _position_row(100 + index, 10.0)
+            for index in range(MAX_POSITION_RESOLVER_LOOKUPS + 1)
+        ],
+        orders=[],
+        stops_supported=False,
+        position_targets={
+            signal_id: 100 + index
+            for index, signal_id in enumerate(
+                legacy_signals[:MAX_POSITION_RESOLVER_LOOKUPS]
+            )
+        },
+    )
+    manager = _manager(tmp_path, [])
+
+    with caplog.at_level("INFO"):
+        first = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+        caplog.clear()
+        second = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    assert first.position_findings
+    assert "resolver_budget_exhausted" in {
+        f.detail.get("reason") for f in first.position_findings
+    }
+    # The unverified lot's open position is still a report finding, and the
+    # second pass's identical set logs at INFO instead of ERROR.
+    assert second.position_findings
+    records = [
+        record
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert")
+        == "broker_reconciliation_position_mismatch"
+    ]
+    assert records
+    assert {record.levelname for record in records} == {"INFO"}
+
+
 
 
 def test_position_mismatches_never_feed_the_streak_or_the_halt(

@@ -812,10 +812,12 @@ reports, per deployment and position id:
   the ledger recorded several position ids for one entry, or the opener
   resolver could not answer (fail closed).
 
-These findings alert (`alert=broker_reconciliation_position_mismatch`) and
-mark the report `ok: false` / `mismatches: true`, but they deliberately do
-**not** feed `consecutive_mismatches` or the entry halt: only the
-net-per-symbol floor keeps that blast radius. Netted accounts, Alpaca and
+These findings alert (`alert=broker_reconciliation_position_mismatch`, ERROR
+when the account's finding set changes, INFO while it repeats unchanged - the
+report carries the set itself) and mark the report `ok: false` /
+`mismatches: true`, but they deliberately do **not** feed
+`consecutive_mismatches` or the entry halt: only the net-per-symbol floor
+keeps that blast radius. Netted accounts, Alpaca and
 accounts whose type cannot be proven reconcile per-symbol only.
 
 A skipped per-position pass is never silent: a proven-hedging account whose
@@ -837,7 +839,9 @@ order lists of that symbol, each bounded by its own broker timeout and the
 phase's 60s deadline. Lots the budget cannot reach are reported as
 `position_attribution_unreadable` - named by symbol and signal id - rather
 than silently passing, and the report returns to clean once the legacy lots
-close. The order is deterministic (symbol, deployment, signal id), so the
+close. The pass's INFO line records how many claims were answered by a
+persisted `broker_position_id` versus by the opener resolver, so a green book
+that is not opener-proven stays visible. The order is deterministic (symbol, deployment, signal id), so the
 same earliest lots are re-tried every pass and the tail lots beyond the cap
 stay unverified - and loudly reported as such - until the book shrinks.
 

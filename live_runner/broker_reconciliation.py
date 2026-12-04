@@ -967,6 +967,9 @@ class BrokerReconciliationManager:
         # non-empty set means a worker thread is still alive: the next pass
         # for that account is unreadable instead of stacking more threads.
         self._pending_reads: dict[str, set[asyncio.Task[Any]]] = {}
+        # The per-account position-finding signature last alerted on: the
+        # report-only pass alerts on CHANGE, not on every pass.
+        self._position_finding_signatures: dict[str, str] = {}
         # The report-only per-position phase's in-flight reads, kept apart from
         # ``_pending_reads`` on purpose: a hung order-list read there must not
         # make the NET pass unreadable and count a streak that halts entries
@@ -1313,6 +1316,8 @@ class BrokerReconciliationManager:
         loop = asyncio.get_running_loop()
         resolver_deadline = loop.time() + POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS
         resolver_lookups = 0
+        claims_via_persisted = 0
+        claims_via_resolver = 0
         ordered_lots = sorted(
             lots,
             key=lambda lot: (
@@ -1372,6 +1377,7 @@ class BrokerReconciliationManager:
                                 f"{POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS:g}s "
                                 "per pass; this lot stays unverified"
                             ),
+                            reason="resolver_budget_exhausted",
                         )
                     )
                     continue
@@ -1453,8 +1459,16 @@ class BrokerReconciliationManager:
                 )
                 continue
             claims.setdefault(position_id, []).append(
-                {"deployment_id": deployment_id, "signal_id": signal_id}
+                {
+                    "deployment_id": deployment_id,
+                    "signal_id": signal_id,
+                    "resolved_via": resolved_via,
+                }
             )
+            if resolved_via == RESOLVED_VIA_PERSISTED:
+                claims_via_persisted += 1
+            else:
+                claims_via_resolver += 1
             broker_qty = self._position_row_qty(position_row)
             expected_qty: float | None = None
             if lot_qty is not None:
@@ -1575,6 +1589,8 @@ class BrokerReconciliationManager:
                     "open_lots": len(ordered_lots),
                     "attribution_rows": len(attributions),
                     "resolver_lookups": resolver_lookups,
+                    "claims_via_persisted_id": claims_via_persisted,
+                    "claims_via_opener_resolver": claims_via_resolver,
                     "position_findings": len(findings),
                 }
             },
@@ -1680,24 +1696,26 @@ class BrokerReconciliationManager:
                         )
                     ]
 
-        # ONE expression feeds the entire halt state machine. The streak is
-        # the only drift-derived state the halt and its release both read
-        # (``should_halt`` is ``streak >= threshold``, release is ``streak ==
-        # 0``), so the advertised "feed per-position findings into the streak"
-        # policy change has exactly ONE line to edit - THIS one - and an edit
-        # that reached only ``should_halt`` instead (halt without release)
-        # would flap halt/resume every pass on a net-clean book and then
-        # refuse entries on a release that never comes, while an edit that
-        # reached only the release would release a halt nobody set. Position
+        # ``net_drift`` is the ONE drift-derived value the whole halt state
+        # machine reads: the streak counts it, ``should_halt`` carries the
+        # term itself and the release is its negation. That placement is
+        # deliberate in both directions. Editing ONLY the halt predicate (or
+        # only the release) could flap halt/resume every pass and then refuse
+        # entries with a release that never comes, so a change of the drift
+        # source edits this line and moves halt and release together; and the
+        # term in ``should_halt`` keeps a threshold of 0 from halting a clean
+        # book with a release branch that can never be reached. Position
         # findings are report-only on purpose (#422 step 5): they never enter
-        # ``net_drift``. Whoever makes that policy change edits this line.
+        # ``net_drift``.
         net_drift = bool(findings)
         streak = self._streaks.get(account_id, 0) + 1 if net_drift else 0
         self._streaks[account_id] = streak
 
         halted: list[str] = []
         active = self._active_deployments(deployments)
-        should_halt = streak >= config.consecutive_mismatches and bool(active)
+        should_halt = (
+            net_drift and streak >= config.consecutive_mismatches and bool(active)
+        )
         if should_halt:
             for deployment in active:
                 deployment_id = str(deployment.id)
@@ -1748,7 +1766,7 @@ class BrokerReconciliationManager:
                             error=str(exc),
                         )
                     )
-        elif streak == 0:
+        elif not net_drift:
             # A clean pass releases a halt the reconciler itself set. The
             # helper only clears a marker it owns, so an operator's own flag
             # (or a halt on a deployment that left ACTIVE/PAUSED) is untouched.
@@ -1799,8 +1817,23 @@ class BrokerReconciliationManager:
         if position_findings:
             # Per-position drift on a hedged book (#422): reported like a
             # mismatch but deliberately outside the streak/halt path - the
-            # net-per-symbol floor alone decides entry halts.
-            logger.error(
+            # net-per-symbol floor alone decides entry halts. The ERROR alert
+            # fires when this account's position-finding SET changes; the
+            # report carries the set itself, so a pass whose findings are
+            # unchanged - the same unverified lots past the resolver budget,
+            # the same drift nobody has acted on - logs at INFO instead of
+            # re-firing every pass and training the operator to ignore the
+            # alert class. A finding set that appears again after a clean pass
+            # is a change, so it alerts again.
+            signature = json.dumps(
+                [finding.to_dict() for finding in position_findings],
+                sort_keys=True,
+                default=str,
+            )
+            changed = self._position_finding_signatures.get(account_id) != signature
+            self._position_finding_signatures[account_id] = signature
+            log = logger.error if changed else logger.info
+            log(
                 "Broker reconciliation found per-position mismatches",
                 extra={
                     "data": {
@@ -1809,14 +1842,17 @@ class BrokerReconciliationManager:
                         "findings": [
                             finding.to_dict() for finding in position_findings
                         ],
+                        "findings_changed": changed,
                     }
                 },
             )
-        elif streak == 0 and account_id in self._reports:
-            logger.info(
-                "Broker reconciliation recovered",
-                extra={"data": {"account_id": account_id}},
-            )
+        else:
+            self._position_finding_signatures.pop(account_id, None)
+            if streak == 0 and account_id in self._reports:
+                logger.info(
+                    "Broker reconciliation recovered",
+                    extra={"data": {"account_id": account_id}},
+                )
 
         report = AccountReconciliationReport(
             account_id=account_id,
@@ -1868,19 +1904,23 @@ class BrokerReconciliationManager:
         # Accounts no longer reconciled (deployments deleted, stopped, or moved)
         # must not keep a streak or a served report: a recreated deployment
         # would otherwise inherit the old account's mismatch count. The
-        # in-flight read set goes with them, or an account whose broker read
-        # hung before it left would hand a recreated deployment an unreadable
-        # first pass it did nothing to earn.
+        # in-flight read sets follow only once their reads have finished - a
+        # set holding a still-running read is the anti-stacking guard for that
+        # account's executor pool, and dropping it while a hung read is alive
+        # would let a recreated deployment stack another pass onto the same
+        # starved pool. An emptied set (reads finished, tasks discarded
+        # themselves) is popped on this same pass.
         for account_id in [a for a in self._streaks if a not in by_account]:
             self._streaks.pop(account_id, None)
         for account_id in [a for a in self._reports if a not in by_account]:
             self._reports.pop(account_id, None)
-        for account_id in [a for a in self._pending_reads if a not in by_account]:
-            self._pending_reads.pop(account_id, None)
-        for account_id in [
-            a for a in self._position_pending_reads if a not in by_account
-        ]:
-            self._position_pending_reads.pop(account_id, None)
+        for reads in (self._pending_reads, self._position_pending_reads):
+            for account_id in [
+                a
+                for a in reads
+                if a not in by_account and all(task.done() for task in reads[a])
+            ]:
+                reads.pop(account_id, None)
         self.write_report()
         return reports
 
