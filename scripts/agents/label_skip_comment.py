@@ -4,8 +4,10 @@ mutation-testing and pre-mortem workflows read it from.
 
 A PR carrying the `strategy-integration` label skips those two stages: the
 agent jobs never run, so the post job writes this body instead of a verdict.
-A skip is not a pass - the body says so, because `platform-pr-verify` counts
-only the SonarCloud and `code-review` findings on these PRs. The code-review
+The skipped stage gives no verdict - the body says so and states the rule
+``VERIFY_RULE`` that the `platform-pr-verify` skill carries word for word:
+on these PRs `pr-verify-pass` counts only the SonarCloud and `code-review`
+findings. The code-review
 workflow has no skip path and never calls this script.
 
 Environment: ``BASE_SHA``, ``HEAD_SHA`` (8-char prefixes are used) and
@@ -38,6 +40,14 @@ _STAGES = {
 }
 
 
+# The one sentence the skip comment shares with the platform-pr-verify skill,
+# so the two cannot drift apart (#563; pinned by the skip-comment tests).
+VERIFY_RULE = (
+    "On these PRs `pr-verify-pass` counts only the SonarCloud and "
+    "`code-review` findings"
+)
+
+
 def build_body(stage: str, env: dict[str, str]) -> str:
     """The comment body for ``stage`` on the label-skip path."""
     try:
@@ -51,9 +61,8 @@ def build_body(stage: str, env: dict[str, str]) -> str:
     return (
         f"{spec['title']}\n\n"
         f"**Summary:** Skipped: strategy-integration - this PR carries the "
-        f"`{_LABEL}` label, so {spec['noun']} does not run on it. A skip is "
-        f"not a pass: `platform-pr-verify` counts only the SonarCloud and "
-        f"`code-review` findings on these PRs.\n\n"
+        f"`{_LABEL}` label, so {spec['noun']} does not run on it and gives "
+        f"no verdict. {VERIFY_RULE}.\n\n"
         f"_Not analysed: base `{base_sha[:8]}` ... head `{head_sha[:8]}`._\n"
         f"{spec['footer'] % skill_name}"
     )

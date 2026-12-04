@@ -1927,7 +1927,7 @@ def test_the_strategy_integration_label_skips_mutation_and_premortem_only() -> N
     """Issue #478: a PR carrying the `strategy-integration` label skips the
     mutation-testing and pre-mortem stages - the agent jobs and the quota probe
     never run, and the post job writes a "skipped: strategy-integration" comment
-    (plus a pending status for the pre-mortem, because a skip is not a pass).
+    (plus a pending status for the pre-mortem, because a skipped stage gives no verdict).
     The code-review workflow keeps running untouched. `labeled`/`unlabeled`
     are subscribed so adding the label skips and removing it re-runs, while a
     label event for any other label is filtered out in resolve - and gets a
@@ -1997,6 +1997,11 @@ def test_the_strategy_integration_label_skips_mutation_and_premortem_only() -> N
         assert '. == "strategy-integration"' in body, (
             f"{name}: si_label filter does not compare label names exactly"
         )
+        # Pin the whole filter: a widened one (a second, aliased label name)
+        # would still satisfy the substring checks above (#563).
+        assert re.findall(r"si_label=\$\(jq -r '([^']+)'", body) == [
+            'any(.labels[]?.name; . == "strategy-integration")'
+        ], f"{name}: si_label filter is not exactly the single-label match"
         # The probe and the agent job are gated on the label; the post job runs
         # for the skip so it can say why nothing ran.
         agent_name, _agent = _agent_job(data)
@@ -2059,12 +2064,15 @@ def test_the_strategy_integration_label_skips_mutation_and_premortem_only() -> N
     assert "unlabeled" not in review_types, (
         "code-review subscribes to label events; it must keep running"
     )
-    # The pre-mortem's pending status for the skip says a skip is not a pass.
+    # The pre-mortem's pending status for the skip says there is no verdict,
     premortem = _load(PREMORTEM)
     report = _find_step(premortem["jobs"]["post"], r"^Report label skip$")
     assert "state=pending" in _run(report)
     assert "si_label" in str(report.get("if", ""))
-    assert "skip is not a pass" in _run(report)
+    # like the skip comment and the verify skill - not "a skip is not a pass",
+    # which reads as if pr-verify-pass could never be given (#563).
+    assert "no verdict" in _run(report)
+    assert "not a pass" not in _run(report).lower()
     # A `strategy-integration` label event shares the current-head bucket (the
     # stage it would run is skipped anyway, so an in-flight analysis is
     # superseded); any other label event gets a bucket of its own so it cannot
@@ -2104,7 +2112,12 @@ def test_the_strategy_integration_label_skips_mutation_and_premortem_only() -> N
         )
 
 
-needs_jq = pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")
+# Locally jq may be missing; in CI (GitHub Actions ships jq) a missing jq must
+# fail the test rather than skip the only executed pin of the filter (#563).
+needs_jq = pytest.mark.skipif(
+    shutil.which("jq") is None and not os.environ.get("GITHUB_ACTIONS"),
+    reason="needs jq",
+)
 
 
 @needs_jq
