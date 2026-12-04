@@ -549,6 +549,14 @@ BROKER_VOLUME_REFUSALS_KEY = "broker_volume_refusals"
 #: ``len(symbols) > 1``) — consumers must ``.get()`` it.
 BROKER_VOLUME_DROPPED_KEY = "broker_volume_dropped"
 
+#: ``TradeEngine`` publishes the loss-breaker episode count and the number
+#: of entry signals the ``rules.loss_breaker`` breaker refused (#431) on
+#: ``result.stats``; ``NativeAdapter`` sums both across symbols like the
+#: broker-volume counters. Present only when a ``loss_breaker`` rule is
+#: configured, so rule-free runs keep byte-identical stats.
+LOSS_BREAKER_TRIPS_KEY = "loss_breaker_trips"
+LOSS_BREAKER_REFUSED_ENTRIES_KEY = "loss_breaker_refused_entries"
+
 
 # ─── Stats key set (F5) ─────────────────────────────────────────────────────
 

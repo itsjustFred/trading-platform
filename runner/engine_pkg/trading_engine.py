@@ -65,6 +65,15 @@ from runner.engines.rules import (
 )
 from runner.fees import resolve_fee_model
 from runner.slippage import EXTERNAL_SPREAD_PARAMS, resolve_slippage_model
+from shared.loss_breaker import (
+    LossBreakerLimits,
+    LossBreakerSeries,
+    loss_breaker_baseline_usable,
+    loss_breaker_breached_kinds,
+    observe_loss_breaker_series,
+    strict_bool,
+    strict_fraction,
+)
 from shared.lot_grid import floor_qty_to_step
 from shared.models import (
     BacktestResult,
@@ -444,6 +453,76 @@ class TradeEngine:
         # it onto ``order.applied_volume_grid`` so the fill-time quantity —
         # not a later sizing call — decides the stamped grid.
         self._last_volume_grid: BrokerVolumeGrid | None = None
+        # #431: the ``loss_breaker`` rule keeps the same equity-series state
+        # machine live runs (``shared.loss_breaker``), observed once per bar
+        # at the close on the reporting (mark-to-market) equity. ``None``
+        # limits (no rule configured) leave every path byte-identical to
+        # before the rule existed. A configured rule observes the series
+        # even with ``enabled=False`` — live always observes its account
+        # scope — but only evaluates, gates entries and flattens when
+        # enabled. Counters publish on ``result.stats`` only when the rule
+        # is configured.
+        self._loss_breaker_limits: LossBreakerLimits | None = None
+        self._loss_breaker_flatten = False
+        resolved_loss_breaker = self._resolve_loss_breaker_rule()
+        if resolved_loss_breaker is not None:
+            self._loss_breaker_limits, self._loss_breaker_flatten = (
+                resolved_loss_breaker
+            )
+        self._loss_breaker_series: LossBreakerSeries | None = None
+        self._loss_breaker_trips = 0
+        self._loss_breaker_refused_entries = 0
+        # Set when the most recent equity observation was unusable
+        # (non-finite or <= 0): live's entry gate fails closed on an
+        # unreadable equity read; a later usable observation clears it,
+        # exactly like a later broker balance poll would.
+        self._loss_breaker_equity_unusable = False
+
+    def _resolve_loss_breaker_rule(
+        self,
+    ) -> tuple[LossBreakerLimits, bool] | None:
+        """Resolve ``rules.loss_breaker`` into shared limits + flatten flag.
+
+        The pydantic ``LossBreakerRule`` already bounds the fractions to
+        (0, 1]; the values are re-parsed through ``shared.loss_breaker``'s
+        strict parsers so a config that bypassed validation fails the same
+        way live's env/config path does. ``None`` (no rule configured)
+        leaves every path untouched; ``enabled=False`` still resolves —
+        the series is observed but never evaluated.
+        """
+        rules = getattr(self.config, "rules", None)
+        rule = getattr(rules, "loss_breaker", None)
+        if rule is None:
+            return None
+        limits = LossBreakerLimits(
+            enabled=strict_bool(
+                getattr(rule, "enabled", True),
+                field_name="rules.loss_breaker.enabled",
+            ),
+            daily_loss_fraction=strict_fraction(
+                getattr(rule, "daily_loss_fraction", 0.05),
+                field_name="rules.loss_breaker.daily_loss_fraction",
+            ),
+            max_drawdown_fraction=strict_fraction(
+                getattr(rule, "max_drawdown_fraction", 0.20),
+                field_name="rules.loss_breaker.max_drawdown_fraction",
+            ),
+        )
+        flatten = strict_bool(
+            getattr(rule, "flatten_on_trip", False),
+            field_name="rules.loss_breaker.flatten_on_trip",
+        )
+        logger.info(
+            "rules.loss_breaker resolved for %s: enabled=%s "
+            "daily_loss_fraction=%s max_drawdown_fraction=%s "
+            "flatten_on_trip=%s",
+            self.symbol,
+            limits.enabled,
+            limits.daily_loss_fraction,
+            limits.max_drawdown_fraction,
+            flatten,
+        )
+        return limits, flatten
 
     def _emit_progress(self, percent: float, message: str) -> None:
         if self._progress_callback is None:
@@ -2066,6 +2145,15 @@ class TradeEngine:
         return False
 
     def _create_order(self, row: pd.Series, i: int, direction: str) -> None:
+        if self._loss_breaker_refuses_entry():
+            self._loss_breaker_refused_entries += 1
+            logger.info(
+                "Loss breaker refuses %s %s entry at %s (rules.loss_breaker)",
+                self.symbol,
+                direction,
+                self._to_iso(row["timestamp"]),
+            )
+            return
         entry_price = float(row["close"])
         order_type, pending_level, expires_index, expires_time = (
             self._entry_order_spec(row, i)
@@ -4045,6 +4133,126 @@ class TradeEngine:
         self.equity_curve.append(
             EquityPoint(time=self._to_iso(row["timestamp"]), equity=round(float(self.equity), 2))
         )
+        self._observe_loss_breaker(row, i)
+
+    def _loss_breaker_refuses_entry(self) -> bool:
+        """Whether ``rules.loss_breaker`` refuses a NEW entry right now.
+
+        Live's entry gate observes the freshest equity then evaluates; the
+        backtest evaluates the series observed through the previous bar's
+        close — the entry bar's own equity is not yet observed when its
+        signal is processed (the documented bar-granularity approximation).
+        A latched kind refuses even after equity recovered: the daily
+        latch holds until the UTC rollover observation, the drawdown latch
+        for the rest of the run. An unusable equity or baseline fails
+        closed, exactly like live's ``state_unreadable``.
+        """
+        limits = self._loss_breaker_limits
+        if limits is None or not limits.enabled:
+            return False
+        equity = float(self.equity)
+        if not math.isfinite(equity) or equity <= 0:
+            return True
+        if self._loss_breaker_equity_unusable:
+            return True
+        state = self._loss_breaker_series
+        if state is None:
+            # No observation yet — live's first-ever observation only seeds
+            # the baseline and cannot breach.
+            return False
+        if not loss_breaker_baseline_usable(state):
+            return True
+        return bool(loss_breaker_breached_kinds(state, limits))
+
+    def _observe_loss_breaker(self, row: pd.Series, i: int) -> None:
+        """Advance the ``rules.loss_breaker`` series on this bar's close.
+
+        Live observes the breaker on every balance poll and latches inside
+        the entry gate's evaluation; the backtest observes once per bar on
+        the same mark-to-market equity the curve reports. Evaluation runs
+        here — not only at entry gates — so a breach latches and counts
+        even when no entry signal follows, the poll-side behaviour live
+        has. ``enabled=False`` still observes (live always observes its
+        account scope) but never evaluates.
+        """
+        limits = self._loss_breaker_limits
+        if limits is None:
+            return
+        equity = float(self.equity)
+        if not math.isfinite(equity) or equity <= 0:
+            # Live skips the observation on unusable equity; the entry
+            # gate still fails closed on the fresh read.
+            self._loss_breaker_equity_unusable = True
+            return
+        self._loss_breaker_equity_unusable = False
+        self._loss_breaker_series = observe_loss_breaker_series(
+            self._loss_breaker_series,
+            equity,
+            pd.Timestamp(row["timestamp"]).to_pydatetime(),
+        )
+        if not limits.enabled:
+            return
+        state = self._loss_breaker_series
+        if not loss_breaker_baseline_usable(state):
+            return
+        breached = loss_breaker_breached_kinds(state, limits)
+        newly_latched = [
+            kind
+            for kind in breached
+            if not (
+                state.daily_breached
+                if kind == "daily"
+                else state.drawdown_breached
+            )
+        ]
+        if not newly_latched:
+            return
+        for kind in newly_latched:
+            if kind == "daily":
+                state.daily_breached = True
+            else:
+                state.drawdown_breached = True
+        self._loss_breaker_trips += len(newly_latched)
+        logger.error(
+            "Loss circuit breaker tripped: %s scope backtest:%s - new "
+            "entries are blocked, exits stay allowed",
+            "+".join(newly_latched),
+            self.symbol,
+        )
+        if self._loss_breaker_flatten:
+            self._flatten_for_loss_breaker(row, i)
+
+    def _flatten_for_loss_breaker(self, row: pd.Series, i: int) -> None:
+        """Prop-firm flatten: close every position, drop every entry order.
+
+        ``flatten_on_trip`` is the documented extension live does not
+        have. Positions close at this bar's close with reason
+        ``loss_breaker``; pending entry orders of EVERY type are dropped —
+        a flatten that leaves a working order would re-open the exposure
+        it just removed. Resting entries count under the pending-entry
+        stats; MARKET orders created this bar have no fill yet and are
+        dropped with a log line, like the end-of-data path.
+        """
+        if self.positions:
+            self._close_position(row, i, reason="loss_breaker")
+        if self.pending_orders:
+            self._pending_entry_stats["cancelled"] += sum(
+                1 for order in self.pending_orders if is_pending_entry(order)
+            )
+            dropped_market = sum(
+                1
+                for order in self.pending_orders
+                if order.order_type == OrderType.MARKET
+            )
+            if dropped_market:
+                logger.info(
+                    "Loss breaker flatten dropped %d unfilled MARKET "
+                    "entr%s on %s",
+                    dropped_market,
+                    "y" if dropped_market == 1 else "ies",
+                    self.symbol,
+                )
+            self.pending_orders.clear()
 
     def _normalize_strategy_output(
         self, output: Any, data: pd.DataFrame
@@ -4211,8 +4419,29 @@ class TradeEngine:
                 )
             if self._broker_volume_unit_ambiguous:
                 entry["unit_ambiguous"] = True
-            result.meta.data["rules"] = {
-                "broker_volume": {self.symbol: entry}
+            result.meta.data.setdefault("rules", {})["broker_volume"] = {
+                self.symbol: entry
+            }
+        # #431: loss-breaker trips and refused entries, published only when
+        # the rule is configured — same byte-identical-defaults contract as
+        # ``broker_volume``. The resolved limits and the flatten flag belong
+        # to the result: two ruled runs are comparable from
+        # ``meta.data["rules"]`` alone.
+        if self._loss_breaker_limits is not None:
+            limits = self._loss_breaker_limits
+            result.stats[contract.LOSS_BREAKER_TRIPS_KEY] = (
+                self._loss_breaker_trips
+            )
+            result.stats[contract.LOSS_BREAKER_REFUSED_ENTRIES_KEY] = (
+                self._loss_breaker_refused_entries
+            )
+            result.meta.data.setdefault("rules", {})["loss_breaker"] = {
+                self.symbol: {
+                    "enabled": limits.enabled,
+                    "daily_loss_fraction": limits.daily_loss_fraction,
+                    "max_drawdown_fraction": limits.max_drawdown_fraction,
+                    "flatten_on_trip": self._loss_breaker_flatten,
+                }
             }
         return result
 

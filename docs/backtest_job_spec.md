@@ -113,9 +113,14 @@ rules:
     mode: refuse            # refuse | round_up
     min_volume: 0.01        # optional override (default: instrument spec)
     volume_step: 0.01       # optional override (default: instrument spec)
+  loss_breaker:
+    enabled: true           # default true; false observes but never refuses
+    daily_loss_fraction: 0.05    # live default
+    max_drawdown_fraction: 0.20  # live default
+    flatten_on_trip: false       # prop-firm extension, no live equivalent
 ```
 
-`broker_volume` is the only rule today. It governs how the engine treats
+`broker_volume` governs how the engine treats
 a risk-sized volume against the broker's volume grid:
 
 - `refuse` is **live parity**: the sized volume is floored onto the
@@ -214,9 +219,58 @@ are NOT in `broker_volume_refusals`, which only counts sizing-time
 refusals; `round_up` lifts a sub-minimum re-scaled volume to the minimum
 like the sizing path's pre-cap raise.
 
+`loss_breaker` replays the live loss breaker
+(`live_runner/loss_breaker.py`, state machine in
+`shared/loss_breaker.py`) inside the run. The engine observes its
+mark-to-market equity — the same equity the equity curve reports — once
+per bar at the close, and applies live's two breakers:
+
+- `daily_loss_fraction` (default `0.05`): equity down this fraction of
+  the start-of-day equity. "Start of day" is the last equity observed
+  before the UTC day boundary; the first observation of the new day
+  re-bases to it and clears the daily latch.
+- `max_drawdown_fraction` (default `0.20`): equity down this fraction
+  from the peak equity ever observed. The latch never resets inside a
+  run — live clears it only via the operator `reset-drawdown` command,
+  which a backtest has no equivalent of.
+
+A breach refuses NEW entries only — exits are never blocked and resting
+orders already submitted still fill, the same PAUSED semantics live has.
+Breach latches, refusals and the resolved limits are reported as
+`loss_breaker_trips` / `loss_breaker_refused_entries` in
+`stats.json` / `result.stats` (`runner/engines/contract.py` keys, summed
+across symbols by the native adapter) and
+`result.meta.data["rules"]["loss_breaker"][symbol]`, published only when
+the rule is configured — including `enabled: false`, which observes the
+equity series but never refuses (live always observes its account scope
+even when the breaker is disabled).
+
+Documented approximations vs live:
+
+- **Bar granularity.** Live's entry gate observes the freshest broker
+  equity; the backtest evaluates the series through the previous bar's
+  close — the entry bar's own equity is not yet observed when its signal
+  is processed. A trip is therefore detected at the observing bar's
+  close, one decision point coarser than live's per-poll cadence.
+- **Scope.** Live gates per account AND per deployment; the backtest has
+  one equity series per symbol-engine, so a multi-symbol run applies the
+  breaker per symbol (the adapter sums the counters) rather than on
+  shared portfolio equity.
+- **Unusable equity.** Live skips the observation on non-positive or
+  non-finite equity and the entry gate fails closed; the backtest does
+  the same per bar — entries are refused while the latest observation
+  was unusable, and a later usable bar clears it.
+
+`flatten_on_trip` (default `false`) is the prop-firm extension live does
+not have: on a NEW breach latch every open position is closed at that
+bar's close (`exit_reason="loss_breaker"`) and every working entry order
+— resting or same-bar MARKET — is dropped. `false` keeps live semantics
+exactly: entries blocked, everything else untouched.
+
 **Default is unchanged**: with no `rules` section the engine behaves
 exactly as before this field existed — no grid floor, no minimum raise
-beyond the strategy's `min_lot`, no refusals.
+beyond the strategy's `min_lot`, no refusals, and no loss-breaker
+observation at all (results stay byte-identical, stats keys included).
 
 ## Expansion: spec → single jobs
 

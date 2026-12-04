@@ -141,10 +141,12 @@ def _load_intrabar_data(
 class NativeAdapter(EngineAdapter):
     #: #431: ``TradeEngine`` resolves and enforces ``config.rules``.
     supports_rules: bool = True
-    #: The only ``BacktestRuleSet`` field implemented today; a configured
-    #: sibling rule fails in ``build_backtest_config`` until an engine
-    #: actually applies it.
-    supported_rule_names: frozenset[str] = frozenset({"broker_volume"})
+    #: The ``BacktestRuleSet`` fields ``TradeEngine`` implements; a
+    #: configured sibling rule fails in ``build_backtest_config`` until an
+    #: engine actually applies it.
+    supported_rule_names: frozenset[str] = frozenset(
+        {"broker_volume", "loss_breaker"}
+    )
 
     @property
     def name(self) -> str:
@@ -206,9 +208,12 @@ class NativeAdapter(EngineAdapter):
             contract.PENDING_ENTRY_STAT_KEYS, 0
         )
         pending_entry_fill_bar_fallback = 0
-        # #431: broker_volume refusals, summed across symbols like the
-        # pending-entry counters so multi-symbol runs report the total.
+        # #431: broker_volume refusals and loss_breaker counters, summed
+        # across symbols like the pending-entry counters so multi-symbol
+        # runs report the totals.
         broker_volume_refusals = 0
+        loss_breaker_trips = 0
+        loss_breaker_refused_entries = 0
         # The engine publishes a rule's counter/provenance only under a
         # configured rule — remember which rules are configured so a
         # symbol whose result lacks them fails loudly below instead of
@@ -330,6 +335,17 @@ class NativeAdapter(EngineAdapter):
                     f"{contract.BROKER_VOLUME_REFUSALS_KEY} — refusing to "
                     "report an all-skip run as rule-clean"
                 )
+            if "loss_breaker" in configured_rule_names:
+                for key in (
+                    contract.LOSS_BREAKER_TRIPS_KEY,
+                    contract.LOSS_BREAKER_REFUSED_ENTRIES_KEY,
+                ):
+                    if key not in symbol_stats:
+                        raise RuntimeError(
+                            f"rules.loss_breaker is configured but "
+                            f"{symbol}'s engine result lacks {key} — "
+                            "refusing to report a ruled run as rule-clean"
+                        )
             symbol_pending = (
                 symbol_stats.get(contract.PENDING_ENTRY_ORDERS_KEY) or {}
             )
@@ -381,6 +397,21 @@ class NativeAdapter(EngineAdapter):
                     "sum a corrupted refusal count as zero"
                 )
             broker_volume_refusals += raw_refusals
+            for key, accumulator in (
+                (contract.LOSS_BREAKER_TRIPS_KEY, "trips"),
+                (contract.LOSS_BREAKER_REFUSED_ENTRIES_KEY, "refused"),
+            ):
+                raw = symbol_stats.get(key, 0)
+                if not isinstance(raw, int):
+                    raise RuntimeError(
+                        f"{symbol}'s {key} stat is {raw!r}, not an int — "
+                        "refusing to sum a corrupted loss-breaker count "
+                        "as zero"
+                    )
+                if accumulator == "trips":
+                    loss_breaker_trips += raw
+                else:
+                    loss_breaker_refused_entries += raw
 
             all_trades.extend(symbol_result.trades)
             # Normalize exactly as the vectorbt adapter does. The native engine
@@ -515,4 +546,11 @@ class NativeAdapter(EngineAdapter):
                 result.stats[contract.BROKER_VOLUME_DROPPED_KEY] = int(
                     shared_summary.get("broker_volume_dropped", 0)
                 )
+        # Same publish-only-when-configured contract: multi-symbol runs
+        # report the summed trips/refusals across every symbol's engine.
+        if "loss_breaker" in configured_rule_names:
+            result.stats[contract.LOSS_BREAKER_TRIPS_KEY] = loss_breaker_trips
+            result.stats[contract.LOSS_BREAKER_REFUSED_ENTRIES_KEY] = (
+                loss_breaker_refused_entries
+            )
         return result
