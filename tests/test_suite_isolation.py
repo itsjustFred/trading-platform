@@ -16,6 +16,7 @@ from __future__ import annotations
 import ast
 import importlib
 import io
+import json
 import os
 import socket
 import subprocess
@@ -735,6 +736,80 @@ def test_a_sandboxed_child_guards_the_real_data_dir_not_its_own_sandbox(
         Path(entry) for entry in completed.stdout.strip().splitlines()[-1].split(os.pathsep)
     )
     assert child_roots == suite_conftest._REAL_DATA_DIRS
+
+
+def _child_real_data_dir_roots(env: dict[str, str]) -> frozenset[Path]:
+    """The ``_REAL_DATA_DIRS`` a sandboxed child ends up guarding, as root paths."""
+    probe = (
+        "import json\n"
+        "import tp_test_conftest as conftest\n"
+        "print(json.dumps(sorted(str(p) for p in conftest._REAL_DATA_DIRS)))\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(_PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    return frozenset(
+        Path(entry) for entry in json.loads(completed.stdout.strip().splitlines()[-1])
+    )
+
+
+def test_a_sandboxed_child_unions_handed_real_data_dirs_with_its_own(
+    tmp_path: Path,
+) -> None:
+    """#563: a test may edit the environment after ``sandboxed_env()`` returns,
+    and a narrowed ``TP_TEST_REAL_DATA_DIRS`` must not be able to drop roots
+    from the child's guard - the child unions the handed set with the roots it
+    resolves itself."""
+    decoy = tmp_path / "handed-only-root"
+    env = sandboxed_env()
+    env[suite_conftest.REAL_DATA_DIRS_ENV_VAR] = json.dumps([str(decoy)])
+    child_roots = _child_real_data_dir_roots(env)
+    assert decoy in child_roots
+    # The child's own resolution always covers the repo data dir; a replaced
+    # (rather than unioned) handoff would have dropped it.
+    assert suite_conftest.REPO_DATA_DIR in child_roots
+
+
+def test_a_real_data_dir_root_containing_a_colon_survives_the_handoff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#563: the handoff is a list, and a root may itself contain the list
+    separator - an ``os.pathsep``-joined value splits ``data:with:colons`` into
+    fragments and the guard loses the root. The encoding must survive any path."""
+    colon_root = tmp_path / "data:with:colons"
+    monkeypatch.setattr(
+        suite_conftest,
+        "_REAL_DATA_DIRS",
+        frozenset({colon_root, suite_conftest.REPO_DATA_DIR}),
+    )
+    child_roots = _child_real_data_dir_roots(sandboxed_env())
+    assert colon_root in child_roots
+
+
+def test_expand_user_expands_a_leading_tilde_via_pwd_not_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#559/#563: ``~`` resolves against the account's real home (``pwd``),
+    never the environment's ``HOME`` - the sandbox points HOME inside the
+    session, and expanding against it would guard the sandbox instead of the
+    host's real store."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    try:
+        import pwd
+
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except (ImportError, KeyError, OSError, AttributeError):
+        pytest.skip("pwd is unavailable on this platform")
+    assert suite_conftest._expand_user("~/data") == Path(home) / "data"
+    assert suite_conftest._expand_user("~") == Path(home)
+    assert suite_conftest._expand_user(str(tmp_path / "plain")) == tmp_path / "plain"
 
 
 # --- the integration suite must not discover over HTTP while importing ------------------------ #
