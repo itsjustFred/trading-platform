@@ -939,6 +939,10 @@ def run_job(
         raise JobSpecError("; ".join(errors))
 
     result = engine.run(config, str(strategy_path))
+    # Snapshot the engine's own stats BEFORE the canonical merge below —
+    # grid/matrix cell runners consume ``engine_stats`` so routed cells
+    # report exactly what the legacy direct ``engine.run`` path returned.
+    # Never rebind this to ``result.stats`` after ``merge_canonical_stats``.
     engine_stats = dict(result.stats or {})
     _annotate_result(
         result, job, config, data_root, engine.name, strategy_path,
