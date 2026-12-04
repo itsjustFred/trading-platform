@@ -796,6 +796,17 @@ def scenario_scoped_stop_soak(root: Path) -> dict[str, Any]:
     position id, cancel ONLY A's order, leave B and the manual position
     untouched - and the manual position blocks the stamp.
     """
+    return _scoped_stop_soak(root, manual=True)
+
+
+def scenario_scoped_stop_soak_clean(root: Path) -> dict[str, Any]:
+    """The positive twin of ``scoped_stop_soak``: same book minus the manual
+    position, so every open position attributes cleanly - A's own position
+    closes, A's LIMIT cancels, B is untouched, and A is stamped."""
+    return _scoped_stop_soak(root, manual=False)
+
+
+def _scoped_stop_soak(root: Path, *, manual: bool) -> dict[str, Any]:
     import time as time_mod
     from uuid import uuid4
 
@@ -863,13 +874,19 @@ def scenario_scoped_stop_soak(root: Path) -> dict[str, Any]:
                 "volume": 60_000,
                 "entry_price": 1.1,
             },
-            {
-                "symbol": SYMBOL,
-                "position_id": POS_MANUAL,
-                "side": 1,
-                "volume": 70_000,
-                "entry_price": 1.1,
-            },
+            *(
+                [
+                    {
+                        "symbol": SYMBOL,
+                        "position_id": POS_MANUAL,
+                        "side": 1,
+                        "volume": 70_000,
+                        "entry_price": 1.1,
+                    }
+                ]
+                if manual
+                else []
+            ),
         ],
     )
     broker.now_ms = now_ms
@@ -1039,6 +1056,7 @@ _SCENARIOS = {
     "unattributable_close_flagged": scenario_unattributable_close_flagged,
     "empty_page": scenario_empty_page,
     "scoped_stop_soak": scenario_scoped_stop_soak,
+    "scoped_stop_soak_clean": scenario_scoped_stop_soak_clean,
 }
 
 

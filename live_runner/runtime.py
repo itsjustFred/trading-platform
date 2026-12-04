@@ -82,9 +82,10 @@ class DaemonRuntime:
         # every tick - repointing the deployment at a second unproven account
         # still earns that account its own first alert.
         self.shared_account_stop_refusals: set[tuple[str, str]] = set()
-        # (deployment_id, kind) -> consecutive passes the scoped shared-account
-        # STOPPED sweep stayed blocked on ``kind`` (cancel incomplete,
-        # positions unresolved, ...). The sweep retries every tick for as long
+        # (deployment_id, kind) -> passes the scoped shared-account STOPPED
+        # sweep stayed blocked on ``kind`` (cancel incomplete, positions
+        # unresolved, ...), cumulative within the STOPPED episode - a clean
+        # pass never resets it. The sweep retries every tick for as long
         # as the deployment is unstamped - possibly forever - so the per-pass
         # ERRORs escalate instead of repeating: WARNING while the count is
         # below the threshold, then exactly one ERROR per episode per kind.

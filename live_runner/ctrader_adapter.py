@@ -2952,7 +2952,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     continue
                 openers = await self._position_opener_identities(orders)
             except Exception as exc:  # except-kind: money-decision
-                logger.error(
+                # WARNING, not ERROR: this fires once per position per pass
+                # while the broker read stays broken, and the daemon-level
+                # ``stopped_scoped_unresolved`` escalation already owns the
+                # once-per-episode ERROR for the blocked stamp.
+                logger.warning(
                     "cTrader could not attribute position %s for the scoped "
                     "STOPPED sweep: %r",
                     position_id,

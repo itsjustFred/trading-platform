@@ -417,7 +417,13 @@ class CTraderBrokerCloseScan:
         a restart where the in-memory maps are empty, an order id the database
         can resolve. A ``clientOrderId`` only counts when it names a signal on
         THIS account: it is a bare UUID, and booking a close against another
-        account's deployment would corrupt that ledger.
+        account's deployment would corrupt that ledger. A NON-empty
+        ``clientOrderId`` that fails to resolve - unparseable, or naming a
+        signal on another account - never falls back to the broker-order-id
+        lookup: the order-side cancel rule treats a foreign ``clientOrderId``
+        as proof the order is not ours, and the position side must agree -
+        otherwise a repointed account could re-attribute a sibling's opener
+        through its broker order id.
         """
         client_order_id = str(getattr(order, "clientOrderId", "") or "").strip()
         candidate = ""
@@ -434,7 +440,7 @@ class CTraderBrokerCloseScan:
                     self.account_config_id
                 ):
                     candidate = ""
-        if not candidate:
+        if not client_order_id:
             order_id = self._positive_int(getattr(order, "orderId", 0))
             if order_id is not None:
                 resolved = self._order_id_to_signal_id.get(order_id)

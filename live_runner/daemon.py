@@ -4866,9 +4866,8 @@ async def _enforce_one_stopped_deployment_scoped(
         else None
     )
     # blocks_stamp is field-driven on OwnedPositionsResolution so a future
-    # non-owned bucket cannot be silently ignored; the getattr fallback keeps
-    # a duck-typed resolution honest about what it actually reported.
-    if getattr(resolution, "blocks_stamp", bool(resolution.unresolved)):
+    # non-owned bucket cannot be silently ignored.
+    if resolution.blocks_stamp:
         _log_scoped_stop_blocked(
             deployment,
             "stopped_scoped_unresolved",

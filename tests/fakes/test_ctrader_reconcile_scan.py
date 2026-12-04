@@ -361,3 +361,17 @@ def test_scoped_stop_soak_shared_hedged_account(tmp_path: Path) -> None:
     # The manual position blocks the stamp: nothing enforced, nothing ledgered.
     assert result["stamped"] == []
     assert result["ledger"] == []
+
+
+def test_scoped_stop_soak_clean_stamps_a(tmp_path: Path) -> None:
+    """The positive twin: same shared-hedged book minus the manual position,
+    so attribution is clean - A's position closes, A's LIMIT cancels, B's
+    position and LIMIT are untouched, and A is stamped enforced."""
+    result = _assert_ok(_single(tmp_path, "scoped_stop_soak_clean"))
+    assert result["close_ids"] == [500001]
+    assert result["cancel_ids"] == [910001]
+    # A's position flattened; only B's remains.
+    assert result["positions_after"] == [500002]
+    assert result["order_status"] == {"910001": 5, "920001": 1}
+    assert result["stamped"] == ["11111111-1111-1111-1111-111111111111"]
+    assert result["ledger"] == ["11111111-1111-1111-1111-111111111111"]
