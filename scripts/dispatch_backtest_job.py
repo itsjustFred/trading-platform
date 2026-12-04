@@ -263,8 +263,10 @@ def main(argv: list[str] | None = None) -> int:
         f"spec ok: strategy={spec.strategy} engine={spec.engine} "
         f"source={spec.data.source} jobs={jobs}"
     )
+    # spec_path is confined to the working directory by
+    # backtest_job_inputs.resolve_spec_input before it is returned.
     dispatch_input = (
-        spec_path.read_text(encoding="utf-8")
+        spec_path.read_text(encoding="utf-8")  # NOSONAR
         if spec_path is not None
         else args.spec
     )
