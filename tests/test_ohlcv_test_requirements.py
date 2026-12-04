@@ -36,6 +36,16 @@ EXPECTED_UNCOVERED = {
 }
 
 
+def test_published_does_not_resolve_symbol_aliases() -> None:
+    """``US500`` aliases the published ``SP500``, but ``fetch_ohlcv`` syncs
+    the declared spelling verbatim — resolving the alias here would emit a
+    pair the mirror does not serve under that name, so the module must stay
+    uncovered until it declares the canonical symbol."""
+    assert reqs._published("US500", "1h") is False
+    assert reqs._published("SP500", "1h") is True
+    assert reqs._published("XAUUSD", "30m") is False
+
+
 def test_requirements_unions_goldens_and_fetchable_modules() -> None:
     req = reqs.requirements(ROOT)
     # Golden pairs (EURUSD/1h, XAUUSD/1h) plus the four XAUUSD/1h gated

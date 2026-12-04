@@ -408,7 +408,10 @@ def regenerate(
             # A same-reason rerun on unchanged content is the same re-baseline:
             # keep its recorded counts. Recounting would compare the file
             # against its own already re-baselined self and erase how far the
-            # pin moved (e.g. 1 -> 3 would become 3 -> 3).
+            # pin moved (e.g. 1 -> 3 would become 3 -> 3). `trades_before` is
+            # therefore the count before the *first* re-baseline in a
+            # same-reason chain — after several re-baselines it can read
+            # "1 -> 3" while 3 is already the committed baseline.
             keep_counts = keep_date and all(
                 isinstance(previous.get(key), int)
                 and not isinstance(previous.get(key), bool)

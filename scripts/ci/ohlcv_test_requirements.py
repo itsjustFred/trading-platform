@@ -21,8 +21,12 @@ weekly pipeline publishes only ``data_tools.dukascopy.instruments``'
 ``uncovered`` instead of fetched: ``fetch_ohlcv`` would abort the job on a
 pair with no remote files, and the workflow excludes those modules from the
 strict pytest run with a notice naming them. If the mirror later publishes
-one of those symbols (or a scoped run adds the timeframe), the pair moves
-into the fetch list automatically on the next requirements resolve.
+one of those symbols — meaning the symbol is added to
+``data_tools.dukascopy.instruments.CANONICAL_SYMBOLS`` — or a scoped run
+adds the timeframe, the pair moves into the fetch list automatically on the
+next requirements resolve. Alias spellings (``US500`` for ``SP500``) are not
+resolved here: ``fetch_ohlcv`` syncs the declared spelling verbatim, so an
+alias pair would abort the fetch; the module must name the canonical symbol.
 
 Run from the repository root::
 
@@ -71,6 +75,13 @@ SLICE_PINS_PATH = "tests/strategies/ohlcv_slice_pins.json"
 #: weekly set: a pair outside it is reported uncovered rather than fetched
 #: on the chance the file happens to exist.
 _PUBLISHED_TOKENS = frozenset(convert.TIMEFRAMES)
+
+# The weekly mirror contract is a literal set, not "whatever TIMEFRAMES
+# happens to contain": a one-token edit there must fail here loudly instead
+# of silently reclassifying every module on that timeframe as fetchable.
+assert _PUBLISHED_TOKENS == frozenset(
+    {"M1", "M5", "M15", "H1", "H4", "D1", "W1"}
+), "weekly Dukascopy mirror token set changed; update this contract deliberately"
 
 
 _GATE_NAMES = frozenset({"TEST_SYMBOL", "TEST_TIMEFRAME"})
