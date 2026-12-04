@@ -77,6 +77,7 @@ ALLOWED_UPWARD_EDGES: frozenset[tuple[str, str]] = frozenset(
         ("shared.database", "live_runner.broker_reconciliation"),
         ("shared.database", "live_runner.exit_signals"),
         ("shared.database", "live_runner.loss_breaker"),
+        ("shared.database", "live_runner.pending_entries"),
         ("shared.database", "live_runner.pre_submit_caps"),
         ("shared.database", "live_runner.stockkit_routing"),
         ("shared.database", "risk.live"),
