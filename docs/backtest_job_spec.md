@@ -45,6 +45,7 @@ Optional execution fields (all default to the `runner.cli run` defaults):
 | `signal_exit_fill` | `next_open` (default on native) or `close` — the #153/#208 signal-exit fill convention; unset resolves to the engine's declared default via the shared builder |
 | `fees` | `"zero"` or `{rate, flat_per_trade}` — the #84 mandatory cost declaration |
 | `slippage`, `slippage_bps`, `slippage_default_bps` | the #130 fill-price model params |
+| `rules` | optional rule-set section — see "Rule sets" below (#431) |
 | `warmup_start` | optional ISO date before `range.from` that extends the loaded data window for indicator warmup; trading is still gated to `range.from`..`range.to` (same contract as `runner.cli --warmup-start`) |
 
 Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
@@ -93,6 +94,129 @@ Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
   cost model is laid over strategy `STRATEGY_META.parameters` defaults, so
   a strategy parameter can never silently override the spec's cost
   declaration (spec wins).
+
+## Rule sets (`rules`)
+
+`rules` is an optional mapping on the spec — and on `EngineRunRequest` /
+`BacktestConfig` — that switches on maintainer-decided run rules without
+changing the engine's defaults — the shape #431 chose for live-parity and
+later prop-firm rules. Today only the job-spec entry points
+(`run_job`/`run_jobs`) forward it; the optimizer, walk-forward, grid,
+matrix, grid_tester and `runner.cli` builders do not yet — that wiring is
+follow-up work on #431. The model
+is `runner/engines/rules.py::BacktestRuleSet`; unknown rule names and
+unknown keys are rejected at load, same as every other spec field.
+
+```yaml
+rules:
+  broker_volume:
+    mode: refuse            # refuse | round_up
+    min_volume: 0.01        # optional override (default: instrument spec)
+    volume_step: 0.01       # optional override (default: instrument spec)
+```
+
+`broker_volume` is the only rule today. It governs how the engine treats
+a risk-sized volume against the broker's volume grid:
+
+- `refuse` is **live parity**: the sized volume is floored onto the
+  volume step and an entry whose volume is below the minimum is
+  **skipped, not traded** — never rounded up. Live floors broker volume
+  units with its own `_floor_to_volume_step` inside
+  `live_runner/ctrader_adapter.py::_resolve_order_volume`; the parity is
+  the floor-then-refuse rule (the *backtest* engine floors the share
+  quantity with `shared.lot_grid::floor_qty_to_step`), not the same
+  function. Each
+  refusal is counted and reported as
+  `broker_volume_refusals` in `stats.json` / `result.stats`
+  (`runner/engines/contract.py::BROKER_VOLUME_REFUSALS_KEY`, summed
+  across symbols by `runner/engines/native_adapter.py`).
+- `round_up` reproduces the legacy raise-to-minimum semantics — the
+  `max(shares, min_lot)` raise every fixed-risk run applies today (the
+  pct path never had that raise; under a rule `round_up` raises there
+  too — see `docs/sizing-semantics.md`).
+
+The minimum and step resolve per symbol, in order: the rule's explicit
+`min_volume`/`volume_step` overrides → the MT5-verified instrument spec
+table in `runner/engines/rules.py::instrument_volume_spec` (exact symbol
+match only — today `EURUSD`, `USATECH.IDX`, `USA500.IDX`, values from the
+Dukascopy-demo MT5 tester specs) → the strategy's own
+`min_lot`/`lot_step` sizing parameters. There is deliberately NO
+asset-class fallback: an unverified "typical" grid would fake live
+parity, so every other symbol needs explicit overrides or strategy lot
+parameters. The spec table is also **lot-denominated only**: its values
+are lots under the MT5 tick convention, which the engine's fixed-risk
+branch produces only when `fixed_risk_amount` is configured AND the
+declared `tick_value`/`tick_size` pair yields
+`tick_value / tick_size == units_per_lot` (the symbol's contract size —
+`100000` for EURUSD, `1.0` for the index CFDs; see
+`runner/engines/rules.py::InstrumentVolumeSpec`). The pct path — and any
+run on the quantity-units bridge (`tick_size == tick_value == point`,
+`tools/mt5_ci/contract_specs.py`) or the default `1.0/1.0` pair — sizes
+in base units, where a 0.01-lot minimum would enforce nothing, so the
+table is suppressed and the run must carry explicit overrides or
+strategy lot parameters instead. On a lot-denominated run the pct path
+still applies the rule with the grid converted to base units by the
+same `tick_value / tick_size` factor (published as
+`pct_min_volume`/`pct_volume_step` in the result meta alongside the
+lot-denominated grid). `mode: "round_up"` additionally requires
+`min_volume` to be a whole multiple of `volume_step` — it books the
+minimum itself as a quantity, so an off-grid minimum would publish a
+volume the broker's grid cannot express (`refuse` only compares
+`volume < min` and is exempt).
+A rule that resolves only one of the two — or neither — is a
+configuration error raised at engine construction: live always has the
+pair, and a minimum without a step could book off-grid sizes live
+would floor. A ruled request on an engine
+that cannot apply rules (anything but `native` today) is refused by the
+shared config builder rather than silently ignored. The strategy's
+`max_lot` ceiling is still applied, but floored on the rule's grid — a
+`max_lot` below `volume_step` floors to 0 and the engine warns at
+startup.
+
+Only a real sub-minimum volume is refused and counted — the same
+post-cap check runs on both the fixed-risk and pct sizing paths: a
+positive post-cap size below the minimum, or a positive
+risk-accepted size the broker grid floored to 0. A RiskEngine rejection (`missing_stop`,
+`max_positions`, …) returns before the rule runs — `round_up` cannot
+resurrect it at the minimum and `refuse` does not count it — and a zero
+produced by the leverage/free-margin clamp is a margin rejection, not a
+broker-volume refusal. Every order's creation-time size is only an
+estimate priced at the signal bar's close — MARKET and pending orders
+are all re-sized at the fill price: the rule does not apply to the
+estimate, and binds at the fill re-size instead — so an estimate that
+would have been refused can no longer skip order creation. A fill-time
+refusal on a pending entry is counted **twice by design**: once in
+`broker_volume_refusals` and once in `pending_entry_orders.skipped` (the
+fill produced no trade); a MARKET fill-time drop is logged but not in
+the pending-entry stats. The
+resolved grid and its per-field provenance are published on
+`result.meta.data["rules"]["broker_volume"][symbol]` so two ruled runs
+are comparable from the result alone. When the run is not
+lot-denominated (`tick_value / tick_size` absent or equal to 1 — the
+quantity-units bridge) on a symbol whose lot differs from one base
+unit, the resolved grid applies verbatim in base units on every sizing
+path: the engine warns at startup and the meta entry carries
+`"unit_ambiguous": true`, because lot-convention values (e.g. a 0.01
+minimum) then enforce far less than the broker minimum while still
+claiming the broker grid. The warning is expected noise when
+base-unit overrides are deliberate — it fires on the unit convention,
+not on the values' provenance. Every ruled position also carries
+the applied grid on `trade.meta["broker_volume"]` (in the quantity's own
+unit): on a multi-symbol run the shared-equity replay re-scales
+percent-sized quantities by the running portfolio equity — a raw ratio
+that can land off the broker grid — so it re-floors the re-scaled volume
+onto the stamped grid. A `refuse`-mode trade that lands below the minimum
+after the re-scale is dropped (the broker never would have booked it —
+a non-positive re-scale on negative shared equity drops too) and counted
+on `meta.data["shared_equity"]["broker_volume_dropped"]` and, for
+multi-symbol ruled runs, `stats["broker_volume_dropped"]` — these drops
+are NOT in `broker_volume_refusals`, which only counts sizing-time
+refusals; `round_up` lifts a sub-minimum re-scaled volume to the minimum
+like the sizing path's pre-cap raise.
+
+**Default is unchanged**: with no `rules` section the engine behaves
+exactly as before this field existed — no grid floor, no minimum raise
+beyond the strategy's `min_lot`, no refusals.
 
 ## Expansion: spec → single jobs
 

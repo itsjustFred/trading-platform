@@ -121,7 +121,34 @@ documented here.
   risk budget — pre-existing behaviour shared with the pct path. For the
   shared-equity replay, an unclamped fixed-risk
   quantity stays absolute-$ while a clamp-bound one is marked
-  equity-proportional and re-scaled.
+  equity-proportional and re-scaled; a re-scaled ruled quantity is
+  re-floored onto the grid stamped on `trade.meta["broker_volume"]` (a
+  `refuse`-mode trade landing below the minimum is dropped, counted on
+  `meta.data["shared_equity"]["broker_volume_dropped"]`; exit legs
+  scale by the same ratio but keep the legacy 4-decimal round — they
+  are bookkeeping that must sum back to the position quantity, not
+  entry orders the broker grid governs).
+  The `rules.broker_volume` run rule (#431, `docs/backtest_job_spec.md`
+  "Rule sets") can replace that raise with live parity: `mode: refuse`
+  floors the sized volume onto the broker step grid and skips — counting
+  in `stats["broker_volume_refusals"]` — any entry below the broker
+  minimum, exactly as the live `_resolve_order_volume` refusal does;
+  `mode: round_up` is the same raise as `min_lot`. Only a real
+  sub-minimum volume counts as a refusal: a RiskEngine rejection
+  (`missing_stop`, `max_positions`, …) returns before the rule runs, and
+  a zero produced by the leverage/free-margin clamp is a margin
+  rejection, not a broker-volume one. The rule binds at the fill-time
+  re-size only — every order type's creation-time size is an estimate
+  priced at the signal close, so it never floors, raises, or counts
+  there. The resolved grid is denominated
+  in the fixed-risk sizing unit; on a run whose declared tick pair makes
+  that unit lots (`tick_value / tick_size == units_per_lot`, the MT5
+  convention), the pct path applies the `pip_value`-converted copy in
+  base units — see `docs/backtest_job_spec.md` "Rule sets". Note the
+  pct-sizing path never had a `min_lot` raise, so under a rule
+  `round_up` raises a sub-minimum pct-sized volume pre-cap too —
+  `round_up` means "raise to the minimum", not a bit-exact replay of
+  either legacy path.
 - **signal replay / live**: `risk_per_trade_pct` maps to
   `RiskConfig.max_risk_per_trade`; the exposure request maps to
   `RiskConfig.max_total_exposure`. `RiskConfig.max_notional_per_trade`
