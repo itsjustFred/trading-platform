@@ -23,12 +23,24 @@ import live_runner.daemon_supervisor as supervisor
 from live_runner.shutdown import (
     DEFAULT_CLEANUP_TIMEOUT_SECONDS,
     DEFAULT_DRAIN_TIMEOUT_SECONDS,
+    WORKER_JOIN_TIMEOUT_SECONDS,
     ShutdownCoordinator,
 )
 
 ACCOUNT_ID = "acct-1"
 PHASE_BUDGET = 0.05
 DRAIN_BUDGET = 0.05
+
+
+def _empty_archive_stats() -> dict[str, int]:
+    return {
+        "queued": 0,
+        "pending": 0,
+        "written": 0,
+        "dropped": 0,
+        "write_errors": 0,
+        "enqueue_errors": 0,
+    }
 
 
 def _new_coordinator() -> ShutdownCoordinator:
@@ -254,6 +266,9 @@ class TestPhaseBudgets:
             def close(self, timeout: float | None = None) -> None:
                 closed.append("archive")
 
+            def stats(self) -> dict[str, int]:
+                return _empty_archive_stats()
+
         monkeypatch.setattr(supervisor, "get_signal_archive", lambda: _FakeArchive())
         released: list[str] = []
         monkeypatch.setattr(
@@ -289,6 +304,9 @@ class TestPhaseBudgets:
                 # the phase budget exists for. Released after the assertions.
                 release.wait(timeout=30)
 
+            def stats(self) -> dict[str, int]:
+                return _empty_archive_stats()
+
         monkeypatch.setattr(supervisor, "get_signal_archive", lambda: _HangingArchive())
         monkeypatch.setattr(
             "live_runner.shutdown.release_twisted_reactor_threads",
@@ -308,6 +326,36 @@ class TestPhaseBudgets:
         assert ok is False
         _assert_bounded_and_named(phase_log, "close_archive", started)
         assert released == ["reactor"], "release_reactor must still run"
+
+    def test_signal_archive_records_still_queued_at_cleanup_end_fail_the_run(
+        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The archive's writer is a daemon thread: records still queued when
+        the cleanup ends are lost at process exit, so the run cannot report a
+        clean shutdown - even though ``close_archive``'s own deadline passed."""
+
+        class _BackloggedArchive:
+            def close(self, timeout: float | None = None) -> None:
+                pass
+
+            def stats(self) -> dict[str, int]:
+                return {
+                    "queued": 3,
+                    "pending": 3,
+                    "written": 10,
+                    "dropped": 0,
+                    "write_errors": 0,
+                    "enqueue_errors": 0,
+                }
+
+        monkeypatch.setattr(
+            supervisor, "get_signal_archive", lambda: _BackloggedArchive()
+        )
+
+        assert asyncio.run(_cleanup()) is False
+        assert "close_archive" in phase_log.phase_errors, (
+            f"no ERROR record naming close_archive; saw {phase_log.phase_errors}"
+        )
 
     @pytest.mark.timeout(30)
     def test_release_reactor_overrun_is_bounded_and_recorded(
@@ -426,6 +474,24 @@ class TestShutdownGuards:
                 )
 
         asyncio.run(_probe())
+
+    @pytest.mark.parametrize(
+        "bad_timeout",
+        [0.0, -1.0, WORKER_JOIN_TIMEOUT_SECONDS + 1],
+    )
+    def test_an_out_of_range_worker_join_timeout_is_refused(
+        self, bad_timeout: float
+    ) -> None:
+        """The worker join is the one documented budget with a per-call
+        override: an override larger than ``WORKER_JOIN_TIMEOUT_SECONDS``
+        would push a real shutdown past ``TimeoutStopSec`` exactly like an
+        oversized drain or phase budget."""
+        with pytest.raises(ValueError, match="worker_join_timeout"):
+            supervisor.validate_shutdown_budgets(
+                drain_timeout=DRAIN_BUDGET,
+                cleanup_timeout=PHASE_BUDGET,
+                worker_join_timeout=bad_timeout,
+            )
 
     def test_a_renamed_phase_budget_fails_before_the_drain(
         self, monkeypatch: pytest.MonkeyPatch
@@ -574,6 +640,35 @@ class TestWorkerJoin:
             release.set()
             loop.close()
 
+    def test_a_loop_without_a_default_executor_logs_the_skipped_join(
+        self, phase_log: _PhaseLogCapture
+    ) -> None:
+        """A foreign loop object has no ``_default_executor`` to join, so the
+        worker join cannot run - and the lock is released on the assumption no
+        ``to_thread`` work is still writing. The skip must be loud, not silent:
+        an operator has to see that the join never happened."""
+
+        async def _probe() -> None:
+            loop = asyncio.get_running_loop()
+            # CPython's loop always carries the attribute (``None`` until the
+            # first ``to_thread``); deleting it simulates a foreign loop. It is
+            # restored before the runner closes the loop, which reads it too.
+            delattr(loop, "_default_executor")
+            try:
+                supervisor.join_default_executor(0.05)
+            finally:
+                loop._default_executor = None  # type: ignore[attr-defined]
+
+        asyncio.run(_probe())
+        assert any(
+            record.levelno >= logging.ERROR
+            and "worker" in record.getMessage().lower()
+            for record in phase_log.records
+        ), (
+            "no ERROR record for the skipped join; "
+            f"saw {[r.getMessage() for r in phase_log.records]}"
+        )
+
 
 class TestLockPath:
     """The single-instance lock sits beside the file SQLAlchemy really opens."""
@@ -661,6 +756,22 @@ class TestRunDaemonRefusal:
             for record in phase_log.records
         ), "the refusal must reach the operator log"
 
+    def test_an_out_of_range_worker_join_timeout_refuses_before_the_lock(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``run_daemon`` validates the worker-join override at entry, like the
+        drain and cleanup budgets - before the lock, so a bad override can
+        never mask an in-flight crash from the shutdown ``finally``."""
+        import live_runner.daemon as daemon
+
+        monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
+        with pytest.raises(ValueError, match="worker_join_timeout"):
+            asyncio.run(
+                daemon.run_daemon(
+                    worker_join_timeout_seconds=WORKER_JOIN_TIMEOUT_SECONDS + 1
+                )
+            )
+
 
 class TestEngineParity:
     """The resolved path must equal the file the engine actually creates."""
@@ -678,6 +789,9 @@ class TestEngineParity:
             # ``#`` stays verbatim in a plain path even when the query carries
             # ``uri=true``: the flag only matters behind a ``file:`` prefix.
             "sqlite:///{name}#frag.db?uri=true",
+            # ``uri=true`` without a ``file:`` prefix changes nothing either:
+            # the driver still hands ``%XX`` to the filesystem verbatim.
+            "sqlite:///{name}%20enc.db?uri=true",
         ],
     )
     def test_lock_path_matches_the_file_the_engine_creates(

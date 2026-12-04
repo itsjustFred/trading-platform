@@ -1082,7 +1082,8 @@ sibling, so a symlinked `DATA_DIR` or database file still selects one lock). A `
 that names no SQLite file - an in-memory database, a bare `sqlite://`, or another dialect -
 makes the daemon refuse to start (a `Refusing to start: ...` ERROR, exit 5 -
 `live_runner/daemon_cli.py::EXIT_START_REFUSED`) rather than take a lock beside a database it is
-not trading.
+not trading. The live daemon is therefore SQLite-only: its single-instance lock is a file beside
+the SQLite database, and there is no separate lock-file setting for another backend.
 A second start is refused with a clear error and
 exit code 3, and the running daemon keeps its lock. The lock is owned by the OS, so a daemon that
 was killed (even `kill -9`) releases it on death and never blocks the next start. The data
@@ -1096,9 +1097,12 @@ not handle: the daemon dies immediately with no drain (graceful SIGTERM shutdown
 change). Deploy this build as stop, deploy, start - the first rollout is **not** protected against
 a daemon already running an older, lockless build: stop the old daemon before starting this one.
 A systemd unit with `Restart=always` (see `scripts/setup_services.sh`)
-therefore retries a refused start every `RestartSec` and logs the refusal each time: that is the
-signal to find and stop the other daemon, not to delete the lock file - the file is a handle, the
-lock is the kernel's.
+therefore retries a second-instance refusal (exit 3) every `RestartSec` and logs it each time:
+that is the signal to find and stop the other daemon, not to delete the lock file - the file is a
+handle, the lock is the kernel's. A start refused for an unresolvable `DATABASE_URL` (exit 5,
+`live_runner/daemon_cli.py::EXIT_START_REFUSED`) is different: the unit sets
+`RestartPreventExitStatus=5`, so systemd does not retry a configuration that cannot succeed - fix
+the `DATABASE_URL` and `systemctl start` again.
 
 **A newer build runs data migrations.** Starting a build whose schema or one-time data migrations
 the running build does not have yet applies them on startup (see "Commission sign migration

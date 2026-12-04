@@ -5531,7 +5531,9 @@ async def run_daemon(
     # documented worst case fails here, never inside the shutdown ``finally``
     # where it would mask an in-flight crash's verdict.
     validate_shutdown_budgets(
-        drain_timeout=drain_timeout_seconds, cleanup_timeout=cleanup_timeout_seconds
+        drain_timeout=drain_timeout_seconds,
+        cleanup_timeout=cleanup_timeout_seconds,
+        worker_join_timeout=worker_join_timeout_seconds,
     )
     initialize_runtime()
     # Ops alert channel (#304): ERROR records and explicit `alert=` records are

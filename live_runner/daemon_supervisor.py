@@ -19,7 +19,7 @@ every wait is bounded:
   :class:`WorkerJoinTimeout` and the single-instance lock stays held - a
   worker that may still write must never share the database with the next
   daemon. It reads CPython's private ``_default_executor`` to find the
-  ``to_thread`` pool: production runs CPython, and a foreign loop simply
+  ``to_thread`` pool: production is CPython-only, and a foreign loop simply
   skips the join (``to_thread`` work would not sit on a default executor
   there anyway).
 * :func:`daemon_lock_path` derives the lock file from the database file
@@ -47,6 +47,7 @@ from live_runner.broker_order_conflicts import enforce_broker_order_conflict_hal
 from live_runner.shutdown import (
     DEFAULT_CLEANUP_TIMEOUT_SECONDS,
     DEFAULT_DRAIN_TIMEOUT_SECONDS,
+    WORKER_JOIN_TIMEOUT_SECONDS,
     ShutdownCoordinator,
     release_twisted_reactor_threads_bounded,
 )
@@ -118,7 +119,10 @@ SHUTDOWN_PHASE_BUDGETS: tuple[tuple[str, float], ...] = (
 
 
 def validate_shutdown_budgets(
-    *, drain_timeout: float, cleanup_timeout: float | None
+    *,
+    drain_timeout: float,
+    cleanup_timeout: float | None,
+    worker_join_timeout: float | None = None,
 ) -> None:
     """Refuse shutdown budgets that cannot honour the documented worst case.
 
@@ -129,7 +133,9 @@ def validate_shutdown_budgets(
     fail every wait instantly. ``run_daemon`` calls this at entry so a bad
     override fails before the run (never masking an in-flight crash from the
     shutdown ``finally``); :func:`shutdown_cleanup` calls it again for
-    direct callers.
+    direct callers. ``worker_join_timeout`` is the one budget
+    ``shutdown_cleanup`` does not spend itself - ``run_daemon`` passes the
+    override it will hand to :func:`join_default_executor`.
     """
     if not 0 < drain_timeout <= DEFAULT_DRAIN_TIMEOUT_SECONDS:
         raise ValueError(
@@ -144,6 +150,14 @@ def validate_shutdown_budgets(
             "cleanup_timeout may only shrink the documented per-phase budget "
             f"(0 < cleanup_timeout <= {DEFAULT_CLEANUP_TIMEOUT_SECONDS}); "
             f"got {cleanup_timeout!r}"
+        )
+    if worker_join_timeout is not None and not (
+        0 < worker_join_timeout <= WORKER_JOIN_TIMEOUT_SECONDS
+    ):
+        raise ValueError(
+            "worker_join_timeout may only shrink the documented worker-join "
+            f"budget (0 < worker_join_timeout <= {WORKER_JOIN_TIMEOUT_SECONDS}); "
+            f"got {worker_join_timeout!r}"
         )
 
 
@@ -455,6 +469,30 @@ async def shutdown_cleanup(
     ):
         shutdown.note_abandoned_reactor_release()
         ok = False
+
+    # The archive's writer is a daemon thread that keeps draining while the
+    # later phases run; records still pending when the cleanup ends are lost
+    # when the process exits. ``close_archive`` already had its deadline, so a
+    # non-zero pending count here is a real loss, not a backlog still draining -
+    # the phase that was supposed to flush it fails the run. ``pending`` (not
+    # ``queued``) is the count: the queue can also hold the close sentinel,
+    # which is not a record.
+    archive_stats = get_signal_archive().stats()
+    pending = archive_stats.get("pending", 0)
+    if pending:
+        ok = False
+        logger.error(
+            "Shutdown is losing queued signal archive records",
+            extra={
+                "data": {
+                    "phase": "close_archive",
+                    "pending": pending,
+                    "written": archive_stats.get("written", 0),
+                    "dropped": archive_stats.get("dropped", 0),
+                    "write_errors": archive_stats.get("write_errors", 0),
+                }
+            },
+        )
     return ok
 
 
@@ -529,12 +567,27 @@ def join_default_executor(timeout: float) -> None:
     offers no deadline of its own. That thread is a daemon thread, so a join that expires leaves
     no non-daemon thread behind to hold the interpreter's exit path open again.
     """
-    executor = getattr(asyncio.get_running_loop(), "_default_executor", None)
+    loop = asyncio.get_running_loop()
+    executor = getattr(loop, "_default_executor", None)
     if executor is None:
         # CPython's loop object stores the executor it created for ``to_thread`` under a private
-        # attribute, so this is the one spelling of the check available. A loop object that does
-        # not expose it (a foreign implementation such as uvloop) has no default executor of ours
-        # to join - and ``to_thread`` work would not be on one either.
+        # attribute, so this is the one spelling of the check available. ``None`` means CPython
+        # has simply not created one yet (or this join already ran): nothing to join, nothing to
+        # report. An attribute absent altogether is a foreign loop implementation - and if it
+        # runs ``to_thread`` on a pool this code cannot see, the lock is about to be released
+        # while workers may still be writing. That must be loud, never a silent skip.
+        if not hasattr(loop, "_default_executor"):
+            logger.error(
+                "Live daemon cannot join its worker threads: the event loop does not expose a "
+                "default executor, so ``asyncio.to_thread`` work may still be running when the "
+                "single-instance lock is released",
+                extra={
+                    "data": {
+                        "loop_type": type(loop).__name__,
+                        "single_instance_lock": "released_unverified",
+                    }
+                },
+            )
         return
     finished = threading.Event()
     failure: list[BaseException] = []

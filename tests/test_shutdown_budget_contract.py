@@ -25,6 +25,7 @@ import pytest
 
 import live_runner.daemon_supervisor as supervisor
 import live_runner.shutdown as shutdown_module
+from live_runner.daemon_cli import EXIT_START_REFUSED
 from live_runner.shutdown import (
     CLEANUP_PHASE_COUNT,
     DEFAULT_CLEANUP_TIMEOUT_SECONDS,
@@ -282,4 +283,25 @@ def test_the_generated_daemon_unit_outlives_the_worst_case_shutdown() -> None:
     assert float(documented.group(1)) == seconds, (
         f"the runbook documents TimeoutStopSec={documented.group(1)} but the "
         f"installer writes {seconds:g}"
+    )
+
+
+def test_the_daemon_unit_does_not_restart_a_refused_start() -> None:
+    """``Restart=always`` retries a fixed config, not a broken one.
+
+    ``EXIT_START_REFUSED`` means the ``DATABASE_URL`` itself is unusable: a
+    typo or a newly non-SQLite backend fails identically on every retry, so
+    the unit would restart-loop every ``RestartSec`` and turn one
+    misconfiguration into an alert storm. The other exits keep restarting -
+    a second-instance refusal (exit 3) self-heals the moment the holder
+    dies, which is exactly what the retry is for.
+    """
+    unit = _unit_block(SETUP_SCRIPT.read_text(encoding="utf-8"), "trading-daemon.service")
+    prevented = re.search(r"^RestartPreventExitStatus=(\S+)$", unit, re.MULTILINE)
+    assert prevented is not None, (
+        "trading-daemon.service must not restart-loop on a refused start"
+    )
+    assert str(EXIT_START_REFUSED) in prevented.group(1).split(), (
+        f"RestartPreventExitStatus={prevented.group(1)} does not cover "
+        f"EXIT_START_REFUSED={EXIT_START_REFUSED}"
     )

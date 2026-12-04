@@ -119,6 +119,11 @@ class SignalArchive:
         self.dropped = 0
         self.write_errors = 0
         self.enqueue_errors = 0
+        # Accepted into the queue vs finished by the writer (written or counted
+        # as a write error): the difference is what a shutdown can still lose.
+        # The close sentinel is not a record and is never counted here.
+        self.enqueued = 0
+        self.completed = 0
 
     # -- producer side -----------------------------------------------------
 
@@ -134,6 +139,7 @@ class SignalArchive:
                 if self._closed:
                     return
                 self._queue.put_nowait(dict(record))
+                self.enqueued += 1
         except queue.Full:
             self.dropped += 1
             if self.dropped == 1 or self.dropped % 1000 == 0:
@@ -184,6 +190,7 @@ class SignalArchive:
                     break
             try:
                 self._write_batch(batch)
+                self.completed += sum(1 for item in batch if item is not _SENTINEL)
             finally:
                 for _ in batch:
                     self._queue.task_done()
@@ -200,6 +207,7 @@ class SignalArchive:
                     try:
                         if item is not _SENTINEL:
                             self._write_batch([item])
+                            self.completed += 1
                     finally:
                         self._queue.task_done()
                 return
@@ -293,6 +301,10 @@ class SignalArchive:
             "write_errors": self.write_errors,
             "enqueue_errors": self.enqueue_errors,
             "queued": self._queue.qsize(),
+            # Records accepted but not yet finished by the writer. ``queued``
+            # alone cannot answer "what would exit lose": it also counts the
+            # close sentinel, which is not a record.
+            "pending": self.enqueued - self.completed,
         }
 
 
