@@ -435,14 +435,6 @@ def regenerate(
                     else _trade_count(new_payload)
                 ),
             }
-            if not new_payload["expected"]["trades"]:
-                _fail(
-                    path,
-                    "refusing to write a golden whose regenerated "
-                    "expected.trades is empty: an empty baseline pins nothing; "
-                    "check the window and strategy produced trades before "
-                    "re-baselining",
-                )
         # Validate the exact payload before it is serialized or diffed: a
         # non-finite number must fail here with the key named, not inside
         # json.dumps.
@@ -460,6 +452,17 @@ def regenerate(
         new_text = canonical_golden_text(new_payload)
         if old_text == new_text:
             continue
+        if not check and not new_payload["expected"]["trades"]:
+            # Only a payload that would actually be written is refused: an
+            # ungenerated seed golden pins zero trades by design and a
+            # byte-identical no-op must not abort the run.
+            _fail(
+                path,
+                "refusing to write a golden whose regenerated "
+                "expected.trades is empty: an empty baseline pins nothing; "
+                "check the window and strategy produced trades before "
+                "re-baselining",
+            )
         if check:
             diffs.append(
                 "".join(

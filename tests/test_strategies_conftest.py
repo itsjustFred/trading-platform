@@ -286,3 +286,28 @@ def test_missing_dataset_message_names_the_requested_window(gate):
     message = str(excinfo.value)
     assert "US500/1h" in message
     assert "2025-04-01..2025-06-30" in message
+
+
+def _pynecore_request(name: str = "test_pynecore_orb"):
+    import types
+
+    return types.SimpleNamespace(module=types.SimpleNamespace(__name__=name))
+
+
+def test_pynecore_dependency_skip_fails_under_strict_mode(gate, monkeypatch):
+    """The strict data job sets ``FAIL_ON_MISSING_DATA=1`` so no gated module
+    can skip silently; a missing pynecore install must fail there too, not
+    take the dependency-skip escape."""
+    monkeypatch.setattr(gate.importlib.util, "find_spec", lambda _name: None)
+    monkeypatch.setattr(gate, "FAIL_ON_MISSING_DATA", True)
+    fixture = gate.skip_when_required_data_or_dependency_missing.__wrapped__
+    with pytest.raises(pytest.fail.Exception, match="pynecore"):
+        fixture(_pynecore_request())
+
+
+def test_pynecore_dependency_skip_still_skips_when_lenient(gate, monkeypatch):
+    monkeypatch.setattr(gate.importlib.util, "find_spec", lambda _name: None)
+    monkeypatch.setattr(gate, "FAIL_ON_MISSING_DATA", False)
+    fixture = gate.skip_when_required_data_or_dependency_missing.__wrapped__
+    with pytest.raises(pytest.skip.Exception, match="pynecore"):
+        fixture(_pynecore_request())

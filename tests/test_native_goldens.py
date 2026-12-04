@@ -1022,3 +1022,41 @@ def test_golden_rejects_non_finite_values_anywhere_in_expected(
     payload["expected"]["metrics"] = {"x": float("nan")}
     with pytest.raises(ValueError, match=r"expected\.metrics\.x"):
         gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_regenerate_write_ignores_unchanged_empty_seed_golden(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An ungenerated seed golden pins zero trades by design
+    (``slice.sha256`` all-zero). A write run that would leave it
+    byte-identical must not trip the empty-trades refusal — that guard
+    exists for re-baselines that would write an empty baseline, not for
+    no-op seeds sitting in the discovered set."""
+    committed = _fake_golden_payload()
+    committed["expected"] = {"trades": [], "stats": {"total_trades": 0}}
+    committed["regenerated"] = {
+        "reason": "seed pin",
+        "date": "2026-01-02",
+        "trades_before": 0,
+        "trades_after": 0,
+    }
+    golden_path = (
+        tmp_path
+        / "strategies"
+        / "fake_strategy"
+        / "reference"
+        / "native_golden.json"
+    )
+    golden_path.parent.mkdir(parents=True)
+    golden_path.write_text(
+        gen.canonical_golden_text(committed), encoding="utf-8"
+    )
+    _stub_regenerate_io(monkeypatch, tmp_path)
+    _freeze_clock(monkeypatch, "2026-01-03")
+    assert (
+        gen.regenerate(data_root=tmp_path, check=False, reason="seed pin")
+        == 0
+    )
+    assert golden_path.read_text(encoding="utf-8") == gen.canonical_golden_text(
+        committed
+    )

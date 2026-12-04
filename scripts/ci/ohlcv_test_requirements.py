@@ -79,9 +79,12 @@ _PUBLISHED_TOKENS = frozenset(convert.TIMEFRAMES)
 # The weekly mirror contract is a literal set, not "whatever TIMEFRAMES
 # happens to contain": a one-token edit there must fail here loudly instead
 # of silently reclassifying every module on that timeframe as fetchable.
-assert _PUBLISHED_TOKENS == frozenset(
-    {"M1", "M5", "M15", "H1", "H4", "D1", "W1"}
-), "weekly Dukascopy mirror token set changed; update this contract deliberately"
+# An explicit raise, not ``assert``: ``python -O`` strips asserts.
+if _PUBLISHED_TOKENS != frozenset({"M1", "M5", "M15", "H1", "H4", "D1", "W1"}):
+    raise AssertionError(
+        "weekly Dukascopy mirror token set changed; "
+        "update this contract deliberately"
+    )
 
 
 _GATE_NAMES = frozenset({"TEST_SYMBOL", "TEST_TIMEFRAME"})
