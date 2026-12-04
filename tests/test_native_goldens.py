@@ -411,7 +411,9 @@ def test_regenerate_check_prints_diff_on_drift(
     monkeypatch.setattr(gen, "build_golden_payload", _drifted)
     assert gen.regenerate(data_root=tmp_path, check=True) == 1
     out = capsys.readouterr().out
-    assert "--- " in out and "+++ " in out and "@@" in out
+    assert "--- " in out
+    assert "+++ " in out
+    assert "@@" in out
     assert "native_golden.json" in out
 
 
