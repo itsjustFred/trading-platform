@@ -318,8 +318,18 @@ async def bounded_phase(
     if isinstance(error, TimeoutError):
         # The phase bounded its own wait and reported the timeout (this is what
         # ``cancel_and_wait`` and the bounded reactor release do), so it is
-        # recorded as a timeout rather than as a crash.
+        # recorded as a timeout rather than as a crash. ``cancel_and_wait``
+        # chains a task's crash onto that timeout (``raise ... from
+        # failures[0]``): the verdict stays the timeout, but the cause's
+        # traceback is logged too, or the crash would be invisible behind
+        # the timeout line.
         logger.error("Shutdown phase timed out", extra={"data": timing})
+        if error.__cause__ is not None:
+            logger.error(
+                "Shutdown phase timed out with a chained failure",
+                extra={"data": {**timing, "error": str(error.__cause__)}},
+                exc_info=error.__cause__,
+            )
         return False
     logger.error(
         "Shutdown phase failed",

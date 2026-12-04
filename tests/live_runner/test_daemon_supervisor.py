@@ -911,6 +911,33 @@ class TestBoundedPhaseAndCancel:
 
         assert asyncio.run(_probe()) is False
 
+    def test_bounded_phase_logs_the_chained_cause_of_a_timeout(
+        self, phase_log: _PhaseLogCapture
+    ) -> None:
+        """``cancel_and_wait`` chains a task's crash onto its ``TimeoutError``
+        (``raise timeout_error from failures[0]``) so the crash is not
+        discarded. The phase verdict is the timeout, but the cause's
+        traceback must still reach the log: an operator reading only
+        "timed out" would never see the crash underneath it."""
+        cause = RuntimeError("loop crashed while cancelling")
+
+        async def _inner() -> None:
+            try:
+                raise cause
+            except RuntimeError as exc:
+                raise TimeoutError("phase deadline") from exc
+
+        async def _probe() -> bool:
+            return await supervisor.bounded_phase(
+                _inner(), timeout=30.0, phase="probe"
+            )
+
+        assert asyncio.run(_probe()) is False
+        assert any(
+            record.exc_info is not None and record.exc_info[1] is cause
+            for record in phase_log.records
+        ), "the chained crash cause was not logged with its traceback"
+
     def test_cancel_and_wait_raises_a_tasks_shutdown_error(self) -> None:
         """A loop or listener that ends in an error while it is being
         cancelled did not stop cleanly: the phase must not report success."""

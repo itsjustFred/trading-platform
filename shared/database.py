@@ -272,7 +272,7 @@ def _sqlite_url_has_non_localhost_authority(url: str) -> bool:
 
 
 def database_file_for_url(url: str) -> Path:
-    """The SQLite file ``url`` makes SQLAlchemy open, resolved to its real path.
+    """The SQLite file ``url`` makes SQLAlchemy open, canonicalised to its real path.
 
     Mirrors the engine exactly: the ``file:`` prefix is URI syntax only when
     ``uri=true`` is in the query (without it SQLite opens a literal file named
@@ -331,9 +331,12 @@ def database_file_for_url(url: str) -> Path:
     # filename this resolver did. A dialect or driver upgrade that splits the
     # URL differently fails here - at startup, before the lock is taken -
     # instead of silently moving the lock beside a file the daemon is not
-    # trading. ``file:`` URIs are exempt by design: this resolver decodes them
-    # the way the driver does, which ``make_url`` deliberately does not, so the
-    # engine-parity tests in ``TestEngineParity`` are their enforcement.
+    # trading. Paths starting with ``file:`` are exempt: with ``uri=true``
+    # this resolver decodes them the way the driver does, which ``make_url``
+    # deliberately does not; without it they are literal filenames where
+    # neither side decodes, so the comparison would be vacuous anyway. The
+    # engine-parity tests in ``TestEngineParity`` are the ``uri=true``
+    # enforcement.
     url_head = url.split("?", 1)[0]
     raw_part = url_head.split("///", 1)[1] if "///" in url_head else ""
     if raw_part and not raw_part.startswith("file:"):

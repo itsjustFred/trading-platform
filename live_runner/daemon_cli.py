@@ -137,9 +137,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_START_REFUSED
     except KeyboardInterrupt:
-        # A second Ctrl-C can land while the join is still waiting on the abandoned worker
-        # threads: by the time it reaches here the daemon's own cleanup has run (or given up,
-        # with the executor detached), so leaving through ``os._exit`` is what keeps the
-        # interpreter's unbounded thread-join out of the exit path. 130 is the SIGINT code.
+        # ``daemon.main`` handles SIGINT itself and leaves the process on
+        # every real path, so a Ctrl-C normally never reaches this frame;
+        # this catches one that still does (an interrupt before its handlers
+        # install, or a stubbed exit in tests). Leaving through ``os._exit``
+        # keeps the interpreter's unbounded thread-join out of the exit
+        # path. 130 is the SIGINT code.
         _leave_now(130)
     return 0
