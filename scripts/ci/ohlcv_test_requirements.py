@@ -88,30 +88,76 @@ def _bound_names(target: ast.expr) -> set[str]:
     return set()
 
 
+def _assignment_parts(
+    node: ast.stmt,
+) -> tuple[list[ast.expr], ast.expr | None] | None:
+    """``(targets, value)`` for assignment nodes; ``None`` otherwise."""
+    if isinstance(node, ast.Assign):
+        return list(node.targets), node.value
+    if isinstance(node, ast.AnnAssign):
+        return [node.target], node.value
+    return None
+
+
+def _classify_gate_target(
+    target: ast.expr,
+    literal: str | None,
+    declared: dict[str, str],
+    nonliteral: set[str],
+) -> None:
+    bound = _bound_names(target) & _GATE_NAMES
+    if not bound:
+        return
+    if isinstance(target, ast.Name) and literal is not None:
+        declared[target.id] = literal
+    else:
+        nonliteral |= bound
+
+
+def _imported_names(node: ast.Import | ast.ImportFrom) -> set[str]:
+    names: set[str] = set()
+    for alias in node.names:
+        if isinstance(node, ast.Import):
+            bound = alias.asname or alias.name.split(".")[0]
+        else:
+            bound = alias.asname or alias.name
+        if bound in _GATE_NAMES:
+            names.add(bound)
+    return names
+
+
+def _nonliteral_bindings(node: ast.stmt) -> set[str]:
+    """Gate names bound by non-assignment statements (imports, defs, …)."""
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        return _imported_names(node)
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return {node.name} & _GATE_NAMES
+    if isinstance(node, (ast.For, ast.AsyncFor)):
+        return _bound_names(node.target) & _GATE_NAMES
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        names: set[str] = set()
+        for item in node.items:
+            if item.optional_vars is not None:
+                names |= _bound_names(item.optional_vars) & _GATE_NAMES
+        return names
+    return set()
+
+
 def _gate_assignments(tree: ast.Module) -> tuple[dict[str, str], set[str]]:
     """Split top-level gate bindings into literals and non-literal names."""
     declared: dict[str, str] = {}
     nonliteral: set[str] = set()
     for node in tree.body:
-        if isinstance(node, ast.Assign):
-            value = node.value
-            targets = list(node.targets)
-        elif isinstance(node, ast.AnnAssign):
-            value = node.value
-            targets = [node.target]
-        else:
+        parts = _assignment_parts(node)
+        if parts is None:
+            nonliteral |= _nonliteral_bindings(node)
             continue
+        targets, value = parts
         literal: str | None = None
         if isinstance(value, ast.Constant) and isinstance(value.value, str):
             literal = value.value
         for target in targets:
-            bound = _bound_names(target) & _GATE_NAMES
-            if not bound:
-                continue
-            if isinstance(target, ast.Name) and literal is not None:
-                declared[target.id] = literal
-            else:
-                nonliteral |= bound
+            _classify_gate_target(target, literal, declared, nonliteral)
     return declared, nonliteral
 
 

@@ -75,6 +75,9 @@ def test_module_dataset_requirement_rejects_non_literal_gate(
         'TEST_SYMBOL = "XAUUSD"\nTEST_TIMEFRAME = tf_for(symbol)\n',
         'TEST_SYMBOL: str\nTEST_TIMEFRAME = "1h"\n',
         'TEST_SYMBOL, OTHER = "XAUUSD", 1\nTEST_TIMEFRAME = "1h"\n',
+        'from gates import TEST_SYMBOL, TEST_TIMEFRAME\n',
+        'from gates import SYMBOL as TEST_SYMBOL\nTEST_TIMEFRAME = "1h"\n',
+        'def TEST_SYMBOL():\n    return "XAUUSD"\nTEST_TIMEFRAME = "1h"\n',
     ):
         module = tmp_path / "test_computed.py"
         module.write_text(body, encoding="utf-8")
