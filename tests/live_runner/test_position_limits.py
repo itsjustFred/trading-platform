@@ -57,6 +57,18 @@ def _deployment(**settings: Any) -> LiveDeploymentConfig:
     )
 
 
+def _other_deployment(**settings: Any) -> LiveDeploymentConfig:
+    """A second deployment on the same account: what makes the book shared."""
+    return make_live_deployment(
+        id=uuid4(),
+        strategy_name="sibling",
+        account_id=ACCOUNT,
+        symbols=["MSFT"],
+        timeframe="1h",
+        settings=settings,
+    )
+
+
 def _signal(deployment: LiveDeploymentConfig) -> LiveSignal:
     return make_live_signal(
         deployment_id=str(deployment.id),
@@ -198,6 +210,29 @@ def test_account_cap_still_binds_with_a_deployment_cap_configured(
     assert excinfo.value.scope == "account"
 
 
+def test_account_cap_binds_before_a_higher_deployment_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``max_deployment_positions`` above ``max_positions`` cannot bind
+    first: on a shared book only the ACCOUNT cap is left to refuse, so the
+    refusal names the account scope and no attribution is attempted. Without
+    this the account-cap comparison could be weakened in either direction
+    (``>`` instead of ``>=``, or the deployment cap firing first) and nothing
+    would notice."""
+    deployment = _deployment(max_positions=2, max_deployment_positions=5)
+    adapter = _Adapter(positions=_positions(1.0, 1.0), account_type_value="hedged")
+    _siblings(monkeypatch, [deployment, _other_deployment()])
+
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _prepare(adapter, deployment)
+
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count == 2
+    assert excinfo.value.limit == 2
+    assert adapter.resolve_calls == []
+    assert adapter.submitted == []
+
+
 # ── the deployment cap: netted / single-deployment fallback ──────────────────
 
 
@@ -216,6 +251,29 @@ def test_deployment_cap_binds_on_the_account_count_when_not_hedged(
     assert excinfo.value.scope == "deployment"
     assert excinfo.value.count == 2
     assert excinfo.value.limit == 2
+    assert adapter.submitted == []
+
+
+def test_netted_account_shared_by_siblings_uses_the_account_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A book that does not hedge cannot be split per deployment, so siblings
+    sharing the account do not change anything: the account count is still
+    the deployment count and no attribution machinery runs. A netted book with
+    several deployments is the case that proves the "not proven hedged"
+    shortcut - a single-deployment account returns early on "no siblings"
+    and would hide its removal."""
+    deployment = _deployment(max_positions=5, max_deployment_positions=2)
+    adapter = _Adapter(positions=_positions(1.0, 1.0, 1.0))
+    _siblings(monkeypatch, [deployment, _other_deployment()])
+
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _prepare(adapter, deployment)
+
+    assert excinfo.value.scope == "deployment"
+    assert excinfo.value.count == 3
+    assert excinfo.value.limit == 2
+    assert adapter.resolve_calls == []
     assert adapter.submitted == []
 
 
@@ -343,9 +401,14 @@ def test_shared_hedged_account_without_attribution_refuses(
         positions=_positions(1.0), account_type_value="hedged"
     )
 
-    with pytest.raises(daemon.DeploymentAttributionError):
+    with pytest.raises(daemon.DeploymentAttributionError) as excinfo:
         _prepare(adapter, deployment)
 
+    # The explicit capability probe, not the adapter's own NotImplementedError
+    # re-worded by the generic handler: an operator has to be able to tell
+    # "this broker cannot attribute" from "the attribution read failed".
+    assert "cannot attribute positions to entry signals" in str(excinfo.value)
+    assert type(adapter).__name__ in str(excinfo.value)
     assert adapter.submitted == []
 
 
@@ -407,14 +470,18 @@ def test_deployment_cap_above_account_cap_never_triggers_attribution(
 
 
 @pytest.mark.parametrize("bad", [0, -1, 2.5, "abc", True])
-def test_invalid_deployment_cap_is_refused(bad: Any) -> None:
+@pytest.mark.parametrize("key", ["max_positions", "max_deployment_positions"])
+def test_invalid_position_cap_is_refused(bad: Any, key: str) -> None:
+    """Both keys are positive integers: ``0`` on either one would silently
+    disable every live entry (or the deployment cap) instead of refusing it."""
     from risk.live import deployment_position_limits
 
-    with pytest.raises(ValueError, match="max_deployment_positions"):
-        deployment_position_limits({"max_deployment_positions": bad})
+    with pytest.raises(ValueError, match=key):
+        deployment_position_limits({key: bad})
 
 
 def test_deployment_cap_defaults_to_the_account_cap() -> None:
+    from risk.config import RiskConfig
     from risk.live import deployment_position_limits
 
     account_cap, deployment_cap = deployment_position_limits({"max_positions": 7})
@@ -424,3 +491,9 @@ def test_deployment_cap_defaults_to_the_account_cap() -> None:
         {"max_positions": 7, "max_deployment_positions": 3}
     )
     assert (account_cap, deployment_cap) == (7, 3)
+
+    # No settings at all: the account cap is the RiskConfig default, not a
+    # literal copied into the resolver.
+    account_cap, deployment_cap = deployment_position_limits({})
+    assert account_cap == RiskConfig().max_positions
+    assert deployment_cap == RiskConfig().max_positions

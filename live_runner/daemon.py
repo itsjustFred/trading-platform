@@ -697,10 +697,12 @@ def size_live_signal_for_submission(
             the broker cannot report positions; the payload's
             ``current_positions`` is never used in its place.
         deployment_positions: Open positions attributable to THIS deployment
-            (#422), from ``_deployment_open_positions_count``. ``None`` when
-            the account count is unknown or attribution was not needed; the
-            per-deployment cap is then unchecked, exactly like the account
-            cap is when ``current_positions`` is ``None``.
+            (#422), from ``_deployment_open_positions_count``. ``None`` only
+            when the account count itself is unknown - then the per-deployment
+            cap is unchecked, exactly like the account cap is when
+            ``current_positions`` is ``None``. Otherwise it always carries a
+            count to check: the attributed one on a shared hedged book, and
+            the account count everywhere else, so the cap still binds there.
         broker_max_leverage: The broker's maximum leverage for the account and
             symbol (#240), already resolved by the caller (``None``/unusable
             fails closed to 1x). It bounds ``max_notional_per_trade`` above 1:

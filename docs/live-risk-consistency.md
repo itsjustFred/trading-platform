@@ -95,6 +95,7 @@ attribution refuses the entry (`DeploymentAttributionError`), like
 `UnreadableBrokerPositionQtyError`. A cap refusal raises
 `PositionLimitError` naming the scope (`account`/`deployment`), the count and
 the limit; the submission records it as `<scope>_position_cap`.
+
 Risk policy comes exclusively from deployment/runtime config (`RiskConfig`), state
 (`current_positions`, `current_exposure`) from the portfolio/broker source of truth. The
 former `qty`/`explicit_qty` bypass around the whole risk engine is removed;
