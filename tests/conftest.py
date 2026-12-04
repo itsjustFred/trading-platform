@@ -4,6 +4,7 @@ import atexit
 import contextlib
 import importlib
 import ipaddress
+import json
 import logging
 import os
 import secrets
@@ -348,8 +349,12 @@ else:
 if _child_markers_are_genuine(os.environ):
     _handed_data_dirs = os.environ.get(REAL_DATA_DIRS_ENV_VAR)
     if _handed_data_dirs:
-        _REAL_DATA_DIRS = frozenset(
-            Path(entry) for entry in _handed_data_dirs.split(os.pathsep) if entry
+        # Union, not replace: the variable is environment a test can edit after
+        # sandboxed_env() returned, so a narrowed handoff must not be able to
+        # drop roots this process resolved for itself (#563). The encoding is
+        # JSON, not os.pathsep: a root may itself contain the separator.
+        _REAL_DATA_DIRS = _REAL_DATA_DIRS | frozenset(
+            Path(entry) for entry in json.loads(_handed_data_dirs) if entry
         )
 TEST_DATA_DIR = _SESSION_ROOT / "data"
 TEST_LOG_DIR = _SESSION_ROOT / "logs"
@@ -731,7 +736,9 @@ def sandboxed_env(
     env[CHILD_NONCE_ENV_VAR] = _CHILD_NONCE
     # The real DATA_DIRs as *this* process resolved them - in a child, the set it
     # adopted from its own parent, so the roots propagate unchanged down the tree.
-    env[REAL_DATA_DIRS_ENV_VAR] = os.pathsep.join(str(root) for root in _REAL_DATA_DIRS)
+    # JSON, not os.pathsep: a root path may itself contain the separator (#563).
+    # The order is arbitrary (frozenset-derived); consumers must treat it as a set.
+    env[REAL_DATA_DIRS_ENV_VAR] = json.dumps([str(root) for root in _REAL_DATA_DIRS])
     if shares_sandbox:
         # The sharing flag is what makes the child inherit this session's directories instead
         # of building its own. The xdist identity belongs to the worker xdist started, never
