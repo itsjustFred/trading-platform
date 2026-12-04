@@ -10,6 +10,11 @@ Status: credential-gated as of 2026-07-13.
 - Alpaca account blocks `ACC1..3` (Nitro, RamJet, RocketFuel) contain paper endpoints only; IDs werden aus `.accounts.env` aufgeloest, nicht hier dokumentiert.
 - Discord signal ingestion was removed (maintainer decision 2026-11-26): stored `discord` deployments are retired and never trade. Discord remains only as the ops-alert webhook (`OPS_ALERT_WEBHOOK_URL`).
 - cTrader credentials are demo credentials if the cTrader smoke is run.
+- Deployment validity has one entry point, `live_runner/deployment_validation.py::validate_deployment`,
+  run by deployment create and account re-point (the viewer API and
+  `shared/database.py::create_live_deployment` / `shared/database.py::update_live_deployment_account`),
+  the YAML config load and the daemon's stored-row load (see "Deployment validation and quarantine"
+  below).
 - Trailing stops: live support is per broker (see "Live Trailing Stops" below). Alpaca executes
   `none` and `percent`; cTrader executes `none` only. Any other combination is rejected when the
   deployment is validated and again at signal time, before anything reaches the broker — including
@@ -92,6 +97,40 @@ Payloads are
 redacted with the same rules as the JSON log formatter before they leave the process. Only the
 live daemon installs the sink today; other entry points are unaffected.
 
+## Deployment validation and quarantine
+
+`live_runner/deployment_validation.py::validate_deployment` is the single validity check. Every
+entry point runs it: deployment create and account re-point (the viewer API delegates to
+`shared/database.py::create_live_deployment` and `shared/database.py::update_live_deployment_account`,
+which compose the same rule functions because `shared` must not import `live_runner`), the YAML
+config load (`live_runner/config_parser.py::parse_live_deployments_config`, used by preflight) and
+the daemon's stored-row load (`live_runner/daemon.py::_load_db_accounts_and_deployments`).
+
+A deployment that fails is refused at create, re-point and YAML load with the rule's reason. The
+YAML load validates the **whole file**: one invalid deployment — including an `account_id` the
+file's own `accounts:` list does not define — refuses the entire config parse and fails the
+preflight for every deployment in it, not just the bad one. Migration note: every `account_id` a
+deployment references must be declared in the file's own `accounts:` list — a config that relied on
+runtime account discovery now fails to parse. (Before G05 an unknown `account_id` was only a
+warning there.)
+
+A **stored** row that fails is different: the daemon never drops it. Quarantine keeps it in
+`deployment_snapshot`, the STOP/PAUSE enforcement sets and the adapter-retention sets exactly as
+before — STOP flattening, strategy exits, trailing amendments, breaker scopes and reconciliation
+all keep working for it — and marks it non-dispatchable for **entries** only. The entry gate's
+`deployment_quarantine` step refuses each entry signal with the validation reason, recorded like
+every other gate refusal. The daemon logs one ERROR with `data.alert`
+`deployment_entry_quarantine` per row per reason (not every sync tick); fix the row or retire it
+and the quarantine lifts on the next load. A malformed loss-breaker value in `.accounts.env` —
+including a *global* `LOSS_BREAKER_*` key — quarantines every deployment for entries the same
+way: nothing is disconnected or unloaded, and entries stay refused until the file parses again.
+
+Retired `discord` rows are the one exemption: they are recognised as retired, not invalid, so they
+skip `validate_deployment` entirely and keep only the legacy trailing-mode check plus their single
+retirement WARNING. That is safe because nothing can dispatch their entries — Discord signal
+ingestion was removed — so the settings validators that quarantine entries have nothing to protect.
+Their STOP/PAUSE enforcement, exits and reconciliation work like any other row's.
+
 ## Live Trailing Stops
 
 Per-broker facts (supported modes and timeframes): `shared/broker_facts.py::BROKER_FACTS`,
@@ -131,10 +170,11 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   against the adapter that would submit the order (broker table and the adapter's own
   `supports_stop_amendment` flag). A refused signal is not traded; a requested trail is never
   dropped silently.
-- Stored rows: a stored deployment whose trailing override no live broker executes, or whose
-  processor's own default one does not, still loads (so it stays listed and can be stopped); the
-  daemon logs an error for it at load and every signal it produces is refused before it reaches
-  the broker.
+- Stored rows: a stored deployment that fails validation — a trailing override no live broker
+  executes, a processor default one does not, or any other broken rule — is quarantined, not
+  dropped (see "Deployment validation and quarantine"): it stays listed and manageable, STOP/PAUSE
+  enforcement and exits keep working, and every entry signal it produces is refused by the entry
+  gate before it reaches the broker.
 
 **How `percent` is executed (Alpaca)**
 
@@ -251,7 +291,7 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   failure on every pass and nothing is amended.
 - Real-money accounts are never amended: the loop only receives connected demo/paper adapters,
   the same hard block that applies to orders.
-**Verified on Alpaca paper (2026-11-16, parts re-checked 2026-11-20)**
+**Verified on Alpaca paper (2026-11-16, parts re-checked 2026-11-20 and 2026-12-03)**
 
 Probe on a paper account (endpoint host checked as `paper-api.alpaca.markets`): 1 share of `F`
 as a market bracket entry (stop 3 % below, take profit 5 % above), then listings, a replace and a
@@ -293,8 +333,12 @@ clean-up.
 - The orphan sweep re-reads the working book after its cancels, as the flatten does, and reports
   anything it cancelled that is still resting as a failure so the sweep is incomplete: Alpaca
   keeps a cancel it accepted listed as `pending_cancel` until it settles, and a leg that is
-  still listed can still fill. A verification it cannot make is a failure too. (An accepted
-  cancel that left the leg resting is *not* reported as `pending_cancel` here, unlike the
+  still listed can still fill. The re-read is bounded - up to 7 reads 0.5 s apart (~3 s,
+  `live_runner/alpaca_adapter.py::_CANCEL_VERIFY_ATTEMPTS`) - because paper keeps an accepted
+  cancel listed for ~0.5-1.0 s, so a single immediate re-read reports legs already on their
+  way out and refuses every bracket flatten (#569). A verification it cannot make is a
+  failure too. (An accepted cancel that left the leg resting is *not* reported as
+  `pending_cancel` here, unlike the
   entry-cancel sweep: the daemon gates the STOPPED stamp on this sweep being `complete`, and
   `pending_cancel` does not make an outcome incomplete, so it would be read as a clean sweep.)
 - That verification is scoped to the symbols the sweep cancelled, and the scope is those
@@ -335,6 +379,21 @@ clean-up.
   recorded (filled-parent) shape are pinned by `tests/test_alpaca_adapter.py`, which reproduces
   it. Re-run the sweep check at the next regular session to confirm on the live shape
   (tracked in #322).
+- Paper run of the filled-bracket shape (2026-12-03, regular session, soak account with one
+  deployment and no SPY exposure, symbol SPY qty 1 market brackets TP +5 % / SL -5 %, driven
+  through the real `AlpacaLiveAdapter` on main `5423e05f`; account verified flat with no open
+  orders before and after; #322). Confirmed again: parent `filled`, take-profit leg `new`,
+  stop leg `held`; `status=open` (flat and nested) does not list the held stop leg while
+  `status=all`, `nested=true` under the filled parent does; the held leg's `submitted_at`
+  carries microsecond precision; cancelling the take profit cancels the stop leg at once and
+  both read back `canceled` with `filled_qty == 0`; a refused close restores a stop at the
+  leg's own price, sized from the live position. **`close_all_positions()` failed on both
+  runs** with `refused ['SPY:orders-still-working:<TP leg id>']`: the verify re-read ran once,
+  immediately after the cancels, while an accepted cancel stays listed as `new` for ~0.5-1.0 s
+  on paper - every bracket flatten was refused and a stop restored instead. That fails closed
+  (the position keeps a stop), but a STOPPED deployment or a kill-switch FLATTEN could not
+  flatten Alpaca. Fixed by the bounded verify re-read (#569); the flatten still needs
+  re-verification on paper after that fix.
 - `PATCH /v2/orders/{id}` on the `held` stop leg is accepted: the response is a new order id,
   `held`, with the new `stop_price`; the parent's `legs` then show the new stop and the unchanged
   take-profit leg. Through the adapter the stop moved 11.35 -> 11.52 with the take profit intact.
@@ -381,7 +440,37 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   more than one filled lot is open the runner emits one targeted exit per
   lot (`exit_target_signal_id` names the entry it closes), so a hedging
   broker can pin each close to the position its entry opened and a netting
-  broker still nets the aggregate. Anything else — 0, negatives,
+  broker still nets the aggregate. On a *proven-hedging* cTrader account
+  (`account_type() == "hedged"` - unreadable or anything else keeps the
+  netted shape) **every** filled lot gets a targeted exit, a single lot
+  included (#422): an untargeted close on a hedging book cannot prove which
+  position is its own, so `prepare_exit_intent_order` refuses it rather
+  than size off "the single row on the symbol" - which on a shared hedged
+  book can be a sibling deployment's position. The daemon still self-targets
+  an untargeted exit when the deployment has exactly one open lot, so the
+  common lone-lot case does not depend on the runner's lot read at all.
+  Any hedging exit that reaches the refusal while the ledger still claims a
+  lot raises `LotPositionUnresolvedError` (a `NothingToExitError`, recorded
+  by the submit path as a *refused* exit, not an ignore) and logs an ERROR
+  `ALERT: ...` record with `alert=lot_position_unresolved`. The durable
+  `ledger_reconciliation_required` flag with that cause is written only for
+  a *targeted* exit whose position cannot be resolved, and only after the
+  lot has stayed unresolved through an in-memory grace (at least 2
+  consecutive refused bars spanning 60 s of wall time — the daemon
+  observes once per bar, so on any timeframe above M1 the observations
+  are minutes apart and that gap does not restart the count): a broker
+  SL/TP close already
+  booked nowhere yet resolves inside that window, and because neither this
+  flag nor `lot_position_map_mismatch` carries a `deal_id` the booked-close
+  resolver could never supersede it - one race-window blip would otherwise
+  halt entries account-wide until `scripts.live_loss_breaker
+  resolve-ledger-flag` is run. An untargeted refusal is "unproven", not
+  "proven mismatched", so it alerts but never flags; a genuinely flat
+  deployment's stray exit signal still ignores quietly.
+  A resolved pinned exit reserves quantity only against other deployments'
+  working exits pinned to the SAME broker `position_id` - a sibling's
+  working exit on its own position is irrelevant to this close - and the
+  daemon never stamps an unpinned `position_id` on a hedging book. Anything else — 0, negatives,
   non-integers, booleans, or values above 5 — fails closed: **entries are
   disabled for the deployment but exits keep flowing** — a bad cap must
   never suppress an exit on an open position. Open positions are counted
@@ -399,8 +488,26 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   capped at the engine maximum of 5. If the ledger, the broker's
   working-order list or its positions cannot be read, entries fail closed
   the same way — exits still evaluate; if the per-lot ledger cannot be
-  read, exits fall back to a single untargeted close (a hedging broker
-  then refuses the ambiguous close rather than guess).
+  read, exits fall back to a single untargeted close (on a hedging account
+  the daemon targets the deployment's single open lot itself when exactly
+  one exists; otherwise the close is refused with the
+  `lot_position_unresolved` ERROR alert described above, rather than guess
+  which position it is). The #382 orphan guard —
+  every open lot of a multi-lot symbol must resolve 1:1 to its own broker
+  position before entries are allowed — extends on a proven-hedging book to
+  single-lot symbols another position-holding deployment on the same
+  account also covers (#422): a lone lot whose position vanished must not
+  go undetected just because FIFO cannot misattribute it. Entries are
+  blocked from the first proven observation, but the durable
+  `lot_position_map_mismatch` flag obeys the same passes-and-seconds grace
+  as `lot_position_unresolved` (2 consecutive passes spanning 60 s,
+  in-memory per process): the guard runs every 15 s tick, and a broker
+  SL/TP close that left `get_positions` but is not booked yet would
+  otherwise flag a mismatch that the booking itself resolves seconds
+  later. Because the guard observes every tick, a gap beyond a few ticks
+  (no open lots, a stalled pass) restarts the episode, while a pass whose
+  broker read fails neither advances nor resets it — entries stay blocked
+  either way.
   **Account-shape refusals (cap > 1):** the cap above 1 is refused —
   entries disabled, exits still evaluated — on Alpaca accounts until
   #350 lands (a netted book cannot prove a per-lot exit against
@@ -537,6 +644,50 @@ close and intent kind. Within a process the runner tracks the newest
 processed bar per deployment+symbol; across a restart the same closed bar
 re-evaluates to the same key, and the adapter's `save_live_signal` dedupe
 returns the persisted row instead of placing a second broker order.
+
+**STOPPED on a shared account (#422).** Several deployments may share one
+broker account, so the STOPPED sweep cannot always flatten the whole account.
+When the stopped deployment's account also holds an `ACTIVE`/`PAUSED`
+deployment, the daemon first asks the adapter to prove the account hedges
+(`account_type() == "hedged"`; unreadable or anything else fails closed):
+
+- On a proven-hedged cTrader account the sweep is *scoped* to the stopped
+  deployment: it cancels only that deployment's own order refs — every entry
+  signal it ever persisted (a partially filled entry's resting remainder must
+  still be named; refs for already-dead orders simply match nothing) plus
+  every exit signal's refs — then closes only the positions whose
+  opening orders resolve **exclusively** to that deployment's own entry
+  signals — the same exclusive-opener rule hedged exits use, never "by
+  symbol". A position that cannot be proven foreign-or-owned counts as
+  outstanding: the deployment stays unstamped (`stopped_enforced_at` stays
+  empty) and the sweep retries next tick. A working order a ref names but
+  the broker will not let us cancel (e.g. a MARKET entry resting on a
+  partial fill) is reported `unknown` and keeps the deployment unstamped
+  until it resolves - fail closed, retried each tick.
+
+  **Operator note:** any manual or unattributed position on a shared hedged
+  account blocks *every* scoped stop on that account until an operator
+  closes it - the sweep cannot prove it foreign, so it counts as outstanding
+  and no deployment on that account gets stamped. The blockers
+  (`alert=stopped_scoped_unresolved`,
+  `alert=stopped_scoped_cancel_incomplete`) log a WARNING each pass and
+  escalate to a single ERROR per STOPPED episode after
+  `SCOPED_STOP_BLOCKED_ESCALATION_PASSES` passes, so a persistent blocker does
+  not spam the log but is never silent. The orphaned-protection sweep is
+  unchanged — it only touches protections whose position is already gone.
+- On a netted or unproven account the account-wide refusal stands: nothing
+  is cancelled or closed, the deployment stays unstamped, and one ERROR with
+  `alert=stopped_shared_account_refused` (naming the deployment, account and
+  reason) is logged per STOPPED episode instead of every tick. Flatten the
+  deployment's own exposure at the broker, or wait for the netted own-symbol
+  follow-up. Note the cTrader adapter negatively caches an *unreadable*
+  `account_type` for 60 s (`_ACCOUNT_TYPE_RETRY_SECONDS`), so after a broker
+  outage the refusal can lag a recovered read by up to a minute; a proven
+  read is cached permanently.
+
+A lone deployment on its account — or any non-shared account — keeps the
+account-wide cancel/flatten exactly as before, and the kill switch's FLATTEN
+halt is account-wide by design in every case.
 
 ## Periodic Broker Reconciliation (#303)
 

@@ -1413,8 +1413,9 @@ def test_the_pre_mortem_marks_the_analysed_commit_pending_once() -> None:
     assert "needs.resolve.outputs.head" in str(agent["env"]["HEAD_SHA"]), (
         "the mark's HEAD_SHA is not the resolved analysed head"
     )
-    assert _all_run_bodies(data).count("state=pending") == 2, (
-        "the pending writes are not the mark and the quota reporter's rewrite"
+    assert _all_run_bodies(data).count("state=pending") == 3, (
+        "the pending writes are not the mark, the quota reporter's rewrite and the "
+        "label skip's"
     )
     # Its description is "Running": there is no result yet, so it names no analysed pair - which
     # is why the header promises the pair on every *terminal* status description and not on this
@@ -1920,6 +1921,181 @@ def test_the_quota_probe_gates_the_agent_job() -> None:
     }
     for why, (expr, needs, expected) in scenarios.items():
         assert evaluate(expr, needs) is expected, f"{why}: the gate decided wrong"
+
+
+def test_the_strategy_integration_label_skips_mutation_and_premortem_only() -> None:
+    """Issue #478: a PR carrying the `strategy-integration` label skips the
+    mutation-testing and pre-mortem stages - the agent jobs and the quota probe
+    never run, and the post job writes a "skipped: strategy-integration" comment
+    (plus a pending status for the pre-mortem, because a skip is not a pass).
+    The code-review workflow keeps running untouched. `labeled`/`unlabeled`
+    are subscribed so adding the label skips and removing it re-runs, while a
+    label event for any other label is filtered out in resolve - and gets a
+    concurrency bucket of its own in both stages so it cannot cancel a
+    running analysis, exactly like a text edit."""
+    head = "b" * 40
+    pr = {"number": 185, "draft": False, "head": {"sha": head}}
+    events = {
+        "a push": {"action": "synchronize", "pull_request": pr},
+        "si labeled": {
+            "action": "labeled",
+            "label": {"name": "strategy-integration"},
+            "pull_request": pr,
+        },
+        "si unlabeled": {
+            "action": "unlabeled",
+            "label": {"name": "strategy-integration"},
+            "pull_request": pr,
+        },
+        "other labeled": {
+            "action": "labeled",
+            "label": {"name": "unrelated"},
+            "pull_request": pr,
+        },
+        "other unlabeled": {
+            "action": "unlabeled",
+            "label": {"name": "unrelated"},
+            "pull_request": pr,
+        },
+    }
+    resolve_runs = {
+        "a push": True,
+        "si labeled": True,
+        "si unlabeled": True,
+        "other labeled": False,
+        "other unlabeled": False,
+    }
+    stages = {MUTATION: "mutation", PREMORTEM: "premortem"}
+    for name, stage in stages.items():
+        data = _load(name)
+        types = _triggers(data)["pull_request"]["types"]
+        assert "labeled" in types, f"{name}: a label change never reaches the stage"
+        assert "unlabeled" in types, f"{name}: a label change never reaches the stage"
+        guard = _job_if(data, "resolve")
+        for label, event in events.items():
+            # `false` in the guard is a literal; the evaluator reads bare
+            # words as context paths, so seed it like the payload would.
+            context = {
+                "github": {"event": event, "event_name": "pull_request"},
+                "false": False,
+            }
+            decided = bool(_Expr(guard, context).evaluate())
+            assert decided is resolve_runs[label], (
+                f"{name}: resolve on {label} decided {decided}"
+            )
+        resolve = data["jobs"]["resolve"]
+        assert "si_label" in str(resolve.get("outputs", {})), (
+            f"{name}: resolve does not publish the label state"
+        )
+        body = _run(_find_step(resolve, r"^Resolve PR$"))
+        assert 'contains(["strategy-integration"])' in body, (
+            f"{name}: si_label is not read from the PR's labels"
+        )
+        # The probe and the agent job are gated on the label; the post job runs
+        # for the skip so it can say why nothing ran.
+        agent_name, _agent = _agent_job(data)
+        agent_if = _job_if(data, agent_name)
+        post_if = _job_if(data, "post")
+
+        def needs(
+            si_label: str, agent_result: str = "skipped", agent_job: str = agent_name
+        ) -> dict:
+            return {
+                "resolve": {
+                    "result": "success",
+                    "outputs": {"same_repo": "true", "si_label": si_label},
+                },
+                "quota-probe": {
+                    "result": "skipped" if si_label == "true" else "success",
+                    "outputs": {} if si_label == "true" else {"available": "true"},
+                },
+                agent_job: {"result": agent_result, "outputs": {}},
+            }
+
+        for expr, scenario_needs, expected, why in (
+            (agent_if, needs("true"), False, "the agent ran on a labelled PR"),
+            (agent_if, needs("false"), True, "the agent skipped an unlabelled PR"),
+            (
+                post_if,
+                needs("true"),
+                True,
+                "the post job skipped the label skip, so no comment is written",
+            ),
+            (
+                post_if,
+                needs("false"),
+                False,
+                "the post job ran for an unlabelled PR with no result",
+            ),
+            (
+                post_if,
+                needs("false", agent_result="success"),
+                True,
+                "the post job skipped a finished agent job",
+            ),
+        ):
+            decided = _Expr(expr, _run_context_for(scenario_needs)).evaluate()
+            assert decided is expected, f"{name}: {why}"
+        # The skip body comes from the shared, unit-tested generator.
+        post = data["jobs"]["post"]
+        skip_step = _find_step(post, r"^Write label-skip comment$")
+        assert f"--stage {stage}" in _run(skip_step), (
+            f"{name}: the label-skip comment is not generated for {stage}"
+        )
+        assert 'si_label == \'true\'' in str(skip_step.get("if", "")), (
+            f"{name}: the label-skip comment step is not gated on the label"
+        )
+    # The review stage is untouched: it has no label skip at all.
+    review_types = _triggers(_load(REVIEW))["pull_request"]["types"]
+    assert "labeled" not in review_types, (
+        "code-review subscribes to label events; it must keep running"
+    )
+    assert "unlabeled" not in review_types, (
+        "code-review subscribes to label events; it must keep running"
+    )
+    # The pre-mortem's pending status for the skip says a skip is not a pass.
+    premortem = _load(PREMORTEM)
+    report = _find_step(premortem["jobs"]["post"], r"^Report label skip$")
+    assert "state=pending" in _run(report)
+    assert "si_label" in str(report.get("if", ""))
+    assert "skip is not a pass" in _run(report)
+    # A `strategy-integration` label event shares the current-head bucket (the
+    # stage it would run is skipped anyway, so an in-flight analysis is
+    # superseded); any other label event gets a bucket of its own so it cannot
+    # cancel the running analysis with no replacement - the text-edit rule.
+    # Both stages that subscribe to label events are held to it: the
+    # pre-mortem's group also carries its dispatch and text-edit buckets, the
+    # mutation workflow's is the same shape without them.
+    push = {"action": "synchronize", "pull_request": {"number": 185, "head": {"sha": head}}}
+    si = {
+        "action": "labeled",
+        "label": {"name": "strategy-integration"},
+        "pull_request": {"number": 185, "head": {"sha": head}},
+    }
+    other = {
+        "action": "unlabeled",
+        "label": {"name": "unrelated"},
+        "pull_request": {"number": 185, "head": {"sha": head}},
+    }
+    for workflow_name, prefix in (
+        (PREMORTEM, "agent-pre-mortem"),
+        (MUTATION, "agent-mutation-testing"),
+    ):
+        group_template = str(_load(workflow_name)["concurrency"]["group"])
+        buckets = {
+            label: _workflow_expressions(group_template, _run_context(event))
+            for label, event in {"push": push, "si": si, "other": other}.items()
+        }
+        assert buckets["push"] == f"{prefix}-185-current-head", (
+            f"{workflow_name}: {buckets}"
+        )
+        assert buckets["si"] == buckets["push"], (
+            f"{workflow_name}: an si label event does not supersede"
+        )
+        assert buckets["other"] == f"{prefix}-185-label-44828760524", (
+            f"{workflow_name}: a non-si label event must get its own bucket so it does not "
+            "cancel the analysis"
+        )
 
 
 _STUB_OPENCODE = """#!/usr/bin/env bash

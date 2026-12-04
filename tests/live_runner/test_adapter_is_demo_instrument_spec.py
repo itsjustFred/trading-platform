@@ -215,6 +215,11 @@ def test_adapter_implements_takes_the_base_function() -> None:
     assert adapter_implements(_Disconnecting(), BaseLiveAdapter.disconnect) is True
 
 
+def test_adapter_implements_rejects_a_non_function_member() -> None:
+    with pytest.raises(TypeError, match="expects a BaseLiveAdapter method"):
+        adapter_implements(FakeLiveAdapter(), BaseLiveAdapter.is_demo)  # type: ignore[arg-type]
+
+
 # ── N1: an implementation raising NotImplementedError fails closed ────────
 #
 # Each of these pins BOTH paths: the base default ("cannot say", today's

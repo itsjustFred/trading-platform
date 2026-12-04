@@ -68,9 +68,8 @@ from runner.engines.base import (
     BacktestConfig,
     resolve_strategy_parameters,
 )
-from runner.engines.contract import default_signal_exit_fill_for_engine
-from runner.engines.registry import get_engine
 from runner.fees import resolve_fee_model
+from runner.run_request import EngineRunRequest, build_engine_run
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
 from runner.stats import merge_canonical_stats
 from runner.universe_provenance import (
@@ -290,6 +289,11 @@ class JobSpec(BaseModel):
     symbols: list[str] = Field(min_length=1)
     timeframes: list[str] = Field(min_length=1)
     range: JobDateRange
+    #: Optional ISO date before ``range.from`` that extends the loaded data
+    #: window for indicator warmup; trading is still gated to
+    #: ``range.from``..``range.to`` (same contract as ``runner.cli
+    #: --warmup-start``).
+    warmup_start: str = ""
     data: JobData
     fills: Literal["bid_ask"] = FILLS_BID_ASK
     initial_capital: float = Field(100_000.0, gt=0)
@@ -297,6 +301,11 @@ class JobSpec(BaseModel):
     max_position_exposure_pct: float | None = Field(None, gt=0.0)
     max_leverage: float | None = Field(None, gt=0.0)
     modeling_resolution: str = "open_close"
+    #: Signal-exit fill convention (#153/#208). ``None`` leaves the choice to
+    #: the shared builder, which declares the engine's default (``next_open``
+    #: on native, the legacy ``close`` on the frozen engines); an explicit
+    #: value passes through to ``BacktestConfig`` like every other engine knob.
+    signal_exit_fill: Literal["next_open", "close"] | None = None
     fees: str | dict[str, Any] | None = None
     slippage: Literal["none", "zero", "spread", "bps", "auto"] | None = None
     slippage_bps: float | None = Field(None, ge=0.0)
@@ -332,6 +341,29 @@ class JobSpec(BaseModel):
             "params must be a mapping or a list of mappings, got "
             f"{type(value).__name__}"
         )
+
+    @field_validator("warmup_start")
+    @classmethod
+    def _warmup_start_is_iso_date(cls, value: str) -> str:
+        text = str(value or "").strip()
+        if not text:
+            return ""
+        try:
+            date.fromisoformat(text)
+        except ValueError as exc:
+            raise ValueError(
+                f"warmup_start must be an ISO date (YYYY-MM-DD), got {value!r}"
+            ) from exc
+        return text
+
+    @model_validator(mode="after")
+    def _warmup_not_after_range_start(self) -> "JobSpec":
+        if self.warmup_start and date.fromisoformat(self.warmup_start) > self.range.start:
+            raise ValueError(
+                f"warmup_start ({self.warmup_start}) must not be after "
+                f"range.from ({self.range.start.isoformat()})"
+            )
+        return self
 
     @field_validator("symbols", mode="before")
     @classmethod
@@ -393,8 +425,18 @@ class JobSpec(BaseModel):
 
 
 def _canonical_job_payload(job: JobSpec) -> str:
-    """Deterministic JSON of a single-job spec (dedupe keys and digests)."""
-    payload = job.model_dump(mode="python", by_alias=True)
+    """Deterministic JSON of a single-job spec (dedupe keys and digests).
+
+    Top-level ``None`` values — unset optional fields — are excluded: a spec
+    that omits an optional field and one that sets it later must not move
+    every existing job's output-dir digest (#566).
+    """
+    # Excluding ``None`` changed digests once; #565-era job dirs get new names and are recomputed.
+    payload = {
+        key: value
+        for key, value in job.model_dump(mode="python", by_alias=True).items()
+        if value is not None
+    }
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
 
 
@@ -858,28 +900,28 @@ def run_job(
             "market_data strategies only (same restriction as runner.cli run)"
         )
 
-    engine = get_engine(_ENGINE_REGISTRY_NAMES[job.engine])
     parameters = _engine_parameters(job, strategy_path)
-    assert_slippage_supported(engine.name, parameters)
-
-    config = BacktestConfig(
-        strategy_name=job.strategy,
-        symbols=[symbol],
-        timeframe=timeframe,
-        start_date=job.range.start.isoformat(),
-        end_date=job.range.end.isoformat(),
-        initial_capital=job.initial_capital,
-        risk_per_trade_pct=job.risk_per_trade_pct,
-        max_position_exposure_pct=job.max_position_exposure_pct,
-        max_leverage=job.max_leverage,
-        modeling_resolution=job.modeling_resolution,
-        # run_job only implements the platform (native) engine, whose signal
-        # exits fill next-bar-open — declare it explicitly like cmd_run does.
-        signal_exit_fill=default_signal_exit_fill_for_engine(engine.name),
-        data_dir=str(data_root),
-        data_source=job.data.source,
-        parameters=parameters,
+    engine, config = build_engine_run(
+        EngineRunRequest(
+            engine_name=_ENGINE_REGISTRY_NAMES[job.engine],
+            strategy_name=job.strategy,
+            symbols=(symbol,),
+            timeframe=timeframe,
+            start_date=job.range.start.isoformat(),
+            end_date=job.range.end.isoformat(),
+            warmup_start=job.warmup_start,
+            initial_capital=job.initial_capital,
+            risk_per_trade_pct=job.risk_per_trade_pct,
+            max_position_exposure_pct=job.max_position_exposure_pct,
+            max_leverage=job.max_leverage,
+            modeling_resolution=job.modeling_resolution,
+            signal_exit_fill=job.signal_exit_fill,
+            data_dir=str(data_root),
+            data_source=job.data.source,
+            parameters=parameters,
+        )
     )
+    assert_slippage_supported(engine.name, parameters)
     errors = engine.validate_config(config)
     if errors:
         raise JobSpecError("; ".join(errors))

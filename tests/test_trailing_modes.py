@@ -15,7 +15,7 @@ import pytest
 from pydantic import ValidationError
 
 from live_runner import daemon
-from shared.models import LiveDeploymentConfig, LiveSignal
+from shared.models import LiveAccountConfig, LiveDeploymentConfig, LiveSignal
 from shared.trailing import (
     KNOWN_TRAILING_MODES,
     LIVE_ANY_BROKER_TRAILING_MODES,
@@ -327,11 +327,17 @@ def test_repointing_a_percent_deployment_to_a_broker_without_support_is_refused(
 
 
 @pytest.mark.parametrize(
-    ("account_id", "accepted"),
-    [("alp", True), ("ct", False), ("missing", False)],
+    ("account_id", "accepted", "refusal"),
+    [
+        ("alp", True, ""),
+        ("ct", False, "'percent' is not supported"),
+        # G05: an account the config does not define is refused outright -
+        # there is no broker to validate the mode against.
+        ("missing", False, "Unknown live account 'missing'"),
+    ],
 )
 def test_yaml_deployments_validate_percent_against_the_account_broker(
-    tmp_path, account_id: str, accepted: bool
+    tmp_path, account_id: str, accepted: bool, refusal: str
 ) -> None:
     from live_runner.config_parser import parse_live_deployments_config
 
@@ -360,7 +366,7 @@ deployments:
         _accounts, deployments = parse_live_deployments_config(config)
         assert len(deployments) == 1
     else:
-        with pytest.raises(ValueError, match="'percent' is not supported"):
+        with pytest.raises(ValueError, match=refusal):
             parse_live_deployments_config(config)
 
 
@@ -553,8 +559,9 @@ def _stored_row(signal_config: dict):
 def test_stored_row_with_unsupported_trailing_mode_still_loads() -> None:
     """Review finding: a poisoned stored row must not make the whole list raise.
 
-    The write-path validator still rejects the same config (see above); only the
-    read path skips it, and the daemon refuses such signals at signal time.
+    The write-path validator still rejects the same config (see above); the
+    read path quarantines the row - managed, but its entries refused - and
+    the daemon refuses such signals at signal time.
     """
     loaded = _stored_row(
         {"signal_processor_config": {"trailing_mode": "supertrend_flip"}}
@@ -575,17 +582,29 @@ def test_stored_row_load_logs_an_error_for_unsupported_trailing_mode(monkeypatch
         "logger",
         SimpleNamespace(error=lambda msg, *args, **kwargs: errors.append((msg, args, kwargs))),
     )
-    monkeypatch.setattr(daemon_module, "list_live_accounts", lambda: [])
+    monkeypatch.setattr(
+        daemon_module,
+        "list_live_accounts",
+        lambda: [LiveAccountConfig(id="acct-1", broker="alpaca")],
+    )
     monkeypatch.setattr(daemon_module, "list_live_deployments", lambda: [deployment])
 
     _accounts, loaded = asyncio.run(daemon_module._load_db_accounts_and_deployments())
 
+    # G05 quarantine: the invalid row stays loaded and managed - only its
+    # entries are refused - and the ERROR alert names the reason once.
+    from live_runner.runtime import current_runtime
+
+    quarantine = current_runtime().deployment_entry_quarantine
     assert [str(d.id) for d in loaded] == [STORED_ID]
+    assert quarantine[STORED_ID]
+    assert "supertrend_flip" in quarantine[STORED_ID]
     assert len(errors) == 1
     msg, args, kwargs = errors[0]
-    assert "unsupported trailing mode" in msg
+    assert "quarantined" in msg
     assert "supertrend_flip" in str(args)
     assert kwargs["extra"]["data"]["deployment_id"] == STORED_ID
+    assert kwargs["extra"]["data"]["alert"] == "deployment_entry_quarantine"
 
 
 # ── trailing needs a trailable timeframe (#150: never trade untrailed) ───────

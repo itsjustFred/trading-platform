@@ -108,7 +108,7 @@ def compute_stats(
     if trades:
         # #84: net-based stats — gross t.pnl ignores fees and flatters every
         # selection metric. Prefer stored net_pnl, else subtract stored fees.
-        pnls = [_net_trade_pnl(t) for t in trades]
+        pnls = [net_trade_pnl(t) for t in trades]
         winners = [p for p in pnls if p > 0]
         losers = [p for p in pnls if p < 0]
 
@@ -932,7 +932,7 @@ def _resolve_return_convention(
     return periods, trading_dates
 
 
-def _net_trade_pnl(trade: Trade) -> float:
+def net_trade_pnl(trade: Trade) -> float:
     """Net realized PnL for one trade (#84: never silently gross)."""
     if trade.net_pnl is not None:
         return float(trade.net_pnl)
@@ -1219,7 +1219,7 @@ def _realized_max_drawdown_pct(trades: list[Trade], initial_capital: float) -> f
     balance = float(initial_capital)
     balances = [balance]
     for trade in ordered:
-        balance += _net_trade_pnl(trade)
+        balance += net_trade_pnl(trade)
         balances.append(balance)
     return round(-_max_drawdown_pct_manual(balances), 6)
 

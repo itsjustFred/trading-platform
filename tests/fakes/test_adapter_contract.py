@@ -89,15 +89,22 @@ ALPACA_OVERRIDES = frozenset(
 #: answer for this broker (``account_type``/``resolve_exit_position_target``
 #: return the "not proven"/``None`` fail-closed values; ``get_equity`` falls
 #: back to the balance tuple's equity slot, which Alpaca already fills with
-#: true equity).
+#: true equity). The scoped-STOPPED members ``close_positions`` and
+#: ``resolve_owned_positions`` keep their ``NotImplementedError`` defaults:
+#: only the cTrader adapter can name a deployment's own positions.
+#: ``cancel_orders_by_symbol`` keeps its default too: the scoped sweep falls
+#: back to the per-symbol ``cancel_orders`` this adapter does implement.
 ALPACA_INHERITED = frozenset(
     {
         "account_type",
+        "cancel_orders_by_symbol",
+        "close_positions",
         "get_equity",
         "is_demo",
         "order_placement_account_id",
         "order_placement_lock",
         "resolve_exit_position_target",
+        "resolve_owned_positions",
     }
 )
 
@@ -107,8 +114,10 @@ CTRADER_OVERRIDES = frozenset(
         "broker_name",
         "cancel_open_orders",
         "cancel_orders",
+        "cancel_orders_by_symbol",
         "cancel_orphaned_protections",
         "close_all_positions",
+        "close_positions",
         "connect",
         "disconnect",
         "exit_qty_step",
@@ -126,6 +135,7 @@ CTRADER_OVERRIDES = frozenset(
         "listen_executions",
         "position_qty_tolerance",
         "resolve_exit_position_target",
+        "resolve_owned_positions",
         "submit_order",
         "supports_cancel_orders",
         "supports_flatten",

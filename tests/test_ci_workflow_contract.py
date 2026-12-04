@@ -45,6 +45,85 @@ def _run_commands(workflow: dict) -> list[str]:
     ]
 
 
+def test_ohlcv_golden_modules_are_strict_gated() -> None:
+    """Every ``tests/strategies/test_native_goldens*.py`` module must fail,
+    not skip, in ohlcv-data-tests: covered by an ``--also-money-path``
+    pattern and kept out of the lenient ``tests/strategies`` pytest run.
+
+    Derived from disk so a second golden module cannot slip into the
+    lenient step and lose its dataset gate silently.
+    """
+    workflow = _workflow("ohlcv-data-tests.yml")
+    runs = _run_commands(workflow)
+    strategies_dir = ROOT / "tests" / "strategies"
+    # Derive the module set from what the tests actually do, not a filename
+    # prefix: any module that drives the golden discovery/regeneration
+    # helpers is a golden-backed module and needs the strict gate.
+    stems = sorted(
+        path.stem
+        for path in strategies_dir.glob("test_*.py")
+        if "discover_goldens" in path.read_text(encoding="utf-8")
+        or "build_golden_payload" in path.read_text(encoding="utf-8")
+    )
+    assert stems, "expected tests/strategies/test_native_goldens.py to exist"
+
+    strict_patterns = [
+        re.compile(pattern)
+        for command in runs
+        for pattern in re.findall(r"--also-money-path\s+'([^']+)'", command)
+    ]
+    assert strict_patterns, (
+        "ohlcv-data-tests must pass --also-money-path to skip_report.py"
+    )
+
+    # Run commands that invoke pytest on the strategies directory itself
+    # (the lenient step); ``tests/strategies/<file>`` arguments do not match
+    # because a path character follows the directory name.
+    lenient_runs = [
+        command
+        for command in runs
+        if "pytest" in command
+        and re.search(r"(?<!\S)tests/strategies(?!\S)", command)
+    ]
+    assert lenient_runs, "ohlcv-data-tests must run the lenient strategies step"
+
+    for stem in stems:
+        module = f"tests.strategies.{stem}"
+        assert any(pattern.search(module) for pattern in strict_patterns), (
+            f"{module} is not covered by --also-money-path: a dataset "
+            "skip would pass the skip report"
+        )
+        assert any(
+            f"--ignore=tests/strategies/{stem}.py" in command
+            for command in lenient_runs
+        ), (
+            f"{stem} is not --ignore'd in the lenient strategies step: "
+            "it would run without FAIL_ON_MISSING_DATA=1"
+        )
+
+    # And a dedicated step must actually execute each module under the
+    # strict flag: --ignore plus --also-money-path alone would stay green
+    # while the goldens ran nowhere with data.
+    steps = [
+        step
+        for job in workflow["jobs"].values()
+        for step in job.get("steps") or []
+    ]
+    for stem in stems:
+        target = f"tests/strategies/{stem}.py"
+        strict_steps = [
+            step
+            for step in steps
+            if target in str(step.get("run", ""))
+            and "FAIL_ON_MISSING_DATA" in str(step.get("env", {}))
+        ]
+        assert strict_steps, (
+            f"no workflow step runs {target} with "
+            "FAIL_ON_MISSING_DATA set: the golden would never execute "
+            "against the synced dataset"
+        )
+
+
 def test_ci_cancels_only_superseded_pr_runs() -> None:
     workflow = _workflow("ci.yml")
     concurrency = workflow.get("concurrency")
