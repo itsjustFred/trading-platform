@@ -967,6 +967,34 @@ class TestShutdownGuards:
             supervisor.SHUTDOWN_PHASE_NAMES
         )
 
+    def test_every_budgeted_phase_is_dispatched_by_shutdown_cleanup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A phase added to ``SHUTDOWN_PHASE_BUDGETS`` and
+        ``SHUTDOWN_PHASE_NAMES`` but not to ``shutdown_cleanup``'s body would
+        have a budget and never execute - the name-set test above cannot see
+        that. Spying on ``bounded_phase`` proves every budgeted phase is
+        dispatched, in the table's order, on every cleanup."""
+        seen: list[str] = []
+
+        async def _spy(awaitable: Any, *, timeout: float, phase: str) -> bool:
+            seen.append(phase)
+            close = getattr(awaitable, "close", None)
+            if close is not None:
+                close()
+            return True
+
+        monkeypatch.setattr(supervisor, "bounded_phase", _spy)
+
+        async def _probe() -> bool:
+            return await _cleanup()
+
+        assert asyncio.run(_probe()) is True
+        assert seen == [name for name, _ in supervisor.SHUTDOWN_PHASE_BUDGETS], (
+            f"shutdown_cleanup dispatched {seen}; the budget table orders "
+            f"{[n for n, _ in supervisor.SHUTDOWN_PHASE_BUDGETS]}"
+        )
+
     def test_phase_budgets_over_the_documented_worst_case_are_refused(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1324,6 +1352,76 @@ class TestWorkerJoin:
             )
             with pytest.raises(
                 supervisor.WorkerJoinUnsupportedError, match="did not finish"
+            ):
+                await supervisor.require_verifiable_worker_join()
+
+        asyncio.run(_probe())
+
+    def test_probe_timeout_env_override_tightens_the_deadline(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``TP_WORKER_JOIN_PROBE_TIMEOUT_SECONDS`` lets an operator widen
+        the probe deadline on a slow host without a rebuild - and a value
+        that tightens it below a slow-but-working probe refuses startup,
+        proving the env is actually read."""
+
+        class _SlowExecutorLoop:
+            _default_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1
+            )
+
+            async def run_in_executor(
+                self, executor: Any, func: Any, *args: Any
+            ) -> Any:
+                await asyncio.sleep(0.2)
+                return None
+
+        _SlowExecutorLoop.__module__ = "asyncio.base_events"
+
+        async def _probe() -> None:
+            monkeypatch.setattr(
+                asyncio, "get_running_loop", lambda: _SlowExecutorLoop()
+            )
+            monkeypatch.setenv(
+                supervisor.WORKER_JOIN_PROBE_TIMEOUT_ENV, "0.05"
+            )
+            with pytest.raises(
+                supervisor.WorkerJoinUnsupportedError, match="did not finish"
+            ):
+                await supervisor.require_verifiable_worker_join()
+            monkeypatch.setenv(
+                supervisor.WORKER_JOIN_PROBE_TIMEOUT_ENV, "5"
+            )
+            await supervisor.require_verifiable_worker_join()  # must not raise
+
+        asyncio.run(_probe())
+
+    def test_probe_timeout_env_override_rejects_garbage(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A mistyped override must refuse startup (exit 5, not restart-
+        looped), not silently fall back to the default or hang forever."""
+
+        class _ExecutorLoop:
+            _default_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1
+            )
+
+            async def run_in_executor(
+                self, executor: Any, func: Any, *args: Any
+            ) -> Any:
+                return None
+
+        _ExecutorLoop.__module__ = "asyncio.base_events"
+
+        async def _probe() -> None:
+            monkeypatch.setattr(
+                asyncio, "get_running_loop", lambda: _ExecutorLoop()
+            )
+            monkeypatch.setenv(supervisor.WORKER_JOIN_PROBE_TIMEOUT_ENV, "soon")
+            with pytest.raises(
+                supervisor.WorkerJoinUnsupportedError,
+                match=supervisor.WORKER_JOIN_PROBE_TIMEOUT_ENV,
             ):
                 await supervisor.require_verifiable_worker_join()
 

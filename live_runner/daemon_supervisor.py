@@ -45,11 +45,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import os
 import threading
 import time
 from collections.abc import Awaitable, Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from live_runner.base_adapter import BaseLiveAdapter, adapter_implements
 from live_runner.broker_order_conflicts import enforce_broker_order_conflict_halts
@@ -132,6 +133,19 @@ RELEASE_REACTOR_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 #: so an embedder on a very slow host can widen it without monkeypatching;
 #: like the other budgets it is a ceiling on a wait, not a spend.
 WORKER_JOIN_STARTUP_PROBE_TIMEOUT_SECONDS = 5.0
+
+#: Environment override for the probe deadline, so an operator on a host
+#: where even thread-pool creation is slow can widen it without a rebuild.
+#: Must be a positive number of seconds no larger than
+#: ``_WORKER_JOIN_PROBE_TIMEOUT_MAX_SECONDS``; anything else refuses
+#: startup like any other unverifiable join (exit 5, not restart-looped).
+WORKER_JOIN_PROBE_TIMEOUT_ENV = "TP_WORKER_JOIN_PROBE_TIMEOUT_SECONDS"
+_WORKER_JOIN_PROBE_TIMEOUT_MAX_SECONDS = 60.0
+
+#: Sentinel for ``getattr(loop, "_default_executor", ...)``: distinguishes
+#: "foreign loop, attribute absent" (fail closed) from "CPython, executor
+#: not created yet" (``None``, nothing to join).
+_EXECUTOR_ATTRIBUTE_MISSING = object()
 
 #: The ordered shutdown phases and their budgets: name -> seconds. The order
 #: is the contract - ``tests/test_shutdown_budget_contract.py`` pins it, and
@@ -489,6 +503,9 @@ async def shutdown_cleanup(
             and 0 < cleanup_timeout <= DEFAULT_CLEANUP_TIMEOUT_SECONDS
             else DEFAULT_CLEANUP_TIMEOUT_SECONDS
         )
+        # Keyed on ``SHUTDOWN_PHASE_NAMES`` - the names the phase body looks
+        # up - not on the drifted table: a renamed table entry must still
+        # give every real phase its fallback budget.
         budgets = {
             name: per_phase for name in sorted(SHUTDOWN_PHASE_NAMES)
         }
@@ -834,6 +851,32 @@ class WorkerJoinUnsupportedError(RuntimeError):
     """
 
 
+def _worker_join_probe_timeout() -> float:
+    """The probe deadline: the public default, or the env override.
+
+    Read at call time so an operator's unit-file change takes effect on the
+    next start. A malformed or out-of-range value refuses startup with
+    ``WorkerJoinUnsupportedError`` (exit 5): a config that cannot be honoured
+    is a permanent refusal, not something to silently substitute.
+    """
+    raw = os.environ.get(WORKER_JOIN_PROBE_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return WORKER_JOIN_STARTUP_PROBE_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise WorkerJoinUnsupportedError(
+            f"{WORKER_JOIN_PROBE_TIMEOUT_ENV}={raw!r} is not a number of seconds"
+        ) from exc
+    if not 0 < value <= _WORKER_JOIN_PROBE_TIMEOUT_MAX_SECONDS:
+        raise WorkerJoinUnsupportedError(
+            f"{WORKER_JOIN_PROBE_TIMEOUT_ENV} must be in "
+            f"(0, {_WORKER_JOIN_PROBE_TIMEOUT_MAX_SECONDS:g}] seconds; "
+            f"got {raw!r}"
+        )
+    return value
+
+
 async def require_verifiable_worker_join() -> None:
     """Refuse to run the daemon on a loop whose workers the join cannot verify.
 
@@ -856,6 +899,7 @@ async def require_verifiable_worker_join() -> None:
     populates ``_default_executor`` on a real loop, so the probe both
     creates and exercises the pool the join will verify.
     """
+    probe_timeout = _worker_join_probe_timeout()
     loop = asyncio.get_running_loop()
     if not hasattr(loop, "_default_executor"):
         raise WorkerJoinUnsupportedError(
@@ -876,7 +920,7 @@ async def require_verifiable_worker_join() -> None:
         # a foreign loop violating it is the documented residual risk.
         await asyncio.wait_for(
             loop.run_in_executor(None, lambda: None),
-            timeout=WORKER_JOIN_STARTUP_PROBE_TIMEOUT_SECONDS,
+            timeout=probe_timeout,
         )
         executor = getattr(loop, "_default_executor", None)
         if executor is None or not all(
@@ -890,14 +934,14 @@ async def require_verifiable_worker_join() -> None:
         # this is the object ``join_default_executor`` will shut down.
         await asyncio.wait_for(
             loop.run_in_executor(executor, lambda: None),
-            timeout=WORKER_JOIN_STARTUP_PROBE_TIMEOUT_SECONDS,
+            timeout=probe_timeout,
         )
     except WorkerJoinUnsupportedError:
         raise
     except asyncio.TimeoutError as exc:
         raise WorkerJoinUnsupportedError(
             "the event loop's default executor probe did not finish within "
-            f"{WORKER_JOIN_STARTUP_PROBE_TIMEOUT_SECONDS}s, so the shutdown worker "
+            f"{probe_timeout}s, so the shutdown worker "
             "join cannot be verified"
         ) from exc
     except Exception as exc:  # except-kind: propagate - becomes a fail-closed startup refusal
@@ -921,32 +965,32 @@ def join_default_executor(timeout: float) -> None:
     no non-daemon thread behind to hold the interpreter's exit path open again.
     """
     loop = asyncio.get_running_loop()
-    executor = getattr(loop, "_default_executor", None)
-    if executor is None:
+    executor: Any = getattr(
+        loop, "_default_executor", _EXECUTOR_ATTRIBUTE_MISSING
+    )
+    if executor is _EXECUTOR_ATTRIBUTE_MISSING:
         # CPython's loop object stores the executor it created for ``to_thread`` under a private
-        # attribute, so this is the one spelling of the check available. ``None`` means CPython
-        # has simply not created one yet (or this join already ran): nothing to join, nothing to
-        # report. An attribute absent altogether is a foreign loop implementation:
-        # ``to_thread`` work on it would sit on a pool this code cannot see, so
-        # the join cannot verify the workers are done and the lock must not be
-        # released unverified - the same fail-closed outcome as an expired
-        # budget, kept until the OS releases it on process death.
-        if not hasattr(loop, "_default_executor"):
-            logger.error(
-                "Live daemon cannot join its worker threads: the event loop does not expose a "
-                "default executor, so ``asyncio.to_thread`` work may still be running; the "
-                "single-instance lock stays held",
-                extra={
-                    "data": {
-                        "loop_type": type(loop).__name__,
-                        "single_instance_lock": "kept",
-                    }
-                },
-            )
-            raise WorkerJoinTimeout(
-                "the event loop does not expose a default executor, so the "
-                "daemon's worker threads cannot be verified stopped"
-            )
+        # attribute, so this is the one spelling of the check available. An attribute absent
+        # altogether is a foreign loop implementation: ``to_thread`` work on it would sit on a
+        # pool this code cannot see, so the join cannot verify the workers are done and the lock
+        # must not be released unverified - the same fail-closed outcome as an expired budget,
+        # kept until the OS releases it on process death.
+        logger.error(
+            "Live daemon cannot join its worker threads: the event loop does not expose a "
+            "default executor, so ``asyncio.to_thread`` work may still be running; the "
+            "single-instance lock stays held",
+            extra={
+                "data": {
+                    "loop_type": type(loop).__name__,
+                    "single_instance_lock": "kept",
+                }
+            },
+        )
+        raise WorkerJoinTimeout(
+            "the event loop does not expose a default executor, so the "
+            "daemon's worker threads cannot be verified stopped"
+        )
+    if executor is None:
         # ``None`` means CPython has not created the executor yet - no
         # ``to_thread`` work was ever submitted, so there are no worker
         # threads to join. Logged so an operator can tell "never used" from

@@ -1190,10 +1190,11 @@ worker join reads CPython's private `_default_executor`, and a foreign loop poli
 `uvloop`, already in `requirements.txt` for other components) has no executor the join can
 verify, so the daemon refuses to start at all - `WorkerJoinUnsupportedError`, exit 5, before
 the lock is taken. The startup probe that creates and exercises the executor pool is itself
-bounded (`WORKER_JOIN_STARTUP_PROBE_TIMEOUT_SECONDS` = 5s in `live_runner/daemon_supervisor.py`): an
-executor that accepts work but never finishes it is the same exit-5 refusal, not a hung start -
-widen the constant only on a host where even thread-pool creation is slower than that. Do not
-install a loop policy for the live daemon. `systemctl stop` sends SIGTERM, which this build does
+bounded (`WORKER_JOIN_STARTUP_PROBE_TIMEOUT_SECONDS` = 5s in `live_runner/daemon_supervisor.py`,
+overridable via `TP_WORKER_JOIN_PROBE_TIMEOUT_SECONDS` in the unit's environment, valid range
+(0, 60] seconds): an executor that accepts work but never finishes it is the same exit-5 refusal,
+not a hung start - widen the env var only on a host where even thread-pool creation is slower
+than the default. Do not install a loop policy for the live daemon. `systemctl stop` sends SIGTERM, which this build does
 not handle: the daemon dies immediately with no drain (graceful SIGTERM shutdown is a separate
 change). Deploy this build as stop, deploy, start - the first rollout is **not** protected against
 a daemon already running an older, lockless build: stop the old daemon before starting this one.
