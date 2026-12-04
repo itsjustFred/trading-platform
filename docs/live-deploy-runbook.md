@@ -10,6 +10,11 @@ Status: credential-gated as of 2026-07-13.
 - Alpaca account blocks `ACC1..3` (Nitro, RamJet, RocketFuel) contain paper endpoints only; IDs werden aus `.accounts.env` aufgeloest, nicht hier dokumentiert.
 - Discord signal ingestion was removed (maintainer decision 2026-11-26): stored `discord` deployments are retired and never trade. Discord remains only as the ops-alert webhook (`OPS_ALERT_WEBHOOK_URL`).
 - cTrader credentials are demo credentials if the cTrader smoke is run.
+- Deployment validity has one entry point, `live_runner/deployment_validation.py::validate_deployment`,
+  run by deployment create and account re-point (the viewer API and
+  `shared/database.py::create_live_deployment` / `shared/database.py::update_live_deployment_account`),
+  the YAML config load and the daemon's stored-row load (see "Deployment validation and quarantine"
+  below).
 - Trailing stops: live support is per broker (see "Live Trailing Stops" below). Alpaca executes
   `none` and `percent`; cTrader executes `none` only. Any other combination is rejected when the
   deployment is validated and again at signal time, before anything reaches the broker — including
@@ -92,6 +97,40 @@ Payloads are
 redacted with the same rules as the JSON log formatter before they leave the process. Only the
 live daemon installs the sink today; other entry points are unaffected.
 
+## Deployment validation and quarantine
+
+`live_runner/deployment_validation.py::validate_deployment` is the single validity check. Every
+entry point runs it: deployment create and account re-point (the viewer API delegates to
+`shared/database.py::create_live_deployment` and `shared/database.py::update_live_deployment_account`,
+which compose the same rule functions because `shared` must not import `live_runner`), the YAML
+config load (`live_runner/config_parser.py::parse_live_deployments_config`, used by preflight) and
+the daemon's stored-row load (`live_runner/daemon.py::_load_db_accounts_and_deployments`).
+
+A deployment that fails is refused at create, re-point and YAML load with the rule's reason. The
+YAML load validates the **whole file**: one invalid deployment — including an `account_id` the
+file's own `accounts:` list does not define — refuses the entire config parse and fails the
+preflight for every deployment in it, not just the bad one. Migration note: every `account_id` a
+deployment references must be declared in the file's own `accounts:` list — a config that relied on
+runtime account discovery now fails to parse. (Before G05 an unknown `account_id` was only a
+warning there.)
+
+A **stored** row that fails is different: the daemon never drops it. Quarantine keeps it in
+`deployment_snapshot`, the STOP/PAUSE enforcement sets and the adapter-retention sets exactly as
+before — STOP flattening, strategy exits, trailing amendments, breaker scopes and reconciliation
+all keep working for it — and marks it non-dispatchable for **entries** only. The entry gate's
+`deployment_quarantine` step refuses each entry signal with the validation reason, recorded like
+every other gate refusal. The daemon logs one ERROR with `data.alert`
+`deployment_entry_quarantine` per row per reason (not every sync tick); fix the row or retire it
+and the quarantine lifts on the next load. A malformed loss-breaker value in `.accounts.env` —
+including a *global* `LOSS_BREAKER_*` key — quarantines every deployment for entries the same
+way: nothing is disconnected or unloaded, and entries stay refused until the file parses again.
+
+Retired `discord` rows are the one exemption: they are recognised as retired, not invalid, so they
+skip `validate_deployment` entirely and keep only the legacy trailing-mode check plus their single
+retirement WARNING. That is safe because nothing can dispatch their entries — Discord signal
+ingestion was removed — so the settings validators that quarantine entries have nothing to protect.
+Their STOP/PAUSE enforcement, exits and reconciliation work like any other row's.
+
 ## Live Trailing Stops
 
 Per-broker facts (supported modes and timeframes): `shared/broker_facts.py::BROKER_FACTS`,
@@ -131,10 +170,11 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   against the adapter that would submit the order (broker table and the adapter's own
   `supports_stop_amendment` flag). A refused signal is not traded; a requested trail is never
   dropped silently.
-- Stored rows: a stored deployment whose trailing override no live broker executes, or whose
-  processor's own default one does not, still loads (so it stays listed and can be stopped); the
-  daemon logs an error for it at load and every signal it produces is refused before it reaches
-  the broker.
+- Stored rows: a stored deployment that fails validation — a trailing override no live broker
+  executes, a processor default one does not, or any other broken rule — is quarantined, not
+  dropped (see "Deployment validation and quarantine"): it stays listed and manageable, STOP/PAUSE
+  enforcement and exits keep working, and every entry signal it produces is refused by the entry
+  gate before it reaches the broker.
 
 **How `percent` is executed (Alpaca)**
 
@@ -212,7 +252,7 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   failure on every pass and nothing is amended.
 - Real-money accounts are never amended: the loop only receives connected demo/paper adapters,
   the same hard block that applies to orders.
-**Verified on Alpaca paper (2026-11-16, parts re-checked 2026-11-20)**
+**Verified on Alpaca paper (2026-11-16, parts re-checked 2026-11-20 and 2026-12-03)**
 
 Probe on a paper account (endpoint host checked as `paper-api.alpaca.markets`): 1 share of `F`
 as a market bracket entry (stop 3 % below, take profit 5 % above), then listings, a replace and a
@@ -254,8 +294,12 @@ clean-up.
 - The orphan sweep re-reads the working book after its cancels, as the flatten does, and reports
   anything it cancelled that is still resting as a failure so the sweep is incomplete: Alpaca
   keeps a cancel it accepted listed as `pending_cancel` until it settles, and a leg that is
-  still listed can still fill. A verification it cannot make is a failure too. (An accepted
-  cancel that left the leg resting is *not* reported as `pending_cancel` here, unlike the
+  still listed can still fill. The re-read is bounded - up to 7 reads 0.5 s apart (~3 s,
+  `live_runner/alpaca_adapter.py::_CANCEL_VERIFY_ATTEMPTS`) - because paper keeps an accepted
+  cancel listed for ~0.5-1.0 s, so a single immediate re-read reports legs already on their
+  way out and refuses every bracket flatten (#569). A verification it cannot make is a
+  failure too. (An accepted cancel that left the leg resting is *not* reported as
+  `pending_cancel` here, unlike the
   entry-cancel sweep: the daemon gates the STOPPED stamp on this sweep being `complete`, and
   `pending_cancel` does not make an outcome incomplete, so it would be read as a clean sweep.)
 - That verification is scoped to the symbols the sweep cancelled, and the scope is those
@@ -296,6 +340,21 @@ clean-up.
   recorded (filled-parent) shape are pinned by `tests/test_alpaca_adapter.py`, which reproduces
   it. Re-run the sweep check at the next regular session to confirm on the live shape
   (tracked in #322).
+- Paper run of the filled-bracket shape (2026-12-03, regular session, soak account with one
+  deployment and no SPY exposure, symbol SPY qty 1 market brackets TP +5 % / SL -5 %, driven
+  through the real `AlpacaLiveAdapter` on main `5423e05f`; account verified flat with no open
+  orders before and after; #322). Confirmed again: parent `filled`, take-profit leg `new`,
+  stop leg `held`; `status=open` (flat and nested) does not list the held stop leg while
+  `status=all`, `nested=true` under the filled parent does; the held leg's `submitted_at`
+  carries microsecond precision; cancelling the take profit cancels the stop leg at once and
+  both read back `canceled` with `filled_qty == 0`; a refused close restores a stop at the
+  leg's own price, sized from the live position. **`close_all_positions()` failed on both
+  runs** with `refused ['SPY:orders-still-working:<TP leg id>']`: the verify re-read ran once,
+  immediately after the cancels, while an accepted cancel stays listed as `new` for ~0.5-1.0 s
+  on paper - every bracket flatten was refused and a stop restored instead. That fails closed
+  (the position keeps a stop), but a STOPPED deployment or a kill-switch FLATTEN could not
+  flatten Alpaca. Fixed by the bounded verify re-read (#569); the flatten still needs
+  re-verification on paper after that fix.
 - `PATCH /v2/orders/{id}` on the `held` stop leg is accepted: the response is a new order id,
   `held`, with the new `stop_price`; the parent's `legs` then show the new stop and the unchanged
   take-profit leg. Through the adapter the stop moved 11.35 -> 11.52 with the take profit intact.

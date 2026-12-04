@@ -8,8 +8,11 @@ Actions (#470, #477).
 Implementation: `runner/job.py` (`JobSpec`, `expand_jobs`, `run_job`,
 `run_jobs`, `load_spec`, `manifest_sha256`, `verify_manifest_pin`).
 
-Every engine `BacktestConfig` — this entry point's and the legacy callers'
-(`runner.cli run`, the grid/matrix/walk-forward/optimizer cell runners) — is
+Every engine `BacktestConfig` — this entry point's, the legacy callers'
+(`runner.cli run`, the grid/matrix/walk-forward/optimizer cell runners) and
+the `scripts/` backtest utilities (`engine_equivalence`,
+`regenerate_backtests`, `overnight_strategy_discovery`,
+`intraday_volatility_breakout_audit/run_native_window`) — is
 built through the one shared request→config builder,
 `runner/run_request.py` (`EngineRunRequest`, `build_backtest_config`,
 `build_engine_run`), so "spec/request → engine config" has a single
@@ -42,6 +45,7 @@ Optional execution fields (all default to the `runner.cli run` defaults):
 | `signal_exit_fill` | `next_open` (default on native) or `close` — the #153/#208 signal-exit fill convention; unset resolves to the engine's declared default via the shared builder |
 | `fees` | `"zero"` or `{rate, flat_per_trade}` — the #84 mandatory cost declaration |
 | `slippage`, `slippage_bps`, `slippage_default_bps` | the #130 fill-price model params |
+| `warmup_start` | optional ISO date before `range.from` that extends the loaded data window for indicator warmup; trading is still gated to `range.from`..`range.to` (same contract as `runner.cli --warmup-start`) |
 
 Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
 

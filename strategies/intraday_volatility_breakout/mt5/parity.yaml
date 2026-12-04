@@ -1,0 +1,17 @@
+version: 1
+ea: IntradayVolatilityBreakout.mq5
+model: 1
+reason: >-
+  First real parity target (#477): the EA and the native strategy were both
+  ported from the same reference reports, so any divergence here is a real
+  signal rather than an expected broker-model difference.  One month per run
+  keeps the Windows tester time bounded while covering several trade setups.
+runs:
+  - symbol: EURUSD
+    tf: H1
+    from: "2018-03-01"
+    to: "2018-03-31"
+  - symbol: NAS100
+    tf: M15
+    from: "2018-03-01"
+    to: "2018-03-31"

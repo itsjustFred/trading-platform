@@ -1244,13 +1244,17 @@ def test_a_held_stop_leg_the_broker_will_not_cancel_keeps_the_position_protected
     assert client.submitted == []
 
 
-def test_a_held_leg_left_working_is_reported_as_still_working() -> None:
+def test_a_held_leg_left_working_is_reported_as_still_working(
+    monkeypatch,
+) -> None:
     """The re-read must see the leg: a pending_cancel bracket leg still rests.
 
     ``cancel_settles=False`` reproduces the window where the broker accepted the
-    cancels and keeps listing the legs. The flatten reports them - fail closed and
-    retried - instead of closing a position it did not disarm.
+    cancels and keeps listing the legs past the bounded verify window. The
+    flatten reports them - fail closed and retried - instead of closing a
+    position it did not disarm.
     """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
     client = _BracketPositionClient(
         positions=[_FakePosition("AAPL", 10.0)], cancel_settles=False
     )
@@ -1269,7 +1273,9 @@ def test_a_held_leg_left_working_is_reported_as_still_working() -> None:
     assert client.submitted == []
 
 
-def test_a_symbol_less_leg_left_working_is_reported_as_still_working() -> None:
+def test_a_symbol_less_leg_left_working_is_reported_as_still_working(
+    monkeypatch,
+) -> None:
     """The re-read places the leg the same way the cancel list did.
 
     A pending_cancel leg that carries no symbol of its own is still on this
@@ -1278,6 +1284,7 @@ def test_a_symbol_less_leg_left_working_is_reported_as_still_working() -> None:
     refused by the broker for the quantity the leg reserves, after the position's
     own stop had already been cancelled.
     """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
     client = _BracketPositionClient(
         positions=[_FakePosition("AAPL", 10.0)], cancel_settles=False
     )
@@ -1290,6 +1297,111 @@ def test_a_symbol_less_leg_left_working_is_reported_as_still_working() -> None:
     assert problem.startswith("AAPL:orders-still-working:")
     assert "sl-leg" in problem
     assert client.close_calls == []
+
+
+class _LateSettlingBracketClient(_BracketPositionClient):
+    """An accepted bracket cancel stays listed for N working-book reads (#569).
+
+    Paper 2026-12-03 (#322): an accepted cancel stays listed as ``new`` for
+    ~0.5-1.0 s, so the verify re-read that ran once, immediately after the
+    cancels, still saw the legs and refused every bracket flatten.
+    ``settle_after_reads`` counts the ``get_orders`` calls made after the
+    first cancel - each verify re-read lists the book more than once (the
+    open listing and the held-leg lookup), so the count is broker reads, not
+    polls. The orders read ``pending_cancel`` until the count passes it,
+    then ``canceled``; ``None`` never settles.
+    """
+
+    def __init__(
+        self, *args: Any, settle_after_reads: int | None = 4, **kwargs: Any
+    ) -> None:
+        super().__init__(*args, cancel_settles=False, **kwargs)
+        self._settle_after_reads = settle_after_reads
+        self._post_cancel_reads = 0
+        self._cancel_seen = False
+
+    def cancel_order_by_id(self, order_id: str) -> None:
+        self._cancel_seen = True
+        super().cancel_order_by_id(order_id)
+
+    def get_orders(self, filter=None):  # noqa: A002 - mirrors alpaca-py
+        if (
+            self._cancel_seen
+            and self._settle_after_reads is not None
+            and self._post_cancel_reads >= self._settle_after_reads
+        ):
+            for resting_order in (*self.orders, *self.parent.legs):
+                if _status_text(resting_order) == "pending_cancel":
+                    resting_order.status = "canceled"
+        if self._cancel_seen:
+            self._post_cancel_reads += 1
+        return super().get_orders(filter)
+
+
+def test_flatten_succeeds_when_the_cancel_settles_inside_the_verify_window(
+    monkeypatch,
+) -> None:
+    """The verify re-read waits out Alpaca's async cancel before giving up.
+
+    Paper 2026-12-03 (#322): an accepted cancel stays listed for ~0.5-1.0 s,
+    so the single immediate re-read refused every bracket flatten with
+    ``orders-still-working`` and restored a stop instead of closing. A cancel
+    that settles inside the bounded window must let the flatten close.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _LateSettlingBracketClient(
+        positions=[_FakePosition("AAPL", 10.0)], settle_after_reads=4
+    )
+
+    outcome = asyncio.run(_adapter(client).close_all_positions())
+
+    assert outcome.complete is True
+    assert outcome.failed == ()
+    assert client.cancelled == ["tp-leg", "sl-leg"]
+    assert client.close_calls == ["AAPL"]
+    assert client.positions == []
+    assert client.submitted == []
+
+
+def test_flatten_abandons_when_the_cancel_stays_listed_past_the_verify_window(
+    monkeypatch,
+) -> None:
+    """The window is bounded: a cancel that never settles still refuses.
+
+    Same fail-closed outcome as before the fix - ``orders-still-working``,
+    no close attempted, and the still-working leg keeps protecting the
+    position so no second stop is placed.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _LateSettlingBracketClient(
+        positions=[_FakePosition("AAPL", 10.0)], settle_after_reads=None
+    )
+
+    outcome = asyncio.run(_adapter(client).close_all_positions())
+
+    assert outcome.complete is False
+    (problem,) = outcome.failed
+    assert problem.startswith("AAPL:orders-still-working:")
+    assert client.close_calls == []
+    assert client.submitted == []
+
+
+def test_the_orphan_sweep_waits_out_a_slow_cancel_before_reporting_it(
+    monkeypatch,
+) -> None:
+    """The orphan sweep's verify has the same ~0.5-1.0 s paper window (#569).
+
+    Its cancels are verified by the same kind of re-read, so a cancel that
+    settles inside the bounded window is not reported ``still-working`` and
+    the sweep completes.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _LateSettlingBracketClient(positions=[], settle_after_reads=4)
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert outcome.complete is True
+    assert outcome.failed == ()
 
 
 def test_a_refused_cancel_is_not_excused_for_an_order_that_filled() -> None:
@@ -1599,14 +1711,16 @@ def test_flatten_refuses_a_full_held_leg_page() -> None:
         asyncio.run(_adapter(client).close_all_positions())
 
 
-def test_the_orphan_sweep_verifies_the_cancels_it_sent() -> None:
+def test_the_orphan_sweep_verifies_the_cancels_it_sent(monkeypatch) -> None:
     """An accepted cancel is not a removed leg, and the sweep has to check.
 
     Alpaca keeps a cancel it accepted listed as ``pending_cancel`` until it settles,
     and a leg that is still listed can still fill. The daemon gates the STOPPED stamp
     on this sweep being complete, so a sweep that counted the acknowledgement as done
     would let a deployment be stamped stopped over a leg that can open a short.
+    ``cancel_settles=False`` keeps the legs listed past the bounded verify window.
     """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
     client = _BracketPositionClient(positions=[], cancel_settles=False)
 
     outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
@@ -1619,13 +1733,15 @@ def test_the_orphan_sweep_verifies_the_cancels_it_sent() -> None:
     assert outcome.completed == 2, "the broker did accept both cancels"
     # The held leg is only visible under its filled parent, so the verification
     # cannot be an open-orders re-read: it has to be the whole working book.
+    # The bounded verify re-reads it, so there is one ``status=all`` listing
+    # before the cancels plus one per verify poll.
     verified_with = [
         request
         for request in client.order_filters
         if str(getattr(getattr(request, "status", None), "value", "open")).lower()
         == "all"
     ]
-    assert len(verified_with) == 2
+    assert len(verified_with) > 2
     assert verified_with[-1].nested is True
 
 
