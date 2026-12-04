@@ -373,6 +373,12 @@ def test_regenerate_sizing_fallback_ignores_pynecore_fixed_risk(
         ({"fee_model": None}, []),
         ({"slippage_defaults": {}}, []),
         ({"slippage_model": None}, []),
+        # Case/whitespace-insensitive gross spellings still agree.
+        ({"fees": "Zero"}, []),
+        ({"fees": " zero "}, []),
+        # ``slippage='none'`` plus a tuning key is a cost declaration in
+        # ``slippage_declared`` and must be refused, not silently dropped.
+        ({"slippage": "none", "slippage_bps": 1.0}, ["slippage", "slippage_bps"]),
     ],
 )
 def test_regenerate_refuses_strategy_declared_cost_model(
@@ -634,6 +640,76 @@ def test_restore_backups_migrates_legacy_target_schema(
         }
     assert {"tags", "equity_curve", "sharpe_ratio", "p_value"} <= columns
     assert (legacy_dir / "backtests" / "bt-seed.trades.json").exists()
+
+
+def test_ensure_sqlite_schema_creates_missing_parent_dir(tmp_path):
+    """A restore target deep inside a not-yet-existing data dir must get its
+    parent directories created, not fail on ``unable to open database file``."""
+    from scripts import regenerate_backtests as script
+
+    target = tmp_path / "nested" / "deeper" / "backtests.db"
+    script._ensure_sqlite_schema(target)
+
+    assert target.exists()
+    with sqlite3.connect(target) as connection:
+        assert connection.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'backtests'"
+        ).fetchone() == ("backtests",)
+
+
+def test_ensure_sqlite_schema_sets_busy_timeout(monkeypatch, tmp_path):
+    """The restore engine must carry a lock timeout so a contended database
+    fails instead of hanging the restore forever."""
+    import sqlalchemy
+
+    from scripts import regenerate_backtests as script
+
+    captured = {}
+    real_create_engine = sqlalchemy.create_engine
+
+    def spy(*args, **kwargs):
+        captured.update(kwargs)
+        return real_create_engine(*args, **kwargs)
+
+    monkeypatch.setattr(sqlalchemy, "create_engine", spy)
+    script._ensure_sqlite_schema(tmp_path / "backtests.db")
+
+    assert captured["connect_args"]["timeout"] == 30.0
+
+
+def test_restore_backups_prefers_canonical_snapshot_name(
+    isolated_db, tmp_path
+):
+    """With ``backtests.db`` and a legacy-named snapshot both present, the
+    canonical name wins — the legacy file here has an emptied ``backtests``
+    table, so picking it would restore an empty corpus. The legacy name
+    sorts before ``backtests.db`` so a first-match fallback cannot pass."""
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = _seed_corpus(isolated_db, tmp_path)
+    other_dir = tmp_path / "other"
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+
+    script._dump_sqlite_backup(script._existing_db_path(), backup_dir)
+    (backup_dir / "archive.sqlite").write_bytes(
+        (backup_dir / "backtests.db").read_bytes()
+    )
+    with sqlite3.connect(backup_dir / "archive.sqlite") as connection:
+        for table in ("backtests", "trades", "equity_points", "drawings", "indicators"):
+            connection.execute(f'DELETE FROM "{table}"')
+    script._backup_json_files(backtests_dir, backup_dir)
+
+    sqlite_restored, json_restored = script.restore_backups(
+        backup_dir, data_dir=other_dir
+    )
+
+    assert (sqlite_restored, json_restored) == (1, 1)
+    with sqlite3.connect(other_dir / "backtests.db") as connection:
+        assert connection.execute("SELECT id FROM backtests").fetchall() == [
+            ("bt-seed",)
+        ]
 
 
 def test_restore_backups_replaces_existing_target_rows(
