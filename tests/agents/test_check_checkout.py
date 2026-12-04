@@ -86,7 +86,7 @@ def _run(repo: Path, head_sha: str, *, quota: str = "") -> subprocess.CompletedP
         capture_output=True,
         text=True,
         cwd=str(repo),
-        env=env,
+        env=env,  # sandbox-env: _env() is sandboxed_env() plus HEAD_SHA/QUOTA
         timeout=60,
     )
 

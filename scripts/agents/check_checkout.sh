@@ -3,8 +3,9 @@
 # quota path undo what a cut-off run left behind. This is the shared, single
 # copy of what used to be the mutation job's inline "Check checkout is
 # unchanged" step; the review and pre-mortem stages keep their own guard
-# inside run_agent.sh (their agents may not edit at all, so the check runs
-# before a verdict is even looked for).
+# inside run_agent.sh - it runs after the verdict parse, and the quota path
+# exits 0 before either check (their agents may not edit at all, so a dirty
+# tree on a normally finished run still fails there).
 #
 # The mutation agent is allowed to edit files while it works - applying a
 # mutation is the job - so a dirty tree or a moved HEAD is only a problem
@@ -35,6 +36,7 @@ if [[ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]] || [[ -n "$(git status --porcela
   if [[ "${QUOTA:-}" = "true" ]]; then
     echo "::warning::The agent run ended on quota and left the checkout modified; reverting it so the 'not run: quota' result can post."
     git status --porcelain
+    git diff "$HEAD_SHA"
     git reset --hard "$HEAD_SHA"
     git clean -fd
     if [[ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]] || [[ -n "$(git status --porcelain)" ]]; then
