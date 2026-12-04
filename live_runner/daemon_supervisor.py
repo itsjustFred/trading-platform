@@ -104,10 +104,15 @@ STOP_SCHEDULER_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 #: Budget for disconnecting every broker adapter concurrently.
 DISCONNECT_ADAPTERS_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 #: Budget for flushing and closing the raw-signal archive. The phase's inner
-#: deadline is deliberately tighter (``min(5.0, budget)``): the archive writer
-#: is a daemon thread, so an overrun cannot hold the interpreter open - the
-#: leftover records are named by the archive-loss check instead.
+#: deadline is deliberately tighter (``min(CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS,
+#: budget)``): the archive writer is a daemon thread, so an overrun cannot
+#: hold the interpreter open - the leftover records are named by the
+#: archive-loss check instead. The phase budget stays the outer bound if the
+#: archive ignores its own deadline.
 CLOSE_ARCHIVE_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
+#: The deadline handed to ``SignalArchive.close`` inside the close_archive
+#: phase - deliberately tighter than the phase budget above.
+CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS = 5.0
 #: Budget for releasing the Twisted reactor's thread pool (cTrader).
 RELEASE_REACTOR_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 
@@ -334,7 +339,15 @@ async def cancel_and_wait(tasks: Iterable[asyncio.Task[None]], *, timeout: float
         # A second cancel: the first was ignored, and this phase is over.
         task.cancel()
     if unfinished:
-        raise TimeoutError(f"{len(unfinished)} task(s) did not finish after being cancelled")
+        timeout_error = TimeoutError(
+            f"{len(unfinished)} task(s) did not finish after being cancelled"
+        )
+        if failures:
+            # Tasks that failed AND tasks that ignored the cancel are both
+            # real: the timeout is the phase's verdict, but the failure must
+            # not be discarded - chain it so the crash stays visible.
+            raise timeout_error from failures[0]
+        raise timeout_error
     if failures:
         # A loop or listener that ended in an error while it was being cancelled
         # did not stop cleanly, so the shutdown must not report a clean exit.
@@ -582,16 +595,20 @@ async def shutdown_cleanup(
     # 6. (close_archive) Flush the raw-signal archive: records still queued by
     #    the just-cancelled listeners must reach disk before exit. Off the
     #    event loop: close() joins the writer thread, so it runs under the same
-    #    bounded phase as everything else. The 5 s handed to close() is the
-    #    archive's own flush deadline - deliberately tighter than the phase
-    #    budget, which stays the outer bound if the archive ignores it.
+    #    bounded phase as everything else. ``CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS``
+    #    handed to close() is the archive's own flush deadline - deliberately
+    #    tighter than the phase budget, which stays the outer bound if the
+    #    archive ignores it.
     #    A close() that raises is a failed phase, not a warning: the phase
     #    machinery records it (with the traceback) and the archive-loss check
     #    at the end still names any records the failed flush left behind.
     async def _close_signal_archive() -> None:
         await asyncio.to_thread(
             get_signal_archive().close,
-            timeout=min(5.0, budgets["close_archive"]),
+            timeout=min(
+                CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS,
+                budgets["close_archive"],
+            ),
         )
 
     ok &= await bounded_phase(
