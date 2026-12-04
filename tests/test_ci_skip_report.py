@@ -1197,3 +1197,16 @@ def test_every_money_path_importing_module_is_classified() -> None:
         "classify them so their skips cannot pass silently: "
         + ", ".join(unclassified)
     )
+
+
+def test_job_grid_differential_modules_stay_gated():
+    """The anchored ``MUST_NOT_SKIP_PATTERNS`` entries covering the
+    job-grid/job-spec/run-request differentials must keep matching the
+    real module paths — a rename or package split would silently un-gate
+    the money-path tests the patterns exist to protect."""
+    tests_root = Path(__file__).resolve().parents[1] / "tests"
+    for rel in ("test_job_grid.py", "test_job_spec.py", "test_run_request.py"):
+        path = tests_root / rel
+        assert path.is_file(), rel
+        classname = "tests." + path.stem
+        assert is_money_path(classname), classname

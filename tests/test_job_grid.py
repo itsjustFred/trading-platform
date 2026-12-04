@@ -474,6 +474,20 @@ def test_run_job_reverifies_manifest_pin_after_engine_run(store, monkeypatch):
         run_cell_job(spec, data_dir=data_root)
 
 
+def test_run_cell_job_artifact_paths_do_not_survive(store):
+    """``run_cell_job``'s scratch directory is deleted on return — the
+    ``JobResult`` artifact paths dangle afterwards by contract. Pin it:
+    a future caller reading ``result_path`` post-return fails loudly
+    here, not silently in production."""
+    data_root, _sha = store
+    spec = cell_job_spec(**_cell_kwargs(data_root))
+    assert spec is not None
+    job_result = run_cell_job(spec, data_dir=data_root)
+    for attr in ("result_path", "trades_path", "stats_path"):
+        path = getattr(job_result, attr, None)
+        assert path is None or not Path(path).exists(), (attr, path)
+
+
 def test_grid_cell_payload_matches_legacy(monkeypatch):
     """``grid_tester._run_grid_cell`` routed through ``run_job`` must
     return the SAME cell payload the legacy direct ``engine.run`` path
@@ -1032,27 +1046,47 @@ def test_no_runner_reads_canonical_stats_off_a_job_result():
         assert not re.search(r"run_cell_job\([^)]*\)\.stats\b", source), (
             module.__name__
         )
+    # The two runners that build cell payloads from a JobResult must go
+    # through ``cell_stats`` — the single stats-convention decision
+    # point. (``backtest_grid`` re-persists the full artifact instead;
+    # its docstring records why it does not consume the helper.)
+    for module in (tester_module, matrix_module):
+        assert "cell_stats(" in Path(module.__file__).read_text()
+
+
+def test_engine_stats_snapshot_precedes_canonical_post_processing():
+    """``run_job`` must snapshot ``engine_stats`` BEFORE
+    ``attach_daily_equity``/``merge_canonical_stats`` run — the cell
+    stats convention is "the engine's own stats", and moving the
+    snapshot below the post-processors would silently feed routed cells
+    canonical venue-annualised metrics that legacy cells never report.
+    Source-order pin, like the other static guards in this file."""
+    import runner.job as job_module
+
+    source = Path(job_module.__file__).read_text()
+    snapshot = source.index("engine_stats = dict(result.stats")
+    attach = source.index("attach_daily_equity(", snapshot)
+    merge = source.index("merge_canonical_stats(", snapshot)
+    assert snapshot < attach < merge
 
 
 def test_no_engine_source_writes_equity_frequency_marker():
     """``_run_backtest_in_process_body`` skips ``attach_daily_equity`` when
     ``meta.data["equity_frequency"]`` is already present; only
     ``runner.daily_equity`` may write that key. An engine writing it
-    would silently suppress the attach on legacy cells too."""
-    import runner.engine_pkg
-    import runner.engines
+    would silently suppress the attach on legacy cells too. The scan
+    covers ALL of ``runner/`` — not just the engine packages — so a new
+    engine or converter anywhere under it is caught; the two known
+    non-engine files are the writer and the cell-path reader."""
+    import runner
 
-    roots = [
-        Path(runner.engines.__file__).parent,
-        Path(runner.engine_pkg.__file__).parent,
-    ]
-    offenders = [
-        path
-        for root in roots
-        for path in root.rglob("*.py")
+    runner_root = Path(runner.__file__).parent
+    offenders = {
+        path.relative_to(runner_root).as_posix()
+        for path in runner_root.rglob("*.py")
         if "equity_frequency" in path.read_text()
-    ]
-    assert offenders == []
+    }
+    assert offenders == {"daily_equity.py", "backtest_grid.py"}
 
 
 def test_routed_cell_strips_venue_inputs_from_execution_context(
@@ -1277,6 +1311,16 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
     assert _result_venue_context(
         BacktestResult.load(legacy_record["output"])
     ) == _result_venue_context(BacktestResult.load(job_record["output"]))
+    # The top-level venue FALLBACKS ``_result_venue_context``/
+    # ``book_asset_class`` read (``asset_class``/``source``/``data_dir``)
+    # must also match — the ``execution_context`` strip does not touch
+    # them, so a routed artifact carrying one the legacy artifact lacks
+    # would silently switch the annualisation convention.
+    for key in ("asset_class", "source", "data_dir"):
+        assert (
+            job_payload["meta"]["data"].get(key)
+            == legacy_payload["meta"]["data"].get(key)
+        ), key
     legacy_meta = dict(legacy_payload["meta"])
     job_meta = dict(job_payload["meta"])
     legacy_meta.pop("created_at")
