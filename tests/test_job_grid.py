@@ -529,8 +529,19 @@ def _cell_sqlite_snapshot(run_id: str):
     return record_dump, record_data, trade_dumps, equity_dumps
 
 
+@pytest.mark.parametrize(
+    "asset_class,symbol",
+    [
+        ("equities", "PARITY"),
+        # The manifest's asset_class disagrees with what the symbol-shape
+        # heuristics guess for "PARITY" (non-crypto shape -> 252). The
+        # legacy cell path never sees the manifest class, so a routed cell
+        # must persist the SAME annualisation — not the manifest's 365.
+        ("crypto", "PARITY"),
+    ],
+)
 def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
-    store, tmp_path, monkeypatch, isolated_db
+    asset_class, symbol, tmp_path, monkeypatch, isolated_db
 ):
     """The SAME grid cell run through the legacy engine path and through
     ``run_job`` must persist the same ``{run_id}.trades.json`` payload and
@@ -542,14 +553,18 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
     """
     import runner.backtest_grid as bg
 
-    data_root, _sha = store
+    data_root = tmp_path / "store"
+    ohlcv_store.write_frame(
+        data_root, "testsrc", symbol, "1h", _two_sided_frame(),
+        asset_class=asset_class,
+    )
     strategy_path = str(rjob.resolve_strategy_path("example_sma"))
     monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: {})
 
     def _run_cell(output_dir: Path) -> dict:
         request = bg.CellRequest(
             strategy=strategy_path,
-            symbol="PARITY",
+            symbol=symbol,
             timeframe="1h",
             start="2024-01-01",
             end="2024-06-30",
@@ -563,7 +578,7 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
         )
         return bg.run_one_backtest_in_process(request)
 
-    run_id = bg.build_run_id(strategy_path, "PARITY", "1h")
+    run_id = bg.build_run_id(strategy_path, symbol, "1h")
     real_cell_job_spec = bg.cell_job_spec
 
     # ── Legacy path ────────────────────────────────────────────────────
