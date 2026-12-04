@@ -4797,6 +4797,13 @@ def list_live_deployment_signal_symbols(
     Returns ``({deployment_id: {SYMBOL, ...}}, {deployment_id with a
     blank-symbol signal row})``. Deployment ids with no signals are absent
     from the first map.
+
+    Every symbol comes back in ``crypto_pair_key`` form - one comparable key
+    per crypto pair (``BTC/USD`` and ``BTCUSD`` are the same key), and an
+    unchanged ``BRK.B``/``EURUSD`` for everything else. Stored signal symbols
+    and broker symbols spell crypto differently, so the netted shared-account
+    sweep that reads these sets has to compare like
+    ``open_live_entry_counts`` does, at the source rather than in each caller.
     """
     normalized_ids = sorted(
         {str(deployment_id).strip() for deployment_id in deployment_ids}
@@ -4815,7 +4822,10 @@ def list_live_deployment_signal_symbols(
     unattributed: set[str] = set()
     for deployment_id, symbol in rows:
         normalized_deployment_id = str(deployment_id)
-        normalized_symbol = str(symbol or "").strip().upper()
+        # The pair key, not ``str().strip().upper()``: a blank symbol stays
+        # blank (the key of ``""`` is ``""``), so the unattributed bucket
+        # below still sees it.
+        normalized_symbol = crypto_pair_key(symbol)
         if not normalized_symbol:
             unattributed.add(normalized_deployment_id)
             continue

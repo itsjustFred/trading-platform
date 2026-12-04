@@ -682,12 +682,22 @@ deployment, the daemon first asks the adapter to prove the account hedges
   shared when any other deployment on the account that is not itself
   `STOPPED` also trades it - `ACTIVE`/`PAUSED` hold or can open positions
   and an `UNKNOWN` status cannot be proven terminal, so both count
-  (fail closed); a trading sibling's symbols are the union of its
-  configured `symbols` and every symbol it ever signalled. For each own
+  (fail closed; an account with such a sibling keeps the scoped sweep rather
+  than falling back to the account-wide one); a trading sibling's symbols
+  are the union of its configured `symbols` and every symbol it ever
+  signalled. Both sides are compared on `crypto_pair_key`, so a signal that
+  spells a crypto pair `BTC/USD` and a sibling configured for `BTCUSD` are
+  the one symbol - without that, an alias would survive the split as
+  "exclusive" and the sweep would flatten a sibling's live position on it.
+  The split is read inside the account order-placement lock, since it decides
+  which symbols the flatten may touch. For each own
   symbol no sibling trades, the adapter's `flatten_symbols` cancels every
   working order on that symbol and closes its net position - the same
   cancel-then-close treatment `close_all_positions` gives each symbol on a
-  lone deployment. Shared symbols are refused: nothing on them is touched,
+  lone deployment, and a symbol that still holds a position or a working
+  order afterwards - or a post-close read that could not be made - is reported
+  `failed`, so the stamp is withheld. Shared symbols are refused: nothing on
+  them is touched,
   the deployment stays unstamped, and one ERROR with
   `alert=stopped_shared_account_refused` (naming the deployment, account
   and the shared `symbols`) is logged per STOPPED episode instead of every

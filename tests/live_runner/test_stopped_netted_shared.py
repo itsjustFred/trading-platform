@@ -97,13 +97,23 @@ def _add_sibling(
         session.commit()
 
 
-def _enforce_shared(database, adapter: _NettedAdapter) -> set[str]:
+def _enforce_shared(
+    database,
+    adapter: _NettedAdapter,
+    deployments: list[LiveDeploymentConfig] | None = None,
+) -> set[str]:
+    """Sweep the account; ``deployments`` overrides the rows the DB holds.
+
+    A stored status is a ``Literal``, so a row with a status this daemon cannot
+    read cannot be loaded at all: such a sibling is constructed in the test and
+    passed in, exactly as the daemon would see it if the row could load.
+    """
     ledger: set[str] = set()
     import asyncio
 
     asyncio.run(
         daemon._enforce_stopped_deployments(
-            database.list_live_deployments(),
+            deployments if deployments is not None else database.list_live_deployments(),
             {ACCOUNT_ID: adapter},
             already_enforced=ledger,
             account_lookup={
@@ -543,3 +553,112 @@ def test_netted_stop_flatten_raises_still_sweeps_protections_and_stays_unstamped
         "broker hung up" in str(getattr(record, "data", {}).get("error", ""))
         for record in caplog.records
     ), "the raise is logged with its repr rather than swallowed"
+
+
+def test_netted_stop_refuses_a_crypto_pair_a_sibling_spells_differently(
+    isolated_db_sandbox,
+) -> None:
+    """One pair spelled two ways is one symbol, not two exclusive ones.
+
+    A stored signal spells a crypto pair ``BTC/USD`` while the broker and a
+    sibling's configured symbol spell it ``BTCUSD``. Comparing the raw names
+    would leave the pair "exclusive" and flatten the sibling's live position
+    on it - the exact failure this split exists to prevent - so both sides are
+    read through ``crypto_pair_key``.
+    """
+    database, _, _ = isolated_db_sandbox
+    # The deployment's configured symbol is not what the split reads: own
+    # symbols are the ones it signalled, so the alias lives in the signal row.
+    _seed(database)
+    _add_sibling(database, symbols=["BTCUSD"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="BTC/USD", broker_order_id="BRK-C-1")
+    _entry_signal(database, SIBLING_ID, symbol="BTCUSD", broker_order_id="BRK-S-1")
+    adapter = _NettedAdapter()
+
+    ledger = _enforce_shared(database, adapter)
+
+    assert adapter.flattened_symbols == []
+    assert ledger == set()
+    assert not _stamped(database)
+
+
+def test_netted_stop_flattens_exclusive_symbols_under_an_unreadable_sibling_status(
+    isolated_db_sandbox,
+) -> None:
+    """A sibling whose status cannot be read gets the scoped sweep, not the
+    account-wide one.
+
+    An unrecognised status normalises to ``UNKNOWN``, which cannot be proven
+    terminal - the row may still hold positions opened before its status went
+    bad - so the account counts as shared and the sweep stays per-symbol. The
+    account-wide cancel/flatten is what closes a sibling's book, so it must
+    never run because a status row was unreadable.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database, symbols=["MSFT"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    adapter = _NettedAdapter()
+    stopped = LiveDeploymentConfig.model_construct(
+        id=DEPLOYMENT_ID,
+        strategy_name="stopped",
+        account_id=ACCOUNT_ID,
+        symbols=["AAPL"],
+        timeframe="1h",
+        status="STOPPED",
+    )
+    sibling = LiveDeploymentConfig.model_construct(
+        id=SIBLING_ID,
+        strategy_name="sibling",
+        account_id=ACCOUNT_ID,
+        symbols=["MSFT"],
+        timeframe="1h",
+        status="draining",
+    )
+
+    ledger = _enforce_shared(database, adapter, deployments=[stopped, sibling])
+
+    assert adapter.flattened_symbols == [frozenset({"AAPL"})]
+    # The account-wide sweeps would close the sibling's book with it.
+    assert "cancel" not in adapter.calls
+    assert "flatten" not in adapter.calls
+    assert ledger == {DEPLOYMENT_ID}
+    assert _stamped(database)
+
+
+def test_netted_stop_reads_the_symbol_split_inside_the_account_lock(
+    isolated_db_sandbox,
+) -> None:
+    """The symbol split is a read that decides which symbols get flattened.
+
+    It runs inside the account order-placement lock the caller holds, so a
+    sibling order cannot land between reading which symbols are exclusive and
+    flattening them - the same read-then-act rule the rest of the daemon's
+    broker work follows (#362).
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database, symbols=["MSFT"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    adapter = _NettedAdapter()
+    locked_during_read: list[bool] = []
+    plan_reader = daemon._stopped_netted_symbol_plan
+
+    async def _recording_reader(deployment, deployments):
+        locked_during_read.append(
+            daemon.account_order_lock(str(deployment.account_id)).locked()
+        )
+        return await plan_reader(deployment, deployments)
+
+    import live_runner.daemon
+
+    original = live_runner.daemon._stopped_netted_symbol_plan
+    live_runner.daemon._stopped_netted_symbol_plan = _recording_reader
+    try:
+        ledger = _enforce_shared(database, adapter)
+    finally:
+        live_runner.daemon._stopped_netted_symbol_plan = original
+
+    assert locked_during_read == [True]
+    assert ledger == {DEPLOYMENT_ID}
+    assert _stamped(database)

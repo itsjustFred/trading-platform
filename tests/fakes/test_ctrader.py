@@ -1139,3 +1139,29 @@ def test_the_serial_guard_env_vocabulary_is_pinned() -> None:
         "HOME",
     ):
         assert not _SUSPECT_ENV.search(safe), safe
+
+
+def test_still_open_wanted_symbols_reports_what_the_close_left_behind() -> None:
+    """The post-close read is the sweep's only proof a position closed.
+
+    cTrader's close has no second half to catch one the broker accepted but
+    never applied, and ``cancel_open_orders`` carries no symbol scope, so the
+    symbol-flatten sweep reads the surviving book itself. An unreadable read
+    reports every wanted symbol rather than let "could not read" read as flat.
+    """
+    from live_runner.ctrader_adapter import _still_open_wanted_symbols
+
+    still_open = _still_open_wanted_symbols(
+        {"EURUSD": [500001], "GBPUSD": [500002]}, {"EURUSD"}
+    )
+    assert still_open == ["EURUSD:still-open:500001"]
+    assert _still_open_wanted_symbols({"GBPUSD": [500002]}, {"EURUSD"}) == []
+    # A sibling's position on the same pair spelled differently is still the
+    # same symbol: the key comparison is the pair key, not the raw name.
+    assert _still_open_wanted_symbols({"BTCUSD": [7]}, {"BTC/USD"}) == [
+        "BTC/USD:still-open:7"
+    ]
+    assert _still_open_wanted_symbols(None, {"EURUSD", "GBPUSD"}) == [
+        "EURUSD:post-close-unreadable",
+        "GBPUSD:post-close-unreadable",
+    ]

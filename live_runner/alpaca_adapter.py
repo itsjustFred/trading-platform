@@ -6433,16 +6433,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         if not wanted:
             return ControlOutcome()
 
-        qty_by_symbol = await self._position_qty_on_symbols(wanted)
+        qty_by_key = await self._position_qty_on_symbols(wanted)
 
         failed: list[str] = []
         flattened_symbols = 0
         for symbol in sorted(wanted):
+            key = crypto_pair_key(symbol)
             problem = await self._flatten_symbol(
                 client,
                 symbol,
-                position_qty=qty_by_symbol.get(symbol),
-                skip_close=symbol not in qty_by_symbol,
+                position_qty=qty_by_key.get(key),
+                skip_close=key not in qty_by_key,
             )
             if problem is not None:
                 failed.append(f"{symbol}:{problem}")
@@ -6471,13 +6472,19 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         a broker that reports a zero-quantity position is flat, and closing
         it would only report a failure that can never resolve.
         """
-        qty_by_symbol: dict[str, float] = {}
+        # ``crypto_pair_key`` on both sides: a stored signal spells a crypto
+        # pair ``BTC/USD`` while the broker reports ``BTCUSD``, so comparing
+        # the raw names would miss the very position the sweep must close -
+        # and a missed position is one whose close is skipped.
+        wanted_keys = {crypto_pair_key(symbol) for symbol in wanted}
+        qty_by_key: dict[str, float] = {}
         for position in await self.get_positions():
             symbol = str(position.get("symbol") or "").strip().upper()
+            key = crypto_pair_key(symbol)
             qty = _position_qty(position)
-            if symbol in wanted and not _is_flat(qty):
-                qty_by_symbol[symbol] = qty
-        return qty_by_symbol
+            if key in wanted_keys and not _is_flat(qty):
+                qty_by_key[key] = qty
+        return qty_by_key
 
     async def _still_holding_symbols(
         self, client: Any, wanted: Collection[str], failed: Collection[str]
@@ -6494,16 +6501,21 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         skipped, so one symbol is never reported twice.
         """
         still_holding: list[str] = []
-        remaining_positions = {
-            str(position.get("symbol") or "").strip().upper()
+        # Same ``crypto_pair_key`` comparison ``_position_qty_on_symbols``
+        # reads positions with: a held position the sweep did not close must
+        # be reported even when the broker spells its symbol differently from
+        # the signal that opened it.
+        remaining_keys = {
+            crypto_pair_key(str(position.get("symbol") or ""))
             for position in await self.get_positions()
-            if str(position.get("symbol") or "").strip().upper() in wanted
+            if crypto_pair_key(str(position.get("symbol") or ""))
+            in {crypto_pair_key(symbol) for symbol in wanted}
             and not _is_flat(_position_qty(position))
         }
         for symbol in sorted(wanted):
             if any(item.startswith(f"{symbol}:") for item in failed):
                 continue
-            if symbol in remaining_positions:
+            if crypto_pair_key(symbol) in remaining_keys:
                 still_holding.append(symbol)
                 continue
             try:

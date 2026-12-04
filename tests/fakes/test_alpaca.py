@@ -1114,3 +1114,47 @@ def test_flatten_symbols_cancels_a_flat_symbols_orders_without_closing(
         assert client.working_orders("MSFT") == []
 
     asyncio.run(run())
+
+
+def test_flatten_symbols_matches_a_crypto_position_the_broker_spells_differently(
+    monkeypatch,
+) -> None:
+    """``flatten_symbols`` reads positions on the pair key, not the raw name.
+
+    The netted shared-account sweep names a stopped deployment's exclusive
+    symbols, and a stored signal spells a crypto pair ``BTC/USD`` while the
+    broker reports ``BTCUSD``. Matching the raw names would miss the position:
+    its close is skipped, the closing re-read does not report it either, and
+    the sweep returns an empty-bucket complete outcome - a stamp over live
+    exposure whose stop the same sweep just cancelled.
+    """
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+
+    async def _positions():
+        return [{"symbol": "BTCUSD", "qty": 0.5}]
+
+    monkeypatch.setattr(adapter, "get_positions", _positions)
+
+    quantities = asyncio.run(adapter._position_qty_on_symbols(["BTC/USD"]))
+    assert quantities == {"BTCUSD": 0.5}, (
+        "a position the broker spells differently must still be closed"
+    )
+
+    async def _still_working(client, symbol):
+        return []
+
+    async def _positions_now():
+        return [{"symbol": "BTCUSD", "qty": 0.5}]
+
+    monkeypatch.setattr(adapter, "get_positions", _positions_now)
+    monkeypatch.setattr(adapter, "_working_book_on_symbol", _still_working)
+    still_holding = asyncio.run(
+        adapter._still_holding_symbols(object(), ["BTC/USD"], [])
+    )
+    assert still_holding == ["BTC/USD"], (
+        "the closing re-read must report it too, not silently skip the close"
+    )

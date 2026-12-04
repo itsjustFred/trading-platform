@@ -69,6 +69,7 @@ from risk.signal_levels import (
     resolve_signal_level,
 )
 from shared import venue_calendar
+from shared.alpaca_symbols import crypto_pair_key
 from shared.constants import DATA_DIR
 from shared.database import (
     find_live_signal_id_by_broker_order_id,
@@ -948,6 +949,34 @@ def _floor_to_volume_step(volume: int, step_volume: int) -> int:
     if step <= 1:
         return int(volume)
     return (int(volume) // step) * step
+
+
+def _still_open_wanted_symbols(
+    surviving_by_symbol: dict[str, list[int]] | None,
+    wanted: Collection[str],
+) -> list[str]:
+    """The wanted symbols still holding a position after the closes ran.
+
+    ``surviving_by_symbol`` is the post-close book read keyed by broker
+    symbol name, or ``None`` when that read could not be made. ``None``
+    reports every wanted symbol: "the book could not be read" is not evidence
+    of flat, and stamping a deployment enforced over a position the broker
+    never closed is the failure the sweep exists to prevent.
+    """
+    if surviving_by_symbol is None:
+        return [f"{symbol}:post-close-unreadable" for symbol in sorted(wanted)]
+    still_open: list[str] = []
+    for symbol in sorted(wanted):
+        held = sorted(
+            position_id
+            for broker_symbol, position_ids in surviving_by_symbol.items()
+            if crypto_pair_key(broker_symbol) == crypto_pair_key(symbol)
+            for position_id in position_ids
+        )
+        still_open.extend(
+            f"{symbol}:still-open:{position_id}" for position_id in held
+        )
+    return still_open
 
 
 def _broker_volume_to_qty(volume: float, volume_per_qty: float = QTY_VOLUME_SCALE) -> float:
@@ -6443,7 +6472,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 # symbols: report it unknown so the caller's stamp stays
                 # closed.
                 return "unknown", f"order:{getattr(order, 'orderId', None)!r}"
-            if order_symbol not in wanted:
+            if crypto_pair_key(order_symbol) not in wanted:
                 return "skipped", ""
         order_id = self._positive_int(getattr(order, "orderId", 0))
         if order_id is None:
@@ -6946,16 +6975,21 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             unknown=tuple(unknown),
         )
 
-    async def _rebuild_position_book_maps(self, closed_ids: Collection[int]) -> None:
+    async def _rebuild_position_book_maps(
+        self, closed_ids: Collection[int]
+    ) -> dict[str, list[int]] | None:
         """Rewrite ``_position_ids_by_symbol``/``_position_volumes`` post-close.
 
         Shared by :meth:`close_positions` and :meth:`flatten_symbols`: a
         post-close fetch reflects sibling opens/closes that landed during
         the sweep's close round-trips, which the pre-close snapshot cannot
-        see. Only this sweep's own ``closed_ids`` are evicted from the
-        orders cache - the orders cache has its own staleness guard, and
-        evicting ids merely absent from this snapshot could drop entries
-        for positions a truncated read omitted while they are still open.
+        see. Returns the surviving open positions keyed by broker symbol
+        name, or ``None`` when the fetch itself failed - a caller sweeping
+        for flatness must not read that as flat. Only this sweep's own
+        ``closed_ids`` are evicted from the orders cache - the orders cache
+        has its own staleness guard, and evicting ids merely absent from
+        this snapshot could drop entries for positions a truncated read
+        omitted while they are still open.
         """
         try:
             book_positions = await self._fetch_open_positions()
@@ -6972,7 +7006,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 "book maps rather than reuse a stale snapshot: %r",
                 exc,
             )
-            book_positions = []
+            self._position_ids_by_symbol = {}
+            self._position_volumes = {}
+            for closed_id in closed_ids:
+                self._position_orders_cache.pop(closed_id, None)
+            return None
         symbol_id_to_name = {
             symbol_id: name
             for name, symbol_id in self._symbol_name_to_id.items()
@@ -7008,6 +7046,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         self._position_volumes = surviving_volumes
         for position_id in closed_ids:
             self._position_orders_cache.pop(position_id, None)
+        return surviving_ids
 
     async def flatten_symbols(self, symbols: Collection[str]) -> ControlOutcome:
         """Flatten only the named symbols; see :meth:`BaseLiveAdapter.flatten_symbols`.
@@ -7030,8 +7069,12 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         still land. Like :meth:`close_positions` this rewrites the book maps,
         so callers MUST hold the account order-placement lock.
         """
+        # ``crypto_pair_key`` form: a stored signal spells a crypto pair
+        # ``BTC/USD`` while the broker reports ``BTCUSD``, and comparing raw
+        # names would leave the pair "foreign" - its order never cancelled,
+        # its position never closed, and a stamp over a live one.
         wanted = {
-            str(symbol).strip().upper()
+            crypto_pair_key(symbol)
             for symbol in symbols
             if str(symbol or "").strip()
         }
@@ -7040,14 +7083,22 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
 
         cancelled = await self._cancel_working_detached_orders(wanted)
         closed, closed_ids = await self._close_positions_on_symbols(wanted)
-        # The post-close fetch reflects sibling opens/closes that landed
-        # during this sweep's close round-trips, which the pre-close
-        # snapshot cannot see - the same rebuild close_positions runs.
-        await self._rebuild_position_book_maps(closed_ids)
+        # The broker's acknowledgement of a close is not proof it landed, and
+        # this sweep has no second half to catch one that did not - the
+        # post-close read the book-map rebuild performs is the only one. A
+        # wanted symbol still holding a position after the closes keeps the
+        # deployment unenforced, the same honesty Alpaca's closing re-read
+        # gives its sweep; an unreadable post-close read reports every
+        # wanted symbol rather than let a failed read read as flat.
+        surviving = await self._rebuild_position_book_maps(closed_ids)
         return ControlOutcome(
             completed=cancelled.completed + closed.completed,
             unidentified=cancelled.unidentified + closed.unidentified,
-            failed=cancelled.failed + closed.failed,
+            failed=(
+                cancelled.failed
+                + closed.failed
+                + tuple(_still_open_wanted_symbols(surviving, wanted))
+            ),
             unknown=cancelled.unknown + closed.unknown,
         )
 
@@ -7098,7 +7149,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     + ":symbol-unmapped"
                 )
                 continue
-            if position_symbol not in wanted:
+            if crypto_pair_key(position_symbol) not in wanted:
                 continue
             bucket, label = await self._close_position_proto(position)
             if bucket == "closed":
