@@ -14,12 +14,14 @@ name: backtest-job
 # the tp-ohlcv R2 mirror, same secrets/environment as the parity workflows.
 #
 # Results upload as the `backtest-job-results` artifact: the run_job output
-# contract (job dirs + summary.json) minus the per-bar indicator series —
-# `result.json` keeps trades, stats, meta, the equity curve and drawings,
-# but the `indicators` list (one value per bar, derived from OHLCV) is
-# stripped by scripts/ci/sanitize_backtest_results.py before upload, the
-# same policy the parity workflow applies. OHLCV data, secrets and env are
-# NEVER uploaded — the repository is public.
+# contract (job dirs + summary.json) rebuilt to a public allow-list —
+# `scripts/ci/sanitize_backtest_results.py` rewrites every result.json to
+# trades + scalar stats + the DAILY equity curve (intraday specs only),
+# filters stats.json/summary.json the same way, and drops the per-bar
+# equity_curve, drawings, indicators, meta and every unknown key before
+# upload. The upload is gated on the sanitize step succeeding so a failed
+# sanitize can never ship the unsanitized tree. OHLCV data, secrets and
+# env are NEVER uploaded — the repository is public.
 #
 # `correlation_id` is stamped into `run-name` so
 # scripts/dispatch_backtest_job.py can find ITS run in `gh run list`
@@ -111,19 +113,23 @@ jobs:
             --out backtest-results \
             --data-dir "$DATA_ROOT"
 
-      - name: Strip per-bar series from results
+      - name: Sanitize results for public upload
         # always(): a failed job set still uploads its partial tree, and the
-        # public artifact must never carry per-bar indicator series derived
-        # from OHLCV — strip them from every result.json first.
+        # public artifact must never carry per-bar price-derived series —
+        # rebuild every result.json/stats.json/summary.json to the allow-list
+        # first. The upload below is gated on THIS step's outcome so a
+        # sanitize failure fails closed instead of shipping raw results.
+        id: sanitize
         if: always()
         run: >-
           uv run --no-sync --no-build python -m
           scripts.ci.sanitize_backtest_results backtest-results
 
       - name: Upload job results
-        # always(): run_jobs still writes summary.json (with failed_jobs)
-        # when a job raises, so a partial result tree stays downloadable.
-        if: always()
+        # always() so a failed job set still yields its partial tree — but
+        # only after sanitize succeeded; run_jobs still writes summary.json
+        # (with failed_jobs) when a job raises.
+        if: always() && steps.sanitize.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: backtest-job-results

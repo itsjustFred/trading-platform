@@ -186,6 +186,18 @@ def test_backtest_job_workflow_stamps_correlation_id_and_sanitizes_upload() -> N
     assert steps[sanitize_at].get("if") == "always()", (
         "sanitize must run even when the job set failed, like the upload"
     )
+    # The upload protects a PUBLIC artifact: it must fail closed. Gating on
+    # always() alone would ship the unsanitized tree whenever the sanitize
+    # step itself fails or is cancelled.
+    sanitize_id = steps[sanitize_at].get("id")
+    assert sanitize_id, "the sanitize step needs an id for the upload gate"
+    upload_if = str(steps[upload_at].get("if", ""))
+    assert "always()" in upload_if, (
+        "upload must still run after a failed job set (partial results)"
+    )
+    assert f"steps.{sanitize_id}.outcome == 'success'" in upload_if, (
+        f"upload must be gated on the sanitize step succeeding, got {upload_if!r}"
+    )
 
 
 def test_ci_cancels_only_superseded_pr_runs() -> None:

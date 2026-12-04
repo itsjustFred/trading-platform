@@ -331,22 +331,34 @@ the path must stay inside the checkout, and an inline spec is written to
    sync cannot weaken it.
 3. Runs `python -m runner.job run --spec <spec> --out backtest-results
    --data-dir <synced root>`.
-4. Strips the per-bar `indicators` series from every `result.json`
-   (`scripts/ci/sanitize_backtest_results.py`) — those are one value per
-   bar derived from the OHLCV frame, and the artifact is public.
+4. Rebuilds every artifact to the public allow-list
+   (`scripts/ci/sanitize_backtest_results.py`) — the artifact is public,
+   so nothing per-bar or strategy-controlled may ship.
 5. Uploads `backtest-results` as the `backtest-job-results` artifact,
-   `if: always()` so a failed job set still yields its `failed_jobs`
-   summary. OHLCV data, secrets and env are never uploaded — the
-   repository is public.
+   `if: always() && steps.sanitize.outcome == 'success'` so a failed job
+   set still yields its `failed_jobs` summary but a failed sanitize
+   never ships the unsanitized tree. OHLCV data, secrets and env are
+   never uploaded — the repository is public.
 
 **Artifact contents.** Each job directory carries `trades.parquet`,
-`stats.json`, `job.json` and `result.json`; the output root carries
-`summary.json`. `result.json` is the full `BacktestResult` *minus* the
-`indicators` list: trades, stats, meta, drawings and the equity curve are
-kept, the per-bar indicator series (SMA overlays and friends, computed
-from the synced OHLCV) are not. That is deliberately stricter than a raw
-local `run_job` output and matches the parity workflow's policy of never
-publishing per-bar price-derived series.
+`stats.json`, `job.json` and a rebuilt `result.json`; the output root
+carries `summary.json`. The sanitizer is an allow-list — files are
+constructed, not filtered — so a `BacktestResult` field added later is
+dropped by default until reviewed. Exactly what ships:
+
+- `job.json` and `trades.parquet` are untouched (the resolved spec echo
+  and the trades list).
+- `result.json` keeps only `trades`, scalar `stats` (plus the bounded
+  provenance keys `undefined_metrics`/`price_basis`), and — for intraday
+  spec timeframes only — `daily_equity_curve`, the DAILY series promoted
+  from `meta.data.daily_equity_curve`. The per-bar `equity_curve`,
+  `drawings`, `indicators`, `meta`, `equity_evidence_status` and every
+  unknown key are dropped. On a `1d`/`1w` spec "daily" IS per-bar, so
+  `daily_returns`/`daily_equity_curve` are dropped there too — the
+  timeframe comes from the sibling `job.json` and anything unrecognised
+  fails closed.
+- `stats.json` and each `summary.json` `jobs[]` entry's `stats` get the
+  same stats filter (`daily_returns` only for intraday specs).
 
 **Runner selection** follows the maintainer decision on #556: hosted
 runners for now, self-hosted later. The job runs on
@@ -365,11 +377,15 @@ workflow cannot be mistaken for ours — watches it and downloads the
 artifact into the same layout `run_job` writes locally
 (`<DATA_DIR>/backtest_jobs/<spec-name>` by default — inline specs get an
 `inline-spec-<hash>` name so different specs never share a directory — or
-`--out DIR`). A
-failed run still uploads its partial tree (`if: always()`), so the script
+`--out DIR`). `--out` must be empty or absent: a non-empty directory is
+refused before anything is dispatched, so stale job directories can never
+merge with a fresh download. A
+failed run still uploads its partial tree (the upload is gated on the
+sanitize step succeeding), so the script
 downloads it, prints the `failed_jobs` summary and exits non-zero; every
-downloaded `job.json` is checked against the dispatched spec and a
-mismatch fails loudly.
+downloaded `job.json` is verified against the dispatched spec inside the
+download temp dir — before anything is copied into `--out` — and a
+mismatch fails loudly leaving the destination untouched.
 
 ```bash
 python -m scripts.dispatch_backtest_job --spec specs/my_job.yaml

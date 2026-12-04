@@ -14,9 +14,12 @@ correlation id (a random token passed as the ``correlation_id`` input and
 stamped into the workflow's ``run-name``), watches it to completion and
 downloads the ``backtest-job-results`` artifact into ``--out`` — the same
 layout ``python -m runner.job run --spec ... --out DIR`` writes locally
-(job directories plus ``summary.json``). A failed run still uploads its
-partial tree, so the script downloads it, prints the ``failed_jobs``
-summary and exits non-zero. The default ``--out`` is
+(job directories plus ``summary.json``). Every downloaded ``job.json`` is
+verified against the dispatched spec BEFORE anything is copied into
+``--out``, and a non-empty ``--out`` is refused up front so stale job
+directories can never merge with a fresh download. A failed run still
+uploads its partial tree, so the script downloads it, prints the
+``failed_jobs`` summary and exits non-zero. The default ``--out`` is
 ``<DATA_DIR>/backtest_jobs/<spec-name>``.
 
 Run from the repository root::
@@ -183,7 +186,7 @@ def _find_result_root(base: Path) -> Path | None:
     return None
 
 
-def _download(run_id: int, out_dir: Path, repo: str) -> Path:
+def _download(run_id: int, out_dir: Path, repo: str, spec: JobSpec) -> Path:
     with tempfile.TemporaryDirectory(prefix="backtest-job-") as tmp:
         _gh(
             [
@@ -203,32 +206,38 @@ def _download(run_id: int, out_dir: Path, repo: str) -> Path:
                 f"artifact {ARTIFACT_NAME!r} of run {run_id} contains no "
                 f"{SUMMARY_JSON} — the job produced no result tree"
             )
-        # --out is the operator's chosen destination (default under DATA_DIR,
-        # legitimately outside the checkout); artifact entry names come from
-        # iterdir() and are single path components, so nothing traverses.
+        # Verify inside the temp dir BEFORE anything lands in --out: a
+        # job.json that is not one of ours means the artifact may belong
+        # to another run, and the operator's directory must stay untouched.
+        _verify_downloaded_jobs(root, spec)
+        # --out is guaranteed empty (or absent) by the check in main, and
+        # artifact entry names come from iterdir() as single path
+        # components, so nothing traverses.
         out_dir.mkdir(parents=True, exist_ok=True)  # NOSONAR
         for child in root.iterdir():
             target = out_dir / child.name
             if child.is_dir():
-                shutil.copytree(child, target, dirs_exist_ok=True)
+                shutil.copytree(child, target)
             else:
                 shutil.copy2(child, target)
     return out_dir
 
 
-def _verify_downloaded_jobs(out_dir: Path, spec: JobSpec) -> None:
+def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
     """Fail loudly when a downloaded ``job.json`` is not one of our jobs.
 
     The correlation id already ties the artifact to this dispatch, but the
     check is cheap insurance against a mislabeled or hand-copied result
-    tree: every ``job.json`` under ``out_dir`` must re-validate to a job
+    tree: every ``job.json`` under ``root`` must re-validate to a job
     ``expand_jobs(spec)`` produces. Both sides are compared as canonical
     ``model_dump_json`` payloads, the same serialization ``run_job`` writes.
+    Runs on the extracted artifact inside the temp dir, before anything is
+    copied into ``--out``.
     """
     expected = {
         job.model_dump_json(by_alias=True) for job in expand_jobs(spec)
     }
-    for job_json in sorted(out_dir.glob("*/job.json")):
+    for job_json in sorted(root.glob("*/job.json")):
         try:
             payload = json.loads(job_json.read_text(encoding="utf-8"))
             canonical = JobSpec.model_validate(payload).model_dump_json(
@@ -310,7 +319,9 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Local results directory (default: <DATA_DIR>/backtest_jobs/"
-        "<spec-name>); receives the same layout run_job writes",
+        "<spec-name>); receives the same layout run_job writes. Must be "
+        "empty or absent — a non-empty directory is refused so stale job "
+        "dirs never merge with a fresh download",
     )
     return parser
 
@@ -336,6 +347,18 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     out_dir = args.out if args.out is not None else _default_out(args.spec)
+    # Refuse a non-empty destination BEFORE dispatching: the download
+    # merges into --out, so stale job directories from an earlier dispatch
+    # would end up mixed with the new summary.json — and we would burn a
+    # workflow run only to fail the copy.
+    if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
+        print(
+            f"error: --out {out_dir} exists and is not empty; refusing to "
+            "merge fresh results into it — pass a new --out or remove it "
+            "first",
+            file=sys.stderr,
+        )
+        return 1
     correlation_id = secrets.token_hex(8)
     try:
         _dispatch(dispatch_input, args.ref, args.repo, correlation_id)
@@ -362,26 +385,19 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        _download(run_id, out_dir, args.repo)
+        # Verification happens inside the temp dir before the copy, so a
+        # job.json mismatch leaves --out untouched.
+        _download(run_id, out_dir, args.repo, spec)
     except (subprocess.CalledProcessError, JobSpecError, OSError) as exc:
         print(f"error: result download failed: {exc}", file=sys.stderr)
         return 1
 
-    verify_error: JobSpecError | None = None
-    try:
-        _verify_downloaded_jobs(out_dir, spec)
-    except JobSpecError as exc:
-        verify_error = exc
-
-    if watch_failed or verify_error is not None:
+    if watch_failed:
         _report_failed_jobs(out_dir)
-        if verify_error is not None:
-            print(f"error: {verify_error}", file=sys.stderr)
-        if watch_failed:
-            print(
-                f"error: run {run_id} failed; partial results are in {out_dir}",
-                file=sys.stderr,
-            )
+        print(
+            f"error: run {run_id} failed; partial results are in {out_dir}",
+            file=sys.stderr,
+        )
         return 1
     print(f"results downloaded to {out_dir}")
     return 0

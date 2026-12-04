@@ -280,9 +280,44 @@ def test_failed_run_without_artifact_still_returns_1(tmp_path, fake_gh, capsys) 
     assert "download failed" in capsys.readouterr().err
 
 
+def test_nonempty_out_is_refused_before_dispatch(tmp_path, fake_gh, capsys) -> None:
+    # A stale job dir from an earlier dispatch must never merge with the
+    # new download — and the refusal must happen BEFORE gh workflow run,
+    # not after a run was already burned.
+    fake = fake_gh()
+    out = tmp_path / "out"
+    stale = out / "old_strategy__EURUSD__H1__0000000000000000"
+    stale.mkdir(parents=True)
+    (stale / "job.json").write_text("{}", encoding="utf-8")
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert fake.calls == [], "refusal must precede any gh call"
+    assert "not empty" in capsys.readouterr().err
+
+
+def test_out_that_is_a_file_is_refused(tmp_path, fake_gh, capsys) -> None:
+    fake = fake_gh()
+    out = tmp_path / "out"
+    out.write_text("not a dir", encoding="utf-8")
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert fake.calls == []
+    assert "not empty" in capsys.readouterr().err
+
+
+def test_existing_empty_out_dir_is_accepted(tmp_path, fake_gh) -> None:
+    fake_gh()
+    out = tmp_path / "out"
+    out.mkdir()
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 0
+    assert (out / "summary.json").is_file()
+
+
 def test_downloaded_job_json_must_match_dispatched_spec(tmp_path, fake_gh, capsys) -> None:
     # A run that is not ours (or a stale artifact) shows up as a job.json
-    # whose canonical payload is not in expand_jobs(spec).
+    # whose canonical payload is not in expand_jobs(spec). Verification
+    # runs inside the temp dir BEFORE the copy, so --out stays untouched.
     foreign_job = dict(_VALID_SPEC)
     foreign_job["strategy"] = "other_strategy"
     foreign_spec = JobSpec.model_validate(foreign_job)
@@ -293,9 +328,13 @@ def test_downloaded_job_json_must_match_dispatched_spec(tmp_path, fake_gh, capsy
             "other_strategy__EURUSD__H1__abcdef/job.json": foreign_job_json,
         }
     )
-    rc = dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
     assert rc == 1
     assert "does not match the dispatched spec" in capsys.readouterr().err
+    # Nothing may be kept: the mismatched artifact never reaches --out.
+    assert not (out / "summary.json").exists()
+    assert not (out / "other_strategy__EURUSD__H1__abcdef").exists()
 
 
 def test_failed_run_rejects_mismatched_jobs(tmp_path, fake_gh, capsys) -> None:
