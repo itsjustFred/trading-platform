@@ -2261,6 +2261,13 @@ async def _deployment_open_positions_count(
     via ``prepare_order_with_risk``) already hold it, so acquiring here would
     deadlock until the bounded wait expires. A new call site must hold the
     lock instead.
+
+    Both counts are read inside that one account section, like the account
+    count beside them: the post-claim last-moment re-check re-reads the quote,
+    pip value and equity but not the book, so a broker-side fill inside the
+    section can still move either count before the order goes out. That
+    residual race is the same one the account cap has always carried, and
+    reconciliation is its backstop.
     """
     if account_positions_count is None:
         return None
@@ -2308,7 +2315,38 @@ async def _deployment_open_positions_count(
     # count can come out higher. Enforcing the documented "attributed <=
     # account" invariant here rather than only asserting it in a comment keeps
     # both caps measured on the account cap's own rule.
-    return min(len(resolution.owned_position_ids), account_positions_count)
+    owned_count = min(len(resolution.owned_position_ids), account_positions_count)
+    # An unresolved position cannot be proven this deployment's, so the
+    # documented rule charges it to the account cap only - which understates
+    # this deployment's cap by it. That is a choice, not a rounding detail, so
+    # the split is logged whenever attribution actually runs and escalated to
+    # WARNING when any position could not be classified.
+    attribution_log = logger.warning if resolution.unresolved else logger.info
+    attribution_log(
+        "Per-deployment position attribution for deployment %s: %d owned, "
+        "%d unresolved, %d foreign, against the account cap %d and this "
+        "deployment's cap %d",
+        str(deployment.id),
+        owned_count,
+        len(resolution.unresolved),
+        len(getattr(resolution, "foreign_position_ids", ())),
+        limits.account,
+        limits.deployment,
+        extra={
+            "data": {
+                "deployment_id": str(deployment.id),
+                "account_id": deployment.account_id,
+                "owned_positions": owned_count,
+                "unresolved_positions": len(resolution.unresolved),
+                "foreign_positions": len(
+                    getattr(resolution, "foreign_position_ids", ())
+                ),
+                "account_cap": limits.account,
+                "deployment_cap": limits.deployment,
+            }
+        },
+    )
+    return owned_count
 
 
 async def _resolve_account_balance(

@@ -24,6 +24,7 @@ Attribution rules pinned here:
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -32,6 +33,7 @@ from uuid import uuid4
 import pytest
 
 import live_runner.daemon as daemon
+from live_runner.account_order_lock import account_order_lock
 from live_runner.base_adapter import (
     BaseLiveAdapter,
     LivePipValue,
@@ -118,6 +120,9 @@ class _Adapter(BaseLiveAdapter):
 
     async def get_positions(self) -> list[dict[str, Any]]:
         return list(self.positions)
+
+    async def get_used_margin(self) -> float:
+        return 0.0
 
     async def get_pip_value(self, symbol: str) -> LivePipValue:
         return LivePipValue(
@@ -368,6 +373,78 @@ def test_sibling_positions_do_not_consume_the_deployment_budget(
     _, qty = _prepare(adapter, deployment)
 
     assert qty > 0
+
+
+def test_unresolved_attribution_is_logged_not_silently_dropped(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unresolved position is charged to the account cap only, so this
+    deployment's cap is understated by it. That is a documented choice, not a
+    rounding detail: the split is logged, at WARNING, whenever attribution
+    cannot classify every open position."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=1)
+    adapter = _shared_hedged(
+        monkeypatch,
+        deployment,
+        foreign=(101,),
+        unresolved=("position-id:102:no-opening-order",),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        _, qty = _prepare(adapter, deployment)
+
+    assert qty > 0
+    attribution_logs = [
+        record
+        for record in caplog.records
+        if "Per-deployment position attribution" in record.getMessage()
+    ]
+    assert len(attribution_logs) == 1
+    assert attribution_logs[0].levelname == "WARNING"
+    assert getattr(attribution_logs[0], "data", {})[
+        "unresolved_positions"
+    ] == 1
+
+
+@dataclass
+class _LockProbeAdapter(_Adapter):
+    """Records whether the account order-placement lock was held."""
+
+    lock_held: list[bool] = field(default_factory=list)
+
+    async def resolve_owned_positions(
+        self, owned_entry_signal_ids: Any
+    ) -> OwnedPositionsResolution:
+        self.lock_held.append(account_order_lock(ACCOUNT).locked())
+        return await super().resolve_owned_positions(owned_entry_signal_ids)
+
+
+def test_attribution_runs_under_the_account_order_placement_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``resolve_owned_positions`` rewrites the adapter's position maps and its
+    contract requires the caller to hold the account order-placement lock.
+
+    The entry path inherits the lock from ``submit_order_with_risk`` / the
+    leased submission rather than taking it at the call site (the lock is a
+    plain non-reentrant ``asyncio.Lock`` the callers already hold), so the
+    invariant is pinned here instead of living in prose only."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=2)
+    adapter = _LockProbeAdapter(
+        positions=_positions(1.0),
+        account_type_value="hedged",
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(100,), unresolved=()
+        ),
+    )
+    _siblings(monkeypatch, [deployment, _other_deployment()])
+    _entry_ids(monkeypatch, ["entry-signal-1"])
+
+    asyncio.run(daemon.submit_order_with_risk(adapter, deployment, _signal(deployment)))
+
+    assert adapter.lock_held == [True]
+    assert len(adapter.submitted) == 1
 
 
 def test_deployment_cap_below_owned_count_refuses(

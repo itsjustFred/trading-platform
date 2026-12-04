@@ -1000,7 +1000,10 @@ What counts as "this deployment's" depends on the book:
   whose opening orders resolve exclusively to this deployment's entry
   signals count (`resolve_owned_positions`, the same exclusive-opener rule
   the scoped STOPPED sweep uses). Unattributed/manual positions count
-  against the account cap only.
+  against the account cap only. The owned/unresolved/foreign split is logged
+  on every entry that pays for attribution, at WARNING when any position
+  could not be classified - such a position understates this deployment's cap,
+  so an operator who set `max_deployment_positions` should be able to see it.
 - Attribution that cannot be read — the adapter lacks
   `resolve_owned_positions`, or the read fails — refuses the entry with
   `DeploymentAttributionError` and an ERROR alert
