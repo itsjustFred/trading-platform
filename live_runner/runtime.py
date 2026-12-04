@@ -82,6 +82,14 @@ class DaemonRuntime:
         # every tick - repointing the deployment at a second unproven account
         # still earns that account its own first alert.
         self.shared_account_stop_refusals: set[tuple[str, str]] = set()
+        # (deployment_id, kind) -> consecutive passes the scoped shared-account
+        # STOPPED sweep stayed blocked on ``kind`` (cancel incomplete,
+        # positions unresolved, ...). The sweep retries every tick for as long
+        # as the deployment is unstamped - possibly forever - so the per-pass
+        # ERRORs escalate instead of repeating: WARNING while the count is
+        # below the threshold, then exactly one ERROR per episode per kind.
+        self.scoped_stop_blocked_passes: dict[tuple[str, str], int] = {}
+        self.scoped_stop_blocked_alerted: set[tuple[str, str]] = set()
         self.ctrader_auth_blocked_accounts: set[str] = set()
         self.ctrader_auth_blocked_reasons: dict[str, str] = {}
         self.ctrader_account_credential_signatures: dict[str, str] = {}
@@ -164,6 +172,51 @@ class DaemonRuntime:
         for key in list(self.shared_account_stop_refusals):
             if key[0] not in deployment_ids:
                 self.shared_account_stop_refusals.discard(key)
+
+    # -- scoped shared-account STOPPED escalation -------------------------------
+
+    def record_scoped_stop_blocked_pass(
+        self, deployment_id: str, kind: str
+    ) -> int:
+        """Count one more pass the scoped sweep stayed blocked on ``kind``."""
+        key = (str(deployment_id), str(kind))
+        passes = self.scoped_stop_blocked_passes.get(key, 0) + 1
+        self.scoped_stop_blocked_passes[key] = passes
+        return passes
+
+    def scoped_stop_blocked_escalation_due(
+        self, deployment_id: str, kind: str, threshold: int
+    ) -> bool:
+        """Whether this pass earns the episode's one ERROR for ``kind``.
+
+        True exactly once per ``(deployment_id, kind)`` per STOPPED episode:
+        the first pass whose count reaches ``threshold``. Callers log WARNING
+        on every pass and ERROR only when this returns True, so a blocker
+        that persists for days cannot flood the ERROR channel.
+        """
+        key = (str(deployment_id), str(kind))
+        if key in self.scoped_stop_blocked_alerted:
+            return False
+        if self.scoped_stop_blocked_passes.get(key, 0) < threshold:
+            return False
+        self.scoped_stop_blocked_alerted.add(key)
+        return True
+
+    def drop_scoped_stop_blocked_except(
+        self, deployment_ids: set[str]
+    ) -> None:
+        """Forget scoped-stop escalation state for deployments no longer STOPPED.
+
+        Same episode rule as :meth:`drop_pending_cancel_passes_except`: a
+        deployment that left STOPPED (or was deleted) starts its next
+        STOPPED episode with fresh WARNING->ERROR escalation.
+        """
+        for key in list(self.scoped_stop_blocked_passes):
+            if key[0] not in deployment_ids:
+                del self.scoped_stop_blocked_passes[key]
+        for key in list(self.scoped_stop_blocked_alerted):
+            if key[0] not in deployment_ids:
+                self.scoped_stop_blocked_alerted.discard(key)
 
     # -- exit locks -------------------------------------------------------------
 

@@ -4725,21 +4725,26 @@ def list_live_deployment_unfilled_entry_order_refs(
     return refs
 
 
-def list_live_deployment_entry_order_refs(
-    deployment_id: str, symbol: str
-) -> set[str]:
-    """Cancel refs of every entry signal the deployment ever persisted (#422).
+def list_live_deployment_order_refs_by_symbol(
+    deployment_id: str,
+) -> dict[str, set[str]]:
+    """Every cancel ref the deployment ever persisted, grouped by symbol (#422).
 
-    Unlike :func:`list_live_deployment_unfilled_entry_order_refs` this keeps
-    partially and fully filled entries: only the broker's working-order list
-    decides what can still be cancelled, so refs for dead orders cost nothing
-    while a partially filled entry's resting remainder must still be named -
-    a STOPPED sweep that skipped it would let the remainder fill.
+    One query for the whole scoped STOPPED sweep: each persisted signal
+    contributes its id and its ``broker_order_id`` under its upper-cased
+    symbol, exactly the union the per-symbol entry/exit ref queries produced -
+    partially and fully filled entries are kept (only the broker's
+    working-order list decides what can still be cancelled, so a resting
+    remainder must still be named), and exit signals' refs are kept for the
+    same reason. ``broker_close`` rows that are not exit signals contribute
+    nothing: they are synthetic ledger records of closes that already
+    happened, so their ``broker_order_id`` names an already-filled closing
+    order, never a working one - and after an account repoint a stale
+    numeric id could otherwise collide with a sibling's live order.
     """
     normalized_deployment_id = str(deployment_id or "").strip()
-    normalized_symbol = str(symbol or "").strip().upper()
-    if not normalized_deployment_id or not normalized_symbol:
-        raise ValueError("A deployment id and a symbol are required for entry refs")
+    if not normalized_deployment_id:
+        raise ValueError("A deployment id is required for the order refs")
     init_db()
     with get_session() as session:
         signal_rows = session.exec(
@@ -4749,86 +4754,24 @@ def list_live_deployment_entry_order_refs(
                 LiveSignalModel.broker_order_id,
                 LiveSignalModel.source,
                 LiveSignalModel.metadata_json,
-            ).where(
-                LiveSignalModel.deployment_id == normalized_deployment_id,
-                func.upper(LiveSignalModel.symbol) == normalized_symbol,
-            )
+            ).where(LiveSignalModel.deployment_id == normalized_deployment_id)
         ).all()
-    refs: set[str] = set()
+    refs_by_symbol: dict[str, set[str]] = {}
     for signal_id, symbol, broker_order_id, source, metadata in signal_rows:
-        if not str(symbol or "").strip():
+        normalized_symbol = str(symbol or "").strip().upper()
+        if not normalized_symbol:
             continue
         metadata_dict = metadata if isinstance(metadata, dict) else {}
-        is_close = (
+        if not (
             is_exit_only_signal_metadata(metadata_dict)
-            or str(source or "") == BROKER_CLOSE_SIGNAL_SOURCE
-        )
-        if is_close:
+            or str(source or "") != BROKER_CLOSE_SIGNAL_SOURCE
+        ):
             continue
+        refs = refs_by_symbol.setdefault(normalized_symbol, set())
         refs.add(str(signal_id))
         if broker_order_id:
             refs.add(str(broker_order_id))
-    return refs
-
-
-def list_live_deployment_exit_order_refs(
-    deployment_id: str, symbol: str
-) -> set[str]:
-    """Cancel refs of every exit signal the deployment ever persisted (#422).
-
-    Unlike :func:`list_live_deployment_unfilled_exit_orders` this keeps exits
-    the ledger believes are fully filled: persisted fill accounting can say
-    "done" while the broker order still works, and only the broker's
-    working-order list decides what can still be cancelled - dead refs cost
-    nothing. The exit predicate is :func:`is_exit_only_signal_metadata`, the
-    same one the ledger's open-entry counts use, so an exit marked only by
-    ``exit_only`` is named too.
-    """
-    normalized_deployment_id = str(deployment_id or "").strip()
-    normalized_symbol = str(symbol or "").strip().upper()
-    if not normalized_deployment_id or not normalized_symbol:
-        raise ValueError("A deployment id and a symbol are required for exit refs")
-    init_db()
-    with get_session() as session:
-        signal_rows = session.exec(
-            select(
-                LiveSignalModel.id,
-                LiveSignalModel.broker_order_id,
-                LiveSignalModel.metadata_json,
-            ).where(
-                LiveSignalModel.deployment_id == normalized_deployment_id,
-                func.upper(LiveSignalModel.symbol) == normalized_symbol,
-            )
-        ).all()
-    refs: set[str] = set()
-    for signal_id, broker_order_id, metadata in signal_rows:
-        metadata_dict = metadata if isinstance(metadata, dict) else {}
-        if not is_exit_only_signal_metadata(metadata_dict):
-            continue
-        refs.add(str(signal_id))
-        if broker_order_id:
-            refs.add(str(broker_order_id))
-    return refs
-
-
-def list_live_deployment_signal_symbols(deployment_id: str) -> set[str]:
-    """Every upper-cased symbol the deployment has a persisted signal for.
-
-    Wider than ``deployment.symbols``: a symbol removed from the config after
-    signals were persisted still has orders the STOPPED sweeps must find
-    (#422).
-    """
-    normalized_deployment_id = str(deployment_id or "").strip()
-    if not normalized_deployment_id:
-        raise ValueError("A deployment id is required for the signal symbols")
-    init_db()
-    with get_session() as session:
-        rows = session.exec(
-            select(func.distinct(func.upper(LiveSignalModel.symbol))).where(
-                LiveSignalModel.deployment_id == normalized_deployment_id
-            )
-        ).all()
-    return {str(symbol).strip() for symbol in rows if str(symbol or "").strip()}
+    return refs_by_symbol
 
 
 def list_live_deployment_entry_signal_ids(deployment_id: str) -> set[str]:

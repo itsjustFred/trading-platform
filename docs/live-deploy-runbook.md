@@ -611,13 +611,21 @@ deployment, the daemon first asks the adapter to prove the account hedges
   signals — the same exclusive-opener rule hedged exits use, never "by
   symbol". A position that cannot be proven foreign-or-owned counts as
   outstanding: the deployment stays unstamped (`stopped_enforced_at` stays
-  empty) and the sweep retries next tick, logging an ERROR with
-  `alert=stopped_scoped_unresolved` naming the unattributed positions. A
-  working order a ref names but the broker will not let us cancel (e.g. a
-  MARKET entry resting on a partial fill) is reported `unknown` and keeps
-  the deployment unstamped until it resolves - fail closed, retried each
-  tick. The orphaned-protection sweep is unchanged — it only touches
-  protections whose position is already gone.
+  empty) and the sweep retries next tick. A working order a ref names but
+  the broker will not let us cancel (e.g. a MARKET entry resting on a
+  partial fill) is reported `unknown` and keeps the deployment unstamped
+  until it resolves - fail closed, retried each tick.
+
+  **Operator note:** any manual or unattributed position on a shared hedged
+  account blocks *every* scoped stop on that account until an operator
+  closes it - the sweep cannot prove it foreign, so it counts as outstanding
+  and no deployment on that account gets stamped. The blockers
+  (`alert=stopped_scoped_unresolved`,
+  `alert=stopped_scoped_cancel_incomplete`) log a WARNING each pass and
+  escalate to a single ERROR per STOPPED episode after
+  `PENDING_CANCEL_ESCALATION_PASSES` passes, so a persistent blocker does
+  not spam the log but is never silent. The orphaned-protection sweep is
+  unchanged — it only touches protections whose position is already gone.
 - On a netted or unproven account the account-wide refusal stands: nothing
   is cancelled or closed, the deployment stays unstamped, and one ERROR with
   `alert=stopped_shared_account_refused` (naming the deployment, account and

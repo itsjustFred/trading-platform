@@ -59,7 +59,10 @@ from live_runner.brokers.ctrader import (
 )
 from live_runner.exit_signals import ExitBelowStepError
 from live_runner.ledger import writer as ledger_writer
-from live_runner.reconciliation.ctrader_scan import CTraderBrokerCloseScan
+from live_runner.reconciliation.ctrader_scan import (
+    BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
+    CTraderBrokerCloseScan,
+)
 from risk.signal_levels import (
     SL_METADATA_KEYS,
     TP_METADATA_KEYS,
@@ -529,6 +532,13 @@ def decode_trendbars_response(
 
 #: Pace deal-list reads below the documented 5/s historical-data limit.
 BROKER_CLOSE_RECONCILE_DEAL_LIST_MIN_INTERVAL_SECONDS = 0.25
+
+#: Prefix marking an opening order no persisted signal could attribute inside
+#: a position's opener set (#422). Produced by ``_position_opener_identities``
+#: as ``f"{_UNRESOLVED_OPENER_PREFIX}<index>"`` and filtered back out by
+#: ``resolve_owned_positions`` - one constant so a rename cannot silently turn
+#: an unattributed opener into "not ours".
+_UNRESOLVED_OPENER_PREFIX = "__unresolved_opener__"
 
 
 def _power_of_ten_exponent(value: int) -> int:
@@ -1532,7 +1542,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         # inside the account lock; the TTL bounds staleness and the recorded
         # volume invalidates the entry the moment the position's size moves,
         # which is the only way a netted position's opener set can change.
-        self._position_orders_cache: dict[int, tuple[float, Any, int | None]] = {}
+        self._position_orders_cache: dict[
+            int, tuple[float, Any, int | None, int | None]
+        ] = {}
         # ``ProtoOAAccountType`` name ("hedged"/"netted"/"spread_betting"),
         # cached after the first successful ``_fetch_trader`` read. An
         # unreadable read is negatively cached for
@@ -2822,7 +2834,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         """The distinct opener identities in one position's order list.
 
         Persisted entry-signal ids where an order resolves; an
-        ``__unresolved_opener__<index>`` marker where it does not - so a
+        ``_UNRESOLVED_OPENER_PREFIX``-marked identity where it does not - so a
         position shared with an unattributed opener never counts as
         exclusively one entry's (#382, #550, #422).
         """
@@ -2836,7 +2848,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             else:
                 # An opener this build cannot attribute still counts: it is
                 # proof the position is NOT exclusively one entry's.
-                openers.add(f"__unresolved_opener__{index}")
+                openers.add(f"{_UNRESOLVED_OPENER_PREFIX}{index}")
         return openers
 
     async def resolve_owned_positions(
@@ -2858,6 +2870,21 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         ours. An unreadable position book raises: nothing may be closed; a
         per-position order list that cannot be read marks that position
         unresolved instead.
+
+        Each position's order list is fetched with an explicit window built
+        from its own ``tradeData.openTimestamp`` (minus
+        ``BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS``, through ``now``) - the same
+        window shape the broker-close reconcile computes - because an opener
+        can be months older than the broker's default "recent" lookup, and a
+        missed opener reads as ``no-opening-order``: a long-held position
+        would then block the stamp forever without ever being closed.
+
+        This method rewrites ``_position_ids_by_symbol`` and
+        ``_position_volumes`` as a side effect, from the same snapshot it
+        classifies: callers MUST hold the account order-placement lock for
+        the whole resolve+close sequence, exactly like ``get_positions`` -
+        an exit resolving against a book map a concurrent sweep just wrote
+        could pin a close to the wrong position.
         """
         owned_signal_ids = {
             str(signal_id).strip()
@@ -2916,7 +2943,10 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 unresolved.append(f"{label}:row-unreadable")
                 continue
             try:
-                orders = await self._position_orders_for_exit_target(position_id)
+                orders = await self._position_orders_for_exit_target(
+                    position_id,
+                    order_window=self._position_order_window(position),
+                )
                 if orders is None:
                     unresolved.append(f"{label}:order-list-unreadable")
                     continue
@@ -2933,7 +2963,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             resolved = {
                 opener
                 for opener in openers
-                if not opener.startswith("__unresolved_opener__")
+                if not opener.startswith(_UNRESOLVED_OPENER_PREFIX)
             }
             has_unattributed_opener = len(resolved) != len(openers)
             if not openers:
@@ -2959,6 +2989,32 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             unresolved=tuple(unresolved),
             foreign_position_ids=tuple(foreign_ids),
         )
+
+    @staticmethod
+    def _position_order_window(position: Any) -> tuple[int, int] | None:
+        """The explicit ``(from, to)`` ms window for one position's order list.
+
+        Built from the position's own ``tradeData.openTimestamp`` minus
+        ``BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS`` through ``now`` - the same
+        window shape ``_broker_close_order_window`` computes from the oldest
+        open ledger lot. An opening order can be months older than the
+        broker's default "recent" order list, and a missed opener reads as
+        ``no-opening-order``; the explicit bound keeps a long-held position
+        attributable. ``None`` when the timestamp cannot be read - the fetch
+        then falls back to the broker default, exactly as before.
+        """
+        trade_data = getattr(position, "tradeData", None)
+        open_ms = (
+            CTraderLiveAdapter._positive_int(
+                getattr(trade_data, "openTimestamp", 0)
+            )
+            if trade_data is not None
+            else None
+        )
+        if open_ms is None or open_ms <= 0:
+            return None
+        now_ms = int(time.time() * 1000)
+        return (max(0, int(open_ms) - BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS), now_ms)
 
     def _requested_exit_position_id(self, metadata: Mapping[str, Any]) -> int | None:
         raw_position_id = metadata.get("position_id")
@@ -6309,11 +6365,45 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         refs = {str(ref).strip() for ref in order_refs if str(ref or "").strip()}
         if not refs or not wanted_symbol:
             return ControlOutcome()
+        return await self.cancel_orders_by_symbol({wanted_symbol: refs})
+
+    async def cancel_orders_by_symbol(
+        self, order_refs_by_symbol: Mapping[str, Collection[str]]
+    ) -> ControlOutcome:
+        """Cancel the working orders each symbol's refs name, in one pass.
+
+        The multi-symbol form of :meth:`cancel_orders` for the scoped
+        STOPPED sweep: a single ``_reconcile_state`` snapshot is matched
+        against every deployment's refs at once instead of re-reading the
+        whole order book once per symbol. A ref only ever cancels a working
+        order whose symbol is its own key's symbol, and a broker ``orderId``
+        ref cancels only when the order's ``clientOrderId`` is empty or
+        itself a ref for that symbol - a repointed deployment's stale
+        ``broker_order_id`` cannot cancel a sibling's working order that
+        merely shares the numeric id.
+        """
+        refs_by_symbol = {
+            str(symbol or "").strip().upper(): {
+                str(ref).strip()
+                for ref in (order_refs or ())
+                if str(ref or "").strip()
+            }
+            for symbol, order_refs in (order_refs_by_symbol or {}).items()
+            if str(symbol or "").strip()
+        }
+        refs_by_symbol = {
+            symbol: refs for symbol, refs in refs_by_symbol.items() if refs
+        }
+        if not refs_by_symbol:
+            return ControlOutcome()
         reconcile_res = await self._reconcile_state()
         cancellable = {
             int(self._ProtoOAOrderType.LIMIT),
             int(self._ProtoOAOrderType.STOP),
             int(self._ProtoOAOrderType.STOP_LIMIT),
+        }
+        all_refs = {
+            ref for refs in refs_by_symbol.values() for ref in refs
         }
         cancelled = 0
         unidentified: list[str] = []
@@ -6322,11 +6412,48 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         for order in getattr(reconcile_res, "order", []) or []:
             order_id = self._positive_int(getattr(order, "orderId", 0))
             client_order_id = str(getattr(order, "clientOrderId", "") or "").strip()
-            matched = (
-                (order_id is not None and str(order_id) in refs)
-                or (client_order_id and client_order_id in refs)
+            trade_data = getattr(order, "tradeData", None)
+            symbol_id = (
+                self._positive_int(getattr(trade_data, "symbolId", 0))
+                if trade_data is not None
+                else None
             )
-            if not matched:
+            try:
+                order_symbol = (
+                    self._symbol_name_for_id(symbol_id).strip().upper()
+                    if symbol_id is not None
+                    else ""
+                )
+            except ValueError:
+                order_symbol = ""
+            refs = refs_by_symbol.get(order_symbol) if order_symbol else None
+            order_label = (
+                f"order:{order_id if order_id is not None else client_order_id}"
+            )
+            matched_by_client = bool(
+                refs and client_order_id and client_order_id in refs
+            )
+            matched_by_id = bool(
+                refs and order_id is not None and str(order_id) in refs
+            )
+            if not matched_by_client and not matched_by_id:
+                # A ref under ANOTHER symbol that still names this order is a
+                # cross-symbol id collision: it cannot be proven this sweep's
+                # to cancel, and skipping it silently would let a still-working
+                # order rest while the outcome reads complete (#422). An order
+                # no ref names at all is simply not ours.
+                if (
+                    (order_id is not None and str(order_id) in all_refs)
+                    or (client_order_id and client_order_id in all_refs)
+                ):
+                    unidentified.append(order_label)
+                continue
+            if matched_by_id and not matched_by_client and client_order_id:
+                # A broker-order-id ref may only cancel an order that does
+                # not carry a foreign clientOrderId: after a repoint the
+                # stored broker_order_id can equal a sibling deployment's
+                # working orderId, and that order's clientOrderId names a
+                # signal this deployment does not own.
                 continue
             if not self._is_working_order(order):
                 continue
@@ -6346,37 +6473,6 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 # cancel - a MARKET entry whose partial fill still rests -
                 # can still fill, so the outcome must not read complete.
                 unknown.append(
-                    f"order:{order_id if order_id is not None else client_order_id}"
-                )
-                continue
-            trade_data = getattr(order, "tradeData", None)
-            symbol_id = (
-                self._positive_int(getattr(trade_data, "symbolId", 0))
-                if trade_data is not None
-                else None
-            )
-            try:
-                order_symbol = (
-                    self._symbol_name_for_id(symbol_id).strip().upper()
-                    if symbol_id is not None
-                    else ""
-                )
-            except ValueError:
-                order_symbol = ""
-            if not order_symbol:
-                # A matched ref whose symbol cannot be resolved can be
-                # neither proven ours-for-this-symbol nor safely cancelled:
-                # report it rather than skip it silently.
-                unidentified.append(
-                    f"order:{order_id if order_id is not None else client_order_id}"
-                )
-                continue
-            if order_symbol != wanted_symbol:
-                # A named ref whose broker symbol disagrees with the wanted
-                # one cannot be proven this sweep's to cancel - and skipping
-                # it silently would let a still-working order rest while the
-                # outcome reads complete (#422).
-                unidentified.append(
                     f"order:{order_id if order_id is not None else client_order_id}"
                 )
                 continue
@@ -6588,9 +6684,18 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
 
         The scoped counterpart of :meth:`close_all_positions`: every other
         position on the account is untouched. A requested id that is not an
-        open position is already flat - it is skipped, not reported, because
-        there is nothing left to do. An id that cannot name a position at all
-        is reported unidentified rather than silently dropped.
+        open position in the fresh read is reported ``unknown`` - the caller
+        resolved it as owned moments ago, so "not seen" may be a position
+        that just hit its broker SL/TP inside the window, and reporting it
+        unknown costs one retry tick while a silent skip could stamp
+        ``stopped_enforced_at`` over live exposure. An id that cannot name a
+        position at all is reported unidentified rather than silently
+        dropped.
+
+        Like :meth:`resolve_owned_positions` this rewrites the book maps
+        (``_position_ids_by_symbol``/``_position_volumes``) from the freshest
+        position read as a side effect: callers MUST hold the account
+        order-placement lock.
         """
         wanted: dict[int, None] = {}
         unidentified: list[str] = []
@@ -6615,9 +6720,12 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         for position_id in sorted(wanted):
             position = open_by_id.get(position_id)
             if position is None:
-                # Already flat - a close between the caller's resolution and
-                # this sweep (a sibling's exit, a broker SL/TP) left nothing
-                # outstanding for this id.
+                # Resolved as owned moments ago but absent from the fresh
+                # read: it may have hit its broker SL/TP inside the window,
+                # or the read may have truncated it. Either way "not seen"
+                # is not proof of flat - report unknown so the deployment
+                # stays unstamped one tick rather than stamp over exposure.
+                unknown.append(f"position:{position_id}:not-open")
                 continue
             bucket, label = await self._close_position_proto(position)
             if bucket == "closed":
@@ -6662,7 +6770,21 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             position_id = self._positive_int(getattr(position, "positionId", 0))
             if position_id is None or position_id in closed_ids:
                 continue
-            row = self._position_row(position, symbol_id_to_name)
+            try:
+                row = self._position_row(position, symbol_id_to_name)
+            except Exception as exc:  # except-kind: money-decision
+                # Same isolation resolve applies: one unbuildable row (an
+                # unmapped symbol id) must not abort the rebuild after the
+                # closes already succeeded. The position drops out of the
+                # maps - exits then fail closed on it - and the cache evict
+                # below still runs for this sweep's own closes.
+                logger.warning(
+                    "cTrader could not rebuild the book map for position %s "
+                    "after the scoped close: %r",
+                    position_id,
+                    exc,
+                )
+                continue
             if row is None or row["position_id"] <= 0:
                 continue
             surviving_ids.setdefault(row["symbol"], []).append(row["position_id"])

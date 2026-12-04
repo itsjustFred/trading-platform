@@ -339,3 +339,25 @@ def test_unparseable_executed_volume_fails_closed() -> None:
         orderStatus=_status_int("ORDER_STATUS_REJECTED"), executedVolume="garbage"
     )
     assert not _never_filled(order, _status_enum())
+
+
+def test_scoped_stop_soak_shared_hedged_account(tmp_path: Path) -> None:
+    """#422/#573 end-to-end on the soak shape: deployments A and B on the
+    SAME symbol of one hedged account, a real ``CTraderLiveAdapter`` on the
+    fake transport and real signal rows for both.
+
+    Stopping A must name only A's own broker objects: exactly one
+    ``ClosePositionReq`` for A's position id, exactly one ``CancelOrderReq``
+    for A's working LIMIT, B's position and LIMIT untouched, and the manual
+    position (no opening orders) blocking the stamp.
+    """
+    result = _assert_ok(_single(tmp_path, "scoped_stop_soak"))
+    assert result["close_ids"] == [500001]
+    assert result["cancel_ids"] == [910001]
+    # A's position flattened; B's position and the manual position remain.
+    assert result["positions_after"] == [500002, 500003]
+    # A's LIMIT cancelled (status 5 = ORDER_STATUS_CANCELLED); B's still works.
+    assert result["order_status"] == {"910001": 5, "920001": 1}
+    # The manual position blocks the stamp: nothing enforced, nothing ledgered.
+    assert result["stamped"] == []
+    assert result["ledger"] == []

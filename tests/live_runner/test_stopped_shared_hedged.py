@@ -90,10 +90,20 @@ def _clear_episode_state():
     refusals = getattr(runtime, "shared_account_stop_refusals", None)
     if refusals is not None:
         refusals.clear()
+    scoped_passes = getattr(runtime, "scoped_stop_blocked_passes", None)
+    if scoped_passes is not None:
+        scoped_passes.clear()
+    scoped_alerted = getattr(runtime, "scoped_stop_blocked_alerted", None)
+    if scoped_alerted is not None:
+        scoped_alerted.clear()
     yield
     runtime.pending_cancel_passes.clear()
     if refusals is not None:
         refusals.clear()
+    if scoped_passes is not None:
+        scoped_passes.clear()
+    if scoped_alerted is not None:
+        scoped_alerted.clear()
 
 
 def _add_sibling(database, *, status: str = "ACTIVE") -> None:
@@ -213,11 +223,113 @@ def test_scoped_stop_with_an_unresolvable_position_stays_unstamped(
     )
     assert ledger == set()
     assert not _stamped(database)
-    errors = [record for record in caplog.records if record.levelname == "ERROR"]
-    assert any(
-        "could not attribute every open position" in record.getMessage()
-        for record in errors
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelname == "WARNING"
+        and record.data.get("alert") == "stopped_scoped_unresolved"
+    ]
+    assert len(warnings) == 1
+    assert "could not attribute every open position" in warnings[0].getMessage()
+    assert not [
+        record
+        for record in caplog.records
+        if record.levelname == "ERROR"
+        and record.data.get("alert") == "stopped_scoped_unresolved"
+    ], "the first blocked pass is a WARNING, not an ERROR"
+
+
+def test_scoped_stop_blocked_escalates_to_one_error_per_episode(
+    isolated_db_sandbox, caplog
+) -> None:
+    """A persistent blocker warns every pass but errors once per episode.
+
+    One manual position on a shared hedged account blocks every scoped stop
+    on that account until an operator closes it; at the poll interval that
+    would be thousands of identical ERRORs a day. The count lives on the
+    runtime and resets when the deployment leaves STOPPED.
+    """
+    from live_runner.kill_switch import PENDING_CANCEL_ESCALATION_PASSES
+
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database)
+    _entry_signal(
+        database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1"
     )
+    adapter = _ScopedAdapter(
+        owned_ids=(101,), unresolved=("position:102:manual",)
+    )
+
+    with caplog.at_level("WARNING"):
+        for _ in range(PENDING_CANCEL_ESCALATION_PASSES - 1):
+            _enforce_shared(database, adapter)
+        errors_before = [
+            record
+            for record in caplog.records
+            if record.levelname == "ERROR"
+            and record.data.get("alert") == "stopped_scoped_unresolved"
+        ]
+        assert errors_before == []
+        _enforce_shared(database, adapter)  # the Nth pass earns the ERROR
+        _enforce_shared(database, adapter)  # ...and only once per episode
+
+    errors = [
+        record
+        for record in caplog.records
+        if record.levelname == "ERROR"
+        and record.data.get("alert") == "stopped_scoped_unresolved"
+    ]
+    assert len(errors) == 1
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelname == "WARNING"
+        and record.data.get("alert") == "stopped_scoped_unresolved"
+    ]
+    assert len(warnings) == PENDING_CANCEL_ESCALATION_PASSES
+    assert not _stamped(database)
+
+
+def test_scoped_stop_escalation_resets_when_the_episode_ends(
+    isolated_db_sandbox, caplog
+) -> None:
+    """Leaving STOPPED drops the blocked-pass count: a new episode re-escalates."""
+    from live_runner.kill_switch import PENDING_CANCEL_ESCALATION_PASSES
+
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database)
+    _entry_signal(
+        database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1"
+    )
+    adapter = _ScopedAdapter(
+        owned_ids=(101,), unresolved=("position:102:manual",)
+    )
+
+    def _set_status(status: str) -> None:
+        with database.get_session() as session:
+            row = session.get(database.LiveDeploymentModel, DEPLOYMENT_ID)
+            assert row is not None
+            row.status = status
+            session.commit()
+
+    with caplog.at_level("WARNING"):
+        for _ in range(PENDING_CANCEL_ESCALATION_PASSES):
+            _enforce_shared(database, adapter)
+        _set_status("ACTIVE")
+        _enforce_shared(database, adapter)
+        _set_status("STOPPED")
+        for _ in range(PENDING_CANCEL_ESCALATION_PASSES):
+            _enforce_shared(database, adapter)
+
+    errors = [
+        record
+        for record in caplog.records
+        if record.levelname == "ERROR"
+        and record.data.get("alert") == "stopped_scoped_unresolved"
+    ]
+    assert len(errors) == 2, "each STOPPED episode earns its own ERROR"
 
 
 def test_scoped_stop_never_closes_a_position_it_cannot_attribute(
@@ -588,3 +700,86 @@ def _for_deployment(database):
     deployment = get_live_deployment(DEPLOYMENT_ID)
     assert deployment is not None
     return deployment
+
+
+def test_scoped_stop_with_incomplete_orphan_sweep_stays_unstamped(
+    isolated_db_sandbox,
+) -> None:
+    """A surviving orphaned protection gates the stamp (#422 S6/#6).
+
+    The positions are flat and this deployment's own orders are gone, but a
+    resting SL/TP whose position no longer exists can still trigger and open
+    an unintended position - the deployment must stay unenforced and retry.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database)
+    _entry_signal(
+        database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1"
+    )
+    adapter = _ScopedAdapter(
+        owned_ids=(101,), orphan=ControlOutcome(failed=("stop-1",))
+    )
+
+    ledger = _enforce_shared(database, adapter)
+
+    assert "orphan" in adapter.calls
+    assert adapter.closed_ids == [(101,)]
+    assert ledger == set()
+    assert not _stamped(database)
+
+
+def test_merge_control_outcomes_rejects_a_subclass() -> None:
+    """The per-symbol fold must never silently drop a future bucket (#21).
+
+    ``_merge_control_outcomes`` folds by ``ControlOutcome``'s declared
+    fields; a subclass carrying an extra bucket would lose it, letting the
+    stamp read ``complete`` while items are still outstanding.
+    """
+
+    @dataclass(frozen=True)
+    class _ExtraOutcome(ControlOutcome):
+        quarantined: tuple[str, ...] = ()
+
+    with pytest.raises(TypeError, match="ControlOutcome"):
+        daemon._merge_control_outcomes([_ExtraOutcome(quarantined=("x",))])
+
+
+def test_scoped_stop_uses_one_grouped_cancel_when_supported(
+    isolated_db_sandbox,
+) -> None:
+    """An adapter with ``cancel_orders_by_symbol`` gets the whole
+    ``{symbol: refs}`` map in ONE call - one account snapshot for the pass
+    instead of one reconcile per symbol (#422 S1)."""
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database)
+    aapl = _entry_signal(
+        database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1"
+    )
+    msft = _entry_signal(
+        database, DEPLOYMENT_ID, symbol="MSFT", broker_order_id="BRK-A-2"
+    )
+
+    class _Grouped(_ScopedAdapter):
+        grouped_refs: dict[str, frozenset[str]] = field(default_factory=dict)
+
+        async def cancel_orders_by_symbol(self, order_refs_by_symbol):
+            self.calls.append("cancel_orders_by_symbol")
+            self.grouped_refs = {
+                symbol: frozenset(str(ref) for ref in refs)
+                for symbol, refs in order_refs_by_symbol.items()
+            }
+            return ControlOutcome()
+
+    adapter = _Grouped(owned_ids=(101,))
+
+    ledger = _enforce_shared(database, adapter)
+
+    assert "cancel_orders" not in adapter.calls
+    assert adapter.grouped_refs == {
+        "AAPL": frozenset({aapl, "BRK-A-1"}),
+        "MSFT": frozenset({msft, "BRK-A-2"}),
+    }
+    assert ledger == {DEPLOYMENT_ID}
+    assert _stamped(database)

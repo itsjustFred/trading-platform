@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass, field, fields
 from datetime import datetime
@@ -339,6 +339,18 @@ class LivePipValue:
     conversion_quotes: tuple[LiveQuote, ...] = ()
 
 
+#: Operator-facing noun for each :class:`ControlOutcome` bucket in
+#: :meth:`ControlOutcome.describe`. A bucket without an entry is humanized
+#: from its field name, so a future bucket still appears in the sweep summary
+#: instead of vanishing.
+_CONTROL_OUTCOME_DESCRIBE_LABELS = {
+    "unidentified": "unidentifiable",
+    "failed": "refused",
+    "pending_cancel": "pending cancel",
+    "unknown": "unknown",
+}
+
+
 @dataclass(frozen=True)
 class ControlOutcome:
     """What a cancel or flatten sweep actually achieved, including what it did not.
@@ -407,15 +419,26 @@ class ControlOutcome:
         return not self.complete or bool(self.pending_cancel)
 
     def describe(self) -> str:
-        """A one-line summary for logs and operator messages."""
+        """A one-line summary for logs and operator messages.
+
+        Field-driven like :attr:`complete`: every non-``completed`` bucket is
+        named from ``dataclasses.fields`` so a future bucket cannot be
+        invisible in the stamp log while ``complete`` still sees it.
+        """
         if not self.outstanding:
             return f"{self.completed} completed, nothing outstanding"
-        return (
-            f"{self.completed} completed, {len(self.unidentified)} unidentifiable "
-            f"{sorted(self.unidentified)}, {len(self.failed)} refused {sorted(self.failed)}, "
-            f"{len(self.pending_cancel)} pending cancel {sorted(self.pending_cancel)}, "
-            f"{len(self.unknown)} unknown {sorted(self.unknown)}"
-        )
+        parts = []
+        for field_info in fields(self):
+            if field_info.name == "completed":
+                continue
+            items = getattr(self, field_info.name)
+            if not items:
+                continue
+            label = _CONTROL_OUTCOME_DESCRIBE_LABELS.get(
+                field_info.name, field_info.name.replace("_", " ")
+            )
+            parts.append(f"{len(items)} {label} {sorted(items)}")
+        return f"{self.completed} completed, " + ", ".join(parts)
 
 
 def coerce_positive_live_qty(value: Any, *, field_name: str = "qty") -> float:
@@ -934,6 +957,25 @@ class BaseLiveAdapter(ABC):
             f"{type(self).__name__} cannot cancel named orders"
         )
 
+    async def cancel_orders_by_symbol(
+        self, order_refs_by_symbol: Mapping[str, Collection[str]]
+    ) -> ControlOutcome:
+        """Cancel named working orders across several symbols in one sweep (#422).
+
+        The scoped-STOPPED counterpart of :meth:`cancel_orders`: the caller
+        hands over ``{symbol: refs}`` for every symbol the stopped deployment
+        ever signalled, and the adapter matches them against ONE account
+        snapshot - a per-symbol sweep would pay one broker reconcile per
+        symbol inside the account order lock. Matching rules are identical:
+        a working order is cancelled only when a ref names its broker
+        ``orderId`` or its ``clientOrderId`` on its own symbol, and position
+        protections are never touched. Raises NotImplementedError when the
+        broker cannot cancel a named subset in one pass.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot cancel named orders by symbol"
+        )
+
     async def close_all_positions(self) -> ControlOutcome:
         """Flatten every open position for this account.
 
@@ -963,10 +1005,12 @@ class BaseLiveAdapter(ABC):
 
         The scoped counterpart of :meth:`close_all_positions`: every other
         position on the account is untouched. A requested id that is not an
-        open position is already flat and is skipped, not reported; an id
-        that is not a usable positive integer is reported ``unidentified``
-        instead. Raises NotImplementedError when the broker cannot close a
-        named subset.
+        open position in the fresh read is reported ``unknown`` - it may have
+        been this deployment's position that closed in the sub-second window
+        since resolution, and "not seen" must never read as "already flat"
+        while a stamp could still land. An id that is not a usable positive
+        integer is reported ``unidentified`` instead. Raises
+        NotImplementedError when the broker cannot close a named subset.
         """
         raise NotImplementedError(
             f"{type(self).__name__} cannot close named positions"

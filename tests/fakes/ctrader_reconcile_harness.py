@@ -786,6 +786,225 @@ def _terminal_only_opener_scenario(
     return scenario
 
 
+def scenario_scoped_stop_soak(root: Path) -> dict[str, Any]:
+    """#422/#573 end-to-end: two deployments on the SAME symbol of one hedged
+    account, a real ``CTraderLiveAdapter`` on the fake transport, real signal
+    rows for both.
+
+    Book: A's position + A's working LIMIT + B's position + B's working
+    LIMIT + one manual position (no orders). Stopping A must close ONLY A's
+    position id, cancel ONLY A's order, leave B and the manual position
+    untouched - and the manual position blocks the stamp.
+    """
+    import time as time_mod
+    from uuid import uuid4
+
+    from tests.fakes import ctrader as fakes_mod
+    from tests.fakes.ctrader import (
+        FakeCTraderBroker,
+        FakeCTraderSymbol,
+        _ensure_types,
+        fake_ctrader_transport,
+    )
+
+    database = _sandbox_database(root / "db")
+    database.init_db()
+    DEP_A = "11111111-1111-1111-1111-111111111111"
+    DEP_B = "22222222-2222-2222-2222-222222222222"
+    POS_A, POS_B, POS_MANUAL = 500001, 500002, 500003
+    ORDER_A_LIMIT, ORDER_B_LIMIT = 910001, 920001
+    ORDER_A_OPEN, ORDER_B_OPEN = 810001, 820001
+    with database.get_session() as session:
+        session.add(
+            database.LiveAccountModel(
+                id=ACCOUNT, broker="ctrader", name=ACCOUNT, is_demo=True
+            )
+        )
+        session.add(
+            database.LiveDeploymentModel(
+                id=DEP_A,
+                strategy_name="scoped-a",
+                account_id=ACCOUNT,
+                symbols_json=[SYMBOL],
+                timeframe="1m",
+                status="STOPPED",
+            )
+        )
+        session.add(
+            database.LiveDeploymentModel(
+                id=DEP_B,
+                strategy_name="scoped-b",
+                account_id=ACCOUNT,
+                symbols_json=[SYMBOL],
+                timeframe="1m",
+                status="ACTIVE",
+            )
+        )
+        session.commit()
+
+    now_ms = int(time_mod.time() * 1000)
+    broker = FakeCTraderBroker(
+        account_id=12345,
+        symbols=[FakeCTraderSymbol.fx(SYMBOL, SYMBOL_ID)],
+        account_type="hedged",
+        mark_prices={SYMBOL: 1.1},
+        positions=[
+            {
+                "symbol": SYMBOL,
+                "position_id": POS_A,
+                "side": 1,
+                "volume": 50_000,
+                "entry_price": 1.1,
+            },
+            {
+                "symbol": SYMBOL,
+                "position_id": POS_B,
+                "side": 1,
+                "volume": 60_000,
+                "entry_price": 1.1,
+            },
+            {
+                "symbol": SYMBOL,
+                "position_id": POS_MANUAL,
+                "side": 1,
+                "volume": 70_000,
+                "entry_price": 1.1,
+            },
+        ],
+    )
+    broker.now_ms = now_ms
+
+    def _entry_signal(deployment_id: str, broker_order_id: str) -> str:
+        from shared.models import LiveSignal
+
+        signal = LiveSignal(
+            deployment_id=deployment_id,
+            symbol=SYMBOL,
+            action="buy",
+            theoretical_price=1.1,
+            timestamp=datetime.fromtimestamp(
+                (now_ms - 3_600_000) / 1000, tz=timezone.utc
+            ),
+            metadata={
+                "idempotency_key": uuid4().hex,
+                "broker_order_id": broker_order_id,
+            },
+        )
+        signal_id, created = database.save_live_signal(signal)
+        assert created
+        return signal_id
+
+    a_entry = _entry_signal(DEP_A, "BRK-A-ENTRY")
+    a_limit = _entry_signal(DEP_A, str(ORDER_A_LIMIT))
+    b_entry = _entry_signal(DEP_B, "BRK-B-ENTRY")
+    b_limit = _entry_signal(DEP_B, str(ORDER_B_LIMIT))
+
+    def _order(
+        order_id: int,
+        client_order_id: str,
+        order_type: int,
+        status: int,
+        *,
+        position_id: int = 0,
+        volume: int = 50_000,
+    ) -> Any:
+        _ensure_types()
+        mm = fakes_mod._mm
+        proto = mm.ProtoOAOrder()
+        proto.orderId = order_id
+        proto.clientOrderId = client_order_id
+        proto.orderType = order_type
+        proto.orderStatus = status
+        # Proto default is IOC(3): an unset field would make ``advance``
+        # cancel a non-marketable LIMIT as if it were IOC. Working orders
+        # here are GTC.
+        proto.timeInForce = 2
+        proto.positionId = position_id
+        proto.utcLastUpdateTimestamp = broker.now_ms
+        proto.tradeData.symbolId = SYMBOL_ID
+        proto.tradeData.volume = volume
+        proto.tradeData.tradeSide = 1
+        proto.tradeData.openTimestamp = now_ms - 3_600_000
+        return fakes_mod._FakeOrder(
+            proto=proto,
+            symbol_name=SYMBOL,
+            symbol_id=SYMBOL_ID,
+            accepted_ms=broker.now_ms - 3_600_000,
+        )
+
+    # Filled openers bound to their positions (positionId set, closingOrder
+    # unset) plus one ACCEPTED LIMIT each for A and B.
+    broker.orders[ORDER_A_OPEN] = _order(
+        ORDER_A_OPEN, a_entry, 1, 2, position_id=POS_A
+    )
+    broker.orders[ORDER_B_OPEN] = _order(
+        ORDER_B_OPEN, b_entry, 1, 2, position_id=POS_B
+    )
+    broker.orders[ORDER_A_LIMIT] = _order(
+        ORDER_A_LIMIT, a_limit, 2, 1, volume=10_000
+    )
+    broker.orders[ORDER_B_LIMIT] = _order(
+        ORDER_B_LIMIT, b_limit, 2, 1, volume=10_000
+    )
+
+    async def main() -> dict[str, Any]:
+        import live_runner.daemon as daemon
+        from shared.models import LiveAccountConfig
+
+        daemon.initialize_runtime()
+        with fake_ctrader_transport(broker) as (_b, client):
+            adapter = await _make_adapter(client)
+            ledger: set[str] = set()
+            deployments = database.list_live_deployments()
+            await daemon._enforce_stopped_deployments(
+                deployments,
+                {ACCOUNT: adapter},
+                already_enforced=ledger,
+                account_lookup={
+                    ACCOUNT: LiveAccountConfig(id=ACCOUNT, broker="ctrader")
+                },
+            )
+            # ClosePositionReq is an ack, not a fill: advance the broker so
+            # the accepted close actually flattens A's position.
+            broker.advance(1.0)
+            from tests.fakes.ctrader import _ensure_types as _et
+
+            _et()
+            mq = fakes_mod._m
+            close_ids = [
+                int(r.positionId)
+                for r in broker.requests
+                if isinstance(r, mq.ProtoOAClosePositionReq)
+            ]
+            cancel_ids = [
+                int(r.orderId)
+                for r in broker.requests
+                if isinstance(r, mq.ProtoOACancelOrderReq)
+            ]
+            return {
+                "deployment_statuses": {
+                    str(d.id): str(d.status) for d in deployments
+                },
+                "close_ids": close_ids,
+                "cancel_ids": cancel_ids,
+                "request_types": sorted(
+                    {type(r).__name__ for r in broker.requests}
+                ),
+                "positions_after": sorted(int(p) for p in broker.positions),
+                "order_status": {
+                    str(oid): int(rec.proto.orderStatus)
+                    for oid, rec in broker.orders.items()
+                    if oid in {ORDER_A_LIMIT, ORDER_B_LIMIT}
+                },
+                "stamped": sorted(
+                    database.list_stopped_enforced_deployment_ids()
+                ),
+                "ledger": sorted(ledger),
+            }
+
+    return _result(**asyncio.run(main()))
+
+
 _SCENARIOS = {
     "old_close_beyond_seven_days": scenario_old_close_beyond_seven_days,
     "boundary_deal": scenario_boundary_deal,
@@ -819,6 +1038,7 @@ _SCENARIOS = {
     "redelivered_close_skipped": scenario_redelivered_close_skipped,
     "unattributable_close_flagged": scenario_unattributable_close_flagged,
     "empty_page": scenario_empty_page,
+    "scoped_stop_soak": scenario_scoped_stop_soak,
 }
 
 

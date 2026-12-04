@@ -5205,7 +5205,7 @@ def _stub_resolver(
 
     fetched: list[int] = []
 
-    async def _fetch(position_id: int):
+    async def _fetch(position_id: int, **_kwargs):
         fetched.append(int(position_id))
         return orders_by_position.get(int(position_id))
 
@@ -5465,6 +5465,7 @@ def test_position_orders_cache_expired_ttl_refetches(monkeypatch) -> None:
         time.monotonic() - adapter._POSITION_ORDERS_CACHE_TTL_SECONDS - 1.0,
         orders,
         500,
+        None,
     )
 
     assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", wanted)) == 10
@@ -5478,7 +5479,7 @@ def test_position_orders_cache_does_not_pin_unreadable_reads(monkeypatch) -> Non
     adapter._position_ids_by_symbol = {"EURUSD": (10,)}
     calls = {"n": 0}
 
-    async def _fetch(position_id: int):
+    async def _fetch(position_id: int, **_kwargs):
         calls["n"] += 1
         return None
 
@@ -6811,14 +6812,21 @@ def test_close_positions_closes_only_the_named_positions() -> None:
     assert [(req.positionId, req.volume) for req in sent] == [(10, 5000), (12, 7000)]
 
 
-def test_close_positions_skips_ids_that_are_already_flat() -> None:
-    """A position closed between resolution and the sweep is not outstanding."""
+def test_close_positions_reports_a_missing_id_as_unknown() -> None:
+    """A requested id absent from the post-resolve refetch is ``unknown``.
+
+    The caller resolved it as owned moments ago; "not seen" may be a position
+    that hit its broker SL/TP inside the window, or a truncated read. One
+    extra unstamped tick is cheap; stamping ``stopped_enforced_at`` over live
+    exposure is not.
+    """
     adapter, sent = _close_positions_adapter([_open_position(position_id=10)])
 
     outcome = asyncio.run(adapter.close_positions([10, 99]))
 
-    assert outcome.complete
     assert outcome.completed == 1
+    assert outcome.unknown == ("position:99:not-open",)
+    assert outcome.complete is False
     assert [req.positionId for req in sent] == [10]
 
 
@@ -6837,9 +6845,9 @@ def test_close_positions_rebuilds_the_book_maps_from_the_snapshot() -> None:
     # not - a sibling's exit closed it in between.
     adapter._position_ids_by_symbol = {"EURUSD": (10, 11, 12)}
     adapter._position_volumes = {10: 5000, 11: 6000, 12: 7000}
-    adapter._position_orders_cache[10] = (0.0, object(), 5000)
-    adapter._position_orders_cache[11] = (0.0, object(), 6000)
-    adapter._position_orders_cache[12] = (0.0, object(), 7000)
+    adapter._position_orders_cache[10] = (0.0, object(), 5000, None)
+    adapter._position_orders_cache[11] = (0.0, object(), 6000, None)
+    adapter._position_orders_cache[12] = (0.0, object(), 7000, None)
 
     outcome = asyncio.run(adapter.close_positions([10]))
 
@@ -6865,4 +6873,31 @@ def test_close_positions_reports_unusable_ids_as_unidentified() -> None:
         "position-id:'junk'",
         "position-id:True",
     )
+    assert sent == []
+
+
+def test_close_position_proto_reports_an_unreadable_position_id() -> None:
+    """A position row whose id cannot be parsed is ``unidentified`` - never
+    a ``ClosePositionReq`` built on ``positionId=0`` (#422 S6/#14)."""
+    adapter = _positions_adapter([])
+    adapter._ProtoOAClosePositionReq = SimpleNamespace
+    sent: list = []
+
+    async def _send(request, **kwargs):
+        sent.append(request)
+        return SimpleNamespace()
+
+    adapter._send_request_with_refresh_retry = _send
+
+    for bad_id in (None, "junk", 0, -4, True):
+        bucket, _label = asyncio.run(
+            adapter._close_position_proto(
+                SimpleNamespace(
+                    positionId=bad_id,
+                    tradeData=SimpleNamespace(volume=5000),
+                )
+            )
+        )
+        assert bucket == "unidentified", bad_id
+
     assert sent == []
