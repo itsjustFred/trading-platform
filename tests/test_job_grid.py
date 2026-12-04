@@ -132,6 +132,13 @@ def test_cell_job_spec_none_for_non_native_engine(store, engine_name):
     assert cell_job_spec(**_cell_kwargs(data_root, engine_name=engine_name)) is None
 
 
+def test_job_expressible_engines_cover_native_adapter_name():
+    """``_JOB_EXPRESSIBLE_ENGINES`` is a stringly contract with the engine
+    registry — pin the native adapter's ``.name`` so a rename can't
+    silently route (or unroute) every grid cell."""
+    assert get_engine("native").name in job_grid._JOB_EXPRESSIBLE_ENGINES
+
+
 def test_cell_job_spec_none_for_unresolvable_strategy(store):
     data_root, _sha = store
     assert (
@@ -194,6 +201,25 @@ def test_cell_job_spec_allows_intrabar_under_pinned_source(tmp_path):
     assert spec is not None
     assert spec.data.source == "base_src"
     assert spec.modeling_resolution == "1m"
+
+
+def test_cell_job_spec_none_when_intrabar_frame_is_single_price(tmp_path):
+    """``fills: bid_ask`` is probed/enforced on the base timeframe only;
+    a single-price intrabar frame would fill the intrabar walk on one
+    price while the artifact claims ``bid_ask`` — inexpressible, so the
+    cell keeps the legacy path which makes no such claim."""
+    ohlcv_store.write_frame(
+        tmp_path, "base_src", "PARITY", "1h", _two_sided_frame(),
+        asset_class="equities",
+    )
+    ohlcv_store.write_frame(
+        tmp_path, "base_src", "PARITY", "1m", _single_price_frame(400),
+        asset_class="equities",
+    )
+    assert (
+        cell_job_spec(**_cell_kwargs(tmp_path, modeling_resolution="1m"))
+        is None
+    )
 
 
 @pytest.mark.parametrize(

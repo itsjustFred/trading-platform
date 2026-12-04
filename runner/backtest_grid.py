@@ -633,10 +633,10 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
             # wrote them, so ``merge_canonical_stats`` below would annualise
             # Sharpe/Sortino/p_value under the manifest's asset class (and
             # broker-calendar caches) where the legacy artifact used the
-            # symbol-shape heuristics. A routed cell must persist exactly what
-            # the legacy path produced, so the venue-context inputs are dropped
-            # before the shared ``merge_canonical_stats`` call at the end of
-            # this function — the provenance keys themselves stay.
+            # symbol-shape heuristics. Invariant this buys: a routed cell
+            # artifact must not carry the venue inputs the legacy artifact
+            # never wrote — #596 revisits this deliberately. The provenance
+            # keys themselves stay.
             meta_data = (
                 backtest_result.meta.data
                 if isinstance(backtest_result.meta.data, dict)
@@ -703,7 +703,10 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
                 ),
             },
         )
-    # Use the resolved dates for daily equity attachment
+    # Use the resolved dates for daily equity attachment. A routed cell
+    # already ran both post-processors inside ``run_job`` before its
+    # ``result.json`` was loaded — this second application must stay
+    # idempotent or routed and legacy cells in the same grid diverge.
     attach_daily_equity(backtest_result, start=start_date, end=end_date)
     merge_canonical_stats(backtest_result)
     # Save to the exact path the cell record reports (result["output"]), so the

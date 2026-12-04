@@ -149,6 +149,8 @@ def _pinned_source_matches_legacy(
     timeframe: str,
     modeling_resolution: str,
     source: str,
+    range_start: date,
+    range_end: date,
 ) -> bool:
     """Whether the pinned ``source`` selects the same datasets the legacy cell loads.
 
@@ -159,7 +161,10 @@ def _pinned_source_matches_legacy(
     ``modeling_resolution`` selects. Without this check a 1m intrabar
     stored only under another source would be silently dropped on the
     job path (``native_adapter`` filters by ``data_source``), changing
-    fills while reporting success.
+    fills while reporting success. The intrabar frame must also be
+    two-sided: ``fills: bid_ask`` is probed and enforced on the base
+    timeframe only, so a single-price intrabar frame would fill the
+    intrabar walk on one price while the artifact claims ``bid_ask``.
     """
     intrabar_timeframe = resolve_intrabar_timeframe(timeframe, modeling_resolution)
     candidates = [timeframe] + ([intrabar_timeframe] if intrabar_timeframe else [])
@@ -172,6 +177,15 @@ def _pinned_source_matches_legacy(
                 root, symbol, candidate, data_source=source
             )
             if pinned_entry is None or pinned_entry.path != legacy_entry.path:
+                return False
+            if candidate == timeframe:
+                continue  # two-sidedness already probed by ``_cell_data_pin``
+            intrabar_probe = ohlcv_store.read_frame(
+                pinned_entry,
+                start=range_start.isoformat(),
+                end=range_end.isoformat(),
+            )
+            if not intrabar_probe.empty and not frame_has_ask_side(intrabar_probe):
                 return False
     except (ValueError, OSError):
         return False
@@ -230,7 +244,8 @@ def cell_job_spec(
     source, manifest_sha = pin
 
     if not _pinned_source_matches_legacy(
-        root, symbol, timeframe, modeling_resolution, source
+        root, symbol, timeframe, modeling_resolution, source,
+        range_start, range_end,
     ):
         return None
 
