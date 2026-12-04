@@ -5102,6 +5102,22 @@ def test_ctrader_pending_expiry_time_maps_to_good_till_date():
     )
 
 
+def test_ctrader_pending_entry_request_carries_the_deployment_label() -> None:
+    """#422 + #527: a resting stop/limit entry is still an entry order, so the
+    deployment tag rides the wire exactly like a market entry's."""
+    adapter = _pending_ctrader_request_builder()
+    signal = _pending_live_signal(
+        {"pending_entry_order_type": "stop", "pending_entry_level": 105.0}
+    )
+
+    request = adapter._build_new_order_request(
+        signal, symbol_id=7, volume=1000, label="dep12345-grid-scalper"
+    )
+
+    assert request.orderType == 3  # STOP
+    assert request.label == "dep12345-grid-scalper"
+
+
 def test_ctrader_pending_entry_rejects_malformed_spec():
     """A pending marker the contract cannot parse refuses before the wire —
     never a MARKET fallback."""

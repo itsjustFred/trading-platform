@@ -156,6 +156,9 @@ from live_runner.promotion import (
     enforce_promotion_gate,  # noqa: F401 - entry gate delegates via daemon attrs
     is_real_money,  # noqa: F401 - entry gate delegates via daemon attrs
 )
+from live_runner.protective_stop_maintenance import (
+    run_protective_stop_maintenance_loop,
+)
 from live_runner.runtime import (
     LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS,
     current_runtime,
@@ -403,6 +406,29 @@ def _trailing_eligible_adapters(
         account_id: adapter
         for account_id, adapter in list(adapters.items())
         if _adapter_is_ready(adapter) and _adapter_is_demo(adapter)
+    }
+
+
+def _protective_maintenance_eligible_adapters(
+    adapters: Mapping[str, BaseLiveAdapter],
+) -> dict[str, BaseLiveAdapter]:
+    """Adapters whose protective stops the maintenance pass may heal.
+
+    Ready adapters of ANY money mode - deliberately NOT
+    ``_trailing_eligible_adapters``. This pass only restores or replaces
+    protection an entry already carries (and closes a position whose
+    recorded stop is already through the market); it never opens exposure.
+    The platform's real-money hard block lives at adapter construction -
+    a real-money adapter never connects, so it never reaches this loop at
+    all - and when that block is lifted this loop is the coverage real
+    accounts need: without it a real position's stop would die at the
+    broker's ~90-day aged cancel with no replacement until the next
+    connect. Maintainer decision (PR #435 re-review, section 5).
+    """
+    return {
+        account_id: adapter
+        for account_id, adapter in list(adapters.items())
+        if _adapter_is_ready(adapter)
     }
 
 
@@ -6691,6 +6717,26 @@ async def _run_daemon_locked(
                 ),
                 name="internal-strategy-loop",
             )
+            # Protective-stop maintenance (expired DAY legs, Alpaca's ~90-day
+            # aged-order cancels) can place, cancel and close orders, so it
+            # runs under the same mutation gate as the trailing loop. Its
+            # eligibility is its OWN helper - every ready adapter, demo or
+            # real: this pass only restores or replaces protection an entry
+            # already had, and the platform's real-money hard block is the
+            # daemon-level refusal to construct a non-paper adapter, not
+            # this filter. Reusing ``_trailing_eligible_adapters`` here
+            # would leave real accounts with connect-time-only coverage -
+            # positions would lose their stops at day 90 between restarts
+            # once the platform block is lifted (maintainer decision).
+            protective_maintenance_task = asyncio.create_task(
+                run_protective_stop_maintenance_loop(
+                    lambda: _protective_maintenance_eligible_adapters(
+                        active_adapters
+                    ),
+                    mutation_gate=_broker_mutation,
+                ),
+                name="protective-stop-maintenance",
+            )
             loop_tasks = (
                 sync_task,
                 service_sync_task,
@@ -6699,6 +6745,7 @@ async def _run_daemon_locked(
                 commission_task,
                 reconciliation_task,
                 internal_strategy_task,
+                protective_maintenance_task,
             )
             startup_phase = False
 
