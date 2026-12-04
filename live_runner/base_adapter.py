@@ -583,8 +583,13 @@ class ProtectiveStop:
     stop_price: float
     #: Quantity the stop order covers, when the broker reports it. Informational
     #: (excluded from equality): an amendment moves the price only, so the caller
-    #: can warn when it differs from the position, never correct it.
+    #: can only compare it with the position — and, when the stop covers more
+    #: than is held, leave it untrailed rather than correct it (#258).
     qty: float | None = field(default=None, compare=False)
+    #: The order's client order id as the broker knows it, so an amendment can
+    #: carry it through a replace instead of losing its attribution marker.
+    #: Informational (excluded from equality), like ``qty``.
+    client_order_id: str = field(default="", compare=False)
 
 
 class BaseLiveAdapter(ABC):

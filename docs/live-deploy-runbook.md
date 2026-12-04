@@ -204,6 +204,19 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   stop is never cancelled in order to move it. The replace and the adapter's order sweeps (STOP
   flatten, cancel of exposure-opening orders, orphan cleanup) are serialised per adapter, so a
   flatten never misses a stop that was replaced under it.
+- Wrong side of the market: an amendment is never sent at or beyond the latest close — a long's
+  stop has to sit below it and a short's above it. A catch-up (after a restart, or after the
+  stop-quantity pause below) replays every close it skipped, so a peak the market has since
+  fallen through would trail the stop onto the wrong side: the broker refuses it (and the retry
+  loop would end in give-up) or it fills at the market on the spot. The amendment goes to the
+  last trailed level that stays clear of the last close, and the closes it stops at stay
+  unprocessed and are replayed on the next pass, so no close is applied to a stop that would
+  cross and no trailed peak is lost — it is applied as soon as the market is back above it. That
+  holds only while the deferred peak stays inside the 50-bar market-data window
+  (`TRAILING_BAR_LOOKBACK`); a peak that ages out of the window during a long deferral is dropped
+  silently. A stop the broker already holds on the wrong side of the market is left exactly as it
+  is. This never loosens a stop: the broker's own stop stays in force until a better one is
+  confirmed.
 - Shutdown: an amendment that is already in flight when SIGINT/SIGTERM arrives is drained (30 s)
   before the daemon's loops are cancelled, so the daemon always learns whether the stop moved; a
   new amendment is refused once the stop flag is set and retried on the next start (the previous
@@ -224,20 +237,46 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   Failures no retry can fix (an unservable timeframe, an adapter without market data) are never
   probed and last until the entry signal or the position changes (a daemon restart also starts
   counting again). The broker-side stop stays at its last level while given up.
-  This includes a trailed stop the market has already fallen through since the bar closed: the
-  broker refuses it, the old stop keeps protecting the position, and the replay backtest would
-  have exited on that bar instead.
+  A trailed stop the market has already fallen through since the bar closed is not amended at
+  all (see "Wrong side of the market" above): no replace is sent, the bars stay unprocessed and
+  the old stop keeps protecting the position, while the replay backtest would have exited on
+  that bar instead.
 - Restart: nothing needs to be restored. The current stop is read from the broker on every pass
   and the trailing config from the persisted entry signal (`live_signals.metadata`,
   `trailing_sl_config`). After a restart the trail continues from the broker's stop, catches up on
-  up to 50 closed bars, and cannot move a stop backwards.
+  up to 50 closed bars, and cannot move a stop backwards. The catch-up is bounded by the "wrong
+  side of the market" rule above: a peak the market has fallen through is not applied until the
+  market is back above it.
 - Cleanup: in-memory progress is dropped as soon as the position is gone at the broker (stop or
   take profit hit, exit signal, manual close) or its deployment is no longer ACTIVE. A partial
-  exit keeps the trail on the remaining quantity.
-- Stop quantity: an amendment moves the price only. After a partial exit a bracket stop leg can
-  still be sized to the original entry; the loop logs a WARNING once per position when the stop
-  covers more than the position holds, but does not resize it. What Alpaca does when such a stop
-  triggers (cap, oversell, reject) has **not** been verified on paper.
+  exit keeps the trail on the remaining quantity — see the stop-quantity rule below for the one
+  case where it pauses. A partially filled bracket parent is the same shape: while its stop leg
+  keeps the *order* quantity (which is what a partial parent fill leaves behind), the trail is
+  paused for the whole trade, not just for the filled part, and only a resize of that leg ends
+  it. Whether Alpaca sizes a partially filled bracket's stop leg to the filled quantity or to the
+  order quantity is unverified — it is part of the paper run the "Paper verification pending"
+  note below is waiting for.
+- Stop quantity: an amendment moves a stop's price, never its quantity. After a partial exit a
+  bracket stop leg can still be sized to the original entry, and what Alpaca does when such a stop
+  triggers (cap, oversell, reject) has **not** been verified on paper (#258). A stop whose
+  quantity the broker reports as larger than the position holds is therefore left **untrailed**:
+  the loop reports it (`Protective stop quantity exceeds the open position; the stop is left
+  untrailed until it is resized to the quantity held`, with account, symbol, signal, stop order
+  id, stop quantity and position quantity) as an ERROR (which Sentry captures,
+  `component=live_trailing_stops`) on every transition into the mismatch — so a second partial
+  exit after a resize is reported again — and amends nothing. The pause covers the whole trade,
+  not only the over-covered part: while the stop cannot sell the position it protects, nothing
+  about it is trusted, so no close is trailed at all until the leg is resized. A repeat while the
+  mismatch lasts is silent: the state has not changed and one report per transition is the alert.
+  Only a manual resize ends the pause, which is why the transition is an ERROR rather than a
+  WARNING: nobody reads a warning that says a live position is no longer trailed. It is not a
+  failure: no retry, no give-up, and no bar is consumed, so the moment the stop is resized to the
+  quantity held (by hand today) the trail resumes and applies every close it skipped (up to 50).
+  The pause also ends any failure run that was recorded before it, and clears a
+  give-up: the pass that finds the oversized stop did reach the broker, so it counts as a success
+  like any other pass.
+  A stop the broker reports no quantity for is trailed as usual. Resizing the stop on the trail
+  itself (a replace carrying `qty=`) is the follow-up, gated on the paper probe of #258.
 
 **Limits to know when operating it**
 
@@ -358,6 +397,16 @@ clean-up.
 - `PATCH /v2/orders/{id}` on the `held` stop leg is accepted: the response is a new order id,
   `held`, with the new `stop_price`; the parent's `legs` then show the new stop and the unchanged
   take-profit leg. Through the adapter the stop moved 11.35 -> 11.52 with the take profit intact.
+- Still **not** covered (#258): a replace that carries `qty=` on that `held` stop leg, and whether
+  the replacement is still visible as a held leg / open order after a second amend. Until that
+  probe runs (a bracket entry, a partial exit, then a trail trigger, in market hours), a stop that
+  covers more than the position holds is left untrailed rather than resized — see "Stop quantity"
+  above.
+- Still **not** covered (#258): how a *partially filled* bracket parent sizes its stop leg — to the
+  quantity that filled or to the quantity that was ordered. The first pauses the trail for the whole
+  trade (the leg covers more than the position holds) and only a resize ends it; the second leaves
+  the leg matching the position and the trail continues. The probe above has to observe it, so the
+  bracket entry of that run is filled in two parts.
 
 ## Internal strategy live runner (#348)
 
@@ -408,8 +457,16 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   a *targeted* exit whose position cannot be resolved, and only after the
   lot has stayed unresolved through an in-memory grace (at least 2
   consecutive refused bars spanning 60 s of wall time — the daemon
-  observes once per bar, so on any timeframe above M1 the observations
-  are minutes apart and that gap does not restart the count): a broker
+  observes once per bar of the deployment's signal timeframe, so on any
+  timeframe above M1 the observations are minutes apart and that gap does
+  not restart the count; only a gap far beyond the deployment's own bar
+  spacing does — one bar plus a week of market-closure margin
+  (`live_runner/daemon.py::_lot_unresolved_gap_bound_seconds`), so a
+  refusal gone stale across a long broker read outage starts a fresh
+  episode instead of flagging together with a new one; a signal
+  timeframe label outside the execution vocabulary has no known bar
+  spacing, so the gap reset is disabled for that deployment rather than
+  narrowed below it — logged as a warning): a broker
   SL/TP close already
   booked nowhere yet resolves inside that window, and because neither this
   flag nor `lot_position_map_mismatch` carries a `deal_id` the booked-close
@@ -455,10 +512,14 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   in-memory per process): the guard runs every 15 s tick, and a broker
   SL/TP close that left `get_positions` but is not booked yet would
   otherwise flag a mismatch that the booking itself resolves seconds
-  later. Because the guard observes every tick, a gap beyond a few ticks
-  (no open lots, a stalled pass) restarts the episode, while a pass whose
-  broker read fails neither advances nor resets it — entries stay blocked
-  either way.
+  later. The gap bound is deliberately generous
+  (`live_runner/internal_strategy_runner.py::_LOT_MAP_GRACE_MAX_GAP_SECONDS`,
+  300 s) so slow runner passes cannot starve the flag; only an
+  unobserved stretch beyond it (no open lots, a stalled pass, or a
+  broker read outage longer than the bound) restarts
+  the episode - logged as a warning - while a pass whose broker read
+  fails neither advances nor resets it — entries stay blocked either
+  way.
   **Account-shape refusals (cap > 1):** the cap above 1 is refused —
   entries disabled, exits still evaluated — on Alpaca accounts until
   #350 lands (a netted book cannot prove a per-lot exit against
@@ -474,6 +535,25 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   order reads are cached inside the account lock only while the
   position's broker volume is unchanged — a cached read may never be the
   stale proof that pins a lot to a shared position.
+  **Persisted position id and order label (#422 step 3):** every cTrader
+  fill now records `deal.positionId` on `live_executions.broker_position_id`
+  (nullable, additive migration; both the stream fill path and the
+  reconcile path write it, and a cumulative-quantity amendment backfills a
+  row stored before the column existed — only when the amendment grows the
+  fill; an unchanged redelivery returns before any column is touched). On a
+  proven-hedging account the exit resolver prefers that persisted id —
+  provided it still names a currently open position — and resolves with no
+  order-list read at all; a recorded id that is no longer open pins nothing
+  (the `lot_position_unresolved` refusal above), several distinct ids on one
+  entry fail closed, and every other case — rows predating the column, a
+  netted or unreadable account type — keeps the order-list opener check,
+  which remains the only exclusivity proof on a netted book where several
+  entries share one position. Each entry order also carries
+  `request.label`: the shortest deployment-id prefix of at least 8
+  characters that is unique among the account's deployments (longer on
+  collision) plus the strategy name, restricted to `[A-Za-z0-9._-]` and
+  capped at the broker's 100-byte label limit — visibility and recovery
+  only; attribution stays on `clientOrderId` and `positionId`.
   **Entry-order retirement:** a strategy exit also cancels this
   deployment's still-working *entry* orders for the symbol (by broker
   order id or client order id, inside the per-account order-placement
@@ -654,11 +734,58 @@ snapshot. For every account with an ACTIVE or PAUSED deployment it compares:
 
 Note the Alpaca aged-order policy: any GTC order - including the protective
 legs and restored stops the adapter submits `GTC` - is cancelled by Alpaca
-~90 days after creation, and nothing re-places a protective order lost that
-way yet. A position left without a working protective stop surfaces as the
-reconciler's `position_without_protective_stop` finding (entry halt after
-the consecutive-mismatch threshold), which is the safety net until aged-order
-re-placement is implemented.
+~90 days after creation. The adapter's protective-stop maintenance pass
+(`AlpacaLiveAdapter.maintain_protective_stops`, driven at connect by the
+exit re-protection recovery and by the daemon's
+`protective-stop-maintenance` loop under the broker mutation gate) re-places
+such orders before they age out (5 calendar days of lead, measured from
+`expires_at` or `created_at` + 90 days) and heals ones already lost - an
+`expired` leg, or a `canceled` order provably killed by the policy
+(`canceled_at` landing at the computed expiry; an operator or own cancel is
+alerted, never healed). The periodic loop's eligibility is its own helper -
+every connected adapter regardless of money mode, because this pass only
+restores or replaces protection an entry already carries; the platform's
+real-money hard block is the daemon's refusal to construct a non-paper
+adapter, not this filter.
+
+When the expiring stop is one leg of a bracket/OCO protection group, the
+cancel takes the whole group with it at the broker, so the heal waits for
+EVERY group member to leave the book and re-places the pair as ONE `oco`
+order through the same builder the exit re-protection uses - a lone stop
+would silently drop the take-profit. Two different resting take-profit
+prices in the group is ambiguous: alert, touch nothing. A recorded stop
+already through the market closes the position at market instead of
+re-placing a stop that would fill instantly; that close decision is
+quote-gated, and so is the proactive replacement of a still-working stop -
+with five days of lead there is no urgency, so an unusable or stale quote,
+a through-market level or a closed session defers the replace to a later
+pass rather than canceling working protection on a guess. On crypto that
+deferral is permanent, not transient: `get_quote` is stock-only, so the
+proactive replace never gets a usable quote - it logs WARNING once per
+order (`live_runner/alpaca_adapter.py::_replace_expiring_stop`) and the
+stop is replaced only after Alpaca's aged cancel, through the lost-stop
+heal, leaving up to one maintenance interval with no working stop. For a
+LOST stop the place-anyway rule still holds: an unusable quote places the
+protective stop at its recorded price (a through-market placement is
+rejected or triggers like the resting order would have - and on crypto,
+where Alpaca takes `stop_limit` rather than plain `stop`, a triggered
+stop-limit becomes a resting limit order that may stay unfilled after a
+gap, so the guarantee is a working limit, not a closed position), and the
+quote feed being stock-only means a lost crypto stop always lands on that
+place-anyway path with a warning, never a naked position. A close submit
+whose response was lost is resolved by a unique-per-attempt
+`client_order_id` lookup before anything else - the answer is adopted only
+when it is the market close that was submitted, and the success alert and
+audit row list every order the cancel-all canceled - and no failure path
+ever re-places a stop at a through-market price. Every heal event alerts
+once per lost leg and writes a
+`alpaca_expired_entry_stop_heal` audit row; heals only run when the ledger
+proves the position is a single deployment's open lot matching the broker
+quantity, no exit is in flight, and no `exit_reprotection` marker is
+pending. A position left without a working protective stop for any other
+reason still surfaces as the reconciler's
+`position_without_protective_stop` finding (entry halt after the
+consecutive-mismatch threshold).
 
 Unreadable broker state is a mismatch (fail closed), but it must not flap: a
 deployment's entries are halted only after
@@ -686,10 +813,10 @@ count as orders the ledger still expects to be working: both live order paths
 expire fast (cTrader `IMMEDIATE_OR_CANCEL`, and Alpaca entries are market
 orders - they fill at the open or are rejected, never rest unfilled; the
 adapter submits them `GTC` since 2026-11-25 only so the bracket/OTO SL/TP
-legs survive the session close; Alpaca's aged-order policy cancels any GTC
-order ~90 days after creation and nothing re-places a protective order lost
-that way yet - the reconciler's `position_without_protective_stop` finding
-is what catches it), so an older
+legs survive the session close, and Alpaca's aged-order policy cancels any
+GTC order after 90 days regardless - protective orders inside the lead
+window are re-placed and alerted, and legs or top-level stops already
+canceled by that policy are healed like expired ones), so an older
 unfilled row is a cancelled/expired/rejected historical order, not a working
 one. The expected quantity is the one the broker was actually asked for:
 adapters persist the normalized submitted qty in the signal metadata (the
@@ -1377,13 +1504,14 @@ or repointing is what you see again. The daemon does not block or stop: the oper
 
 For `internal` rows the daemon's alert reason comes from the runner itself
 (`live_runner.internal_strategy_runner.internal_runner_untradeable_reason`), so it names the actual
-blocker — the missing opt-in or the unresolvable strategy — instead of claiming no runner exists. The
-preflights keep the source-level answer (`live_runner.deployment_policy.untradeable_signal_source_reason`)
-and still warn on every ACTIVE `internal` row, opted in or not: they cannot see the per-deployment opt-in,
-so read their warning as "check the opt-in and the strategy name", not proof the row is dead.
+blocker — the missing opt-in or the unresolvable strategy — instead of claiming no runner exists.
+Both preflights apply the same refinement (#429): the YAML preflight sees the deployment's
+`settings` directly, and the `--check-db` preflight reads the stored `settings` column, so an opted-in
+`internal` row with a resolvable strategy is not warned as never-traded. What they cannot see is a
+strategy that fails to *load* (a runtime import error) — the runner's check resolves the target, it
+does not import it — so a clean preflight is still not proof the row trades.
 
-Both preflights warn for these rows using the same definition
-(`live_runner.deployment_policy.untradeable_signal_source_reason`), so a clean preflight no longer hides
+Both preflights warn for these rows, so a clean preflight no longer hides
 them, but they see different things:
 
 - **yaml preflight** (`live_runner/preflight.py`): warns for every ACTIVE deployment in the
@@ -1680,6 +1808,58 @@ so a trimming that hides an older conflict cannot happen there.
    repeat steps 3-5.
 
 `live_executions.commission` is a positive cost for every broker; a broker rebate cannot be stored as a negative cost, so the cTrader adapter stores it as `NULL` (fee unknown) and logs an ERROR — the fill is kept and net PnL stays flagged incomplete (#285). The first `init_db` of a build with this change converts existing cTrader rows once (`abs` of the stored value, recorded in `schema_data_migrations`). Stop the daemon (and any process on the same SQLite file) before starting the new build: an old build that still writes cTrader fills after the marker is recorded stores a raw negative charge that violates the positive-cost convention and is never converted (the marker is already recorded, and new-convention rebates are stored as NULL, so the stray negative is at least distinguishable). Roll out as stop, deploy, start; do not run old and new builds side by side.
+
+## Fills for signals this account does not own (#429)
+
+A fill is booked only against a signal that **exists and belongs to a
+deployment on the adapter's own account**. Both stream paths check this
+before inserting: Alpaca resolves the UUID `client_order_id` through
+`shared.database.get_live_signal_account_id`, and cTrader does the same for
+a parsed `clientOrderId` (the broker-order-id attribution path is already
+account-scoped). A second process trading the same broker account — or a
+client order id persisted under another account's deployment — produces
+fills that name a signal this daemon must never book: the
+`live_executions` foreign key only ever stopped the *unknown* case, and
+nothing stopped the *other account's* case.
+
+Such a fill is not inserted. The adapter logs one `ERROR` per dedupe id —
+`"fill for a signal not owned by this account (foreign or unattributed order),
+not booked"` with `alert: "foreign_order_fill_not_booked"` and a stable
+`alert_key: "foreign-fill:<account>:<dedupe-id>"` in the log `data` — and flags
+the account `ledger_reconciliation_required` (`cause`
+`alpaca_foreign_order_fill` / `ctrader_foreign_order_fill`), because the
+broker position the fill created still has no ledger explanation. The stored
+reconciliation cause for unknown-UUID Alpaca fills changed from
+`alpaca_unattributed_order_fill` to `alpaca_foreign_order_fill` in #521;
+reconciliation rows stored before this change keep the old cause, which is
+why `alpaca_unattributed_order_fill` remains a recognised
+`LedgerReconciliationCause`. Alpaca
+dedupes and keys per broker order id; cTrader dedupes and keys per deal when
+the event carries one (`deal:<id>`), otherwise per order/client id. The ERROR
+is deliberate: the stream cannot tell a foreign fill apart from an own fill
+whose registration was lost (#350 S1). Repeated deliveries of the same deal or
+order alert once per process. Investigate the other process or the mis-pointed
+client order id.
+
+The flag does **not** clear automatically: a foreign fill is never booked, so
+nothing writes `ledger_reconciliation_resolved`. After reconciling the broker
+position by hand, resolve it with
+`uv run python -m scripts.live_loss_breaker resolve-ledger-flag --account
+<account> --symbol <SYMBOL> --note "reconciled vs statement"`
+(`scripts/live_loss_breaker.py::_cmd_resolve_ledger_flag`). Until it is
+resolved, `live_runner/loss_breaker.py::account_deployment_trading_pnls`
+treats the account's deployment P&L as unmeasurable and the loss breaker fails
+closed for the account (`loss_breaker_pnl_unmeasurable`).
+
+Two own-fill cases can look unattributable here. A deployment re-pointed with
+`shared/database.py::update_live_deployment_account` while the old account
+still has an open position or resting protective legs keeps that exposure on
+the old account, but the signal row now names the new account; the old
+account's later fills are refused and flagged rather than booked into a
+deployment that lives elsewhere. Also, `live_runner/test_signal_trigger.py::_run`
+builds `AlpacaLiveAdapter` with `account_id=deployment_id`; it only submits
+today, but that is not the broker account id, so do not use it to exercise
+stream attribution.
 
 ## cTrader close fills attributed by broker order id
 
