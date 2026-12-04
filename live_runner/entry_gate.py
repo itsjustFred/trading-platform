@@ -304,6 +304,35 @@ class EntryGate:
                 },
             )
             raise
+        # #422: the per-deployment share of the open book, for
+        # ``max_deployment_positions``. Only a proven-hedged account shared by
+        # several deployments pays for attribution; everywhere else the
+        # account count is the deployment count. Attribution that cannot be
+        # read fails closed like the unreadable-quantity case above.
+        try:
+            self._deployment_positions_count = (
+                await daemon._deployment_open_positions_count(
+                    self.adapter,
+                    self.deployment,
+                    account_positions_count=self._open_positions_count,
+                )
+            )
+        except daemon.DeploymentAttributionError as exc:
+            daemon.logger.error(
+                "ALERT: per-deployment position attribution is unreadable; "
+                "refusing the entry signal because the deployment's share of "
+                "the open-position cap cannot be trusted",
+                extra={
+                    "data": {
+                        "alert": "deployment_position_attribution_unreadable",
+                        "account_id": self.deployment.account_id,
+                        "deployment_id": str(self.deployment.id),
+                        "signal_symbol": self.signal.symbol,
+                        "reason": str(exc),
+                    }
+                },
+            )
+            raise
 
     async def _step_account_balance(self) -> None:
         self._resolved_balance = await daemon._resolve_account_balance(
@@ -451,6 +480,7 @@ class EntryGate:
             pip_value=self._resolved_pip,
             broker_max_leverage=self._broker_max_leverage,
             current_positions=self._open_positions_count,
+            deployment_positions=self._deployment_positions_count,
         )
         try:
             self._sized_qty = daemon.coerce_positive_live_qty(

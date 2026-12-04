@@ -23,8 +23,9 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
+from risk.config import RiskConfig, coerce_setting_int
 from risk.signal_levels import (
     SL_METADATA_KEYS,
     TP_METADATA_KEYS,
@@ -169,3 +170,56 @@ def entry_deviation_sl_fraction(
     # a buy both terms are positive when the quote fell toward the stop, for a
     # sell both are negative when the quote rose toward it.
     return (entry - quote) / distance
+
+
+class DeploymentPositionLimits(NamedTuple):
+    """The two open-position caps a live entry is checked against (#422).
+
+    ``account`` is the account-wide cap (``max_positions``): it counts every
+    open broker position on the account, whoever opened it - manual trades
+    and sibling deployments included. ``deployment`` is the per-deployment
+    cap (``max_deployment_positions``): it counts only positions attributable
+    to this deployment. An unset deployment cap resolves to the account cap,
+    so a deployment that never sets it keeps the pre-#422 behaviour
+    bit-for-bit: the deployment cap can never bind before the account cap.
+    """
+
+    account: int
+    deployment: int
+
+
+def deployment_position_limits(
+    settings: Mapping[str, Any] | None,
+) -> DeploymentPositionLimits:
+    """Resolve the account and deployment open-position caps (#422).
+
+    ``settings`` is the deployment's ``settings`` mapping (trusted config),
+    never signal metadata. ``max_positions`` keeps its long-standing meaning
+    - the ACCOUNT-wide cap - and stays in the deployment risk settings
+    because that is the only place live risk settings resolve
+    (``RiskConfig.from_settings``); there is no per-account settings store.
+    The account cap a deployment enforces is therefore the one its own
+    settings declare, exactly as before.
+
+    ``max_deployment_positions`` is optional: unset (or ``None``) resolves
+    to the account cap. Both values are positive integers; a malformed one
+    raises ``ValueError`` naming the key, at deployment validation and again
+    at dispatch.
+    """
+    values = settings or {}
+    account = coerce_setting_int(
+        values.get("max_positions", RiskConfig().max_positions),
+        field_name="max_positions",
+        minimum=1,
+    )
+    raw_deployment = values.get("max_deployment_positions")
+    deployment = (
+        account
+        if raw_deployment is None
+        else coerce_setting_int(
+            raw_deployment,
+            field_name="max_deployment_positions",
+            minimum=1,
+        )
+    )
+    return DeploymentPositionLimits(account=account, deployment=deployment)

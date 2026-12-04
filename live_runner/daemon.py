@@ -188,6 +188,7 @@ from risk import (
     effective_max_notional_per_trade,
 )
 from risk.live import (
+    deployment_position_limits,
     entry_deviation_sl_fraction,
     entry_gate_settings,
     resolve_live_levels,
@@ -217,6 +218,7 @@ from shared.database import (
     list_live_deployment_order_refs_by_symbol,
     list_live_deployment_unfilled_exit_orders,
     list_live_deployments,
+    list_live_deployments_for_account,
     list_services,
     list_stopped_enforced_deployment_ids,
     live_db_path,
@@ -675,6 +677,7 @@ def size_live_signal_for_submission(
     current_exposure: float = 0.0,
     pip_value: float | None = None,
     current_positions: int | None = None,
+    deployment_positions: int | None = None,
     broker_max_leverage: float | None = None,
 ) -> LiveSignal:
     """Size a live entry with the deployment's risk config.
@@ -693,6 +696,11 @@ def size_live_signal_for_submission(
         current_positions: Open-position count from the broker. ``None`` when
             the broker cannot report positions; the payload's
             ``current_positions`` is never used in its place.
+        deployment_positions: Open positions attributable to THIS deployment
+            (#422), from ``_deployment_open_positions_count``. ``None`` when
+            the account count is unknown or attribution was not needed; the
+            per-deployment cap is then unchecked, exactly like the account
+            cap is when ``current_positions`` is ``None``.
         broker_max_leverage: The broker's maximum leverage for the account and
             symbol (#240), already resolved by the caller (``None``/unusable
             fails closed to 1x). It bounds ``max_notional_per_trade`` above 1:
@@ -714,6 +722,37 @@ def size_live_signal_for_submission(
             current_positions, field_name="current_positions", minimum=0
         )
         metadata["current_positions"] = trusted_positions
+    # The two open-position caps (#422), checked before any sizing math so a
+    # refusal names which cap bound. ``max_positions`` is the ACCOUNT-wide
+    # cap - every open broker position counts, whoever opened it; the risk
+    # engine's own position_limit check stays as the backstop for callers
+    # that bypass this function. ``max_deployment_positions`` counts only
+    # positions attributable to this deployment.
+    limits = deployment_position_limits(deployment.settings)
+    if current_positions is not None and trusted_positions >= limits.account:
+        raise PositionLimitError(
+            scope="account",
+            count=trusted_positions,
+            limit=limits.account,
+            account_id=deployment.account_id,
+            deployment_id=str(deployment.id),
+            symbol=signal.symbol,
+        )
+    if deployment_positions is not None:
+        trusted_deployment_positions = coerce_setting_int(
+            deployment_positions,
+            field_name="deployment_positions",
+            minimum=0,
+        )
+        if trusted_deployment_positions >= limits.deployment:
+            raise PositionLimitError(
+                scope="deployment",
+                count=trusted_deployment_positions,
+                limit=limits.deployment,
+                account_id=deployment.account_id,
+                deployment_id=str(deployment.id),
+                symbol=signal.symbol,
+            )
     resolved_timeframe = (
         str(metadata.get("timeframe") or deployment.timeframe).strip() or deployment.timeframe
     )
@@ -2032,6 +2071,58 @@ class UnreadableBrokerPositionQtyError(ValueError):
         }
 
 
+class PositionLimitError(ValueError):
+    """An open-position cap refused a live entry (#422).
+
+    ``scope`` names which cap bound: ``"account"`` is ``max_positions`` -
+    every open broker position on the account, whoever opened it - and
+    ``"deployment"`` is ``max_deployment_positions`` - only positions
+    attributable to this deployment. ``count`` and ``limit`` carry the
+    measured count and the cap so the refusal says exactly what was full.
+    """
+
+    def __init__(
+        self,
+        *,
+        scope: str,
+        count: int,
+        limit: int,
+        account_id: str,
+        deployment_id: str,
+        symbol: str,
+    ) -> None:
+        self.scope = scope
+        self.count = count
+        self.limit = limit
+        self.account_id = account_id
+        self.deployment_id = deployment_id
+        self.symbol = symbol
+        cap_key = (
+            "max_positions" if scope == "account" else "max_deployment_positions"
+        )
+        what = (
+            "open broker positions on the account"
+            if scope == "account"
+            else "open positions attributable to this deployment"
+        )
+        super().__init__(
+            f"Refusing live entry for {symbol!r}: {count} {what} meets the "
+            f"{scope} position cap {cap_key}={limit} "
+            f"(account '{account_id}', deployment '{deployment_id}')"
+        )
+
+
+class DeploymentAttributionError(RuntimeError):
+    """The per-deployment open-position count could not be read (#422).
+
+    Raised when a proven-hedged account shared by several deployments needs
+    position attribution for ``max_deployment_positions`` and the adapter
+    cannot provide it: no ``resolve_owned_positions`` capability, or the
+    read itself failed. The entry is refused rather than sized on a guess -
+    the same fail-closed rule as :class:`UnreadableBrokerPositionQtyError`.
+    """
+
+
 def _broker_position_qty(position: Mapping[str, object], row_index: int) -> float:
     """The quantity one broker position row states; a bad value raises (#263).
 
@@ -2126,6 +2217,79 @@ async def _broker_exposure_estimate(
         risk_config.max_total_exposure,
     )
     return open_positions_count, broker_exposure
+
+
+async def _deployment_open_positions_count(
+    adapter: BaseLiveAdapter,
+    deployment: LiveDeploymentConfig,
+    *,
+    account_positions_count: int | None,
+) -> int | None:
+    """Open positions attributable to this deployment, for its own cap (#422).
+
+    Returns ``None`` when the account count itself is unknown (the adapter
+    cannot report positions): the caps then have nothing to check, exactly
+    as before. Otherwise:
+
+    * ``max_deployment_positions`` unset or >= ``max_positions``: the
+      deployment cap can never bind before the account cap (the attributed
+      count is always <= the account count), so the account count is a safe
+      answer and no attribution machinery runs - bit-for-bit the old
+      behaviour for every deployment that never sets the new key.
+    * Netted or unproven account type: positions cannot be split per
+      deployment, so the account count IS the deployment's count.
+    * Proven-hedged account with a single deployment: same - the account
+      count is the deployment count, no attribution call is made.
+    * Proven-hedged account shared by several deployments: only positions
+      whose opening orders resolve exclusively to this deployment's entry
+      signals count (``resolve_owned_positions``, the same exclusive-opener
+      rule the scoped STOPPED sweep uses). Unattributed/manual positions
+      count against the account cap only. Attribution that cannot be read -
+      no capability or a failed read - raises
+      :class:`DeploymentAttributionError`: the entry is refused rather than
+      sized on a guess.
+    """
+    if account_positions_count is None:
+        return None
+    limits = deployment_position_limits(deployment.settings)
+    if limits.deployment >= limits.account:
+        return account_positions_count
+    if not await _adapter_proven_hedged(adapter):
+        return account_positions_count
+    try:
+        siblings = await asyncio.to_thread(
+            list_live_deployments_for_account, deployment.account_id
+        )
+    except Exception as exc:  # except-kind: money-decision
+        raise DeploymentAttributionError(
+            f"Could not list the deployments sharing account "
+            f"'{deployment.account_id}'; the per-deployment position cap "
+            "cannot be measured."
+        ) from exc
+    others = [
+        row for row in siblings if str(row.id) != str(deployment.id)
+    ]
+    if not others:
+        return account_positions_count
+    if not adapter_implements(adapter, BaseLiveAdapter.resolve_owned_positions):
+        raise DeploymentAttributionError(
+            f"Account '{deployment.account_id}' is a proven hedging book shared "
+            f"by {len(others) + 1} deployments and adapter "
+            f"'{type(adapter).__name__}' cannot attribute positions to entry "
+            "signals; the per-deployment position cap cannot be measured."
+        )
+    try:
+        owned_signal_ids = await asyncio.to_thread(
+            list_live_deployment_entry_signal_ids, str(deployment.id)
+        )
+        resolution = await adapter.resolve_owned_positions(owned_signal_ids)
+    except Exception as exc:  # except-kind: money-decision
+        raise DeploymentAttributionError(
+            f"Position attribution failed for deployment "
+            f"'{deployment.id}' on hedged account '{deployment.account_id}': "
+            f"{exc!r}; the per-deployment position cap cannot be measured."
+        ) from exc
+    return len(resolution.owned_position_ids)
 
 
 async def _resolve_account_balance(
@@ -3075,6 +3239,53 @@ async def _prepare_claim_and_submit_signal_locked(
         )
         if decision is not None:
             decision.refused("unknown_level_keys", detail=str(exc))
+        return SUBMIT_OUTCOME_REFUSED
+    except PositionLimitError as exc:
+        # #422: an open-position cap refused this entry. Which cap bound -
+        # the account-wide ``max_positions`` or this deployment's own
+        # ``max_deployment_positions`` - is in the reason and the detail.
+        logger.warning(
+            "Entry refused by the %s position cap; nothing was sent to the broker",
+            exc.scope,
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "deployment_id": str(deployment.id),
+                    "symbol": live_signal.symbol,
+                    "position_cap_scope": exc.scope,
+                    "position_cap_count": exc.count,
+                    "position_cap_limit": exc.limit,
+                    "reason": str(exc),
+                }
+            },
+        )
+        await _persist_submission_rejection(
+            deployment, live_signal, stage="prepare", exc=exc
+        )
+        if decision is not None:
+            decision.refused(f"{exc.scope}_position_cap", detail=str(exc))
+        return SUBMIT_OUTCOME_REFUSED
+    except DeploymentAttributionError as exc:
+        # #422: the per-deployment position count could not be read on a
+        # shared hedged account; the entry fails closed rather than sizing
+        # on a guess. The gate already logged the ERROR alert.
+        logger.warning(
+            "Entry refused: per-deployment position attribution is unreadable; "
+            "nothing was sent to the broker",
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "deployment_id": str(deployment.id),
+                    "symbol": live_signal.symbol,
+                    "reason": str(exc),
+                }
+            },
+        )
+        await _persist_submission_rejection(
+            deployment, live_signal, stage="prepare", exc=exc
+        )
+        if decision is not None:
+            decision.refused("deployment_attribution_unreadable", detail=str(exc))
         return SUBMIT_OUTCOME_REFUSED
     except Exception as exc:  # except-kind: money-decision
         if is_exit:

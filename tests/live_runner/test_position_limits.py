@@ -1,0 +1,426 @@
+"""Two open-position caps on the live entry path (#422).
+
+Maintainer decision (2026-12-03): "two limits — one per deployment, one per
+account". ``max_positions`` stays the ACCOUNT-wide cap: it counts every open
+broker position, exactly as before. The new ``max_deployment_positions``
+setting is the PER-DEPLOYMENT cap: it counts only positions attributable to
+this deployment.
+
+Attribution rules pinned here:
+
+* Netted books and single-deployment accounts: every open position counts as
+  the deployment's (the account count IS the deployment count).
+* A proven-hedged account shared by several deployments: only positions
+  whose opening orders resolve exclusively to this deployment's entry
+  signals count (``resolve_owned_positions``). Unattributed/manual positions
+  count against the account cap only.
+* Attribution that cannot be read refuses the entry, like
+  ``UnreadableBrokerPositionQtyError``.
+* Unset ``max_deployment_positions`` resolves to ``max_positions``, so every
+  existing deployment keeps today's behaviour bit-for-bit: the deployment
+  cap can never bind before the account cap.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+import live_runner.daemon as daemon
+from live_runner.base_adapter import (
+    BaseLiveAdapter,
+    LivePipValue,
+    LiveQuote,
+    OwnedPositionsResolution,
+)
+from shared.models import LiveDeploymentConfig, LiveSignal
+from tests.builders import make_live_deployment, make_live_signal
+
+ACCOUNT = "acc-poslimits"
+NOW = datetime(2026, 12, 4, tzinfo=timezone.utc)
+
+
+def _deployment(**settings: Any) -> LiveDeploymentConfig:
+    return make_live_deployment(
+        id=uuid4(),
+        strategy_name="demo",
+        account_id=ACCOUNT,
+        symbols=["AAPL"],
+        timeframe="1h",
+        status="ACTIVE",
+        settings=settings,
+    )
+
+
+def _signal(deployment: LiveDeploymentConfig) -> LiveSignal:
+    return make_live_signal(
+        deployment_id=str(deployment.id),
+        symbol="AAPL",
+        action="buy",
+        theoretical_price=100.0,
+        timestamp=NOW,
+        metadata={"stop_loss": 95.0, "take_profit": 110.0},
+    )
+
+
+def _positions(*qtys: float) -> list[dict[str, Any]]:
+    return [
+        {"symbol": f"SYM{i}", "qty": qty, "position_id": 100 + i}
+        for i, qty in enumerate(qtys)
+    ]
+
+
+@dataclass
+class _Adapter(BaseLiveAdapter):
+    """Flat-ish broker double with configurable positions and attribution."""
+
+    demo = True
+
+    positions: list[dict[str, Any]] = field(default_factory=list)
+    account_type_value: str | None = None
+    resolution: OwnedPositionsResolution | None = None
+    resolve_error: Exception | None = None
+    submitted: list[tuple[LiveSignal, float | None]] = field(default_factory=list)
+    resolve_calls: list[set[str]] = field(default_factory=list)
+
+    async def connect(self) -> None:
+        return None
+
+    async def submit_order(self, signal: LiveSignal, *, qty: float | None = None) -> str:
+        self.submitted.append((signal, qty))
+        return "order-1"
+
+    async def listen_executions(self) -> None:
+        return None
+
+    async def get_balance(self) -> tuple[float, float]:
+        return 100_000.0, 100_000.0
+
+    async def get_equity(self) -> float:
+        return 100_000.0
+
+    async def get_positions(self) -> list[dict[str, Any]]:
+        return list(self.positions)
+
+    async def get_pip_value(self, symbol: str) -> LivePipValue:
+        return LivePipValue(
+            value=1.0,
+            units_per_qty=1.0,
+            conversion_rate=1.0,
+            quote_asset="USD",
+            account_asset="USD",
+            source="test",
+        )
+
+    async def get_quote(self, symbol: str) -> LiveQuote:
+        return LiveQuote(
+            bid=100.0,
+            ask=100.0,
+            timestamp=datetime.now(timezone.utc),
+            source="test",
+            timestamp_source="broker",
+        )
+
+    async def account_type(self) -> str | None:
+        return self.account_type_value
+
+    async def resolve_owned_positions(
+        self, owned_entry_signal_ids: Any
+    ) -> OwnedPositionsResolution:
+        self.resolve_calls.append({str(s) for s in owned_entry_signal_ids})
+        if self.resolve_error is not None:
+            raise self.resolve_error
+        assert self.resolution is not None
+        return self.resolution
+
+
+@dataclass
+class _UnattributingAdapter(_Adapter):
+    """A hedged-capable account whose adapter cannot attribute positions."""
+
+    resolve_owned_positions = BaseLiveAdapter.resolve_owned_positions
+
+
+def _prepare(adapter: _Adapter, deployment: LiveDeploymentConfig):
+    return asyncio.run(
+        daemon.prepare_order_with_risk(adapter, deployment, _signal(deployment))
+    )
+
+
+def _siblings(monkeypatch: pytest.MonkeyPatch, deployments: list[LiveDeploymentConfig]) -> None:
+    monkeypatch.setattr(
+        daemon, "list_live_deployments_for_account", lambda _a: list(deployments)
+    )
+
+
+def _entry_ids(monkeypatch: pytest.MonkeyPatch, ids: list[str]) -> None:
+    monkeypatch.setattr(
+        daemon, "list_live_deployment_entry_signal_ids", lambda _d: list(ids)
+    )
+
+
+# ── the account cap keeps today's semantics, with a named reason ─────────────
+
+
+def test_account_cap_refusal_names_the_cap_and_counts() -> None:
+    """``max_positions`` counts every open broker position (account-wide) and
+    the refusal says so, with the count and the cap."""
+    deployment = _deployment(max_positions=2)
+    adapter = _Adapter(positions=_positions(1.0, 1.0))
+
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _prepare(adapter, deployment)
+
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count == 2
+    assert excinfo.value.limit == 2
+    assert "max_positions" in str(excinfo.value)
+    assert adapter.submitted == []
+
+
+def test_account_cap_still_binds_with_a_deployment_cap_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The account cap is unchanged: siblings' positions still count against
+    it even when a tighter per-deployment cap is set."""
+    deployment = _deployment(max_positions=2, max_deployment_positions=5)
+    adapter = _Adapter(positions=_positions(1.0, 1.0))
+    _siblings(monkeypatch, [deployment])
+
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _prepare(adapter, deployment)
+
+    assert excinfo.value.scope == "account"
+
+
+# ── the deployment cap: netted / single-deployment fallback ──────────────────
+
+
+def test_deployment_cap_binds_on_the_account_count_when_not_hedged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a netted (unproven) book the account count IS the deployment count:
+    ``max_deployment_positions`` below ``max_positions`` binds first."""
+    deployment = _deployment(max_positions=5, max_deployment_positions=2)
+    adapter = _Adapter(positions=_positions(1.0, 1.0))
+    _siblings(monkeypatch, [deployment])
+
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _prepare(adapter, deployment)
+
+    assert excinfo.value.scope == "deployment"
+    assert excinfo.value.count == 2
+    assert excinfo.value.limit == 2
+    assert adapter.submitted == []
+
+
+def test_deployment_cap_uses_the_account_count_on_a_single_deployment_account(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even on a proven-hedged account, one deployment means the account
+    count is the deployment count - no attribution call is made."""
+    deployment = _deployment(max_positions=5, max_deployment_positions=2)
+    adapter = _Adapter(
+        positions=_positions(1.0, 1.0, 1.0),
+        account_type_value="hedged",
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(100,), unresolved=(), foreign_position_ids=(101, 102)
+        ),
+    )
+    _siblings(monkeypatch, [deployment])
+
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _prepare(adapter, deployment)
+
+    assert excinfo.value.scope == "deployment"
+    assert excinfo.value.count == 3
+    assert adapter.resolve_calls == []
+
+
+# ── the deployment cap: shared hedged account attribution ────────────────────
+
+
+def _shared_hedged(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment: LiveDeploymentConfig,
+    *,
+    owned: tuple[int, ...] = (),
+    unresolved: tuple[str, ...] = (),
+    foreign: tuple[int, ...] = (),
+) -> _Adapter:
+    sibling = make_live_deployment(
+        id=uuid4(), account_id=ACCOUNT, symbols=["MSFT"], timeframe="1h"
+    )
+    _siblings(monkeypatch, [deployment, sibling])
+    _entry_ids(monkeypatch, ["entry-signal-1"])
+    return _Adapter(
+        positions=_positions(1.0, 1.0, 1.0),
+        account_type_value="hedged",
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=owned,
+            unresolved=unresolved,
+            foreign_position_ids=foreign,
+        ),
+    )
+
+
+def test_only_attributed_positions_count_against_the_deployment_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a shared hedged account the deployment cap counts only positions
+    whose openers resolve exclusively to this deployment's entry signals."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=1)
+    adapter = _shared_hedged(
+        monkeypatch,
+        deployment,
+        owned=(100,),
+        foreign=(101,),
+        unresolved=("position-id:102:no-opening-order",),
+    )
+
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _prepare(adapter, deployment)
+
+    assert excinfo.value.scope == "deployment"
+    assert excinfo.value.count == 1
+    assert excinfo.value.limit == 1
+    assert adapter.resolve_calls == [{"entry-signal-1"}]
+    assert adapter.submitted == []
+
+
+def test_sibling_positions_do_not_consume_the_deployment_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Positions provably foreign to this deployment (and unattributed manual
+    ones) count against the account cap only - the entry still goes out."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=1)
+    adapter = _shared_hedged(
+        monkeypatch,
+        deployment,
+        owned=(),
+        foreign=(101,),
+        unresolved=("position-id:102:no-opening-order",),
+    )
+
+    _, qty = _prepare(adapter, deployment)
+
+    assert qty > 0
+
+
+def test_deployment_cap_below_owned_count_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deployment = _deployment(max_positions=10, max_deployment_positions=1)
+    adapter = _shared_hedged(monkeypatch, deployment, owned=(100, 101))
+
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _prepare(adapter, deployment)
+
+    assert excinfo.value.scope == "deployment"
+    assert excinfo.value.count == 2
+
+
+# ── attribution that cannot be read refuses the entry ────────────────────────
+
+
+def test_shared_hedged_account_without_attribution_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A proven-hedged shared account whose adapter cannot attribute
+    positions fails closed: the deployment cap is unreadable, so the entry
+    is refused rather than sized on a guess."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=1)
+    sibling = make_live_deployment(
+        id=uuid4(), account_id=ACCOUNT, symbols=["MSFT"], timeframe="1h"
+    )
+    _siblings(monkeypatch, [deployment, sibling])
+    adapter = _UnattributingAdapter(
+        positions=_positions(1.0), account_type_value="hedged"
+    )
+
+    with pytest.raises(daemon.DeploymentAttributionError):
+        _prepare(adapter, deployment)
+
+    assert adapter.submitted == []
+
+
+def test_attribution_read_failure_refuses_the_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deployment = _deployment(max_positions=10, max_deployment_positions=1)
+    adapter = _shared_hedged(monkeypatch, deployment)
+    adapter.resolve_error = RuntimeError("order list unavailable")
+
+    with pytest.raises(daemon.DeploymentAttributionError):
+        _prepare(adapter, deployment)
+
+    assert adapter.submitted == []
+
+
+# ── defaults keep today's behaviour bit-for-bit ──────────────────────────────
+
+
+def test_unset_deployment_cap_never_triggers_attribution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no ``max_deployment_positions`` the deployment cap equals the
+    account cap and can never bind first: no attribution machinery runs."""
+    deployment = _deployment(max_positions=5)
+    adapter = _shared_hedged(monkeypatch, deployment, owned=(100,))
+
+    _, qty = _prepare(adapter, deployment)
+
+    assert adapter.resolve_calls == []
+    assert qty > 0
+
+
+def test_deployment_cap_equal_to_account_cap_never_triggers_attribution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deployment = _deployment(max_positions=5, max_deployment_positions=5)
+    adapter = _shared_hedged(monkeypatch, deployment, owned=(100,))
+
+    _, qty = _prepare(adapter, deployment)
+
+    assert adapter.resolve_calls == []
+    assert qty > 0
+
+
+def test_deployment_cap_above_account_cap_never_triggers_attribution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deployment = _deployment(max_positions=5, max_deployment_positions=9)
+    adapter = _shared_hedged(monkeypatch, deployment, owned=(100,))
+
+    _, qty = _prepare(adapter, deployment)
+
+    assert adapter.resolve_calls == []
+    assert qty > 0
+
+
+# ── settings validation ───────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("bad", [0, -1, 2.5, "abc", True])
+def test_invalid_deployment_cap_is_refused(bad: Any) -> None:
+    from risk.live import deployment_position_limits
+
+    with pytest.raises(ValueError, match="max_deployment_positions"):
+        deployment_position_limits({"max_deployment_positions": bad})
+
+
+def test_deployment_cap_defaults_to_the_account_cap() -> None:
+    from risk.live import deployment_position_limits
+
+    account_cap, deployment_cap = deployment_position_limits({"max_positions": 7})
+    assert (account_cap, deployment_cap) == (7, 7)
+
+    account_cap, deployment_cap = deployment_position_limits(
+        {"max_positions": 7, "max_deployment_positions": 3}
+    )
+    assert (account_cap, deployment_cap) == (7, 3)

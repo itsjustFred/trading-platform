@@ -974,6 +974,43 @@ on top of a cap that is already full.
   the quantity is real, and pause the deployment if the broker keeps reporting
   a row without a usable quantity.
 
+## The Two Position Caps (#422)
+
+Every entry is checked against two open-position caps, both configured in the
+deployment's `settings` (there is no per-account settings store, so the
+account-wide cap lives beside the deployment's other risk limits — the same
+place `RiskConfig.from_settings` has always read it):
+
+- `max_positions` — the **account-wide** cap, unchanged from before #422. It
+  counts every open broker position on the account: this deployment's, its
+  siblings', and unattributed/manual ones. The refusal is a
+  `PositionLimitError` with `scope="account"`, naming the count and the cap.
+- `max_deployment_positions` — the **per-deployment** cap (optional). It
+  counts only positions attributable to this deployment. Unset (or `>=
+  max_positions`) it resolves to the account cap, so a deployment that never
+  sets it behaves exactly as before and the deployment cap can never bind
+  first.
+
+What counts as "this deployment's" depends on the book:
+
+- Netted books, unproven account types, and accounts with a single
+  deployment: positions cannot be split per deployment, so the account count
+  IS the deployment count.
+- A proven-hedged account shared by several deployments: only positions
+  whose opening orders resolve exclusively to this deployment's entry
+  signals count (`resolve_owned_positions`, the same exclusive-opener rule
+  the scoped STOPPED sweep uses). Unattributed/manual positions count
+  against the account cap only.
+- Attribution that cannot be read — the adapter lacks
+  `resolve_owned_positions`, or the read fails — refuses the entry with
+  `DeploymentAttributionError` and an ERROR alert
+  (`alert=deployment_position_attribution_unreadable`), the same fail-closed
+  rule as the unreadable-quantity case above.
+
+Both caps are validated when the deployment is written
+(`risk/live.py::deployment_position_limits`), so a malformed value is
+refused at creation rather than at the first entry.
+
 ## Provisioning and Rotation
 
 Provision the deployment file from `live_deployments.example.yaml` into the
