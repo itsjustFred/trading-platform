@@ -2051,7 +2051,7 @@ def _describe_foreign_key_violations(connection: Connection, violations: list) -
 def _schema_migration_connection(engine: Engine | None = None) -> Iterator[Connection]:
     """Run SQLite schema changes with FK DDL disabled, then validate before commit.
 
-    ``engine`` defaults to the process-wide ``get_engine()``; callers
+    ``engine`` defaults to the live engine from ``get_engine()``; callers
     migrating a database file other than the live one (the regeneration
     restore path) pass an engine bound to that file so the same migration
     steps run against it.

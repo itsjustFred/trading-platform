@@ -69,9 +69,14 @@ _guard.ensure_own_checkout("regenerate_backtests")
 import shared  # noqa: F401
 from runner.cli import get_engine
 from runner.engines.base import resolve_strategy_parameters
-from runner.fees import fee_declared
+from runner.fees import (
+    FEE_MODEL_PARAM_KEY,
+    FEE_RATE_PARAM_KEYS,
+    FEES_PARAM_KEY,
+    fee_declared,
+)
 from runner.run_request import EngineRunRequest, build_backtest_config
-from runner.slippage import slippage_declared
+from runner.slippage import SLIPPAGE_COST_PARAM_KEYS, slippage_declared
 from runner.stats import compute_stats_for_result
 from shared import ohlcv_store
 from shared.database import (
@@ -651,34 +656,27 @@ def _engine_declares_sizing(engine_name: str, parameters: dict[str, Any]) -> boo
         return False
 
 
-_FEE_MODEL_KEY = "fee_model"
-_FEE_RATE_KEYS = ("fee_rate", "fee_flat_per_trade")
-_SLIPPAGE_COST_KEYS = (
-    "slippage_model",
-    "slippage",
-    "slippage_bps",
-    "slippage_default_bps",
-    "slippage_defaults",
-)
-
-
 def _declared_fee_keys(parameters: dict[str, Any]) -> list[str]:
-    """The ``fee_model``/rate/``fees`` entries present in ``parameters``."""
+    """The fee-declaration keys present in ``parameters``.
+
+    Names come from the resolver-exported constants so the message can
+    never disagree with ``resolve_fee_model`` about which keys exist.
+    """
     matched: list[str] = []
-    if parameters.get(_FEE_MODEL_KEY) is not None:
-        matched.append(_FEE_MODEL_KEY)
-    matched.extend(key for key in _FEE_RATE_KEYS if key in parameters)
-    fees = parameters.get("fees")
+    if parameters.get(FEE_MODEL_PARAM_KEY) is not None:
+        matched.append(FEE_MODEL_PARAM_KEY)
+    matched.extend(key for key in FEE_RATE_PARAM_KEYS if key in parameters)
+    fees = parameters.get(FEES_PARAM_KEY)
     if fees is not None and str(fees).strip().lower() != "zero":
-        matched.append("fees")
+        matched.append(FEES_PARAM_KEY)
     return matched
 
 
 def _declared_slippage_keys(parameters: dict[str, Any]) -> list[str]:
-    """The ``_SLIPPAGE_COST_KEYS`` entries carrying a value in ``parameters``."""
+    """The ``SLIPPAGE_COST_PARAM_KEYS`` entries carrying a value."""
     return [
         key
-        for key in _SLIPPAGE_COST_KEYS
+        for key in SLIPPAGE_COST_PARAM_KEYS
         if parameters.get(key) is not None and parameters.get(key) != {}
     ]
 
@@ -691,10 +689,10 @@ def _declared_cost_keys(parameters: dict[str, Any]) -> list[str]:
     validation is left to the run-time resolvers. Gross-equivalent
     spellings (``fees='zero'``, ``slippage='none'``) agree with the
     override and are not conflicts; anything costed is. When a resolver
-    oracle (``fee_declared``/``slippage_declared``) recognises a
-    declaration that none of the mirrored keys name — a cost key added to
-    a resolver later — the conflict is still reported under a placeholder
-    rather than silently overridden.
+    predicate (``fee_declared``/``slippage_declared``) recognises a
+    declaration that none of the resolver-exported keys name — a cost key
+    added to a resolver later — the conflict is still reported under a
+    placeholder rather than silently overridden.
     """
     keys: list[str] = []
     if fee_declared(parameters):

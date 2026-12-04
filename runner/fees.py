@@ -109,6 +109,16 @@ class NotionalFeeModel:
         return abs(float(exit_price)) * abs(float(quantity)) * self.rate
 
 
+#: Parameter keys ``resolve_fee_model`` consumes as fee declarations —
+#: exported so gross-overriding callers (backtest regeneration) detect the
+#: same set instead of mirroring it. ``fee_model`` takes a ready-made
+#: model; the rate keys build a ``NotionalFeeModel`` on presence; ``fees``
+#: is the gross-spelling key resolved by value.
+FEE_MODEL_PARAM_KEY = "fee_model"
+FEE_RATE_PARAM_KEYS = ("fee_rate", "fee_flat_per_trade")
+FEES_PARAM_KEY = "fees"
+
+
 def resolve_fee_model(params: dict[str, Any] | None) -> FeeModel:
     """Resolve a fee model from engine params, failing closed (#84).
 
@@ -122,7 +132,7 @@ def resolve_fee_model(params: dict[str, Any] | None) -> FeeModel:
     must not silently report gross numbers.
     """
     params = params or {}
-    model = params.get("fee_model")
+    model = params.get(FEE_MODEL_PARAM_KEY)
     if model is not None:
         missing = [
             name
@@ -135,9 +145,10 @@ def resolve_fee_model(params: dict[str, Any] | None) -> FeeModel:
                 "(a round-trip price plus per-leg prices; see FeeModel)."
             )
         return model
-    if "fee_rate" in params or "fee_flat_per_trade" in params:
-        rate_value = params.get("fee_rate", 0.0)
-        flat_value = params.get("fee_flat_per_trade", 0.0)
+    rate_key, flat_key = FEE_RATE_PARAM_KEYS
+    if rate_key in params or flat_key in params:
+        rate_value = params.get(rate_key, 0.0)
+        flat_value = params.get(flat_key, 0.0)
         if isinstance(rate_value, bool) or isinstance(flat_value, bool):
             raise ValueError(
                 "Fee rate and flat surcharge must be finite and non-negative."
@@ -148,7 +159,7 @@ def resolve_fee_model(params: dict[str, Any] | None) -> FeeModel:
         except (TypeError, ValueError) as exc:
             raise ValueError(f"Invalid fee params: {exc}") from exc
         return NotionalFeeModel(rate=rate, flat_per_trade=flat)
-    if str(params.get("fees", "")).strip().lower() == "zero":
+    if str(params.get(FEES_PARAM_KEY, "")).strip().lower() == "zero":
         return ZeroFeeModel()
     raise ValueError(
         "Missing fee/slippage config: pass fee_rate/fee_flat_per_trade, "
@@ -159,22 +170,25 @@ def resolve_fee_model(params: dict[str, Any] | None) -> FeeModel:
 def fee_declared(params: dict[str, Any] | None) -> bool:
     """True when ``params`` declare a fee cost ``fees='zero'`` would hide.
 
-    The boolean oracle ``resolve_fee_model`` does not expose — the same
+    The boolean predicate ``resolve_fee_model`` does not expose — the same
     role ``runner.slippage.slippage_declared`` plays for slippage. Callers
     that overlay a gross declaration (backtest regeneration) need it so a
     cost declaration added to the resolver later cannot be silently
     discarded; keep it next to ``resolve_fee_model`` so the two cannot
     drift apart.
 
-    Mirrors the resolver's own rules: ``fee_model`` counts on a non-``None``
-    value, ``fee_rate``/``fee_flat_per_trade`` on key *presence* (even a
-    ``None`` value builds a ``NotionalFeeModel``), and ``fees`` on any
-    spelling other than ``'zero'``.
+    Follows the resolver's acceptance rules — ``fee_model`` counts on a
+    non-``None`` value, ``fee_rate``/``fee_flat_per_trade`` on key
+    *presence* (even a ``None`` value builds a ``NotionalFeeModel``), and
+    ``fees`` on any spelling other than ``'zero'`` — except that spellings
+    the resolver would reject outright (``fees=""``, ``fees=0``) still
+    count as declared: the guard fails closed rather than letting a
+    malformed declaration reach the run.
     """
     params = dict(params or {})
-    if params.get("fee_model") is not None:
+    if params.get(FEE_MODEL_PARAM_KEY) is not None:
         return True
-    if "fee_rate" in params or "fee_flat_per_trade" in params:
+    if any(key in params for key in FEE_RATE_PARAM_KEYS):
         return True
-    fees = params.get("fees")
+    fees = params.get(FEES_PARAM_KEY)
     return fees is not None and str(fees).strip().lower() != "zero"
