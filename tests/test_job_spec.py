@@ -26,6 +26,7 @@ from runner.job import (
 )
 from shared import ohlcv_store
 from shared.models import Trade, TradeExit
+from tests.helpers import two_sided_ohlcv_frame
 
 
 def _deterministic_ohlcv(periods: int = 1500) -> pd.DataFrame:
@@ -59,25 +60,10 @@ def _deterministic_ohlcv(periods: int = 1500) -> pd.DataFrame:
 def _deterministic_two_sided_ohlcv(periods: int = 1500) -> pd.DataFrame:
     """The same price path as ``_deterministic_ohlcv`` on the BID side, with
     ``ask_*`` quotes half a spread above — the Dukascopy-style two-sided
-    layout ``fills: bid_ask`` requires."""
-    bid = _deterministic_ohlcv(periods)
-    spread = 0.02
-    frame = pd.DataFrame(
-        {
-            "timestamp": bid["timestamp"],
-            "bid_open": bid["open"],
-            "bid_high": bid["high"],
-            "bid_low": bid["low"],
-            "bid_close": bid["close"],
-            "bid_volume": bid["volume"],
-            "ask_open": bid["open"] + spread,
-            "ask_high": bid["high"] + spread,
-            "ask_low": bid["low"] + spread,
-            "ask_close": bid["close"] + spread,
-            "ask_volume": bid["volume"],
-        }
-    )
-    return frame
+    layout ``fills: bid_ask`` requires. ``_deterministic_ohlcv`` only ever
+    emits its 3-cycle (300-bar) path, so ``periods`` above that still yields
+    300 rows — the shared helper is pinned to the same length."""
+    return two_sided_ohlcv_frame(periods=min(periods, 300))
 
 
 @pytest.fixture

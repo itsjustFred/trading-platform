@@ -19,39 +19,11 @@ from runner.engines.registry import get_engine
 from runner.job_grid import cell_job_spec, run_cell_job
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared import ohlcv_store
+from tests.helpers import two_sided_ohlcv_frame
 
 
 def _two_sided_frame(periods: int = 1500) -> pd.DataFrame:
-    """Oscillating bid OHLC with ``ask_*`` quotes a fixed spread above."""
-    closes: list[float] = []
-    price = 100.0
-    for _ in range(max(1, periods // 80)):
-        for _ in range(30):
-            price += 0.5
-            closes.append(price)
-        closes.extend(price for _ in range(20))
-        for _ in range(30):
-            price -= 0.5
-            closes.append(price)
-        closes.extend(price for _ in range(20))
-    closes = closes[:periods]
-    timestamps = pd.date_range("2024-01-01", periods=periods, freq="1h", tz="UTC")
-    spread = 0.02
-    return pd.DataFrame(
-        {
-            "timestamp": timestamps,
-            "bid_open": closes,
-            "bid_high": [c + 0.25 for c in closes],
-            "bid_low": [c - 0.25 for c in closes],
-            "bid_close": closes,
-            "bid_volume": [1000.0] * periods,
-            "ask_open": [c + spread for c in closes],
-            "ask_high": [c + 0.25 + spread for c in closes],
-            "ask_low": [c - 0.25 + spread for c in closes],
-            "ask_close": [c + spread for c in closes],
-            "ask_volume": [1000.0] * periods,
-        }
-    )
+    return two_sided_ohlcv_frame(periods=periods)
 
 
 def _single_price_frame(periods: int = 800) -> pd.DataFrame:
@@ -201,32 +173,13 @@ def _legacy_cell_run(data_root: Path, strategy_path: Path, kwargs: dict):
     return result
 
 
-def _trade_signature(result) -> list[tuple]:
-    return [
-        (
-            trade.id,
-            trade.symbol,
-            trade.direction,
-            str(trade.entry_time),
-            float(trade.entry_price),
-            float(trade.quantity),
-            str(trade.last_exit_time),
-            round(float(trade.pnl), 8),
-            round(float(trade.net_pnl), 8),
-            round(float(trade.fees), 8),
-            trade.exit_reason or (trade.exits[-1].reason if trade.exits else ""),
-        )
-        for trade in result.trades
-    ]
-
-
 def test_job_cell_matches_legacy_engine_run(store, tmp_path):
     """The money-path differential: identical trades and stats.
 
     Runs the SAME cell through the legacy direct ``engine.run`` path and
     through ``cell_job_spec`` + ``run_job`` on a synthetic two-sided store,
-    then compares every trade leg and the canonical stats the callers
-    consume.
+    then compares every trade field (``Trade.to_dict`` covers every exit
+    leg and optional field) and every stat the legacy path produced.
     """
     data_root, _sha = store
     strategy_path = rjob.resolve_strategy_path("example_sma")
@@ -240,8 +193,10 @@ def test_job_cell_matches_legacy_engine_run(store, tmp_path):
     job_stats = json.loads(job_result.stats_path.read_text())
     job_backtest = rjob.BacktestResult.load(job_result.result_path)
 
-    # Trades: every leg identical.
-    assert _trade_signature(legacy) == _trade_signature(job_backtest)
+    # Trades: field-by-field identical, every exit leg included.
+    assert [t.to_dict() for t in legacy.trades] == [
+        t.to_dict() for t in job_backtest.trades
+    ]
     assert len(legacy.trades) == job_result.trade_count
 
     # Stats: canonical stats agree on every shared key; the job path adds
@@ -484,3 +439,159 @@ def test_backtest_grid_cell_falls_back_for_non_native_engine(
 
     assert record["status"] == "failed"
     assert "fake engine marker" in record["error"]
+
+
+# ─── Persisted artifact parity: legacy vs job path ────────────────────────────
+
+#: ``meta.data`` keys ``runner.job._annotate_result``/``_record_price_basis``
+#: add on top of what the grid cell's direct engine path ever wrote. They are
+#: provenance, not market data — every OTHER meta.data key must match the
+#: legacy artifact key-for-key.
+_JOB_PROVENANCE_META_KEYS = frozenset(
+    {
+        "pnl_basis",
+        "risk_config",
+        "execution_context",
+        "job_spec",
+        "universe_provenance",
+    }
+)
+
+
+def _cell_sqlite_snapshot(run_id: str):
+    """(BacktestRecord dump, TradeRecord dumps, EquityPoint dumps) for a cell."""
+    from sqlmodel import select
+
+    from shared.database import (
+        BacktestRecord,
+        EquityPoint,
+        TradeRecord,
+        get_session,
+    )
+
+    with get_session() as session:
+        record = session.get(BacktestRecord, run_id)
+        assert record is not None
+        trades = session.exec(
+            select(TradeRecord).where(TradeRecord.backtest_id == run_id)
+        ).all()
+        equity = session.exec(
+            select(EquityPoint).where(EquityPoint.backtest_id == run_id)
+        ).all()
+    record_dump = record.model_dump()
+    # created_at is the wall-clock stamp of each run; data carries the job
+    # provenance block compared separately below.
+    record_dump.pop("created_at")
+    record_data = record_dump.pop("data")
+    trade_dumps = [
+        {k: v for k, v in t.model_dump().items() if k != "id"} for t in trades
+    ]
+    equity_dumps = [
+        {k: v for k, v in e.model_dump().items() if k != "id"} for e in equity
+    ]
+    return record_dump, record_data, trade_dumps, equity_dumps
+
+
+def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
+    store, tmp_path, monkeypatch, isolated_db
+):
+    """The SAME grid cell run through the legacy engine path and through
+    ``run_job`` must persist the same ``{run_id}.trades.json`` payload and
+    the same SQLite rows — the job path may only ADD provenance.
+
+    Legacy is forced by making ``cell_job_spec`` return ``None``; both runs
+    share ``build_run_id``, so they write the same artifact name (different
+    output dirs) and the same ``backtests.id`` row (snapshot between runs).
+    """
+    import runner.backtest_grid as bg
+
+    data_root, _sha = store
+    strategy_path = str(rjob.resolve_strategy_path("example_sma"))
+    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: {})
+
+    def _run_cell(output_dir: Path) -> dict:
+        request = bg.CellRequest(
+            strategy=strategy_path,
+            symbol="PARITY",
+            timeframe="1h",
+            start="2024-01-01",
+            end="2024-06-30",
+            engine="native",
+            capital=100_000.0,
+            risk_pct=0.01,
+            params={"fees": "zero"},
+            output_dir=output_dir,
+            data_dir=str(data_root),
+            save_sqlite=True,
+        )
+        return bg.run_one_backtest_in_process(request)
+
+    run_id = bg.build_run_id(strategy_path, "PARITY", "1h")
+    real_cell_job_spec = bg.cell_job_spec
+
+    # ── Legacy path ────────────────────────────────────────────────────
+    monkeypatch.setattr(bg, "cell_job_spec", lambda **kwargs: None)
+    legacy_record = _run_cell(tmp_path / "legacy")
+    assert legacy_record["status"] == "ok", legacy_record.get("error")
+    legacy_payload = json.loads(Path(legacy_record["output"]).read_text())
+    legacy_sqlite = _cell_sqlite_snapshot(run_id)
+
+    # ── Job path ───────────────────────────────────────────────────────
+    # Re-set the real adapter (NOT monkeypatch.undo(): that would also
+    # revert the isolated_db engine swap this test depends on).
+    monkeypatch.setattr(bg, "cell_job_spec", real_cell_job_spec)
+    job_record = _run_cell(tmp_path / "job")
+    assert job_record["status"] == "ok", job_record.get("error")
+    job_payload = json.loads(Path(job_record["output"]).read_text())
+    job_sqlite = _cell_sqlite_snapshot(run_id)
+
+    # trades.json: trades, equity curve and every meta field except the
+    # run timestamp and the provenance block are identical.
+    assert legacy_payload["trades"] == job_payload["trades"]
+    assert legacy_payload.get("equity_curve") == job_payload.get("equity_curve")
+    legacy_meta = dict(legacy_payload["meta"])
+    job_meta = dict(job_payload["meta"])
+    legacy_meta.pop("created_at")
+    job_meta.pop("created_at")
+    legacy_data = legacy_meta.pop("data")
+    job_data = job_meta.pop("data")
+    assert legacy_meta == job_meta
+    for key, value in legacy_data.items():
+        assert job_data.get(key) == value, key
+    assert set(job_data) - set(legacy_data) <= _JOB_PROVENANCE_META_KEYS
+
+    # stats: the job path may only ADD the realized price_basis record.
+    for key, value in legacy_payload.get("stats", {}).items():
+        assert job_payload["stats"].get(key) == value, key
+    assert set(job_payload.get("stats", {})) - set(
+        legacy_payload.get("stats", {})
+    ) <= {"price_basis"}
+
+    # SQLite: trade rows and equity points are identical field-by-field;
+    # the backtests row matches on every column but created_at/data, whose
+    # shared keys are compared like the artifact's meta.data.
+    (
+        legacy_row,
+        legacy_row_data,
+        legacy_trades,
+        legacy_equity,
+    ) = legacy_sqlite
+    (
+        job_row,
+        job_row_data,
+        job_trades,
+        job_equity,
+    ) = job_sqlite
+    assert legacy_trades == job_trades
+    assert legacy_equity == job_equity
+    for key, value in legacy_row_data.items():
+        assert job_row_data.get(key) == value, key
+    assert set(job_row_data) - set(legacy_row_data) <= (
+        _JOB_PROVENANCE_META_KEYS | {"_backtest_config"}
+    )
+    legacy_stats_col = dict(legacy_row.pop("stats"))
+    job_stats_col = dict(job_row.pop("stats"))
+    for key, value in legacy_stats_col.items():
+        assert job_stats_col.get(key) == value, key
+    assert set(job_stats_col) - set(legacy_stats_col) <= {"price_basis"}
+    assert legacy_row == job_row

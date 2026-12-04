@@ -139,6 +139,40 @@ def deterministic_ohlcv_frame(*, periods: int = 300, start: float = 100.0) -> pd
     )
 
 
+def two_sided_ohlcv_frame(*, periods: int = 1500) -> pd.DataFrame:
+    """Oscillating bid OHLC with ``ask_*`` quotes a fixed spread above.
+
+    The deterministic two-sided layout ``fills: bid_ask`` requires. The
+    price path is ``deterministic_ohlcv_frame``'s 100-bar cycle tiled to
+    ``periods`` — each cycle returns to the start price, so tiling the
+    300-bar frame reproduces the longer oscillating series exactly, with
+    hourly timestamps from 2024-01-01. Ask side = bid side + ``spread``.
+    """
+    spread = 0.02
+    base = deterministic_ohlcv_frame(periods=300)
+    tiled = pd.concat(
+        [base] * math.ceil(periods / len(base)), ignore_index=True
+    ).head(periods)
+    tiled["timestamp"] = pd.date_range(
+        "2024-01-01", periods=len(tiled), freq="1h", tz="UTC"
+    )
+    return pd.DataFrame(
+        {
+            "timestamp": tiled["timestamp"],
+            "bid_open": tiled["open"],
+            "bid_high": tiled["high"],
+            "bid_low": tiled["low"],
+            "bid_close": tiled["close"],
+            "bid_volume": tiled["volume"],
+            "ask_open": tiled["open"] + spread,
+            "ask_high": tiled["high"] + spread,
+            "ask_low": tiled["low"] + spread,
+            "ask_close": tiled["close"] + spread,
+            "ask_volume": tiled["volume"],
+        }
+    )
+
+
 def write_ohlcv(
     data_dir, symbol: str, frame: pd.DataFrame, *, timeframe: str = "1h",
     source: str = "test_source", asset_class: str = "equities",

@@ -99,6 +99,49 @@ def _iso_date(value: Any) -> date | None:
         return None
 
 
+def _cell_data_pin(
+    root: Path,
+    symbol: str,
+    timeframe: str,
+    range_start: date,
+    range_end: date,
+) -> tuple[str, str] | None:
+    """The ``(source, manifest_sha)`` pin for one cell's dataset, or ``None``.
+
+    Returns ``None`` for every data-shape problem the spec would refuse —
+    missing dataset, unreadable manifest, or a frame ``fills: bid_ask``
+    cannot be enforced on — so the caller keeps its legacy path and lets it
+    produce its own error/success exactly as before.
+    """
+    try:
+        entry = ohlcv_store.find_dataset(root, symbol, timeframe)
+    except (ValueError, OSError):
+        return None
+    if entry is None:
+        return None
+    source = str(entry.source or "").strip()
+    if not source:
+        return None
+    try:
+        manifest_sha = manifest_sha256(root, source)
+    except JobSpecError:
+        return None
+    # ``fills: bid_ask`` is enforced by run_job; probe the same frame now so
+    # a single-price feed keeps the legacy path instead of failing the cell.
+    # An empty frame is not a refusal (the engine reports no-data itself).
+    try:
+        probe = ohlcv_store.read_frame(
+            entry,
+            start=range_start.isoformat(),
+            end=range_end.isoformat(),
+        )
+    except (ValueError, OSError):
+        return None
+    if not probe.empty and not frame_has_ask_side(probe):
+        return None
+    return source, manifest_sha
+
+
 def cell_job_spec(
     *,
     engine_name: str,
@@ -140,32 +183,10 @@ def cell_job_spec(
         return None
 
     root = Path(data_root) if str(data_root or "").strip() else DATA_DIR
-    try:
-        entry = ohlcv_store.find_dataset(root, symbol, timeframe)
-    except (ValueError, OSError):
+    pin = _cell_data_pin(root, symbol, timeframe, range_start, range_end)
+    if pin is None:
         return None
-    if entry is None:
-        return None
-    source = str(entry.source or "").strip()
-    if not source:
-        return None
-    try:
-        manifest_sha = manifest_sha256(root, source)
-    except JobSpecError:
-        return None
-    # ``fills: bid_ask`` is enforced by run_job; probe the same frame now so
-    # a single-price feed keeps the legacy path instead of failing the cell.
-    # An empty frame is not a refusal (the engine reports no-data itself).
-    try:
-        probe = ohlcv_store.read_frame(
-            entry,
-            start=range_start.isoformat(),
-            end=range_end.isoformat(),
-        )
-    except (ValueError, OSError):
-        return None
-    if not probe.empty and not frame_has_ask_side(probe):
-        return None
+    source, manifest_sha = pin
 
     try:
         return JobSpec.model_validate(
@@ -189,7 +210,7 @@ def cell_job_spec(
                 "modeling_resolution": modeling_resolution,
             }
         )
-    except (JobSpecError, ValueError, TypeError):
+    except (ValueError, TypeError):
         return None
 
 
