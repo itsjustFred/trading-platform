@@ -81,6 +81,8 @@ class PendingEntrySpec:
 def _parse_iso_timestamp(raw: Any, *, key: str) -> datetime:
     if isinstance(raw, bool) or raw is None:
         raise ValueError(f"{key} must be an ISO-8601 timestamp, got {raw!r}")
+    if isinstance(raw, (int, float)) and not math.isfinite(raw):
+        raise ValueError(f"{key} must be finite, got {raw!r}")
     if isinstance(raw, datetime):
         parsed = raw
     else:

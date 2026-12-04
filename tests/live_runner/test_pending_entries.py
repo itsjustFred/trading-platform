@@ -147,6 +147,17 @@ def test_naive_timestamp_is_pinned_to_utc() -> None:
     assert spec.expiry_time.utcoffset() == timedelta(0)
 
 
+def test_non_finite_timestamp_is_rejected_as_non_finite() -> None:
+    """A ``float('nan')``/``inf`` expiry value must fail with a finite-ness
+    error, not be misattributed to the ISO-8601 shape check — the refusal is
+    the same either way, but the message names the real defect."""
+    for key in (PENDING_ENTRY_EXPIRY_TIME_KEY, PENDING_ENTRY_BAR_OPEN_KEY):
+        with pytest.raises(ValueError, match="finite"):
+            pending_entry_spec(_meta(**{key: float("nan")}))
+        with pytest.raises(ValueError, match="finite"):
+            pending_entry_spec(_meta(**{key: float("inf")}))
+
+
 def test_expiry_bars_large_integer_is_parsed_exactly() -> None:
     """Code-review should-fix: ``float()`` silently truncates whole numbers
     above 2**53 — the parser must keep the exact integer so a huge
