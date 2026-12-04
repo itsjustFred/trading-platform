@@ -688,9 +688,9 @@ def require_verifiable_worker_join() -> None:
     ``join_default_executor`` reads the loop's ``_default_executor`` at
     shutdown and fails closed when it is absent. CPython's asyncio loops
     always carry the attribute (``None`` until the first ``to_thread``);
-    a foreign loop implementation does not - uvloop is in
-    ``requirements.txt``, and its ``Loop`` has no such attribute (verified
-    against the installed package). Running under one would turn every
+    a foreign loop implementation does not - uvloop is pinned at 0.22.1
+    in ``requirements.txt`` and its ``Loop`` has no such attribute
+    (verified against that version). Running under one would turn every
     graceful stop into a ``WorkerJoinTimeout`` that keeps the
     single-instance lock until process death, so the check runs once here,
     at ``run_daemon`` entry before the lock.
