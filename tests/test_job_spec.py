@@ -216,6 +216,18 @@ def test_range_order_validated(store):
         JobSpec.model_validate(payload)
 
 
+def test_warmup_start_validated(store):
+    _data_root, sha = store
+    spec = _spec(sha, warmup_start="2023-12-01")
+    assert spec.warmup_start == "2023-12-01"
+    # Empty stays empty (feature off).
+    assert _spec(sha).warmup_start == ""
+    with pytest.raises(ValidationError, match="warmup_start"):
+        _spec(sha, warmup_start="not-a-date")
+    with pytest.raises(ValidationError, match="must not be after"):
+        _spec(sha, warmup_start="2025-01-01")
+
+
 def test_range_order_allows_single_day(store):
     """``from == to`` is a valid one-day range — only ``from > to`` is
     rejected. Kills the mutant that flipped the comparison to ``>=`` and
@@ -508,6 +520,7 @@ def test_run_job_engine_config_carries_spec_fields(store, tmp_path, monkeypatch)
         max_position_exposure_pct=0.2,
         max_leverage=3.0,
         modeling_resolution="15m",
+        warmup_start="2023-12-01",
         fees={"rate": 0.001, "flat_per_trade": 0.25},
         slippage="bps",
         slippage_bps=5.0,
@@ -525,6 +538,7 @@ def test_run_job_engine_config_carries_spec_fields(store, tmp_path, monkeypatch)
     assert config.max_position_exposure_pct == 0.2
     assert config.max_leverage == 3.0
     assert config.modeling_resolution == "15m"
+    assert config.warmup_start == "2023-12-01"
     # The pinned source is what the engine reads — not "every source wins".
     assert config.data_source == "testsrc"
     parameters = config.parameters
@@ -827,6 +841,29 @@ def test_job_dir_name_digest_is_16_hex(store):
     name = rjob._job_dir_name(job, strategy_path)
     digest = name.rsplit("__", 1)[1]
     assert re.fullmatch(r"[0-9a-f]{16}", digest), name
+
+
+def test_job_payload_excludes_unset_optional_fields(store):
+    """Unset optional spec fields must not enter the canonical payload:
+    ``None``-valued keys would change every job's output-dir digest whenever
+    a new optional field is added to ``JobSpec`` (#566)."""
+    _data_root, sha = store
+    job = expand_jobs(_spec(sha))[0]
+    payload = json.loads(rjob._canonical_job_payload(job))
+    assert payload, "canonical payload must not be empty"
+    assert all(value is not None for value in payload.values())
+
+
+def test_job_payload_keeps_explicit_falsy_values(store):
+    """Only ``None`` is "unset": an explicit ``0.0`` must stay in the digest
+    payload, or adding/removing it would silently move the job dir."""
+    _data_root, sha = store
+    job = expand_jobs(
+        _spec(sha, risk_per_trade_pct=0.0, slippage="bps", slippage_bps=0.0)
+    )[0]
+    payload = json.loads(rjob._canonical_job_payload(job))
+    assert payload["risk_per_trade_pct"] == 0.0
+    assert payload["slippage_bps"] == 0.0
 
 
 def test_run_jobs_dedupes_identical_jobs_across_specs(store, tmp_path):
