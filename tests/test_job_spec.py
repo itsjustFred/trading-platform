@@ -453,8 +453,9 @@ def test_run_job_foreign_source_base_raises_manifest_mismatch(
         )
 
     monkeypatch.setattr(ohlcv_store, "find_dataset", _foreign)
+    spec = _spec(sha)
     with pytest.raises(ManifestMismatchError, match="not pinned source"):
-        run_job(_spec(sha), tmp_path / "out", data_dir=data_root)
+        run_job(spec, tmp_path / "out", data_dir=data_root)
 
 
 def test_run_job_missing_dataset_under_pinned_source(store, tmp_path):
