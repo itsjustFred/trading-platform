@@ -171,14 +171,14 @@ def shutdown_phase_budgets(cleanup_timeout: float | None) -> dict[str, float]:
         else {name: cleanup_timeout for name, _ in SHUTDOWN_PHASE_BUDGETS}
     )
     if set(budgets) != SHUTDOWN_PHASE_NAMES:
-        raise ValueError(
+        raise ShutdownBudgetError(
             "shutdown phase budgets out of sync with shutdown_cleanup: "
             f"{sorted(budgets)}"
         )
     worst_case = CLEANUP_PHASE_COUNT * DEFAULT_CLEANUP_TIMEOUT_SECONDS
     total = sum(budgets.values())
     if total > worst_case:
-        raise ValueError(
+        raise ShutdownBudgetError(
             f"shutdown phase budgets sum to {total}s, over the documented "
             f"worst case of {worst_case}s; a larger per-phase budget needs "
             "``TimeoutStopSec``, the runbook and the budget contract raised "
@@ -207,7 +207,7 @@ def validate_shutdown_budgets(
     override it will hand to :func:`join_default_executor`.
     """
     if not 0 < drain_timeout <= DEFAULT_DRAIN_TIMEOUT_SECONDS:
-        raise ValueError(
+        raise ShutdownBudgetError(
             "drain_timeout may only shrink the documented drain budget "
             f"(0 < drain_timeout <= {DEFAULT_DRAIN_TIMEOUT_SECONDS}); "
             f"got {drain_timeout!r}"
@@ -215,7 +215,7 @@ def validate_shutdown_budgets(
     if cleanup_timeout is not None and not (
         0 < cleanup_timeout <= DEFAULT_CLEANUP_TIMEOUT_SECONDS
     ):
-        raise ValueError(
+        raise ShutdownBudgetError(
             "cleanup_timeout may only shrink the documented per-phase budget "
             f"(0 < cleanup_timeout <= {DEFAULT_CLEANUP_TIMEOUT_SECONDS}); "
             f"got {cleanup_timeout!r}"
@@ -223,7 +223,7 @@ def validate_shutdown_budgets(
     if worker_join_timeout is not None and not (
         0 < worker_join_timeout <= WORKER_JOIN_TIMEOUT_SECONDS
     ):
-        raise ValueError(
+        raise ShutdownBudgetError(
             "worker_join_timeout may only shrink the documented worker-join "
             f"budget (0 < worker_join_timeout <= {WORKER_JOIN_TIMEOUT_SECONDS}); "
             f"got {worker_join_timeout!r}"
@@ -633,10 +633,18 @@ async def shutdown_cleanup(
     # because the archive was already closed is dropped by design, but it is
     # still audit-trail loss, so it gets its own ERROR - without the ``alert``
     # key, which marks this shutdown's unrecovered loss for monitoring.
+    # ``enqueue_errors`` is a delta for the same reason ``dropped`` is: a
+    # ``record()`` that fails before the queue never enters ``pending`` and
+    # is neither a drop nor a write error, so without its own delta the loss
+    # would report clean.
     write_errors = (
         archive_stats["write_errors"] - archive_baseline["write_errors"]
     )
     dropped = archive_stats["dropped"] - archive_baseline["dropped"]
+    enqueue_errors = (
+        archive_stats["enqueue_errors"]
+        - archive_baseline["enqueue_errors"]
+    )
     closed_refused = (
         archive_stats["closed_refused"] - archive_baseline["closed_refused"]
     )
@@ -645,10 +653,11 @@ async def shutdown_cleanup(
         "pending": pending,
         "write_errors": write_errors,
         "dropped": dropped,
+        "enqueue_errors": enqueue_errors,
         "closed_refused": closed_refused,
         "written": archive_stats["written"],
     }
-    if pending or write_errors or dropped:
+    if pending or write_errors or dropped or enqueue_errors:
         ok = False
         logger.error(
             "Shutdown lost signal archive records",
@@ -714,6 +723,16 @@ async def supervise_loop_tasks(
                 failure = exc
     if failure is not None:
         raise failure
+
+
+class ShutdownBudgetError(ValueError):
+    """A shutdown budget override or table cannot honour the documented worst case.
+
+    A ``ValueError`` subclass so existing ``pytest.raises(ValueError)``
+    pins keep working, but distinct so ``daemon_cli`` can map it to
+    ``EXIT_START_REFUSED``: a bad budget is a permanent start refusal
+    (retrying changes nothing), not a crash worth ``Restart=always``.
+    """
 
 
 class WorkerJoinTimeout(RuntimeError):

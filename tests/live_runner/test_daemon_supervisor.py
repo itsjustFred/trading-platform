@@ -529,6 +529,41 @@ class TestPhaseBudgets:
             f"saw {[r.getMessage() for r in phase_log.records]}"
         )
 
+    def test_signal_archive_enqueue_errors_during_cleanup_fail_the_run(
+        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A ``record()`` that fails before the queue (the defensive
+        ``except Exception`` path counts ``enqueue_errors``) never enters
+        ``pending`` and is not a drop or a write error - without its own
+        delta the record is lost silently and the run reports clean."""
+
+        class _FailingArchive:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def close(self, timeout: float | None = None) -> None:
+                pass
+
+            def stats(self) -> dict[str, int]:
+                self.calls += 1
+                stats = _empty_archive_stats()
+                stats["enqueue_errors"] = 0 if self.calls == 1 else 2
+                return stats
+
+        archive = _FailingArchive()
+        monkeypatch.setattr(supervisor, "get_signal_archive", lambda: archive)
+
+        assert asyncio.run(_cleanup()) is False
+        assert any(
+            record.levelno >= logging.ERROR
+            and getattr(record, "data", {}).get("alert")
+            == "signal_archive_records_lost"
+            for record in phase_log.records
+        ), (
+            "no ERROR record with the signal_archive_records_lost alert key; "
+            f"saw {[r.getMessage() for r in phase_log.records]}"
+        )
+
     def test_signal_archive_stats_missing_a_counter_fails_loudly(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

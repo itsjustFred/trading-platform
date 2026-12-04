@@ -129,6 +129,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         # thread was abandoned, so a plain return is safe here too.
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_START_REFUSED
+    except daemon.ShutdownBudgetError as exc:
+        # A budget override or table that cannot honour the documented worst
+        # case is a permanent refusal too: retrying the same unit changes
+        # nothing, so it shares exit 5 rather than restart-looping as a
+        # crash. Nothing was started, so a plain return is safe.
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_START_REFUSED
     except KeyboardInterrupt:
         # A second Ctrl-C can land while the join is still waiting on the abandoned worker
         # threads: by the time it reaches here the daemon's own cleanup has run (or given up,

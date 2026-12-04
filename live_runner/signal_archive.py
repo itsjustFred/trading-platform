@@ -200,18 +200,7 @@ class SignalArchive:
                 except queue.Empty:
                     break
             try:
-                self._write_batch(batch)
-                # ``completed`` moves under ``_state_lock`` like ``enqueued``:
-                # ``pending`` is their difference, and a writer that incremented
-                # outside the lock could land ``completed`` inside the
-                # ``put_nowait``/``enqueued += 1`` window and mask a genuinely
-                # pending record as zero. Once per batch, not per record - the
-                # lock is held by producers per ``record()`` call, so the
-                # contention cost is one acquisition per written batch.
-                with self._state_lock:
-                    self.completed += sum(
-                        1 for item in batch if item is not _SENTINEL
-                    )
+                self._write_and_count(batch)
             finally:
                 for _ in batch:
                     self._queue.task_done()
@@ -227,14 +216,38 @@ class SignalArchive:
                         break
                     try:
                         if item is not _SENTINEL:
-                            self._write_batch([item])
-                            with self._state_lock:
-                                self.completed += 1
+                            self._write_and_count([item])
                     finally:
                         self._queue.task_done()
                 return
             if self._closed and self._queue.empty():
                 return
+
+    def _write_and_count(self, batch: list[Any]) -> None:
+        """Write one batch, then move ``completed`` - even when the write raises.
+
+        ``completed`` moves under ``_state_lock`` like ``enqueued``:
+        ``pending`` is their difference, and a writer that incremented
+        outside the lock could land ``completed`` inside the
+        ``put_nowait``/``enqueued += 1`` window and mask a genuinely
+        pending record as zero. A raise escaping ``_write_batch`` leaves the
+        batch's outcome unknown, so every non-sentinel record counts as a
+        write error - the shutdown loss check's delta names it - and as
+        completed, so ``pending`` drains instead of pinning every later
+        shutdown on a loss that already happened.
+        """
+        records = sum(1 for item in batch if item is not _SENTINEL)
+        try:
+            self._write_batch(batch)
+        except Exception as exc:  # except-kind: loop-survival
+            with self._state_lock:
+                self.write_errors += records
+            logger.warning(
+                "Signal archive batch write raised",
+                extra={"data": {"error": str(exc), "batch_records": records}},
+            )
+        with self._state_lock:
+            self.completed += records
 
     def _write_batch(self, batch: list[Any]) -> None:
         records = [item for item in batch if item is not _SENTINEL]

@@ -72,6 +72,7 @@ from live_runner.brokers import find_broker_spec
 from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_credentials_impl
 from live_runner.ctrader_adapter import CTraderAuthTerminalError
 from live_runner.daemon_supervisor import (
+    ShutdownBudgetError,
     WorkerJoinTimeout,
     WorkerJoinUnsupportedError,
     daemon_lock_path,
@@ -5495,6 +5496,23 @@ async def run_daemon(
     coordinator inside ``_run_daemon_locked`` (unless ``install_signal_handlers``
     is false, e.g. in tests that drive the coordinator directly).
     """
+    # Runtime init and the alert sink come first: every refusal below -
+    # a bad budget, an unverifiable worker join, an unresolvable DATABASE_URL,
+    # a held single-instance lock - must page through the ops channel, not
+    # just reach the journal. ``initialize_runtime`` is cheap and idempotent;
+    # ``install_alert_sink`` only reads the environment and attaches a log
+    # handler, so running them before validation changes nothing for a start
+    # that succeeds.
+    initialize_runtime()
+    # Ops alert channel (#304): ERROR records and explicit `alert=` records are
+    # pushed to OPS_ALERT_WEBHOOK_URL when configured; unset disables it and the
+    # daemon behaves exactly as before. Installed here rather than at import so
+    # tools that merely import daemon helpers (--help, smoke scripts, tests)
+    # stay free of the worker thread and webhook side effects. Fire-and-forget:
+    # it cannot block or raise into the trading paths. The scope wraps the
+    # single-instance lock too, so a lock refusal or a WorkerJoinTimeout ERROR
+    # is flushed like every other daemon failure (#313).
+    install_alert_sink()
     # Before anything runs: a budget override that cannot honour the
     # documented worst case fails here, never inside the shutdown ``finally``
     # where it would mask an in-flight crash's verdict.
@@ -5509,16 +5527,6 @@ async def run_daemon(
     # async: it runs a trivial task on the executor the join will later
     # verify, so a present-but-broken attribute is refused here too.
     await require_verifiable_worker_join()
-    initialize_runtime()
-    # Ops alert channel (#304): ERROR records and explicit `alert=` records are
-    # pushed to OPS_ALERT_WEBHOOK_URL when configured; unset disables it and the
-    # daemon behaves exactly as before. Installed here rather than at import so
-    # tools that merely import daemon helpers (--help, smoke scripts, tests)
-    # stay free of the worker thread and webhook side effects. Fire-and-forget:
-    # it cannot block or raise into the trading paths. The scope wraps the
-    # single-instance lock too, so a lock refusal or a WorkerJoinTimeout ERROR
-    # is flushed like every other daemon failure (#313).
-    install_alert_sink()
     try:
         try:
             lock_path = daemon_lock_path()
@@ -5718,14 +5726,16 @@ def main() -> None:
                 WorkerJoinTimeout,
                 WorkerJoinUnsupportedError,
                 DatabaseFileUnresolvableError,
+                ShutdownBudgetError,
             ),
         ):
             # Not a crash: the caller maps these to their own exit codes
             # (``daemon_cli``: 3 for a held lock, 4 for an incomplete worker
             # join, 5 for a DATABASE_URL that names no unambiguous SQLite
-            # file or a loop whose workers cannot be verified). The bounded
-            # close above already ran, so re-raising here cannot strand the
-            # loop's leftovers on the interpreter.
+            # file, a loop whose workers cannot be verified, or a shutdown
+            # budget that cannot honour the documented worst case). The
+            # bounded close above already ran, so re-raising here cannot
+            # strand the loop's leftovers on the interpreter.
             raise crashed
         # Before the flush, because ``logging.shutdown`` closes the handlers and
         # ``os._exit`` runs no ``sys.excepthook``: without this line a crashed

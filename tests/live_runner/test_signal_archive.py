@@ -240,6 +240,43 @@ def test_dropped_counts_every_full_queue_record_under_concurrency(
     assert archive.stats()["dropped"] == 50
 
 
+def test_a_raising_write_batch_still_completes_and_counts_write_errors(
+    archive: SignalArchive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``_write_batch`` that raises escapes before the ``completed``
+    increment: without accounting, ``pending`` pins at the batch size
+    forever and every later shutdown reports ``signal_archive_records_lost``
+    for a loss that already happened - or worse, hides it. The batch must
+    count as write errors (the loss check's delta names it) and completed,
+    so ``pending`` drains and the writer keeps running."""
+    calls = 0
+    real_write = archive._write_batch
+
+    def _flaky_write(batch: list) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("disk vanished mid-batch")
+        real_write(batch)
+
+    monkeypatch.setattr(archive, "_write_batch", _flaky_write)
+    archive.record({"type": "x", "i": 0})
+    # Wait for the first (failing) batch to be accounted before enqueueing
+    # more, so the batch split is deterministic.
+    deadline = time.monotonic() + 5
+    while archive.stats()["write_errors"] < 1 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert archive.stats()["write_errors"] == 1
+    for i in range(1, 4):
+        archive.record({"type": "x", "i": i})
+    assert archive.flush(timeout=5.0)
+    stats = archive.stats()
+    assert stats["pending"] == 0
+    # The failed batch counted its record as a write error; the rest wrote.
+    assert stats["write_errors"] == 1
+    assert stats["written"] == 3
+
+
 def test_unwritable_dir_counts_errors_not_raises(monkeypatch, tmp_path) -> None:
     # Point DATA_DIR at a path that cannot be created as a directory.
     blocker = tmp_path / "blocker"

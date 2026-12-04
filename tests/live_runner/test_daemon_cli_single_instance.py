@@ -168,6 +168,27 @@ class TestArgumentParsing:
         assert daemon_cli.main([]) == daemon_cli.EXIT_START_REFUSED
         assert "default executor" in capsys.readouterr().err
 
+    def test_an_unhonourable_shutdown_budget_gets_the_start_refused_exit_code(
+        self, monkeypatch: Any, capsys: Any
+    ) -> None:
+        """A ``ShutdownBudgetError`` (a ``ValueError`` subclass, so it stays
+        compatible with existing ``pytest.raises(ValueError)`` pins) is a
+        permanent start refusal: retrying the same unit changes nothing, so
+        it maps to ``EXIT_START_REFUSED`` rather than restart-looping as a
+        crash."""
+        from live_runner import daemon, daemon_supervisor
+
+        async def _refusing_run_daemon(**_kwargs: Any) -> None:
+            raise daemon_supervisor.ShutdownBudgetError(
+                "shutdown phase budgets sum to 999s, over the documented worst case"
+            )
+
+        monkeypatch.setattr(daemon, "run_daemon", _refusing_run_daemon)
+        monkeypatch.setattr(daemon, "_leave_the_process", lambda code: None)
+
+        assert daemon_cli.main([]) == daemon_cli.EXIT_START_REFUSED
+        assert "shutdown phase budgets" in capsys.readouterr().err
+
 
 class TestSingleInstanceGuard:
     """The guard sits in ``run_daemon``: before the first database touch and every connect."""
