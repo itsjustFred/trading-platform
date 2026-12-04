@@ -6425,8 +6425,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         position or a working order after the pass is reported ``failed``.
         """
         client = await self._require_trading_client()
+        # ``crypto_pair_key`` form throughout: a caller naming the stored
+        # signal spelling ``BTC/USD`` must reach the broker spelling
+        # ``BTCUSD`` the book and the working orders are read by, or the
+        # disarm reads an empty book and cancels nothing while the sweep
+        # still reports complete.
         wanted = {
-            str(symbol).strip().upper()
+            crypto_pair_key(symbol)
             for symbol in symbols
             if str(symbol or "").strip()
         }
@@ -6438,12 +6443,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         failed: list[str] = []
         flattened_symbols = 0
         for symbol in sorted(wanted):
-            key = crypto_pair_key(symbol)
             problem = await self._flatten_symbol(
                 client,
                 symbol,
-                position_qty=qty_by_key.get(key),
-                skip_close=key not in qty_by_key,
+                position_qty=qty_by_key.get(symbol),
+                skip_close=symbol not in qty_by_key,
             )
             if problem is not None:
                 failed.append(f"{symbol}:{problem}")

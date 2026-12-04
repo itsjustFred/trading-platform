@@ -4821,7 +4821,10 @@ def list_live_deployment_signal_symbols(
     symbols_by_deployment: dict[str, set[str]] = {}
     unattributed: set[str] = set()
     for deployment_id, symbol in rows:
-        normalized_deployment_id = str(deployment_id)
+        # The id as the query was issued with, stripped: a map keyed by the
+        # raw stored id would not be found by a caller holding the
+        # deployment's own normalised id.
+        normalized_deployment_id = str(deployment_id).strip()
         # The pair key, not ``str().strip().upper()``: a blank symbol stays
         # blank (the key of ``""`` is ``""``), so the unattributed bucket
         # below still sees it.

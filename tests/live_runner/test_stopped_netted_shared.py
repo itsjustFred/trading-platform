@@ -662,3 +662,37 @@ def test_netted_stop_reads_the_symbol_split_inside_the_account_lock(
     assert locked_during_read == [True]
     assert ledger == {DEPLOYMENT_ID}
     assert _stamped(database)
+
+
+def test_netted_stop_reads_sibling_statuses_fresh_inside_the_lock(
+    isolated_db_sandbox,
+) -> None:
+    """A sibling resumed mid-tick is trading by the time the sweep runs.
+
+    The deployment list is a tick-scoped snapshot, and a status is written by
+    an external control plane, so a sibling this list still holds as
+    ``STOPPED`` can be trading again by the time the sweep flattens. The
+    split therefore re-reads the account's deployment rows rather than
+    trusting the snapshot - otherwise that sibling's live exposure counts as
+    "exclusive" and is flattened with the sweep reporting complete.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database, symbols=["AAPL"], status="STOPPED")
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    _entry_signal(database, SIBLING_ID, symbol="AAPL", broker_order_id="BRK-B-1")
+    adapter = _NettedAdapter()
+
+    # This tick's list was read while the sibling was stopped...
+    snapshot = database.list_live_deployments()
+    with database.get_session() as session:
+        row = session.get(database.LiveDeploymentModel, SIBLING_ID)
+        assert row is not None
+        row.status = "ACTIVE"
+        session.commit()
+
+    ledger = _enforce_shared(database, adapter, deployments=snapshot)
+
+    assert adapter.flattened_symbols == []
+    assert ledger == set()
+    assert not _stamped(database)

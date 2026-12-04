@@ -689,8 +689,14 @@ deployment, the daemon first asks the adapter to prove the account hedges
   spells a crypto pair `BTC/USD` and a sibling configured for `BTCUSD` are
   the one symbol - without that, an alias would survive the split as
   "exclusive" and the sweep would flatten a sibling's live position on it.
-  The split is read inside the account order-placement lock, since it decides
-  which symbols the flatten may touch. For each own
+  Whether the account is shared at all is decided from a fresh read of the
+  account's deployment rows, inside the account order-placement lock: this
+  tick's in-memory list is older than a status write the control plane may
+  have made meanwhile, and a sibling resumed through it would otherwise read
+  as `STOPPED` - invisible to the gate that asks "does a sibling still trade
+  here?", and contributing no symbols to the split - so the account-wide
+  cancel/flatten would run on an account a sibling is actively trading. For
+  each own
   symbol no sibling trades, the adapter's `flatten_symbols` cancels every
   working order on that symbol and closes its net position - the same
   cancel-then-close treatment `close_all_positions` gives each symbol on a
