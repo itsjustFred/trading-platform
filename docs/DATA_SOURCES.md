@@ -482,11 +482,17 @@ job that needs it syncs it itself.
 
 `.github/workflows/ohlcv-data-tests.yml` uses it to run the
 `TP_TEST_OHLCV_DIR`-gated strategy tests plus the real-data engine smoke
-test. The fetch list is derived from the native goldens by
-`scripts/ci/native_golden_requirements.py`, so CI syncs only the
-`(symbol, timeframe)` slices those goldens consume (currently XAUUSD/1h and
-EURUSD/1h; the US500/SPY/AAPL-gated modules still skip because those symbols
-are not in the Dukascopy mirror). `TP_TEST_OHLCV_DIR` there names the *store
+test under `FAIL_ON_MISSING_DATA=1` — a dataset-gated test fails loudly in
+CI rather than skipping silently (#563). The fetch list is the union of the
+native goldens' pairs and every `tests/strategies` module's
+`TEST_SYMBOL`/`TEST_TIMEFRAME` declaration, emitted as explicit
+`(symbol, timeframe)` pairs by `scripts/ci/ohlcv_test_requirements.py`
+(`scripts/ci/native_golden_requirements.py` covers the golden half alone).
+Module pairs the weekly mirror cannot serve — anything outside the
+pipeline's `CANONICAL_SYMBOLS` at the weekly candle timeframes, e.g. the
+US500/SPY/AAPL-gated modules — are named in the job summary and excluded
+from the strict pytest run by `--ignore`, since `fetch_ohlcv` would abort
+on a pair with no remote files. `TP_TEST_OHLCV_DIR` there names the *store
 root* (`<dest>/ohlcv`).
 
 Integrated strategies also carry a native golden at

@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""OHLCV ``(symbol, timeframe)`` pairs the dataset-gated CI tests need (#563).
+
+``ohlcv-data-tests.yml`` fetches exactly this list from the R2 mirror and then
+runs the strategy suite under ``FAIL_ON_MISSING_DATA=1`` — a dataset-gated
+test must fail loudly in CI, never skip silently. The fetch list is the union
+of:
+
+- the native goldens' ``job.symbols``/``job.timeframes`` (via
+  ``scripts.ci.native_golden_requirements``), and
+- every ``tests/strategies/test_*.py`` module that declares the data gate's
+  ``TEST_SYMBOL``/``TEST_TIMEFRAME`` constants.
+
+Pairs are emitted explicitly (``SYM:TF``), never as a symbols x timeframes
+cross product. Module pairs that the Dukascopy mirror cannot serve — the
+weekly pipeline publishes only ``data_tools.dukascopy.instruments``'
+``CANONICAL_SYMBOLS`` at the weekly ``convert.TIMEFRAMES`` — are reported as
+``uncovered`` instead of fetched: ``fetch_ohlcv`` would abort the job on a
+pair with no remote files, and the workflow excludes those modules from the
+strict pytest run with a notice naming them. If the mirror later publishes
+one of those symbols (or a scoped run adds the timeframe), the pair moves
+into the fetch list automatically on the next requirements resolve.
+
+Run from the repository root::
+
+    python -m scripts.ci.ohlcv_test_requirements
+    python -m scripts.ci.ohlcv_test_requirements --github-output
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import sys
+from pathlib import Path
+from pathlib import Path as _path
+from typing import Any
+
+# --- import-origin guard ---
+# `shared`/`data_tools` must resolve to this checkout, not the installed
+# package. The mechanism lives in scripts/import_origin.py; only the
+# invocation is per script. scripts/ goes on sys.path - never the repo root,
+# which would repair `import shared` and defeat the guard - so a direct run is
+# refused (exit 2) instead of reading another tree's code. See
+# tests/test_script_import_origin.py; run as:
+#     python -m scripts.ci.ohlcv_test_requirements
+_scripts_dir = str(_path(__file__).resolve().parents[1])
+if _scripts_dir not in sys.path:
+    sys.path.insert(0, _scripts_dir)
+import import_origin as _guard
+
+_guard.ensure_own_checkout("ci.ohlcv_test_requirements")
+# --- end import-origin guard ---
+from data_tools.dukascopy import convert, instruments  # noqa: E402
+from scripts.ci import native_golden_requirements  # noqa: E402
+from shared import ohlcv_store  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+STRATEGY_TESTS_GLOB = "tests/strategies/test_*.py"
+
+#: Tokens the weekly Dukascopy job publishes (``convert.TIMEFRAMES`` mapped
+#: through the store's file-token spelling). Scoped ``--timeframes`` runs can
+#: add M30/MN1/TICK/S1 files ad hoc, but the requirements contract is the
+#: weekly set: a pair outside it is reported uncovered rather than fetched
+#: on the chance the file happens to exist.
+_PUBLISHED_TOKENS = frozenset(convert.TIMEFRAMES)
+
+
+def _module_dataset_requirement(path: Path) -> tuple[str, str] | None:
+    """The ``(symbol, timeframe)`` a test module's data gate declares.
+
+    Mirrors ``tests/strategies/conftest.py``: the module-scope fixture only
+    engages when BOTH ``TEST_SYMBOL`` and ``TEST_TIMEFRAME`` are set, so a
+    module missing either one is not dataset-gated here either.
+    """
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return None
+    declared: dict[str, str] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        if (
+            isinstance(target, ast.Name)
+            and target.id in {"TEST_SYMBOL", "TEST_TIMEFRAME"}
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            declared[target.id] = node.value.value
+    symbol = declared.get("TEST_SYMBOL")
+    timeframe = declared.get("TEST_TIMEFRAME")
+    if not symbol or not timeframe:
+        return None
+    return symbol.strip().upper(), timeframe.strip().lower()
+
+
+def strategy_test_requirements(root: Path = ROOT) -> dict[str, str]:
+    """Repo-relative test path → ``SYM:TF`` for every gated module."""
+    found: dict[str, str] = {}
+    for path in sorted(root.glob(STRATEGY_TESTS_GLOB)):
+        requirement = _module_dataset_requirement(path)
+        if requirement is None:
+            continue
+        symbol, timeframe = requirement
+        found[str(path.relative_to(root))] = f"{symbol}:{timeframe}"
+    return found
+
+
+def _published(symbol: str, timeframe: str) -> bool:
+    """Whether the weekly Dukascopy mirror can serve ``symbol``/``timeframe``."""
+    if symbol.upper() not in instruments.CANONICAL_SYMBOLS:
+        return False
+    try:
+        token = ohlcv_store.tf_token(timeframe)
+    except ValueError:
+        return False
+    return token in _PUBLISHED_TOKENS
+
+
+def requirements(root: Path = ROOT) -> dict[str, Any]:
+    """``pairs`` to fetch plus ``uncovered`` gated modules the mirror lacks."""
+    pairs = set(native_golden_requirements.pairs(root))
+    pair_strings = {f"{symbol}:{timeframe}" for symbol, timeframe in pairs}
+    uncovered: dict[str, str] = {}
+    for module, pair in strategy_test_requirements(root).items():
+        symbol, _, timeframe = pair.partition(":")
+        if _published(symbol, timeframe):
+            pair_strings.add(pair)
+        else:
+            uncovered[module] = pair
+    return {
+        "pairs": sorted(pair_strings),
+        "uncovered": {key: uncovered[key] for key in sorted(uncovered)},
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--github-output",
+        action="store_true",
+        help="Print GitHub Actions output assignments instead of JSON",
+    )
+    args = parser.parse_args(argv)
+    req = requirements()
+    uncovered_modules = " ".join(req["uncovered"])
+    if args.github_output:
+        print(f"pairs={' '.join(req['pairs'])}")
+        print(f"uncovered_modules={uncovered_modules}")
+        # Human-readable detail goes to stderr: stdout is the machine
+        # contract appended to GITHUB_OUTPUT.
+        for module, pair in req["uncovered"].items():
+            print(
+                f"uncovered: {module} needs {pair} — not in the weekly "
+                "Dukascopy mirror; excluded from the strict pytest run",
+                file=sys.stderr,
+            )
+    else:
+        print(json.dumps(req, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
