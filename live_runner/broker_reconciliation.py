@@ -95,6 +95,13 @@ RECONCILIATION_REPORT_FILENAME = "broker_reconciliation_report.json"
 #: trusted without an order-list cross-check (the #422 step-5 cost rule).
 #: Resolver: the adapter's opener resolver, the #382 order-list read. Named
 #: constants so a typo cannot split one logical value across findings.
+#: Bounded re-page cadence for a per-position finding set that stays
+#: unchanged: a changed set pages immediately, an unchanged one logs a
+#: marker-less INFO line, and every Nth unchanged pass pages again so a set
+#: nobody acts on cannot go quiet while the report stays `ok: false`. Twelve
+#: passes at the default 300 s interval is an hour, and the sink's own 300 s
+#: dedup window has long passed by then.
+POSITION_FINDING_REPAGE_EVERY = 12
 RESOLVED_VIA_PERSISTED = "persisted"
 RESOLVED_VIA_RESOLVER = "resolver"
 #: The account type that runs the per-position pass, mirroring the values
@@ -994,6 +1001,10 @@ class BrokerReconciliationManager:
         # The per-account position-finding signature last alerted on: the
         # report-only pass alerts on CHANGE, not on every pass.
         self._position_finding_signatures: dict[str, str] = {}
+        # Consecutive passes this account's position-finding set went
+        # unchanged, so a set nobody acts on re-pages on a bounded cadence
+        # instead of going quiet after one page.
+        self._position_finding_repeats: dict[str, int] = {}
         # The report-only per-position phase's in-flight reads, kept apart from
         # ``_pending_reads`` on purpose: a hung order-list read there must not
         # make the NET pass unreadable and count a streak that halts entries
@@ -1906,14 +1917,14 @@ class BrokerReconciliationManager:
         if position_findings:
             # Per-position drift on a hedged book (#422): reported like a
             # mismatch but deliberately outside the streak/halt path - the
-            # net-per-symbol floor alone decides entry halts. The ERROR alert
-            # fires when this account's position-finding SET changes; the
-            # report carries the set itself, so a pass whose findings are
-            # unchanged - the same unverified lots past the resolver budget,
-            # the same drift nobody has acted on - logs at INFO instead of
-            # re-firing every pass and training the operator to ignore the
-            # alert class. A finding set that appears again after a clean pass
-            # is a change, so it alerts again.
+            # net-per-symbol floor alone decides entry halts. The alerting
+            # cadence has three states: a CHANGED set pages; an unchanged set
+            # logs a marker-less INFO (a marker would page every pass, the
+            # fatigue this shape exists to avoid) on a bounded cadence - every
+            # POSITION_FINDING_REPAGE_EVERY passes - so a set nobody acts on
+            # cannot go quiet forever; and a clean pass clears the memory so
+            # the same drift alerting again is a change. The report carries the
+            # set itself on every pass.
             # The dedupe key carries only the findings' stable identity
             # fields (kind, symbol, signal/deployment/position ids, reason).
             # A per-pass-varying value - a broker price, a generated timestamp,
@@ -1927,7 +1938,16 @@ class BrokerReconciliationManager:
             )
             changed = self._position_finding_signatures.get(account_id) != signature
             self._position_finding_signatures[account_id] = signature
-            if changed:
+            unchanged_passes = 0 if changed else (
+                self._position_finding_repeats.get(account_id, 0) + 1
+            )
+            self._position_finding_repeats[account_id] = unchanged_passes
+            re_page = (
+                not changed
+                and unchanged_passes > 0
+                and unchanged_passes % POSITION_FINDING_REPAGE_EVERY == 0
+            )
+            if changed or re_page:
                 logger.error(
                     "Broker reconciliation found per-position mismatches",
                     extra={
@@ -1948,7 +1968,8 @@ class BrokerReconciliationManager:
                             "findings": [
                                 finding.to_dict() for finding in position_findings
                             ],
-                            "findings_changed": True,
+                            "findings_changed": changed,
+                            "unchanged_passes": unchanged_passes,
                         }
                     },
                 )
@@ -1974,6 +1995,7 @@ class BrokerReconciliationManager:
                 )
         else:
             self._position_finding_signatures.pop(account_id, None)
+            self._position_finding_repeats.pop(account_id, None)
             if streak == 0 and account_id in self._reports:
                 logger.info(
                     "Broker reconciliation recovered",
@@ -2025,6 +2047,7 @@ class BrokerReconciliationManager:
                 self._streaks.pop(account_id, None)
                 self._reports.pop(account_id, None)
                 self._position_finding_signatures.pop(account_id, None)
+                self._position_finding_repeats.pop(account_id, None)
                 for reads in (self._pending_reads, self._position_pending_reads):
                     if all(task.done() for task in reads.get(account_id, ())):
                         reads.pop(account_id, None)
@@ -2065,6 +2088,7 @@ class BrokerReconciliationManager:
             # the remembering set: the first drifted pass of a fresh account
             # has to read as a CHANGE, or its ERROR alert would never fire.
             self._position_finding_signatures.pop(account_id, None)
+            self._position_finding_repeats.pop(account_id, None)
         self.write_report()
         return reports
 

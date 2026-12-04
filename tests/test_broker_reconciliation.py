@@ -13,6 +13,7 @@ import pytest
 from live_runner.base_adapter import BrokerOrderView, ProtectiveStop
 from live_runner.broker_reconciliation import (
     MAX_POSITION_RESOLVER_LOOKUPS,
+    POSITION_FINDING_REPAGE_EVERY,
     BrokerReconciliationManager,
     load_reconciliation_report,
 )
@@ -2146,10 +2147,10 @@ def test_position_findings_alert_on_change_not_every_pass(
 ) -> None:
     """The report-only pass alerts when the account's position-finding SET
     changes. The served report carries the set itself, so a pass whose findings
-    are unchanged - the same unverified lots past the resolver budget, the same
-    drift nobody has acted on - logs at INFO instead of re-firing every pass
-    and training the operator to ignore the alert class. A set that reappears
-    after a clean pass is a change, so it alerts again."""
+    are unchanged logs a marker-less INFO instead of re-firing the alert every
+    pass - on a bounded cadence (POSITION_FINDING_REPAGE_EVERY) it still
+    re-pages, so a set that never changes cannot go quiet forever. A set that
+    reappears after a clean pass is a change, so it alerts again."""
     database, _engine, _data_dir = isolated_db
     _seed_db(database)
     _entry_signal(
@@ -2211,7 +2212,8 @@ def test_budget_noise_alerts_once_per_account_not_every_pass(
     isolated_db, tmp_path, caplog
 ) -> None:
     """Budget-exhausted lots stay loudly reported in the report and the first
-    alert, but the unchanged set does not re-fire the ERROR alert every pass."""
+    alert; the unchanged set logs the marker-less INFO line rather than
+    re-firing the ERROR alert every pass, and re-pages on the bounded cadence."""
     database, _engine, _data_dir = isolated_db
     _seed_db(database)
     deployment = _deployment()
@@ -2717,12 +2719,31 @@ def test_unchanged_position_findings_never_page(isolated_db, tmp_path) -> None:
         assert len(backend.sent) == 1
         assert backend.sent[0]["alert"] == "broker_reconciliation_position_mismatch"
 
+        # Unchanged passes log a marker-less INFO: the sink's level floor drops
+        # it, so nothing new was delivered.
+        for _ in range(POSITION_FINDING_REPAGE_EVERY - 1):
+            _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
+        time.sleep(0.3)
+        assert backend.sent == [backend.sent[0]]
+
+        # A set nobody acts on still re-pages on a bounded cadence: one page
+        # and then silence would let the drift that motivated the pass vanish.
+        _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
+        deadline = time.monotonic() + 5.0
+        while len(backend.sent) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(backend.sent) == 2
+        assert backend.sent[1]["alert"] == "broker_reconciliation_position_mismatch"
+        assert backend.sent[1]["data"]["findings_changed"] is False
+        assert (
+            backend.sent[1]["data"]["unchanged_passes"]
+            == POSITION_FINDING_REPAGE_EVERY
+        )
+
+        # ... and only once per cadence, not on every following pass.
         _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
         time.sleep(0.3)
-
-        # The unchanged set logs at INFO with no marker: the sink's level floor
-        # drops it, so nothing new was delivered.
-        assert backend.sent == [backend.sent[0]]
+        assert len(backend.sent) == 2
     finally:
         alerts._reset_for_tests()
         sink.close()
