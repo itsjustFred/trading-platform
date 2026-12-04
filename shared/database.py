@@ -4725,6 +4725,96 @@ def list_live_deployment_unfilled_entry_order_refs(
     return refs
 
 
+def list_live_deployment_order_refs_by_symbol(
+    deployment_id: str,
+) -> tuple[dict[str, set[str]], set[str]]:
+    """Every cancel ref the deployment ever persisted, grouped by symbol (#422).
+
+    One query for the whole scoped STOPPED sweep: each persisted signal
+    contributes its id and its ``broker_order_id`` under its upper-cased
+    symbol, exactly the union the per-symbol entry/exit ref queries produced -
+    partially and fully filled entries are kept (only the broker's
+    working-order list decides what can still be cancelled, so a resting
+    remainder must still be named), and exit signals' refs are kept for the
+    same reason. ``broker_close`` rows that are not exit signals contribute
+    nothing: they are synthetic ledger records of closes that already
+    happened, so their ``broker_order_id`` names an already-filled closing
+    order, never a working one - and after an account repoint a stale
+    numeric id could otherwise collide with a sibling's live order.
+
+    Returns ``(refs_by_symbol, unattributed_refs)``: a row whose symbol is
+    blank cannot be grouped, so its refs come back separately. The caller
+    MUST surface them (e.g. as ``unknown`` in the cancel outcome) rather
+    than drop them - a ref that vanishes here is a still-working order the
+    stamp gate never sees.
+    """
+    normalized_deployment_id = str(deployment_id or "").strip()
+    if not normalized_deployment_id:
+        raise ValueError("A deployment id is required for the order refs")
+    init_db()
+    with get_session() as session:
+        signal_rows = session.exec(
+            select(
+                LiveSignalModel.id,
+                LiveSignalModel.symbol,
+                LiveSignalModel.broker_order_id,
+                LiveSignalModel.source,
+                LiveSignalModel.metadata_json,
+            ).where(LiveSignalModel.deployment_id == normalized_deployment_id)
+        ).all()
+    refs_by_symbol: dict[str, set[str]] = {}
+    unattributed_refs: set[str] = set()
+    for signal_id, symbol, broker_order_id, source, metadata in signal_rows:
+        normalized_symbol = str(symbol or "").strip().upper()
+        metadata_dict = metadata if isinstance(metadata, dict) else {}
+        if not is_exit_only_signal_metadata(
+            metadata_dict
+        ) and str(source or "") == BROKER_CLOSE_SIGNAL_SOURCE:
+            continue
+        refs = {str(signal_id)}
+        if broker_order_id:
+            refs.add(str(broker_order_id))
+        if not normalized_symbol:
+            unattributed_refs.update(refs)
+            continue
+        refs_by_symbol.setdefault(normalized_symbol, set()).update(refs)
+    return refs_by_symbol, unattributed_refs
+
+
+def list_live_deployment_entry_signal_ids(deployment_id: str) -> set[str]:
+    """Every entry signal id the deployment ever persisted (#422).
+
+    The set a hedged position's opening orders can resolve into: exits
+    (``exit_only`` metadata) and broker-side closes are excluded with the
+    same predicate :func:`list_live_deployment_unfilled_entry_order_refs`
+    uses. Filled-and-closed entries are included on purpose - a position the
+    ledger thinks is flat can still be open at the broker, and its opener is
+    still this deployment's.
+    """
+    normalized_deployment_id = str(deployment_id or "").strip()
+    if not normalized_deployment_id:
+        raise ValueError("A deployment id is required for the entry signal ids")
+    init_db()
+    with get_session() as session:
+        signal_rows = session.exec(
+            select(
+                LiveSignalModel.id,
+                LiveSignalModel.source,
+                LiveSignalModel.metadata_json,
+            ).where(LiveSignalModel.deployment_id == normalized_deployment_id)
+        ).all()
+    ids: set[str] = set()
+    for signal_id, source, metadata in signal_rows:
+        metadata_dict = metadata if isinstance(metadata, dict) else {}
+        if (
+            is_exit_only_signal_metadata(metadata_dict)
+            or str(source or "") == BROKER_CLOSE_SIGNAL_SOURCE
+        ):
+            continue
+        ids.add(str(signal_id))
+    return ids
+
+
 def list_live_deployment_open_entry_counts_by_symbol(
     deployment_id: str,
     working_order_ids: Collection[str] | None = None,
@@ -5785,6 +5875,9 @@ def is_exit_only_signal_metadata(metadata: Mapping[str, Any]) -> bool:
     this same test or the two sides can disagree about which side of the
     ledger a fill lands on.
     """
+    # Lazy: keeps shared/ free of an import-time dependency on live_runner.
+    from live_runner.base_adapter import EXIT_ONLY_RISK_SIZING_MODE
+
     exit_only = metadata.get("exit_only")
     if isinstance(exit_only, str):
         # JSON metadata can carry "false" as a string, which bool() would
@@ -5792,7 +5885,11 @@ def is_exit_only_signal_metadata(metadata: Mapping[str, Any]) -> bool:
         # rest of the codebase accepts for boolean config.
         exit_only = exit_only.strip().lower() in {"1", "true", "yes", "y", "on"}
     return bool(exit_only) or (
-        str(metadata.get("risk_sizing_mode") or "").strip().lower() == "exit_only"
+        # EXIT_ONLY_RISK_SIZING_MODE is the single source of this literal:
+        # every caller shares this predicate, so the constant's value is the
+        # contract - renaming it is a deliberate, repo-wide change.
+        str(metadata.get("risk_sizing_mode") or "").strip().lower()
+        == EXIT_ONLY_RISK_SIZING_MODE
     )
 
 

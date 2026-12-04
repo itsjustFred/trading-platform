@@ -56,6 +56,14 @@ _RUNTIME: DaemonRuntime | None = None
 # Guards the check-then-set in ``ensure_runtime``.
 _RUNTIME_LOCK = threading.Lock()
 
+#: Market-closure slack - weekends and holiday closures on session-based
+#: feeds - added to a per-observation gap bound (#551): one week is enough
+#: that a persistent condition observed on consecutive bars is never reset.
+#: Callers pass a per-observation bound of one signal-timeframe bar plus
+#: this margin; the instance bound is the fallback that keeps the grace
+#: bounded even if a call site omits the override.
+LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS = 7 * 24 * 60 * 60
+
 
 class DaemonRuntime:
     """One daemon process's mutable state.
@@ -75,6 +83,22 @@ class DaemonRuntime:
 
     def __init__(self, *, shutdown: ShutdownCoordinator | None = None) -> None:
         self.pending_cancel_passes: dict[str, int] = {}
+        # (deployment_id, account_id) pairs that already emitted the
+        # shared-account STOPPED refusal this episode (#422): the refusal
+        # repeats every tick while the account stays unproven, so the ERROR
+        # logs once per deployment per account per STOPPED episode instead of
+        # every tick - repointing the deployment at a second unproven account
+        # still earns that account its own first alert.
+        self.shared_account_stop_refusals: set[tuple[str, str]] = set()
+        # (deployment_id, kind) -> passes the scoped shared-account STOPPED
+        # sweep stayed blocked on ``kind`` (cancel incomplete, positions
+        # unresolved, ...), cumulative within the STOPPED episode - a clean
+        # pass never resets it. The sweep retries every tick for as long
+        # as the deployment is unstamped - possibly forever - so the per-pass
+        # ERRORs escalate instead of repeating: WARNING while the count is
+        # below the threshold, then exactly one ERROR per episode per kind.
+        self.scoped_stop_blocked_passes: dict[tuple[str, str], int] = {}
+        self.scoped_stop_blocked_alerted: set[tuple[str, str]] = set()
         self.ctrader_auth_blocked_accounts: set[str] = set()
         self.ctrader_auth_blocked_reasons: dict[str, str] = {}
         self.ctrader_account_credential_signatures: dict[str, str] = {}
@@ -91,12 +115,19 @@ class DaemonRuntime:
         # Grace before the daemon writes a durable ``lot_position_unresolved``
         # flag (#422): in-memory, per process, reset with the runtime. Keys
         # are ``(account_id, SYMBOL, deployment_id, target_signal_id)``.
-        # The daemon observes a refused exit once per bar - far more than
-        # ``min_seconds`` apart on any timeframe above M1 - so there is no
-        # gap reset: the 2nd refused bar at least 60 s after the first flags.
+        # The daemon observes a refused exit once per bar of the
+        # deployment's signal timeframe, so the gap bound is passed per
+        # observation from ``_lot_unresolved_gap_bound_seconds`` (#551):
+        # per-bar spacing never resets the episode, but a refusal gone
+        # stale by far more than a bar does - the 2nd refused bar at least
+        # 60 s after the first flags. The instance bound is the market
+        # margin alone, the fallback for any call site that omits the
+        # override.
         self.unresolved_flag_grace: UnresolvedFlagGrace[
             tuple[str, str, str, str]
-        ] = UnresolvedFlagGrace()
+        ] = UnresolvedFlagGrace(
+            max_gap_seconds=LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS
+        )
 
     # -- cTrader auth block ----------------------------------------------------
 
@@ -144,6 +175,64 @@ class DaemonRuntime:
         for deployment_id in list(self.pending_cancel_passes):
             if deployment_id not in deployment_ids:
                 del self.pending_cancel_passes[deployment_id]
+
+    def drop_shared_account_stop_refusals_except(
+        self, deployment_ids: set[str]
+    ) -> None:
+        """Forget refusal alerts for deployments that are no longer STOPPED.
+
+        Same episode rule as :meth:`drop_pending_cancel_passes_except`: a
+        deployment that left STOPPED (or was deleted) must get a fresh ERROR
+        if it is stopped again on the same unproven account.
+        """
+        for key in list(self.shared_account_stop_refusals):
+            if key[0] not in deployment_ids:
+                self.shared_account_stop_refusals.discard(key)
+
+    # -- scoped shared-account STOPPED escalation -------------------------------
+
+    def record_scoped_stop_blocked_pass(
+        self, deployment_id: str, kind: str
+    ) -> int:
+        """Count one more pass the scoped sweep stayed blocked on ``kind``."""
+        key = (str(deployment_id), str(kind))
+        passes = self.scoped_stop_blocked_passes.get(key, 0) + 1
+        self.scoped_stop_blocked_passes[key] = passes
+        return passes
+
+    def scoped_stop_blocked_escalation_due(
+        self, deployment_id: str, kind: str, threshold: int
+    ) -> bool:
+        """Whether this pass earns the episode's one ERROR for ``kind``.
+
+        True exactly once per ``(deployment_id, kind)`` per STOPPED episode:
+        the first pass whose count reaches ``threshold``. Callers log WARNING
+        on every pass and ERROR only when this returns True, so a blocker
+        that persists for days cannot flood the ERROR channel.
+        """
+        key = (str(deployment_id), str(kind))
+        if key in self.scoped_stop_blocked_alerted:
+            return False
+        if self.scoped_stop_blocked_passes.get(key, 0) < threshold:
+            return False
+        self.scoped_stop_blocked_alerted.add(key)
+        return True
+
+    def drop_scoped_stop_blocked_except(
+        self, deployment_ids: set[str]
+    ) -> None:
+        """Forget scoped-stop escalation state for deployments no longer STOPPED.
+
+        Same episode rule as :meth:`drop_pending_cancel_passes_except`: a
+        deployment that left STOPPED (or was deleted) starts its next
+        STOPPED episode with fresh WARNING->ERROR escalation.
+        """
+        for key in list(self.scoped_stop_blocked_passes):
+            if key[0] not in deployment_ids:
+                del self.scoped_stop_blocked_passes[key]
+        for key in list(self.scoped_stop_blocked_alerted):
+            if key[0] not in deployment_ids:
+                self.scoped_stop_blocked_alerted.discard(key)
 
     # -- exit locks -------------------------------------------------------------
 
