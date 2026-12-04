@@ -121,7 +121,11 @@ def run_strategy_grid(
                 )
                 if spec is not None:
                     job_result = run_cell_job(spec)
-                    stats = job_result.stats
+                    # ``engine_stats`` mirrors ``result.stats`` on the
+                    # legacy path below — the canonical merge must not add
+                    # metrics to routed cells that inexpressible cells
+                    # (and every pre-#556 cell) never reported.
+                    stats = job_result.engine_stats
                 else:
                     # Shared request->config builder (#556);
                     # ``signal_exit_fill`` stays unset so the builder

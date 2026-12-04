@@ -284,9 +284,16 @@ def test_job_cell_matches_legacy_engine_run(store, tmp_path):
     ):
         assert key in job_stats
 
+    # The stats dict the grid/matrix cell runners consume must be the
+    # engine's own stats verbatim — same keys, same values, no canonical
+    # extras leaking into cell payloads (full-dict equality, not a subset).
+    assert job_result.engine_stats == legacy.stats
+
 
 def test_cell_from_job_result_matches_grid_tester_payload(store):
-    """``_cell_from_stats`` on job stats yields the grid cell payload."""
+    """``_cell_from_stats`` on the job's ENGINE stats yields the same cell
+    payload the legacy direct engine path produced — canonical metrics
+    stay out of grid cells in this PR."""
     from runner.grid_tester import _cell_from_stats
 
     data_root, _sha = store
@@ -294,13 +301,15 @@ def test_cell_from_job_result_matches_grid_tester_payload(store):
     assert spec is not None
     job_result = run_cell_job(spec, data_dir=data_root)
     cell = _cell_from_stats(
-        job_result.stats,
+        job_result.engine_stats,
         has_trades=job_result.trade_count > 0,
         trade_count=job_result.trade_count,
     )
     assert cell["status"] == "success"
     assert cell["total_trades"] == job_result.trade_count
-    assert cell["sharpe_ratio"] == job_result.stats["sharpe_ratio"]
+    # The legacy cell never saw canonical metrics; the routed cell must not
+    # gain them either (follow-up issue covers surfacing them deliberately).
+    assert "sharpe_ratio" not in cell
 
 
 # ─── run_strategy_grid routing ────────────────────────────────────────────────

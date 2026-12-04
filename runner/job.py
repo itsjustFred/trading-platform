@@ -584,6 +584,11 @@ class JobResult:
     result_path: Path
     spec_path: Path
     stats: dict[str, Any]
+    #: The engine's own ``result.stats`` captured BEFORE the canonical
+    #: merge — exactly what a direct ``engine.run`` caller would have
+    #: seen. Grid/matrix cell runners consume this so a routed cell
+    #: reports the same stats dict the legacy path produced.
+    engine_stats: dict[str, Any]
     trade_count: int
 
 
@@ -934,6 +939,7 @@ def run_job(
         raise JobSpecError("; ".join(errors))
 
     result = engine.run(config, str(strategy_path))
+    engine_stats = dict(result.stats or {})
     _annotate_result(
         result, job, config, data_root, engine.name, strategy_path,
         Path(strategies_dir),
@@ -972,6 +978,7 @@ def run_job(
         result_path=result_path,
         spec_path=spec_path,
         stats=dict(result.stats),
+        engine_stats=engine_stats,
         trade_count=len(result.trades),
     )
 

@@ -72,8 +72,12 @@ def _run_grid_cell(
         )
         if spec is not None:
             job_result = run_cell_job(spec)
+            # ``engine_stats`` is the engine's own stats dict — identical to
+            # what the legacy ``engine.run`` path below returns. The job
+            # path's canonical merge must not leak extra metrics into cell
+            # payloads (surfacing them deliberately is follow-up work).
             return _cell_from_stats(
-                job_result.stats,
+                job_result.engine_stats,
                 has_trades=job_result.trade_count > 0,
                 trade_count=job_result.trade_count,
             )

@@ -252,7 +252,10 @@ def run_cell_job(
 ) -> JobResult:
     """Run one cell spec through :func:`run_job` into a scratch directory.
 
-    Callers consume ``JobResult.stats``/``trade_count`` ONLY: the
+    Callers consume ``JobResult.engine_stats``/``trade_count`` for cell
+    payloads (``engine_stats`` is the engine's own stats dict, identical to
+    what the legacy direct ``engine.run`` path returns) and
+    ``JobResult.stats`` only where canonical metrics are wanted. The
     ``JobResult`` artifact paths (``result_path``, ``stats_path``,
     ``trades_path``) point into the temporary directory, which is deleted
     before this function returns. Callers that need the persisted
