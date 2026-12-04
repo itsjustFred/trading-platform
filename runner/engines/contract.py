@@ -545,6 +545,8 @@ BROKER_VOLUME_REFUSALS_KEY = "broker_volume_refusals"
 #: is non-positive; ``NativeAdapter`` publishes the count on
 #: ``result.stats`` for multi-symbol ruled runs so a truncated run is
 #: visible in ``stats.json``, not only in ``meta.data["shared_equity"]``.
+#: Single-symbol ruled runs do NOT publish it (the replay only runs for
+#: ``len(symbols) > 1``) — consumers must ``.get()`` it.
 BROKER_VOLUME_DROPPED_KEY = "broker_volume_dropped"
 
 

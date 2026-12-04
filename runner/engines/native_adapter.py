@@ -209,11 +209,19 @@ class NativeAdapter(EngineAdapter):
         # #431: broker_volume refusals, summed across symbols like the
         # pending-entry counters so multi-symbol runs report the total.
         broker_volume_refusals = 0
-        # The engine publishes the counter only under a configured rule —
-        # remember the rule here so a symbol whose result lacks the key
-        # fails loudly below instead of silently summing as zero refusals.
-        broker_volume_rule = getattr(
-            getattr(config, "rules", None), "broker_volume", None
+        # The engine publishes a rule's counter/provenance only under a
+        # configured rule — remember which rules are configured so a
+        # symbol whose result lacks them fails loudly below instead of
+        # silently reporting a ruled run as rule-clean.
+        rules_config = getattr(config, "rules", None)
+        configured_rule_names = (
+            {
+                name
+                for name in type(rules_config).model_fields
+                if getattr(rules_config, name) is not None
+            }
+            if rules_config is not None
+            else set()
         )
         # #431/S-6: each engine publishes its resolved rule grids under
         # ``meta.data["rules"][<rule>][symbol]``; merge them here so the
@@ -301,7 +309,19 @@ class NativeAdapter(EngineAdapter):
             }
 
             symbol_stats = symbol_result.stats or {}
-            if broker_volume_rule is not None and (
+            symbol_meta = getattr(symbol_result, "meta", None)
+            symbol_rules = (
+                (getattr(symbol_meta, "data", None) or {}).get("rules") or {}
+            )
+            missing_rules = configured_rule_names - set(symbol_rules)
+            if missing_rules:
+                raise RuntimeError(
+                    f"rules {sorted(missing_rules)} are configured but "
+                    f"{symbol}'s engine result did not publish them under "
+                    'meta.data["rules"] — refusing to report a ruled run '
+                    "as rule-clean"
+                )
+            if "broker_volume" in configured_rule_names and (
                 contract.BROKER_VOLUME_REFUSALS_KEY not in symbol_stats
             ):
                 raise RuntimeError(
@@ -354,15 +374,13 @@ class NativeAdapter(EngineAdapter):
             raw_refusals = symbol_stats.get(
                 contract.BROKER_VOLUME_REFUSALS_KEY, 0
             )
-            try:
-                broker_volume_refusals += int(raw_refusals or 0)
-            except (TypeError, ValueError, OverflowError):
-                logger.warning(
-                    "broker_volume_refusals: dropping non-numeric stat "
-                    "%r for %s",
-                    raw_refusals,
-                    symbol,
+            if not isinstance(raw_refusals, int):
+                raise RuntimeError(
+                    f"{symbol}'s {contract.BROKER_VOLUME_REFUSALS_KEY} "
+                    f"stat is {raw_refusals!r}, not an int — refusing to "
+                    "sum a corrupted refusal count as zero"
                 )
+            broker_volume_refusals += raw_refusals
 
             all_trades.extend(symbol_result.trades)
             # Normalize exactly as the vectorbt adapter does. The native engine
@@ -485,7 +503,7 @@ class NativeAdapter(EngineAdapter):
         # Published only when the rule is configured — same condition the
         # per-symbol engines use — so rule-free runs keep byte-identical
         # stats (golden fixtures pin that).
-        if broker_volume_rule is not None:
+        if "broker_volume" in configured_rule_names:
             result.stats[contract.BROKER_VOLUME_REFUSALS_KEY] = (
                 broker_volume_refusals
             )

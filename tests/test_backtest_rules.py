@@ -714,8 +714,8 @@ def test_units_bridge_run_needs_no_pct_grid_conversion():
             }
         },
     )
-    assert engine._broker_volume_units is engine._broker_volume
-    assert engine._broker_volume_units.min_volume == pytest.approx(100.0)
+    assert engine._broker_volume_pct_grid is engine._broker_volume
+    assert engine._broker_volume_pct_grid.min_volume == pytest.approx(100.0)
 
 
 def test_pct_path_applies_the_grid_in_base_units_on_lot_runs():
@@ -731,7 +731,7 @@ def test_pct_path_applies_the_grid_in_base_units_on_lot_runs():
         },
         rules={"broker_volume": {"mode": "refuse"}},
     )
-    units = engine._broker_volume_units
+    units = engine._broker_volume_pct_grid
     assert units is not engine._broker_volume
     assert units.min_volume == pytest.approx(1000.0)
     assert units.volume_step == pytest.approx(1000.0)
@@ -1393,12 +1393,8 @@ def test_spec_table_suppression_logs_the_reason(caplog):
     assert "EURUSD" in caplog.text
 
 
-def test_adapter_requires_the_refusals_key_when_rule_configured(
-    tmp_path, monkeypatch
-):
-    # Pre-mortem: a publish-guard regression that drops
-    # BROKER_VOLUME_REFUSALS_KEY must not read as zero refusals — the
-    # adapter raises instead of summing a missing key as 0.
+def _run_stub_adapter(tmp_path, monkeypatch, *, stats, meta_data):
+    """``NativeAdapter.run`` against a stub engine returning fixed output."""
     from types import SimpleNamespace
 
     import runner.engines.native_adapter as native_adapter
@@ -1414,15 +1410,12 @@ def test_adapter_requires_the_refusals_key_when_rule_configured(
 
     class _StubEngine:
         def __init__(self, *args, **kwargs):
-            self.slippage_model = SimpleNamespace(
-                describe=lambda: {}
-            )
+            self.slippage_model = SimpleNamespace(describe=lambda: {})
 
         def run(self, data, strategy_fn):
-            # Deliberately no BROKER_VOLUME_REFUSALS_KEY in stats.
             return SimpleNamespace(
-                stats={},
-                meta=SimpleNamespace(data={}),
+                stats=stats,
+                meta=SimpleNamespace(data=meta_data),
                 trades=[],
                 drawings=[],
             )
@@ -1447,8 +1440,47 @@ def test_adapter_requires_the_refusals_key_when_rule_configured(
         },
         data_dir=str(tmp_path),
     )
+    return native_adapter.NativeAdapter().run(config, str(strategy_path))
+
+
+def test_adapter_requires_the_refusals_key_when_rule_configured(
+    tmp_path, monkeypatch
+):
+    # Pre-mortem: a publish-guard regression that drops
+    # BROKER_VOLUME_REFUSALS_KEY must not read as zero refusals — the
+    # adapter raises instead of summing a missing key as 0.
     with pytest.raises(RuntimeError, match="broker_volume_refusals"):
-        native_adapter.NativeAdapter().run(config, str(strategy_path))
+        _run_stub_adapter(
+            tmp_path,
+            monkeypatch,
+            stats={},
+            meta_data={"rules": {"broker_volume": {"AAA": {}}}},
+        )
+
+
+def test_adapter_requires_published_rule_provenance(tmp_path, monkeypatch):
+    # Pre-mortem: a configured rule the engine never resolved/published
+    # must fail loudly — an absent ``meta.data["rules"]`` entry would
+    # otherwise read as a rule-clean run.
+    with pytest.raises(RuntimeError, match="did not publish"):
+        _run_stub_adapter(
+            tmp_path,
+            monkeypatch,
+            stats={BROKER_VOLUME_REFUSALS_KEY: 0},
+            meta_data={},
+        )
+
+
+def test_adapter_refuses_a_non_integer_refusals_stat(tmp_path, monkeypatch):
+    # Code-review: a corrupted (non-int) refusal counter must not be
+    # warned-and-zeroed — result integrity is fail-closed.
+    with pytest.raises(RuntimeError, match="not an int"):
+        _run_stub_adapter(
+            tmp_path,
+            monkeypatch,
+            stats={BROKER_VOLUME_REFUSALS_KEY: "many"},
+            meta_data={"rules": {"broker_volume": {"AAA": {}}}},
+        )
 
 
 def test_replay_fine_volume_step_survives_the_quantity_rounding():
@@ -1479,3 +1511,29 @@ def test_replay_fine_volume_step_survives_the_quantity_rounding():
     steps = quantity / 0.00003
     assert steps == pytest.approx(round(steps))
     assert summary["broker_volume_dropped"] == 0
+
+
+def test_refuse_mode_trades_a_size_exactly_on_the_minimum():
+    # Live parity is ``volume < min`` — a size landing exactly on the
+    # broker minimum trades; only a strictly-below size is refused.
+    # (Mutation gap: ``<=`` would refuse the boundary size.)
+    engine = _engine(
+        {
+            "fixed_risk_amount": 5_000.0,
+            "tick_size": 0.00001,
+            "tick_value": 1.0,
+            "cap_fixed_risk_by_leverage": False,
+        },
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 0.01,
+                "volume_step": 0.01,
+            }
+        },
+    )
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=95.0, direction="LONG"
+    )
+    assert quantity == pytest.approx(0.01)
+    assert engine._broker_volume_refusals == 0

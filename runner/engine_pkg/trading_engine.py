@@ -433,14 +433,14 @@ class TradeEngine:
         # behaviour. ``_broker_volume_refusals`` counts entries the rule
         # refused (mode ``"refuse"``) and is published on
         # ``result.stats["broker_volume_refusals"]``.
-        self._broker_volume_units: BrokerVolumeGrid | None = None
+        self._broker_volume_pct_grid: BrokerVolumeGrid | None = None
         self._broker_volume = self._resolve_broker_volume_rule()
         self._broker_volume_refusals = 0
         # The grid the most recent ``_calculate_position_size`` applied, in
         # that call's quantity unit (``_broker_volume`` on the fixed-risk
-        # branch, ``_broker_volume_units`` on the pct path, ``None`` when no
+        # branch, ``_broker_volume_pct_grid`` on the pct path, ``None`` when no
         # rule bound or the size was refused/rejected). Order creators copy
-        # it onto ``order._applied_volume_grid`` so the fill-time quantity —
+        # it onto ``order.applied_volume_grid`` so the fill-time quantity —
         # not a later sizing call — decides the stamped grid.
         self._last_volume_grid: BrokerVolumeGrid | None = None
 
@@ -946,12 +946,12 @@ class TradeEngine:
         # closed for it exactly like the pct path and the undeclared
         # default pair.
         pip_value = _declared_contract_value(params)
-        spec_lots_only = False
+        spec_suppressed = False
         if spec is not None and not (
             pip_value is not None
             and math.isclose(pip_value, spec.units_per_lot, rel_tol=1e-9)
         ):
-            logger.info(
+            logger.warning(
                 "rules.broker_volume: MT5 spec table suppressed for %s "
                 "— declared contract value %s does not match the spec's "
                 "units_per_lot %s, so the run is not lot-denominated; "
@@ -962,7 +962,7 @@ class TradeEngine:
                 spec.units_per_lot,
             )
             spec = None
-            spec_lots_only = True
+            spec_suppressed = True
         sources: list[str] = []
         field_sources: dict[str, str] = {}
         min_volume, volume_step = self._broker_volume_fields(
@@ -972,7 +972,7 @@ class TradeEngine:
             rule,
             min_volume,
             volume_step,
-            spec_lots_only=spec_lots_only,
+            spec_suppressed=spec_suppressed,
             params=params,
         )
         # Provenance is part of the contract: two ruled runs must be
@@ -1007,7 +1007,7 @@ class TradeEngine:
             and pip_value > 0
             else 1.0
         )
-        self._broker_volume_units = (
+        self._broker_volume_pct_grid = (
             BrokerVolumeGrid(
                 mode=grid.mode,
                 min_volume=grid.min_volume * conv,
@@ -1105,7 +1105,7 @@ class TradeEngine:
         min_volume: float,
         volume_step: float,
         *,
-        spec_lots_only: bool,
+        spec_suppressed: bool,
         params: dict[str, Any],
     ) -> None:
         """Fail-closed checks on a resolved ``broker_volume`` grid (#431)."""
@@ -1114,7 +1114,7 @@ class TradeEngine:
                 "set min_volume/volume_step on the rule or the strategy's "
                 "min_lot/lot_step parameters"
             )
-            if spec_lots_only:
+            if spec_suppressed:
                 hint += (
                     " — the MT5 spec table only applies to lot-denominated "
                     "sizing (fixed_risk_amount with declared "
@@ -1256,7 +1256,7 @@ class TradeEngine:
         # by ``pip_value`` at resolution); the fixed-risk branch applies
         # the grid in its own sizing unit.
         volume_rule = None if pending_estimate else self._broker_volume
-        pct_rule = None if pending_estimate else self._broker_volume_units
+        pct_rule = None if pending_estimate else self._broker_volume_pct_grid
         self._last_volume_grid = None
 
         if risk_amount > 0 and stop_loss_price is not None:
@@ -2123,7 +2123,7 @@ class TradeEngine:
         order._sizing_stop_loss = exposure_stop
         order._sizing_only_stop = stop_loss is None and sizing_only_stop is not None
         order._atr_sizing_distance = atr_distance
-        order._applied_volume_grid = self._last_volume_grid
+        order.applied_volume_grid = self._last_volume_grid
         # A-M4 (D5): fixed-amount sizing is absolute-$ (not equity
         # proportional) only while the declared amount fits the exposure
         # budget unclamped — a clamp-bound quantity is a function of the
@@ -2200,7 +2200,7 @@ class TradeEngine:
         # publishing an off-grid size. Recorded on the order at each
         # sizing call — the last one wins, matching the quantity that
         # actually reached the fill.
-        applied_volume_grid = getattr(order, "_applied_volume_grid", None)
+        applied_volume_grid = order.applied_volume_grid
         if applied_volume_grid is not None:
             position_meta["broker_volume"] = {
                 "mode": applied_volume_grid.mode,
@@ -2743,7 +2743,7 @@ class TradeEngine:
                         stop_distance=order.stop_distance,
                         exclude_order=order,
                     )
-                    order._applied_volume_grid = self._last_volume_grid
+                    order.applied_volume_grid = self._last_volume_grid
                     # F21 (D2): the quantity was just recomputed from the
                     # fill-time ledger, so that is now the basis to record.
                     order._sizing_equity = float(self._sizing_equity)
@@ -2818,7 +2818,7 @@ class TradeEngine:
                             stop_distance=order.stop_distance,
                             exclude_order=order,
                         )
-                        order._applied_volume_grid = self._last_volume_grid
+                        order.applied_volume_grid = self._last_volume_grid
                         # F21 (D2): same as the LIMIT/STOP re-size above — the
                         # surviving quantity is the fill-time one, so the
                         # fill-time basis is the one to record.
@@ -2872,7 +2872,7 @@ class TradeEngine:
                             stop_distance=order.stop_distance,
                             exclude_order=order,
                         )
-                        order._applied_volume_grid = self._last_volume_grid
+                        order.applied_volume_grid = self._last_volume_grid
                         # F21 (D2): same as the re-size paths above — the
                         # surviving quantity is the fill-time one, so the
                         # fill-time basis is the one to record.
@@ -4106,13 +4106,13 @@ class TradeEngine:
                 "volume_step": self._broker_volume.volume_step,
                 "sources": dict(self._broker_volume.sources),
             }
-            if self._broker_volume_units is not self._broker_volume:
+            if self._broker_volume_pct_grid is not self._broker_volume:
                 # Lot-denominated run: the pct-sizing path applies the
                 # pip_value-converted copy of the same grid — publish it
                 # so the result states both units' grids.
-                entry["pct_min_volume"] = self._broker_volume_units.min_volume
+                entry["pct_min_volume"] = self._broker_volume_pct_grid.min_volume
                 entry["pct_volume_step"] = (
-                    self._broker_volume_units.volume_step
+                    self._broker_volume_pct_grid.volume_step
                 )
             result.meta.data["rules"] = {
                 "broker_volume": {self.symbol: entry}
