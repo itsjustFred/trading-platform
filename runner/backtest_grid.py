@@ -634,7 +634,10 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
                 # between this cell's pin and run_job's re-verify. The
                 # legacy path never pins, so fall through to it rather
                 # than fail a cell that would have run fine pre-#556.
-                logger.info(
+                # WARNING, not INFO: the cell record and artifact cannot
+                # distinguish a pinned from an unpinned run afterwards, so
+                # a degraded (persistently mismatching) pin must be loud.
+                logger.warning(
                     "Grid cell %s/%s fell back to the legacy path: %s",
                     symbol, timeframe, exc,
                 )

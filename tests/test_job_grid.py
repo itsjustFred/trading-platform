@@ -716,8 +716,11 @@ def test_grid_cell_falls_back_to_legacy_on_manifest_mismatch(
 
     assert engine.calls == 1
     assert cell["status"] == "no_trades"
+    # WARNING, not INFO: the cell record cannot tell a pinned artifact
+    # from an unpinned one, so a degraded pin must be loud.
     assert any(
         "fell back to the legacy path" in record.getMessage()
+        and record.levelno == logging.WARNING
         for record in caplog.records
     )
 
@@ -772,6 +775,7 @@ def test_matrix_cell_falls_back_to_legacy_on_manifest_mismatch(
     assert cell["total_trades"] == 0.0
     assert any(
         "fell back to the legacy path" in record.getMessage()
+        and record.levelno == logging.WARNING
         for record in caplog.records
     )
 
@@ -988,6 +992,46 @@ def test_backtest_grid_cell_attaches_daily_equity_exactly_once(
     legacy = _run_cell(tmp_path / "legacy")
     assert legacy["status"] == "ok", legacy.get("error")
     assert calls == 1
+
+
+def test_venue_context_keys_cover_every_execution_context_read():
+    """``VENUE_CONTEXT_KEYS`` must name every ``execution_context`` key
+    ``_result_venue_context``/``book_asset_class`` reads that steers
+    venue resolution — a new venue input added to stats.py without the
+    same edit here would leave routed artifacts annualising under a
+    convention legacy cells never saw. ``symbols`` is the deliberate
+    exception: it identifies the book, not the venue, and legacy
+    artifacts resolve it identically."""
+    import re
+
+    import runner.stats as stats_module
+
+    source = Path(stats_module.__file__).read_text()
+    read_keys = set(
+        re.findall(r'execution_context\.get\("(\w+)"\)', source)
+    )
+    assert read_keys == set(stats_module.VENUE_CONTEXT_KEYS) | {"symbols"}
+    # And the strip set must not name keys stats.py never reads.
+    assert stats_module.VENUE_CONTEXT_KEYS <= read_keys
+
+
+def test_no_runner_reads_canonical_stats_off_a_job_result():
+    """Cell payloads report ``cell_stats(job_result)`` — the engine's own
+    stats — never ``JobResult.stats`` (the canonical venue-annualised
+    merge). A future cell runner reading ``.stats`` off a ``JobResult``
+    would silently mix conventions within one grid."""
+    import re
+
+    import runner.backtest_grid as grid_module
+    import runner.backtest_matrix as matrix_module
+    import runner.grid_tester as tester_module
+
+    for module in (grid_module, tester_module, matrix_module):
+        source = Path(module.__file__).read_text()
+        assert not re.search(r"job_result\.stats\b", source), module.__name__
+        assert not re.search(r"run_cell_job\([^)]*\)\.stats\b", source), (
+            module.__name__
+        )
 
 
 def test_no_engine_source_writes_equity_frequency_marker():

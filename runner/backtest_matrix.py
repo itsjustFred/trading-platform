@@ -128,9 +128,10 @@ def run_strategy_grid(
                         # A concurrent data refresh rewrote the manifest
                         # between the spec pin and run_job's re-verify —
                         # same fallback as ``backtest_grid``: the unpinned
-                        # legacy path below. Log it: the cell record cannot
-                        # distinguish pinned from unpinned.
-                        logger.info(
+                        # legacy path below. Log it at WARNING: the cell
+                        # record cannot distinguish pinned from unpinned,
+                        # so a degraded pin must be loud.
+                        logger.warning(
                             "Matrix cell %s/%s fell back to the legacy path: %s",
                             symbol, timeframe, exc,
                         )

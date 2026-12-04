@@ -81,9 +81,10 @@ def _run_grid_cell(
             except ManifestMismatchError as exc:
                 # A concurrent data refresh rewrote the manifest between
                 # the spec pin and run_job's re-verify — same fallback as
-                # ``backtest_grid``: the unpinned legacy path below. Log it:
-                # the cell record cannot distinguish pinned from unpinned.
-                logger.info(
+                # ``backtest_grid``: the unpinned legacy path below. Log it
+                # at WARNING: the cell record cannot distinguish pinned
+                # from unpinned, so a degraded pin must be loud.
+                logger.warning(
                     "Grid cell %s/%s fell back to the legacy path: %s",
                     symbol, timeframe, exc,
                 )
