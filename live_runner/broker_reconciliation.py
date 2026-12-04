@@ -575,6 +575,17 @@ def _position_qty_tolerance_for(
     )
 
 
+def _net_drift(findings: list[ReconciliationFinding]) -> bool:
+    """Whether this pass found NET-per-symbol drift - the streak's only input.
+
+    Per-position findings (#422 step 5) are report-only and deliberately absent
+    here; folding them in is the PR's advertised one-line policy change and a
+    deliberate, reviewable edit of THIS function (after the budget and
+    unreadable classes are filtered out), never an ``or`` at the call site.
+    """
+    return bool(findings)
+
+
 def _parse_positions(rows: Iterable[Mapping[str, Any]]) -> tuple[dict[str, float], str | None]:
     """Net signed qty per symbol, or an unreadable reason."""
     net: dict[str, float] = {}
@@ -1322,6 +1333,19 @@ class BrokerReconciliationManager:
 
         findings: list[ReconciliationFinding] = []
         claims: dict[int, list[dict[str, Any]]] = {}
+        if unparseable_attribution_rows:
+            findings.append(
+                _finding(
+                    "position_attribution_unreadable",
+                    account_id=account_id,
+                    error=(
+                        f"{unparseable_attribution_rows} recorded attribution "
+                        "row(s) could not be parsed and were dropped; their "
+                        "lots take the resolver path"
+                    ),
+                )
+            )
+
         findings.extend(
             _finding(
                 "position_attribution_unreadable",
@@ -1433,6 +1457,11 @@ class BrokerReconciliationManager:
                     )
                     continue
                 resolver_lookups += 1
+                # The resolver answers from the adapter's symbol/volume book
+                # maps, which THIS pass's own ``get_positions`` read just wrote
+                # and which the live path may rewrite concurrently. An answer
+                # naming a position that left this pass's own snapshot is a
+                # missing position, never a match on the newer book.
                 try:
                     resolved = await _shielded_read(
                         adapter.resolve_exit_position_target(symbol, signal_id),
@@ -1509,6 +1538,11 @@ class BrokerReconciliationManager:
                     )
                 )
                 continue
+            # Same-symbol swap limit: two lots of one deployment whose recorded
+            # ids name each other's positions produce identical symbol and equal
+            # qty, so neither this claim nor the tolerance comparison fires -
+            # the cost rule's documented blind spot (runbook); only the opener
+            # resolver's exclusivity check could prove one.
             claims.setdefault(position_id, []).append(
                 {
                     "deployment_id": deployment_id,
@@ -1762,7 +1796,7 @@ class BrokerReconciliationManager:
         # book with a release branch that can never be reached. Position
         # findings are report-only on purpose (#422 step 5): they never enter
         # ``net_drift``.
-        net_drift = bool(findings)
+        net_drift = _net_drift(findings)
         streak = self._streaks.get(account_id, 0) + 1 if net_drift else 0
         self._streaks[account_id] = streak
 
@@ -1983,8 +2017,17 @@ class BrokerReconciliationManager:
             account_deployments = by_account[account_id]
             config = effective_reconciliation_config(account_deployments, account_id)
             if config is None:
+                # Every deployment on the account opted out of reconciliation:
+                # the streak and the served report go, and so does the alert
+                # memory, or re-enabling the setting later would compare the
+                # first drifted pass of the fresh configuration against a stale
+                # signature and log a marker-less INFO instead of paging.
                 self._streaks.pop(account_id, None)
                 self._reports.pop(account_id, None)
+                self._position_finding_signatures.pop(account_id, None)
+                for reads in (self._pending_reads, self._position_pending_reads):
+                    if all(task.done() for task in reads.get(account_id, ())):
+                        reads.pop(account_id, None)
                 continue
             report = await self.reconcile_account(
                 account_id=account_id,

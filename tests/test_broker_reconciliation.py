@@ -2272,6 +2272,53 @@ def test_budget_noise_alerts_once_per_account_not_every_pass(
 
 
 
+def test_disabling_reconciliation_forgets_the_alert_memory(
+    isolated_db, tmp_path, caplog
+) -> None:
+    """Every deployment on the account opting out clears the streak, the
+    report AND the alert memory: re-enabling the setting later must not
+    compare the first drifted pass of the fresh configuration against a stale
+    signature and log a marker-less INFO instead of paging."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=999
+    )
+
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    with caplog.at_level("WARNING"):
+        _reconcile(manager, [_deployment()], {ACCOUNT_ID: adapter})
+    assert ACCOUNT_ID in manager._position_finding_signatures
+
+    # Disable reconciliation for the account's only deployment.
+    disabled = _deployment(settings={"broker_reconciliation_enabled": "false"})
+    with caplog.at_level("WARNING"):
+        caplog.clear()
+        _reconcile(manager, [disabled], {ACCOUNT_ID: adapter})
+
+    assert ACCOUNT_ID not in manager._position_finding_signatures
+    assert ACCOUNT_ID not in manager._streaks
+    assert ACCOUNT_ID not in manager._reports
+
+    # Re-enabled: the same drift pages again instead of reading as unchanged.
+    caplog.clear()
+    _reconcile(manager, [_deployment()], {ACCOUNT_ID: adapter})
+    paged = [
+        record
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert")
+        == "broker_reconciliation_position_mismatch"
+    ]
+    assert paged
+    assert paged[-1].levelname == "ERROR"
+
+
 def test_position_mismatches_never_feed_the_streak_or_the_halt(
     isolated_db, tmp_path
 ) -> None:

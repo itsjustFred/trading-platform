@@ -813,10 +813,13 @@ reports, per deployment and position id:
   resolver could not answer (fail closed).
 
 These findings page the ops alert channel with
-`alert=broker_reconciliation_position_mismatch` only when the account's finding
-set CHANGES; while the set repeats the pass logs a plain INFO line (no alert
-marker - a marker would bypass the alert sink's level floor and page every
-pass) and the served report carries the set itself. They mark the report
+`alert=broker_reconciliation_position_mismatch` when the account's finding set
+CHANGES - the alert carries a digest of the set, so a second deployment's
+drift inside the sink's dedup window still pages; while the set repeats the
+pass logs a plain INFO line (no alert marker - a marker would bypass the alert
+sink's level floor and page every pass) and the served report carries the set
+itself. Disabling reconciliation for an account clears the alert memory with
+the streak, so re-enabling it re-pages the first drifted pass. They mark the report
 `ok: false` / `mismatches: true`, but they deliberately do **not** feed
 `consecutive_mismatches` or the entry halt: only the net-per-symbol floor
 keeps that blast radius. Netted accounts, Alpaca and
