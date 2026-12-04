@@ -1031,9 +1031,11 @@ class TradeEngine:
                 "rules.broker_volume: %s is not lot-denominated — the "
                 "resolved grid (min_volume=%.6g, volume_step=%.6g) "
                 "applies VERBATIM in base units on every sizing path; "
-                "lot-convention values (e.g. 0.01) will not enforce the "
-                "broker minimum. Express the grid in base units or "
-                "declare tick_value/tick_size so the lot grid converts",
+                "values written in the lot convention (e.g. 0.01) are "
+                "interpreted as base units here and enforce far less "
+                "than the broker minimum. Express the grid in base "
+                "units or declare tick_value/tick_size so the lot "
+                "grid converts",
                 self.symbol,
                 min_volume,
                 volume_step,
@@ -1121,18 +1123,23 @@ class TradeEngine:
                 # The spec outranks the strategy's own declared grid —
                 # surface it in the warning AND the resolution log: a
                 # silent shadow would size the run on a grid the
-                # strategy's broker does not use.
-                shadowed_value = _sizing_value(
-                    param_name, params.get(param_name), 0.0
-                )
+                # strategy's broker does not use. The shadowed value is
+                # display-only — the spec wins, so a malformed
+                # ``min_lot``/``lot_step`` must not be validated (and
+                # crash a run that never uses it) just to be logged.
+                shadowed_raw = params.get(param_name)
+                try:
+                    shadowed_text = f"{float(shadowed_raw):.6g}"
+                except (TypeError, ValueError):
+                    shadowed_text = repr(shadowed_raw)
                 logger.warning(
                     "rules.broker_volume: the MT5 spec table overrides "
-                    "the strategy's declared %s=%.6g for %s",
+                    "the strategy's declared %s=%s for %s",
                     param_name,
-                    shadowed_value,
+                    shadowed_text,
                     self.symbol,
                 )
-                shadowed = f"(shadows {param_name}={shadowed_value:.6g})"
+                shadowed = f"(shadows {param_name}={shadowed_text})"
             sources.append(f"{field_name}=spec{shadowed}")
             field_sources[field_name] = "spec"
             return float(spec_value)
@@ -1317,18 +1324,22 @@ class TradeEngine:
             tick_size = _sizing_value(
                 "tick_size", self.config.parameters.get("tick_size"), 1.0, positive=True
             )
-            lot_step = _sizing_value("lot_step", self.config.parameters.get("lot_step"), 0.0)
-            min_lot = _sizing_value("min_lot", self.config.parameters.get("min_lot"), 0.0)
             max_lot = _sizing_value("max_lot", self.config.parameters.get("max_lot"), 0.0)
             # #431 ``broker_volume`` rule: the resolved broker grid replaces
             # the strategy lot metadata for the volume floor and minimum on
             # this run (`max_lot` is untouched — the rule sets no ceiling).
             # ``refuse`` mode never raises a sub-minimum size — the
             # entry is refused below, like live; ``round_up`` keeps the
-            # legacy raise-to-minimum.
+            # legacy raise-to-minimum. When the rule binds, ``min_lot``/
+            # ``lot_step`` are never read — resolving them through
+            # ``_sizing_value`` anyway would validate (and could crash on)
+            # a shadowed value the run does not use.
             if volume_rule is not None:
                 lot_step = volume_rule.volume_step
                 min_lot = volume_rule.min_volume
+            else:
+                lot_step = _sizing_value("lot_step", self.config.parameters.get("lot_step"), 0.0)
+                min_lot = _sizing_value("min_lot", self.config.parameters.get("min_lot"), 0.0)
             refuse_volume = (
                 volume_rule is not None and volume_rule.mode == "refuse"
             )
@@ -1616,8 +1627,10 @@ class TradeEngine:
         # F21 (D2): the per-position notional cap stays denominated in
         # realized sizing cash; #347: the leverage/margin cap is free margin.
         # The grid is resolved -- and thereby validated (#170) -- here for the
-        # risk-engine path; the fixed-risk branch resolved it above.
-        lot_step = _sizing_value("lot_step", self.config.parameters.get("lot_step"), 0.0)
+        # risk-engine path; the fixed-risk branch resolved it above. When
+        # the ``broker_volume`` rule binds, the strategy ``lot_step`` is
+        # shadowed and never read — skip its validation like the
+        # fixed-risk branch does for ``min_lot``/``lot_step``.
         if pct_rule is not None:
             # #431 ``broker_volume`` rule on the pct path: the resolved
             # broker grid — expressed in base units via ``pip_value`` —
@@ -1631,6 +1644,8 @@ class TradeEngine:
                 shares = _floor_to_lot_grid(shares, pct_rule.volume_step)
             if pct_rule.mode == "round_up" and pct_rule.min_volume > 0:
                 shares = max(shares, pct_rule.min_volume)
+        else:
+            lot_step = _sizing_value("lot_step", self.config.parameters.get("lot_step"), 0.0)
         capped = self._apply_notional_caps(
             shares,
             entry_price=float(entry_price),

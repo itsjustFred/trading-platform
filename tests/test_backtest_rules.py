@@ -1789,3 +1789,81 @@ def test_unit_ambiguous_grid_is_flagged_in_result_meta():
     )
     entry = lot._build_result().meta.data["rules"]["broker_volume"]["EURUSD"]
     assert "unit_ambiguous" not in entry
+
+
+def test_shadowed_lot_params_are_never_validated_when_the_rule_binds():
+    """Code-review BLOCKER on ``5955f978``: validate-then-shadow.
+
+    The spec-shadow warning resolved the strategy's ``min_lot``/
+    ``lot_step`` through ``_sizing_value`` even though the spec table
+    wins — a malformed-but-unused value crashed engine construction,
+    and the sizing paths validated the same shadowed params before
+    overwriting them with the rule grid. A ruled run must size on the
+    resolved grid without ever reading the shadowed values.
+    """
+    # Fixed-risk path: spec table binds (declared MT5 tick pair), the
+    # strategy's lot params are malformed and shadowed.
+    engine = _engine(
+        {
+            "fixed_risk_amount": 5000.0,
+            "tick_value": 1.0,
+            "tick_size": 0.00001,
+            "min_lot": "not-a-number",
+            "lot_step": -1,
+        },
+        rules={"broker_volume": {"mode": "refuse"}},
+    )
+    grid = engine._broker_volume
+    assert grid.min_volume == pytest.approx(0.01)
+    assert grid.volume_step == pytest.approx(0.01)
+    assert grid.sources["min_volume"].startswith("spec")
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=99.0, direction="LONG"
+    )
+    assert quantity == pytest.approx(0.05)
+
+    # Pct path: the rule grid shadows ``lot_step`` the same way.
+    pct_engine = _engine(
+        {"lot_step": "junk"},
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 500.0,
+                "volume_step": 100.0,
+            }
+        },
+    )
+    assert pct_engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=99.0, direction="LONG"
+    ) == pytest.approx(1000.0)
+
+
+def test_replay_exit_legs_stay_on_the_stamped_grid():
+    """Code-review SHOULD-FIX on ``5955f978``: exit-leg rounding.
+
+    The replay re-floors a grid-stamped quantity but used to
+    ``round(leg_qty, 4)`` every exit leg — pushing a step finer than
+    1e-4 back off the broker grid. Each exit leg is its own order
+    volume and must re-floor onto the stamped step like the position.
+    """
+    from runner.engines._shared import replay_shared_equity
+
+    first = _replay_trade(
+        1, "AAA", 1000.0, "2024-01-01T00:00:00+00:00",
+        "2024-01-02T00:00:00+00:00", exit_price=100.0,
+    )
+    second = _replay_trade(
+        2, "BBB", 0.123457, "2024-01-03T00:00:00+00:00",
+        "2024-01-04T00:00:00+00:00", exit_price=100.25,
+        grid={
+            "mode": "refuse",
+            "min_volume": 0.00003,
+            "volume_step": 0.00003,
+        },
+    )
+    trades, _, _ = replay_shared_equity([first, second], 100_000.0)
+    assert len(trades) == 2
+    leg_qty = trades[1].exits[0].quantity
+    leg_steps = leg_qty / 0.00003
+    assert leg_steps == pytest.approx(round(leg_steps))
+    assert leg_qty == pytest.approx(trades[1].quantity)
