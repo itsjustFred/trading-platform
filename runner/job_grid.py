@@ -39,8 +39,6 @@ from typing import Any
 
 from runner.engines._shared import frame_has_ask_side
 from runner.job import (
-    JobData,
-    JobDateRange,
     JobResult,
     JobSpec,
     JobSpecError,

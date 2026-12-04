@@ -202,24 +202,22 @@ def _legacy_cell_run(data_root: Path, strategy_path: Path, kwargs: dict):
 
 
 def _trade_signature(result) -> list[tuple]:
-    rows = []
-    for trade in result.trades:
-        rows.append(
-            (
-                trade.id,
-                trade.symbol,
-                trade.direction,
-                str(trade.entry_time),
-                float(trade.entry_price),
-                float(trade.quantity),
-                str(trade.last_exit_time),
-                round(float(trade.pnl), 8),
-                round(float(trade.net_pnl), 8),
-                round(float(trade.fees), 8),
-                trade.exit_reason or (trade.exits[-1].reason if trade.exits else ""),
-            )
+    return [
+        (
+            trade.id,
+            trade.symbol,
+            trade.direction,
+            str(trade.entry_time),
+            float(trade.entry_price),
+            float(trade.quantity),
+            str(trade.last_exit_time),
+            round(float(trade.pnl), 8),
+            round(float(trade.net_pnl), 8),
+            round(float(trade.fees), 8),
+            trade.exit_reason or (trade.exits[-1].reason if trade.exits else ""),
         )
-    return rows
+        for trade in result.trades
+    ]
 
 
 def test_job_cell_matches_legacy_engine_run(store, tmp_path):
@@ -336,8 +334,9 @@ def test_run_strategy_grid_keeps_legacy_path_for_other_engines(
 ):
     """Non-native engines are not spec-expressible: ``run_job`` is never
     called and the injected engine still receives the cell."""
-    import runner.grid_tester as grid_tester_module
     from types import SimpleNamespace
+
+    import runner.grid_tester as grid_tester_module
 
     _write_data_dir_store("JGRID2")
 
