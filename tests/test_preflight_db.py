@@ -513,16 +513,57 @@ def test_sqlite_url_file_keeps_the_slash_before_a_drive_letter_on_posix() -> Non
     assert sqlite_url_file("sqlite:///file:///C:/data/live.db?uri=true") == "/C:/data/live.db"
 
 
-def test_resolve_db_path_decodes_a_percent_encoded_url(tmp_path: Path, monkeypatch) -> None:
+def test_resolve_db_path_keeps_a_percent_encoded_plain_path_encoded(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """SQLAlchemy hands ``my%20db.db`` to SQLite verbatim: the engine opens a file
+    literally named ``my%20db.db``, so the check must look at that file, not a
+    decoded ``my db.db`` the engine never creates (G21)."""
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path.as_posix()}/my%20db.db")
 
-    assert resolve_db_path() == tmp_path / "my db.db"
+    assert resolve_db_path() == tmp_path / "my%20db.db"
 
 
-def test_resolve_db_path_keeps_a_relative_url_relative(tmp_path: Path, monkeypatch) -> None:
+def test_resolve_db_path_resolves_a_relative_url_against_the_cwd(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A relative URL opens relative to the process cwd - the same base the
+    engine uses - so the resolved absolute path is what gets checked."""
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DATABASE_URL", "sqlite:///backtests.db")
 
-    assert resolve_db_path() == Path("backtests.db")
+    assert resolve_db_path() == (tmp_path / "backtests.db").resolve()
+
+
+def test_resolve_db_path_resolves_an_explicit_symlink(tmp_path: Path) -> None:
+    """``--db-path`` through a symlink names the same file the engine opens:
+    the check must look at the real path, not the alias."""
+    real = tmp_path / "real.db"
+    real.touch()
+    alias = tmp_path / "alias.db"
+    alias.symlink_to(real)
+
+    assert resolve_db_path(alias) == real.resolve()
+
+
+def test_resolve_db_path_resolves_a_symlinked_default_database(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``DATA_DIR/backtests.db`` through a symlink is checked where the file
+    really is - the same file the daemon's lock sits beside."""
+    from shared import constants
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    real = data_dir / "real.db"
+    real.touch()
+    (data_dir / "backtests.db").symlink_to(real)
+    constants.set_data_dir(data_dir)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    try:
+        assert resolve_db_path() == real.resolve()
+    finally:
+        constants.reset_data_dir()
 
 
 def test_empty_explicit_db_path_is_not_the_default(tmp_path: Path, monkeypatch) -> None:
@@ -537,17 +578,26 @@ def test_empty_explicit_db_path_is_not_the_default(tmp_path: Path, monkeypatch) 
 
 
 def test_resolve_db_path_refuses_an_in_memory_url(monkeypatch) -> None:
-    """An in-memory database is not a file the check can read, and it is not empty either."""
+    """An in-memory database is not a file the check can read, and it is not empty either.
+    The refusal is the shared resolver's own exception - one type for one
+    misconfiguration, whichever entry point reports it."""
+    from shared.database import DatabaseFileUnresolvableError
+
     monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
 
-    with pytest.raises(ValueError, match="in-memory"):
+    with pytest.raises(DatabaseFileUnresolvableError, match="in-memory SQLite"):
         resolve_db_path()
 
 
 def test_resolve_db_path_refuses_a_non_sqlite_url(monkeypatch) -> None:
+    """A non-SQLite ``DATABASE_URL`` raises ``DatabaseFileUnresolvableError`` -
+    the same type ``database_file_for_url`` raises - not a preflight-local
+    ``ValueError`` spelling."""
+    from shared.database import DatabaseFileUnresolvableError
+
     monkeypatch.setenv("DATABASE_URL", "postgresql://user:pw@localhost/trading")
 
-    with pytest.raises(ValueError, match="SQLite"):
+    with pytest.raises(DatabaseFileUnresolvableError, match="scheme"):
         resolve_db_path()
 
 
