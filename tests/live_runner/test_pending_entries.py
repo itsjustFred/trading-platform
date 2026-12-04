@@ -18,6 +18,7 @@ from live_runner.pending_entries import (
     PENDING_ENTRY_EXPIRY_TIME_KEY,
     PENDING_ENTRY_LEVEL_KEY,
     PENDING_ENTRY_ORDER_TYPE_KEY,
+    PENDING_ENTRY_ORDER_TYPES,
     pending_entry_spec,
 )
 
@@ -172,3 +173,23 @@ def test_expiry_bars_large_integer_is_parsed_exactly() -> None:
     )
     assert spec is not None
     assert spec.expiry_bars == 9007199254740993
+
+
+def test_every_adapter_pending_entry_type_is_in_the_gate_vocabulary() -> None:
+    """``adapter.pending_entry_order_types`` must spell types exactly the way
+    ``PENDING_ENTRY_ORDER_TYPES`` does: the gate checks the adapter's set
+    first, then ``pending_entry_spec`` parses the same string - a divergent
+    spelling (``"stop_limit"``) would pass the adapter check and die inside
+    the parser. The subset pin keeps the two literal sets from drifting
+    apart silently (#562 review)."""
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+    from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+    adapters = [
+        AlpacaLiveAdapter(api_key="key", secret_key="secret", paper=True),
+        CTraderLiveAdapter(
+            app_id="app", app_secret="secret", access_token="token", account_id="1"
+        ),
+    ]
+    for adapter in adapters:
+        assert adapter.pending_entry_order_types <= PENDING_ENTRY_ORDER_TYPES

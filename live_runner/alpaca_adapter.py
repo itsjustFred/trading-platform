@@ -6350,9 +6350,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     continue
                 completed += 1
                 if reprotect_plan is not None:
-                    await self._place_pending_fill_protection(
-                        client, reprotect_plan
+                    settled_plan = await self._settled_pending_fill_plan(
+                        client, order, reprotect_plan, wanted_symbol
                     )
+                    if settled_plan is not None:
+                        await self._place_pending_fill_protection(
+                            client, settled_plan
+                        )
         return ControlOutcome(
             completed=completed,
             unidentified=tuple(unidentified),
@@ -6478,6 +6482,105 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
         return plan
 
+    async def _settled_pending_fill_plan(
+        self,
+        client: Any,
+        order: Any,
+        plan: dict[str, Any],
+        symbol: str,
+    ) -> dict[str, Any] | None:
+        """``plan`` resized to the cancelled parent's FINAL filled quantity.
+
+        The plan's quantity was read from the ``status=open`` listing BEFORE
+        the cancel, and Alpaca's cancel is asynchronous: a resting LIMIT that
+        is already partially filling can fill further while ``pending_cancel``
+        is in flight. The parent is re-read by id until it reads terminal -
+        up to ``_CANCEL_VERIFY_ATTEMPTS`` reads
+        ``_CANCEL_VERIFY_INTERVAL_SECONDS`` apart, the same settle budget the
+        working-book re-read uses (#569) - and the OCO is sized from the final
+        ``filled_qty``. A parent that never reads terminal, or whose final
+        fill cannot be read, is a CRITICAL alert and NO order is placed:
+        guessing a size would leave the difference silently naked (#562
+        review). ``None`` also covers a settled parent that reports no fills.
+        """
+        order_id = _control_order_id(_order_attr(order, "id"))
+        get_by_id = getattr(client, "get_order_by_id", None)
+        fresh: Any = None
+        terminal = False
+        if order_id is not None and callable(get_by_id):
+            for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
+                try:
+                    fresh = await asyncio.to_thread(get_by_id, order_id)
+                except Exception as exc:  # except-kind: money-decision
+                    logger.info(
+                        "Alpaca pending-entry re-protection: order %s re-read "
+                        "failed while waiting for its cancel to settle: %r",
+                        order_id,
+                        exc,
+                    )
+                    fresh = None
+                else:
+                    if _order_status(fresh) in _TERMINAL_ORDER_STATUSES:
+                        terminal = True
+                        break
+                if attempt + 1 < _CANCEL_VERIFY_ATTEMPTS:
+                    await asyncio.sleep(_CANCEL_VERIFY_INTERVAL_SECONDS)
+        if not terminal:
+            logger.critical(
+                "ALERT: Alpaca pending entry on %s was cancelled but its "
+                "final fill could not be confirmed - the cancel never "
+                "settled to a terminal status; the filled shares may be "
+                "unprotected",
+                symbol,
+                extra={"data": {"symbol": symbol, "order_id": order_id}},
+            )
+            return None
+        try:
+            filled = parse_optional(_order_attr(fresh, "filled_qty", None))
+        except MoneyParseError:
+            filled = None
+        if filled is None:
+            logger.critical(
+                "ALERT: Alpaca pending entry on %s was cancelled but its "
+                "final filled_qty could not be read; the filled shares may "
+                "be unprotected",
+                symbol,
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "order_id": order_id,
+                        "filled_qty": _order_attr(fresh, "filled_qty", None),
+                    }
+                },
+            )
+            return None
+        if filled <= 0:
+            logger.info(
+                "Alpaca pending-entry re-protection skipped for %s: the "
+                "settled parent reports no fills",
+                symbol,
+                extra={"data": {"symbol": symbol, "order_id": order_id}},
+            )
+            return None
+        qty = _floor_to_whole_shares(filled)
+        if qty < 1.0:
+            logger.critical(
+                "ALERT: Alpaca pending entry on %s filled %s shares - below "
+                "one whole share, so the cancel's re-protection cannot be "
+                "sized; the position may be unprotected",
+                symbol,
+                filled,
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "order_id": order_id,
+                        "filled_qty": filled,
+                    }
+                },
+            )
+            return None
+        return {**plan, "qty": qty}
+
     async def _order_with_nested_legs(self, client: Any, order: Any) -> Any:
         """``order`` re-read with its legs nested, or ``order`` itself.
 
@@ -6557,10 +6660,29 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 extra={"data": {"symbol": symbol, "position_qty": position_qty}},
             )
             return
+        # The settled fill can exceed the position the broker reports now
+        # (a partial close landed while the cancel settled): never size the
+        # OCO past what is actually open, or it would sell into a short.
+        qty = _floor_to_whole_shares(min(float(plan["qty"]), abs(position_qty)))
+        if qty < 1.0:
+            logger.critical(
+                "ALERT: Alpaca pending-entry re-protection for %s cannot be "
+                "sized - the open position is below one whole share; the "
+                "filled shares may be unprotected",
+                symbol,
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "position_qty": position_qty,
+                        "filled_qty": plan["qty"],
+                    }
+                },
+            )
+            return
         await self._place_exit_protection(
             client,
             plan,
-            qty=float(plan["qty"]),
+            qty=qty,
             signal_id=None,
             reason="pending entry partial-fill cancel",
         )
