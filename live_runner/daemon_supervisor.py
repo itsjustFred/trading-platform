@@ -425,6 +425,7 @@ async def shutdown_cleanup(
     #    broker outcome unknown. Nothing new can start meanwhile: the stop flag
     #    is set before this runs and the gate refuses new broker work, so the
     #    ledger can only shrink.
+    drain_started = time.monotonic()
     if not await shutdown.wait_idle(drain_timeout):
         ok = False
         logger.error(
@@ -436,6 +437,9 @@ async def shutdown_cleanup(
                     "phase": "drain",
                     "in_flight": shutdown.inflight,
                     "timeout_seconds": drain_timeout,
+                    "elapsed_seconds": round(
+                        time.monotonic() - drain_started, 3
+                    ),
                 }
             },
         )
@@ -467,8 +471,7 @@ async def shutdown_cleanup(
         phase="cancel_listeners",
     )
 
-    # 4. (stop_scheduler, disconnect_adapters) Stop the scheduler and close
-    #    every broker connection.
+    # 4. (stop_scheduler) Stop the service scheduler.
     ok &= await bounded_phase(
         scheduler.stop(), timeout=budgets["stop_scheduler"], phase="stop_scheduler"
     )
@@ -507,6 +510,7 @@ async def shutdown_cleanup(
                     f"({type(adapter).__name__})"
                 )
 
+    # 5. (disconnect_adapters) Close every broker connection.
     ok &= await bounded_phase(
         _disconnect_all_adapters(),
         timeout=budgets["disconnect_adapters"],
@@ -689,8 +693,9 @@ def require_cpython_asyncio_loop() -> None:
         raise RuntimeError(
             "the live daemon requires a CPython asyncio event loop; got "
             f"{type(loop).__module__}.{type(loop).__qualname__} - a loop "
-            "policy change must be validated against the shutdown worker "
-            "join before the daemon runs under it"
+            "policy change (uvloop is the known incompatible one) must be "
+            "validated against the shutdown worker join before the daemon "
+            "runs under it"
         )
 
 

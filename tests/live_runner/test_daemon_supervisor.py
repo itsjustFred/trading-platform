@@ -165,6 +165,15 @@ class TestDrainBudget:
         started = time.monotonic()
         assert asyncio.run(_probe()) is False
         _assert_bounded_and_named(phase_log, "drain", started)
+        drain_error = next(
+            record
+            for record in phase_log.records
+            if record.levelno >= logging.ERROR
+            and getattr(record, "data", {}).get("phase") == "drain"
+        )
+        # The drain reports elapsed like every bounded_phase does: an
+        # operator debugging the timeout sees how long it actually ran.
+        assert "elapsed_seconds" in getattr(drain_error, "data", {})
 
     def test_a_drain_failure_is_not_reset_by_later_phase_success(
         self,
