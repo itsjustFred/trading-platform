@@ -5794,11 +5794,13 @@ def test_an_unknown_order_fill_still_flags_unattributed(monkeypatch, caplog) -> 
         "flag_live_ledger_reconciliation",
         lambda **kwargs: flagged.append(kwargs) or {},
     )
+    order_id = str(uuid4())
+    client_order_id = str(uuid4())
     update = SimpleNamespace(
         event="fill",
         order=SimpleNamespace(
-            id=str(uuid4()),
-            client_order_id=str(uuid4()),
+            id=order_id,
+            client_order_id=client_order_id,
             status="filled",
             symbol="AAPL",
             order_type="market",
@@ -5810,13 +5812,117 @@ def test_an_unknown_order_fill_still_flags_unattributed(monkeypatch, caplog) -> 
 
     with caplog.at_level("ERROR"):
         asyncio.run(adapter._on_trade_update(update))
+        asyncio.run(adapter._on_trade_update(update))  # redelivery alerts once
 
     assert flagged
-    assert flagged[0]["cause"] == "alpaca_unattributed_order_fill"
-    assert any(
-        record.levelname == "ERROR" and "could not be attributed" in record.message
+    assert flagged[0]["cause"] == "alpaca_foreign_order_fill"
+    errors = [
+        record
+        for record in caplog.records
+        if record.levelname == "ERROR"
+        and "fill for a signal not owned by this account" in record.message
+    ]
+    assert len(errors) == 1
+    assert errors[0].data["broker_order_id"] == order_id
+    assert errors[0].data["client_order_id"] == client_order_id
+    assert errors[0].data["alert"] == "foreign_order_fill_not_booked"
+
+
+def test_a_flatten_flagged_order_does_not_reflag_as_foreign(
+    monkeypatch, caplog
+) -> None:
+    """#429 pre-mortem: the reconciliation flag sets share one once-per-order guard.
+
+    A flatten fill flagged first must not be re-flagged ERROR foreign when a
+    redelivery arrives after the remembered broker order id is gone.
+    """
+    adapter = _adapter(_FakeTradingClient(positions=[]))
+    flagged: list[dict] = []
+    monkeypatch.setattr(
+        alpaca_module,
+        "flag_live_ledger_reconciliation",
+        lambda **kwargs: flagged.append(kwargs) or {},
+    )
+    order_id = str(uuid4())
+    update = _unknown_uuid_fill("AAPL", side="sell", order_type="market")
+    update.order.id = order_id
+
+    adapter._flatten_order_ids[order_id] = None
+    with caplog.at_level("WARNING"):
+        asyncio.run(adapter._on_trade_update(update))
+    assert [flag["cause"] for flag in flagged] == ["alpaca_flatten_fill"]
+
+    adapter._flatten_order_ids.pop(order_id, None)
+    with caplog.at_level("WARNING"):
+        asyncio.run(adapter._on_trade_update(update))
+
+    assert [flag["cause"] for flag in flagged] == ["alpaca_flatten_fill"]
+    assert not any(
+        record.levelname == "ERROR"
+        and "fill for a signal not owned by this account" in record.getMessage()
         for record in caplog.records
     )
+
+
+def test_a_foreign_flagged_order_does_not_reflag_as_flatten(
+    monkeypatch, caplog
+) -> None:
+    """The same once-per-order guard must hold in the other direction."""
+    adapter = _adapter(_FakeTradingClient(positions=[]))
+    flagged: list[dict] = []
+    monkeypatch.setattr(
+        alpaca_module,
+        "flag_live_ledger_reconciliation",
+        lambda **kwargs: flagged.append(kwargs) or {},
+    )
+    order_id = str(uuid4())
+    update = _unknown_uuid_fill("AAPL", side="sell", order_type="market")
+    update.order.id = order_id
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(adapter._on_trade_update(update))
+    assert [flag["cause"] for flag in flagged] == ["alpaca_foreign_order_fill"]
+
+    adapter._flatten_order_ids[order_id] = None
+    with caplog.at_level("WARNING"):
+        asyncio.run(adapter._on_trade_update(update))
+
+    assert [flag["cause"] for flag in flagged] == ["alpaca_foreign_order_fill"]
+    assert not any(
+        "flatten fill" in record.getMessage() for record in caplog.records
+    )
+
+
+def test_another_accounts_signal_fill_is_not_absorbed_by_the_flatten_marker(
+    monkeypatch, caplog
+) -> None:
+    """#429 pre-mortem: the flatten marker may only classify fills that name NO
+    signal; a client order id that exists on ANOTHER account is foreign even
+    when the marker's symbol/side match."""
+    adapter = _adapter(_FakeTradingClient(positions=[]))
+    adapter.account_id = "acc-1"
+    flagged: list[dict] = []
+    monkeypatch.setattr(
+        alpaca_module,
+        "flag_live_ledger_reconciliation",
+        lambda **kwargs: flagged.append(kwargs) or {},
+    )
+    monkeypatch.setattr(
+        alpaca_module, "get_live_signal_account_id", lambda _sid: "other-account"
+    )
+    adapter._flatten_in_flight["AAPL"] = (time.monotonic(), "sell")
+    update = _unknown_uuid_fill("AAPL", side="sell", order_type="market")
+
+    with caplog.at_level("ERROR"):
+        asyncio.run(adapter._on_trade_update(update))
+
+    assert [flag["cause"] for flag in flagged] == ["alpaca_foreign_order_fill"]
+    assert any(
+        record.levelname == "ERROR"
+        and "fill for a signal not owned by this account" in record.getMessage()
+        for record in caplog.records
+    )
+    assert not any("flatten fill" in record.getMessage() for record in caplog.records)
 
 
 def test_recovery_task_holds_account_lock_then_book_lock(monkeypatch) -> None:
@@ -6273,9 +6379,10 @@ def _assert_unattributed_fill(
     with caplog.at_level("ERROR"):
         asyncio.run(adapter._on_trade_update(update))
     assert flagged
-    assert flagged[0]["cause"] == "alpaca_unattributed_order_fill"
+    assert flagged[0]["cause"] == "alpaca_foreign_order_fill"
     assert any(
-        record.levelname == "ERROR" and "could not be attributed" in record.message
+        record.levelname == "ERROR"
+        and "fill for a signal not owned by this account" in record.message
         for record in caplog.records
     )
 

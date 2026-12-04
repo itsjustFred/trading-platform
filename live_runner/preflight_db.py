@@ -22,12 +22,13 @@ from typing import Any
 from urllib.parse import urlparse
 
 from live_runner.deployment_policy import (
+    DEFAULT_SIGNAL_SOURCE,
     KNOWN_SIGNAL_SOURCES,
     normalize_signal_source,
     untradeable_signal_source_reason,
 )
 from shared.constants import normalize_symbols, normalize_timeframe
-from shared.database import sqlite_url_file
+from shared.database import LiveDeploymentModel, sqlite_url_file
 from shared.models import LiveDeploymentConfig
 
 #: (strategy_name, account_id): how a YAML deployment and a DB row are matched.
@@ -43,6 +44,11 @@ class DbDeploymentRow:
     timeframe: str
     signal_source: str
     signal_source_id: str
+    #: The stored source type and settings: the internal strategy runner's
+    #: opt-in lives in ``settings``, so an ACTIVE ``internal`` row is only
+    #: untradeable when the runner's own answer says so (#429).
+    signal_source_type: str = ""
+    settings: dict[str, Any] = field(default_factory=dict)
     #: Stored symbol items the daemon cannot match: non-strings, blanks, or padded spellings.
     unclean_symbols: tuple[str, ...] = ()
 
@@ -134,9 +140,12 @@ def read_active_db_deployments(db_path: Path) -> tuple[list[DbDeploymentRow], se
         type_column = "signal_source_type"
         if type_column not in columns:
             type_column = "NULL AS signal_source_type"
+        settings_column = "settings"
+        if settings_column not in columns:
+            settings_column = "NULL AS settings"
         rows = connection.execute(
             "SELECT id, strategy_name, account_id, symbols, timeframe, signal_source, "
-            f"signal_source_id, {type_column} "
+            f"signal_source_id, {type_column}, {settings_column} "
             "FROM live_deployments WHERE upper(status) = 'ACTIVE' ORDER BY strategy_name, id"
         ).fetchall()
         account_ids = {str(row["id"]) for row in connection.execute("SELECT id FROM live_accounts")}
@@ -155,6 +164,8 @@ def read_active_db_deployments(db_path: Path) -> tuple[list[DbDeploymentRow], se
                 # Mirror the daemon's fallback: an empty stored source takes the type.
                 signal_source=str(row["signal_source"] or row["signal_source_type"] or ""),
                 signal_source_id=str(row["signal_source_id"] or ""),
+                signal_source_type=str(row["signal_source_type"] or ""),
+                settings=_load_settings(row["settings"]),
                 unclean_symbols=unclean,
             )
         )
@@ -233,6 +244,76 @@ def _db_row_drift(row: DbDeploymentRow, yaml_dep: LiveDeploymentConfig) -> list[
     return differences
 
 
+def _load_settings(raw: Any) -> dict[str, Any]:
+    """The stored ``settings`` JSON as a dict; anything unreadable is ``{}``."""
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return {}
+    return dict(parsed) if isinstance(parsed, dict) else {}
+
+
+def _row_as_config(row: DbDeploymentRow) -> LiveDeploymentConfig:
+    """The ACTIVE DB row rehydrated the way the daemon reads it.
+
+    Built through ``LiveDeploymentModel.to_live_deployment`` so the stored-row
+    normalisation (lowercased source type, ``signal_source`` fallback,
+    retired-source tolerance) cannot drift from the daemon's.
+    ``ValidationError`` propagates: a row the daemon's own stored-row loader
+    rejects is a preflight error, not a reason to fall back to the source-level
+    answer.
+    """
+    return LiveDeploymentModel(
+        id=row.id,
+        strategy_name=row.strategy_name,
+        account_id=row.account_id,
+        symbols_json=list(row.symbols),
+        timeframe=row.timeframe,
+        status="ACTIVE",
+        signal_source=row.signal_source,
+        signal_source_type=row.signal_source_type,
+        signal_source_id=row.signal_source_id,
+        settings_json=dict(row.settings),
+    ).to_live_deployment()
+
+
+def _untradeable_reason(deployment: LiveDeploymentConfig | None, signal_source: str) -> str | None:
+    """The daemon's own untradeable answer for one deployment-shaped row.
+
+    ``internal`` is runner-gated, not listener-gated: the internal strategy
+    runner's ``internal_runner_untradeable_reason`` refines the source-level
+    answer so an opted-in row is not warned as never-traded (#429). Imported
+    lazily: it pulls the strategy engine in, which a sqlite-only diagnostic
+    should not pay for unless an internal row actually needs the answer.
+    """
+    reason = untradeable_signal_source_reason(signal_source)
+    if reason is None or deployment is None:
+        return reason
+    if normalize_signal_source(signal_source) != DEFAULT_SIGNAL_SOURCE:
+        return reason
+    from live_runner.internal_strategy_runner import internal_runner_untradeable_reason
+
+    return internal_runner_untradeable_reason(deployment)
+
+
+def _row_untradeable_reason(row: DbDeploymentRow, errors: list[str]) -> str | None:
+    """The row's untradeable reason, or ``None`` when the row cannot be rehydrated.
+
+    A stored row the daemon's own loader rejects is a preflight error, not a
+    reason to fall back to the source-level answer.
+    """
+    try:
+        row_config = _row_as_config(row)
+    except Exception as exc:  # except-kind: money-decision
+        errors.append(
+            f"DB deployment {row.label}: stored row cannot be rehydrated as a "
+            f"live deployment ({exc}); the daemon's stored-row loader would "
+            "reject it."
+        )
+        return None
+    return _untradeable_reason(row_config, row.signal_source)
+
+
 def _yaml_active_by_key(
     yaml_deployments: Sequence[LiveDeploymentConfig],
 ) -> tuple[dict[DeploymentKey, LiveDeploymentConfig], list[str]]:
@@ -281,20 +362,21 @@ def diff_db_and_yaml(
 
     for row in db_rows:
         errors.extend(_db_row_errors(row, db_account_ids))
-        reason = untradeable_signal_source_reason(row.signal_source)
+        reason = _row_untradeable_reason(row, errors)
         # The YAML twin already reports this row when *it* is the untradeable one
-        # (`_validate_deployments` warns for every ACTIVE non-Discord entry), so
-        # repeating it here would double-count. Silently skipping whenever a twin
-        # exists does not work: a Discord twin is tradeable, so the YAML check is
-        # quiet about it and this row's own untradeable value would go unreported.
+        # (`_validate_deployments` warns for every ACTIVE entry the runner does
+        # not cover), so repeating it here would double-count. Silently skipping
+        # whenever a twin exists does not work: a twin the runner covers is
+        # tradeable, so the YAML check is quiet about it and this row's own
+        # untradeable value would go unreported.
         yaml_twin = yaml_active.get(row.key)
         twin_is_untradeable = yaml_twin is not None and (
-            untradeable_signal_source_reason(yaml_twin.signal_source) is not None
+            _untradeable_reason(yaml_twin, yaml_twin.signal_source) is not None
         )
         if reason is not None and not twin_is_untradeable:
             warnings.append(
                 f"DB deployment {row.label}: {reason}; it will never trade. "
-                "Stop it or repoint it to a signal source the daemon runs."
+                "Stop it or fix what the reason names."
             )
         if row.key in db_by_key:
             # Not cosmetic drift: the daemon dispatches every ACTIVE match, so this row submits
