@@ -380,3 +380,108 @@ def test_run_strategy_grid_keeps_legacy_path_for_other_engines(
 
     assert engine.calls == 1
     assert result["status"] == "error"
+
+
+# ─── backtest_grid in-process cell routing ────────────────────────────────────
+
+
+def test_backtest_grid_cell_routes_through_run_job(store, tmp_path, monkeypatch):
+    """``run_one_backtest_in_process`` expresses an eligible cell as a spec
+    and runs it through ``run_job``, then re-persists the SAME
+    BacktestResult at the grid's ``{run_id}.trades.json`` contract path
+    with the grid-identity stamp — the artifact ``--resume`` and the
+    viewer parse is unchanged."""
+    import runner.backtest_grid as bg
+
+    data_root, _sha = store
+    strategy_path = str(rjob.resolve_strategy_path("example_sma"))
+    out_dir = tmp_path / "cells"
+    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: {})
+
+    calls: list[rjob.JobSpec] = []
+    real_run_job = bg.run_job
+
+    def _spy(spec, out, **kwargs):
+        calls.append(spec)
+        return real_run_job(spec, out, **kwargs)
+
+    monkeypatch.setattr(bg, "run_job", _spy)
+
+    request = bg.CellRequest(
+        strategy=strategy_path,
+        symbol="PARITY",
+        timeframe="1h",
+        start="2024-01-01",
+        end="2024-06-30",
+        engine="native",
+        capital=100_000.0,
+        risk_pct=0.01,
+        params={"fees": "zero"},
+        output_dir=out_dir,
+        data_dir=str(data_root),
+        save_sqlite=False,
+    )
+    record = bg.run_one_backtest_in_process(request)
+
+    assert record["status"] == "ok", record.get("error")
+    assert len(calls) == 1
+    assert calls[0].data.source == "testsrc"
+
+    artifact = Path(record["output"])
+    assert artifact.name == f"{record['run_id']}.trades.json"
+    assert artifact.is_file()
+    payload = json.loads(artifact.read_text(encoding="utf-8"))
+    assert payload["meta"]["id"] == record["run_id"]
+    assert payload["meta"]["data"]["grid_identity"]["fingerprint"] == record[
+        "grid_identity"
+    ]
+    # The cell record surfaces the canonical stats read back from the
+    # persisted artifact, exactly like the legacy path.
+    assert record["total_trades"] == len(payload.get("trades", []))
+
+
+def test_backtest_grid_cell_falls_back_for_non_native_engine(
+    store, tmp_path, monkeypatch
+):
+    """A cell the spec cannot express (non-native engine) never reaches
+    ``run_job`` — the legacy engine path still owns it."""
+    import runner.backtest_grid as bg
+
+    data_root, _sha = store
+    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: {})
+
+    def _no_run_job(*args, **kwargs):  # pragma: no cover - must not be called
+        raise AssertionError("run_job must not run for a non-native engine")
+
+    monkeypatch.setattr(bg, "run_job", _no_run_job)
+
+    class FakeEngine:
+        name = "fake_engine"
+
+        def validate_config(self, config):
+            return []
+
+        def run(self, config, strategy):
+            raise RuntimeError("fake engine marker")
+
+    monkeypatch.setattr(bg, "get_engine", lambda engine: FakeEngine())
+
+    strategy_path = str(rjob.resolve_strategy_path("example_sma"))
+    request = bg.CellRequest(
+        strategy=strategy_path,
+        symbol="PARITY",
+        timeframe="1h",
+        start="2024-01-01",
+        end="2024-06-30",
+        engine="fake_engine",
+        capital=100_000.0,
+        risk_pct=0.01,
+        params={"fees": "zero"},
+        output_dir=tmp_path / "cells",
+        data_dir=str(data_root),
+        save_sqlite=False,
+    )
+    record = bg.run_one_backtest_in_process(request)
+
+    assert record["status"] == "failed"
+    assert "fake engine marker" in record["error"]

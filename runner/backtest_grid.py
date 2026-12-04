@@ -13,6 +13,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -39,6 +40,8 @@ from runner.grid_identity import (
     identity_from_result_meta,
     identity_matches,
 )
+from runner.job import run_job
+from runner.job_grid import cell_job_spec
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
 from runner.stats import merge_canonical_stats
@@ -579,36 +582,70 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
         log_callback=logger.info,
     )
 
-    engine_adapter = get_engine(request.engine)
-    # Shared request->config builder (#556): identical mapping to the one
-    # run_job and runner.cli run use. ``signal_exit_fill`` stays unset so the
-    # builder declares the engine's default — the legacy close fill on the
-    # frozen engines, next_open on native — keeping the persisted meta
-    # truthful exactly like the inline construction did.
-    config = build_backtest_config(
-        EngineRunRequest(
-            engine_name=request.engine,
-            strategy_name=Path(strategy).stem,
-            symbols=(symbol,),
-            timeframe=normalized_timeframe,
-            start_date=start_date,
-            end_date=end_date,
-            initial_capital=request.capital,
-            risk_per_trade_pct=request.risk_pct,
-            max_position_exposure_pct=request.max_position_exposure_pct,
-            max_leverage=request.max_leverage,
-            modeling_resolution=intrabar_resolution or "open_close",
-            data_dir=data_dir,
-            parameters=resolved_parameters,
-        ),
-        engine=engine_adapter,
-    )
-    errors = engine_adapter.validate_config(config)
-    if errors:
-        raise ValueError("; ".join(errors))
-
+    # Expressible cells run through the job-spec entry point (#556): the
+    # spec pins the data manifest, enforces ``fills: bid_ask`` and gets the
+    # same parameter/cost resolution as every other platform backtest.
+    # ``cell_job_spec`` returns None for runs the spec cannot express
+    # (non-native engine, unresolvable strategy, missing/single-price
+    # data) — those keep the legacy direct engine path below. The spec
+    # takes the RAW cell params: ``run_job`` resolves strategy defaults
+    # itself (``_engine_parameters``), exactly like ``resolve_strategy_
+    # parameters`` does for the legacy config.
     logger.info("Running grid cell: engine=%s strategy=%s symbol=%s timeframe=%s", request.engine, strategy, symbol, timeframe)
-    backtest_result = engine_adapter.run(config, strategy)
+    spec = cell_job_spec(
+        engine_name=request.engine,
+        strategy=strategy,
+        symbol=symbol,
+        timeframe=normalized_timeframe,
+        start=start_date,
+        end=end_date,
+        params=dict(request.params or {}),
+        capital=request.capital,
+        risk_per_trade_pct=request.risk_pct,
+        max_position_exposure_pct=request.max_position_exposure_pct,
+        max_leverage=request.max_leverage,
+        modeling_resolution=intrabar_resolution or "open_close",
+        data_root=data_dir,
+    )
+    backtest_result: BacktestResult | None = None
+    if spec is not None:
+        # run_job writes its own artifact layout into a scratch dir; the
+        # cell contract below re-persists the SAME BacktestResult at the
+        # grid's ``{run_id}.trades.json`` path with the identity stamp, so
+        # viewers and --resume see an identical artifact either way.
+        with tempfile.TemporaryDirectory(prefix="tp_grid_cell_") as scratch:
+            job_result = run_job(spec, scratch, data_dir=data_dir)
+            backtest_result = BacktestResult.load(job_result.result_path)
+    if backtest_result is None:
+        engine_adapter = get_engine(request.engine)
+        # Shared request->config builder (#556): identical mapping to the one
+        # run_job and runner.cli run use. ``signal_exit_fill`` stays unset so the
+        # builder declares the engine's default — the legacy close fill on the
+        # frozen engines, next_open on native — keeping the persisted meta
+        # truthful exactly like the inline construction did.
+        config = build_backtest_config(
+            EngineRunRequest(
+                engine_name=request.engine,
+                strategy_name=Path(strategy).stem,
+                symbols=(symbol,),
+                timeframe=normalized_timeframe,
+                start_date=start_date,
+                end_date=end_date,
+                initial_capital=request.capital,
+                risk_per_trade_pct=request.risk_pct,
+                max_position_exposure_pct=request.max_position_exposure_pct,
+                max_leverage=request.max_leverage,
+                modeling_resolution=intrabar_resolution or "open_close",
+                data_dir=data_dir,
+                parameters=resolved_parameters,
+            ),
+            engine=engine_adapter,
+        )
+        errors = engine_adapter.validate_config(config)
+        if errors:
+            raise ValueError("; ".join(errors))
+
+        backtest_result = engine_adapter.run(config, strategy)
     backtest_result.meta.id = build_run_id(strategy, symbol, timeframe)
     if not keep_indicators:
         backtest_result.indicators = []
