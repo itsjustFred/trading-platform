@@ -213,8 +213,12 @@ def _track_read_task(
                 return
             exc = done.exception()
             if exc is not None:
+                # Fires for EVERY failed tracked read - one whose waiter timed
+                # out, one a prefetched read whose waiter saw the failure
+                # immediately, and one nobody waited for - so the message names
+                # the tracked read, not a timeout that may never have happened.
                 logger.warning(
-                    "Broker read finished after its waiter timed out",
+                    "Tracked broker/ledger read failed",
                     extra={"data": {"error": str(exc)}},
                 )
 
@@ -727,6 +731,7 @@ _NOT_DRIFT_REASONS = frozenset(
         "resolver_budget_exhausted",
         "resolver_no_match",
         "resolver_unreadable",
+        "unverified_attribution",
         "read_in_flight",
         "position_row_unreadable",
     }
@@ -1724,7 +1729,7 @@ class BrokerReconciliationManager:
                 _finding(
                     "position_attribution_unreadable",
                     account_id=account_id,
-                    error=f"ledger read failed: {exc}",
+                    error=f"ledger read failed: {exc!r}",
                 )
             ], False
 
@@ -1963,7 +1968,7 @@ class BrokerReconciliationManager:
                         _finding(
                             "position_attribution_unreadable",
                             **base_detail,
-                            error=str(exc),
+                            error=f"{exc!r}",
                             reason="resolver_unreadable",
                         )
                     )

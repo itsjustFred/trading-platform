@@ -3882,6 +3882,18 @@ def test_confirmed_position_drift_filters_the_degraded_classes() -> None:
         reason="resolver_no_match",
     )
     ambiguous = _finding("position_attribution_ambiguous", account_id="a")
+    # An orphan whose possible owners carry MIXED degraded reasons reports
+    # ``unverified_attribution`` - still a degraded mode, not drift.
+    mixed_owners = _finding(
+        "position_without_ledger_lot",
+        account_id="a",
+        reason="unverified_attribution",
+    )
+    resolver_unreadable = _finding(
+        "position_attribution_unreadable",
+        account_id="a",
+        reason="resolver_unreadable",
+    )
 
     # Net drift alone still counts.
     assert _net_drift([drift]) is True
@@ -3891,6 +3903,8 @@ def test_confirmed_position_drift_filters_the_degraded_classes() -> None:
     assert _confirmed_position_drift([], [budget]) is False
     assert _confirmed_position_drift([], [in_flight]) is False
     assert _confirmed_position_drift([], [resolver_refusal]) is False
+    assert _confirmed_position_drift([], [resolver_unreadable]) is False
+    assert _confirmed_position_drift([], [mixed_owners]) is False
     assert _confirmed_position_drift([], [ambiguous]) is False
     # A confirmed drift class does, and a mixed set confirms.
     assert _confirmed_position_drift([], [drift]) is True
