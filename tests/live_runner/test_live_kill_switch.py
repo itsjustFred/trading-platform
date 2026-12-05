@@ -43,6 +43,7 @@ from shared.database import (
     clear_live_kill_switch,
     set_live_kill_switch,
 )
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig, LiveSignal
 from tests.helpers.adapter import FakeLiveAdapter
 
@@ -197,7 +198,7 @@ def _add_account(database, account_id: str) -> str:
     the refuse-a-typo check in ``set_live_kill_switch`` can only answer for an
     ``live_accounts`` row it can actually read.
     """
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(LiveAccountModel(id=account_id, broker="alpaca", name=account_id))
         session.commit()
     return account_id
@@ -207,7 +208,7 @@ def _add_account(database, account_id: str) -> str:
 def account(isolated_db_sandbox):
     """One known live account: an account-scoped halt must name a real one."""
     database, _engine, _data_dir = isolated_db_sandbox
-    database.init_db()
+    _db_core.init_db()
     return _add_account(database, ACCOUNT)
 
 
@@ -330,7 +331,7 @@ def test_a_corrupt_stored_mode_fails_closed(isolated_db_sandbox, account) -> Non
     """
     import shared.database as database
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(database.LiveKillSwitchModel(scope=KILL_SWITCH_GLOBAL_SCOPE, mode="nonsense"))
         session.commit()
 
@@ -1628,7 +1629,7 @@ def test_a_mode_that_cannot_be_parsed_halts_entries_and_sweeps_nothing(
     """A corrupt row: fail closed on entries, never guess a destructive mode."""
     import shared.database as database
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveKillSwitchModel(scope=account, mode="liquidate-everything")
         )

@@ -216,7 +216,6 @@ from shared.database import (
     LIVE_DISPATCH_ENTRY_STATUSES,
     LIVE_DISPATCH_EXIT_STATUSES,
     LIVE_SUBMISSION_CLAIM_TTL_SECONDS,
-    DatabaseFileUnresolvableError,
     claim_live_deployment_submission,
     clear_live_deployment_stopped_enforced,
     flag_live_ledger_reconciliation,
@@ -239,6 +238,7 @@ from shared.database import (
     save_live_signal_rejection,
     update_service_status,
 )
+from shared.db.core import DatabaseFileUnresolvableError
 from shared.fill_keys import canonical_utc_timestamp
 from shared.logging import ensure_log_dir, get_logger
 from shared.lot_grid import floor_qty_to_step

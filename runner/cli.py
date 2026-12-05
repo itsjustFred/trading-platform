@@ -47,8 +47,8 @@ from runner.universe_provenance import (
 )
 from runner.walkforward import run_walkforward
 from shared import ohlcv_store
+from shared.backtest_store import save_result_to_sqlite
 from shared.constants import DATA_DIR, normalize_timeframe
-from shared.database import save_result_to_sqlite
 from shared.logging import ensure_log_dir, get_logger
 from shared.models import StrategyType
 from shared.sentry import initialize_sentry

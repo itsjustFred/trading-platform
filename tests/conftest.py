@@ -1570,26 +1570,27 @@ def _make_sandbox_db(monkeypatch, tmp_path: Path, *, create_schema: bool):
     sandbox too.
     """
     import shared.database as database
+    from shared.db import core as _db_core
 
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True)
     db_path = data_dir / "backtests.db"
 
-    engine = database.create_engine(
+    engine = _db_core.create_engine(
         f"sqlite:///{db_path.as_posix()}",
         connect_args={"check_same_thread": False},
     )
-    database.event.listen(engine, "connect", database._configure_sqlite_connection)
+    _db_core.event.listen(engine, "connect", _db_core._configure_sqlite_connection)
     if create_schema:
         database.SQLModel.metadata.create_all(engine)
 
-    monkeypatch.setattr(database, "ENGINE", engine)
-    monkeypatch.setattr(database, "DB_PATH", db_path)
-    monkeypatch.setattr(database, "DATA_DIR", data_dir)
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
+    monkeypatch.setattr(_db_core, "DB_PATH", db_path)
+    monkeypatch.setattr(_db_core, "DATA_DIR", data_dir)
     # False on purpose: tests (and production code paths) must still be able to
     # call init_db() and run _migrate_schema() — e.g. the per-deployment UNIQUE
     # index migrations in shared/database.py.
-    monkeypatch.setattr(database, "_DB_INITIALIZED", False)
+    monkeypatch.setattr(_db_core, "_DB_INITIALIZED", False)
 
     try:
         yield database, engine, data_dir
@@ -1702,8 +1703,10 @@ def seed_live_deployments(
     its deployment first, exactly like production code does. One definition, because several modules
     write signals against synthetic ids and every one of them predates the constraint.
     """
-    database.init_db()
-    with database.get_session() as session:
+    from shared.db import core as _db_core
+
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         if session.get(database.LiveAccountModel, account_id) is None:
             session.add(
                 database.LiveAccountModel(id=account_id, broker="fixture", name=account_id)
@@ -2082,12 +2085,12 @@ def _isolate_loss_breaker_state():
     from sqlalchemy import text
 
     import live_runner.loss_breaker as loss_breaker
-    import shared.database as database
+    from shared.db import core as _db_core
 
     # init_db first: the deletes below must hit real tables, and a failure
     # here is an isolation failure worth surfacing, not swallowing.
-    database.init_db()
-    with database.get_engine().begin() as conn:
+    _db_core.init_db()
+    with _db_core.get_engine().begin() as conn:
         conn.execute(text("DELETE FROM live_loss_breaker_state"))
         # ``ledger_reconciliation_*`` audit rows also latch breaker behaviour
         # (deployment P&L fails closed) and, unlike the state table, nothing

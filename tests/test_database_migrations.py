@@ -11,16 +11,11 @@ import pytest
 from sqlalchemy import func, text
 from sqlmodel import select
 
-from shared.database import (
-    BacktestRecord,
-    EquityPoint,
-    LiveSignalModel,
-    TradeRecord,
-    _normalize_optional_id,
-    get_session,
-    migrate_json_to_sqlite,
-    save_live_signal,
-)
+from shared.backtest_store import migrate_json_to_sqlite
+from shared.database import LiveSignalModel, save_live_signal
+from shared.db import core as _db_core
+from shared.db.core import _normalize_optional_id, get_session
+from shared.db.models import BacktestRecord, EquityPoint, TradeRecord
 from shared.models import (
     BacktestMeta,
     BacktestResult,
@@ -38,8 +33,8 @@ from tests.conftest import seed_live_deployments
 
 def test_backtest_record_equity_curve_persistence(isolated_db) -> None:
     """Test that equity_curve can be stored and retrieved from SQLite."""
-    database_module, _engine, _data_dir, _backtests_dir = isolated_db
-    database_module.init_db()
+    _database_module, _engine, _data_dir, _backtests_dir = isolated_db
+    _db_core.init_db()
 
     record_id = (
         "test_equity_curve_record_"
@@ -373,7 +368,7 @@ def _haltable_deployments(database, deployment_ids) -> None:
 
 
 def _deployment_status(database, deployment_id: str) -> str:
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.get(database.LiveDeploymentModel, deployment_id)
         assert row is not None
         return str(row.status)
@@ -449,7 +444,7 @@ def test_conflicting_broker_order_id_keeps_a_stopped_deployment_stopped(
         )
 
     assert _deployment_status(database, CONFLICT_DEPLOYMENT) == "STOPPED"
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.get(database.LiveDeploymentModel, CONFLICT_DEPLOYMENT)
         assert row.stopped_enforced_at is not None
     assert [
@@ -852,7 +847,7 @@ def legacy_db(isolated_db_no_schema):
 
 
 def test_migration_backfills_discord_id_from_metadata(legacy_db) -> None:
-    database, engine, _data_dir = legacy_db
+    _database, engine, _data_dir = legacy_db
     _legacy_signals_db(engine)
     _insert_legacy_signal(
         engine,
@@ -864,7 +859,7 @@ def test_migration_backfills_discord_id_from_metadata(legacy_db) -> None:
         engine, row_id="s2", timestamp="2024-01-01T00:01:00", metadata={"other": "x"}
     )
 
-    database.init_db()
+    _db_core.init_db()
 
     with engine.connect() as conn:
         rows = dict(
@@ -875,7 +870,7 @@ def test_migration_backfills_discord_id_from_metadata(legacy_db) -> None:
 
 
 def test_migration_fails_closed_for_duplicate_discord_ids_within_deployment(legacy_db) -> None:
-    database, engine, _data_dir = legacy_db
+    _database, engine, _data_dir = legacy_db
     _legacy_signals_db(engine)
     _insert_legacy_signal(
         engine,
@@ -891,7 +886,7 @@ def test_migration_fails_closed_for_duplicate_discord_ids_within_deployment(lega
     )
 
     with pytest.raises(RuntimeError, match="No rows were deleted"):
-        database.init_db()
+        _db_core.init_db()
 
     with engine.connect() as conn:
         columns = {
@@ -924,7 +919,7 @@ def test_migration_fails_closed_for_duplicate_discord_ids_within_deployment(lega
 
 
 def test_migration_discord_backfill_is_idempotent(legacy_db) -> None:
-    database, engine, _data_dir = legacy_db
+    _database, engine, _data_dir = legacy_db
     _legacy_signals_db(engine)
     _insert_legacy_signal(
         engine,
@@ -933,15 +928,15 @@ def test_migration_discord_backfill_is_idempotent(legacy_db) -> None:
         metadata={"discord_message_id": "D-1"},
     )
 
-    database.init_db()
+    _db_core.init_db()
     with engine.connect() as conn:
         before = dict(
             conn.execute(text("SELECT id, discord_message_id FROM live_signals")).fetchall()
         )
 
     # Force a second migration pass.
-    database._DB_INITIALIZED = False
-    database._migrate_schema()
+    _db_core._DB_INITIALIZED = False
+    _db_core._migrate_schema()
     with engine.connect() as conn:
         after = dict(
             conn.execute(text("SELECT id, discord_message_id FROM live_signals")).fetchall()
@@ -953,7 +948,7 @@ def test_migration_discord_backfill_is_idempotent(legacy_db) -> None:
 
 
 def test_equity_curve_column_add_and_backfill_happen_in_same_migration(isolated_db) -> None:
-    database, engine, _data_dir, _backtests_dir = isolated_db
+    _database, engine, _data_dir, _backtests_dir = isolated_db
     with engine.begin() as connection:
         connection.execute(text("ALTER TABLE backtests DROP COLUMN equity_curve"))
         connection.execute(
@@ -975,7 +970,7 @@ def test_equity_curve_column_add_and_backfill_happen_in_same_migration(isolated_
             {"id": "bt_legacy", "time": "2024-01-01", "equity": 123.0},
         )
 
-    database._migrate_schema()
+    _db_core._migrate_schema()
 
     with engine.connect() as connection:
         curve = connection.execute(
@@ -986,8 +981,8 @@ def test_equity_curve_column_add_and_backfill_happen_in_same_migration(isolated_
 
 
 def test_equity_curve_backfill_from_equity_points(isolated_db) -> None:
-    database, _engine, _data_dir, _bt = isolated_db
-    database.init_db()
+    _database, _engine, _data_dir, _bt = isolated_db
+    _db_core.init_db()
     with get_session() as session:
         session.add(
             BacktestRecord(id="bt_pts", strategies=["s"], engine="native", equity_curve=[])
@@ -997,8 +992,8 @@ def test_equity_curve_backfill_from_equity_points(isolated_db) -> None:
         session.commit()
 
     # Re-run schema migration to trigger the equity_curve backfill.
-    database._DB_INITIALIZED = False
-    database._migrate_schema()
+    _db_core._DB_INITIALIZED = False
+    _db_core._migrate_schema()
 
     with get_session() as session:
         record = session.get(BacktestRecord, "bt_pts")
@@ -1008,8 +1003,8 @@ def test_equity_curve_backfill_from_equity_points(isolated_db) -> None:
 
 
 def test_equity_curve_backfill_from_json_file(isolated_db) -> None:
-    database, _engine, _data_dir, backtests_dir = isolated_db
-    database.init_db()
+    _database, _engine, _data_dir, backtests_dir = isolated_db
+    _db_core.init_db()
     with get_session() as session:
         session.add(
             BacktestRecord(id="bt_json", strategies=["s"], engine="native", equity_curve=[])
@@ -1029,8 +1024,8 @@ def test_equity_curve_backfill_from_json_file(isolated_db) -> None:
         encoding="utf-8",
     )
 
-    database._DB_INITIALIZED = False
-    database._migrate_schema()
+    _db_core._DB_INITIALIZED = False
+    _db_core._migrate_schema()
 
     with get_session() as session:
         record = session.get(BacktestRecord, "bt_json")
@@ -1039,8 +1034,8 @@ def test_equity_curve_backfill_from_json_file(isolated_db) -> None:
 
 
 def test_equity_curve_backfill_rejects_json_with_mismatched_id(isolated_db) -> None:
-    database, _engine, _data_dir, backtests_dir = isolated_db
-    database.init_db()
+    _database, _engine, _data_dir, backtests_dir = isolated_db
+    _db_core.init_db()
     with get_session() as session:
         session.add(
             BacktestRecord(id="bt_target", strategies=["s"], engine="native", equity_curve=[])
@@ -1057,8 +1052,8 @@ def test_equity_curve_backfill_rejects_json_with_mismatched_id(isolated_db) -> N
         encoding="utf-8",
     )
 
-    database._DB_INITIALIZED = False
-    database._migrate_schema()
+    _db_core._DB_INITIALIZED = False
+    _db_core._migrate_schema()
 
     with get_session() as session:
         record = session.get(BacktestRecord, "bt_target")
@@ -1067,8 +1062,8 @@ def test_equity_curve_backfill_rejects_json_with_mismatched_id(isolated_db) -> N
 
 
 def test_equity_curve_backfill_does_not_overwrite_non_empty(isolated_db) -> None:
-    database, _engine, _data_dir, _backtests_dir = isolated_db
-    database.init_db()
+    _database, _engine, _data_dir, _backtests_dir = isolated_db
+    _db_core.init_db()
     original = [{"time": "2024-01-01", "equity": 1.0}]
     with get_session() as session:
         session.add(
@@ -1078,8 +1073,8 @@ def test_equity_curve_backfill_does_not_overwrite_non_empty(isolated_db) -> None
         session.add(EquityPoint(backtest_id="bt_keep", time="2099-01-01", equity=999.0))
         session.commit()
 
-    database._DB_INITIALIZED = False
-    database._migrate_schema()
+    _db_core._DB_INITIALIZED = False
+    _db_core._migrate_schema()
 
     with get_session() as session:
         record = session.get(BacktestRecord, "bt_keep")
@@ -1087,8 +1082,8 @@ def test_equity_curve_backfill_does_not_overwrite_non_empty(isolated_db) -> None
 
 
 def test_migrate_json_tops_up_empty_equity_curve_when_skipping(isolated_db) -> None:
-    database, _engine, _data_dir, backtests_dir = isolated_db
-    database.init_db()
+    _database, _engine, _data_dir, backtests_dir = isolated_db
+    _db_core.init_db()
     # Existing row with an empty equity_curve (simulates earlier migration).
     with get_session() as session:
         session.add(
@@ -1135,8 +1130,8 @@ def test_upserting_an_existing_account_preserves_is_demo(isolated_db) -> None:
     keeps working, it just stops being reported as demo.
     """
     database, _engine, _data_dir, _backtests_dir = isolated_db
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(
             database.LiveAccountModel(
                 id="acct-demo", broker="ctrader", name="demo", is_demo=True
@@ -1148,7 +1143,7 @@ def test_upserting_an_existing_account_preserves_is_demo(isolated_db) -> None:
         [LiveAccountConfig(id="acct-demo", broker="ctrader", name="renamed")]
     )
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.get(database.LiveAccountModel, "acct-demo")
     assert row is not None
     assert row.is_demo is True, "re-saving the account reset a stored is_demo flag"
@@ -1163,8 +1158,8 @@ def test_migrate_schema_adds_is_demo_to_a_legacy_live_accounts_table(isolated_db
     columns in `backtests`. Production's definition is `NOT NULL DEFAULT 0`; a migrated database
     must end up with the same shape as a fresh one.
     """
-    database, _engine, _data_dir, _backtests_dir = isolated_db
-    db_path = Path(database.DB_PATH)
+    _database, _engine, _data_dir, _backtests_dir = isolated_db
+    db_path = Path(_db_core.DB_PATH)
     conn = sqlite3.connect(db_path)
     try:
         conn.execute("DROP TABLE live_accounts")
@@ -1173,7 +1168,7 @@ def test_migrate_schema_adds_is_demo_to_a_legacy_live_accounts_table(isolated_db
     finally:
         conn.close()
 
-    database._migrate_schema()
+    _db_core._migrate_schema()
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
@@ -1207,7 +1202,7 @@ def test_migrate_schema_parents_smoke_orphans_and_lands_the_foreign_key(legacy_d
     the two halves together - the unit tests each exercise a piece, and neither would fail if
     `_migrate_schema` forgot to call them in that order.
     """
-    database, engine, _data_dir = legacy_db
+    _database, engine, _data_dir = legacy_db
     _legacy_signals_db(engine)
     with engine.begin() as conn:
         # A smoke orphan rather than the fixture's default 'dep'-parented row: this is the shape the
@@ -1221,7 +1216,7 @@ def test_migrate_schema_parents_smoke_orphans_and_lands_the_foreign_key(legacy_d
             )
         )
 
-    database.init_db()
+    _db_core.init_db()
 
     with engine.connect() as conn:
         fks = conn.execute(text("PRAGMA foreign_key_list(live_signals)")).fetchall()
@@ -1313,7 +1308,8 @@ def test_reconcile_takes_write_lock_before_re_reading(isolated_db, signal_parent
     """
     from sqlalchemy import event
 
-    from shared.database import _reconcile_existing_live_signal, get_engine
+    from shared.database import _reconcile_existing_live_signal
+    from shared.db.core import get_engine
 
     first_id, _ = save_live_signal(
         _make_live_signal(discord_message_id="ord-lock-1", broker_order_id="")
@@ -1370,7 +1366,7 @@ def test_both_duplicate_skip_paths_log_the_one_shared_line(isolated_db, signal_p
     because the trading loggers set ``propagate = False`` and caplog would see nothing.
     """
     from shared.database import _reconcile_existing_live_signal
-    from shared.database import logger as db_logger
+    from shared.db.core import logger as db_logger
 
     messages: list[str] = []
 

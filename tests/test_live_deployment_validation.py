@@ -59,7 +59,8 @@ def _seed_accounts(database) -> None:
 
 def _insert_stored(database, deployment: LiveDeploymentConfig) -> None:
     """Write the row directly, bypassing ``create_live_deployment``'s checks."""
-    from shared.database import LiveDeploymentModel, get_session, init_db
+    from shared.database import LiveDeploymentModel
+    from shared.db.core import get_session, init_db
 
     init_db()
     with get_session() as session:

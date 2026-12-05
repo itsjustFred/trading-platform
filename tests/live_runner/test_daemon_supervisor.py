@@ -27,6 +27,7 @@ from live_runner.shutdown import (
     WORKER_JOIN_TIMEOUT_SECONDS,
     ShutdownCoordinator,
 )
+from shared.db import core as _db_core
 
 ACCOUNT_ID = "acct-1"
 PHASE_BUDGET = 0.05
@@ -1039,7 +1040,7 @@ class TestLockPath:
         or auditing the file must see the real path, not the symlink alias.
         ``database_lock_path`` re-resolves downstream, but that does not
         excuse the resolver's own return value."""
-        from shared.database import database_file_for_url
+        from shared.db.core import database_file_for_url
 
         real_db = tmp_path / "live.db"
         real_db.touch()
@@ -1070,7 +1071,7 @@ class TestLockPath:
         only in the ``live_db_path`` wrapper: a non-SQLite URL must raise, with
         credentials redacted from the message and the offending scheme named
         so the operator sees *why* it was refused."""
-        from shared.database import DatabaseFileUnresolvableError, database_file_for_url
+        from shared.db.core import DatabaseFileUnresolvableError, database_file_for_url
 
         with pytest.raises(DatabaseFileUnresolvableError) as excinfo:
             database_file_for_url("postgresql://user:pw@localhost/trading")
@@ -1098,7 +1099,7 @@ class TestLockPath:
         """Refusal messages name the scheme (non-SQLite) or the extracted
         file path (SQLite) - never the URL, whose userinfo and query can
         carry secrets that must not reach the journal or an alert."""
-        from shared.database import DatabaseFileUnresolvableError, database_file_for_url
+        from shared.db.core import DatabaseFileUnresolvableError, database_file_for_url
 
         with pytest.raises(DatabaseFileUnresolvableError) as excinfo:
             database_file_for_url(url)
@@ -1110,7 +1111,7 @@ class TestLockPath:
     def test_sqlite_refusals_name_the_path_not_the_url(self) -> None:
         """A SQLite URL is named by the extracted path only: a ``?password=``
         query on an otherwise-refused URL must not leak into the message."""
-        from shared.database import DatabaseFileUnresolvableError, database_file_for_url
+        from shared.db.core import DatabaseFileUnresolvableError, database_file_for_url
 
         with pytest.raises(DatabaseFileUnresolvableError) as excinfo:
             database_file_for_url("sqlite://?mode=memory&password=sqlite-secret-7")
@@ -1131,7 +1132,7 @@ class TestLockPath:
         """An in-memory URL is refused with its own reason - "in-memory" - so
         an operator testing with ``:memory:`` is told the live daemon needs a
         file, not that the URL is malformed."""
-        from shared.database import DatabaseFileUnresolvableError, database_file_for_url
+        from shared.db.core import DatabaseFileUnresolvableError, database_file_for_url
 
         with pytest.raises(DatabaseFileUnresolvableError, match="in-memory SQLite"):
             database_file_for_url(url)
@@ -1141,7 +1142,7 @@ class TestLockPath:
     ) -> None:
         """A bare ``sqlite://`` names no file for a different reason than
         ``:memory:``: the message must not call it in-memory."""
-        from shared.database import DatabaseFileUnresolvableError, database_file_for_url
+        from shared.db.core import DatabaseFileUnresolvableError, database_file_for_url
 
         with pytest.raises(DatabaseFileUnresolvableError) as excinfo:
             database_file_for_url("sqlite://")
@@ -1155,16 +1156,12 @@ class TestLockPath:
         the driver a different filename than this resolver computed, startup
         refuses rather than placing the single-instance lock beside a file
         the daemon is not trading."""
-        import shared.database as database
-        from shared.database import (
-            DatabaseFileUnresolvableError,
-            database_file_for_url,
-        )
+        from shared.db.core import DatabaseFileUnresolvableError, database_file_for_url
 
         class _DivergentURL:
             database = "/somewhere/else.db"
 
-        monkeypatch.setattr(database, "make_url", lambda url: _DivergentURL())
+        monkeypatch.setattr(_db_core, "make_url", lambda url: _DivergentURL())
         with pytest.raises(
             DatabaseFileUnresolvableError, match="hands the driver"
         ):
@@ -1177,16 +1174,12 @@ class TestLockPath:
         the parser failed - not claim it handed the driver a different
         filename, which would send the operator chasing a divergence that
         does not exist."""
-        import shared.database as database
-        from shared.database import (
-            DatabaseFileUnresolvableError,
-            database_file_for_url,
-        )
+        from shared.db.core import DatabaseFileUnresolvableError, database_file_for_url
 
         def _boom(url: str) -> None:
             raise ValueError("bad url")
 
-        monkeypatch.setattr(database, "make_url", _boom)
+        monkeypatch.setattr(_db_core, "make_url", _boom)
         with pytest.raises(
             DatabaseFileUnresolvableError, match="could not be parsed"
         ) as excinfo:
@@ -1200,13 +1193,12 @@ class TestLockPath:
         resolver decodes them the way the driver does, which ``make_url``
         deliberately does not - the engine-parity tests are their
         enforcement."""
-        import shared.database as database
-        from shared.database import database_file_for_url
+        from shared.db.core import database_file_for_url
 
         class _DivergentURL:
             database = "file:anything-at-all"
 
-        monkeypatch.setattr(database, "make_url", lambda url: _DivergentURL())
+        monkeypatch.setattr(_db_core, "make_url", lambda url: _DivergentURL())
         target = tmp_path / "uri target.db"
         url = f"sqlite:///file:{target}?uri=true"
         assert database_file_for_url(url) == target.resolve()
@@ -1216,7 +1208,7 @@ class TestLockPath:
         SQLite itself refuses non-localhost authorities, so the resolver must
         not invent ``/db.db`` for the lock to sit beside - and the refusal
         names the authority as the cause, not a generic missing path."""
-        from shared.database import DatabaseFileUnresolvableError, database_file_for_url
+        from shared.db.core import DatabaseFileUnresolvableError, database_file_for_url
 
         with pytest.raises(DatabaseFileUnresolvableError, match="authority"):
             database_file_for_url(
@@ -1229,7 +1221,7 @@ class TestLockPath:
         """``database_lock_path`` canonicalises itself: a symlinked database
         path must select the real file's lock, not a second lock beside the
         alias."""
-        from shared.database import database_lock_path
+        from shared.db.core import database_lock_path
 
         real = tmp_path / "real.db"
         real.touch()
@@ -1251,7 +1243,7 @@ class TestLockPath:
         self, url: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Fail closed: a guessed lock path would exclude nobody."""
-        from shared.database import DatabaseFileUnresolvableError
+        from shared.db.core import DatabaseFileUnresolvableError
 
         monkeypatch.setenv("DATABASE_URL", url)
         with pytest.raises(DatabaseFileUnresolvableError):
@@ -1268,7 +1260,7 @@ class TestRunDaemonRefusal:
         re-raises it and ``daemon_cli`` maps it to ``EXIT_START_REFUSED`` -
         a misconfiguration is loud, not a guess and not a crash."""
         import live_runner.daemon as daemon
-        from shared.database import DatabaseFileUnresolvableError
+        from shared.db.core import DatabaseFileUnresolvableError
 
         monkeypatch.setenv(
             "DATABASE_URL", "postgresql://user:s3cr3t-pw@localhost/trading"
@@ -1364,7 +1356,7 @@ class TestEngineParity:
     """The resolved path must equal the file the engine actually creates.
 
     ``file:`` URIs are the deliberate exemption from the startup
-    ``make_url`` parity check in ``shared.database.database_file_for_url``:
+    ``make_url`` parity check in ``_db_core.database_file_for_url``:
     the resolver decodes them the way the sqlite driver does, which
     ``make_url`` deliberately does not - comparing the two would
     false-positive. This class is their enforcement instead: every pinned
@@ -1395,7 +1387,7 @@ class TestEngineParity:
     ) -> None:
         from sqlalchemy import create_engine, text
 
-        from shared.database import database_file_for_url
+        from shared.db.core import database_file_for_url
 
         monkeypatch.chdir(tmp_path)
         url = url_template.format(name="parity")
@@ -1417,7 +1409,7 @@ class TestEngineParity:
         keeps the percent signs, so the lock must too."""
         from sqlalchemy import create_engine, text
 
-        from shared.database import database_file_for_url
+        from shared.db.core import database_file_for_url
 
         monkeypatch.chdir(tmp_path)
         url = "sqlite:///my%20db.db"
@@ -1437,7 +1429,7 @@ class TestEngineParity:
         """In ``uri=true`` mode SQLite itself decodes ``%20`` in the filename."""
         from sqlalchemy import create_engine, text
 
-        from shared.database import database_file_for_url
+        from shared.db.core import database_file_for_url
 
         monkeypatch.chdir(tmp_path)
         url = "sqlite:///file:my%20uri.db?uri=true"
@@ -1458,7 +1450,7 @@ class TestEngineParity:
         literal filename, so the lock must sit beside THAT file."""
         from sqlalchemy import create_engine, text
 
-        from shared.database import database_file_for_url
+        from shared.db.core import database_file_for_url
 
         monkeypatch.chdir(tmp_path)
         url = "sqlite:///hash#frag.db"
@@ -1479,7 +1471,7 @@ class TestEngineParity:
         fragment delimiter: ``file:hash#frag.db`` opens ``hash``."""
         from sqlalchemy import create_engine, text
 
-        from shared.database import database_file_for_url
+        from shared.db.core import database_file_for_url
 
         monkeypatch.chdir(tmp_path)
         url = "sqlite:///file:hash#frag.db?uri=true"
@@ -1500,7 +1492,7 @@ class TestEngineParity:
         filename, ``#`` included: the engine opens ``file:lit#x.db``."""
         from sqlalchemy import create_engine, text
 
-        from shared.database import database_file_for_url
+        from shared.db.core import database_file_for_url
 
         monkeypatch.chdir(tmp_path)
         url = "sqlite:///file:lit#x.db"

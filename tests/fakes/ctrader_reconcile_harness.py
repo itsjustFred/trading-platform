@@ -23,6 +23,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from shared.db import core as _db_core
+
 ACCOUNT = "ctrader-reconcile-harness"
 DEPLOYMENT = "dep-reconcile-harness"
 SYMBOL = "EURUSD"
@@ -37,22 +39,22 @@ def _sandbox_database(db_dir: Path) -> Any:
     data_dir = db_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     db_path = data_dir / "backtests.db"
-    engine = database.create_engine(
+    engine = _db_core.create_engine(
         f"sqlite:///{db_path.as_posix()}",
         connect_args={"check_same_thread": False},
     )
-    database.event.listen(engine, "connect", database._configure_sqlite_connection)
+    _db_core.event.listen(engine, "connect", _db_core._configure_sqlite_connection)
     database.SQLModel.metadata.create_all(engine)
-    database.ENGINE = engine
-    database.DB_PATH = db_path
-    database.DATA_DIR = data_dir
-    database._DB_INITIALIZED = False
+    _db_core.ENGINE = engine
+    _db_core.DB_PATH = db_path
+    _db_core.DATA_DIR = data_dir
+    _db_core._DB_INITIALIZED = False
     return database
 
 
 def _seed(database: Any) -> None:
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         if session.get(database.LiveAccountModel, ACCOUNT) is None:
             session.add(
                 database.LiveAccountModel(id=ACCOUNT, broker="fixture", name=ACCOUNT)
@@ -104,7 +106,7 @@ def _ledger(database: Any) -> float:
 
 
 def _executions(database: Any) -> list[Any]:
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         return list(session.query(database.LiveExecutionModel).all())
 
 
@@ -819,13 +821,13 @@ def _scoped_stop_soak(root: Path, *, manual: bool) -> dict[str, Any]:
     )
 
     database = _sandbox_database(root / "db")
-    database.init_db()
+    _db_core.init_db()
     DEP_A = "11111111-1111-1111-1111-111111111111"
     DEP_B = "22222222-2222-2222-2222-222222222222"
     POS_A, POS_B, POS_MANUAL = 500001, 500002, 500003
     ORDER_A_LIMIT, ORDER_B_LIMIT = 910001, 920001
     ORDER_A_OPEN, ORDER_B_OPEN = 810001, 820001
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveAccountModel(
                 id=ACCOUNT, broker="ctrader", name=ACCOUNT, is_demo=True

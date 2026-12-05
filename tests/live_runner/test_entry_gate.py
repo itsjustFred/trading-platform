@@ -38,6 +38,7 @@ from shared.database import (
     get_live_deployment,
     set_live_kill_switch,
 )
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig, LiveSignal
 from tests.helpers.adapter import FakeLiveAdapter
 
@@ -182,9 +183,9 @@ def _trade_signal(live_signal: LiveSignal) -> TradeSignal:
 
 @pytest.fixture
 def account(isolated_db_sandbox):
-    database, _engine, _data_dir = isolated_db_sandbox
-    database.init_db()
-    with database.get_session() as session:
+    _database, _engine, _data_dir = isolated_db_sandbox
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(LiveAccountModel(id=ACCOUNT, broker="alpaca", name=ACCOUNT))
         session.commit()
     return ACCOUNT
@@ -193,8 +194,8 @@ def account(isolated_db_sandbox):
 def _seed_deployment(
     database, *, status: str, settings: dict[str, Any] | None = None
 ) -> LiveDeploymentConfig:
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(LiveAccountModel(id=ACCOUNT, broker="alpaca", name=ACCOUNT))
         session.add(
             database.LiveDeploymentModel(
@@ -721,7 +722,7 @@ def test_leased_entry_gate_rows(
     characterization, not a silent FK failure.
     """
     database, _engine, _data_dir = isolated_db_sandbox
-    database.init_db()
+    _db_core.init_db()
 
     use_real_claim = kwargs.get("use_real_claim", False)
     is_exit = kwargs["is_exit"]
@@ -796,7 +797,7 @@ def test_leased_entry_gate_rows(
     assert events == expected_events
     assert len(adapter.submitted) == submitted
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = list(
             session.exec(select(LiveSignalRejectionModel)).all()
         )
@@ -1162,7 +1163,7 @@ def test_leased_submit_runs_the_gate_seams_in_order(
     """Leased path: the same prepare seams, then halt re-check -> claim ->
     halt re-check -> caps -> halt re-check -> submit."""
     database, _engine, _data_dir = isolated_db_sandbox
-    database.init_db()
+    _db_core.init_db()
     deployment = _seed_deployment(database, status="ACTIVE")
     live_signal = _entry_signal(deployment)
     adapter = _Adapter()
@@ -1318,7 +1319,7 @@ def test_leased_entry_with_unknown_level_key_is_refused_and_recorded(
     one: outcome ``refused``, a ``live_signal_rejections`` row at stage
     ``prepare`` whose reason names the offending key, and nothing claimed."""
     database, _engine, _data_dir = isolated_db_sandbox
-    database.init_db()
+    _db_core.init_db()
     deployment = _seed_deployment(database, status="ACTIVE")
     live_signal = _entry_signal(deployment)
     live_signal.metadata["stopLoss"] = 90.0
@@ -1334,7 +1335,7 @@ def test_leased_entry_with_unknown_level_key_is_refused_and_recorded(
     assert events == []
     assert adapter.submitted == []
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = list(session.exec(select(LiveSignalRejectionModel)).all())
     assert len(rows) == 1
     assert rows[0].stage == "prepare"
@@ -1359,7 +1360,7 @@ def test_leased_unknown_level_key_refusal_pins_decision_reason(
     ``reason == "unknown_level_keys"`` on the decision - deleting it would
     fall through to the generic handler's ``pre_submission_error``."""
     database, _engine, _data_dir = isolated_db_sandbox
-    database.init_db()
+    _db_core.init_db()
     deployment = _seed_deployment(database, status="ACTIVE")
     live_signal = _entry_signal(deployment)
     live_signal.metadata["stopLoss"] = 90.0

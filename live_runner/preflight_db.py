@@ -27,7 +27,8 @@ from live_runner.deployment_policy import (
     untradeable_signal_source_reason,
 )
 from shared.constants import normalize_symbols, normalize_timeframe
-from shared.database import LiveDeploymentModel, database_file_for_url
+from shared.database import LiveDeploymentModel
+from shared.db.core import database_file_for_url
 from shared.models import LiveDeploymentConfig
 
 #: (strategy_name, account_id): how a YAML deployment and a DB row are matched.
@@ -77,7 +78,7 @@ def resolve_db_path(explicit: str | Path | None = None) -> Path:
     An explicit empty path is still explicit: it names no file and fails the existence check,
     rather than quietly checking the default database instead. Every branch resolves to the
     real file: ``DATABASE_URL`` and ``DATA_DIR`` branches go through
-    ``shared.database.database_file_for_url`` (a symlinked database is checked
+    ``_db_core.database_file_for_url`` (a symlinked database is checked
     where it really is); an explicit path resolves with ``Path.resolve()``,
     which follows symlinks but applies no URL decoding - an explicit value is
     a filesystem path, not a URL.

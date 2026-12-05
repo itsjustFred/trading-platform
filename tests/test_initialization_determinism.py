@@ -16,22 +16,24 @@ from types import SimpleNamespace
 
 import pytest
 
+from shared.db import core as _db_core
+
 
 def test_database_import_does_not_create_engine(monkeypatch, tmp_path: Path) -> None:
     """Importing shared.database must not eagerly create a SQLAlchemy engine."""
-    import shared.database as database
+    import shared.database  # noqa: F401
 
     # Restore the process-global module state this test touches (the memoized
     # engine and the create_engine/event indirections) so later tests see the
     # same state regardless of execution order.
-    original_engine = database._ENGINE
-    original_create_engine = database.create_engine
-    original_event = database.event
+    original_engine = _db_core._ENGINE
+    original_create_engine = _db_core.create_engine
+    original_event = _db_core.event
     try:
         monkeypatch.setenv("DATA_DIR", str(tmp_path))
         monkeypatch.setenv("TRADING_DATA_DIR", str(tmp_path))
         monkeypatch.delenv("DATABASE_URL", raising=False)
-        monkeypatch.setattr(database, "_ENGINE", None)
+        monkeypatch.setattr(_db_core, "_ENGINE", None)
 
         created: list[str] = []
 
@@ -40,29 +42,28 @@ def test_database_import_does_not_create_engine(monkeypatch, tmp_path: Path) -> 
                 self.url = url
                 created.append(url)
 
-        monkeypatch.setattr(database, "create_engine", _RecordingEngine)
+        monkeypatch.setattr(_db_core, "create_engine", _RecordingEngine)
         monkeypatch.setattr(
-            database, "event", SimpleNamespace(listen=lambda *a, **k: None)
+            _db_core, "event", SimpleNamespace(listen=lambda *a, **k: None)
         )
 
         # No engine may exist before the first get_engine() call...
-        assert database._ENGINE is None
+        assert _db_core._ENGINE is None
         assert not created
         # ...and the first call creates exactly one.
-        engine = database.get_engine()
+        engine = _db_core.get_engine()
         assert created == [engine.url]
     finally:
-        database.create_engine = original_create_engine
-        database.event = original_event
-        database._ENGINE = original_engine
+        _db_core.create_engine = original_create_engine
+        _db_core.event = original_event
+        _db_core._ENGINE = original_engine
 
 
 def test_database_engine_is_lazy_and_cached(monkeypatch, tmp_path: Path) -> None:
     """The engine is created on first access and memoized for the process."""
-    import shared.database as database
 
-    first = database.get_engine()
-    second = database.get_engine()
+    first = _db_core.get_engine()
+    second = _db_core.get_engine()
     assert first is second
 
 
@@ -74,18 +75,17 @@ def test_database_engine_reflects_data_dir_override(monkeypatch, tmp_path: Path)
     the new path.
     """
     import shared.constants as constants
-    import shared.database as database
 
-    engine_before = database.get_engine()
+    engine_before = _db_core.get_engine()
     constants.set_data_dir(tmp_path)
     try:
-        assert database.DB_PATH == tmp_path / "backtests.db"
-        engine_after = database.get_engine()
+        assert _db_core.DB_PATH == tmp_path / "backtests.db"
+        engine_after = _db_core.get_engine()
         assert engine_after is not engine_before, "stale engine must be replaced"
         assert engine_after.url.render_as_string(hide_password=False) == (
             f"sqlite:///{(tmp_path / 'backtests.db').as_posix()}"
         )
-        with database.get_session() as session:
+        with _db_core.get_session() as session:
             assert str(session.bind.url.render_as_string(hide_password=False)) == (
                 f"sqlite:///{(tmp_path / 'backtests.db').as_posix()}"
             )
@@ -97,11 +97,10 @@ def test_database_engine_honors_environment_database_url(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """An explicit DATABASE_URL wins over the derived sqlite path."""
-    import shared.database as database
 
     url = f"sqlite:///{(tmp_path / 'explicit.db').as_posix()}"
     monkeypatch.setenv("DATABASE_URL", url)
-    engine = database._create_database_engine()
+    engine = _db_core._create_database_engine()
     assert engine.url.render_as_string(hide_password=False) == url
 
 
@@ -171,11 +170,10 @@ def test_database_url_from_env_is_used_without_dotenv_reload(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A DATABASE_URL set before import is honored; import order must not matter."""
-    import shared.database as database
 
     url = f"sqlite:///{(tmp_path / 'explicit2.db').as_posix()}"
     monkeypatch.setenv("DATABASE_URL", url)
-    assert database._create_database_engine().url.render_as_string(hide_password=False) == url
+    assert _db_core._create_database_engine().url.render_as_string(hide_password=False) == url
 
 
 def test_data_dir_resolution_is_deterministic(tmp_path: Path, monkeypatch) -> None:

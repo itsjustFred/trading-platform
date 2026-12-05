@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+import shared.backtest_store as _backtest_store
+from shared.db import core as _db_core
 from shared.models import (
     BacktestMeta,
     BacktestResult,
@@ -105,7 +107,6 @@ def isolated_viewer(monkeypatch, tmp_path):
     real SQLite engine is redirected to an isolated file so tests never
     touch the developer's data directory.
     """
-    import shared.database as database
     import viewer.main as viewer_main_module
     import viewer.state as state_module
 
@@ -119,19 +120,19 @@ def isolated_viewer(monkeypatch, tmp_path):
         monkeypatch.setattr(module, "OPTIMIZATIONS_DIR", tmp_path / "optimizations")
         monkeypatch.setattr(module, "PORTFOLIOS_DIR", tmp_path / "portfolios")
 
-    engine = database.create_engine(
+    engine = _db_core.create_engine(
         f"sqlite:///{(tmp_path / 'viewer-tests.db').as_posix()}",
         connect_args={"check_same_thread": False},
     )
-    monkeypatch.setattr(database, "ENGINE", engine)
-    monkeypatch.setattr(database, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(database, "_DB_INITIALIZED", False)
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
+    monkeypatch.setattr(_db_core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(_db_core, "_DB_INITIALIZED", False)
 
     result = _seeded_backtest_result()
     backtests_dir = tmp_path / "backtests"
     backtests_dir.mkdir(parents=True, exist_ok=True)
     result.save(backtests_dir / f"{SEED_BACKTEST_ID}.trades.json")
-    database.save_result_to_sqlite(result)
+    _backtest_store.save_result_to_sqlite(result)
     _seed_benchmark_ohlcv(tmp_path)
     state_module._BACKTEST_META_CACHE.clear()
 

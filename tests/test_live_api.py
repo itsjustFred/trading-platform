@@ -7,7 +7,10 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+import shared.backtest_store as _backtest_store
 from live_runner.broker_order_conflicts import CONFLICT_SCAN_LIMIT
+from shared.db import core as _db_core
+from shared.db import models as _db_models
 from shared.models import (
     LiveAccount,
     LiveAccountConfig,
@@ -2015,7 +2018,7 @@ def test_get_live_accounts_still_creates_unknown_accounts(isolated_db, monkeypat
         [{"id": "acc-new", "broker": "alpaca", "name": "new", "is_demo": True}],
     )
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.get(database.LiveAccountModel, "acc-new")
         assert row is not None
         assert row.broker == "alpaca"
@@ -2045,7 +2048,7 @@ def test_discovery_does_not_erase_a_stored_identity(isolated_db, monkeypatch) ->
         [{"id": "acc-keep", "broker": "ctrader", "name": "renamed"}],
     )
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.get(database.LiveAccountModel, "acc-keep")
         assert row.name == "renamed", "the observed field should still be updated"
         assert row.ctid == "ctid-keep"
@@ -2221,7 +2224,7 @@ def test_a_submission_claim_expires_while_the_first_submit_is_still_running(
     # the lease it would take, so it cannot shorten the wait - which is why the
     # first claim here uses a short TTL and the second a long one. A fake clock
     # moves the lease past its TTL without a real sleep.
-    now = [database_module._utcnow_naive()]
+    now = [_db_core._utcnow_naive()]
     monkeypatch.setattr(database_module, "_utcnow_naive", lambda: now[0])
     first = database_module.claim_live_deployment_submission(
         deployment_id, "token-first", ttl_seconds=0.3
@@ -2686,7 +2689,7 @@ def test_a_legacy_services_table_gains_the_column(isolated_db_sandbox):
     import sqlite3 as _sqlite3
     from pathlib import Path
 
-    database_module, engine, _data_dir = isolated_db_sandbox
+    _database_module, engine, _data_dir = isolated_db_sandbox
     db_path = Path(str(engine.url).replace("sqlite:///", ""))
 
     # Rebuild `services` in the pre-column shape, then re-run the migration.
@@ -2701,7 +2704,7 @@ def test_a_legacy_services_table_gains_the_column(isolated_db_sandbox):
         )
         con.execute("DROP TABLE services_new")
 
-    database_module._migrate_schema()
+    _db_core._migrate_schema()
 
     with _sqlite3.connect(str(db_path)) as con:
         cols = {r[1] for r in con.execute("PRAGMA table_info('services')")}
@@ -2780,7 +2783,7 @@ def test_the_migrations_apply_to_a_population_shaped_like_production(isolated_db
             )
             con.execute(f"DROP TABLE {table}_pre_column")
 
-    database_module._migrate_schema()
+    _db_core._migrate_schema()
 
     with _sqlite3.connect(str(db_path)) as con:
         svc = {r[1] for r in con.execute("PRAGMA table_info('services')")}
@@ -2867,7 +2870,7 @@ def test_a_refused_status_change_is_still_recorded_as_an_attempt(isolated_db_san
         # A second, independent session, because the one under test still holds
         # the write in its own open transaction - a read there sees the
         # uncommitted row and cannot see this bug at all.
-        with database_module.get_session() as verify:
+        with _db_core.get_session() as verify:
             return verify.execute(
                 database_module.text(
                     "SELECT last_attempt_at FROM services WHERE id = :sid"
@@ -3031,7 +3034,7 @@ def test_deleting_a_deployment_with_history_is_a_conflict_and_restores_the_statu
             status="ACTIVE",
         )
     )
-    with database_module.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database_module.LiveSignalModel(
                 id=str(_uuid.uuid4()),
@@ -3095,7 +3098,7 @@ def test_a_refused_delete_keeps_the_stop_enforcement_stamp(
             status="STOPPED",
         )
     )
-    with database_module.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database_module.LiveSignalModel(
                 id=str(_uuid.uuid4()),
@@ -3286,10 +3289,10 @@ def _expire_a_submission_lease(database_module, deployment_id: str) -> None:
     assert database_module.claim_live_deployment_submission(
         deployment_id, "token-expired", ttl_seconds=0.01
     ), "precondition: the lease must be taken while the deployment is ACTIVE"
-    with database_module.get_session() as session:
+    with _db_core.get_session() as session:
         claim = session.get(database_module.LiveDeploymentSubmissionClaimModel, "token-expired")
         assert claim is not None, "precondition: the submission lease must exist"
-        claim.expires_at = database_module._utcnow_naive() - timedelta(seconds=1)
+        claim.expires_at = _db_core._utcnow_naive() - timedelta(seconds=1)
         session.add(claim)
         session.commit()
     database_module.update_live_deployment_status(deployment_id, "PAUSED")
@@ -3439,9 +3442,9 @@ def test_create_rejects_unsupported_trailing_override_with_400(monkeypatch):
 
 
 def _store_backtest(database, backtest_id: str, *, stats: dict, equity_curve: list[dict]) -> None:
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
-            database.BacktestRecord(
+            _db_models.BacktestRecord(
                 id=backtest_id,
                 strategies=["demo"],
                 engine="native",
@@ -3462,9 +3465,9 @@ def test_load_backtest_metadata_row_surfaces_ruined(isolated_db):
     _store_backtest(database, "ruined", stats={"ruined": True}, equity_curve=healthy_curve)
     _store_backtest(database, "healthy", stats={"ruined": False}, equity_curve=healthy_curve)
 
-    assert database.load_backtest_metadata_row("ruined")["ruined"] is True
-    assert database.load_backtest_metadata_row("healthy")["ruined"] is False
-    by_id = {row["id"]: row["ruined"] for row in database.list_backtest_metadata_rows()}
+    assert _backtest_store.load_backtest_metadata_row("ruined")["ruined"] is True
+    assert _backtest_store.load_backtest_metadata_row("healthy")["ruined"] is False
+    by_id = {row["id"]: row["ruined"] for row in _backtest_store.list_backtest_metadata_rows()}
     assert by_id == {"ruined": True, "healthy": False}
 
 
@@ -3493,9 +3496,9 @@ def test_legacy_backtest_without_flag_derives_ruin_from_equity_curve(isolated_db
     )
     _store_backtest(database, "legacy-no-curve", stats=legacy_stats, equity_curve=[])
 
-    assert database.load_backtest_metadata_row("legacy-ruined")["ruined"] is True
-    assert database.load_backtest_metadata_row("legacy-healthy")["ruined"] is False
-    assert database.load_backtest_metadata_row("legacy-no-curve")["ruined"] is False
+    assert _backtest_store.load_backtest_metadata_row("legacy-ruined")["ruined"] is True
+    assert _backtest_store.load_backtest_metadata_row("legacy-healthy")["ruined"] is False
+    assert _backtest_store.load_backtest_metadata_row("legacy-no-curve")["ruined"] is False
 
 
 def test_explicit_not_ruined_flag_is_authoritative_over_curve(isolated_db):
@@ -3507,7 +3510,7 @@ def test_explicit_not_ruined_flag_is_authoritative_over_curve(isolated_db):
         equity_curve=[{"time": "2021-01-04", "equity": 0.0}],
     )
 
-    assert database.load_backtest_metadata_row("flagged-healthy")["ruined"] is False
+    assert _backtest_store.load_backtest_metadata_row("flagged-healthy")["ruined"] is False
 
 
 def test_degenerate_curve_metadata_publishes_null_return_and_drawdown(isolated_db):
@@ -3530,10 +3533,10 @@ def test_degenerate_curve_metadata_publishes_null_return_and_drawdown(isolated_d
         equity_curve=[],
     )
 
-    row = database.load_backtest_metadata_row("degenerate")
+    row = _backtest_store.load_backtest_metadata_row("degenerate")
     assert row["total_return"] is None
     assert row["max_drawdown"] is None
-    legacy = database.load_backtest_metadata_row("legacy-measured")
+    legacy = _backtest_store.load_backtest_metadata_row("legacy-measured")
     assert legacy["total_return"] == 0.0
     assert legacy["max_drawdown"] == 0.0
 
@@ -3560,7 +3563,7 @@ def test_legacy_curve_with_unreadable_point_fails_closed(isolated_db):
                 {"time": "2021-01-05", "equity": bad_equity},
             ],
         )
-        assert database.load_backtest_metadata_row(f"legacy-{backtest_id}")["ruined"] is True
+        assert _backtest_store.load_backtest_metadata_row(f"legacy-{backtest_id}")["ruined"] is True
 
     _store_backtest(
         database,
@@ -3572,7 +3575,7 @@ def test_legacy_curve_with_unreadable_point_fails_closed(isolated_db):
             {"time": "2021-01-06", "equity": -5.0},
         ],
     )
-    assert database.load_backtest_metadata_row("legacy-readable-ruin")["ruined"] is True
+    assert _backtest_store.load_backtest_metadata_row("legacy-readable-ruin")["ruined"] is True
 
 
 def test_ruined_backtest_metadata_publishes_null_cagr(isolated_db):
@@ -3584,7 +3587,7 @@ def test_ruined_backtest_metadata_publishes_null_cagr(isolated_db):
         equity_curve=[],
     )
 
-    assert database.load_backtest_metadata_row("ruined-cagr")["cagr"] is None
+    assert _backtest_store.load_backtest_metadata_row("ruined-cagr")["cagr"] is None
 
 
 def test_live_dashboard_passes_unknown_totals_through_as_null(monkeypatch):

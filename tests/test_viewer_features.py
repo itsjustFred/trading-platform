@@ -19,6 +19,8 @@ import pytest
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.websockets import WebSocketDisconnect
 
+import shared.backtest_store as _backtest_store
+import shared.tasks_store as _tasks_store
 from shared import ohlcv_store
 from shared.models import (
     BacktestMeta,
@@ -5379,7 +5381,6 @@ def test_measured_sort_fields_match_published_payload_keys():
     missing from the set sorts its nulls as fabricated zeroes.
     """
     import viewer.main as viewer_app_module
-    from shared import database as shared_database
 
     portfolio_summary = viewer_app_module._portfolio_summary_from_payload(
         {
@@ -5395,7 +5396,7 @@ def test_measured_sort_fields_match_published_payload_keys():
         <= set(portfolio_summary)
     )
 
-    backtest_row = shared_database._backtest_metadata_payload(
+    backtest_row = _backtest_store._backtest_metadata_payload(
         SimpleNamespace(
             id="bt-parity",
             engine="vectorbt",
@@ -9287,19 +9288,18 @@ def test_singleflight_runtime_state_is_in_persisted_task_config():
 
 def test_task_status_evidence_mapping_is_exhaustive_and_fail_closed():
     import viewer.state as viewer_state_module
-    from shared import database
     from viewer import core
 
-    assert core.TASK_STATUS_VALUES == database.TASK_STATUS_VALUES
-    assert set(viewer_state_module._TASK_STATUS_WEIGHTS) == set(database.TASK_STATUS_VALUES)
-    assert set(database._TASK_STATUS_TO_EVIDENCE_STATUS) == set(database.TASK_STATUS_VALUES)
-    assert database._task_status_to_evidence_status("completed") == "success"
-    assert database._task_status_to_evidence_status("cleanup_pending") == "partial"
-    assert database._task_status_to_evidence_status("cleanup_exhausted") == "failed"
-    assert database.is_final_task_status("cleanup_pending") is True
-    assert database.is_final_task_status("mystery") is False
+    assert core.TASK_STATUS_VALUES == _tasks_store.TASK_STATUS_VALUES
+    assert set(viewer_state_module._TASK_STATUS_WEIGHTS) == set(_tasks_store.TASK_STATUS_VALUES)
+    assert set(_tasks_store._TASK_STATUS_TO_EVIDENCE_STATUS) == set(_tasks_store.TASK_STATUS_VALUES)
+    assert _tasks_store._task_status_to_evidence_status("completed") == "success"
+    assert _tasks_store._task_status_to_evidence_status("cleanup_pending") == "partial"
+    assert _tasks_store._task_status_to_evidence_status("cleanup_exhausted") == "failed"
+    assert _tasks_store.is_final_task_status("cleanup_pending") is True
+    assert _tasks_store.is_final_task_status("mystery") is False
     with pytest.raises(ValueError, match="unknown task status"):
-        database.normalize_task_status("mystery")
+        _tasks_store.normalize_task_status("mystery")
 
 
 def test_unknown_persisted_task_status_requires_manual_review():
@@ -9352,7 +9352,7 @@ def test_task_snapshot_does_not_persist_executable_command_fields(monkeypatch):
 
 
 def test_database_task_config_strips_nested_executable_fields():
-    from shared.database import _strip_executable_command_fields
+    from shared.tasks_store import _strip_executable_command_fields
 
     sanitized = _strip_executable_command_fields(
         {

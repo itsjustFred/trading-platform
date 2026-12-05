@@ -16,6 +16,7 @@ from scripts.live_smoke import (
     _position_qty_for_symbol,
     main,
 )
+from shared.db import core as _db_core
 
 
 def test_alpaca_crypto_roundtrip_awaits_every_account_iteration(
@@ -121,7 +122,7 @@ def test_live_smoke_accepts_broker_mode_aliases(tmp_path: Path, monkeypatch) -> 
 
 
 def _account(database, account_id: str) -> None:
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveAccountModel(id=account_id, broker="ctrader", name=account_id)
         )
@@ -131,7 +132,7 @@ def _account(database, account_id: str) -> None:
 def _smoke_rows(database) -> list:
     from sqlmodel import select
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         return list(session.exec(select(database.LiveDeploymentModel)))
 
 
@@ -142,7 +143,7 @@ def test_the_smoke_deployment_is_paused_and_namespaced(isolated_db) -> None:
     fabricated signal. The label lives in `strategy_name` because the primary key is a UUID.
     """
     database, _engine, _data_dir = isolated_db
-    database.init_db()
+    _db_core.init_db()
     _account(database, "44695443")
 
     deployment_id = _ensure_ctrader_smoke_deployment(account_id="44695443", symbol="EURUSD")
@@ -166,7 +167,7 @@ def test_the_smoke_deployment_links_to_its_account(isolated_db) -> None:
     leaves a row nobody can attribute to an account - the orphan class this work removes.
     """
     database, _engine, _data_dir = isolated_db
-    database.init_db()
+    _db_core.init_db()
     _account(database, "44695443")
 
     _ensure_ctrader_smoke_deployment(account_id="44695443", symbol="EURUSD")
@@ -178,7 +179,7 @@ def test_the_smoke_deployment_links_to_its_account(isolated_db) -> None:
 def test_the_smoke_deployment_records_the_upper_cased_symbol(isolated_db) -> None:
     """Symbols are stored upper-cased everywhere else, and a mixed-case one would not match."""
     database, _engine, _data_dir = isolated_db
-    database.init_db()
+    _db_core.init_db()
     _account(database, "44695443")
 
     _ensure_ctrader_smoke_deployment(account_id="44695443", symbol="eurusd")
@@ -194,7 +195,7 @@ def test_the_smoke_deployment_is_idempotent_per_account(isolated_db) -> None:
     parent than later ones - the orphans multiply instead of resolving.
     """
     database, _engine, _data_dir = isolated_db
-    database.init_db()
+    _db_core.init_db()
     _account(database, "44695443")
 
     first = _ensure_ctrader_smoke_deployment(account_id="44695443", symbol="EURUSD")
@@ -361,7 +362,7 @@ def test_order_worker_signal_carries_live_price_and_sl_tp(monkeypatch, isolated_
     import scripts.live_smoke as smoke
 
     database, _engine, _data_dir = isolated_db
-    database.init_db()
+    _db_core.init_db()
     submitted: dict[str, object] = {}
 
     class _Adapter(_FakeQuoteAdapter):
