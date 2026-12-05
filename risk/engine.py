@@ -7,7 +7,7 @@ from typing import Any
 
 from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE, RiskConfig
 from risk.models import RiskDecision, SizedOrder, TradeSignal
-from shared.money import is_bool_value, optional_distance
+from shared.money import is_bool_value, parse_optional_distance
 from shared.trailing import (
     RISK_ENGINE_SUPPORTED_TRAILING_MODES,
     TRAILING_MODE_NONE,
@@ -49,7 +49,7 @@ class RiskEngine:
         under-scale on high-priced assets and produce drastically oversized
         positions.
         """
-        distance = optional_distance(stop_distance, field="stop_distance")
+        distance = parse_optional_distance(stop_distance, field="stop_distance")
         if distance is not None:
             return distance
         # C1: finite-guard ATR — NaN/negative/garbage values are rejected,

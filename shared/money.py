@@ -100,7 +100,9 @@ def parse_optional(value: Any) -> float | None:
     return parse_money(value)
 
 
-def optional_distance_absence(value: Any, *, field: str) -> tuple[float | None, bool]:
+def parse_optional_distance_absence(
+    value: Any, *, field: str
+) -> tuple[float | None, bool]:
     """``(distance, absent)`` — one parse, both verdicts (#601).
 
     ``absent`` is True only when the cell is missing — ``None`` or a
@@ -139,21 +141,24 @@ def optional_distance_absence(value: Any, *, field: str) -> tuple[float | None, 
     return distance, False
 
 
-def optional_distance(value: Any, *, field: str) -> float | None:
+def parse_optional_distance(value: Any, *, field: str) -> float | None:
     """A positive-finite distance, or ``None`` when the field carries none.
 
     The single absent-vs-refuse rule for ``stop_distance``-style fields,
     shared by ``risk.engine._fallback_stop_distance`` and
     ``TradeEngine._entry_signal_distance`` so the live sizing path and the
     native backtest can never drift apart on the same signal's distance
-    (#601). Raises ``MoneyParseError`` — a ``ValueError`` — like
-    :func:`parse_money`.
+    (#601). Despite the ``parse_`` prefix it is not a bare accessor: like
+    :func:`parse_money` it refuses booleans, unparseable spellings and
+    non-finite values with ``MoneyParseError`` — a ``ValueError``.
 
-    Absent means ``None``, NaN or ``<= 0`` — the long-standing ``> 0``-gate
-    "no distance" idiom every sizing branch shares, and shipped strategies
-    legitimately emit ``0.0`` on zero-ATR bars; degrading to the documented
-    fallback there is behaviour, not a guessed stop. A boolean, an
-    unparseable spelling or an infinite value refuses: ``float(True)`` is
-    ``1.0`` and ``inf`` poisons every comparison downstream.
+    Absent means ``None``, a pandas missing marker, NaN or ``<= 0`` — the
+    long-standing ``> 0``-gate "no distance" idiom every sizing branch
+    shares, and shipped strategies legitimately emit ``0.0`` on
+    zero-ATR bars; degrading to the documented fallback there is
+    behaviour, not a guessed stop. Callers that must distinguish "cell
+    absent" from "present but ``<= 0``" use
+    :func:`parse_optional_distance_absence`, which returns both verdicts
+    from the one parse.
     """
-    return optional_distance_absence(value, field=field)[0]
+    return parse_optional_distance_absence(value, field=field)[0]

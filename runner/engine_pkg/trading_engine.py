@@ -76,8 +76,8 @@ from shared.models import (
 )
 from shared.money import (
     is_bool_value,
-    optional_distance,
-    optional_distance_absence,
+    parse_optional_distance,
+    parse_optional_distance_absence,
 )
 from shared.strategy_registry import engine_dead_signal_keys
 
@@ -1862,7 +1862,7 @@ class TradeEngine:
         never a price, NaN means "no level on this bar", and anything else
         unreadable fails loudly rather than silently degrading the order.
 
-        The absent marker differs from ``optional_distance`` on purpose:
+        The absent marker differs from ``parse_optional_distance`` on purpose:
         a *price* is strictly positive, so ``<= 0`` is invalid data and
         refuses, while a *distance* legitimately bottoms out at ``0.0``
         (zero-ATR bars) and ``<= 0`` is the documented "no distance" idiom
@@ -1886,19 +1886,19 @@ class TradeEngine:
         """A usable ``stop_distance``-style distance, or ``None`` when absent.
 
         The absent-vs-refuse rule itself lives in
-        ``shared.money.optional_distance`` — the same helper the risk
+        ``shared.money.parse_optional_distance`` — the same helper the risk
         engine's ``fallback_stop`` uses, so live sizing and the native
         backtest cannot drift on the same signal's distance (#601). NaN
         means "no distance on this bar"; ``0.0`` — which shipped strategies
         legitimately emit on zero-ATR bars — is the documented "no
         distance" idiom, not a guessed stop and not a run abort. Callers
         that also need cell *absence* (the ATR fallback gate) use the
-        two-verdict ``optional_distance_absence`` from the same module —
+        two-verdict ``parse_optional_distance_absence`` from the same module —
         never the parsed ``None``, which conflates absent with
         present-non-positive.
         """
         value = cls._entry_signal_raw(row, key)
-        return optional_distance(value, field=key)
+        return parse_optional_distance(value, field=key)
 
     def _entry_order_spec(
         self, row: pd.Series, i: int
@@ -2130,7 +2130,7 @@ class TradeEngine:
             sizing_only_stop = candidate
             break
         stop_distance_raw = self._entry_signal_raw(row, "stop_distance")
-        # One parse yields both verdicts (``optional_distance_absence``):
+        # One parse yields both verdicts (``parse_optional_distance_absence``):
         # the ATR fallback arms only when the cell is truly absent —
         # missing, or a spelling that parses to NaN ("nan", Decimal("NaN")) —
         # exactly the set the pre-#601 ``stop_distance is None`` gate armed
@@ -2138,7 +2138,7 @@ class TradeEngine:
         # idiom: it suppresses the fallback, never arms it — deriving
         # absence from the parsed value would conflate the two and re-arm
         # it (pre-mortem on #601, three times).
-        stop_distance, stop_distance_cell_absent = optional_distance_absence(
+        stop_distance, stop_distance_cell_absent = parse_optional_distance_absence(
             stop_distance_raw, field="stop_distance"
         )
         take_profit = float(tp_levels[0]["price"]) if tp_levels else None

@@ -1202,7 +1202,9 @@ def test_every_money_path_importing_module_is_classified() -> None:
 def test_every_must_not_skip_pattern_matches_a_real_module() -> None:
     """A renamed money-path suite must not silently escape the never-skip
     gate: each pattern has to match at least one test module on disk, or
-    the guard it names is skippable again (pre-mortem on #601)."""
+    the guard it names is skippable again (pre-mortem on #601).
+    Best-effort static scan: it cannot see modules created outside this
+    checkout layout (code-review on #601)."""
     root = Path(__file__).resolve().parent.parent
     tests_dir = root / "tests"
     modules = {

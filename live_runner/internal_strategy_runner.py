@@ -210,6 +210,10 @@ SESSION_LOOKAHEAD_DAYS = 14
 #: Broker position quantities at or below this are treated as flat when
 #: deciding whether a symbol is held (dust, not a real position).
 _BROKER_POSITION_QTY_EPSILON = 1e-9
+#: Sentinel for "the broker stated a quantity we cannot read": any value
+#: ``>=`` this counts the position as held, so an unreadable qty can never
+#: read as flat and let a duplicate entry through (#601).
+_UNREADABLE_BROKER_QTY = float("inf")
 #: Consecutive submission failures before a one-time ERROR escalation.
 SUBMIT_FAILURE_ESCALATION = 3
 
@@ -1011,7 +1015,7 @@ class InternalStrategyRunner:
                         symbol=symbol,
                         qty=repr(qty),
                     )
-                    qty_value = float("inf")
+                    qty_value = _UNREADABLE_BROKER_QTY
                 elif qty is not None:
                     qty_value = abs(float(qty))
                 else:
@@ -1027,15 +1031,15 @@ class InternalStrategyRunner:
                         deployment_id=deployment_id,
                         symbol=symbol,
                     )
-                    qty_value = float("inf")
+                    qty_value = _UNREADABLE_BROKER_QTY
             except (TypeError, ValueError):
-                qty_value = float("inf")
+                qty_value = _UNREADABLE_BROKER_QTY
             # An unparseable or non-finite qty, or the adapter's explicit
             # unreadable flag, counts as held: guessing "flat" here would
             # read a real position as a dead order.
             if (
                 row.get("qty_unparseable")
-                or not qty_value < float("inf")
+                or not qty_value < _UNREADABLE_BROKER_QTY
                 or qty_value > _BROKER_POSITION_QTY_EPSILON
             ):
                 held.add(symbol)

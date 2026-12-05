@@ -317,7 +317,7 @@ def test_native_engine_nan_stop_distance_is_absent(nan_cell: object) -> None:
 def test_stop_distance_rule_is_single_sourced_across_engines(
     value: object,
 ) -> None:
-    """``shared.money.optional_distance`` is the one absent-vs-refuse rule:
+    """``shared.money.parse_optional_distance`` is the one absent-vs-refuse rule:
     the risk engine's ``fallback_stop`` and the native engine's
     ``_entry_signal_distance`` must reach the same verdict on the same
     input — they already drifted once inside this PR (pre-mortem BLOCK)."""
@@ -332,9 +332,10 @@ def test_stop_distance_rule_is_single_sourced_across_engines(
         engine_raised = True
         engine_distance = None
 
+    risk_engine = RiskEngine()
     risk_raised = False
     try:
-        RiskEngine().fallback_stop(
+        risk_engine.fallback_stop(
             action="buy", entry_price=100.0, stop_distance=value
         )
     except ValueError:
@@ -355,6 +356,22 @@ def test_stop_distance_rule_is_single_sourced_across_engines(
             f"stop_distance={value!r}: resolved distance "
             f"{engine_distance!r}"
         )
+        # The risk side resolves the same distance through
+        # ``_fallback_stop_distance`` when a distance is present; for an
+        # absent cell it substitutes its documented percent fallback —
+        # that substitution IS the risk engine's job, so only the
+        # present-distance verdicts must match (code-review on #601).
+        risk_distance = risk_engine._fallback_stop_distance(
+            entry_price=100.0, stop_distance=value
+        )
+        if expected is not None:
+            assert risk_distance == expected, (
+                f"stop_distance={value!r}: risk distance {risk_distance!r}"
+            )
+        else:
+            assert risk_distance == pytest.approx(
+                100.0 * risk_engine.config.fallback_stop_pct
+            )
 
 
 def _engine_with_atr_column():
@@ -382,7 +399,7 @@ def test_native_engine_absent_stop_distance_arms_atr_fallback(
 ) -> None:
     """A truly absent ``stop_distance`` cell still arms the ``atr*``
     sizing-distance fallback (vectorbt parity, #484) — including the
-    NaN spellings ``optional_distance`` normalizes to absent but
+    NaN spellings ``parse_optional_distance`` normalizes to absent but
     ``_entry_signal_raw`` does not (pre-mortem on #601)."""
     engine = _engine_with_atr_column()
     engine._create_order(_signal_row(stop_distance=absent_cell, atr=2.0), 0, "LONG")
@@ -607,18 +624,23 @@ def test_resolve_account_balance_accepts_normal_values() -> None:
     asyncio.run(_go())
 
 
-def test_optional_distance_callers_are_pinned() -> None:
-    """``shared.money.optional_distance`` encodes "present but ``<= 0`` is
+def test_parse_optional_distance_callers_are_pinned() -> None:
+    """``shared.money.parse_optional_distance`` encodes "present but ``<= 0`` is
     absent" — right for ``stop_distance``-style distances, wrong for a
     field where non-positive is invalid data. Every caller must be listed
     here so a new field cannot inherit the distance rule silently
-    (pre-mortem on #601)."""
+    (pre-mortem on #601). Best-effort static scan: dynamic imports and
+    generated code are not covered, so a clean scan is not proof of
+    completeness (code-review on #601)."""
     import re
     from pathlib import Path
 
     root = Path(__file__).resolve().parent.parent
-    pattern = re.compile(r"optional_distance\(")
-    absence_pattern = re.compile(r"optional_distance_absence\(")
+    # ``parse_optional_distance\(`` also matches the ``_absence`` variant's
+    # prefix only if the paren follows "distance" — it does not, so the two
+    # patterns stay disjoint exactly like the old names did.
+    pattern = re.compile(r"parse_optional_distance\(")
+    absence_pattern = re.compile(r"parse_optional_distance_absence\(")
     callers = set()
     absence_callers = set()
     for path in root.rglob("*.py"):
@@ -628,7 +650,7 @@ def test_optional_distance_callers_are_pinned() -> None:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        if "def optional_distance" in text and "shared/money.py" in str(path):
+        if "def parse_optional_distance" in text and "shared/money.py" in str(path):
             continue
         rel = path.relative_to(root).as_posix()
         if pattern.search(text):
@@ -649,7 +671,9 @@ def test_usable_cap_number_callers_are_pinned() -> None:
     """``_usable_cap_number`` degrades every unusable broker/setting figure
     to ``None`` — safe only for callers whose own fallback is the safe
     direction. Pin the caller set so a new reader cannot inherit the
-    degrade silently (pre-mortem on #601)."""
+    degrade silently (pre-mortem on #601). Best-effort static scan:
+    dynamic imports and generated code are not covered (code-review on
+    #601)."""
     import re
     from pathlib import Path
 
