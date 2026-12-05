@@ -4,6 +4,12 @@ Split out of ``shared/database.py``: this module owns engine construction,
 the SQLite URL helpers, ``init_db``/``get_session`` and the schema migration
 sequence. Store modules (``shared.backtest_store``, ``shared.tasks_store``) and
 the live-ledger module (``shared.database``) build on it.
+
+Note for tests: ``get_session``/``init_db`` are bound *by value* into each
+consumer module's namespace, so patching ``shared.db.core.get_session`` does
+not reach ``shared.database``/store callers — patch the name on the module
+that reads it (or patch ``ENGINE``/``DB_PATH``/``DATA_DIR`` here, which every
+reader resolves through this module's globals).
 """
 
 from __future__ import annotations
@@ -60,6 +66,9 @@ from shared.alpaca_symbols import (
 from shared.constants import (
     DATA_DIR as RESOLVED_DATA_DIR,
 )
+from shared.constants import (
+    PROJECT_ROOT,
+)
 from shared.logging import get_logger
 
 logger = get_logger("database")
@@ -67,9 +76,11 @@ logger = get_logger("database")
 
 
 # shared.constants loads .env exactly once (see its module docstring); importing
-# DATA_DIR from it here makes that ordering dependency explicit instead of
-# relying on callers importing shared.constants first.
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# DATA_DIR/PROJECT_ROOT from it here makes that ordering dependency explicit
+# instead of relying on callers importing shared.constants first.
+# PROJECT_ROOT must come from shared.constants: this file sits one directory
+# deeper than it did in the old shared/database.py, so a __file__-relative
+# computation here would resolve to shared/, not the repo root.
 
 # .env is loaded exactly once, in shared.constants, before any module reads
 # os.environ for configuration. Do not add load_dotenv() here: it would freeze

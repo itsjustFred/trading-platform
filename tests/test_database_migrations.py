@@ -1405,3 +1405,41 @@ def test_both_duplicate_skip_paths_log_the_one_shared_line(isolated_db, signal_p
         db_logger.removeHandler(handler)
 
     assert messages == ["Skipping duplicate live signal (discord_message_id=ord-log-2)"]
+
+
+def test_fresh_schema_matches_pre_split_golden(isolated_db_no_schema) -> None:
+    """``init_db()`` must build the same schema the pre-split module built.
+
+    The golden snapshot in ``tests/fixtures/db_schema_golden.json`` was captured
+    on pre-split main (7cc17479) from a fresh ``init_db()`` database: sorted
+    ``sqlite_master`` rows (type, name, tbl_name, sql), ``PRAGMA user_version``
+    and the ``schema_data_migrations`` keys. Part 2 of the database split reuses
+    this same snapshot — update it only together with an explained schema change.
+    """
+    _database, engine, _data_dir = isolated_db_no_schema
+    _db_core.init_db()
+
+    with engine.connect() as conn:
+        rows = [
+            list(row)
+            for row in conn.execute(
+                text(
+                    "SELECT type, name, tbl_name, sql FROM sqlite_master "
+                    "ORDER BY type, name, tbl_name"
+                )
+            ).fetchall()
+        ]
+        user_version = conn.execute(text("PRAGMA user_version")).scalar_one()
+        migrations = [
+            row[0]
+            for row in conn.execute(
+                text("SELECT name FROM schema_data_migrations ORDER BY name")
+            ).fetchall()
+        ]
+
+    golden = json.loads(
+        (Path(__file__).parent / "fixtures" / "db_schema_golden.json").read_text()
+    )
+    assert user_version == golden["user_version"]
+    assert migrations == golden["schema_data_migrations"]
+    assert rows == golden["sqlite_master"]

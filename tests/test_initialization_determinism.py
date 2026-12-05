@@ -105,12 +105,29 @@ def test_database_engine_honors_environment_database_url(
 
 
 def test_only_constants_loads_dotenv(monkeypatch, tmp_path: Path) -> None:
-    """shared.constants is the single .env load site; sentry/database must not reload."""
+    """shared.constants is the single .env load site; the db modules must not reload."""
+    import shared.backtest_store as backtest_store
     import shared.database as database
+    import shared.db.core as db_core
     import shared.sentry as sentry
+    import shared.tasks_store as tasks_store
 
-    assert getattr(database, "load_dotenv", None) is None
-    assert getattr(sentry, "load_dotenv", None) is None
+    for module in (database, sentry, db_core, backtest_store, tasks_store):
+        assert getattr(module, "load_dotenv", None) is None, module.__name__
+
+
+def test_db_core_project_root_is_the_repo_root() -> None:
+    """``shared.db.core`` sits one directory deeper than the old ``shared/database.py``.
+
+    ``PROJECT_ROOT`` must resolve to the repository root (where ``.env`` and
+    ``data/`` live), not to ``shared/`` — it is imported from
+    ``shared.constants``, the single owner, rather than recomputed from
+    ``__file__`` at the new depth.
+    """
+    import shared.constants as constants
+
+    assert _db_core.PROJECT_ROOT == constants.PROJECT_ROOT
+    assert _db_core.PROJECT_ROOT.name != "shared"
 
 
 def test_env_loaded_for_fresh_interpreter_imports(tmp_path: Path) -> None:
