@@ -324,6 +324,10 @@ class FakeAlpacaTradingClient:
         }
         self.trade_updates: list[FakeAlpacaTradeUpdate] = []
         self.submissions: list[FakeAlpacaOrder] = []
+        #: The raw request objects the adapter handed to ``submit_order``, in
+        #: order - including their nested ``stop_loss``/``take_profit``/``legs``
+        #: payloads, which the book's flattened orders do not retain.
+        self.submission_requests: list[Any] = []
         self.cancels: list[str] = []
         self.replacements: list[FakeAlpacaOrder] = []
         self.close_calls: list[str] = []
@@ -518,6 +522,7 @@ class FakeAlpacaTradingClient:
         # while parsing them must not leave a half-built parent behind.
         self._attach_legs(order_data, order)
         self.submissions.append(order)
+        self.submission_requests.append(order_data)
         self.orders.append(order)
         # The acknowledgement happens inside the submit call, as it does at the
         # broker; the fill never does - that is the point of the fake clock.
