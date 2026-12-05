@@ -181,6 +181,10 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # The N01 notional-cap default across live sizing, the backtest
         # engines, signal replay and the optimizer.
         r"^tests\.test_notional_cap_default",
+        # The #601 non-finite/bool coercion refusals across risk, both
+        # engines and the live runner — a silent skip would hide the
+        # money-path guards this module exists to pin.
+        r"^tests\.test_nonfinite_coercions",
         # Backtest runners/reporting and portfolio-level money metrics.
         # test_job_spec drives run_job end-to-end through the native engine,
         # so a silent skip would hide engine breakage behind spec plumbing.
