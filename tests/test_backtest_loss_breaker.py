@@ -859,6 +859,36 @@ def test_an_unusable_baseline_never_latches_and_the_gate_fails_closed():
     assert engine._loss_breaker_refuses_entry() is True
 
 
+def test_a_post_fill_flatten_before_the_first_curve_point_logs_info(caplog):
+    # The first traded bar's post-fill flatten has no curve point to refresh
+    # yet (``_update_equity`` appends the post-flatten point below), so the
+    # empty-curve branch is the NORMAL case there and must not log ERROR: a
+    # real missed re-mark has to be distinguishable from the benign one.
+    import logging
+
+    from shared.loss_breaker import LossBreakerSeries
+
+    engine = _engine(
+        rules={
+            "loss_breaker": {
+                "daily_loss_fraction": 0.05,
+                "flatten_on_trip": True,
+            }
+        }
+    )
+    row = _frame([100.0] * 4).iloc[0]
+    engine._loss_breaker_series = LossBreakerSeries(
+        utc_day="2024-01-01",
+        day_start_equity=10_000.0,
+        peak_equity=10_000.0,
+        last_equity=100.0,
+    )
+    with caplog.at_level(logging.INFO, logger="runner.engine_pkg.trading_engine"):
+        engine._refresh_loss_breaker_curve_point(row, curve_point_appended=False)
+    assert "precedes its equity point" in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
 def test_flatten_drops_resting_entry_orders():
     # A flatten that left a working stop entry would re-open the exposure
     # the prop-firm rule just removed: every pending entry order is dropped
@@ -998,6 +1028,36 @@ def generate_signals(df, params):
         out.loc[i, "entries"] = True
     return out
 '''
+
+
+def test_the_engine_itself_refuses_a_ruled_multi_symbol_config():
+    # The four outer seams are not the whole story: ``TradeEngine`` is also
+    # constructed directly (``internal_strategy_runner``, the equivalence
+    # script), so the resolver carries the same refusal. Without it the next
+    # edit forwarding ``rules`` into one of those callers would give each
+    # symbol its own breaker against the FULL capital with no seam left to
+    # refuse it.
+    from tests.builders import make_backtest_config
+
+    base = dict(
+        strategy_name="two_symbol_decline",
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-03",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        parameters={"slippage": "none"},
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    with pytest.raises(ValueError, match=r"loss_breaker.*single-symbol"):
+        TradeEngine(make_backtest_config(symbols=["AAA", "BBB"], **base), symbol="AAA")
+    # Scoped to the CONFIGURED rule and to multi-symbol configs: neither a
+    # rule-free multi-symbol run nor a single-symbol ruled one raises here.
+    TradeEngine(
+        make_backtest_config(symbols=["AAA", "BBB"], **{**base, "rules": None}),
+        symbol="AAA",
+    )
+    TradeEngine(make_backtest_config(symbols=["AAA"], **base), symbol="AAA")
 
 
 def test_multi_symbol_loss_breaker_rule_is_refused():

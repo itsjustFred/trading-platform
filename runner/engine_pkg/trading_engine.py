@@ -499,6 +499,15 @@ class TradeEngine:
         rule = getattr(rules, "loss_breaker", None)
         if rule is None:
             return None
+        # The same single-symbol refusal the four outer seams raise, at the
+        # one place that can still be handed a multi-symbol config: this
+        # engine is constructed directly by ``internal_strategy_runner`` and
+        # by the equivalence script, neither of which passes through the
+        # adapter. Two symbols here would each measure their own curve
+        # against the FULL capital (the portfolio under-trip #431/#603
+        # tracks), and no seam below this one could refuse it.
+        if len(self.config.symbols) != 1:
+            raise ValueError(contract.LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE)
         limits = LossBreakerLimits(
             enabled=strict_bool(
                 rule.enabled,
@@ -2179,6 +2188,11 @@ class TradeEngine:
         return False
 
     def _create_order(self, row: pd.Series, i: int, direction: str) -> None:
+        # #431 INVARIANT: every entry order is created here, so the breaker
+        # gate below sees every one of them. A new entry path in this area
+        # (a scale-in, a re-entry, a bracket child) that appends an order
+        # without passing through here would fill while the breaker is
+        # latched — the refusal failing open.
         if self._loss_breaker_refuses_entry():
             self._loss_breaker_refused_entries += 1
             logger.info(
@@ -4348,12 +4362,25 @@ class TradeEngine:
         """
         bar_time = self._to_iso(row["timestamp"])
         if not self.equity_curve:
-            logger.error(
-                "Loss breaker flatten on %s at %s has no equity point to "
-                "refresh — the curve keeps the pre-flatten mark",
-                self.symbol,
-                bar_time,
-            )
+            # An empty curve is the NORMAL post-fill state (``_update_equity``
+            # is still to append the post-flatten point), so it is INFO there;
+            # ERROR is kept for the end-of-bar case, where the missing point
+            # is a broken one-point-per-bar invariant.
+            if curve_point_appended:
+                logger.error(
+                    "Loss breaker flatten on %s at %s has no equity point "
+                    "to refresh — the curve keeps the pre-flatten mark",
+                    self.symbol,
+                    bar_time,
+                )
+            else:
+                logger.info(
+                    "Loss breaker flatten on %s at %s precedes its equity "
+                    "point — _update_equity appends the post-flatten mark "
+                    "below",
+                    self.symbol,
+                    bar_time,
+                )
             return
         point = self.equity_curve[-1]
         if point.time != bar_time:

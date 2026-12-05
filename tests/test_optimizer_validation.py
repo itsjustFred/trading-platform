@@ -619,6 +619,23 @@ def test_runtime_config_round_trips_combined_rules_into_a_trial_request(
     assert config.rules.loss_breaker.flatten_on_trip is True
 
 
+def test_runtime_config_refuses_a_multi_symbol_legacy_rules_meta(tmp_path: Path):
+    # Regression: the legacy fallback re-reads ONE symbol's resolved grid as
+    # the configured rule. On a multi-symbol legacy artifact that is a guess
+    # — each symbol's grid is resolved from its own instrument spec — so the
+    # snapshot must refuse instead of sizing every symbol under whichever
+    # entry the dict happened to yield first.
+    result = _base_result(tmp_path)
+    result.meta.data["rules"] = {
+        "broker_volume": {
+            "GOLD1": {"mode": "refuse", "min_volume": 0.01, "volume_step": 0.01},
+            "GOLD2": {"mode": "refuse", "min_volume": 0.5, "volume_step": 0.1},
+        }
+    }
+    with pytest.raises(ValueError, match="broker_volume"):
+        optimizer_module._runtime_config_from_base_result(result)
+
+
 def test_runtime_config_leaves_rules_unset_for_a_rule_free_base(tmp_path: Path):
     # The snapshot must stay byte-identical for a rule-free base: no
     # ``rules`` key at all — ``EngineRunRequest.rules`` defaults to

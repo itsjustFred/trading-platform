@@ -2240,6 +2240,13 @@ def _configured_rules_from_base_result(
     per-symbol grids under ``meta.data["rules"]``; those are re-read as
     a fallback, filtered to each rule model's own fields so provenance
     keys the models forbid cannot fail ``BacktestRuleSet`` validation.
+
+    A LEGACY block covering more than one symbol is refused, not guessed
+    at: each symbol's grid is RESOLVED from its own instrument spec
+    (``min_volume``/``volume_step`` differ per symbol), so re-reading one
+    of them as the configured rule would size every symbol under the
+    other's grid — a trial configuration no spec ever chose. Refusing
+    names the artifact's age instead.
     """
     data = result.meta.data if isinstance(result.meta.data, dict) else {}
     configured = data.get("rules_config")
@@ -2252,6 +2259,16 @@ def _configured_rules_from_base_result(
     for rule_name, per_symbol in published.items():
         if not isinstance(per_symbol, dict) or not per_symbol:
             continue
+        if len(per_symbol) > 1:
+            raise ValueError(
+                f"cannot rebuild the configured {rule_name!r} rule from a "
+                f"legacy artifact: meta.data['rules'][{rule_name!r}] carries "
+                f"{len(per_symbol)} resolved per-symbol grids "
+                f"({', '.join(sorted(per_symbol))}), each resolved from its "
+                "own instrument spec, and choosing one would size every "
+                "symbol under the other's grid. Re-run the base with this "
+                "version so it publishes meta.data['rules_config']."
+            )
         resolved = next(iter(per_symbol.values()))
         if not isinstance(resolved, dict):
             continue
