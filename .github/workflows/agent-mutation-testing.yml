@@ -3,7 +3,7 @@ name: Agent Mutation Testing
 # Automated mutation testing of the production Python a PR changes, on every
 # push to a PR (and on `labeled`/`unlabeled` for the `strategy-integration`
 # label - a PR carrying that label is skipped and the post job writes a
-# "skipped: strategy-integration" comment, because a skip is not a pass),
+# "skipped: strategy-integration" comment, because a skipped stage gives no verdict),
 # using the `.agents/skills/actions-mutation-testing` skill as the
 # system prompt of an opencode agent. Advisory only: it posts (and on later
 # pushes updates) one PR comment and never fails the PR because of its verdict.
@@ -47,7 +47,10 @@ name: Agent Mutation Testing
 #   files (to apply a mutation) and has a shell. The guards: the job holds no
 #   token or secret (`persist-credentials: false`, no GH_TOKEN), and the run
 #   fails if HEAD moved or the tree is dirty, so a mutation left in place is
-#   never reported as a clean result.
+#   never reported as a clean result - with one exception: a run the agent
+#   step already classified as quota-cut gets its checkout reverted and still
+#   posts "not run: quota", because the cut-off can land between applying a
+#   mutation and reverting it (issue #568).
 # - This workflow file itself is not pinned: on pull_request GitHub runs the
 #   PR's copy. Accepted, since only collaborators with write access can open
 #   same-repo PRs. Fork PRs and drafts are skipped - a draft is tested when it
@@ -143,7 +146,7 @@ jobs:
             echo "base=$(jq -r .base.sha pr.json)"
             echo "head=$(jq -r .head.sha pr.json)"
             echo "same_repo=$(jq -r --arg r "$GITHUB_REPOSITORY" '.head.repo.full_name == $r' pr.json)"
-            echo "si_label=$(jq -r '[.labels[].name] | contains(["strategy-integration"])' pr.json)"
+            echo "si_label=$(jq -r 'any(.labels[]?.name; . == "strategy-integration")' pr.json)"
           } >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -292,15 +295,16 @@ jobs:
             echo "**Verdict: PASS** — nothing to mutate; advisory; tests not added by this job"
           } > "$RUNNER_TEMP/mutation/comment.md"
 
-      # A mutation left in place, or any other change, invalidates the result.
+      # A mutation left in place, or any other change, invalidates the result -
+      # unless the run step already classified the run as quota-cut (its `quota`
+      # output, set by run_agent.sh's classifier; the check does not re-grep the
+      # log): a cut-off run can stop between applying a mutation and reverting
+      # it, so the shared script reverts the job's own checkout and lets the
+      # "not run: quota" comment post instead of failing red (issue #568).
       - name: Check checkout is unchanged
-        run: |
-          if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ] || [ -n "$(git status --porcelain)" ]; then
-            echo "::error::The checkout was modified (a mutation may not have been reverted); not posting."
-            git status --porcelain
-            git diff
-            exit 1
-          fi
+        env:
+          QUOTA: ${{ steps.run.outputs.quota }}
+        run: bash "$AGENT_SCRIPTS/scripts/agents/check_checkout.sh"
 
       # Footer: the model, its variant and the skill, so a reader can map the
       # verdict to the rules that produced it. Then the title goes first.
@@ -346,7 +350,7 @@ jobs:
   post:
     needs: [resolve, mutate, quota-probe]
     # Also runs for the strategy-integration skip: the agent job is `skipped`
-    # and this job is what still tells the PR why - a skip is not a pass.
+    # and this job is what still tells the PR why - a skipped stage gives no verdict.
     if: ${{ !cancelled() && (needs.mutate.result == 'success' || (needs.resolve.outputs.same_repo == 'true' && needs.quota-probe.outputs.available == 'false') || (needs.resolve.outputs.same_repo == 'true' && needs.resolve.outputs.si_label == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

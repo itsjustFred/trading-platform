@@ -92,6 +92,7 @@ def _seed(
     account_id="alpaca-paper",
     signal_source="internal",
     signal_source_id="",
+    settings: dict | None = None,
 ) -> str:
     database.ensure_live_account(account_id, "alpaca", name=account_id)
     created = database.create_live_deployment(
@@ -105,6 +106,7 @@ def _seed(
             signal_source=signal_source,
             signal_source_id=signal_source_id,
             signal_config={"channel_id": _DISCORD_CHANNEL} if signal_source == "discord" else {},
+            settings=settings or {},
         )
     )
     return str(created.id)
@@ -511,16 +513,57 @@ def test_sqlite_url_file_keeps_the_slash_before_a_drive_letter_on_posix() -> Non
     assert sqlite_url_file("sqlite:///file:///C:/data/live.db?uri=true") == "/C:/data/live.db"
 
 
-def test_resolve_db_path_decodes_a_percent_encoded_url(tmp_path: Path, monkeypatch) -> None:
+def test_resolve_db_path_keeps_a_percent_encoded_plain_path_encoded(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """SQLAlchemy hands ``my%20db.db`` to SQLite verbatim: the engine opens a file
+    literally named ``my%20db.db``, so the check must look at that file, not a
+    decoded ``my db.db`` the engine never creates (G21)."""
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path.as_posix()}/my%20db.db")
 
-    assert resolve_db_path() == tmp_path / "my db.db"
+    assert resolve_db_path() == tmp_path / "my%20db.db"
 
 
-def test_resolve_db_path_keeps_a_relative_url_relative(tmp_path: Path, monkeypatch) -> None:
+def test_resolve_db_path_resolves_a_relative_url_against_the_cwd(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A relative URL opens relative to the process cwd - the same base the
+    engine uses - so the resolved absolute path is what gets checked."""
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DATABASE_URL", "sqlite:///backtests.db")
 
-    assert resolve_db_path() == Path("backtests.db")
+    assert resolve_db_path() == (tmp_path / "backtests.db").resolve()
+
+
+def test_resolve_db_path_resolves_an_explicit_symlink(tmp_path: Path) -> None:
+    """``--db-path`` through a symlink names the same file the engine opens:
+    the check must look at the real path, not the alias."""
+    real = tmp_path / "real.db"
+    real.touch()
+    alias = tmp_path / "alias.db"
+    alias.symlink_to(real)
+
+    assert resolve_db_path(alias) == real.resolve()
+
+
+def test_resolve_db_path_resolves_a_symlinked_default_database(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``DATA_DIR/backtests.db`` through a symlink is checked where the file
+    really is - the same file the daemon's lock sits beside."""
+    from shared import constants
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    real = data_dir / "real.db"
+    real.touch()
+    (data_dir / "backtests.db").symlink_to(real)
+    constants.set_data_dir(data_dir)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    try:
+        assert resolve_db_path() == real.resolve()
+    finally:
+        constants.reset_data_dir()
 
 
 def test_empty_explicit_db_path_is_not_the_default(tmp_path: Path, monkeypatch) -> None:
@@ -535,17 +578,26 @@ def test_empty_explicit_db_path_is_not_the_default(tmp_path: Path, monkeypatch) 
 
 
 def test_resolve_db_path_refuses_an_in_memory_url(monkeypatch) -> None:
-    """An in-memory database is not a file the check can read, and it is not empty either."""
+    """An in-memory database is not a file the check can read, and it is not empty either.
+    The refusal is the shared resolver's own exception - one type for one
+    misconfiguration, whichever entry point reports it."""
+    from shared.database import DatabaseFileUnresolvableError
+
     monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
 
-    with pytest.raises(ValueError, match="in-memory"):
+    with pytest.raises(DatabaseFileUnresolvableError, match="in-memory SQLite"):
         resolve_db_path()
 
 
 def test_resolve_db_path_refuses_a_non_sqlite_url(monkeypatch) -> None:
+    """A non-SQLite ``DATABASE_URL`` raises ``DatabaseFileUnresolvableError`` -
+    the same type ``database_file_for_url`` raises - not a preflight-local
+    ``ValueError`` spelling."""
+    from shared.database import DatabaseFileUnresolvableError
+
     monkeypatch.setenv("DATABASE_URL", "postgresql://user:pw@localhost/trading")
 
-    with pytest.raises(ValueError, match="SQLite"):
+    with pytest.raises(DatabaseFileUnresolvableError, match="scheme"):
         resolve_db_path()
 
 
@@ -929,3 +981,82 @@ def test_a_discord_db_row_with_a_discord_yaml_twin_stays_quiet(isolated_db) -> N
     report = run_db_preflight([_yaml_one("discord", "news-svc")], db_path=_db_path(database))
 
     assert report.warnings == [], report.warnings
+
+
+def test_active_internal_db_row_opted_in_does_not_warn_no_runner(isolated_db) -> None:
+    """#429: the DB row's own settings decide - an opted-in internal row with a
+    resolvable strategy is tradeable, so 'will never trade' would be false."""
+    database = isolated_db[0]
+    _seed(
+        database,
+        strategy="example_sma",
+        settings={"internal_runner_enabled": True},
+    )
+
+    report = run_db_preflight([], db_path=_db_path(database))
+
+    assert not any("will never trade" in w for w in report.warnings), report.warnings
+
+
+def test_uppercase_internal_signal_source_type_rehydrates_like_the_daemon(
+    isolated_db,
+) -> None:
+    """#429: ``to_live_deployment`` lowercases the stored type, so an
+    ``INTERNAL`` row is still the opted-in internal deployment the daemon
+    trades - not a validation failure that falls back to 'will never trade'."""
+    database = isolated_db[0]
+    _seed(
+        database,
+        strategy="example_sma",
+        settings={"internal_runner_enabled": True},
+    )
+    with sqlite3.connect(database.DB_PATH) as connection:
+        connection.execute(
+            "UPDATE live_deployments SET signal_source_type = 'INTERNAL'"
+        )
+
+    report = run_db_preflight([], db_path=_db_path(database))
+
+    assert not any("will never trade" in w for w in report.warnings), report.warnings
+
+
+def test_active_internal_db_row_without_opt_in_warns_the_runner_reason(
+    isolated_db,
+) -> None:
+    database = isolated_db[0]
+    _seed(database, strategy="example_sma")
+
+    report = run_db_preflight([], db_path=_db_path(database))
+
+    assert any("internal_runner_enabled" in w for w in report.warnings), report.warnings
+
+
+def test_db_row_that_cannot_rehydrate_is_an_error_not_a_false_untradeable_warning() -> None:
+    """#429 pre-mortem: a stored row the daemon's model rejects must fail the
+    preflight, not silently fall back to the source-level 'will never trade'."""
+    yaml_dep = _config(
+        strategy_name="example_sma",
+        account_id="alpaca-paper",
+        symbols=["AAPL"],
+        timeframe="1h",
+        signal_source="internal",
+        settings={"internal_runner_enabled": True},
+    )
+    row = preflight_db.DbDeploymentRow(
+        id="not-a-uuid",
+        strategy_name="example_sma",
+        account_id="alpaca-paper",
+        symbols=("AAPL",),
+        timeframe="1h",
+        signal_source="internal",
+        signal_source_id="",
+        signal_source_type="internal",
+        settings={"internal_runner_enabled": True},
+    )
+
+    report = preflight_db.diff_db_and_yaml(
+        [row], {"alpaca-paper"}, [yaml_dep], db_path="db"
+    )
+
+    assert any("cannot be rehydrated" in e for e in report.errors), report.errors
+    assert not any("will never trade" in w for w in report.warnings), report.warnings

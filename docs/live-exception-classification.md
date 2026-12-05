@@ -79,8 +79,8 @@ Handlers in files owned by open PRs #192, #271, #272, #274, #277, #313, #316, an
 | `live_runner/daemon.py::_prepare_claim_and_submit_signal` | loop survival (log and continue) | yes — lease expiry is safe |
 | `live_runner/daemon.py::_create_adapter_for_account` | money decision (must fail closed) | yes — no adapter |
 | `live_runner/daemon.py::_create_adapter_for_account` | money decision (must fail closed) | yes — no adapter |
-| `live_runner/daemon.py::_disconnect_adapter` | loop survival (log and continue) | yes — disconnect cleanup |
-| `live_runner/daemon.py::sync_services_loop` | loop survival (log and continue) | yes — next tick retries |
+| `live_runner/daemon_supervisor.py::disconnect_adapter` | loop survival (log and continue) | yes — disconnect cleanup |
+| `live_runner/daemon_supervisor.py::sync_services_loop` | loop survival (log and continue) | yes — next tick retries |
 | `live_runner/daemon.py::_poll_adapter_balance` | loop survival (log and continue) | yes — snapshot only, terminal auth handled |
 | `live_runner/daemon.py::_backfill_one` | money decision (must fail closed) | yes — stays unknown, next pass retries |
 | `live_runner/daemon.py::_enforce_stopped_deployments` | money decision (must fail closed) | yes — stamp owned by status transition |
@@ -122,7 +122,7 @@ These broad handlers landed on main while this classification was in review, and
 | `alpaca_adapter.py` | `_cancel_already_gone` order read | money-decision | fails closed: an unreadable order is not "gone" |
 | `alpaca_adapter.py` | orphan-sweep verification read | money-decision | recorded as `failed`, retried |
 | `ctrader_adapter.py` | venue-calendar cache write | loop-survival | cache only |
-| `ctrader_adapter.py` | broker-close reconcile of an unreadable deal | money-decision | the deal is skipped, not booked |
+| `reconciliation/ctrader_scan.py` | broker-close reconcile of an unreadable deal | money-decision | the deal is skipped, not booked |
 | `daemon.py` | decision record on an escaping exception (re-raised) | loop-survival | observational |
 | `daemon.py` | signal-archive market features | loop-survival | best effort |
 | `daemon.py` | trailing-mode check at deployment load | loop-survival | signal-time gates still refuse |
@@ -137,14 +137,16 @@ These broad handlers landed on main while this classification was in review, and
 | `pre_submit_caps.py` | `_safe_max_leverage` adapter read | money-decision | same 1x degradation |
 | `pre_submit_caps.py` | broker-facts gather (quote/pip/balance/leverage) | money-decision | cancels siblings, refuses the order |
 | `pre_submit_caps.py` | `_record_cap_audit` audit write | loop-survival | observational; the cap decision stands |
-| `daemon.py` | `_join_default_executor` joiner-thread relay of `executor.shutdown` failures | loop-survival | infrastructure relay; re-raised on the loop thread |
+| `daemon_supervisor.py` | `join_default_executor` joiner-thread relay of `executor.shutdown` failures | loop-survival | infrastructure relay; re-raised on the loop thread |
+| `daemon_supervisor.py` | `require_verifiable_worker_join` refusal (`WorkerJoinUnsupportedError`) | money-decision | refuses the start before the lock; `daemon_cli` maps it to exit 5 (`EXIT_START_REFUSED`) so `RestartPreventExitStatus=5` stops systemd retrying a loop policy that cannot succeed |
 | `daemon.py` | `run_daemon` worker-join `BaseException` (interrupted or budget-expired join) | money-decision | keeps the single-instance lock and re-raises rather than handing it to a second daemon while DB writes may be in flight |
 | `broker_order_conflicts.py` | `pause_live_deployment_for_order_conflict` write failure | loop-survival | ERROR alert logged, remaining deployments still re-halted |
-| `daemon.py` | `enforce_broker_order_conflict_halts` call in `sync_services_loop` | loop-survival | ERROR alert logged, next tick retries |
+| `daemon_supervisor.py` | `enforce_broker_order_conflict_halts` call in `sync_services_loop` | loop-survival | ERROR alert logged, next tick retries |
 | `daemon.py` | startup failure in `_run_daemon_locked` (logs and re-raises) | money-decision | ERROR record for the alert sink, exception propagates |
 | `daemon.py` | crash handler in `_run_daemon_locked` (logs, captures, re-raises) | money-decision | ERROR record + Sentry capture, exception propagates |
-| `daemon.py` | signal-archive close in the `_run_daemon_locked` shutdown `finally` | loop-survival | WARNING logged during shutdown, nothing trades after |
+| `daemon.py` | signal-archive close in the `_run_daemon_locked` shutdown `finally` | loop-survival | close_archive phase budget; a failed flush is logged and never fatal, a phase overrun fails the run like any other phase - the archive is observational, nothing trades after |
 | `signal_archive.py` | archive enqueue/serialize/write/record, outcome sink | loop-survival | archive is observational; a dropped record trades nothing |
+| `ctrader_adapter.py` | `_build_order_label` deployment/sibling DB reads | money-decision | deliberate degrade-to-prefix: the label is advisory broker-side decoration and must never block or shape the entry it rides on, so the handler fails open to the bare deployment-id prefix (the safe continuation is the *absence* of the decoration, not a fabricated one) |
 
 ## `runner/` and `risk/` handlers
 

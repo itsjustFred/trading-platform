@@ -4,16 +4,13 @@ import asyncio
 import contextlib
 import dataclasses
 import hashlib
-import inspect
 import logging
 import math
 import os
 import sys
-import threading
 import uuid
 from collections.abc import (
     AsyncIterator,
-    Awaitable,
     Callable,
     Collection,
     Iterable,
@@ -40,6 +37,7 @@ if __name__ == "__main__":
 
 from live_runner.account_order_lock import (
     AccountOrderLockTimeoutError,
+    account_lock_held_by_current_task,
     account_order_lock,
     account_order_placement,
 )
@@ -79,11 +77,23 @@ from live_runner.base_adapter import (
     read_adapter_qty_tolerance,
     validate_live_quote_prices,
 )
-from live_runner.broker_order_conflicts import enforce_broker_order_conflict_halts
 from live_runner.broker_reconciliation import run_broker_reconciliation_loop
 from live_runner.brokers import find_broker_spec
 from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_credentials_impl
 from live_runner.ctrader_adapter import CTraderAuthTerminalError
+from live_runner.daemon_supervisor import (
+    ShutdownBudgetError,
+    WorkerJoinTimeout,
+    WorkerJoinUnsupportedError,
+    daemon_lock_path,
+    disconnect_adapter,
+    join_default_executor,
+    require_verifiable_worker_join,
+    shutdown_cleanup,
+    supervise_loop_tasks,
+    sync_services_loop,
+    validate_shutdown_budgets,
+)
 from live_runner.deployment_policy import (
     DEFAULT_SIGNAL_SOURCE,
     RETIRED_DISCORD_SIGNAL_SOURCE,
@@ -149,13 +159,15 @@ from live_runner.promotion import (
     enforce_promotion_gate,  # noqa: F401 - entry gate delegates via daemon attrs
     is_real_money,  # noqa: F401 - entry gate delegates via daemon attrs
 )
+from live_runner.protective_stop_maintenance import (
+    run_protective_stop_maintenance_loop,
+)
 from live_runner.runtime import (
     LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS,
     current_runtime,
     ensure_runtime,
 )
 from live_runner.shutdown import (
-    DEFAULT_CLEANUP_TIMEOUT_SECONDS,
     DEFAULT_DRAIN_TIMEOUT_SECONDS,
     EXIT_CLEANUP_TIMEOUT,
     EXIT_CRASH,
@@ -167,12 +179,8 @@ from live_runner.shutdown import (
     ShutdownCoordinator,
     SubmissionRefusedError,
     close_the_loop_bounded,
-    release_twisted_reactor_threads_bounded,
 )
-from live_runner.signal_archive import (
-    SignalDecisionRecorder,
-    get_signal_archive,
-)
+from live_runner.signal_archive import SignalDecisionRecorder
 from live_runner.signal_sources.execution_timing import (
     _require_recognised_timeframe,
     timeframe_age_budget_seconds,
@@ -193,6 +201,7 @@ from risk import (
     effective_max_notional_per_trade,
 )
 from risk.live import (
+    deployment_position_limits,
     entry_deviation_sl_fraction,
     entry_gate_settings,
     resolve_live_levels,
@@ -209,6 +218,7 @@ from shared.database import (
     LIVE_DISPATCH_ENTRY_STATUSES,
     LIVE_DISPATCH_EXIT_STATUSES,
     LIVE_SUBMISSION_CLAIM_TTL_SECONDS,
+    DatabaseFileUnresolvableError,
     claim_live_deployment_submission,
     clear_live_deployment_stopped_enforced,
     flag_live_ledger_reconciliation,
@@ -222,9 +232,9 @@ from shared.database import (
     list_live_deployment_order_refs_by_symbol,
     list_live_deployment_unfilled_exit_orders,
     list_live_deployments,
+    list_live_deployments_for_account,
     list_services,
     list_stopped_enforced_deployment_ids,
-    live_db_path,
     mark_live_deployment_stopped_enforced,
     release_live_deployment_submission,
     renew_live_deployment_submission,
@@ -266,19 +276,6 @@ logger = get_logger("live-runner")
 
 _ACCOUNT_NOT_AUTHORIZED_LOG = "Account %s not authorized for token, skipping"
 
-def daemon_lock_path() -> Path:
-    """The single-instance lock file: a sibling of the SQLite file this daemon trades (#310).
-
-    Resolved through ``live_db_path`` so the lock sits next to the file the engine really opens
-    (``DATABASE_URL`` when it names a SQLite file, ``DATA_DIR/backtests.db`` otherwise) - a lock
-    beside some other file would exclude nobody.
-    """
-    resolved = live_db_path().resolve()
-    # Both the directory and the file name come from the resolved path: a symlink can rename as
-    # well as redirect, and two spellings of one database must not be two locks.
-    return resolved.with_name(f"{resolved.name}.lock")
-
-
 BALANCE_POLL_INTERVAL_SECONDS = 60
 DEPLOYMENT_POLL_INTERVAL_SECONDS = 10
 # A broker-side ``pending_cancel`` order normally settles within seconds. A STOPPED
@@ -288,7 +285,6 @@ DEPLOYMENT_POLL_INTERVAL_SECONDS = 10
 # The kill switch's sweep applies the same rule to its own per-account counter.
 # The per-deployment pass counts live on the DaemonRuntime
 # (``runtime.pending_cancel_passes``), not in a module global (G28).
-SERVICE_SYNC_INTERVAL_SECONDS = 60
 
 
 def initialize_runtime() -> None:
@@ -394,6 +390,29 @@ def _trailing_eligible_adapters(
         account_id: adapter
         for account_id, adapter in list(adapters.items())
         if _adapter_is_ready(adapter) and _adapter_is_demo(adapter)
+    }
+
+
+def _protective_maintenance_eligible_adapters(
+    adapters: Mapping[str, BaseLiveAdapter],
+) -> dict[str, BaseLiveAdapter]:
+    """Adapters whose protective stops the maintenance pass may heal.
+
+    Ready adapters of ANY money mode - deliberately NOT
+    ``_trailing_eligible_adapters``. This pass only restores or replaces
+    protection an entry already carries (and closes a position whose
+    recorded stop is already through the market); it never opens exposure.
+    The platform's real-money hard block lives at adapter construction -
+    a real-money adapter never connects, so it never reaches this loop at
+    all - and when that block is lifted this loop is the coverage real
+    accounts need: without it a real position's stop would die at the
+    broker's ~90-day aged cancel with no replacement until the next
+    connect. Maintainer decision (PR #435 re-review, section 5).
+    """
+    return {
+        account_id: adapter
+        for account_id, adapter in list(adapters.items())
+        if _adapter_is_ready(adapter)
     }
 
 
@@ -672,6 +691,199 @@ def _validate_signal_age_before_wait(
         )
 
 
+#: Bound on one attribution read, which costs a broker round-trip per open
+#: position. Its own name, not the pre-submit caps' constant, so that a future
+#: divergence between the two budgets is a one-line change at a named site
+#: instead of an edit to a shared constant that silently re-tunes both. The
+#: value is derived from the pre-submit caps' budget today, so there is one
+#: number to tune while they agree.
+ATTRIBUTION_FETCH_TIMEOUT_SECONDS = PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS
+
+#: The per-deployment count was measured by attribution on a shared hedged
+#: book: positions whose openers resolve exclusively to this deployment's
+#: entry signals, plus every position the resolution leaves unresolved
+#: (fail closed - an unclassifiable position may be this deployment's own).
+ATTRIBUTED_BASIS = "attributed"
+#: The book cannot be split per deployment, so the ACCOUNT count was used as
+#: this deployment's count. The number is the cap's measurement either way;
+#: the basis only says which rule produced it, so a refusal cannot describe a
+#: sibling's or a manual position as this deployment's own.
+ACCOUNT_COUNT_BASIS = "account_count"
+#: No count was measured at all, so no rule produced one. Returned beside a
+#: ``None`` count, where the caps have nothing to check - a value that must
+#: never be mistaken for either of the two rules above, because a refusal
+#: built on it would describe positions that were never counted.
+UNKNOWN_BASIS = "unknown"
+
+
+#: Which setting each cap scope reads. Keyed by the exhaustive scope Literal, so
+#: a new scope (or a misspelled one) fails type-checking instead of silently
+#: falling back to one of the two keys and misnaming which limit bound.
+_CAP_KEYS: dict[str, str] = {
+    "account": "max_positions",
+    "deployment": "max_deployment_positions",
+}
+
+
+class PositionLimitError(ValueError):
+    """An open-position cap refused a live entry (#422).
+
+    ``scope`` names which cap bound: ``"account"`` is ``max_positions`` -
+    every open broker position on the account, whoever opened it - and
+    ``"deployment"`` is ``max_deployment_positions`` - this deployment's
+    positions. ``count`` and ``limit`` carry the measured count and the cap
+    so the refusal says exactly what was full, and ``basis`` says which rule
+    measured the deployment count, because on a book that cannot be split per
+    deployment that count is the account count.
+    """
+
+    def __init__(
+        self,
+        *,
+        scope: Literal["account", "deployment"],
+        count: int,
+        limit: int,
+        account_id: str,
+        deployment_id: str,
+        symbol: str,
+        basis: str = ATTRIBUTED_BASIS,
+    ) -> None:
+        self.scope = scope
+        self.count = count
+        self.limit = limit
+        self.account_id = account_id
+        self.deployment_id = deployment_id
+        self.symbol = symbol
+        self.basis = basis
+        cap_key = _CAP_KEYS[scope]
+        if scope == "account":
+            what = "open broker positions on the account"
+        elif basis == ACCOUNT_COUNT_BASIS:
+            what = (
+                "open broker positions on the account, counted as this "
+                "deployment's because the book cannot be split per deployment"
+            )
+        else:
+            what = (
+                "open positions attributable to this deployment, plus any "
+                "that could not be classified as foreign to it"
+            )
+        super().__init__(
+            f"Refusing live entry for {symbol!r}: {count} {what} meets the "
+            f"{scope} position cap {cap_key}={limit} "
+            f"(account '{account_id}', deployment '{deployment_id}')"
+        )
+
+
+def _check_position_caps(
+    signal: LiveSignal,
+    deployment: LiveDeploymentConfig,
+    *,
+    current_positions: int | None,
+    deployment_positions: int | None,
+    deployment_positions_basis: str | None,
+) -> None:
+    """Refuse the entry when either open-position cap is full (#422).
+
+    Split out of :func:`size_live_signal_for_submission` so sizing stays
+    about sizing: the two caps, their counting rules and the pair of counts
+    they need are one named unit. ``max_positions`` is the ACCOUNT-wide cap -
+    every open broker position counts, whoever opened it; the risk engine's
+    own position_limit check stays as the backstop for callers that bypass
+    this function. ``max_deployment_positions`` counts THIS deployment's
+    positions - attributed ones plus every unclassifiable one on a shared
+    hedged book (fail closed), the account count everywhere else, which is
+    why ``deployment_positions_basis`` travels with the count into the
+    refusal.
+    """
+    trusted_positions = (
+        coerce_setting_int(
+            current_positions, field_name="current_positions", minimum=0
+        )
+        if current_positions is not None
+        else 0
+    )
+    limits = deployment_position_limits(deployment.settings)
+    if current_positions is not None and trusted_positions >= limits.account:
+        raise PositionLimitError(
+            scope="account",
+            count=trusted_positions,
+            limit=limits.account,
+            account_id=deployment.account_id,
+            deployment_id=str(deployment.id),
+            symbol=signal.symbol,
+        )
+    if current_positions is None and deployment_positions is not None:
+        # The other direction, so the pair cannot be satisfied with half of it:
+        # a caller that measured this deployment's share but not the account's
+        # would leave ``max_positions`` unchecked while looking complete.
+        raise ValueError(
+            "current_positions is required when deployment_positions is "
+            "supplied: the account-wide cap measures every open position, and "
+            "a one-sided count would leave it unchecked"
+        )
+    trusted_deployment_positions: int | None = None
+    if deployment_positions is not None:
+        trusted_deployment_positions = coerce_setting_int(
+            deployment_positions,
+            field_name="deployment_positions",
+            minimum=0,
+        )
+    elif current_positions is not None and limits.deployment < limits.account:
+        # The deployment cap is configured to bind below the account cap, so the
+        # account count alone cannot measure it. Substituting the account count
+        # would be right on a netted book and wrong on a shared hedged one,
+        # where it charges siblings' and manual positions to this deployment and
+        # refuses its entries while it holds none of its own; skipping the check
+        # would leave the configured cap silently unenforced. Neither is
+        # guessable here - the book shape is a broker read - so the omission is
+        # refused loudly instead of being resolved into one of the two wrong
+        # answers.
+        #
+        # Keyed off the CAP rather than off the count, deliberately: a
+        # count-keyed branch is "unreachable" on the production path (the gate
+        # always passes both counts), and an unreachable branch is exactly the
+        # one a later edit drops. A cap-keyed one is a contract every caller of
+        # the public sizing function has to satisfy whatever the count is, so
+        # it fails loudly the day a caller forgets instead of silently skipping
+        # a configured cap.
+        raise ValueError(
+            "deployment_positions is required when max_deployment_positions "
+            "is below max_positions: this deployment's own open-position count "
+            "cannot be derived from the account count, which on a book that can "
+            "be split per deployment also counts its siblings' positions"
+        )
+    if deployment_positions is not None and deployment_positions_basis not in (
+        ATTRIBUTED_BASIS,
+        ACCOUNT_COUNT_BASIS,
+    ):
+        # One contract, checked once: a supplied count travels with the rule
+        # that measured it. The wording of a deployment-scope refusal is the only
+        # operator-facing statement of which rule applied, so it cannot be
+        # defaulted - describing an account count as "attributable to this
+        # deployment" sends the operator hunting positions it does not own.
+        raise ValueError(
+            f"deployment_positions_basis is required when deployment_positions "
+            f"is supplied and must be {ATTRIBUTED_BASIS!r} or "
+            f"{ACCOUNT_COUNT_BASIS!r}, got {deployment_positions_basis!r}"
+        )
+    if trusted_deployment_positions is not None and (
+        trusted_deployment_positions >= limits.deployment
+    ):
+        # The count is supplied and the measuring rule validated above, so the
+        # basis is a known literal here.
+        basis = deployment_positions_basis or ATTRIBUTED_BASIS
+        raise PositionLimitError(
+            scope="deployment",
+            count=trusted_deployment_positions,
+            limit=limits.deployment,
+            account_id=deployment.account_id,
+            deployment_id=str(deployment.id),
+            symbol=signal.symbol,
+            basis=basis,
+        )
+
+
 def size_live_signal_for_submission(
     signal: LiveSignal,
     deployment: LiveDeploymentConfig,
@@ -680,6 +892,8 @@ def size_live_signal_for_submission(
     current_exposure: float = 0.0,
     pip_value: float | None = None,
     current_positions: int | None = None,
+    deployment_positions: int | None = None,
+    deployment_positions_basis: str | None = None,
     broker_max_leverage: float | None = None,
 ) -> LiveSignal:
     """Size a live entry with the deployment's risk config.
@@ -698,6 +912,23 @@ def size_live_signal_for_submission(
         current_positions: Open-position count from the broker. ``None`` when
             the broker cannot report positions; the payload's
             ``current_positions`` is never used in its place.
+        deployment_positions: Open positions charged to THIS deployment
+            (#422), from ``_deployment_open_positions_count`` - attributed
+            plus unclassifiable on a shared hedged book. ``None`` only
+            when the account count itself is unknown - then the per-deployment
+            cap is unchecked, exactly like the account cap is when
+            ``current_positions`` is ``None``. Otherwise it always carries a
+            count to check: the attributed-plus-unresolved one on a shared
+            hedged book, and the account count everywhere else, so the cap
+            still binds there.
+        deployment_positions_basis: How that count was measured
+            (:data:`ATTRIBUTED_BASIS` or :data:`ACCOUNT_COUNT_BASIS`). Required
+            whenever a deployment-scope refusal can be raised, because the
+            wording IS the operator-facing statement of which rule measured the
+            count: describing an account count as "attributable to this
+            deployment" sends the operator hunting positions it does not own.
+            A caller that omits it while supplying a count that binds the
+            deployment cap is refused rather than worded by default.
         broker_max_leverage: The broker's maximum leverage for the account and
             symbol (#240), already resolved by the caller (``None``/unusable
             fails closed to 1x). It bounds ``max_notional_per_trade`` above 1:
@@ -719,6 +950,13 @@ def size_live_signal_for_submission(
             current_positions, field_name="current_positions", minimum=0
         )
         metadata["current_positions"] = trusted_positions
+    _check_position_caps(
+        signal,
+        deployment,
+        current_positions=current_positions,
+        deployment_positions=deployment_positions,
+        deployment_positions_basis=deployment_positions_basis,
+    )
     resolved_timeframe = (
         str(metadata.get("timeframe") or deployment.timeframe).strip() or deployment.timeframe
     )
@@ -2079,6 +2317,17 @@ class UnreadableBrokerPositionQtyError(ValueError):
         }
 
 
+class DeploymentAttributionError(RuntimeError):
+    """The per-deployment open-position count could not be read (#422).
+
+    Raised when a proven-hedged account shared by several deployments needs
+    position attribution for ``max_deployment_positions`` and the adapter
+    cannot provide it: no ``resolve_owned_positions`` capability, or the
+    read itself failed. The entry is refused rather than sized on a guess -
+    the same fail-closed rule as :class:`UnreadableBrokerPositionQtyError`.
+    """
+
+
 def _broker_position_qty(position: Mapping[str, object], row_index: int) -> float:
     """The quantity one broker position row states; a bad value raises (#263).
 
@@ -2175,6 +2424,222 @@ async def _broker_exposure_estimate(
     return open_positions_count, broker_exposure
 
 
+async def _deployment_open_positions_count(
+    adapter: BaseLiveAdapter,
+    deployment: LiveDeploymentConfig,
+    *,
+    account_positions_count: int | None,
+) -> tuple[int | None, str]:
+    """This deployment's open-position count and how it was measured (#422).
+
+    The count is ``None`` when the account count itself is unknown (the adapter
+    cannot report positions): the caps then have nothing to check, exactly
+    as before. The basis is :data:`ACCOUNT_COUNT_BASIS` whenever the account
+    count stood in for this deployment's, and :data:`ATTRIBUTED_BASIS` once
+    ``resolve_owned_positions`` ran. Otherwise:
+
+    * ``max_deployment_positions`` unset or >= ``max_positions``: the
+      deployment cap resolves to the account cap, so it can never bind before
+      it and the account count is a safe answer - no attribution machinery
+      runs, which is the old behaviour bit-for-bit for every deployment that
+      never sets the new key.
+    * Netted or unproven account type: positions cannot be split per
+      deployment, so the account count IS the deployment's count.
+    * Proven-hedged account with a single deployment: same - the account
+      count is the deployment count, no attribution call is made.
+    * Proven-hedged account shared by several deployments: only positions
+      whose opening orders resolve exclusively to this deployment's entry
+      signals count (``resolve_owned_positions``, the same exclusive-opener
+      rule the scoped STOPPED sweep uses), and so does every position the
+      resolution leaves ``unresolved``: one that cannot be proven foreign may
+      be this deployment's own, so charging it to the account cap only would
+      let a configured cap be exceeded on a degraded broker read. Only
+      positions provably foreign count against the account cap alone.
+      Attribution that cannot be read - no capability or a failed read -
+      raises :class:`DeploymentAttributionError`: the entry is refused rather
+      than sized on a guess.
+
+    ``resolve_owned_positions`` reads and rewrites the adapter's position maps,
+    so the adapter contract requires the caller to hold the account's
+    order-placement lock for the whole call - exactly like the scoped STOPPED
+    sweep, which takes the lock around its resolve+close. This function
+    deliberately does NOT take it: ``account_order_lock`` is a plain
+    non-reentrant ``asyncio.Lock`` per account, and both production callers
+    (``_prepare_claim_and_submit_signal_locked`` and ``submit_order_with_risk``,
+    via ``prepare_order_with_risk``) already hold it, so acquiring here would
+    deadlock until the bounded wait expires. A new call site must hold the
+    lock instead.
+
+    Both counts are read inside that one account section, like the account
+    count beside them: the post-claim last-moment re-check re-reads the quote,
+    pip value and equity but not the book, so a broker-side fill inside the
+    section can still move either count before the order goes out. That
+    residual race is the same one the account cap has always carried, and
+    reconciliation is its backstop.
+    """
+    limits = deployment_position_limits(deployment.settings)
+    if account_positions_count is None:
+        if limits.deployment < limits.account:
+            # The account count is unknown and the deployment cap is configured
+            # to bind, so the cap that matters most here is the one that cannot
+            # be measured. Name it: a configured risk limit that silently has
+            # nothing to check is exactly the shape every other unreadable
+            # broker state on this path refuses for.
+            logger.warning(
+                "The account's open-position count is unreadable, so neither "
+                "position cap can be measured and both are skipped for this "
+                "entry (deployment %s, account %s); a deployment whose adapter "
+                "cannot report positions has no position caps at all",
+                str(deployment.id),
+                deployment.account_id,
+                extra={
+                    "data": {
+                        "deployment_id": str(deployment.id),
+                        "account_id": deployment.account_id,
+                        "account_cap": limits.account,
+                        "deployment_cap": limits.deployment,
+                    }
+                },
+            )
+        return None, UNKNOWN_BASIS
+    if limits.deployment >= limits.account:
+        return account_positions_count, ACCOUNT_COUNT_BASIS
+    if not await _adapter_proven_hedged(adapter):
+        return account_positions_count, ACCOUNT_COUNT_BASIS
+    try:
+        siblings = await asyncio.to_thread(
+            list_live_deployments_for_account, deployment.account_id
+        )
+    except Exception as exc:  # except-kind: money-decision
+        raise DeploymentAttributionError(
+            f"Could not list the deployments sharing account "
+            f"'{deployment.account_id}'; the per-deployment position cap "
+            "cannot be measured."
+        ) from exc
+    others = [
+        row for row in siblings if str(row.id) != str(deployment.id)
+    ]
+    if not others:
+        return account_positions_count, ACCOUNT_COUNT_BASIS
+    if not adapter_implements(adapter, BaseLiveAdapter.resolve_owned_positions):
+        # The sibling rows are named: "the book is shared" is only actionable if
+        # an operator can see which row makes it shared, and a retired or
+        # quarantined row is exactly the one nobody thinks to look at.
+        sibling_ids = ", ".join(
+            f"{row.strategy_name or row.id} ({row.id}, {row.status})"
+            for row in others
+        )
+        raise DeploymentAttributionError(
+            f"Account '{deployment.account_id}' is a proven hedging book shared "
+            f"by {len(others) + 1} deployments ({sibling_ids}) and adapter "
+            f"'{type(adapter).__name__}' cannot attribute positions to entry "
+            "signals; the per-deployment position cap cannot be measured."
+        )
+    # The precondition the prose above states, made executable: this call rewrites
+    # the adapter's position maps, so it belongs inside the account's
+    # order-placement section. It cannot take the lock itself (both production
+    # callers already hold it, and the lock is non-reentrant), so it checks owner
+    # identity - not merely ``asyncio.Lock.locked()``, which a sibling's section
+    # satisfies - and an unlocked caller is refused loudly here instead of
+    # silently racing that sibling's exit resolver against a half-rewritten map.
+    if not account_lock_held_by_current_task(deployment.account_id):
+        raise DeploymentAttributionError(
+            f"Position attribution for deployment '{deployment.id}' on account "
+            f"'{deployment.account_id}' ran without the account "
+            "order-placement lock held; refusing rather than reading and "
+            "rewriting the adapter's position maps outside the serialized "
+            "section."
+        )
+    try:
+        owned_signal_ids = await asyncio.to_thread(
+            list_live_deployment_entry_signal_ids, str(deployment.id)
+        )
+        resolution = await adapter.resolve_owned_positions(owned_signal_ids)
+    except Exception as exc:  # except-kind: money-decision
+        raise DeploymentAttributionError(
+            f"Position attribution failed for deployment "
+            f"'{deployment.id}' on hedged account '{deployment.account_id}': "
+            f"{exc!r}; the per-deployment position cap cannot be measured."
+        ) from exc
+    # ``resolve_owned_positions`` classifies every OPEN row while the account
+    # count skips a row that states no usable quantity, so the attributed
+    # count can come out higher - and a broker fill landing between the two
+    # reads can do the same. The deployment side deliberately does NOT clamp
+    # to the account count: an over-count only ever over-refuses, which is the
+    # fail-closed direction, while clamping could let a fill that landed
+    # between the reads slip an entry past a configured cap.
+    owned_count = len(resolution.owned_position_ids)
+    # Fail closed: ``unresolved`` is not "provably manual". It also collects
+    # per-position broker read failures, openers outside the order window and
+    # openers this deployment shares with anything else - any of which may be
+    # this deployment's own position. Charging it to the account cap only
+    # would let a configured ``max_deployment_positions`` be exceeded on a
+    # degraded broker read, so it counts against the deployment cap too. The
+    # cost is spurious refusals while a genuinely manual position sits on a
+    # shared hedged book - the safe direction, and named by the WARNING
+    # below. Only ``foreign_position_ids`` - positions whose openers ALL
+    # resolve outside this deployment's entry signals - stay out of the
+    # deployment count.
+    deployment_count = owned_count + len(resolution.unresolved)
+    if owned_count > account_positions_count:
+        # Say so, so the cap is never measured on a number no single read
+        # supports without anyone knowing.
+        logger.warning(
+            "Per-deployment position attribution reports more owned positions "
+            "than the account count: %d attributed against %d open "
+            "(deployment %s, account %s); the deployment count is NOT clamped "
+            "and may over-count, which only over-refuses",
+            owned_count,
+            account_positions_count,
+            str(deployment.id),
+            deployment.account_id,
+            extra={
+                "data": {
+                    "deployment_id": str(deployment.id),
+                    "account_id": deployment.account_id,
+                    "attributed_positions": owned_count,
+                    "account_positions": account_positions_count,
+                }
+            },
+        )
+    # The split is logged whenever attribution actually runs and escalated to
+    # WARNING when any position could not be classified: on this path the
+    # split IS the cap's measurement basis, and an operator who configured
+    # ``max_deployment_positions`` has to be able to see it without raising
+    # the log level.
+    attribution_log = (
+        logger.warning
+        if resolution.unresolved or limits.deployment < limits.account
+        else logger.info
+    )
+    attribution_log(
+        "Per-deployment position attribution for deployment %s: %d owned, "
+        "%d unresolved, %d foreign, %d charged to this deployment, against "
+        "the account cap %d and this deployment's cap %d",
+        str(deployment.id),
+        owned_count,
+        len(resolution.unresolved),
+        len(resolution.foreign_position_ids),
+        deployment_count,
+        limits.account,
+        limits.deployment,
+        extra={
+            "data": {
+                "deployment_id": str(deployment.id),
+                "account_id": deployment.account_id,
+                "owned_positions": owned_count,
+                "unresolved_positions": len(resolution.unresolved),
+                "foreign_positions": len(resolution.foreign_position_ids),
+                "deployment_positions": deployment_count,
+                "account_positions": account_positions_count,
+                "account_cap": limits.account,
+                "deployment_cap": limits.deployment,
+            }
+        },
+    )
+    return deployment_count, ATTRIBUTED_BASIS
+
+
 async def _resolve_account_balance(
     adapter: BaseLiveAdapter,
     account_balance: float | None,
@@ -2225,6 +2690,16 @@ async def prepare_order_with_risk(
     Raises :class:`UnreadableBrokerPositionQtyError` (after an operator alert)
     when a broker position row states no readable quantity (#263): the entry
     is refused rather than sized as if the account were flat.
+
+    Locking: on a shared proven-hedged book this reads and rewrites the
+    adapter's position maps (``resolve_owned_positions``), so the caller must
+    hold the account's order-placement lock (``account_order_placement``)
+    around the whole read-through-submit section - exactly as the scoped
+    STOPPED sweep does. Both production callers
+    (``_prepare_claim_and_submit_signal_locked`` and ``submit_order_with_risk``)
+    already hold it; a new caller must too, and
+    ``_deployment_open_positions_count`` deliberately does not take it, because
+    the lock is a plain non-reentrant ``asyncio.Lock`` the callers already hold.
     """
     # Runtime init (``initialize_runtime``: Sentry + ``ensure_log_dir``)
     # deliberately stays OFF this path - a logging failure here could refuse
@@ -3123,6 +3598,54 @@ async def _prepare_claim_and_submit_signal_locked(
         if decision is not None:
             decision.refused("unknown_level_keys", detail=str(exc))
         return SUBMIT_OUTCOME_REFUSED
+    except PositionLimitError as exc:
+        # #422: an open-position cap refused this entry. Which cap bound -
+        # the account-wide ``max_positions`` or this deployment's own
+        # ``max_deployment_positions`` - is in the reason and the detail.
+        logger.warning(
+            "Entry refused by the %s position cap; nothing was sent to the broker",
+            exc.scope,
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "deployment_id": str(deployment.id),
+                    "symbol": live_signal.symbol,
+                    "position_cap_scope": exc.scope,
+                    "position_cap_count": exc.count,
+                    "position_cap_limit": exc.limit,
+                    "reason": str(exc),
+                }
+            },
+        )
+        await _persist_submission_rejection(
+            deployment, live_signal, stage="prepare", exc=exc
+        )
+        if decision is not None:
+            decision.refused(f"{exc.scope}_position_cap", detail=str(exc))
+        return SUBMIT_OUTCOME_REFUSED
+    except DeploymentAttributionError as exc:
+        # #422: the per-deployment position count could not be read on a
+        # shared hedged account; the entry fails closed rather than sizing
+        # on a guess. ERROR, matching the alert the gate already emitted for
+        # this same read, so the per-refusal record and the alert agree.
+        logger.error(
+            "Entry refused: per-deployment position attribution is unreadable; "
+            "nothing was sent to the broker",
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "deployment_id": str(deployment.id),
+                    "symbol": live_signal.symbol,
+                    "reason": str(exc),
+                }
+            },
+        )
+        await _persist_submission_rejection(
+            deployment, live_signal, stage="prepare", exc=exc
+        )
+        if decision is not None:
+            decision.refused("deployment_attribution_unreadable", detail=str(exc))
+        return SUBMIT_OUTCOME_REFUSED
     except Exception as exc:  # except-kind: money-decision
         if is_exit:
             # A refused exit leaves this deployment's position open: an operator
@@ -3615,40 +4138,6 @@ async def _run_adapter(account_id: str, adapter: BaseLiveAdapter) -> None:
     await adapter.listen_executions()
 
 
-async def _disconnect_adapter(
-    adapter: BaseLiveAdapter,
-    *,
-    account_id: str,
-    reason: str,
-) -> bool:
-    """Disconnect one adapter. Returns ``False`` if the disconnect failed.
-
-    A failure is logged here and reported to the caller: the deployment sync
-    path only wants the log, while the shutdown counts it as a failed phase (a
-    session that did not close is not a clean stop).
-    """
-    if not adapter_implements(adapter, BaseLiveAdapter.disconnect):
-        return True
-    try:
-        result = adapter.disconnect()
-        if inspect.isawaitable(result):
-            await result
-    except Exception as exc:  # except-kind: loop-survival
-        logger.warning(
-            "Adapter disconnect failed",
-            extra={
-                "data": {
-                    "account_id": account_id,
-                    "adapter": type(adapter).__name__,
-                    "reason": reason,
-                    "error": str(exc),
-                }
-            },
-        )
-        return False
-    return True
-
-
 async def _disconnect_inactive_adapters(
     active_adapters: dict[str, BaseLiveAdapter],
     active_account_ids: set[str],
@@ -3658,7 +4147,7 @@ async def _disconnect_inactive_adapters(
         adapter = active_adapters.pop(account_id, None)
         if adapter is None:
             continue
-        await _disconnect_adapter(
+        await disconnect_adapter(
             adapter,
             account_id=account_id,
             reason="inactive_deployment",
@@ -3673,63 +4162,6 @@ async def _disconnect_inactive_adapters(
                 }
             },
         )
-
-
-async def sync_services_loop(
-    scheduler: ServiceScheduler,
-    *,
-    interval_seconds: int = SERVICE_SYNC_INTERVAL_SECONDS,
-) -> None:
-    while True:
-        # Fail closed (#126): a deployment with an unresolved broker order id conflict
-        # stays halted. This is the tick that re-pauses it if a status write, a restore
-        # or an older build left it trading, so the halt is never only the one write
-        # that happened when the conflict was recorded.
-        #
-        # First in the iteration and inside its own `try`, because the rest of the tick
-        # can fail on its own: service discovery, a bad service row or a credential
-        # reload raised before this point would skip the re-halt entirely, and a warning
-        # about a failed service sync is not something anyone reads as "a deployment
-        # with an untracked broker order went back to trading".
-        try:
-            halted = await asyncio.to_thread(enforce_broker_order_conflict_halts)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # except-kind: loop-survival
-            # The halt is the safety property. Failing to write it must be loud, and it
-            # must not stop this loop from going on to keep the services in sync.
-            logger.error(
-                "ALERT: could not enforce the broker order id conflict halts; an "
-                "untracked broker order may exist and a deployment may be trading",
-                extra={
-                    "data": {
-                        "alert": "live_broker_order_id_conflict_enforce_failed",
-                        "error": str(exc),
-                    }
-                },
-            )
-        else:
-            if halted:
-                # The alert itself is ERROR, from the enforcement: this tick only records
-                # that the halt was re-asserted.
-                logger.info(
-                    "Re-halted %d deployment(s) for unresolved broker order id "
-                    "conflicts (deployment_ids=%s)",
-                    len(halted),
-                    [row["deployment_id"] for row in halted],
-                    extra={"data": {"halted": halted}},
-                )
-        try:
-            services = await asyncio.to_thread(list_services)
-            await scheduler.sync_services(services)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # except-kind: loop-survival
-            logger.warning(
-                "Service sync iteration failed",
-                extra={"data": {"error": str(exc)}},
-            )
-        await asyncio.sleep(interval_seconds)
 
 
 def _log_terminal_balance_auth_failure(
@@ -3759,7 +4191,7 @@ async def _handle_terminal_balance_error(
     _block_ctrader_account(account_id, exc)
     adapters.pop(account_id, None)
     _log_terminal_balance_auth_failure(account_id, adapter, exc)
-    await _disconnect_adapter(
+    await disconnect_adapter(
         adapter,
         account_id=account_id,
         reason="terminal_auth_failure",
@@ -5540,7 +5972,7 @@ async def _ensure_adapter_for_active_account(
         )
         stale = active_adapters.pop(account_id, None)
         if stale is not None:
-            await _disconnect_adapter(
+            await disconnect_adapter(
                 stale,
                 account_id=account_id,
                 reason="unknown_account",
@@ -5558,7 +5990,7 @@ async def _ensure_adapter_for_active_account(
             },
         )
         active_adapters.pop(account_id, None)
-        await _disconnect_adapter(
+        await disconnect_adapter(
             adapter,
             account_id=account_id,
             reason="non_demo_adapter",
@@ -5604,7 +6036,7 @@ async def _ensure_adapter_for_active_account(
         if _is_terminal_ctrader_runtime_error(exc):
             _block_ctrader_account(account_id, exc)
             active_adapters.pop(account_id, None)
-            await _disconnect_adapter(
+            await disconnect_adapter(
                 adapter,
                 account_id=account_id,
                 reason="terminal_auth_failure",
@@ -5697,7 +6129,7 @@ async def _rotate_changed_ctrader_adapters(
         adapter = active_adapters.pop(account_id, None)
         if adapter is None:
             continue
-        await _disconnect_adapter(
+        await disconnect_adapter(
             adapter,
             account_id=account_id,
             reason="credentials_changed",
@@ -5733,7 +6165,7 @@ async def _disconnect_blocked_adapters(
     for blocked_account_id in sorted(blocked_account_ids):
         adapter = active_adapters.pop(blocked_account_id, None)
         if adapter is not None:
-            await _disconnect_adapter(
+            await disconnect_adapter(
                 adapter,
                 account_id=blocked_account_id,
                 reason="terminal_auth_blocked",
@@ -5959,261 +6391,6 @@ async def sync_deployments_loop(
         await asyncio.sleep(interval_seconds)
 
 
-async def _bounded(awaitable: Awaitable[object], *, timeout: float, phase: str) -> bool:
-    """Run one cleanup phase with a deadline; never raises. False = failed/timed out.
-
-    The phase runs as its own task and the deadline is a bounded ``wait`` on it,
-    not an ``asyncio.timeout`` around the ``await``: a coroutine that swallows the
-    cancellation the timeout delivers would otherwise keep the cleanup - and with
-    it the exit code - waiting past the documented budget. A phase still running
-    at the deadline is cancelled and abandoned, and its eventual outcome is
-    retrieved so it cannot surface as a stray "never retrieved" warning.
-    """
-    task = asyncio.ensure_future(awaitable)
-    done, _ = await asyncio.wait({task}, timeout=timeout)
-    if not done:
-        task.cancel()
-        task.add_done_callback(lambda finished: _retrieve_abandoned_phase(finished, phase))
-        logger.error(
-            "Shutdown phase timed out",
-            extra={"data": {"phase": phase, "timeout_seconds": timeout}},
-        )
-        return False
-    if task.cancelled():
-        logger.error("Shutdown phase was cancelled", extra={"data": {"phase": phase}})
-        return False
-    error = task.exception()
-    if error is None:
-        return True
-    if isinstance(error, TimeoutError):
-        # The phase bounded its own wait and reported the timeout (this is what
-        # ``_cancel_and_wait`` and the bounded reactor release do), so it is
-        # recorded as a timeout rather than as a crash.
-        logger.error(
-            "Shutdown phase timed out",
-            extra={"data": {"phase": phase, "timeout_seconds": timeout}},
-        )
-        return False
-    logger.error(
-        "Shutdown phase failed",
-        extra={"data": {"phase": phase, "error": str(error)}},
-        exc_info=error,
-    )
-    return False
-
-
-def _retrieve_abandoned_phase(task: asyncio.Task[object], phase: str) -> None:
-    """Retrieve an abandoned phase's outcome; never let it escape silently."""
-    if task.cancelled():
-        return
-    error = task.exception()
-    if error is not None:
-        logger.error(
-            "An abandoned shutdown phase ended with an error",
-            extra={"data": {"phase": phase, "error": str(error)}},
-            exc_info=error,
-        )
-
-
-async def _cancel_and_wait(tasks: Iterable[asyncio.Task[None]], *, timeout: float) -> None:
-    """Cancel every task and wait for the cancels, at most ``timeout``.
-
-    The wait must carry its own deadline: ``asyncio.gather`` cannot be timed out
-    from outside. A task that ignores its cancellation keeps the gather - and the
-    coroutine awaiting it - alive, so a deadline put on *this* wait never fires.
-    That is exactly the unbounded cleanup the shutdown budget rules out, so the
-    deadline lives in the wait itself: what is still unfinished at the end gets a
-    second cancel and is reported with ``TimeoutError``, which the caller records
-    as a timed-out phase.
-
-    Nothing here sends broker work: the tasks are cancelled, so whatever they
-    were doing stops (a broker request already in flight is drained before this
-    phase, and none can start after the stop flag).
-    """
-    pending = [task for task in tasks if not task.done()]
-    for task in pending:
-        task.cancel()
-    if not pending:
-        return
-    done, unfinished = await asyncio.wait(pending, timeout=timeout)
-    failures: list[BaseException] = []
-    for task in done:
-        # Retrieve whatever ended the task so a crashed loop is not an unretrieved
-        # exception at interpreter shutdown. A task that was cancelled ends
-        # cancelled, which is not reported.
-        if task.cancelled():
-            continue
-        error = task.exception()
-        if error is not None:
-            logger.error("A task ended with an error during shutdown", exc_info=error)
-            failures.append(error)
-    for task in unfinished:
-        # A second cancel: the first was ignored, and this phase is over.
-        task.cancel()
-    if unfinished:
-        raise TimeoutError(f"{len(unfinished)} task(s) did not finish after being cancelled")
-    if failures:
-        # A loop or listener that ended in an error while it was being cancelled
-        # did not stop cleanly, so the shutdown must not report a clean exit.
-        raise failures[0]
-
-
-async def _shutdown_cleanup(
-    *,
-    loop_tasks: tuple[asyncio.Task[None], ...],
-    active_listener_tasks: dict[str, asyncio.Task[None]],
-    active_adapters: dict[str, BaseLiveAdapter],
-    scheduler: ServiceScheduler,
-    shutdown: ShutdownCoordinator,
-    drain_timeout: float,
-    cleanup_timeout: float,
-) -> bool:
-    """Bounded shutdown sequence. Returns True when every phase completed in time.
-
-    The drain comes first and covers every kind of in-flight broker work (an
-    order submission, a stop amendment, a stopped-deployment sweep, a
-    kill-switch sweep): cancelling any of them mid-request would leave the
-    broker outcome unknown. Only after it is anything cancelled, and by then
-    no broker request can be started.
-
-    The drain and every one of the ``live_runner.shutdown.CLEANUP_PHASE_COUNT``
-    phases below has its own deadline (``drain_timeout`` / ``cleanup_timeout``),
-    so a shutdown always finishes inside the worst case the runbook documents -
-    including here: a phase that neither completes nor is cancelled is reported
-    and abandoned, never waited for. One phase that overran makes the run report
-    ``False`` and the daemon exit ``EXIT_CLEANUP_TIMEOUT``.
-
-    SAFETY: this only stops the daemon and closes its own connections. It must
-    never cancel or close broker orders or positions (no ``close_all_positions``,
-    ``cancel_open_orders`` or equivalent): they belong to the strategy exits and
-    the operator, and a restart must find the account as it was left. The only
-    broker mutations a shutdown lets run are ones the daemon had already started
-    before the stop flag - and it lets them finish.
-    """
-    ok = True
-    # 1. Let the broker work that is already in flight finish: an order
-    #    submission a listener task owns, a trailing-stop amendment, a stopped
-    #    deployment's cancel/flatten sweep, a kill-switch sweep. All of them
-    #    register on the
-    #    coordinator's in-flight ledger, so the drain waits for them here -
-    #    before anything is cancelled. Cancelling one of them would leave the
-    #    broker outcome unknown. Nothing new can start meanwhile: the stop flag
-    #    is set before this runs and the gate refuses new broker work, so the
-    #    ledger can only shrink.
-    if not await shutdown.wait_idle(drain_timeout):
-        ok = False
-        logger.error(
-            "Shutdown timed out waiting for in-flight broker work (order "
-            "submissions, stop amendments, stopped-deployment and kill-switch "
-            "sweeps); their broker outcome is unknown and needs reconciliation",
-            extra={
-                "data": {
-                    "in_flight": shutdown.inflight,
-                    "timeout_seconds": drain_timeout,
-                }
-            },
-        )
-
-    # 2. (cancel_loops) Stop the loops that would start new adapters/listeners or
-    #    poll balances. Every broker mutation they could run is either finished
-    #    or refused by the gate, so cancelling them starts no broker request.
-    #    Bounded like any other phase: a loop task that ignores its first cancel
-    #    must not hold the shutdown - and with it the exit code - open.
-    #    ``_bounded`` keeps the other phases' contract; the wait inside
-    #    ``_cancel_and_wait`` is what actually bounds this one, because a gather
-    #    cannot be timed out from outside.
-    ok &= await _bounded(
-        _cancel_and_wait(loop_tasks, timeout=cleanup_timeout),
-        timeout=cleanup_timeout,
-        phase="cancel_loops",
-    )
-
-    # 3. (cancel_listeners) Stop listening for signals / executions.
-    ok &= await _bounded(
-        _cancel_and_wait(
-            [*active_listener_tasks.values()],
-            timeout=cleanup_timeout,
-        ),
-        timeout=cleanup_timeout,
-        phase="cancel_listeners",
-    )
-
-    # 4. (stop_scheduler, disconnect_adapters) Stop the scheduler and close
-    #    every broker connection.
-    ok &= await _bounded(scheduler.stop(), timeout=cleanup_timeout, phase="stop_scheduler")
-
-    async def _disconnect_all_adapters() -> None:
-        # Disconnect only: closes the daemon's own sessions. Orders and
-        # positions at the broker are left untouched. Concurrently and under the
-        # one phase deadline: disconnecting one account after another meant a
-        # single slow session spent the whole budget and left the rest connected.
-        # The dict is cleared first so a timeout cannot make the caller think the
-        # adapters are still live.
-        adapters = list(active_adapters.items())
-        active_adapters.clear()
-        results = await asyncio.gather(
-            *(
-                _disconnect_adapter(adapter, account_id=account_id, reason="shutdown")
-                for account_id, adapter in adapters
-            ),
-            return_exceptions=True,
-        )
-        # ``strict=True``: the gather returns one result per adapter, so a
-        # mismatch is a bug, not a length to tolerate silently.
-        for (account_id, adapter), result in zip(adapters, results, strict=True):
-            if isinstance(result, BaseException):
-                raise RuntimeError(
-                    f"adapter disconnect failed for account {account_id} "
-                    f"({type(adapter).__name__}): {result}"
-                ) from result
-            if result is False:
-                raise RuntimeError(
-                    f"adapter disconnect failed for account {account_id} "
-                    f"({type(adapter).__name__})"
-                )
-
-    ok &= await _bounded(
-        _disconnect_all_adapters(), timeout=cleanup_timeout, phase="disconnect_adapters"
-    )
-
-    # 6. (close_archive) Flush the raw-signal archive: records still queued by
-    #    the just-cancelled listeners must reach disk before exit. Off the
-    #    event loop: close() joins the writer thread, so it runs under the same
-    #    bounded phase as everything else. Best-effort like the daemon's own
-    #    shutdown: a failed flush is logged, never fatal to the exit code.
-    async def _close_signal_archive() -> None:
-        try:
-            await asyncio.to_thread(get_signal_archive().close, timeout=5.0)
-        except Exception:  # except-kind: loop-survival
-            logger.warning(
-                "Signal archive close failed during shutdown",
-                exc_info=True,
-            )
-
-    ok &= await _bounded(
-        _close_signal_archive(), timeout=cleanup_timeout, phase="close_archive"
-    )
-
-    # 7. (release_reactor) Release the Twisted reactor's thread pool (cTrader) so
-    #    the process can exit. It is a cleanup phase like the others, because it
-    #    is the one that can block for good: the reactor's shutdown never fires
-    #    here, so the release joins workers that may sit in a stuck broker
-    #    request. It runs off the loop under the same deadline, so a release that
-    #    does not come back is reported as a failed phase instead of hanging the
-    #    daemon in front of its exit code. The abandonment is recorded as well:
-    #    the pool's workers are non-daemon threads, which is one of the reasons
-    #    ``main`` leaves the process immediately instead of letting the
-    #    interpreter finish.
-    if not await _bounded(
-        release_twisted_reactor_threads_bounded(cleanup_timeout),
-        timeout=cleanup_timeout,
-        phase="release_reactor",
-    ):
-        shutdown.note_abandoned_reactor_release()
-        ok = False
-    return ok
-
-
 async def _start_daemon_services(
     scheduler: ServiceScheduler,
 ) -> None:
@@ -6225,72 +6402,6 @@ async def _start_daemon_services(
     """
     await asyncio.to_thread(_recover_failed_services)
     await scheduler.start()
-
-
-class WorkerJoinTimeout(RuntimeError):
-    """The daemon's worker threads are still running after the join budget ran out.
-
-    Raised instead of releasing the single-instance lock: a worker thread that is still running
-    may still write to the one database this process was allowed to touch, so the lock stays held
-    and the operating system releases it when this process dies (see ``run_daemon``).
-    """
-
-
-def _join_default_executor(timeout: float) -> None:
-    """Wait for the loop's worker threads, bounded by ``timeout`` seconds.
-
-    ``asyncio.to_thread`` runs its body on the loop's default executor, and cancelling the await
-    never stops that thread: it finishes the call it is inside and only then returns. So the daemon
-    joins its worker threads before it lets the single-instance lock go - but the join has to end,
-    because a thread inside a call that never returns would otherwise wait here forever, holding
-    the lock the next daemon needs.
-
-    The join runs on a dedicated thread so it can be timed out from here: ``shutdown(wait=True)``
-    offers no deadline of its own. That thread is a daemon thread, so a join that expires leaves
-    no non-daemon thread behind to hold the interpreter's exit path open again.
-    """
-    executor = getattr(asyncio.get_running_loop(), "_default_executor", None)
-    if executor is None:
-        # CPython's loop object stores the executor it created for ``to_thread`` under a private
-        # attribute, so this is the one spelling of the check available. A loop object that does
-        # not expose it (a foreign implementation such as uvloop) has no default executor of ours
-        # to join - and ``to_thread`` work would not be on one either.
-        return
-    finished = threading.Event()
-    failure: list[BaseException] = []
-
-    def _join() -> None:
-        try:
-            executor.shutdown(wait=True)
-        except BaseException as exc:  # noqa: BLE001  # except-kind: loop-survival - relayed to the loop thread below
-            failure.append(exc)
-        finally:
-            finished.set()
-
-    joiner = threading.Thread(target=_join, name="live-daemon-worker-join", daemon=True)
-    joiner.start()
-    if not finished.wait(timeout):
-        logger.critical(
-            "Live daemon is giving up on its worker threads after %ss",
-            timeout,
-            extra={
-                "data": {
-                    "join_budget_seconds": timeout,
-                    "single_instance_lock": "kept",
-                }
-            },
-        )
-        raise WorkerJoinTimeout(
-            f"the daemon's worker threads are still running after {timeout}s; their work may "
-            "still be in flight and its outcome is unknown"
-        )
-    if failure:
-        # The only thing that lands here is an exception from ``executor.shutdown`` itself,
-        # raised on the joiner thread and relayed to this one. A signal does not: it is
-        # delivered to the main thread, which is parked in ``finished.wait`` and sees the
-        # interrupt directly - the same "workers may still be writing" outcome as an expired
-        # budget, handled by the caller's ``BaseException`` branch.
-        raise failure[0]
 
 
 def _start_balance_poller(
@@ -6318,7 +6429,7 @@ async def _run_daemon_locked(
     shutdown: ShutdownCoordinator | None = None,
     install_signal_handlers: bool = True,
     drain_timeout_seconds: float = DEFAULT_DRAIN_TIMEOUT_SECONDS,
-    cleanup_timeout_seconds: float = DEFAULT_CLEANUP_TIMEOUT_SECONDS,
+    cleanup_timeout_seconds: float | None = None,
 ) -> int:
     """The daemon's body; it runs only while this process holds the single-instance lock (#310).
 
@@ -6327,6 +6438,9 @@ async def _run_daemon_locked(
     failed, so a broker outcome may be unknown and needs reconciliation. A
     crash re-raises after the bounded cleanup ran.
     """
+    validate_shutdown_budgets(
+        drain_timeout=drain_timeout_seconds, cleanup_timeout=cleanup_timeout_seconds
+    )
     accounts_env = _accounts_env_file(accounts_env)
     runtime = current_runtime()
     shutdown = shutdown if shutdown is not None else runtime.shutdown
@@ -6427,6 +6541,26 @@ async def _run_daemon_locked(
                 ),
                 name="internal-strategy-loop",
             )
+            # Protective-stop maintenance (expired DAY legs, Alpaca's ~90-day
+            # aged-order cancels) can place, cancel and close orders, so it
+            # runs under the same mutation gate as the trailing loop. Its
+            # eligibility is its OWN helper - every ready adapter, demo or
+            # real: this pass only restores or replaces protection an entry
+            # already had, and the platform's real-money hard block is the
+            # daemon-level refusal to construct a non-paper adapter, not
+            # this filter. Reusing ``_trailing_eligible_adapters`` here
+            # would leave real accounts with connect-time-only coverage -
+            # positions would lose their stops at day 90 between restarts
+            # once the platform block is lifted (maintainer decision).
+            protective_maintenance_task = asyncio.create_task(
+                run_protective_stop_maintenance_loop(
+                    lambda: _protective_maintenance_eligible_adapters(
+                        active_adapters
+                    ),
+                    mutation_gate=_broker_mutation,
+                ),
+                name="protective-stop-maintenance",
+            )
             loop_tasks = (
                 sync_task,
                 service_sync_task,
@@ -6435,19 +6569,11 @@ async def _run_daemon_locked(
                 commission_task,
                 reconciliation_task,
                 internal_strategy_task,
+                protective_maintenance_task,
             )
             startup_phase = False
 
-            pending: set[asyncio.Task[None]] = set(loop_tasks)
-            while pending and not shutdown.requested:
-                done, _ = await asyncio.wait(
-                    {*pending, stop_waiter}, return_when=asyncio.FIRST_COMPLETED
-                )
-                for task in done:
-                    if task is stop_waiter:
-                        continue
-                    pending.discard(task)
-                    task.result()  # re-raise a crashed loop, exactly like gather did
+            await supervise_loop_tasks(loop_tasks, stop_waiter, shutdown)
         if shutdown.requested:
             logger.info(
                 "Live daemon shutting down",
@@ -6487,7 +6613,7 @@ async def _run_daemon_locked(
             runtime.shutdown.request("run_daemon_exit")
         if stop_waiter is not None and not stop_waiter.done():
             stop_waiter.cancel()
-        cleanup_ok = await _shutdown_cleanup(
+        cleanup_ok = await shutdown_cleanup(
             loop_tasks=loop_tasks,
             active_listener_tasks=active_listener_tasks,
             active_adapters=active_adapters,
@@ -6519,7 +6645,7 @@ async def run_daemon(
     shutdown: ShutdownCoordinator | None = None,
     install_signal_handlers: bool = True,
     drain_timeout_seconds: float = DEFAULT_DRAIN_TIMEOUT_SECONDS,
-    cleanup_timeout_seconds: float = DEFAULT_CLEANUP_TIMEOUT_SECONDS,
+    cleanup_timeout_seconds: float | None = None,
     worker_join_timeout_seconds: float | None = None,
 ) -> int:
     """Run the live daemon under the single-instance lock (#310).
@@ -6541,6 +6667,13 @@ async def run_daemon(
     coordinator inside ``_run_daemon_locked`` (unless ``install_signal_handlers``
     is false, e.g. in tests that drive the coordinator directly).
     """
+    # Runtime init and the alert sink come first: every refusal below -
+    # a bad budget, an unverifiable worker join, an unresolvable DATABASE_URL,
+    # a held single-instance lock - must page through the ops channel, not
+    # just reach the journal. ``initialize_runtime`` is cheap and idempotent;
+    # ``install_alert_sink`` only reads the environment and attaches a log
+    # handler, so running them before validation changes nothing for a start
+    # that succeeds.
     initialize_runtime()
     # Ops alert channel (#304): ERROR records and explicit `alert=` records are
     # pushed to OPS_ALERT_WEBHOOK_URL when configured; unset disables it and the
@@ -6552,7 +6685,37 @@ async def run_daemon(
     # is flushed like every other daemon failure (#313).
     install_alert_sink()
     try:
-        lock = SingleInstanceLock(daemon_lock_path())
+        # Before anything runs: a budget override that cannot honour the
+        # documented worst case fails here, never inside the shutdown ``finally``
+        # where it would mask an in-flight crash's verdict. Every refusal
+        # below sits inside this try so the alert sink flush in the outer
+        # ``finally`` still delivers the ERROR record - a refusal that
+        # pages nowhere is a refusal nobody sees.
+        try:
+            validate_shutdown_budgets(
+                drain_timeout=drain_timeout_seconds,
+                cleanup_timeout=cleanup_timeout_seconds,
+                worker_join_timeout=worker_join_timeout_seconds,
+            )
+        except Exception as exc:  # except-kind: propagate - startup refusal, logged then re-raised
+            logger.error("Refusing to start: %s", exc)
+            raise
+        # ``join_default_executor`` reads the loop's ``_default_executor`` at
+        # shutdown and fails closed when it is absent - refuse a loop whose
+        # workers cannot be verified once at boot, before the lock.
+        try:
+            require_verifiable_worker_join()
+        except Exception as exc:  # except-kind: propagate - startup refusal, logged then re-raised
+            logger.error("Refusing to start: %s", exc)
+            raise
+        try:
+            lock_path = daemon_lock_path()
+        except DatabaseFileUnresolvableError as exc:
+            # Fail closed (G21): a DATABASE_URL that names no file unambiguously
+            # has no lock to take, and guessing one would exclude nobody.
+            logger.error("Refusing to start: %s", exc)
+            raise
+        lock = SingleInstanceLock(lock_path)
         try:
             lock.acquire()
         except SingleInstanceError:
@@ -6583,7 +6746,7 @@ async def run_daemon(
                 # stop whose in-flight database work cannot finish must not hand the lock on.
                 # Blocking the loop thread here cannot deadlock - none of the daemon's worker
                 # functions calls back into the loop.
-                _join_default_executor(
+                join_default_executor(
                     WORKER_JOIN_TIMEOUT_SECONDS
                     if worker_join_timeout_seconds is None
                     else worker_join_timeout_seconds
@@ -6736,11 +6899,23 @@ def main() -> None:
         asyncio.set_event_loop(None)
         loop.close()
     if crashed is not None:
-        if isinstance(crashed, (SingleInstanceError, WorkerJoinTimeout)):
+        if isinstance(
+            crashed,
+            (
+                SingleInstanceError,
+                WorkerJoinTimeout,
+                WorkerJoinUnsupportedError,
+                DatabaseFileUnresolvableError,
+                ShutdownBudgetError,
+            ),
+        ):
             # Not a crash: the caller maps these to their own exit codes
             # (``daemon_cli``: 3 for a held lock, 4 for an incomplete worker
-            # join). The bounded close above already ran, so re-raising here
-            # cannot strand the loop's leftovers on the interpreter.
+            # join, 5 for a DATABASE_URL that names no unambiguous SQLite
+            # file, a loop whose workers cannot be verified, or a shutdown
+            # budget that cannot honour the documented worst case). The
+            # bounded close above already ran, so re-raising here cannot
+            # strand the loop's leftovers on the interpreter.
             raise crashed
         # Before the flush, because ``logging.shutdown`` closes the handlers and
         # ``os._exit`` runs no ``sys.excepthook``: without this line a crashed
