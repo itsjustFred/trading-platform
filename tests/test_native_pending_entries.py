@@ -472,6 +472,7 @@ def test_sell_limit_does_not_fill_on_an_ask_only_touch() -> None:
     # ASK does — if the flat bars' wick default ever widens past 101 the
     # test would pass without exercising the ask-only-touch path.
     assert data["high"].max() < 101.0
+    assert data.iloc[2]["ask_high"] >= 101.0
     assert data["ask_high"].drop(2).max() < 101.0
     result = _run(
         data,
@@ -488,9 +489,14 @@ def test_buy_limit_does_not_fill_when_only_the_bid_reaches_the_level() -> None:
     ASK open (100.2) and ask low (100.05) never do: a buy fills at the ask,
     so the order stays resting even though the bid book traded through."""
     bars = [*_flat_bars(2), (99.5, 100.4, 99.3, 100.0), *_flat_bars(2)]
-    ask_bars = [tuple(v + SPREAD for v in bar) for bar in bars]
-    ask_bars[2] = (100.2, 100.9, 100.05, 100.5)
-    data = _frame(bars, two_sided=True, ask_bars=ask_bars)
+    data = _frame(bars, two_sided=True)
+    # Override only the crossing bar's ask; the rest keep _frame's bid + SPREAD.
+    for column, value in zip(
+        ("ask_open", "ask_high", "ask_low", "ask_close"),
+        (100.2, 100.9, 100.05, 100.5),
+        strict=True,
+    ):
+        data.loc[2, column] = value
     # Premise guards: pin the overridden ask bar and the invariant that no
     # ask price reaches the 100 level while the bid book trades through it.
     assert data.iloc[2]["ask_low"] == pytest.approx(100.05)
