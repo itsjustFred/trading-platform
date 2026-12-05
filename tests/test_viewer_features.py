@@ -4143,7 +4143,9 @@ def test_backtest_run_registers_task_manager_progress(viewer_client, monkeypatch
     assert "Completed - " in log_text
 
 
-def _viewer_backtest_dispatch_setup(monkeypatch, tmp_path, *, symbols: list[str]):
+def _viewer_backtest_dispatch_setup(
+    monkeypatch, tmp_path, *, symbols: list[str], spec_sink: list[dict] | None = None
+):
     """Shared fixture for the #556 dispatch tests: a registry strategy, a
     two-sided store for each symbol, and a Popen double capturing the child
     command."""
@@ -4165,7 +4167,7 @@ def _viewer_backtest_dispatch_setup(monkeypatch, tmp_path, *, symbols: list[str]
         viewer_app_module, "_ensure_backtest_data_availability", lambda **kwargs: []
     )
 
-    two_sided = two_sided_ohlcv_frame(deterministic_ohlcv_frame(periods=400))
+    two_sided = two_sided_ohlcv_frame(deterministic_ohlcv_frame(periods=600))
     for symbol in symbols:
         _write_store_ohlcv(data_dir, "viewersrc", symbol, "1h", two_sided)
 
@@ -4174,6 +4176,9 @@ def _viewer_backtest_dispatch_setup(monkeypatch, tmp_path, *, symbols: list[str]
 
     def fake_popen(cmd, *args, **kwargs):
         captured_cmd.extend(cmd)
+        if spec_sink is not None and "--spec" in cmd:
+            spec_path = Path(cmd[cmd.index("--spec") + 1])
+            spec_sink.append(json.loads(spec_path.read_text(encoding="utf-8")))
         return _ImmediateExitProc([saved_line, "PROGRESS:100.00:Completed\n"])
 
     monkeypatch.setattr(viewer_app_module.subprocess, "Popen", fake_popen)
@@ -4210,6 +4215,98 @@ def test_backtest_run_dispatches_spec_expressible_request_to_job_viewer(
     assert captured_cmd[:4] == [sys.executable, "-u", "-m", "runner.job_viewer"]
     assert "--spec" in captured_cmd
     assert "--progress-stdout" in captured_cmd
+
+
+def test_backtest_run_spec_payload_covers_every_request_knob(
+    viewer_client, monkeypatch, tmp_path
+):
+    """#556: the ``--spec`` file the viewer writes must carry every request
+    knob. Reading it inside the Popen double proves the payload before the
+    task's ``finally`` cleanup deletes the temp file."""
+    captured_specs: list[dict] = []
+    viewer_app_module, captured_cmd = _viewer_backtest_dispatch_setup(
+        monkeypatch, tmp_path, symbols=["PARITY"], spec_sink=captured_specs
+    )
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": ["PARITY"],
+            "timeframe": "1h",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+            "capital": 250000,
+            "risk_per_trade_pct": 0.01,
+            "max_position_pct": 0.7,
+            "max_leverage": 3.0,
+            "modeling_resolution": "open_close",
+            "parameters": {
+                "fast_length": 7,
+                "slow_length": 33,
+                "fee_rate": 0.001,
+            },
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
+    assert task["status"] == "completed", task.get("error")
+    assert captured_cmd[:4] == [sys.executable, "-u", "-m", "runner.job_viewer"]
+    assert len(captured_specs) == 1
+
+    spec = captured_specs[0]
+    assert spec["strategy"] == "demo_strategy"
+    assert spec["engine"] == "platform"
+    assert spec["symbols"] == ["PARITY"]
+    assert spec["timeframes"] == ["1h"]
+    assert spec["range"] == {"from": "2024-01-01", "to": "2024-01-20"}
+    assert spec["data"]["source"] == "viewersrc"
+    assert len(spec["data"]["manifest_sha"]) == 64
+    assert spec["fills"] == "bid_ask"
+    assert spec["initial_capital"] == 250000
+    assert spec["risk_per_trade_pct"] == 0.01
+    assert spec["max_position_exposure_pct"] == 0.7
+    assert spec["max_leverage"] == 3.0
+    assert spec["modeling_resolution"] == "open_close"
+    assert spec["params"] == {
+        "fast_length": 7,
+        "slow_length": 33,
+        "fee_rate": 0.001,
+    }
+
+
+def test_backtest_run_keeps_cli_fallback_for_intrabar_modeling_resolution(
+    viewer_client, monkeypatch, tmp_path
+):
+    """#556: intrabar modeling needs the legacy path's finer-data download and
+    source selection, so the spec gate must decline and keep ``runner.cli``."""
+    viewer_app_module, captured_cmd = _viewer_backtest_dispatch_setup(
+        monkeypatch, tmp_path, symbols=["PARITY"]
+    )
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": ["PARITY"],
+            "timeframe": "1h",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+            "capital": 100000,
+            "modeling_resolution": "1-lower",
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
+    assert task["status"] == "completed", task.get("error")
+    assert captured_cmd[:4] == [sys.executable, "-u", "-m", "runner.cli"]
+    assert "--intrabar-resolution" in captured_cmd
 
 
 def test_backtest_run_keeps_cli_fallback_for_multi_symbol_request(

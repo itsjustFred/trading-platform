@@ -22,10 +22,12 @@ PER symbol with its own capital, which is not the shared-capital run the
 viewer asked for), non-native engines, missing/auto-detected dates,
 ``data_source`` filters (the ``run`` subcommand has no such flag), single-
 price feeds (``fills: bid_ask`` is enforced, not degraded), strategies
-outside the registry tree, and spec-field values ``JobSpec`` validation
-rejects. The gate NEVER weakens a request into a different run: when in
-doubt it declines and the legacy path preserves today's behaviour,
-including today's error surface.
+outside the registry tree, modeling resolutions that request a different
+intrabar frame (the legacy path owns that download and source selection),
+stored coverage the shared internal-gap gate refuses, and spec-field
+values ``JobSpec`` validation rejects. The gate NEVER weakens a request
+into a different run: when in doubt it declines and the legacy path
+preserves today's behaviour, including today's error surface.
 """
 
 from __future__ import annotations
@@ -41,8 +43,10 @@ from typing import Any
 
 import pandas as pd
 
+from data_tools.auto_download import check_backtest_data_gaps
 from runner import job as _job
 from runner.engines._shared import ASK_COLUMNS, frame_has_ask_side
+from runner.engines.contract import normalize_intrabar_resolution
 from runner.job import (
     JobSpec,
     JobSpecError,
@@ -52,7 +56,7 @@ from runner.job import (
     run_job,
 )
 from shared import ohlcv_store
-from shared.constants import DATA_DIR
+from shared.constants import DATA_DIR, normalize_timeframe
 from shared.database import save_result_to_sqlite
 from shared.logging import get_logger
 from shared.models import BacktestResult, StrategyType
@@ -241,6 +245,24 @@ def _single_clean_symbol(symbols: list[str]) -> str | None:
     return clean[0] if len(clean) == 1 else None
 
 
+def _plain_bar_modeling_resolution(modeling_resolution: Any, timeframe: str) -> bool:
+    """True only for resolutions that cannot request a different data frame.
+
+    ``open_close``/``main_timeframe`` and an explicit resolution equal to the
+    run's own timeframe all leave the engine on the pinned bar frame. Every
+    other spelling — ``1-lower`` or any explicit finer/coarser timeframe —
+    stays on ``runner.cli run``, which owns the intrabar download and the
+    unfiltered intrabar source selection the spec path cannot reproduce.
+    """
+    resolution = str(modeling_resolution or "open_close").strip()
+    if resolution in {"", "open_close", "main_timeframe"}:
+        return True
+    normalized = normalize_intrabar_resolution(resolution)
+    if normalized == "open_close":
+        return False
+    return normalized == normalize_timeframe(timeframe)
+
+
 def _iso_date_range(start: str, end: str) -> tuple[str, str] | None:
     start_text = str(start or "").strip()
     end_text = str(end or "").strip()
@@ -330,6 +352,11 @@ def viewer_job_spec(
         )
     start_text, end_text = dates
 
+    if not _plain_bar_modeling_resolution(request.modeling_resolution, request.timeframe):
+        return _decline(
+            f"modeling_resolution {request.modeling_resolution!r} is not plain-bar"
+        )
+
     registry = _registry_strategy(Path(request.strategy_path), Path(strategies_dir))
     if registry is None:
         return _decline(f"strategy {request.strategy_path} is not registry-resolvable")
@@ -342,6 +369,18 @@ def viewer_job_spec(
     source, sha, entry = pinned
     if not _frame_is_two_sided(entry, start_text, end_text):
         return _decline(f"{symbol}/{request.timeframe} window is not two-sided")
+
+    try:
+        check_backtest_data_gaps(
+            symbols=[symbol],
+            timeframe=request.timeframe,
+            start=start_text,
+            end=end_text,
+            data_dir=data_root,
+            modeling_resolution=request.modeling_resolution or "open_close",
+        )
+    except Exception as exc:  # except-kind: best-effort - gap check keeps legacy path
+        return _decline(f"coverage check failed for {symbol}/{request.timeframe}: {exc}")
 
     try:
         return JobSpec.model_validate(
@@ -382,6 +421,7 @@ def run_spec_backtest(
             "viewer job dispatch requires a spec that expands to exactly "
             f"one job; this spec expands to {len(expand_jobs(spec))}"
         )
+    job = expand_jobs(spec)[0]
     out_dir = Path(backtests_dir) if backtests_dir else BACKTESTS_DIR
     # S8707: --backtests-dir is CLI-influenced; confine the artifact
     # directory to the data root this run reads so a crafted value cannot
@@ -393,6 +433,20 @@ def run_spec_backtest(
         )
     except PathContainmentError as exc:
         raise ValueError(f"backtests dir escapes data root: {out_dir}") from exc
+
+    if not _plain_bar_modeling_resolution(job.modeling_resolution, job.timeframes[0]):
+        raise JobSpecError(
+            "viewer job dispatch requires plain-bar modeling_resolution; "
+            f"got {job.modeling_resolution!r} for {job.timeframes[0]}"
+        )
+    check_backtest_data_gaps(
+        symbols=list(job.symbols),
+        timeframe=job.timeframes[0],
+        start=job.range.start.isoformat(),
+        end=job.range.end.isoformat(),
+        data_dir=data_root,
+        modeling_resolution=job.modeling_resolution,
+    )
 
     work_dir = Path(tempfile.mkdtemp(prefix="runner-job-viewer-"))
     progress = emit_progress_stdout if progress_stdout else None

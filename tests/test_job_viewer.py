@@ -24,11 +24,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pandas as pd
 import pytest
 
 from runner.cli import cmd_run
 from runner.engines.registry import get_engine
-from runner.job import JobSpec, expand_jobs, resolve_strategy_path, run_job
+from runner.job import (
+    JobSpec,
+    expand_jobs,
+    manifest_sha256,
+    resolve_strategy_path,
+    run_job,
+)
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared import ohlcv_store
 from shared.models import BacktestResult
@@ -67,6 +74,24 @@ def single_price_store(tmp_path: Path) -> Path:
         asset_class="equities",
     )
     return tmp_path
+
+
+def _write_gapped_parity_store(data_dir: Path) -> None:
+    """Two-sided PARITY/1h data with a 21-day internal hole."""
+    frame = two_sided_ohlcv_frame(deterministic_ohlcv_frame(periods=1500))
+    timestamps = frame["timestamp"]
+    hole = (timestamps >= pd.Timestamp("2024-01-20", tz="UTC")) & (
+        timestamps < pd.Timestamp("2024-02-10", tz="UTC")
+    )
+    frame = frame[~hole].reset_index(drop=True)
+    ohlcv_store.write_frame(
+        data_dir,
+        "testsrc",
+        "PARITY",
+        "1h",
+        frame,
+        asset_class="equities",
+    )
 
 
 _VIEWER_PARAMS = {"fast_length": 5, "slow_length": 20}
@@ -172,7 +197,11 @@ def test_cmd_run_and_run_job_produce_identical_money_path(store, tmp_path):
     same trades, equity curve and stats. ``stats`` may differ only by the
     additive ``price_basis`` key ``run_job`` records.
     """
-    data_root, sha = store
+    data_root, _sha = store
+    # The viewer has no fee/slippage fields on BacktestRunRequest: costs ride
+    # inside ``parameters`` on BOTH dispatch projections. Use that exact
+    # payload here so the differential exercises what the endpoint sends.
+    viewer_params = {**_VIEWER_PARAMS, "fee_rate": 0.001}
 
     # OLD: exactly what the viewer subprocess runs today.
     old_out = tmp_path / "old.trades.json"
@@ -180,31 +209,21 @@ def test_cmd_run_and_run_job_produce_identical_money_path(store, tmp_path):
         _cli_namespace(
             data_dir=str(data_root),
             output=str(old_out),
+            fee_rate=None,
+            params=json.dumps(viewer_params),
         )
     )
     old = BacktestResult.load(old_out)
     assert old.trades, "fixture must produce trades for the differential to mean anything"
 
-    # NEW: the spec the viewer gate would emit for the same request.
-    spec = JobSpec.model_validate(
-        {
-            "version": 1,
-            "strategy": STRATEGY_SLUG,
-            "engine": "platform",
-            "params": dict(_VIEWER_PARAMS),
-            "symbols": ["PARITY"],
-            "timeframes": ["1h"],
-            "range": {"from": "2024-01-01", "to": "2024-03-01"},
-            "data": {"source": "testsrc", "manifest_sha": sha},
-            "fills": "bid_ask",
-            "initial_capital": 50_000.0,
-            "risk_per_trade_pct": 0.005,
-            "max_position_exposure_pct": 0.5,
-            "max_leverage": 2.0,
-            "modeling_resolution": "open_close",
-            "fees": {"rate": 0.001},
-        }
+    # NEW: the spec the viewer gate emits for the same request.
+    from runner.job_viewer import viewer_job_spec
+
+    spec = viewer_job_spec(
+        _request(parameters=viewer_params),
+        data_dir=data_root,
     )
+    assert spec is not None
     job_result = run_job(spec, tmp_path / "job-out", data_dir=data_root)
     new = BacktestResult.load(job_result.result_path)
 
@@ -216,7 +235,12 @@ def test_cmd_run_and_run_job_produce_identical_money_path(store, tmp_path):
     assert new.stats["price_basis"] == {"PARITY": "bid_ask"}
 
 
-def test_viewer_flag_request_and_job_spec_build_identical_engine_config(store):
+@pytest.mark.parametrize(
+    "modeling_resolution", ["open_close", "main_timeframe", "1h"]
+)
+def test_viewer_flag_request_and_job_spec_build_identical_engine_config(
+    store, modeling_resolution
+):
     """The viewer's flag mapping (what ``cmd_run`` builds from
     ``EngineRunRequest``) and the spec mapping (``run_job``'s
     ``EngineRunRequest``) must resolve the same ``BacktestConfig``.
@@ -224,13 +248,18 @@ def test_viewer_flag_request_and_job_spec_build_identical_engine_config(store):
     ``data_dir``/``data_source`` are excluded: the legacy request always
     leaves them empty (engine defaults) while the spec pins the resolved
     store — the gate separately proves the pinned source selects the same
-    datasets the unfiltered legacy lookup would.
+    datasets the unfiltered legacy lookup would. ``modeling_resolution`` is
+    parametrized over the plain-bar spellings the gate accepts so a mutant
+    that hard-codes ``open_close`` in ``_engine_run_request`` cannot pass.
     """
     data_root, _sha = store
     from runner.job_viewer import viewer_job_spec
 
     spec = viewer_job_spec(
-        _request(parameters={**_VIEWER_PARAMS, "fee_rate": 0.001}),
+        _request(
+            modeling_resolution=modeling_resolution,
+            parameters={**_VIEWER_PARAMS, "fee_rate": 0.001},
+        ),
         data_dir=data_root,
     )
     assert spec is not None
@@ -259,7 +288,7 @@ def test_viewer_flag_request_and_job_spec_build_identical_engine_config(store):
         risk_per_trade_pct=0.005,
         max_position_exposure_pct=0.5,
         max_leverage=2.0,
-        modeling_resolution="open_close",
+        modeling_resolution=modeling_resolution,
         signal_exit_fill=None,
         data_dir="",
         parameters=resolve_strategy_parameters(
@@ -319,7 +348,7 @@ def test_spec_payload_reflects_every_request_field(store):
         risk_per_trade_pct=0.01,
         max_position_pct=0.7,
         max_leverage=3.0,
-        modeling_resolution="1-lower",
+        modeling_resolution="main_timeframe",
         parameters={"fast_length": 7, "slow_length": 33, "extra": "x"},
     )
     spec = viewer_job_spec(request, data_dir=data_root)
@@ -338,7 +367,7 @@ def test_spec_payload_reflects_every_request_field(store):
         "risk_per_trade_pct": spec.risk_per_trade_pct == 0.01,
         "max_position_pct": spec.max_position_exposure_pct == 0.7,
         "max_leverage": spec.max_leverage == 3.0,
-        "modeling_resolution": spec.modeling_resolution == "1-lower",
+        "modeling_resolution": spec.modeling_resolution == "main_timeframe",
         "parameters": spec.params
         == {"fast_length": 7, "slow_length": 33, "extra": "x"},
     }
@@ -481,6 +510,9 @@ def test_manifest_rules_out_ask_side(store):
         {"end": "2023-12-31"},  # before start
         {"timeframe": "bogus"},
         {"modeling_resolution": "bogus"},
+        {"modeling_resolution": "1-lower"},
+        {"modeling_resolution": "30m"},
+        {"modeling_resolution": "4h"},
         {"risk_per_trade_pct": 1.5},
         {"capital": 0},
         {"data_source": "other_source"},
@@ -522,6 +554,75 @@ def test_viewer_job_spec_single_price_data_falls_back(single_price_store):
         viewer_job_spec(_request(), data_dir=single_price_store)
         is None
     )
+
+
+def test_viewer_job_spec_declines_internal_gap_like_cmd_run(tmp_path):
+    """The spec gate must not route around ``cmd_run``'s coverage-gap guard."""
+    from runner.job_viewer import viewer_job_spec
+
+    _write_gapped_parity_store(tmp_path)
+    params = {**_VIEWER_PARAMS, "fee_rate": 0.001}
+
+    with pytest.raises(RuntimeError, match="internal gaps"):
+        cmd_run(
+            _cli_namespace(
+                data_dir=str(tmp_path),
+                output=str(tmp_path / "old.trades.json"),
+                fee_rate=None,
+                params=json.dumps(params),
+            )
+        )
+
+    assert (
+        viewer_job_spec(_request(parameters=params), data_dir=tmp_path)
+        is None
+    )
+
+
+def test_run_spec_backtest_refuses_internal_gaps_without_saving(
+    tmp_path, monkeypatch
+):
+    """The child path itself fails closed: no trades.json, no SQLite row."""
+    import runner.job_viewer as job_viewer
+
+    _write_gapped_parity_store(tmp_path)
+    spec = JobSpec.model_validate(
+        {
+            "version": 1,
+            "strategy": STRATEGY_SLUG,
+            "engine": "platform",
+            "params": {**_VIEWER_PARAMS, "fee_rate": 0.001},
+            "symbols": ["PARITY"],
+            "timeframes": ["1h"],
+            "range": {"from": "2024-01-01", "to": "2024-03-01"},
+            "data": {"source": "testsrc", "manifest_sha": manifest_sha256(tmp_path, "testsrc")},
+            "fills": "bid_ask",
+            "initial_capital": 50_000.0,
+            "risk_per_trade_pct": 0.005,
+            "max_position_exposure_pct": 0.5,
+            "max_leverage": 2.0,
+            "modeling_resolution": "open_close",
+        }
+    )
+    spec_path = _write_spec_file(spec, tmp_path / "job.json")
+    backtests_dir = tmp_path / "backtests"
+    saved: list[BacktestResult] = []
+    monkeypatch.setattr(
+        job_viewer, "save_result_to_sqlite", lambda result: saved.append(result)
+    )
+
+    with pytest.raises(RuntimeError, match="internal gaps"):
+        job_viewer.run_spec_backtest(
+            spec_path,
+            name="example_sma",
+            data_dir=tmp_path,
+            backtests_dir=backtests_dir,
+            strategies_dir=DEFAULT_STRATEGIES_DIR,
+            progress_stdout=False,
+        )
+
+    assert saved == []
+    assert not backtests_dir.exists() or not list(backtests_dir.rglob("*.trades.json"))
 
 
 def test_viewer_job_spec_unregistered_strategy_falls_back(store, tmp_path):
