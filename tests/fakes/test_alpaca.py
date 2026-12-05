@@ -16,6 +16,7 @@ import pytest
 from alpaca.common.exceptions import APIError
 from alpaca.trading.enums import OrderClass, OrderSide, OrderStatus, OrderType, TimeInForce
 from alpaca.trading.requests import (
+    GetOrderByIdRequest,
     LimitOrderRequest,
     MarketOrderRequest,
     ReplaceOrderRequest,
@@ -334,6 +335,36 @@ def test_an_unknown_order_id_is_a_broker_not_found() -> None:
         client.get_order_by_id("nope")
 
     assert "not found" in str(failure.value)
+
+
+def test_get_order_by_id_takes_the_nested_request_and_records_the_call() -> None:
+    """alpaca-py's ``get_order_by_id`` takes an optional ``GetOrderByIdRequest``;
+    the fake must accept it and hand legs back only when ``nested`` asks."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    parent = _bracket(client)
+
+    nested = client.get_order_by_id(parent.id, GetOrderByIdRequest(nested=True))
+    assert [leg.id for leg in nested.legs] == [leg.id for leg in parent.legs]
+
+    flat = client.get_order_by_id(parent.id)
+    assert flat.legs == [], "a flat fetch never carries the bracket legs"
+    assert client.order_by_id_calls == [
+        (parent.id, client.order_by_id_calls[0][1]),
+        (parent.id, None),
+    ]
+    assert client.order_by_id_calls[0][1].nested is True
+
+
+def test_get_order_by_client_id_never_returns_bracket_legs() -> None:
+    """The by-client-id endpoint has no ``nested`` option: legs stay hidden,
+    exactly why the adapter prefers the stored-id fetch when it has one."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    parent = _bracket(client)
+
+    fetched = client.get_order_by_client_id("signal-bracket")
+
+    assert fetched.id == parent.id
+    assert fetched.legs == []
 
 
 # ── the position book ────────────────────────────────────────────────────────

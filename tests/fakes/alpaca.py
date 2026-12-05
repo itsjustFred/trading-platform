@@ -328,6 +328,7 @@ class FakeAlpacaTradingClient:
         self.replacements: list[FakeAlpacaOrder] = []
         self.close_calls: list[str] = []
         self.order_filters: list[Any] = []
+        self.order_by_id_calls: list[tuple[str, Any]] = []
         self._seq = 0
         self._execution_seq = 0
 
@@ -447,16 +448,37 @@ class FakeAlpacaTradingClient:
             return [replace(order, legs=[]) for order in page]
         return page
 
-    def get_order_by_id(self, order_id: str) -> FakeAlpacaOrder:
+    def get_order_by_id(self, order_id: str, request: Any = None) -> FakeAlpacaOrder:
+        """One order by broker id; ``request`` is alpaca-py's ``GetOrderByIdRequest``.
+
+        ``nested=True`` is the only way bracket legs come back, as at the
+        broker: a flat fetch returns the order without them, which is why the
+        adapter prefers this call over the client-id lookup when it has a
+        stored order id.
+        """
+        self.order_by_id_calls.append((str(order_id), request))
+        order = self._find_order(str(order_id))
+        if order is None:
+            raise _not_found(order_id)
+        if order.legs and not bool(getattr(request, "nested", False)):
+            return replace(order, legs=[])
+        return order
+
+    def _find_order(self, order_id: str) -> FakeAlpacaOrder | None:
         for order in self.book():
             if order.id == order_id:
                 return order
-        raise _not_found(order_id)
+        return None
 
     def get_order_by_client_id(self, client_order_id: str) -> FakeAlpacaOrder:
+        """One order by client id - a flat fetch: the endpoint has no ``nested``
+        option, so bracket legs never come back through it."""
         matches = [order for order in self.book() if order.client_order_id == client_order_id]
         if len(matches) == 1:
-            return matches[0]
+            order = matches[0]
+            if order.legs:
+                return replace(order, legs=[])
+            return order
         if not matches:
             raise _not_found(f"client_order_id={client_order_id}")
         raise _api_error(
@@ -514,7 +536,9 @@ class FakeAlpacaTradingClient:
 
     def replace_order_by_id(self, order_id: str, order_data: Any = None) -> FakeAlpacaOrder:
         """Replace a working order; Alpaca gives the replacement a NEW order id."""
-        original = self.get_order_by_id(order_id)
+        original = self._find_order(str(order_id))
+        if original is None:
+            raise _not_found(order_id)
         if _text(original.status) in _TERMINAL_ORDER_STATUSES:
             raise _not_found(order_id)
         stop_price = _replacement_float(order_data, "stop_price")
@@ -544,7 +568,8 @@ class FakeAlpacaTradingClient:
         original.replaced_at = self.now
         self.trade_updates.append(self._status_update(original, "replaced"))
         if replacement.parent_order_id is not None:
-            parent = self.get_order_by_id(replacement.parent_order_id)
+            parent = self._find_order(replacement.parent_order_id)
+            assert parent is not None
             parent.legs = [replacement if leg is original else leg for leg in parent.legs]
         self.orders.append(replacement)
         self.replacements.append(replacement)
