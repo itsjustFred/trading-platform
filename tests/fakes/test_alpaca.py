@@ -11,6 +11,7 @@ import asyncio
 import math
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -1268,3 +1269,106 @@ def test_the_orphan_sweep_leaves_a_crypto_orders_live_position_alone(
     assert client.cancels == []
     assert len(client.working_orders()) == 2
     assert client.position("BTCUSD") == 0.5
+
+
+class _LaggingCloseClient(FakeAlpacaTradingClient):
+    """``close_position`` is accepted but the position stays listed (#591).
+
+    Paper keeps a just-closed position on the listing for ~3 s after the
+    market close is accepted: the first position reads still show it, then
+    it is gone for good. ``listed_reads`` is how many post-close position
+    reads still show it; ``None`` never clears.
+    """
+
+    def __init__(self, *args, listed_reads: int | None = 2, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._listed_reads = listed_reads
+        self._reads_since_close = 0
+        self._close_accepted = False
+
+    def close_position(self, symbol: str, close_options: Any = None):
+        self.close_calls.append(symbol)
+        self._close_accepted = True
+        self._reads_since_close = 0
+        return SimpleNamespace(id=str(uuid4()), symbol=symbol)
+
+    def get_all_positions(self):
+        if not self._close_accepted:
+            return super().get_all_positions()
+        self._reads_since_close += 1
+        if (
+            self._listed_reads is None
+            or self._reads_since_close <= self._listed_reads
+        ):
+            return [
+                row for row in self.positions.values() if _float(row.qty) != 0.0
+            ]
+        # The fill has landed: the position is gone for good.
+        self.positions = {}
+        return []
+
+
+def test_flatten_symbols_waits_out_the_close_fill_before_reporting_still_open(
+    monkeypatch,
+) -> None:
+    """The position re-read waits out the close fill before reporting.
+
+    Paper keeps a just-closed position listed for ~3 s (#591): one immediate
+    read reports ``still-open`` on every netted STOPPED pass, so the stamp
+    waits a whole extra tick. A position that clears inside the bounded
+    window must complete.
+    """
+    import live_runner.alpaca_adapter as alpaca_module
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _LaggingCloseClient(
+        positions=[
+            FakeAlpacaPositionRow(symbol=AAPL, qty=10.0, avg_entry_price=100.0)
+        ],
+        mark_prices={AAPL: 100.0},
+        listed_reads=2,
+    )
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+
+    outcome = asyncio.run(adapter.flatten_symbols([AAPL]))
+
+    assert outcome.failed == ()
+    assert outcome.complete is True
+    assert client.close_calls == [AAPL]
+
+
+def test_flatten_symbols_still_reports_a_position_that_never_clears(
+    monkeypatch,
+) -> None:
+    """The window is bounded: a position still open after it is still reported.
+
+    Fail-closed is unchanged - a close the broker accepted whose fill never
+    lands keeps the deployment unenforced, with the symbol named.
+    """
+    import live_runner.alpaca_adapter as alpaca_module
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _LaggingCloseClient(
+        positions=[
+            FakeAlpacaPositionRow(symbol=AAPL, qty=10.0, avg_entry_price=100.0)
+        ],
+        mark_prices={AAPL: 100.0},
+        listed_reads=None,
+    )
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+
+    outcome = asyncio.run(adapter.flatten_symbols([AAPL]))
+
+    assert outcome.complete is False
+    assert outcome.failed == ("AAPL",)
+    assert client.close_calls == [AAPL]

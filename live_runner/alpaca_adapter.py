@@ -6540,17 +6540,37 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         why an order that can still trigger is caught here rather than
         stamped over. A symbol this pass already reported a problem for is
         skipped, so one symbol is never reported twice.
+
+        The position read is the same bounded re-read the order verifies
+        use: an accepted close's market order has not filled when the first
+        position read runs, so a just-closed symbol is still listed for ~3 s
+        on paper (#591) - one immediate read reports ``still-open`` on every
+        pass and the stamp waits a whole extra tick.
         """
         still_holding: list[str] = []
         # Same ``crypto_pair_key`` comparison ``_position_qty_on_symbols``
         # reads positions with: a held position the sweep did not close must
         # be reported even when the broker spells its symbol differently from
         # the signal that opened it.
+        wanted_keys = {crypto_pair_key(symbol) for symbol in wanted}
+
+        async def _read_positions() -> list[Any]:
+            return await self.get_positions()
+
+        def _wanted_position_still_open(positions: list[Any]) -> bool:
+            return any(
+                crypto_pair_key(str(position.get("symbol") or "")) in wanted_keys
+                and not _is_flat(_position_qty(position))
+                for position in positions
+            )
+
+        position_rows, _cleared = await _reread_book_until_clear(
+            _read_positions, _wanted_position_still_open
+        )
         remaining_keys = {
             crypto_pair_key(str(position.get("symbol") or ""))
-            for position in await self.get_positions()
-            if crypto_pair_key(str(position.get("symbol") or ""))
-            in {crypto_pair_key(symbol) for symbol in wanted}
+            for position in position_rows
+            if crypto_pair_key(str(position.get("symbol") or "")) in wanted_keys
             and not _is_flat(_position_qty(position))
         }
         for symbol in sorted(wanted):
