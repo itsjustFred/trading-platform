@@ -5171,6 +5171,30 @@ def test_the_resting_boundary_names_every_alpaca_status() -> None:
     ) == {status.value for status in OrderStatus}
 
 
+def test_working_ids_for_symbol_excludes_an_unreadable_id() -> None:
+    """An order nobody could name is not "still working".
+
+    ``_control_order_id`` reads a missing or unreadable id as ``None``; adding
+    it to the set would let the exit's cancel wait intersect with ``None``
+    and hold the exit open on nothing (#606 mutation survivor). A leg without
+    an id is still cancelled by its parent's cancel - the re-read is only
+    asked about ids, so the failure mode here is a stall, not a missed
+    cancel.
+    """
+    client = _FakeTradingClient(
+        positions=[_FakePosition("AAPL", 10.0)],
+        orders=[
+            _FakeOrder(
+                None, "AAPL", "sell", order_type="stop", stop_price=190.0, qty=1.0
+            )
+        ],
+    )
+
+    ids = asyncio.run(_adapter(client)._working_ids_for_symbol(client, "AAPL"))
+
+    assert ids == set()
+
+
 def test_the_held_leg_scan_is_scoped_to_the_symbols_asked_for() -> None:
     """The ``status=all`` held-leg scan reads only the symbols it was given.
 
@@ -5912,6 +5936,49 @@ def test_protective_stop_still_offers_a_working_stop() -> None:
     }
 
     assert _protective_stop_of(order, order, {"AAPL": "sell"}) is not None
+
+
+def test_protective_stop_rejects_a_candidate_on_the_wrong_side() -> None:
+    """A stop that does not reduce the position is not the position's stop.
+
+    ``reducing_sides`` is what says a sell order protects a long position; a
+    buy-side stop on a long is somebody else's order, and amending it moves a
+    protection this position does not have (#606 mutation survivor).
+    """
+    from live_runner.alpaca_adapter import _protective_stop_of
+
+    order = {
+        "id": "stop-1",
+        "symbol": "AAPL",
+        "side": "buy",
+        "order_type": "stop",
+        "stop_price": 190.0,
+        "qty": 1.0,
+    }
+
+    assert _protective_stop_of(order, order, {"AAPL": "sell"}) is None
+
+
+@pytest.mark.parametrize("stop_price", [0.0, -1.0])
+def test_protective_stop_rejects_a_non_positive_stop_price(stop_price: float) -> None:
+    """A stop nobody could trail is not offered for amendment.
+
+    A zero or negative ``stop_price`` is not a level anything can be trailed
+    to: offering it means the amend path is asked to move protection to a
+    price that cannot trigger (#606 mutation survivor).
+    """
+    from live_runner.alpaca_adapter import _protective_stop_of
+
+    order = {
+        "id": "stop-1",
+        "symbol": "AAPL",
+        "side": "sell",
+        "order_type": "stop",
+        "stop_price": stop_price,
+        "qty": 1.0,
+    }
+
+    assert _protective_stop_of(order, order, {"AAPL": "sell"}) is None
 
 
 def test_list_protective_stops_isolates_a_malformed_candidate() -> None:
