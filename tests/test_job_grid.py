@@ -223,6 +223,61 @@ def test_cell_job_spec_none_for_unresolvable_strategy(store):
     )
 
 
+def test_cell_job_spec_none_on_strategy_resolve_fault(store, monkeypatch):
+    """``_spec_strategy_entry``'s resolve is best-effort like the store
+    probes: an ``OSError`` from ``Path.resolve`` means "cannot prove this
+    path is a registry strategy" -> ``None`` -> the cell keeps its legacy
+    path, which resolves the strategy itself and fails or runs exactly as
+    before — the same fail-to-legacy contract the data-pin probes pin,
+    and the reason the except is ``best-effort`` rather than narrowed."""
+    data_root, _sha = store
+    original_resolve = Path.resolve
+
+    def _boom(self, *args, **kwargs):
+        if "no_such_strategy" in str(self):
+            raise OSError("permission denied")
+        return original_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", _boom)
+    assert (
+        cell_job_spec(
+            **_cell_kwargs(data_root, strategy="no_such_strategy.py")
+        )
+        is None
+    )
+
+
+def test_pinned_source_parity_probe_degrades_on_store_fault(
+    store, monkeypatch
+):
+    """The pinned-source parity probe is best-effort like the data pin:
+    ANY store fault means "parity cannot be proven" -> ``False`` -> the
+    cell keeps its legacy path, which re-reads the same store and produces
+    its own error. A fault type the probe leaked instead would crash the
+    cell before the legacy path could run — so the catch stays wide and
+    is pinned here."""
+    from datetime import date
+
+    data_root, _sha = store
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("unexpected store fault")
+
+    monkeypatch.setattr(job_grid.ohlcv_store, "find_dataset", _boom)
+    assert (
+        job_grid._pinned_source_matches_legacy(
+            data_root,
+            "PARITY",
+            "1h",
+            "main_timeframe",
+            "testsrc",
+            date(2024, 1, 1),
+            date(2024, 3, 31),
+        )
+        is False
+    )
+
+
 def test_cell_job_spec_none_for_strategy_path_outside_strategies_dir(
     store, tmp_path
 ):
