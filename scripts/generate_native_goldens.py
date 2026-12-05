@@ -23,7 +23,9 @@ Run from the repository root::
 
 Writing a golden is a deliberate re-baseline: ``--reason`` is required (it is
 recorded under ``regenerated`` in the golden so the reason shows up in the
-diff), while ``--check`` verifies without writing and needs no reason.
+diff, together with ``trades_before``/``trades_after`` so the diff shows how
+far the pin moved), while ``--check`` verifies without writing and needs no
+reason.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ import argparse
 import copy
 import difflib
 import json
+import math
 import sys
 
 # --- import-origin guard ---
@@ -152,6 +155,7 @@ def validate_golden(payload: Any, path: Path) -> dict[str, Any]:
         _fail(path, "expected.stats must be a mapping")
     trades = expected["trades"]
     stats = expected["stats"]
+    _require_finite(expected, path, "expected")
     if stats.get("total_trades") != len(trades):
         _fail(
             path,
@@ -168,6 +172,29 @@ def validate_golden(payload: Any, path: Path) -> dict[str, Any]:
     return golden
 
 
+def _require_finite(value: Any, path: Path, what: str) -> None:
+    """Reject NaN/Infinity anywhere in ``value``, naming the key path.
+
+    ``canonical_golden_text`` serializes with ``allow_nan=False``: a
+    non-finite number would otherwise only surface at write time as an
+    ``Out of range float`` error that names nothing. Recurses so nested
+    blocks (``daily_returns`` entries, ``price_basis`` maps, trade rows)
+    are covered.
+    """
+
+    def _walk(node: Any, key: str) -> None:
+        if isinstance(node, dict):
+            for sub_key, sub_value in node.items():
+                _walk(sub_value, f"{key}.{sub_key}")
+        elif isinstance(node, list):
+            for index, sub_value in enumerate(node):
+                _walk(sub_value, f"{key}[{index}]")
+        elif isinstance(node, float) and not math.isfinite(node):
+            _fail(path, f"{what}{key} must be finite, got {node!r}")
+
+    _walk(value, "")
+
+
 def _validate_regenerated_block(golden: dict[str, Any], path: Path) -> None:
     if "regenerated" not in golden:
         return
@@ -178,6 +205,26 @@ def _validate_regenerated_block(golden: dict[str, Any], path: Path) -> None:
         _fail(path, "regenerated.reason must be a non-empty string")
     if not isinstance(regen.get("date"), str) or not regen["date"].strip():
         _fail(path, "regenerated.date must be a non-empty string")
+    for key in ("trades_before", "trades_after"):
+        if key not in regen:
+            continue
+        value = regen[key]
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            _fail(path, f"regenerated.{key} must be a non-negative integer")
+    trades_after = regen.get("trades_after")
+    expected = golden.get("expected")
+    trades = expected.get("trades") if isinstance(expected, dict) else None
+    if (
+        isinstance(trades_after, int)
+        and not isinstance(trades_after, bool)
+        and isinstance(trades, list)
+        and trades_after != len(trades)
+    ):
+        _fail(
+            path,
+            "regenerated.trades_after must equal len(expected.trades): the "
+            "recorded re-baseline count must match the pinned baseline",
+        )
 
 
 def load_golden(path: str | Path) -> dict[str, Any]:
@@ -286,19 +333,25 @@ def canonical_golden_text(payload: dict[str, Any]) -> str:
     )
 
 
-def _normalized_reason(reason: str | None, *, check: bool) -> str | None:
-    """Strip ``reason``; ``None`` means writing was requested without one."""
-    reason = (reason or "").strip()
-    if check:
-        return reason
-    if not reason:
+def _require_reason(reason: str | None) -> str | None:
+    """The stripped ``--reason`` for a write run; ``None`` after reporting."""
+    text = (reason or "").strip()
+    if not text:
         print(
             "error: --reason \"<why the golden is being regenerated>\" is "
             "required when writing goldens (not needed with --check)",
             file=sys.stderr,
         )
         return None
-    return reason
+    return text
+
+
+def _trade_count(payload: dict[str, Any]) -> int:
+    expected = payload.get("expected")
+    if not isinstance(expected, dict):
+        return 0
+    trades = expected.get("trades")
+    return len(trades) if isinstance(trades, list) else 0
 
 
 def regenerate(
@@ -315,9 +368,16 @@ def regenerate(
     ``check`` is set; it is stamped into each rewritten golden under
     ``regenerated`` so the justification shows up in the diff.
     """
-    reason = _normalized_reason(reason, check=check)
-    if reason is None:
-        return 2
+    # Explicit check/write branches: --check never needs a reason, a write
+    # run refuses to start without one.
+    write_reason: str
+    if check:
+        write_reason = ""
+    else:
+        required_reason = _require_reason(reason)
+        if required_reason is None:
+            return 2
+        write_reason = required_reason
     paths = discover_goldens(ROOT)
     if only:
         wanted = {only.strip()}
@@ -342,20 +402,67 @@ def regenerate(
             }
             keep_date = (
                 content_unchanged
-                and previous.get("reason") == reason
+                and previous.get("reason") == write_reason
                 and isinstance(previous.get("date"), str)
             )
+            # A same-reason rerun on unchanged content is the same re-baseline:
+            # keep its recorded counts. Recounting would compare the file
+            # against its own already re-baselined self and erase how far the
+            # pin moved (e.g. 1 -> 3 would become 3 -> 3). `trades_before` is
+            # therefore the count before the *first* re-baseline in a
+            # same-reason chain — after several re-baselines it can read
+            # "1 -> 3" while 3 is already the committed baseline.
+            keep_counts = keep_date and all(
+                isinstance(previous.get(key), int)
+                and not isinstance(previous.get(key), bool)
+                for key in ("trades_before", "trades_after")
+            )
             new_payload["regenerated"] = {
-                "reason": reason,
+                "reason": write_reason,
                 "date": (
                     str(previous["date"])
                     if keep_date
                     else datetime.now(timezone.utc).date().isoformat()
                 ),
+                "trades_before": (
+                    previous["trades_before"]
+                    if keep_counts
+                    else _trade_count(old_payload)
+                ),
+                "trades_after": (
+                    previous["trades_after"]
+                    if keep_counts
+                    else _trade_count(new_payload)
+                ),
             }
+        # Validate the exact payload before it is serialized or diffed: a
+        # non-finite number must fail here with the key named, not inside
+        # json.dumps.
+        # In --check mode the fresh payload still carries the committed
+        # ``regenerated`` stamp, whose ``trades_after`` is the OLD count; a
+        # moved trade count would fail that invariant before the drift diff
+        # is printed. The stamp is only rewritten on a write, so --check
+        # validates the fresh content without it.
+        validate_golden(
+            {k: v for k, v in new_payload.items() if k != "regenerated"}
+            if check
+            else new_payload,
+            path,
+        )
         new_text = canonical_golden_text(new_payload)
         if old_text == new_text:
             continue
+        if not check and not new_payload["expected"]["trades"]:
+            # Only a payload that would actually be written is refused: an
+            # ungenerated seed golden pins zero trades by design and a
+            # byte-identical no-op must not abort the run.
+            _fail(
+                path,
+                "refusing to write a golden whose regenerated "
+                "expected.trades is empty: an empty baseline pins nothing; "
+                "check the window and strategy produced trades before "
+                "re-baselining",
+            )
         if check:
             diffs.append(
                 "".join(
@@ -368,15 +475,6 @@ def regenerate(
                 )
             )
             continue
-        if not new_payload["expected"]["trades"]:
-            _fail(
-                path,
-                "refusing to write a golden whose regenerated "
-                "expected.trades is empty: an empty baseline pins nothing; "
-                "check the window and strategy produced trades before "
-                "re-baselining",
-            )
-        validate_golden(new_payload, path)
         write_text_atomically(path, new_text)
         print(f"updated {path}")
     if check and diffs:

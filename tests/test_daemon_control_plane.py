@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import pytest
 
 import live_runner.daemon as daemon
+import live_runner.daemon_supervisor as supervisor
 from live_runner.alpaca_adapter import AlpacaLiveAdapter
 from live_runner.base_adapter import ControlOutcome, LiveQuote, order_not_submitted
 from live_runner.runtime import current_runtime
@@ -203,7 +204,7 @@ def _drain(
     drain_timeout: float = 5.0,
 ) -> asyncio.Task[bool]:
     return asyncio.get_running_loop().create_task(
-        daemon._shutdown_cleanup(
+        supervisor.shutdown_cleanup(
             loop_tasks=loop_tasks,
             active_listener_tasks={},
             active_adapters={},

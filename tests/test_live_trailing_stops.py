@@ -21,6 +21,7 @@ import pandas as pd
 import pytest
 
 from live_runner import daemon, trailing_stops
+from live_runner import daemon_supervisor as supervisor
 from live_runner.alpaca_adapter import (
     _ALPACA_HELD_LEG_LOOKUP_LIMIT,
     AlpacaLiveAdapter,
@@ -1288,7 +1289,7 @@ def test_a_running_stop_amendment_is_drained_not_cancelled(
         assert coordinator.inflight == 1, "the amendment must be on the drain's ledger"
         coordinator.request("SIGTERM")
         cleanup = asyncio.create_task(
-            daemon._shutdown_cleanup(
+            supervisor.shutdown_cleanup(
                 loop_tasks=(loop_task,),
                 active_listener_tasks={},
                 active_adapters={},

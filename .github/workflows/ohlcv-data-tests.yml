@@ -1,10 +1,13 @@
 name: ohlcv-data-tests
 
 # Dataset-backed tests that `TP_TEST_OHLCV_DIR` gates (#289, #474): the job
-# syncs only the OHLCV files those tests need from the `tp-ohlcv` R2 mirror
-# and runs them against the synced copy. The repository is public, so the
-# data is never uploaded as an artifact — every job that needs it syncs it
-# itself (#470).
+# syncs only the OHLCV (symbol, timeframe) pairs those tests need from the
+# `tp-ohlcv` R2 mirror and runs them against the synced copy under
+# FAIL_ON_MISSING_DATA=1 — a dataset-gated test must fail loudly, never
+# skip silently (#563); the few modules whose pair the mirror cannot serve
+# are excluded by name and reported in the job summary. The repository is
+# public, so the data is never uploaded as an artifact — every job that
+# needs it syncs it itself (#470).
 #
 # Secrets live in the `cloudflare_r2` GitHub environment, which only
 # trusted same-repository runs can use: fork pull requests and Dependabot
@@ -74,17 +77,34 @@ jobs:
           enable-cache: true
       - name: Install locked dependencies
         run: uv sync --frozen --all-extras --no-install-project --no-build
-      - name: Resolve native golden OHLCV requirements
-        id: native-golden-reqs
+      - name: Resolve OHLCV test requirements
+        id: ohlcv-reqs
         run: >-
-          uv run --no-sync --no-build python -m scripts.ci.native_golden_requirements
+          uv run --no-sync --no-build python -m scripts.ci.ohlcv_test_requirements
           --github-output >> "$GITHUB_OUTPUT"
+      - name: Report dataset-gated modules the mirror cannot serve
+        if: steps.ohlcv-reqs.outputs.uncovered_modules != ''
+        env:
+          UNCOVERED_MODULES: ${{ steps.ohlcv-reqs.outputs.uncovered_modules }}
+        run: |
+          set -euo pipefail
+          echo "::notice::dataset-gated strategy modules excluded from the strict run (their declared pair is not in the weekly Dukascopy mirror): ${UNCOVERED_MODULES}"
+          {
+            echo "### Dataset-gated modules without mirror data"
+            echo ""
+            echo "These modules are excluded from the strict pytest run below;"
+            echo "their data is not in the weekly Dukascopy R2 mirror, so they"
+            echo "cannot run in CI at all (a skip is not a pass):"
+            echo ""
+            for module in $UNCOVERED_MODULES; do
+              echo "- \`${module}\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Sync pinned OHLCV windows from R2
         id: ohlcv
         uses: ./.github/actions/fetch-ohlcv
         with:
-          symbols: ${{ steps.native-golden-reqs.outputs.symbols }}
-          timeframes: ${{ steps.native-golden-reqs.outputs.timeframes }}
+          pairs: ${{ steps.ohlcv-reqs.outputs.pairs }}
           dest: ${{ env.OHLCV_DATA_DIR }}
           r2-access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
           r2-secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -95,18 +115,33 @@ jobs:
           # holding <source>/), i.e. <data-root>/ohlcv — the dataset gate
           # and the engine-smoke test both resolve it that way.
           TP_TEST_OHLCV_DIR: ${{ steps.ohlcv.outputs.data-root }}/ohlcv
-        run: >-
-          uv run --no-sync --no-build pytest -q -p no:cacheprovider
-          --junitxml=ohlcv-strategy-junit.xml
-          tests/strategies --ignore=tests/strategies/test_native_goldens.py
+          # Strict gate: every dataset-gated module that remains in this
+          # run has its pair in the fetch list above, so a missing dataset
+          # must fail — a skip would silently zero out the regression
+          # block. Modules whose pair the mirror cannot serve are excluded
+          # by name in the ignore list and reported by the notice step.
+          FAIL_ON_MISSING_DATA: "1"
+          UNCOVERED_MODULES: ${{ steps.ohlcv-reqs.outputs.uncovered_modules }}
+        run: |
+          set -euo pipefail
+          ignore_args=()
+          if [ -n "$UNCOVERED_MODULES" ]; then
+            read -r -a uncovered <<< "$UNCOVERED_MODULES"
+            for module in "${uncovered[@]}"; do
+              ignore_args+=("--ignore=${module}")
+            done
+          fi
+          uv run --no-sync --no-build pytest -q -p no:cacheprovider \
+            --junitxml=ohlcv-strategy-junit.xml \
+            tests/strategies \
+            --ignore=tests/strategies/test_native_goldens.py \
+            "${ignore_args[@]}"
       - name: Native golden tests on the synced dataset
         env:
           TP_TEST_OHLCV_DIR: ${{ steps.ohlcv.outputs.data-root }}/ohlcv
-          # Strict gate scoped to the golden module only: its slices are
+          # Strict gate scoped to the golden module: its slices are
           # exactly what the fetch step above syncs, so a missing dataset
-          # must fail — a skip would silently unpin the goldens. Other
-          # strategy modules keep the lenient skip until their data is
-          # fetched too.
+          # must fail — a skip would silently unpin the goldens.
           FAIL_ON_MISSING_DATA: "1"
         run: >-
           uv run --no-sync --no-build pytest -q -p no:cacheprovider
