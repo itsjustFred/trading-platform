@@ -101,11 +101,6 @@ MAX_CONSECUTIVE_MISMATCHES = 10
 #: sequential reconcile loop.
 POSITION_DB_READ_TIMEOUT_SECONDS = 30.0
 RECONCILIATION_REPORT_FILENAME = "broker_reconciliation_report.json"
-#: How the per-position pass answered which broker position a ledger lot
-#: owns. Persisted: the ``broker_position_id`` its fills recorded (#577),
-#: trusted without an order-list cross-check (the #422 step-5 cost rule).
-#: Resolver: the adapter's opener resolver, the #382 order-list read. Named
-#: constants so a typo cannot split one logical value across findings.
 #: Bounded re-page cadence for a per-position finding set that stays
 #: unchanged: a changed set pages immediately, an unchanged one logs a
 #: marker-less INFO line, and one page per this many seconds pages again while
@@ -135,6 +130,11 @@ POSITION_READ_IN_FLIGHT_MAX_PASSES = 3
 #: bounded by the cTrader adapter's own 60 s negative cache, so one page per
 #: window is the honest cadence.
 POSITION_SKIP_RELOG_SECONDS = 60.0
+#: How the per-position pass answered which broker position a ledger lot
+#: owns. Persisted: the ``broker_position_id`` its fills recorded (#577),
+#: trusted without an order-list cross-check (the #422 step-5 cost rule).
+#: Resolver: the adapter's opener resolver, the #382 order-list read. Named
+#: constants so a typo cannot split one logical value across findings.
 RESOLVED_VIA_PERSISTED = "persisted"
 RESOLVED_VIA_RESOLVER = "resolver"
 #: The account type that runs the per-position pass, mirroring the values
@@ -2394,6 +2394,27 @@ class BrokerReconciliationManager:
                         },
                     )
 
+        if net_drift:
+            # Emitted BEFORE the per-position phase: the net floor's alert must
+            # not wait behind up to a minute of report-only work.
+            log = logger.error if streak >= config.consecutive_mismatches else logger.warning
+            log(
+                "Broker reconciliation found a mismatch"
+                if streak >= config.consecutive_mismatches
+                else "Broker reconciliation mismatch below pause threshold",
+                extra={
+                    "data": {
+                        "alert": "broker_reconciliation_mismatch",
+                        "account_id": account_id,
+                        "consecutive_mismatches": streak,
+                        "required_mismatches": config.consecutive_mismatches,
+                        "entries_halted_deployment_ids": halted,
+                        "summary": summary,
+                        "findings": [finding.to_dict() for finding in findings],
+                    }
+                },
+            )
+
         # The report-only per-position phase runs AFTER the halt machine it can
         # never gate: a legacy book spending the phase's full minute must not delay
         # a net-drifting account's entry halt (and its audit trail), and with
@@ -2444,24 +2465,6 @@ class BrokerReconciliationManager:
                 # The check raised, so nothing was verified this pass.
                 position_verified = False
 
-        if net_drift:
-            log = logger.error if streak >= config.consecutive_mismatches else logger.warning
-            log(
-                "Broker reconciliation found a mismatch"
-                if streak >= config.consecutive_mismatches
-                else "Broker reconciliation mismatch below pause threshold",
-                extra={
-                    "data": {
-                        "alert": "broker_reconciliation_mismatch",
-                        "account_id": account_id,
-                        "consecutive_mismatches": streak,
-                        "required_mismatches": config.consecutive_mismatches,
-                        "entries_halted_deployment_ids": halted,
-                        "summary": summary,
-                        "findings": [finding.to_dict() for finding in findings],
-                    }
-                },
-            )
         if position_findings:
             # Per-position drift on a hedged book (#422): reported like a
             # mismatch but deliberately outside the streak/halt path - the
