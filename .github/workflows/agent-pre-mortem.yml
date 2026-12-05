@@ -368,7 +368,7 @@ jobs:
             echo "si_label=$(jq -r 'any(.labels[]?.name; . == "strategy-integration")' pr.json)"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: agent-pre-mortem-meta
           path: meta.json
@@ -469,7 +469,7 @@ jobs:
           fi
           echo "AGENT_SCRIPTS=$dest" >> "$GITHUB_ENV"
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: agent-pre-mortem-meta
           path: ${{ runner.temp }}/premortem
@@ -506,7 +506,7 @@ jobs:
           set -euo pipefail
           echo "verdict=$(cat "$RUNNER_TEMP/premortem/verdict.txt")" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: agent-pre-mortem
           # The posted comment, and the agent's raw stdout beside it. The comment is the tail of
@@ -628,7 +628,7 @@ jobs:
           python3 "$AGENT_SCRIPTS/scripts/agents/label_skip_comment.py" --stage premortem > comment.md
           cat comment.md >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.premortem.result == 'success'
         with:
           name: agent-pre-mortem
