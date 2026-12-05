@@ -1497,6 +1497,7 @@ def _record_full_gate_order(
         "validate_trailing_sl_config",
         "validate_adapter_trailing_timeframe",
         "enforce_promotion_gate",
+        "_account_working_pending_entries",
         "_broker_exposure_estimate",
         "_resolve_account_balance",
         "_resolve_live_pip_value",
@@ -1532,6 +1533,9 @@ _PREPARE_SEAM_ORDER = [
     "validate_trailing_sl_config",
     "validate_adapter_trailing_timeframe",
     "enforce_promotion_gate",
+    # #562: the account's working pending entries are read once, BEFORE the
+    # position read, and shared with the per-deployment count.
+    "_account_working_pending_entries",
     "_broker_exposure_estimate",
     "_resolve_account_balance",
     "account_loss_breaker_limits",

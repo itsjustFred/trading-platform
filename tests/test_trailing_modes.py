@@ -437,10 +437,21 @@ _ALPACA_WITHOUT_AMEND = _AlpacaWithoutAmendAdapter()
 
 
 class _UntouchableAdapter:
-    """Any broker access before the trailing gate is a test failure."""
+    """Any broker STATE read before the trailing gate is a test failure.
+
+    A capability probe reads no broker state - ``adapter_implements`` looks the
+    attribute up and compares it with the ``BaseLiveAdapter`` default, exactly
+    as ``daemon._broker_exposure_estimate`` already did before #562 read the
+    account's working pending entries ahead of the position read - so
+    ``get_positions`` is declared and still fails if it is ever CALLED. Every
+    other attribute keeps raising.
+    """
 
     def __getattr__(self, name):
         raise AssertionError(f"adapter.{name} was used before the trailing gate")
+
+    async def get_positions(self) -> list[dict[str, object]]:
+        raise AssertionError("adapter.get_positions was used before the trailing gate")
 
 
 class _UntouchableDemoAdapter(_UntouchableAdapter):
@@ -478,12 +489,20 @@ def test_order_preparation_refuses_trailing_before_touching_the_broker(trailing_
 
 
 def test_order_preparation_lets_mode_none_through_to_sizing(monkeypatch) -> None:
-    reached = SimpleNamespace(sizing=False)
+    # #562: the broker-read step reads the account's working pending entries
+    # BEFORE the position read, so that read is stubbed beside the estimate -
+    # the sentinel adapter below must never be touched for real.
+    reached = SimpleNamespace(pending=False, sizing=False)
 
-    async def _exposure(adapter, deployment):
+    async def _pending_entries(adapter, deployment):
+        reached.pending = True
+        return {}
+
+    async def _exposure(adapter, deployment, *, pending_entries=None):
         reached.sizing = True
         raise RuntimeError("stop after the gate")
 
+    monkeypatch.setattr(daemon, "_account_working_pending_entries", _pending_entries)
     monkeypatch.setattr(daemon, "_broker_exposure_estimate", _exposure)
     signal = _live_signal({"trailing_sl_config": {"mode": "none"}, "stop_loss": 95.0})
     adapter = _UntouchableDemoAdapter()
@@ -491,6 +510,7 @@ def test_order_preparation_lets_mode_none_through_to_sizing(monkeypatch) -> None
     preparation = daemon.prepare_order_with_risk(adapter, deployment, signal)
     with pytest.raises(RuntimeError, match="stop after the gate"):
         asyncio.run(preparation)
+    assert reached.pending
     assert reached.sizing
 
 
@@ -520,7 +540,7 @@ def test_order_preparation_refuses_trailing_the_adapter_cannot_execute(
 def test_order_preparation_lets_percent_through_on_a_trailing_adapter(monkeypatch) -> None:
     reached = SimpleNamespace(sizing=False)
 
-    async def _exposure(adapter, deployment):
+    async def _exposure(adapter, deployment, *, pending_entries=None):
         reached.sizing = True
         raise RuntimeError("stop after the gate")
 
