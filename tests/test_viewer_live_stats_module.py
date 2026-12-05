@@ -211,6 +211,80 @@ def test_position_fills_with_zero_qty_or_price_are_skipped():
     assert closed_commission == pytest.approx(0.0)
 
 
+def test_malformed_commission_counts_as_unknown_not_zero():
+    """A non-finite or malformed non-NULL commission is UNKNOWN, never a $0 fee.
+
+    `safe_float(commission, 0.0)` used to fold NaN, a non-numeric string, a
+    bool or a negative cost into a known 0.0, leaving
+    `commission_unknown_count` at zero and `net_pnl_complete` true while the
+    fee was never measured (HR-K11).
+    """
+    for bad in (float("nan"), float("inf"), "not-a-number", True, -1.0):
+        rows = [
+            _row("AAPL", "buy", 100.0, 1.0, 0, commission=bad),
+            _row("AAPL", "sell", 110.0, 1.0, 5, commission=0.0),
+        ]
+        total, unknown = live_stats._live_commission_totals(rows)
+        assert total is None, f"commission {bad!r} must not total as known"
+        assert unknown == 1, f"commission {bad!r} must count as unknown"
+        # The malformed fee touched a closed round trip, so net PnL is unknown.
+        assert live_stats.closed_round_trip_commission(rows) is None
+
+
+def test_unknown_commission_on_open_leg_keeps_net_pnl_complete(monkeypatch):
+    """An unknown fee on exposure still open does not block net PnL (#149)."""
+    rows = [
+        _row("AAPL", "buy", 100.0, 1.0, 0, commission=float("nan")),
+        _row("MSFT", "buy", 50.0, 1.0, 1, commission=0.0),
+        _row("MSFT", "sell", 60.0, 1.0, 5, commission=0.0),
+    ]
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+    )
+
+    payload = live_stats.live_account_stats_payload("acc-malformed")
+
+    assert payload["commission_unknown_count"] == 1
+    assert payload["total_commission"] is None
+    # MSFT's closed round trip is fully priced, so net PnL stays complete.
+    assert payload["net_pnl_complete"] is True
+    assert payload["missing_reasons"]["total_commission"]
+
+
+def test_unknown_commission_on_closed_leg_marks_net_pnl_incomplete(monkeypatch):
+    rows = [
+        _row("AAPL", "buy", 100.0, 1.0, 0, commission=0.0),
+        _row("AAPL", "sell", 110.0, 1.0, 5, commission="garbage"),
+    ]
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+    )
+
+    payload = live_stats.live_account_stats_payload("acc-bad-fee")
+
+    assert payload["commission_unknown_count"] == 1
+    assert payload["net_pnl"] is None
+    assert payload["net_pnl_complete"] is False
+    assert payload["missing_reasons"]["net_pnl"]
+
+
+def test_missing_reasons_explain_every_null_stat(monkeypatch):
+    rows = [
+        _row("AAPL", "buy", 100.0, 1.0, 0),
+        _row("AAPL", "sell", 0.0, 1.0, 5, observed="derived_unavailable"),
+    ]
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+    )
+
+    payload = live_stats.live_account_stats_payload("acc-reasons")
+
+    reasons = payload["missing_reasons"]
+    for key in ("total_pnl", "total_trades", "winning_trades", "losing_trades", "win_rate", "net_pnl"):
+        assert key in reasons, f"{key} is null but has no missing reason"
+        assert reasons[key]
+
+
 def test_closed_commission_none_when_same_direction_fill_fee_unknown():
     rows = [
         _row("AAPL", "buy", 100.0, 1.0, 0, commission=None),

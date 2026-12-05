@@ -470,6 +470,9 @@ def _backtest_summary_from_meta(meta: dict[str, Any]) -> dict[str, Any]:
         "psr": _vh._round_optional(psr, 4),
         "p_value": _vh._round_optional(p_value, 6),
         "win_rate": round(win_rate, 6) if win_rate is not None else None,
+        # A ruined run's undefined metrics must stay distinguishable from a
+        # measured result in the list, not only on the detail page (#132).
+        "ruined": bool(meta.get("ruined", False)),
         "equity_mini": [],
     }
 
@@ -505,6 +508,7 @@ def _backtest_all_item_from_meta(meta: dict[str, Any]) -> dict[str, Any]:
         "max_drawdown": _magnitude_or_none(meta.get("max_drawdown")),
         "trade_count": max(int(meta.get("trade_count", 0) or 0), 0),
         "win_rate": win_rate,
+        "ruined": bool(meta.get("ruined", False)),
         "start_date": str(meta.get("start_date") or ""),
         "end_date": str(meta.get("end_date") or ""),
         "created_at": str(meta.get("created_at") or ""),

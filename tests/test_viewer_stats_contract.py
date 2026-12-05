@@ -595,6 +595,81 @@ def test_backtest_all_item_keeps_unmeasured_return_and_drawdown_null():
     assert item["max_drawdown"] is None
 
 
+def test_backtest_list_items_carry_the_ruined_flag():
+    """`/api/backtests` and `/api/backtests/all` must not drop `ruined`.
+
+    `shared/backtest_store` records `ruined` in the meta so list consumers can
+    tell a liquidated run from a measured one; both output mappers used to
+    drop the field, so a ruined run ranked like a normal result (HR-K11).
+    """
+
+    meta = {
+        "id": "ruined-list",
+        "symbols": ["X"],
+        "timeframe": "1d",
+        "ruined": True,
+        "total_return": None,
+        "sharpe_ratio": None,
+    }
+
+    summary = viewer.routers.backtests._backtest_summary_from_meta(meta)
+    assert summary["ruined"] is True
+
+    item = viewer.routers.backtests._backtest_all_item_from_meta(meta)
+    assert item["ruined"] is True
+
+    # A run without the flag (legacy artifact) reads as not ruined.
+    legacy = viewer.routers.backtests._backtest_all_item_from_meta(
+        {"id": "legacy", "symbols": ["X"], "timeframe": "1d"}
+    )
+    assert legacy["ruined"] is False
+
+
+def test_stats_payload_total_return_present_null_stays_null():
+    """A recorded ``total_return: null`` is unmeasured, not a cue to recompute.
+
+    The net/capital fallback exists only for artifacts that never recorded
+    the key; a producer that wrote an explicit null (e.g. a ruined run whose
+    return is undefined) must keep it null rather than get a computed guess
+    published as if it were measured (hist-cubic-2-172).
+    """
+    from viewer import core
+
+    result = _result(_trades())
+    result.stats = {
+        "total_pnl": 1000.0,
+        "total_return": None,
+        # Canonical keys present so the persisted stats are used as-is: the
+        # producer recorded an explicit null without naming the metric in
+        # ``undefined_metrics``.
+        "sharpe_ratio": 0.5,
+        "cagr": 0.1,
+        "max_drawdown_pct": 0.2,
+    }
+
+    payload = core._stats_payload_from_result(result)
+
+    assert payload["total_return"] is None
+
+
+def test_stats_payload_total_return_falls_back_only_when_key_absent():
+    """The net/capital fallback still serves artifacts without the key."""
+    from viewer import core
+
+    result = _result([])
+    result.stats = {
+        "total_pnl": 1000.0,
+        "sharpe_ratio": 0.5,
+        "cagr": 0.1,
+        "max_drawdown_pct": 0.2,
+    }
+    result.meta.initial_capital = 100000.0
+
+    payload = core._stats_payload_from_result(result)
+
+    assert payload["total_return"] == 0.01
+
+
 def test_backtest_all_item_keeps_measured_return_and_drawdown():
 
     item = viewer.routers.backtests._backtest_all_item_from_meta(

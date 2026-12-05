@@ -1647,7 +1647,13 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
         undefined_metrics, (list, tuple, set)
     ) and "total_return" in undefined_metrics
     total_return_measured = _safe_float(raw.get("total_return"), float("nan"))
-    if total_return_unmeasured:
+    if total_return_unmeasured or (
+        "total_return" in raw and raw.get("total_return") is None
+    ):
+        # A recorded null is a recorded "unmeasured" too: the net/capital
+        # fallback below exists only for artifacts that never recorded the
+        # key at all, so a present-but-null value must not become a computed
+        # guess published as a measurement.
         total_return_fraction = None
     elif math.isfinite(total_return_measured):
         total_return_fraction = total_return_measured

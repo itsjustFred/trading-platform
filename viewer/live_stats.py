@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
 from typing import Any
 
@@ -108,21 +109,43 @@ def calculate_realized_live_pnl(
     return total_pnl, wins, losses
 
 
+def _known_commission(value: Any) -> float | None:
+    """A commission as a known non-negative cost, or ``None`` when it is not one.
+
+    ``None`` already means "the broker has not told us yet" (#124). A non-NULL
+    value that cannot be read as a finite non-negative number - NaN, a string,
+    a bool, a negative cost - is just as unknown: the write guard
+    (`shared.models.validate_commission_cost`) refuses those, so one reaching
+    the reader is corrupt data, and `safe_float(..., 0.0)` would silently
+    publish it as a measured $0 fee (HR-K11).
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        commission = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(commission) or commission < 0.0:
+        return None
+    return commission
+
+
 def _live_commission_totals(rows: list[dict[str, Any]]) -> tuple[float | None, int]:
     """The summed commission of ``rows`` and how many are unknown; the sum is None if any is.
 
-    An unknown (NULL) commission is "the broker has not told us yet" - Alpaca posts crypto fees end
-    of day (#124). Netting it as zero would overstate net PnL, so one unknown row makes the total
-    unknown rather than a smaller number that looks complete.
+    An unknown (NULL or unreadable) commission is "the broker has not told us
+    yet" - Alpaca posts crypto fees end of day (#124). Netting it as zero
+    would overstate net PnL, so one unknown row makes the total unknown rather
+    than a smaller number that looks complete.
     """
     total = 0.0
     unknown = 0
     for row in rows:
-        commission = row.get("commission")
+        commission = _known_commission(row.get("commission"))
         if commission is None:
             unknown += 1
             continue
-        total += safe_float(commission, 0.0)
+        total += commission
     return (None if unknown else total), unknown
 
 
@@ -154,8 +177,7 @@ def closed_round_trip_commission(rows: list[dict[str, Any]]) -> float | None:
     closed_fees = 0.0
     fees_known = True
     for symbol, direction, quantity, _price, row in _iter_live_position_fills(rows):
-        commission = row.get("commission")
-        fee = None if commission is None else safe_float(commission, 0.0)
+        fee = _known_commission(row.get("commission"))
         rate = None if fee is None else fee / quantity
         delta = quantity * direction
         st = state.setdefault(
@@ -294,9 +316,37 @@ def _live_account_stats_payload_from_inputs(
             drawdown = ((peak_balance - balance_value) / peak_balance) * 100.0
             max_drawdown_pct = max(max_drawdown_pct, drawdown)
 
+    # Every null stat carries its reason so the client can show "unknown,
+    # because …" instead of a bare dash or, worse, a coerced zero (G22).
+    missing_reasons: dict[str, str] = {}
+    if not pnl_complete:
+        price_reason = (
+            f"{price_unknown_count} fill(s) have an unknown price, so every "
+            "realized figure after them is incomplete"
+        )
+        for key in (
+            "total_pnl",
+            "total_trades",
+            "winning_trades",
+            "losing_trades",
+            "win_rate",
+        ):
+            missing_reasons[key] = price_reason
+    if net_pnl is None:
+        missing_reasons["net_pnl"] = (
+            missing_reasons["total_pnl"]
+            if "total_pnl" in missing_reasons
+            else "the commission of a closed round trip is unknown"
+        )
+    if total_commission is None:
+        missing_reasons["total_commission"] = (
+            f"commission is unknown for {commission_unknown_count} execution(s)"
+        )
+
     return {
         "account_id": account_id,
         **win_loss_fields,
+        "missing_reasons": missing_reasons,
         "total_pnl": round(total_pnl_realized, 2) if pnl_complete else None,
         "pnl_complete": pnl_complete,
         "price_unknown_count": price_unknown_count,
