@@ -406,6 +406,23 @@ async def disconnect_adapter(
         result = adapter.disconnect()
         if inspect.isawaitable(result):
             await result
+    except NotImplementedError as exc:
+        # A contract violation, not a transient failure: the override exists
+        # but refuses to run, so the session's state is as unverifiable as a
+        # missing method - ERROR like that branch, not a WARNING.
+        logger.error(
+            "Adapter disconnect is not implemented; its broker session "
+            "cannot be verified closed",
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "adapter": type(adapter).__name__,
+                    "reason": reason,
+                    "error": str(exc),
+                }
+            },
+        )
+        return False
     except Exception as exc:  # except-kind: loop-survival
         logger.warning(
             "Adapter disconnect failed",

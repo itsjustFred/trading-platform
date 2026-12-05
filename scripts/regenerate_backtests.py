@@ -277,7 +277,9 @@ def _sqlite_db_path(*, require_exists: bool) -> Path:
     the daemon's lock, preflight and backup paths use - so the ``file:`` URI
     rules, the ``make_url`` parity check and the ``realpath`` canonicalisation
     (a symlinked database selects the file the engine really opens) cannot
-    drift between the tools that must agree on one file.
+    drift between the tools that must agree on one file. A relative SQLite
+    path resolves against the process cwd - exactly what the engine opens -
+    where the previous inline check refused it as non-absolute.
     """
     from shared.db.core import (
         DatabaseFileUnresolvableError,

@@ -385,21 +385,56 @@ def test_disconnect_adapter_reports_a_real_disconnect_success() -> None:
     )
 
 
-def test_disconnect_adapter_counts_a_raising_implementation_as_failed() -> None:
+def test_disconnect_adapter_counts_a_raising_implementation_as_failed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     class _BrokenDisconnectAdapter(FakeLiveAdapter):
         async def disconnect(self) -> None:
             raise NotImplementedError("socket close is broken")
 
     # Before the fix this returned True - a failed disconnect counted as a
-    # clean one. It must report the failed phase instead.
-    assert (
-        asyncio.run(
-            daemon.disconnect_adapter(
-                _BrokenDisconnectAdapter(), account_id="acct-1", reason="test"
+    # clean one. It must report the failed phase instead, and a
+    # NotImplementedError is a contract violation, so it alerts at ERROR like
+    # the missing-method branch - not the WARNING a transient failure gets.
+    import logging
+
+    with caplog.at_level(logging.DEBUG):
+        assert (
+            asyncio.run(
+                daemon.disconnect_adapter(
+                    _BrokenDisconnectAdapter(), account_id="acct-1", reason="test"
+                )
             )
+            is False
         )
-        is False
-    )
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert errors and "cannot be verified closed" in errors[0].getMessage()
+
+
+def test_disconnect_adapter_keeps_a_transient_failure_at_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class _FlakyDisconnectAdapter(FakeLiveAdapter):
+        async def disconnect(self) -> None:
+            raise RuntimeError("socket reset")
+
+    import logging
+
+    with caplog.at_level(logging.DEBUG):
+        assert (
+            asyncio.run(
+                daemon.disconnect_adapter(
+                    _FlakyDisconnectAdapter(), account_id="acct-1", reason="test"
+                )
+            )
+            is False
+        )
+    warnings = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "disconnect failed" in r.getMessage()
+    ]
+    assert warnings, "a transient disconnect failure stays a WARNING"
 
 
 def test_broker_exposure_estimate_leaves_caps_unbound_when_unsupported() -> None:
