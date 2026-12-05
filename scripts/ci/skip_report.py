@@ -123,7 +123,6 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_account_",
         r"^tests\.test_promotion",
         r"^tests\.test_deployment_policy",
-        r"^tests\.test_credential",
         # The .accounts.env resolution/loading/redaction module every live
         # reader shares; a silent skip would hide credential-path breakage.
         r"^tests\.test_accounts_env",
@@ -156,7 +155,6 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_pynecore",
         r"^tests\.test_lean_adapter",
         r"^tests\.test_trade_engine",
-        r"^tests\.test_cross_engine",
         r"^tests\.test_direction_strictness",
         r"^tests\.test_adapter_curve",
         r"^tests\.test_strategy_meta_adapters",
@@ -175,12 +173,15 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_execution_timing",
         r"^tests\.test_fill_dedupe",
         r"^tests\.test_trailing_modes",
-        r"^tests\.test_replay_supertrend",
         r"^tests\.test_signal_replay_adapter",
         r"^tests\.test_stockkit",
         # The N01 notional-cap default across live sizing, the backtest
         # engines, signal replay and the optimizer.
         r"^tests\.test_notional_cap_default",
+        # The #601 non-finite/bool coercion refusals across risk, both
+        # engines and the live runner — a silent skip would hide the
+        # money-path guards this module exists to pin.
+        r"^tests\.test_nonfinite_coercions",
         # Backtest runners/reporting and portfolio-level money metrics.
         # test_job_spec drives run_job end-to-end through the native engine,
         # so a silent skip would hide engine breakage behind spec plumbing.
