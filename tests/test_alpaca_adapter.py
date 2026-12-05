@@ -63,20 +63,28 @@ class _FakePosition:
 
 _TERMINAL_ORDER_STATUSES = {"filled", "canceled", "expired", "rejected", "done_for_day", "replaced"}
 
-#: Every other status alpaca-py can report, which is every status that still
-#: rests: the sweeps keep a leg on any non-terminal status, so this is the
-#: mirror of the boundary ``live_runner.alpaca_adapter`` defines (see
-#: ``test_the_resting_boundary_is_the_adapters_terminal_set``, which fails when
-#: either copy is edited alone). Written out rather than derived from the
-#: production set, so adding a status *there* has to be decided here too. The
-#: shared broker fake carries its own copy; that one is tied back to the
-#: adapter's in ``tests/fakes/test_alpaca.py``, where a contract test is
-#: allowed to import the fakes.
+#: The protective sweeps' "gone" boundary is narrower than the adapter's
+#: terminal set: ``done_for_day`` is terminal for order-state readers but
+#: resumes with the next session, so a leg in that state can still fill and
+#: must keep resting for the flatten verify and the orphan sweep.
+_SWEEP_GONE_LEG_STATUSES = {"filled", "canceled", "expired", "rejected", "replaced"}
+
+#: Every other status alpaca-py can report, which is every status the sweeps
+#: still treat as resting: ``done_for_day`` is terminal elsewhere but resumes
+#: next session, so it rests here too. This is the mirror of the boundary
+#: ``live_runner.alpaca_adapter`` defines (see
+#: ``test_the_sweep_boundaries_match_the_adapter``, which fails when either
+#: copy is edited alone). Written out rather than derived from the production
+#: set, so adding a status *there* has to be decided here too. The shared
+#: broker fake carries its own copy; that one is tied back to the adapter's in
+#: ``tests/fakes/test_alpaca.py``, where a contract test is allowed to import
+#: the fakes.
 _NON_TERMINAL_LEG_STATUSES = frozenset(
     {
         "accepted",
         "accepted_for_bidding",
         "calculated",
+        "done_for_day",
         "held",
         "new",
         "partially_filled",
@@ -4989,16 +4997,17 @@ def test_working_book_finds_a_leg_whose_cancel_still_reads_new() -> None:
 
 @pytest.mark.parametrize("status", sorted(_NON_TERMINAL_LEG_STATUSES))
 def test_a_leg_in_any_non_terminal_status_still_rests(status: str) -> None:
-    """The resting boundary itself, status by status (#574).
+    """The sweeps' resting boundary itself, status by status (#574, #606).
 
-    ``_list_resting_legs`` borrows the adapter's one terminal set, so that set
-    now decides two things: which orders the sweeps may treat as gone, and
-    which legs still reserve a position's quantity. Widening it for the first
-    - ``stopped`` and ``suspended`` are "accounted" rather than working
-    elsewhere - silently reclassifies a leg for the flatten's verify and the
-    orphan sweep alike: the verify reads clear over a leg that can still fill,
-    and the sweep skips one that can open a short on a flat position. Pin the
-    whole boundary rather than the one status paper happened to show.
+    ``_list_resting_legs`` uses the sweeps' own gone set, not the adapter's
+    general terminal set: ``done_for_day`` is terminal for order-state readers
+    but resumes with the next session, so it still rests here. Widening the
+    gone set for an unrelated reader - ``stopped`` and ``suspended`` are
+    "accounted" rather than working elsewhere - would silently reclassify a
+    leg for the flatten's verify and the orphan sweep alike: the verify reads
+    clear over a leg that can still fill, and the sweep skips one that can
+    open a short on a flat position. Pin the whole boundary rather than the
+    one status paper happened to show.
     """
     client = _BracketPositionClient(positions=[_FakePosition("AAPL", 10.0)])
     for leg in client.parent.legs:
@@ -5012,9 +5021,9 @@ def test_a_leg_in_any_non_terminal_status_still_rests(status: str) -> None:
     }
 
 
-@pytest.mark.parametrize("status", sorted(_TERMINAL_ORDER_STATUSES))
+@pytest.mark.parametrize("status", sorted(_SWEEP_GONE_LEG_STATUSES))
 def test_a_leg_in_a_terminal_status_no_longer_rests(status: str) -> None:
-    """A terminal leg is gone from the book, in every terminal spelling."""
+    """A leg in a sweep-gone status is off the book, in every gone spelling."""
     client = _BracketPositionClient(positions=[_FakePosition("AAPL", 10.0)])
     for leg in client.parent.legs:
         leg.status = status
@@ -5043,22 +5052,23 @@ def test_a_leg_under_a_parent_that_has_not_filled_is_not_resting() -> None:
     assert legs == []
 
 
-def test_the_resting_boundary_is_the_adapters_terminal_set() -> None:
-    """The three copies of the boundary cannot drift apart unnoticed.
+def test_the_sweep_boundaries_match_the_adapter() -> None:
+    """The status-boundary copies cannot drift apart unnoticed.
 
-    This file mirrors the adapter's terminal set as a literal, so editing
-    only one of the two would make this file's mirror describe a broker
-    production no longer agrees with, and the divergence would land green.
-    The shared Alpaca fake's copy is tied back in
+    This file mirrors the adapter's general terminal set and the sweeps' own
+    gone set as literals, so editing only one side would make this file's
+    mirror describe a broker production no longer agrees with, and the
+    divergence would land green. The shared Alpaca fake's copy is tied back in
     ``tests/fakes/test_alpaca.py``, where a contract test may import the
     fakes - a module outside ``tests/fakes`` that does so loses its
     money-path gating.
     """
     assert frozenset(_TERMINAL_ORDER_STATUSES) == alpaca_module._TERMINAL_ORDER_STATUSES
+    assert frozenset(_SWEEP_GONE_LEG_STATUSES) == alpaca_module._SWEEP_GONE_LEG_STATUSES
 
 
 def test_the_resting_boundary_names_every_alpaca_status() -> None:
-    """The two sides of the boundary account for all of alpaca-py's statuses.
+    """The two sides of the sweeps' boundary account for all alpaca-py statuses.
 
     A status named on neither side is unclassified, and an unclassified leg
     status is whatever the current predicate happens to do with it - the sweep
@@ -5068,7 +5078,7 @@ def test_the_resting_boundary_names_every_alpaca_status() -> None:
     """
     from alpaca.trading.enums import OrderStatus
 
-    assert frozenset(_TERMINAL_ORDER_STATUSES) | frozenset(
+    assert frozenset(_SWEEP_GONE_LEG_STATUSES) | frozenset(
         _NON_TERMINAL_LEG_STATUSES
     ) == {status.value for status in OrderStatus}
 

@@ -510,21 +510,33 @@ def _order_class_text(order: Any) -> str:
     return _enum_text(_order_attr(order, "order_class", ""))
 
 
-#: Statuses that mean the order can no longer work or reserve quantity. Anything
-#: else - ``new``, ``accepted``, ``partially_filled``, ``held``, ``pending_*`` -
-#: still counts as live for protection purposes (a ``pending_cancel`` order can
-#: still fill in a cancel/fill race). A denylist rather than an allowlist, so
-#: a status nobody has seen yet rests: paper lists an accepted cancel's leg as
-#: ``new`` until the cancel settles (#322) - one the allowlist this replaced
-#: did not name - and the cost of the conservative reading is a sweep that
-#: waits out a window, not a position closed over a leg that can still fill.
-#: The set is also the sweeps' resting-leg boundary -
-#: ``_parents_with_resting_legs`` and ``_list_resting_legs`` keep every leg
-#: whose status is *not* here - so adding a status here narrows what a flatten
-#: verifies clear and what the orphan sweep cancels, and
-#: ``tests/test_alpaca_adapter.py`` pins it status by status.
+#: Order statuses that order-state readers treat as ended for the current
+#: session. ``done_for_day`` belongs here for those readers - it is out for the
+#: session - but it resumes with the next one, and ``stopped``/``suspended``
+#: are accounted for rather than working yet can reappear, so they stay out.
+#: The rest - ``new``, ``accepted``, ``partially_filled``, ``held``,
+#: ``pending_*`` - still counts as live for protection purposes (a
+#: ``pending_cancel`` order can still fill in a cancel/fill race). This set
+#: drives the ancestor walk, exit markers, the heal and reprotect reconcile,
+#: and ``_iter_working_items``; it is NOT the sweeps' resting-leg boundary.
 _TERMINAL_ORDER_STATUSES = frozenset(
     {"filled", "canceled", "expired", "rejected", "done_for_day", "replaced"}
+)
+
+#: Statuses the flatten verify and orphan sweep may treat as gone. This is a
+#: separate denylist, not a reuse of ``_TERMINAL_ORDER_STATUSES``:
+#: ``done_for_day`` resumes with the next session, so a leg in that state can
+#: still fill and must keep resting here (#606 review). Anything else -
+#: ``new``, ``accepted``, ``partially_filled``, ``held``, ``pending_*``, an
+#: unreadable ``""`` - still counts as live, so a status nobody has seen yet
+#: rests: paper lists an accepted cancel's leg as ``new`` until the cancel
+#: settles (#322), and the cost of the conservative reading is a sweep that
+#: waits out a window, not a position closed over a leg that can still fill.
+#: ``_parents_with_resting_legs`` and ``_list_resting_legs`` keep every leg
+#: whose status is *not* here, and ``tests/test_alpaca_adapter.py`` pins the
+#: boundary status by status.
+_SWEEP_GONE_LEG_STATUSES = frozenset(
+    {"filled", "canceled", "expired", "rejected", "replaced"}
 )
 
 #: Order classes whose parent is an *entry*, not protection: their legs belong
@@ -9053,13 +9065,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
     @staticmethod
     def _parents_with_resting_legs(orders: Any) -> list[Any]:
-        """Filled bracket parents that still have a non-terminal bracket leg."""
+        """Filled bracket parents that still have a leg the sweeps cannot call gone."""
         return [
             order
             for order in orders
             if _order_status(order) == "filled"
             and any(
-                _order_status(leg) not in _TERMINAL_ORDER_STATUSES
+                _order_status(leg) not in _SWEEP_GONE_LEG_STATUSES
                 for leg in _order_legs(order)
             )
         ]
@@ -9155,16 +9167,18 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         was still reserving quantity (#198). Paper keeps an accepted cancel's leg
         listed as ``new`` until it settles (#322), and a leg can read ``new`` in the
         nested listing after reading ``held`` in the open one - a single poll is not
-        atomic (#574) - so every non-terminal status counts as resting and only a
-        terminal leg is dropped. Each leg comes back with the parent it rests
-        under, so a caller can resolve a symbol the leg itself does not carry.
+        atomic (#574) - so every status outside ``_SWEEP_GONE_LEG_STATUSES``
+        counts as resting, ``done_for_day`` and an unreadable ``""`` included,
+        and only a sweep-gone leg is dropped. Each leg comes back with the
+        parent it rests under, so a caller can resolve a symbol the leg itself
+        does not carry.
         """
         parents = await self._list_filled_parents_with_held_legs(client, symbols)
         return [
             _RestingLeg(leg=leg, parent=parent)
             for parent in parents
             for leg in _order_legs(parent)
-            if _order_status(leg) not in _TERMINAL_ORDER_STATUSES
+            if _order_status(leg) not in _SWEEP_GONE_LEG_STATUSES
         ]
 
     async def _list_working_book(

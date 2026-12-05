@@ -87,11 +87,11 @@ _TERMINAL_ORDER_STATUSES = frozenset(
 #: Statuses that still hold quantity against a position.
 #:
 #: Deliberately narrower than the adapter's resting boundary
-#: (``live_runner.alpaca_adapter._TERMINAL_ORDER_STATUSES`` and its inverse,
+#: (``live_runner.alpaca_adapter._SWEEP_GONE_LEG_STATUSES`` and its inverse,
 #: tied together in ``tests/fakes/test_alpaca.py``): this set models what
 #: the *broker* refuses a close over, the adapter's set what its sweeps must
 #: not call gone, and ``tests/test_alpaca_adapter.py``'s mirror names every
-#: status its parametrized sweep tests expect to rest. The six statuses the
+#: status its parametrized sweep tests expect to rest. The seven statuses the
 #: adapter counts as resting but this fake does not model as reserving are
 #: named in ``_FAKE_NON_RESERVING_RESTING_STATUSES`` below and asserted
 #: there, so the difference is a decision with a test rather than a drift.
@@ -101,9 +101,11 @@ _RESERVING_ORDER_STATUSES = frozenset(
 )
 
 #: Resting for the adapter's sweeps, not modelled as reserving here. None of
-#: the six is a state a close on a live position is refused over in the tests
+#: the seven is a state a close on a live position is refused over in the tests
 #: this fake serves, and a test driven through it meets the strict refusal;
 #: the adapter's own wider boundary is what keeps the sweeps conservative.
+#: ``done_for_day`` rests for the sweeps because it resumes next session, but
+#: it does not hold the position's quantity for the rest of this one.
 #: ``pending_replace`` is the one this platform's own amend path produces, so
 #: a future fake that models amends in flight may need it here - that would
 #: be an edit to this set, which the assertion below turns red.
@@ -111,6 +113,7 @@ _FAKE_NON_RESERVING_RESTING_STATUSES = frozenset(
     {
         "accepted_for_bidding",
         "calculated",
+        "done_for_day",
         "pending_replace",
         "pending_review",
         "stopped",

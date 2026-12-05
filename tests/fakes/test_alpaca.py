@@ -502,25 +502,28 @@ def test_status_open_hides_terminal_orders_and_status_all_keeps_them() -> None:
 
 
 def test_the_fakes_terminal_set_is_the_adapters() -> None:
-    """The fake's book and the adapter's sweeps agree on what stopped working.
+    """The fake's book and the adapter's general terminal set agree.
 
     ``_TERMINAL_ORDER_STATUSES`` decides which orders this fake's open listing
-    hides, and the same spelling in ``live_runner.alpaca_adapter`` decides
-    which orders the flatten and orphan sweep may treat as gone - including
-    which bracket legs still rest. A copy edited on one side only makes the
-    fake model a broker production no longer agrees with, and a real
-    divergence would land green, so the copies are tied together.
+    hides and which it refuses to cancel. It is tied to the adapter's general
+    terminal set - the one the ancestor walk, exit markers and cancel excusal
+    read - NOT to the sweeps' resting boundary: ``done_for_day`` stays terminal
+    here because this fake's ``status=open`` page does not list it, while the
+    sweeps keep such a leg resting because it resumes next session. A copy
+    edited on one side only makes the fake model a broker production no longer
+    agrees with, and a real divergence would land green, so the copies are
+    tied together.
     """
     import live_runner.alpaca_adapter as alpaca_module
 
     assert frozenset(_TERMINAL_ORDER_STATUSES) == alpaca_module._TERMINAL_ORDER_STATUSES
 
 
-def test_nothing_the_fake_reserves_is_terminal_for_the_adapter() -> None:
-    """What holds a position's quantity cannot be gone for the adapter.
+def test_nothing_the_fake_reserves_is_sweep_gone_for_the_adapter() -> None:
+    """What holds a position's quantity cannot be gone for the sweeps.
 
     The adapter's sweeps call a leg gone exactly when its status is in
-    ``_TERMINAL_ORDER_STATUSES``; this fake refuses a close while a reducing
+    ``_SWEEP_GONE_LEG_STATUSES``; this fake refuses a close while a reducing
     order in ``_RESERVING_ORDER_STATUSES`` still holds the position's size. A
     status in both would let the flatten verify clear over an order that is
     still holding the position's quantity, and the orphan sweep skip one that
@@ -532,7 +535,7 @@ def test_nothing_the_fake_reserves_is_terminal_for_the_adapter() -> None:
 
     assert (
         frozenset(_RESERVING_ORDER_STATUSES)
-        & alpaca_module._TERMINAL_ORDER_STATUSES
+        & alpaca_module._SWEEP_GONE_LEG_STATUSES
         == frozenset()
     )
 
@@ -551,7 +554,7 @@ def test_the_fakes_reservation_gap_is_exactly_the_named_statuses() -> None:
 
     resting = {
         status.value for status in OrderStatus
-    } - alpaca_module._TERMINAL_ORDER_STATUSES
+    } - alpaca_module._SWEEP_GONE_LEG_STATUSES
 
     assert (
         resting - frozenset(_RESERVING_ORDER_STATUSES)
