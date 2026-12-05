@@ -33,7 +33,11 @@ from uuid import uuid4
 import pytest
 
 import live_runner.daemon as daemon
-from live_runner.account_order_lock import account_order_lock, account_order_placement
+from live_runner.account_order_lock import (
+    account_lock_held_by_current_task,
+    account_order_lock,
+    account_order_placement,
+)
 from live_runner.base_adapter import (
     BaseLiveAdapter,
     LivePipValue,
@@ -535,6 +539,28 @@ def test_attribution_refuses_while_a_sibling_holds_the_lock(
     asyncio.run(_run_beside_a_sibling_section())
 
     assert adapter.lock_held == []
+
+
+def test_a_lock_released_outside_the_section_records_no_owner() -> None:
+    """The owner map stays an accurate record of who holds the lock.
+
+    A stale entry is worse than a missing one: it would let an unlocked caller
+    satisfy ``account_lock_held_by_current_task``. Taking and releasing the raw
+    ``asyncio.Lock`` - the shape of a release path that bypassed
+    ``account_order_placement`` - records no owner at all, so the precondition
+    cannot be satisfied by it."""
+    async def _take_and_release_raw() -> None:
+        lock = account_order_lock(ACCOUNT)
+        assert not account_lock_held_by_current_task(ACCOUNT)
+        await lock.acquire()
+        # Held, but by nobody we recorded - so the precondition still refuses.
+        assert lock.locked() is True
+        assert account_lock_held_by_current_task(ACCOUNT) is False
+        lock.release()
+        assert lock.locked() is False
+        assert account_lock_held_by_current_task(ACCOUNT) is False
+
+    asyncio.run(_take_and_release_raw())
 
 
 def test_omitted_deployment_count_cannot_guess_the_cap() -> None:

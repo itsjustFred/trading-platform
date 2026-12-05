@@ -72,6 +72,39 @@ def _account_key(account_id: object) -> str:
     return key
 
 
+def _release_owner(
+    loop: asyncio.AbstractEventLoop, key: str
+) -> None:
+    """Drop this account's owner entry, and say so if it was not us.
+
+    ``account_lock_held_by_current_task`` is the precondition authorising the
+    adapter-mutating attribution read, so a STALE owner is worse than a missing
+    one: it would let an unlocked caller through. The entry is dropped either
+    way, and an entry this task did not hold is an ERROR, because it means some
+    release path bypassed ``account_order_placement``.
+    """
+    owners = _ACCOUNT_ORDER_OWNERS.get(loop)
+    if owners is None:
+        return
+    stale = owners.get(key)
+    if stale is not None and stale is not asyncio.current_task():
+        logger.error(
+            "Account order-placement lock owner is task %r while %r releases "
+            "it (account=%s): a release path bypassed account_order_placement",
+            stale,
+            asyncio.current_task(),
+            key,
+            extra={
+                "data": {
+                    "account_id": key,
+                    "recorded_owner": repr(stale),
+                    "releasing_task": repr(asyncio.current_task()),
+                }
+            },
+        )
+    owners.pop(key, None)
+
+
 def account_order_lock(account_id: str) -> asyncio.Lock:
     """The lock serialising one account's position-read -> submit sections."""
     locks = _ACCOUNT_ORDER_LOCKS.setdefault(asyncio.get_running_loop(), {})
@@ -178,9 +211,7 @@ async def account_order_placement(
         yield
     finally:
         still_held = False
-        owners = _ACCOUNT_ORDER_OWNERS.get(loop)
-        if owners is not None:
-            owners.pop(key, None)
+        _release_owner(loop, key)
         if hold_warning is not None:
             hold_warning.cancel()
         lock.release()
