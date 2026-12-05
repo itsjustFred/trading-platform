@@ -1209,7 +1209,7 @@ class TestViewerSlippageWiring:
             "PORTFOLIOS_DIR": tmp_path / "portfolios",
         }
         for module, names in (
-                (
+            (
                 viewer.http_helpers,
                 (
                     "DATA_DIR",
@@ -1221,16 +1221,11 @@ class TestViewerSlippageWiring:
             ),
             (viewer.routers.optimizations, ("OPTIMIZATIONS_DIR",)),
             (
-            legacy_module,
-            (
-                "DATA_DIR",
-                "BACKTESTS_DIR",
-                "LOGS_DIR",
-                "TASK_LOGS_DIR",
-                "OPTIMIZATIONS_DIR",
-                "PORTFOLIOS_DIR",
+                legacy_module,
+                # LOG_DIR is read only at import on core (LOGS_DIR = LOG_DIR);
+                # the live patch there is LOGS_DIR.
+                tuple(name for name in dir_values if name != "LOG_DIR"),
             ),
-        ),
         ):
             for name in names:
                 monkeypatch.setattr(module, name, dir_values[name])

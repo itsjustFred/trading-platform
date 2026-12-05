@@ -106,14 +106,9 @@ def security_client(monkeypatch, tmp_path) -> TestClient:
         (viewer.routers.optimizations, ("OPTIMIZATIONS_DIR",)),
         (
             legacy_module,
-            (
-                "DATA_DIR",
-                "BACKTESTS_DIR",
-                "LOGS_DIR",
-                "TASK_LOGS_DIR",
-                "OPTIMIZATIONS_DIR",
-                "PORTFOLIOS_DIR",
-            ),
+            # LOG_DIR is read only at import on core (LOGS_DIR = LOG_DIR);
+            # the live patch there is LOGS_DIR.
+            tuple(name for name in dir_values if name != "LOG_DIR"),
         ),
     ):
         for name in names:
