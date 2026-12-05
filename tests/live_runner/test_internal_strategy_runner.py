@@ -2143,6 +2143,7 @@ def test_run_daemon_creates_and_cancels_internal_strategy_task(
     long-running task: created with the deployment snapshot and cancelled
     (awaited) on shutdown."""
     import live_runner.daemon as daemon
+    import live_runner.daemon_supervisor as daemon_supervisor
 
     events: list[str] = []
 
@@ -2175,7 +2176,7 @@ def test_run_daemon_creates_and_cancels_internal_strategy_task(
     monkeypatch.setattr(daemon, "ServiceScheduler", lambda: _Scheduler())
     monkeypatch.setattr(daemon, "LiveTrailingStopManager", lambda **_kwargs: object())
     monkeypatch.setattr(daemon, "sync_deployments_loop", _boom)
-    monkeypatch.setattr(daemon, "sync_services_loop", _noop)
+    monkeypatch.setattr(daemon_supervisor, "sync_services_loop", _noop)
     monkeypatch.setattr(daemon, "_poll_balances", _noop)
     monkeypatch.setattr(daemon, "run_trailing_stops_loop", _noop)
     monkeypatch.setattr(daemon, "_backfill_commissions_loop", _noop)
@@ -2722,6 +2723,137 @@ def test_successful_entry_cancel_emits_no_uncancelled_error(
     ]
 
 
+def _entry_cancel_gate_harness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[str],
+    gate: Any,
+) -> tuple[InternalStrategyRunner, LiveDeploymentConfig, FakeAdapter]:
+    """Shared wiring for the entry-order-cancel mutation-gate tests: one
+    still-working entry ref, a runner on ``_exit_only_strategy`` built with
+    ``mutation_gate``, and an adapter recording ``cancel_orders`` calls."""
+    import live_runner.internal_strategy_runner as runner_mod
+    from live_runner.base_adapter import ControlOutcome
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_order_refs",
+        lambda deployment_id, symbol=None: {"sig-open"},
+    )
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(
+        submit,
+        path=path,
+        module=_module_with(_exit_only_strategy),
+        mutation_gate=gate,
+    )
+
+    class _RecordingCancelAdapter(FakeAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            events.append("cancel_orders")
+            return ControlOutcome(completed=1)
+
+    return runner, _deployment(), _RecordingCancelAdapter()
+
+
+@pytest.mark.parametrize("admit", [True, False], ids=["admitted", "refused"])
+def test_entry_order_cancel_runs_inside_the_mutation_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    admit: bool,
+) -> None:
+    """The pre-exit cancel of still-working entry orders is a broker mutation:
+    it must sit inside the shutdown ledger gate for the whole broker call, so
+    the drain waits for it instead of cancelling mid-request. Before the fix
+    the call ran under only the account placement lock and a shutdown could
+    cut the cancel out from under the broker.
+
+    ``admitted`` pins the ordering (gate entered, then ``cancel_orders``, then
+    gate exited); ``refused`` pins that a shutdown-requested gate verdict
+    skips the cancel entirely - the exit itself still goes out through the
+    submission chokepoint's own gate, the cancel is best-effort by contract.
+    """
+    import contextlib
+    import logging
+
+    events: list[str] = []
+
+    @contextlib.asynccontextmanager
+    async def _gate():
+        events.append("gate-enter")
+        yield admit
+        events.append("gate-exit")
+
+    runner, deployment, adapter = _entry_cancel_gate_harness(
+        tmp_path, monkeypatch, events, _gate
+    )
+
+    asyncio.run(runner._cancel_working_entry_orders(adapter, deployment, "AAPL"))
+
+    expected = (
+        ["gate-enter", "cancel_orders", "gate-exit"]
+        if admit
+        else ["gate-enter", "gate-exit"]
+    )
+    assert events == expected
+
+    skipped = [
+        r
+        for r in caplog.records
+        if "skipped cancelling" in r.getMessage()
+    ]
+    if admit:
+        assert not skipped
+    else:
+        # A refused cancel leaves the refs resting at the broker - that must
+        # be on the record, or a late fill opens a lot nothing accounts for.
+        assert len(skipped) == 1
+        assert skipped[0].levelno == logging.WARNING
+
+
+def test_run_internal_strategy_loop_forwards_the_mutation_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The loop's default runner construction must pass the shutdown-ledger
+    gate through: dropping ``mutation_gate=`` here would leave the pre-exit
+    entry-order cancel ungated on the daemon's real path even though every
+    call-site test stays green."""
+    import live_runner.internal_strategy_runner as runner_mod
+
+    captured: dict[str, Any] = {}
+
+    class _SpyRunner:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+        async def run_once(self, *_args: Any) -> None:
+            return None
+
+    monkeypatch.setattr(runner_mod, "InternalStrategyRunner", _SpyRunner)
+
+    gate: Any = object()
+
+    async def _drive() -> None:
+        task = asyncio.create_task(
+            runner_mod.run_internal_strategy_loop(
+                current_deployments=lambda: [],
+                eligible_adapters=lambda: {},
+                submit_signal=lambda *_a, **_k: None,
+                interval_seconds=0,
+                mutation_gate=gate,
+            )
+        )
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_drive())
+    assert captured["mutation_gate"] is gate
+
+
 class _CTraderFakeAdapter(FakeAdapter):
     """Name carries 'ctrader' so ``_adapter_calendar_source`` routes it."""
 
@@ -2959,6 +3091,56 @@ def test_entry_cancel_waits_on_the_account_lock(
     asyncio.run(scenario())
 
     assert cancelled == [({"sig-open"}, "AAPL")]
+
+
+def test_entry_cancel_gate_verdict_is_read_after_the_account_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A shutdown requested while the cancel queues on the account lock must
+    still refuse it: the gate verdict is read after the lock is held, so it
+    cannot go stale across the wait. With the gate outside the lock the
+    admit would be taken before the queue and the cancel would slip through
+    while the drain is already closing connections."""
+    import contextlib
+    import logging
+
+    from live_runner.account_order_lock import account_order_placement
+
+    events: list[str] = []
+    admitted = True
+
+    @contextlib.asynccontextmanager
+    async def _gate():
+        events.append("gate-enter")
+        yield admitted
+        events.append("gate-exit")
+
+    runner, deployment, adapter = _entry_cancel_gate_harness(
+        tmp_path, monkeypatch, events, _gate
+    )
+
+    async def scenario() -> None:
+        nonlocal admitted
+        async with account_order_placement(str(deployment.account_id)):
+            task = asyncio.create_task(
+                runner._cancel_working_entry_orders(adapter, deployment, "AAPL")
+            )
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            # Still queued on the lock: the gate must not have been entered
+            # yet - its verdict has to be read after the wait, not before.
+            assert events == []
+            admitted = False  # shutdown lands during the lock wait
+        await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(scenario())
+
+    assert events == ["gate-enter", "gate-exit"]
+    skipped = [
+        r for r in caplog.records if "skipped cancelling" in r.getMessage()
+    ]
+    assert len(skipped) == 1
+    assert skipped[0].levelno == logging.WARNING
 
 
 class _PositionMappingAdapter(FakeAdapter):

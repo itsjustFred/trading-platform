@@ -176,6 +176,9 @@ def test_preflight_refuses_a_missing_strategy_file_on_real_money(
 class _Adapter(BaseLiveAdapter):
     """Adapter double. ``demo`` is the flag ``_adapter_is_demo`` reads."""
 
+    async def disconnect(self) -> None:
+        return None
+
     demo: Any = None
     submitted: list[LiveSignal] = field(default_factory=list)
     positions: list[dict[str, Any]] = field(default_factory=list)

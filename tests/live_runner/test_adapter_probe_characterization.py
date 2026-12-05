@@ -17,6 +17,7 @@ missing branch is unreachable today.
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 from live_runner import daemon, internal_strategy_runner
@@ -26,6 +27,9 @@ from shared.models import LiveSignal
 
 class _ProbeAdapter(BaseLiveAdapter):
     """Smallest concrete adapter: no optional capability overrides."""
+
+    async def disconnect(self) -> None:
+        return None
 
     demo = True
 
@@ -108,12 +112,23 @@ def test_adapter_account_type_returns_the_proven_value() -> None:
 
 # ── daemon.disconnect_adapter ──────────────────────────────────────────────
 #
-# An adapter with no ``disconnect`` at all is treated as already disconnected
-# (returns True, no warning). Both real adapters implement it, so this branch
-# is only reachable through doubles - pinned so the declared default keeps it.
+# ``disconnect`` is abstract on ``BaseLiveAdapter``, so a real adapter cannot
+# lack it; a duck-typed double still can, and that must count as a FAILED
+# disconnect (ERROR naming the adapter), never a clean stop that leaves the
+# broker session open.
 
 
-def test_disconnect_adapter_without_disconnect_is_a_noop_success() -> None:
+def test_disconnect_adapter_without_disconnect_is_a_failed_phase(caplog) -> None:
+    class _NoDisconnect:
+        pass
+
     assert asyncio.run(
-        daemon.disconnect_adapter(_ProbeAdapter(), account_id="acct-1", reason="test")
-    ) is True
+        daemon.disconnect_adapter(
+            _NoDisconnect(),  # type: ignore[arg-type]
+            account_id="acct-1",
+            reason="test",
+        )
+    ) is False
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert errors, "a missing disconnect must be loud"
+    assert errors[0].data["adapter"] == "_NoDisconnect"

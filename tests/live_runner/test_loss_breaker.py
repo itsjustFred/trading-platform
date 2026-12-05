@@ -18,6 +18,7 @@ from uuid import uuid4
 import pytest
 
 import live_runner.daemon as daemon
+import live_runner.daemon_supervisor as daemon_supervisor
 import live_runner.loss_breaker as loss_breaker
 from live_runner.accounts_store import (
     get_latest_live_balance,
@@ -1692,6 +1693,9 @@ def test_base_adapter_get_equity_defaults_to_balance_equity_slot():
     from live_runner.base_adapter import BaseLiveAdapter
 
     class _MinimalAdapter(BaseLiveAdapter):
+
+        async def disconnect(self) -> None:
+            return None
         async def connect(self):
             pass
 
@@ -1893,7 +1897,7 @@ def test_run_daemon_points_loss_breaker_env_at_accounts_env(monkeypatch, tmp_pat
     monkeypatch.setattr(daemon, "_recover_failed_services", _noop_sync)
     monkeypatch.setattr(daemon, "ServiceScheduler", lambda: _Scheduler())
     monkeypatch.setattr(daemon, "sync_deployments_loop", _noop_async)
-    monkeypatch.setattr(daemon, "sync_services_loop", _noop_async)
+    monkeypatch.setattr(daemon_supervisor, "sync_services_loop", _noop_async)
     monkeypatch.setattr(daemon, "run_trailing_stops_loop", _noop_async)
     monkeypatch.setattr(daemon, "_backfill_commissions_loop", _noop_async)
     # Runs forever by design; stub it like the other gather members so
