@@ -65,6 +65,14 @@ from shared.strategy_registry import (
 #: needs its own routed-vs-legacy differential.
 _JOB_EXPRESSIBLE_ENGINES = frozenset({"native", "platform"})
 
+#: Routing-provenance markers a grid cell artifact/row may carry — ONE
+#: list every consumer reads: ``backtest_grid._init_cell_result`` copies
+#: them onto ``--resume`` rows, ``backtest_matrix.write_matrix_csv``
+#: emits them as columns, and the grid summaries count the spec-failure
+#: pair. Adding a marker here without wiring it everywhere fails the
+#: round-trip guard test, not a ``DictWriter`` at summary time.
+ROUTING_MARKERS = ("pin_fallback", "spec_inexpressible", "subprocess_unpinned")
+
 
 def _spec_strategy_entry(strategy: str) -> StrategyEntry | None:
     """The registry entry a cell's ``strategy`` value resolves to, or None.

@@ -1186,6 +1186,91 @@ def test_venue_context_guard_covers_meta_data_fallback_reads():
     }
 
 
+def test_non_venue_execution_context_reads_survive_the_cell_strip():
+    """The routed-cell strip is an ALLOWLIST
+    (``EXECUTION_CONTEXT_CELL_KEPT_KEYS``): every ``execution_context``
+    key stats.py reads that is NOT a venue input must be in the kept set,
+    or a routed cell loses provenance/convention input the legacy cell
+    still resolves. Venue keys are deliberately absent — dropping them
+    IS the strip."""
+    import re
+
+    import runner.stats as stats_module
+
+    source = Path(stats_module.__file__).read_text()
+    read_keys = set(
+        re.findall(r'execution_context\.get\("(\w+)"\)', source)
+    )
+    non_venue_reads = read_keys - set(stats_module.VENUE_CONTEXT_KEYS)
+    assert non_venue_reads <= set(
+        stats_module.EXECUTION_CONTEXT_CELL_KEPT_KEYS
+    )
+
+
+def test_only_daily_equity_writes_equity_frequency():
+    """``backtest_grid`` skips ``attach_daily_equity`` on artifacts that
+    already carry ``meta.data["equity_frequency"]`` — the stamp is the
+    idempotency marker. That contract holds only while
+    ``daily_equity.attach_daily_equity`` is the SOLE writer: a second
+    writer (an engine, a post-processor) stamping the key without
+    attaching the curve would make cells skip the attach and publish
+    undaily-ized stats. Guard the single-writer invariant."""
+    import re
+
+    import runner.daily_equity as daily_equity_module
+
+    runner_dir = Path(daily_equity_module.__file__).resolve().parent
+    write_pattern = re.compile(r"""equity_frequency["']\]\s*=(?!=)""")
+    writers = set()
+    for path in sorted(runner_dir.rglob("*.py")):
+        if write_pattern.search(path.read_text()):
+            writers.add(path.stem)
+    assert writers == {"daily_equity"}
+
+
+def test_routing_markers_round_trip_to_the_matrix_csv(tmp_path):
+    """``ROUTING_MARKERS`` is the single list the resume propagation
+    (``_init_cell_result``) and the matrix CSV fieldnames both read —
+    pin that the CSV actually emits every marker, so a marker added to
+    the constant cannot be dropped silently at summary time."""
+    import csv
+
+    import runner.backtest_grid as grid_module
+    import runner.backtest_matrix as matrix_module
+    from runner.job_grid import ROUTING_MARKERS
+
+    path = matrix_module.write_matrix_csv(tmp_path, [])
+    header = next(csv.reader(path.open(encoding="utf-8")))
+    for marker in ROUTING_MARKERS:
+        assert marker in header
+    # And the resume path consumes the same list, not a copy.
+    assert "ROUTING_MARKERS" in inspect.getsource(grid_module._init_cell_result)
+
+
+def test_engine_stats_snapshot_precedes_post_processing(store, monkeypatch):
+    """``run_job`` must snapshot ``engine_stats`` before ANY post-
+    processor mutates ``result.stats`` — ``attach_daily_equity`` runs
+    first and may add daily-return keys. Spy on it: the stats it sees
+    must equal the published ``engine_stats`` exactly, or routed cells
+    would report canonical-flavoured metrics legacy cells never did."""
+    data_root, _sha = store
+    spec = cell_job_spec(**_cell_kwargs(data_root))
+    assert spec is not None
+
+    captured: dict = {}
+    real_attach = rjob.attach_daily_equity
+
+    def _spy_attach(result, **kwargs):
+        captured["stats_at_attach"] = dict(result.stats or {})
+        return real_attach(result, **kwargs)
+
+    monkeypatch.setattr(rjob, "attach_daily_equity", _spy_attach)
+    job_result = run_cell_job(spec, data_root=data_root)
+
+    assert job_result.engine_stats
+    assert job_result.engine_stats == captured["stats_at_attach"]
+
+
 def test_no_runner_reads_canonical_stats_off_a_job_result():
     """Cell payloads report ``cell_stats(job_result)`` — the engine's own
     stats — never ``JobResult.stats`` (the canonical venue-annualised

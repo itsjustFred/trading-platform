@@ -504,11 +504,11 @@ def _ohlcv_asset_class_for(
 
 
 #: ``execution_context`` keys that feed venue/asset-class resolution in
-#: ``_result_venue_context``/``book_asset_class``. Cell runners that must
-#: reproduce the legacy (context-free) stats convention strip exactly
-#: these keys from a routed artifact's ``execution_context`` — a new
-#: venue input added below must be added here too, or routed cells will
-#: silently annualise under a convention legacy cells never saw.
+#: ``_result_venue_context``/``book_asset_class``. This is the READ-side
+#: contract: guard tests pin that stats.py reads no key outside this set
+#: plus ``symbols``. The WRITE-side strip is the separate allowlist
+#: ``EXECUTION_CONTEXT_CELL_KEPT_KEYS`` — a new venue input added below
+#: must land in neither kept set nor survive the cell strip.
 VENUE_CONTEXT_KEYS = frozenset({"asset_class", "data_dir", "data_source"})
 
 #: ``execution_context`` keys a routed grid cell may keep after the

@@ -41,7 +41,7 @@ from runner.grid_identity import (
     identity_matches,
 )
 from runner.job import ManifestMismatchError, run_job
-from runner.job_grid import cell_job_spec
+from runner.job_grid import ROUTING_MARKERS, cell_job_spec
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
 from runner.stats import EXECUTION_CONTEXT_CELL_KEPT_KEYS, merge_canonical_stats
@@ -437,11 +437,7 @@ def _init_cell_result(request: CellRequest) -> dict[str, Any]:
                 # ``subprocess_unpinned`` by the subprocess stamp) — copy it
                 # onto the reused row or a resumed grid would report zero
                 # unpinned cells for artifacts that ran unpinned.
-                for marker in (
-                    "pin_fallback",
-                    "spec_inexpressible",
-                    "subprocess_unpinned",
-                ):
+                for marker in ROUTING_MARKERS:
                     if existing_meta.get(marker):
                         result[marker] = True
                 result.update(
@@ -600,7 +596,6 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
             "Detected signal_processor strategy. runner.cli run currently supports market_data strategies only."
         )
 
-    resolved_parameters = resolve_strategy_parameters(strategy, dict(request.params or {}))
     normalized_timeframe = normalize_timeframe_value(timeframe)
     start_date = request.start
     end_date = request.end
@@ -698,6 +693,9 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
                 }
     if backtest_result is None:
         engine_adapter = get_engine(request.engine)
+        resolved_parameters = resolve_strategy_parameters(
+            strategy, dict(request.params or {})
+        )
         # Shared request->config builder (#556): identical mapping to the one
         # run_job and runner.cli run use. ``signal_exit_fill`` stays unset so the
         # builder declares the engine's default — the legacy close fill on the

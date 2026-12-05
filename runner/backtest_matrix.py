@@ -43,7 +43,7 @@ from runner.backtest_grid import (
 )
 from runner.engines.base import resolve_legacy_max_position_kwarg
 from runner.job import ManifestMismatchError
-from runner.job_grid import cell_job_spec, cell_stats, run_cell_job
+from runner.job_grid import ROUTING_MARKERS, cell_job_spec, cell_stats, run_cell_job
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import assert_slippage_supported
 from shared.constants import DATA_DIR
@@ -447,9 +447,10 @@ def write_matrix_csv(output_dir: Path, rows: list[dict[str, Any]]) -> Path:
         "grid_identity",
         "output",
         "error",
-        "pin_fallback",
-        "spec_inexpressible",
-        "subprocess_unpinned",
+        # Routing-provenance markers — the shared list, so a marker added
+        # to ``ROUTING_MARKERS`` lands here (and in ``_init_cell_result``)
+        # instead of being dropped silently.
+        *ROUTING_MARKERS,
     ]
     with path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
