@@ -505,10 +505,15 @@ def _order_class_text(order: Any) -> str:
 #: Statuses that mean the order can no longer work or reserve quantity. Anything
 #: else - ``new``, ``accepted``, ``partially_filled``, ``held``, ``pending_*`` -
 #: still counts as live for protection purposes (a ``pending_cancel`` order can
-#: still fill in a cancel/fill race). The set is also the sweeps' resting-leg
-#: boundary - ``_parents_with_resting_legs`` and ``_list_resting_legs`` keep
-#: every leg whose status is *not* here - so adding a status here narrows what
-#: a flatten verifies clear and what the orphan sweep cancels, and
+#: still fill in a cancel/fill race). A denylist rather than an allowlist, so
+#: a status nobody has seen yet rests: paper lists an accepted cancel's leg as
+#: ``new`` until the cancel settles (#322) - one the allowlist this replaced
+#: did not name - and the cost of the conservative reading is a sweep that
+#: waits out a window, not a position closed over a leg that can still fill.
+#: The set is also the sweeps' resting-leg boundary -
+#: ``_parents_with_resting_legs`` and ``_list_resting_legs`` keep every leg
+#: whose status is *not* here - so adding a status here narrows what a flatten
+#: verifies clear and what the orphan sweep cancels, and
 #: ``tests/test_alpaca_adapter.py`` pins it status by status.
 _TERMINAL_ORDER_STATUSES = frozenset(
     {"filled", "canceled", "expired", "rejected", "done_for_day", "replaced"}

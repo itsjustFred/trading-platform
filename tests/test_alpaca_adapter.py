@@ -1375,17 +1375,26 @@ class _LateSettlingBracketClient(_BracketPositionClient):
     ``settle_after_reads`` counts the ``get_orders`` calls made after the
     first cancel - each verify re-read lists the book more than once (the
     open listing and the held-leg lookup), so the count is broker reads, not
-    polls. The cancelled orders read ``new`` until the count passes it,
-    then ``canceled``; ``None`` never settles.
+    polls. The cancelled orders read ``unsettled_status`` until the count
+    passes it, then ``canceled``; ``None`` never settles.
+
+    ``unsettled_status`` is settable so a flatten can be driven against any
+    status the sweeps count as resting, not only the one paper happened to
+    show - the boundary is the predicate, not the spelling.
     """
 
     def __init__(
-        self, *args: Any, settle_after_reads: int | None = 4, **kwargs: Any
+        self,
+        *args: Any,
+        settle_after_reads: int | None = 4,
+        unsettled_status: str = "new",
+        **kwargs: Any,
     ) -> None:
         super().__init__(*args, cancel_settles=False, **kwargs)
         self._settle_after_reads = settle_after_reads
         self._post_cancel_reads = 0
         self._cancel_seen = False
+        self._unsettled_status = unsettled_status
         self._unsettled_cancel_ids: set[str] = set()
 
     def cancel_order_by_id(self, order_id: str) -> None:
@@ -1393,7 +1402,7 @@ class _LateSettlingBracketClient(_BracketPositionClient):
         super().cancel_order_by_id(order_id)
         order = self.history.get(order_id)
         if order is not None and _status_text(order) == "pending_cancel":
-            order.status = "new"
+            order.status = self._unsettled_status
             self._unsettled_cancel_ids.add(order_id)
 
     def get_orders(self, filter=None):  # noqa: A002 - mirrors alpaca-py
@@ -1405,7 +1414,7 @@ class _LateSettlingBracketClient(_BracketPositionClient):
             for resting_order in (*self.orders, *self.parent.legs):
                 if (
                     getattr(resting_order, "id", None) in self._unsettled_cancel_ids
-                    and _status_text(resting_order) == "new"
+                    and _status_text(resting_order) == self._unsettled_status
                 ):
                     resting_order.status = "canceled"
         if self._cancel_seen:
@@ -1484,18 +1493,27 @@ def test_flatten_succeeds_when_the_cancel_settles_inside_the_verify_window(
     assert client.submitted == []
 
 
+@pytest.mark.parametrize(
+    "unsettled_status", ["new", "held", "pending_cancel", "accepted", "suspended"]
+)
 def test_flatten_abandons_when_the_cancel_stays_listed_past_the_verify_window(
-    monkeypatch,
+    monkeypatch, unsettled_status: str
 ) -> None:
     """The window is bounded: a cancel that never settles still refuses.
 
     Same fail-closed outcome as before the fix - ``orders-still-working``,
     no close attempted, and the still-working leg keeps protecting the
-    position so no second stop is placed.
+    position so no second stop is placed - whatever status the unsettled
+    cancel reads back as. The sweep boundary is the non-terminal predicate,
+    not a spelling, so the whole flatten has to hold for every one of them:
+    a case that only passed for ``held`` or ``new`` would be a test of the
+    old allowlist.
     """
     monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
     client = _LateSettlingBracketClient(
-        positions=[_FakePosition("AAPL", 10.0)], settle_after_reads=None
+        positions=[_FakePosition("AAPL", 10.0)],
+        settle_after_reads=None,
+        unsettled_status=unsettled_status,
     )
 
     outcome = asyncio.run(_adapter(client).close_all_positions())
