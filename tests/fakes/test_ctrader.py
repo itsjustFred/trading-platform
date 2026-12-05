@@ -163,6 +163,29 @@ def test_the_fill_lands_on_advance_and_opens_a_position_and_a_deal() -> None:
     assert not deal.HasField("closePositionDetail"), "an entry deal has no close detail"
 
 
+def test_a_filled_entry_order_carries_its_position_id() -> None:
+    """``OrderListByPositionId`` finds the position's opener through the
+    order's ``positionId``: the broker stamps it at fill time, so the fake
+    must too - an entry left at 0 is invisible to that listing."""
+    m, _mm = _types()
+    broker = _broker()
+    accepted = broker.handle(_new_order(m))
+    order_id = int(accepted.order.orderId)
+    assert int(accepted.order.positionId) == 0, "not bound before the fill"
+
+    events = broker.advance(1.0)
+    position_id = int(events[0].position.positionId)
+
+    order = broker.orders[order_id].proto
+    assert int(order.positionId) == position_id
+    listed = broker.handle(
+        m.ProtoOAOrderListByPositionIdReq(
+            ctidTraderAccountId=ACCOUNT, positionId=position_id
+        )
+    )
+    assert [int(row.orderId) for row in listed.order] == [order_id]
+
+
 def test_a_non_finite_order_price_is_recorded_as_absent() -> None:
     # NaN is truthy, so ``_float(x) or None`` would record NaN as a real price;
     # the fake must treat a non-finite wire value like a missing one.
