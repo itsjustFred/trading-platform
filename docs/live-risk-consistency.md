@@ -98,6 +98,17 @@ against the account cap alone. Unreadable attribution refuses the entry
 `PositionLimitError` naming the scope (`account`/`deployment`), the count and
 the limit; the submission records it as `<scope>_position_cap`.
 
+Working pending entries count against both caps (#562): a resting
+stop/limit entry is committed-but-unfilled exposure no position row shows,
+matching the backtest engine, which counts pendings against its position
+cap. The account's unfilled entry refs intersected with the broker's
+working orders are added to the `max_positions` count and each is charged
+`max_risk_per_trade` in the `max_total_exposure` estimate; this
+deployment's own working pendings are added to the attributed
+`max_deployment_positions` count. An unreadable ledger or working-order
+read refuses the entry (`UnreadableWorkingOrdersError`), fail closed like
+the unreadable-quantity case.
+
 Risk policy comes exclusively from deployment/runtime config (`RiskConfig`), state
 (`current_positions`, `current_exposure`) from the portfolio/broker source of truth. The
 former `qty`/`explicit_qty` bypass around the whole risk engine is removed;

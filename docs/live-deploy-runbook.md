@@ -1170,6 +1170,22 @@ What counts as "this deployment's" depends on the book:
   own order-placement section has its own, longer, 120 s wait bound
   (`live_runner/account_order_lock.py::ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`).
 
+Working pending entries count against BOTH caps (#562): a resting
+stop/limit entry is committed-but-unfilled exposure no position row shows,
+so before this rule every deployment on an account could stack pendings
+past `max_positions` and `max_total_exposure` while the backtest engine
+counted them. The ledger's unfilled entry refs
+(`shared/database.py::list_live_deployment_unfilled_entry_order_refs`) over
+every deployment on the account, intersected with the broker's
+`working_order_ids()`, are added to the account count — each also charged
+`max_risk_per_trade` in the risk-at-stake estimate — and this deployment's
+own working pendings are added to `deployment_count` on the attributed
+path (a sibling's pendings stay out of it, exactly like foreign positions).
+An unreadable ledger or working-order read refuses the entry with
+`UnreadableWorkingOrdersError` and an ERROR alert
+(`alert=working_pending_entries_unreadable`), the same fail-closed rule as
+the unreadable-quantity case above.
+
 Both caps are validated when the deployment is written
 (`risk/live.py::deployment_position_limits`), so a malformed value is
 refused at creation rather than at the first entry.
