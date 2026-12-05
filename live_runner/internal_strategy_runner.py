@@ -635,7 +635,7 @@ class _StrategyBundle:
 
 
 @contextlib.asynccontextmanager
-async def _always_admit_if_ungated(
+async def _mutation_gate_or_admit(
     gate: BrokerMutationGate | None,
 ) -> AsyncIterator[bool]:
     """The runner's mutation gate, or an always-admitting stand-in without one.
@@ -919,7 +919,7 @@ class InternalStrategyRunner:
         if not refs:
             return
         try:
-            async with _always_admit_if_ungated(self._mutation_gate) as may_mutate:
+            async with _mutation_gate_or_admit(self._mutation_gate) as may_mutate:
                 if not may_mutate:
                     return
                 async with account_order_placement(str(deployment.account_id)):

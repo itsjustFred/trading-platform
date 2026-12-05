@@ -866,21 +866,25 @@ def join_default_executor(timeout: float) -> None:
         raise failure[0]
 
 
-SERVICE_SYNC_INTERVAL_SECONDS = 60
-
 #: Bound on one broker-order-conflict halt enforcement pass. The call is a
-#: couple of SQL statements; a hang means the database is wedged, and an
-#: unbounded ``asyncio.to_thread`` would pin a default-executor worker until
-#: ``join_default_executor``'s budget at shutdown - fail-closed but late. The
-#: abandoned thread still finishes the call it is inside (``to_thread``
-#: cannot kill it) and is accounted by that same join.
+#: couple of SQL statements against the local SQLite; even a locked database
+#: resolves in seconds, so 30 s is orders of magnitude of headroom while
+#: still bounding the abandoned ``asyncio.to_thread`` worker - an unbounded
+#: wait would pin a default-executor worker until ``join_default_executor``'s
+#: budget at shutdown (fail-closed but late). The abandoned thread still
+#: finishes the call it is inside (``to_thread`` cannot kill it) and is
+#: accounted by that same join.
 CONFLICT_ENFORCE_TIMEOUT_SECONDS = 30.0
 
 #: Consecutive enforcement failures that each get the ERROR alert before the
-#: loop escalates once and then backs off. A persistent outage (disk full,
-#: corruption) must not page identically every tick forever; the count resets
-#: on the first success, so a NEW outage alerts from its first tick again.
+#: loop escalates once and then backs off. Three ticks is ~3 minutes of
+#: failures: long enough to ride out a transient lock or checkpoint, short
+#: enough to escalate a real outage (disk full, corruption) while the
+#: per-tick ERRORs are still fresh. The count resets on the first success,
+#: so a NEW outage alerts from its first tick again.
 CONFLICT_ENFORCE_ALERT_THRESHOLD = 3
+
+SERVICE_SYNC_INTERVAL_SECONDS = 60
 
 
 def _report_conflict_enforce_failure(
@@ -890,9 +894,10 @@ def _report_conflict_enforce_failure(
 
     The first ``CONFLICT_ENFORCE_ALERT_THRESHOLD`` consecutive failures each
     log the ERROR an operator must see; the next one escalates once at
-    CRITICAL; failures beyond that stay at DEBUG - still in the journal, but
-    not re-paging every 60 s tick for one unchanged outage. Any success
-    resets the count (the caller owns it), so the next outage starts over.
+    CRITICAL; failures beyond that stay at INFO - still in the journal at
+    the usual production level, but without re-paging every 60 s tick for
+    one unchanged outage. Any success resets the count (the caller owns it),
+    so the next outage starts over.
     """
     if consecutive_failures <= CONFLICT_ENFORCE_ALERT_THRESHOLD:
         logger.error(
@@ -921,7 +926,7 @@ def _report_conflict_enforce_failure(
             },
         )
     else:
-        logger.debug(
+        logger.info(
             "Broker order id conflict halt enforcement still failing "
             "(%d consecutive); per-tick alert backed off",
             consecutive_failures,
@@ -951,12 +956,12 @@ async def _run_conflict_halt_enforcement() -> (
         )
     except asyncio.CancelledError:
         raise
+    except TimeoutError:
+        # ``asyncio.wait_for`` raises the builtin ``TimeoutError`` (3.11+;
+        # ``asyncio.TimeoutError`` is an alias) when the bound expires.
+        return None, f"timed out after {CONFLICT_ENFORCE_TIMEOUT_SECONDS}s"
     except Exception as exc:  # except-kind: loop-survival
-        return None, (
-            f"timed out after {CONFLICT_ENFORCE_TIMEOUT_SECONDS}s"
-            if isinstance(exc, TimeoutError)
-            else str(exc)
-        )
+        return None, str(exc)
     return halted, None
 
 
