@@ -1799,6 +1799,35 @@ def test_the_orphan_sweep_waits_out_a_slow_cancel_before_reporting_it(
     assert outcome.failed == ()
 
 
+def test_a_status_less_orphan_leg_rests_and_is_named_in_failed() -> None:
+    """A leg whose status cannot be read still rests, and the sweep names it.
+
+    ``_order_status`` reads an absent/unreadable status as ``""``; the sweeps'
+    gone set is a denylist, so that leg is not silently dropped. If the broker
+    then refuses the cancel, the orphan sweep must report the leg id in
+    ``failed`` rather than treating the unreadable status as gone.
+    """
+    client = _BracketPositionClient(
+        positions=[], take_profit_filled=True, oco_siblings=False
+    )
+    client.parent.legs[1].status = None
+    real_cancel = client.cancel_order_by_id
+
+    def _refuse_the_status_less_cancel(order_id: str) -> None:
+        if order_id == "sl-leg":
+            client.cancelled.append(order_id)
+            raise RuntimeError("422: order status is unreadable")
+        real_cancel(order_id)
+
+    client.cancel_order_by_id = _refuse_the_status_less_cancel  # type: ignore[method-assign]
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert outcome.complete is False
+    assert client.cancelled == ["sl-leg"]
+    assert any("sl-leg" in item for item in outcome.failed)
+
+
 def test_a_refused_cancel_is_not_excused_for_an_order_that_filled() -> None:
     """The excusal is for an order that left *without* executing.
 
