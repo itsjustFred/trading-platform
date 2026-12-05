@@ -400,3 +400,38 @@ def test_resolve_order_cumulative_volume() -> None:
     assert scan.resolve_order_cumulative_volume(_deal(executedVolume=0.0)) == 0.0
     assert scan.resolve_order_cumulative_volume(_deal(executedVolume=-2.0)) == 0.0
     assert scan.resolve_order_cumulative_volume(_deal(executedVolume=math.nan)) == 0.0
+
+
+# ─── single entry point (#539 pre-mortem) ────────────────────────────────────
+
+
+def test_adapter_entry_points_resolve_identically_to_the_module_functions() -> None:
+    """The adapter's ``_resolve_*`` staticmethods delegate here; pin that the
+    stream path (``self._resolve_*``) and the scan path (module functions)
+    can never drift into two rules for the same payload."""
+    from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+    payloads: list[tuple[Any | None, Any | None]] = [
+        (None, None),
+        (_deal(executionPrice=1.5), _deal(filledVolume=10.0, executionTimestamp=100.0)),
+        (_deal(executionPrice=0.0), _deal(filledVolume=0.0, volume=5.0)),
+        (_deal(executionPrice=-1.0, executedVolume=3.0, utcLastUpdateTimestamp=200.0), None),
+        (_deal(executionPrice=math.nan), _deal(executionTimestamp=math.nan)),
+        (None, _deal(filledVolume=math.nan, executionTimestamp=0.0)),
+    ]
+    for order, deal in payloads:
+        assert CTraderLiveAdapter._resolve_execution_price(
+            order=order, deal=deal
+        ) == scan.resolve_execution_price(order=order, deal=deal)
+        assert CTraderLiveAdapter._execution_price_presence(
+            order=order, deal=deal
+        ) == scan.execution_price_presence(order=order, deal=deal)
+        assert CTraderLiveAdapter._resolve_filled_volume(
+            order=order, deal=deal
+        ) == scan.resolve_filled_volume(order=order, deal=deal)
+        assert CTraderLiveAdapter._resolve_execution_timestamp_ms(
+            order=order, deal=deal
+        ) == scan.resolve_execution_timestamp_ms(order=order, deal=deal)
+        assert CTraderLiveAdapter._resolve_order_cumulative_volume(
+            order
+        ) == scan.resolve_order_cumulative_volume(order)

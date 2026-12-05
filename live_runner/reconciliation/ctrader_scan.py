@@ -446,6 +446,11 @@ def broker_close_deal_retry_ranges(
     transient flag retry uses; one without falls back to the scan window
     that returned it (a superset, at most one extra deal-list request),
     and finally to the whole scanned band rather than being lost.
+
+    ``deal_scan_ranges`` is keyed by ``id(deal)``, so every deal in
+    ``deal_subset`` must still be alive when this runs - the reconcile
+    pass's ``deals`` list guarantees that; a caller that does not would
+    silently widen every fallback to the full ``[floor_ms, now_ms]`` band.
     """
     ranges: list[list[int]] = []
     for deal in deal_subset:
