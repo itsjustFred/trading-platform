@@ -798,8 +798,12 @@ def test_an_engine_that_claims_rules_but_forgets_one_is_refused():
         end_date="2024-01-02",
         rules={"loss_breaker": {}},
     )
+    # The adapter is built outside the assertion block: only the config
+    # build may raise here, so a failure constructing the stub cannot pass
+    # as the gate.
+    engine = _HalfDeclaredAdapter()
     with pytest.raises(ValueError, match="does not implement backtest rule"):
-        build_backtest_config(request, engine=_HalfDeclaredAdapter())
+        build_backtest_config(request, engine=engine)
 
 
 # ─── Hardening: equity recovery, flatten's cancelled orders, aggregation ────
@@ -1298,5 +1302,8 @@ def test_adapter_refuses_a_ruled_run_that_publishes_only_some_counters(
         rules={"loss_breaker": {"daily_loss_fraction": 0.20}},
         data_dir=str(tmp_path),
     )
+    # Built outside the assertion block: only the run itself may raise here,
+    # so a failure in the adapter's construction cannot pass as the guard.
+    adapter = native_adapter.NativeAdapter()
     with pytest.raises(RuntimeError, match="loss_breaker"):
-        native_adapter.NativeAdapter().run(config, str(strategy_path))
+        adapter.run(config, str(strategy_path))
