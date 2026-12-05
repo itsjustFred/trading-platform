@@ -29,7 +29,6 @@ from sqlmodel import (
     select,
 )
 
-import live_runner.accounts_store as accounts_store
 from live_runner.deployments_store import (
     ENTRIES_HALT_ACTOR,
     ENTRIES_HALT_SETTINGS_KEY,
@@ -395,6 +394,10 @@ def _kill_switch_scope_is_unknown_account(scope: str) -> bool:
     read the reason trading kept running - the opposite of what a kill switch is
     for.
     """
+    # Lazy: accounts_store reaches back into this module for the scope rules,
+    # so the import stays function-local like its counterpart there.
+    import live_runner.accounts_store as accounts_store
+
     try:
         known = {str(account.id) for account in accounts_store.list_live_accounts()}
     except Exception as exc:
