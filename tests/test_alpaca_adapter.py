@@ -1619,8 +1619,9 @@ def test_the_verify_window_itself_covers_papers_settle_lag() -> None:
     0.001, so "tuning" either constant down would bring the #569 regression
     back with green CI. This one keeps the production constants and records
     the sleeps a never-settling book actually waits through: the window must
-    stay >= ~2.5x the ~1.0 s paper lag, read exactly
-    ``_CANCEL_VERIFY_ATTEMPTS`` times, and never sleep after the last read.
+    cover the ~3.0 s close-fill lag (#591), which is longer than the ~1.0 s
+    cancel-settle lag (#569), read exactly ``_CANCEL_VERIFY_ATTEMPTS`` times,
+    and never sleep after the last read.
 
     The recorder is passed in rather than monkeypatched over
     ``asyncio.sleep``: a process-wide patch would also silence the waits of
@@ -1651,8 +1652,8 @@ def test_the_verify_window_itself_covers_papers_settle_lag() -> None:
     # One interval between reads and none after the last: the total wait is
     # (attempts - 1) x interval, and it has to cover the *longer* of the two
     # lags this window serves - ~1.0 s for an accepted cancel (#569) and ~3 s
-    # for an accepted close's fill (#591). 2.5 s is a floor that only the
-    # first of those needs, so the test holds the second.
+    # for an accepted close's fill (#591). 3.0 s is the floor the second lag
+    # needs, so the test holds it.
     assert sleeps == [alpaca_module._CANCEL_VERIFY_INTERVAL_SECONDS] * (reads - 1)
     assert sum(sleeps) >= 3.0
 
