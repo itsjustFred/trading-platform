@@ -99,8 +99,9 @@ class EntryGate:
     Which step owns which member matters for that rule: only
     ``_step_broker_exposure`` sets ``_open_positions_count``,
     ``_deployment_positions_count`` and ``_deployment_positions_basis`` (the
-    two position counts and how the deployment one was measured),
-    ``__init__`` sets none of them, and ``_step_sizing`` is the only reader -
+    two position counts and how the deployment one was measured) -
+    ``__init__`` initialises all three to ``None`` so a reader never sees an
+    unset attribute, and ``_step_sizing`` is the only reader -
     so a step or a post-broker re-check that wants the position counts has to
     be a step after ``_step_broker_exposure``, never a fresh instance's helper.
     """
@@ -149,6 +150,9 @@ class EntryGate:
         self.account_balance = account_balance
         self.pip_value = pip_value
         self._metadata: dict[str, Any] = dict(signal.metadata or {})
+        self._open_positions_count: int | None = None
+        self._deployment_positions_count: int | None = None
+        self._deployment_positions_basis: str | None = None
 
     # ── check(): the pre_broker phase ────────────────────────────────────────
     #

@@ -1030,8 +1030,9 @@ What counts as "this deployment's" depends on the book:
   refuse the account's exits too. A caller that supplies the account count
   without the per-deployment one is refused outright rather than having the
   cap skipped or the account count substituted for it. The 30 s bound is
-  `live_runner/pre_submit_caps.py::PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS`, the
-  same constant the pre-submit caps and the leverage read use; the account's
+  `live_runner/daemon.py::ATTRIBUTION_FETCH_TIMEOUT_SECONDS` (today the same
+  value as `live_runner/pre_submit_caps.py::PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS`,
+  which the pre-submit caps and the leverage read also use); the account's
   own order-placement section has its own, longer, 120 s wait bound
   (`live_runner/account_order_lock.py::ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`).
 
