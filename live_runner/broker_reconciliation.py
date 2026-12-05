@@ -2301,24 +2301,26 @@ class BrokerReconciliationManager:
             findings = await self._resolve_terminal_missing_orders(
                 account_id, adapter, findings, summary, pending
             )
-        # ``_confirmed_position_drift(findings, position_findings)`` feeding
-        # the SAME ``net_drift`` value the streak, ``should_halt`` and the
-        # release all read - never an edit of one predicate only, or halt and
-        # release stop moving together.
         # ``net_drift`` is the ONE drift-derived value the whole halt state
-        # machine reads: the streak counts it, ``should_halt`` carries the
-        # term itself and the release is its negation. Per-position findings
-        # never enter it; whoever folds them in (the advertised policy change)
-        # must first filter the budget and unreadable classes out, or a
-        # healthy legacy book past the resolver cap halts entries. That placement is
-        # deliberate in both directions. Editing ONLY the halt predicate (or
-        # only the release) could flap halt/resume every pass and then refuse
-        # entries with a release that never comes, so a change of the drift
-        # source edits this line and moves halt and release together; and the
-        # term in ``should_halt`` keeps a threshold of 0 from halting a clean
-        # book with a release branch that can never be reached. Position
-        # findings are report-only on purpose (#422 step 5): they never enter
-        # ``net_drift``.
+        # machine reads: the streak counts it, ``should_halt`` carries the term
+        # itself and the release is its negation, and the net / symbol findings
+        # are its ONLY input - never an edit of one predicate only, or halt and
+        # release stop moving together.
+        #
+        # ``_confirmed_position_drift`` is the FILTERED predicate the
+        # advertised policy change swaps in at this line: it exists and is
+        # tested, but NOTHING reads it yet. Per-position findings are
+        # report-only on purpose (#422 step 5) and never enter ``net_drift``
+        # here; whoever folds them in must use that helper - never an inline
+        # ``or`` - because it drops the budget and unreadable classes, or a
+        # healthy legacy book past the resolver cap halts entries.
+        #
+        # That placement is deliberate in both directions. Editing ONLY the
+        # halt predicate (or only the release) could flap halt/resume every
+        # pass and then refuse entries with a release that never comes, so a
+        # change of the drift source edits this line and moves halt and release
+        # together; and the term in ``should_halt`` keeps a threshold of 0 from
+        # halting a clean book with a release branch that can never be reached.
         net_drift = _net_drift(findings)
         streak = self._streaks.get(account_id, 0) + 1 if net_drift else 0
         self._streaks[account_id] = streak
