@@ -3467,6 +3467,37 @@ def test_lot_side_sign(action, expected) -> None:
     assert _lot_side_sign(None, action) is None
 
 
+def test_resolver_budget_cause_names_the_bound_that_tripped() -> None:
+    """The three resolver bounds have different lifetimes and an operator must
+    be able to tell them apart from a budget-exhausted finding: a read of this
+    pass's own phase still running (a wedged read keeps tripping it until the
+    read lands), the phase deadline, and the lookup cap. Which one trips first
+    is decided here, in one place, so the caller cannot order them differently
+    from the check that reports them."""
+    from live_runner.broker_reconciliation import _resolver_budget_cause
+
+    # A wedged read of this pass owns the answer, whatever the clock says.
+    assert (
+        _resolver_budget_cause(seconds_left=59.0, reads_pending=True)
+        == "read_in_flight"
+    )
+    # The deadline outranks the cap: an empty budget reports the deadline even
+    # when no lookup was spent.
+    assert (
+        _resolver_budget_cause(seconds_left=0.0, reads_pending=False)
+        == "phase_deadline"
+    )
+    assert (
+        _resolver_budget_cause(seconds_left=-1.0, reads_pending=False)
+        == "phase_deadline"
+    )
+    # Neither dynamic bound tripped, so the cap did.
+    assert (
+        _resolver_budget_cause(seconds_left=59.0, reads_pending=False)
+        == "lookup_cap"
+    )
+
+
 def test_known_non_hedged_account_types_match_the_adapter_contract() -> None:
     """The reconciler's account-type sets are pinned to the adapter's own map:
     a broker variant mapped outside this set would silently stop the
