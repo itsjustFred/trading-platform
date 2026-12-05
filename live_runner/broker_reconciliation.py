@@ -1633,31 +1633,45 @@ class BrokerReconciliationManager:
             # the NEXT pass refuses to re-issue it while that task is alive:
             # without the guard each pass would pile another thread onto the
             # shared executor until the net path's own unbounded read queues.
-            lots_read: Awaitable[Any]
-            attributions_read: Awaitable[Any]
-            if ledger_reads is None:
-                lots_read = asyncio.to_thread(
-                    list_live_account_open_position_lots, account_id
+            # Each read is STARTED only when its turn comes. ``asyncio.to_thread``
+            # builds a coroutine object, and one that is never awaited is not
+            # simply dropped: a garbage collection reports it as "coroutine
+            # 'to_thread' was never awaited". Creating both up front therefore
+            # leaks one whenever the FIRST read fails or times out, so the
+            # second is built lazily - the prefetched tasks are already started
+            # (see ``reconcile_account``), so for them the factory has nothing
+            # to build.
+            def lots_read() -> Awaitable[Any]:
+                return (
+                    ledger_reads[0]
+                    if ledger_reads is not None
+                    else asyncio.to_thread(
+                        list_live_account_open_position_lots, account_id
+                    )
                 )
-                attributions_read = asyncio.to_thread(
-                    list_live_broker_position_attributions, account_id
+
+            def attributions_read() -> Awaitable[Any]:
+                # Issued right after the broker snapshot: the ledger state this
+                # pass compares against is from the same moment as the
+                # snapshot, so a fill or close landing during compare /
+                # terminal-order / halt work cannot read as phantom drift.
+                # The task is already tracked in ``pending``; awaiting it keeps
+                # the same bound.
+                return (
+                    ledger_reads[1]
+                    if ledger_reads is not None
+                    else asyncio.to_thread(
+                        list_live_broker_position_attributions, account_id
+                    )
                 )
-            else:
-                # Issued right after the broker snapshot (see
-                # ``reconcile_account``): the ledger state this pass compares
-                # against is from the same moment as the snapshot, so a fill
-                # or close landing during compare / terminal-order / halt work
-                # cannot read as phantom drift. The tasks are already tracked
-                # in ``pending``; awaiting them keeps the same bound.
-                lots_read = ledger_reads[0]
-                attributions_read = ledger_reads[1]
+
             lots = await _shielded_read(
-                lots_read,
+                lots_read(),
                 remaining_phase_seconds(POSITION_DB_READ_TIMEOUT_SECONDS),
                 pending,
             )
             attributions = await _shielded_read(
-                attributions_read,
+                attributions_read(),
                 remaining_phase_seconds(POSITION_DB_READ_TIMEOUT_SECONDS),
                 pending,
             )

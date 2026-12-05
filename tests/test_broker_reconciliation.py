@@ -2531,12 +2531,13 @@ def test_changed_sets_inside_the_page_window_log_info(
 
 
 def test_the_page_gate_map_stays_bounded_and_digest_keyed(
-    isolated_db, tmp_path, monkeypatch
+    isolated_db, tmp_path, caplog, monkeypatch
 ) -> None:
     """Every distinct finding set that ever paged must not accumulate: the
     gate keeps only the 16-char digest of pages still inside the window, so a
     long-running daemon's map cannot grow one multi-KB signature per drift."""
     import live_runner.broker_reconciliation as broker_reconciliation_module
+    from shared import alerts as shared_alerts
 
     database, _engine, _data_dir = isolated_db
     _seed_db(database)
@@ -2568,6 +2569,24 @@ def test_the_page_gate_map_stays_bounded_and_digest_keyed(
     digest = next(iter(paged))
     assert len(digest) == 16
     int(digest, 16)  # hex
+    # The served page carries the SAME 16-char digest as its dedup scope key,
+    # never the multi-KB signature it was computed from: the sink folds that
+    # scope key into the alert's dedup key, so a whole JSON blob here would be
+    # both a log-line size regression and a second divergence from the map.
+    pages = [
+        record
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert")
+        == "broker_reconciliation_position_mismatch"
+    ]
+    assert pages
+    for page in pages:
+        scoped = page.data[shared_alerts.FINDINGS_DIGEST_KEY]
+        assert len(scoped) == 16
+        int(scoped, 16)  # hex
+    # ... and the one that is still in the map is the set that paged last.
+    scoped = pages[-1].data[shared_alerts.FINDINGS_DIGEST_KEY]
+    assert scoped == digest
 
 
 def test_a_budget_skipped_lot_names_its_orphan_candidate(
@@ -3777,6 +3796,13 @@ def test_confirmed_position_drift_filters_the_degraded_classes() -> None:
         account_id="a",
         reason="read_in_flight",
     )
+    # A resolver ``None`` on a symbol that still shows open positions (the
+    # fallback population - a legacy lot is the oldest on the book).
+    resolver_refusal = _finding(
+        "position_attribution_unreadable",
+        account_id="a",
+        reason="resolver_no_match",
+    )
     ambiguous = _finding("position_attribution_ambiguous", account_id="a")
 
     # Net drift alone still counts.
@@ -3786,6 +3812,7 @@ def test_confirmed_position_drift_filters_the_degraded_classes() -> None:
     assert _net_drift([]) is False
     assert _confirmed_position_drift([], [budget]) is False
     assert _confirmed_position_drift([], [in_flight]) is False
+    assert _confirmed_position_drift([], [resolver_refusal]) is False
     assert _confirmed_position_drift([], [ambiguous]) is False
     # A confirmed drift class does, and a mixed set confirms.
     assert _confirmed_position_drift([], [drift]) is True
@@ -4046,6 +4073,172 @@ def test_a_wedged_ledger_read_fails_closed_instead_of_hanging(
         "position_attribution_unreadable"
     ]
     assert "ledger read failed" in report.position_findings[0].detail["error"]
+
+
+def test_a_timed_out_prefetched_read_blocks_the_next_pass(
+    isolated_db, tmp_path, monkeypatch
+) -> None:
+    """The ledger reads are issued AFTER the broker snapshot, so a read that
+    outlives its timeout is still THIS pass's own task - tracked in the
+    report-only phase's in-flight set, which is what the next pass reads before
+    it issues anything. Untracked, a timed-out read would let every pass pile
+    another thread onto the shared executor behind a worker thread nothing can
+    reclaim: the book is read as unverified instead (fail closed), and it is
+    re-verified only once the straggler has finished."""
+    from live_runner import broker_reconciliation as broker_reconciliation_module
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+
+    def wedged(account_id: str):
+        import threading
+
+        threading.Event().wait(2)
+        return []
+
+    monkeypatch.setattr(
+        broker_reconciliation_module,
+        "list_live_account_open_position_lots",
+        wedged,
+    )
+    monkeypatch.setattr(
+        broker_reconciliation_module, "POSITION_DB_READ_TIMEOUT_SECONDS", 0.05
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    async def two_passes() -> list:
+        first = await manager.reconcile_once([deployment], {ACCOUNT_ID: adapter})
+        second = await manager.reconcile_once([deployment], {ACCOUNT_ID: adapter})
+        return [
+            report.position_findings
+            for report in (first[ACCOUNT_ID], second[ACCOUNT_ID])
+        ]
+
+    first_findings, second_findings = asyncio.run(two_passes())
+
+    # The first pass's read timed out and failed closed.
+    assert [f.kind for f in first_findings] == ["position_attribution_unreadable"]
+    assert "ledger read failed" in first_findings[0].detail["error"]
+    # The straggler is still alive, so the SECOND pass refuses to stack another
+    # read on the same executor pool and says the book is unverified instead.
+    assert [f.kind for f in second_findings] == ["position_attribution_unreadable"]
+    assert second_findings[0].detail["reason"] == "read_in_flight"
+
+
+def test_a_failed_first_ledger_read_leaves_no_unawaited_coroutine(
+    isolated_db, tmp_path, monkeypatch
+) -> None:
+    """``asyncio.to_thread`` builds a coroutine object, and one nobody awaits
+    is not simply dropped: a garbage collection reports it as "coroutine
+    'to_thread' was never awaited" - a read object the pass created and lost.
+    One pass reads TWO ledger reads, so the second must be built only once the
+    first has answered, or a failed or timed-out first read leaks one."""
+    import gc
+    import warnings
+
+    from live_runner import broker_reconciliation
+    from live_runner.broker_reconciliation import BrokerStateSnapshot
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
+    )
+    manager = _manager(tmp_path, [])
+
+    def boom(account_id: str):
+        raise RuntimeError("database is down")
+
+    # The module imported the helper directly, so its own binding is what the
+    # pass reads.
+    monkeypatch.setattr(
+        broker_reconciliation, "list_live_account_open_position_lots", boom
+    )
+
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)], orders=[], stops_supported=False
+    )
+    snapshot = BrokerStateSnapshot(positions=(_position_row(101, 10.0),))
+
+    async def per_position() -> list:
+        findings, _verified = await manager._position_findings(
+            account_id=ACCOUNT_ID,
+            adapter=adapter,
+            snapshot=snapshot,
+            config=BrokerReconciliationConfig(),
+            pending=set(),
+        )
+        return findings
+
+    findings = asyncio.run(per_position())
+    # The read failed closed, which is the loud path this test rides on.
+    assert [f.kind for f in findings] == ["position_attribution_unreadable"]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        gc.collect()
+        gc.collect()
+    assert [
+        str(w.message) for w in caught if "never awaited" in str(w.message)
+    ] == []
+
+
+def test_the_net_mismatch_log_precedes_the_per_position_phase(
+    isolated_db, tmp_path, caplog, monkeypatch
+) -> None:
+    """The net floor's own mismatch alert is emitted BEFORE the per-position
+    phase runs: the phase is report-only and may spend its whole minute on a
+    legacy book, and that latency must not sit in front of the alert that
+    carries the drift the entry halt is built from. The halt and its audit are
+    still earlier than both."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
+    )
+
+    deployment = _deployment()
+    manager = _manager(tmp_path, [])
+
+    phase_started_at: list[float] = []
+    real_phase = BrokerReconciliationManager._position_findings
+
+    async def recording_phase(self, **kwargs):
+        phase_started_at.append(time.time())
+        return await real_phase(self, **kwargs)
+
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 9.0)], orders=[], stops_supported=False
+    )
+    monkeypatch.setattr(
+        BrokerReconciliationManager, "_position_findings", recording_phase
+    )
+
+    with caplog.at_level("WARNING"):
+        report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    net_alerts = [
+        record
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert")
+        == "broker_reconciliation_mismatch"
+    ]
+    # The pass really drifts on the net floor, and the per-position phase
+    # really ran (on a hedged adapter).
+    assert report.mismatches is True
+    assert phase_started_at
+    assert net_alerts
+    # The net floor's alert was EMITTED before the per-position phase started.
+    assert net_alerts[0].created < phase_started_at[0]
 
 
 def test_a_skipped_pass_serves_position_check_verified_false(
