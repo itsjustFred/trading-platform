@@ -320,6 +320,29 @@ def test_stop_distance_rule_is_single_sourced_across_engines(
         assert engine_distance == pytest.approx(2.5)
 
 
+def _engine_with_atr_column():
+    engine = _native_engine()
+    engine._signals_frame = pd.DataFrame({"atr": [2.0]})
+    return engine
+
+
+def test_native_engine_zero_stop_distance_does_not_arm_atr_fallback() -> None:
+    """``stop_distance=0.0`` is "no distance", not "absent": the ATR-column
+    fallback must stay off exactly like the pre-#601 ``is None`` gate —
+    only a missing/NaN cell arms it (pre-mortem on #601)."""
+    engine = _engine_with_atr_column()
+    engine._create_order(_signal_row(stop_distance=0.0, atr=2.0), 0, "LONG")
+    assert getattr(engine.pending_orders[0], "_atr_sizing_distance", None) is None
+
+
+def test_native_engine_absent_stop_distance_arms_atr_fallback() -> None:
+    """A truly absent ``stop_distance`` cell still arms the ``atr*``
+    sizing-distance fallback (vectorbt parity, #484)."""
+    engine = _engine_with_atr_column()
+    engine._create_order(_signal_row(atr=2.0), 0, "LONG")
+    assert getattr(engine.pending_orders[0], "_atr_sizing_distance", None) == pytest.approx(2.0)
+
+
 @pytest.mark.parametrize(
     "bad", ["abc", INF, NINF, 0.0, -1.0, True, np.bool_(True)]
 )

@@ -2116,6 +2116,12 @@ class TradeEngine:
             sizing_only_stop = candidate
             break
         stop_distance = self._entry_signal_distance(row, "stop_distance")
+        # The ATR fallback arms only when the cell is truly absent
+        # (missing/NaN) — a present ``<= 0`` distance suppresses it exactly
+        # like the pre-#601 ``stop_distance is None`` gate did, since the
+        # parser maps non-positive to "no distance" rather than absent
+        # (pre-mortem on #601).
+        stop_distance_absent = self._entry_signal_raw(row, "stop_distance") is None
         take_profit = float(tp_levels[0]["price"]) if tp_levels else None
         # #525: a pending order's creation-time size is only an estimate —
         # the fill re-sizes from the actual fill price — but the estimate
@@ -2132,7 +2138,7 @@ class TradeEngine:
         # ATR``, multiplier 1.0). The distance is sizing-only — it never
         # becomes ``order.stop_loss``, so no protective stop is armed.
         atr_distance = None
-        if size_from_stop is None and stop_distance is None:
+        if size_from_stop is None and stop_distance_absent:
             atr_distance = self._atr_sizing_distance(row)
         sizing_stop_price = size_from_stop
         if sizing_stop_price is None and atr_distance is not None:
