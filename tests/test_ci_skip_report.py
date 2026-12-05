@@ -1219,9 +1219,13 @@ def test_every_must_not_skip_pattern_matches_a_real_module() -> None:
     # Pre-existing prefixes that match no module on this base (family
     # guards for suites not present here). Anything else matching no
     # module is a silently escaped guard and must fail here.
+    # ``test_credential``'s suite was consolidated into
+    # ``test_accounts_env`` by #600 — that successor is already guarded
+    # by its own ``^tests\.test_accounts_env`` pattern.
     known_dead = {
         r"^tests\.test_cross_engine",
         r"^tests\.test_replay_supertrend",
+        r"^tests\.test_credential",
     }
     for pattern in MUST_NOT_SKIP_PATTERNS:
         if pattern.pattern in known_dead:
