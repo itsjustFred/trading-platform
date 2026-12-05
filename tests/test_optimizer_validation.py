@@ -444,6 +444,80 @@ def test_runtime_config_round_trips_a_configured_rule(tmp_path: Path):
     }
 
 
+def test_runtime_config_round_trips_a_legacy_resolved_rules_meta(tmp_path: Path):
+    # An artifact published BEFORE ``rules_config`` existed carries only the
+    # resolved per-symbol grids, provenance keys included. Reading that back
+    # is the legacy fallback, and it must keep each rule model's own fields
+    # or ``build_backtest_config`` raises for every trial — the B2 crash
+    # again, this time on an old base artifact rather than a fresh one.
+    from runner.run_request import EngineRunRequest, build_backtest_config
+
+    result = _base_result(tmp_path)
+    result.meta.data["rules"] = {
+        "broker_volume": {
+            "GOLD1": {
+                "mode": "refuse",
+                "min_volume": 0.01,
+                "volume_step": 0.01,
+                "sources": {
+                    "min_volume": "spec",
+                    "volume_step": "param:min_lot",
+                },
+                "pct_min_volume": 0.001,
+                "pct_volume_step": 0.0001,
+                "unit_ambiguous": True,
+            }
+        },
+        "loss_breaker": {
+            "GOLD1": {
+                "enabled": True,
+                "daily_loss_fraction": 0.05,
+                "max_drawdown_fraction": 0.2,
+                "flatten_on_trip": False,
+            }
+        },
+    }
+
+    runtime = optimizer_module._runtime_config_from_base_result(result)
+
+    assert runtime["rules"] == {
+        "broker_volume": {
+            "mode": "refuse",
+            "min_volume": 0.01,
+            "volume_step": 0.01,
+        },
+        "loss_breaker": {
+            "enabled": True,
+            "daily_loss_fraction": 0.05,
+            "max_drawdown_fraction": 0.2,
+            "flatten_on_trip": False,
+        },
+    }
+    config = build_backtest_config(
+        EngineRunRequest(
+            engine_name="native",
+            strategy_name="s",
+            symbols=("GOLD1",),
+            timeframe="1h",
+            start_date="2024-01-01",
+            end_date="2024-12-31",
+            rules=runtime["rules"],
+        )
+    )
+    assert config.rules is not None
+    assert config.rules.broker_volume is not None
+    assert config.rules.broker_volume.min_volume == pytest.approx(0.01)
+    assert config.rules.loss_breaker is not None
+    assert config.rules.loss_breaker.daily_loss_fraction == pytest.approx(0.05)
+    # ``rules_config`` still wins over the legacy grids when both are present.
+    result.meta.data["rules_config"] = {
+        "broker_volume": {"mode": "round_up", "min_volume": 0.02}
+    }
+    assert optimizer_module._runtime_config_from_base_result(result)["rules"] == {
+        "broker_volume": {"mode": "round_up", "min_volume": 0.02}
+    }
+
+
 def test_runtime_config_round_trips_a_broker_volume_rule(tmp_path: Path):
     # Regression: the resolved ``rules`` meta a ruled run publishes for
     # ``broker_volume`` carries provenance keys (``sources`` …) that

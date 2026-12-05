@@ -1078,6 +1078,24 @@ def test_adapter_publishes_the_configured_rule_set_verbatim(tmp_path):
     }
     # The resolved per-symbol grid is still published alongside it.
     assert "loss_breaker" in result.meta.data["rules"]
+    # An empty ``rules`` section is not a configured rule either: the key
+    # stays absent, so no artifact grows a ``"rules_config": {}`` block.
+    empty = make_backtest_config(
+        strategy_name="one_symbol_entry",
+        symbols=["AAA"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-03",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        max_leverage=10.0,
+        parameters={"fees": "zero", "slippage": "none"},
+        rules={},
+        data_dir=str(tmp_path),
+    )
+    assert "rules_config" not in NativeAdapter().run(
+        empty, str(strategy_path)
+    ).meta.data
 
 
 def test_adapter_refuses_a_ruled_run_whose_engine_did_not_publish_counters(
