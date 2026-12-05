@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import sys
 import tempfile
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,7 @@ from shared.constants import DATA_DIR
 from shared.database import save_result_to_sqlite
 from shared.logging import get_logger
 from shared.models import BacktestResult, StrategyType
+from shared.paths import safe_join
 from shared.strategy_registry import (
     DEFAULT_STRATEGIES_DIR,
     detect_strategy_type,
@@ -79,7 +81,7 @@ def _registry_strategy(
     slug = strategy_slug_for_path(strategy_path, strategies_dir)
     try:
         resolved = _job.resolve_strategy_path(slug, strategies_dir)
-    except Exception:  # JobSpecError and friends -> inexpressible
+    except Exception:  # except-kind: best-effort - unresolvable slug declines spec path
         return None
     try:
         if resolved.resolve() != Path(strategy_path).resolve():
@@ -105,7 +107,7 @@ def _pinned_source(
     """
     try:
         entry = ohlcv_store.find_dataset(data_root, symbol, timeframe)
-    except Exception:  # malformed store -> let the legacy path report it
+    except Exception:  # except-kind: best-effort - malformed store keeps legacy path
         return None
     if entry is None:
         return None
@@ -119,7 +121,7 @@ def _pinned_source(
         if pinned is None or str(pinned.source).strip().lower() != source.lower():
             return None
         sha = _job.manifest_sha256(data_root, source)
-    except Exception:
+    except Exception:  # except-kind: best-effort - unreadable manifest declines spec path
         return None
     return source, sha, entry
 
@@ -128,25 +130,82 @@ def _frame_is_two_sided(entry: Any, start: str, end: str) -> bool:
     """Mirror ``run_job``'s ``fills: bid_ask`` probe on the same window."""
     try:
         frame = ohlcv_store.read_frame(entry, start=start, end=end)
-    except Exception:
+    except Exception:  # except-kind: best-effort - unreadable frame declines spec path
         return False
     return bool(frame.empty) or frame_has_ask_side(frame)
 
 
-def viewer_job_spec(
+@dataclass(frozen=True)
+class ViewerJobSpecRequest:
+    """One ``POST /api/backtests/run`` payload as the spec gate sees it."""
+
+    strategy_path: Path | str
+    engine: str
+    symbols: list[str]
+    timeframe: str
+    start: str
+    end: str
+    capital: float
+    risk_per_trade_pct: float | None
+    max_position_pct: float | None
+    max_leverage: float | None
+    modeling_resolution: str
+    parameters: dict[str, Any]
+
+
+def _single_clean_symbol(symbols: list[str]) -> str | None:
+    clean = [str(s).strip() for s in symbols or [] if str(s).strip()]
+    return clean[0] if len(clean) == 1 else None
+
+
+def _iso_date_range(start: str, end: str) -> tuple[str, str] | None:
+    start_text = str(start or "").strip()
+    end_text = str(end or "").strip()
+    if not start_text or not end_text:
+        return None
+    try:
+        date.fromisoformat(start_text)
+        date.fromisoformat(end_text)
+    except ValueError:
+        return None
+    return start_text, end_text
+
+
+def _spec_payload(
+    request: ViewerJobSpecRequest,
     *,
-    strategy_path: Path | str,
-    engine: str,
-    symbols: list[str],
-    timeframe: str,
-    start: str,
-    end: str,
-    capital: float,
-    risk_per_trade_pct: float | None,
-    max_position_pct: float | None,
-    max_leverage: float | None,
-    modeling_resolution: str,
-    parameters: dict[str, Any],
+    slug: str,
+    symbol: str,
+    start_text: str,
+    end_text: str,
+    source: str,
+    sha: str,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "version": 1,
+        "strategy": slug,
+        "engine": "platform",
+        "params": dict(request.parameters or {}),
+        "symbols": [symbol],
+        "timeframes": [request.timeframe],
+        "range": {"from": start_text, "to": end_text},
+        "data": {"source": source, "manifest_sha": sha},
+        "fills": "bid_ask",
+        "initial_capital": float(request.capital),
+        "modeling_resolution": str(request.modeling_resolution or "open_close"),
+    }
+    if request.risk_per_trade_pct is not None:
+        payload["risk_per_trade_pct"] = request.risk_per_trade_pct
+    if request.max_position_pct is not None:
+        payload["max_position_exposure_pct"] = request.max_position_pct
+    if request.max_leverage is not None:
+        payload["max_leverage"] = request.max_leverage
+    return payload
+
+
+def viewer_job_spec(
+    request: ViewerJobSpecRequest,
+    *,
     data_dir: str | Path = "",
     strategies_dir: str | Path = DEFAULT_STRATEGIES_DIR,
     data_source: str = "",
@@ -160,7 +219,7 @@ def viewer_job_spec(
     """
     # engine: only the platform's native engine maps onto spec engine
     # "platform"; lean/pynecore are frozen and stay on the legacy command.
-    if str(engine or "").strip().casefold() != "native":
+    if str(request.engine or "").strip().casefold() != "native":
         return None
     # data_source: ``runner.cli run`` has no --data-source flag (the viewer's
     # flag is a pre-existing dead end), so a filtered request can never be
@@ -170,59 +229,40 @@ def viewer_job_spec(
     # Single symbol only: a spec expands symbols into SEPARATE single-symbol
     # jobs, each with its own capital — not the shared-capital multi-symbol
     # run the viewer's --symbols list means.
-    clean_symbols = [str(s).strip() for s in symbols or [] if str(s).strip()]
-    if len(clean_symbols) != 1:
-        return None
-    symbol = clean_symbols[0]
+    symbol = _single_clean_symbol(request.symbols)
     # The spec range is mandatory; empty start/end means the legacy path's
     # auto-detection, which the spec cannot express.
-    start_text = str(start or "").strip()
-    end_text = str(end or "").strip()
-    if not start_text or not end_text:
+    dates = _iso_date_range(request.start, request.end)
+    if symbol is None or dates is None:
         return None
-    try:
-        date.fromisoformat(start_text)
-        date.fromisoformat(end_text)
-    except ValueError:
-        return None
+    start_text, end_text = dates
 
-    strategies_root = Path(strategies_dir)
-    registry = _registry_strategy(Path(strategy_path), strategies_root)
+    registry = _registry_strategy(Path(request.strategy_path), Path(strategies_dir))
     if registry is None:
         return None
     slug, _resolved = registry
 
     data_root = Path(data_dir) if str(data_dir or "").strip() else DATA_DIR
-    pinned = _pinned_source(data_root, symbol, timeframe)
+    pinned = _pinned_source(data_root, symbol, request.timeframe)
     if pinned is None:
         return None
     source, sha, entry = pinned
     if not _frame_is_two_sided(entry, start_text, end_text):
         return None
 
-    payload: dict[str, Any] = {
-        "version": 1,
-        "strategy": slug,
-        "engine": "platform",
-        "params": dict(parameters or {}),
-        "symbols": [symbol],
-        "timeframes": [timeframe],
-        "range": {"from": start_text, "to": end_text},
-        "data": {"source": source, "manifest_sha": sha},
-        "fills": "bid_ask",
-        "initial_capital": float(capital),
-        "modeling_resolution": str(modeling_resolution or "open_close"),
-    }
-    if risk_per_trade_pct is not None:
-        payload["risk_per_trade_pct"] = risk_per_trade_pct
-    if max_position_pct is not None:
-        payload["max_position_exposure_pct"] = max_position_pct
-    if max_leverage is not None:
-        payload["max_leverage"] = max_leverage
-
     try:
-        return JobSpec.model_validate(payload)
-    except Exception:  # ValidationError and friends -> legacy path
+        return JobSpec.model_validate(
+            _spec_payload(
+                request,
+                slug=slug,
+                symbol=symbol,
+                start_text=start_text,
+                end_text=end_text,
+                source=source,
+                sha=sha,
+            )
+        )
+    except Exception:  # except-kind: best-effort - spec validation failure keeps legacy dispatch
         return None
 
 
@@ -270,7 +310,7 @@ def run_spec_backtest(
     out_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     safe_name = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in name) or "backtest"
-    output_path = out_dir / f"{safe_name}_{timestamp}.trades.json"
+    output_path = safe_join(out_dir, f"{safe_name}_{timestamp}.trades.json")
     result.save(output_path)
     try:
         save_result_to_sqlite(result)

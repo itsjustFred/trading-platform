@@ -24,7 +24,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import pandas as pd
 import pytest
 
 from runner.cli import cmd_run
@@ -34,59 +33,10 @@ from runner.run_request import EngineRunRequest, build_backtest_config
 from shared import ohlcv_store
 from shared.models import BacktestResult
 from shared.strategy_registry import DEFAULT_STRATEGIES_DIR
+from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
 
 STRATEGY_PATH = DEFAULT_STRATEGIES_DIR / "example_sma" / "example_sma.py"
 STRATEGY_SLUG = "example_sma"
-
-
-def _deterministic_ohlcv(periods: int = 1500) -> pd.DataFrame:
-    """Oscillating closes -> repeated SMA crossovers (same shape as the
-    job-spec fixture, sized for an hourly run)."""
-    closes: list[float] = []
-    price = 100.0
-    for _ in range(max(1, periods // 80)):
-        for _ in range(30):
-            price += 0.5
-            closes.append(price)
-        closes.extend(price for _ in range(20))
-        for _ in range(30):
-            price -= 0.5
-            closes.append(price)
-        closes.extend(price for _ in range(20))
-    closes = closes[:periods]
-    timestamps = pd.date_range("2024-01-01", periods=periods, freq="1h", tz="UTC")
-    return pd.DataFrame(
-        {
-            "timestamp": timestamps,
-            "open": closes,
-            "high": [c + 0.25 for c in closes],
-            "low": [c - 0.25 for c in closes],
-            "close": closes,
-            "volume": [1000.0] * periods,
-        }
-    )
-
-
-def _two_sided_frame(periods: int = 1500) -> pd.DataFrame:
-    """The same price path on the BID side plus ``ask_*`` a spread above —
-    the two-sided layout ``fills: bid_ask`` requires."""
-    bid = _deterministic_ohlcv(periods)
-    spread = 0.02
-    return pd.DataFrame(
-        {
-            "timestamp": bid["timestamp"],
-            "bid_open": bid["open"],
-            "bid_high": bid["high"],
-            "bid_low": bid["low"],
-            "bid_close": bid["close"],
-            "bid_volume": bid["volume"],
-            "ask_open": bid["open"] + spread,
-            "ask_high": bid["high"] + spread,
-            "ask_low": bid["low"] + spread,
-            "ask_close": bid["close"] + spread,
-            "ask_volume": bid["volume"],
-        }
-    )
 
 
 @pytest.fixture
@@ -97,7 +47,7 @@ def store(tmp_path: Path) -> tuple[Path, str]:
         "testsrc",
         "PARITY",
         "1h",
-        _two_sided_frame(),
+        two_sided_ohlcv_frame(deterministic_ohlcv_frame(periods=1500)),
         asset_class="equities",
     )
     from runner.job import manifest_sha256
@@ -113,7 +63,7 @@ def single_price_store(tmp_path: Path) -> Path:
         "testsrc",
         "PARITY",
         "1h",
-        _deterministic_ohlcv(),
+        deterministic_ohlcv_frame(periods=1500),
         asset_class="equities",
     )
     return tmp_path
@@ -133,6 +83,14 @@ _VIEWER_KWARGS = {
     "modeling_resolution": "open_close",
     "parameters": dict(_VIEWER_PARAMS),
 }
+
+
+def _request(**overrides: Any):
+    """A ``ViewerJobSpecRequest`` for the standard viewer payload."""
+    from runner.job_viewer import ViewerJobSpecRequest
+
+    values = {"strategy_path": STRATEGY_PATH, **_VIEWER_KWARGS, **overrides}
+    return ViewerJobSpecRequest(**values)
 
 
 def _cli_namespace(**overrides: Any) -> SimpleNamespace:
@@ -272,18 +230,7 @@ def test_viewer_flag_request_and_job_spec_build_identical_engine_config(store):
     from runner.job_viewer import viewer_job_spec
 
     spec = viewer_job_spec(
-        strategy_path=STRATEGY_PATH,
-        engine="native",
-        symbols=["PARITY"],
-        timeframe="1h",
-        start="2024-01-01",
-        end="2024-03-01",
-        capital=50_000.0,
-        risk_per_trade_pct=0.005,
-        max_position_pct=0.5,
-        max_leverage=2.0,
-        modeling_resolution="open_close",
-        parameters={**_VIEWER_PARAMS, "fee_rate": 0.001},
+        _request(parameters={**_VIEWER_PARAMS, "fee_rate": 0.001}),
         data_dir=data_root,
     )
     assert spec is not None
@@ -293,7 +240,6 @@ def test_viewer_flag_request_and_job_spec_build_identical_engine_config(store):
     strategy_path = resolve_strategy_path(job.strategy)
     spec_request = job_module._engine_run_request(
         job,
-        strategy_path,
         Path(data_root),
         job_module._engine_parameters(job, strategy_path),
     )
@@ -339,21 +285,7 @@ def test_viewer_job_spec_expressible_request(store):
     from runner.job_viewer import viewer_job_spec
 
     data_root, _sha = store
-    spec = viewer_job_spec(
-        strategy_path=STRATEGY_PATH,
-        engine="native",
-        symbols=["PARITY"],
-        timeframe="1h",
-        start="2024-01-01",
-        end="2024-03-01",
-        capital=50_000.0,
-        risk_per_trade_pct=0.005,
-        max_position_pct=0.5,
-        max_leverage=2.0,
-        modeling_resolution="open_close",
-        parameters=dict(_VIEWER_PARAMS),
-        data_dir=data_root,
-    )
+    spec = viewer_job_spec(_request(), data_dir=data_root)
     assert spec is not None
     assert spec.strategy == STRATEGY_SLUG
     assert spec.engine == "platform"
@@ -394,11 +326,17 @@ def test_viewer_job_spec_inexpressible_requests_fall_back(store, overrides):
     from runner.job_viewer import viewer_job_spec
 
     data_root, _sha = store
-    kwargs = dict(_VIEWER_KWARGS)
-    kwargs["strategy_path"] = STRATEGY_PATH
-    kwargs["data_dir"] = data_root
-    kwargs.update(overrides)
-    assert viewer_job_spec(**kwargs) is None
+    gate_keys = {"data_dir", "strategies_dir", "data_source"}
+    request_overrides = {k: v for k, v in overrides.items() if k not in gate_keys}
+    gate_overrides = {k: v for k, v in overrides.items() if k in gate_keys}
+    assert (
+        viewer_job_spec(
+            _request(**request_overrides),
+            data_dir=data_root,
+            **gate_overrides,
+        )
+        is None
+    )
 
 
 def test_viewer_job_spec_unknown_symbol_falls_back(store):
@@ -406,11 +344,7 @@ def test_viewer_job_spec_unknown_symbol_falls_back(store):
 
     data_root, _sha = store
     assert (
-        viewer_job_spec(
-            strategy_path=STRATEGY_PATH,
-            **{**_VIEWER_KWARGS, "symbols": ["NOTTHERE"]},
-            data_dir=data_root,
-        )
+        viewer_job_spec(_request(symbols=["NOTTHERE"]), data_dir=data_root)
         is None
     )
 
@@ -421,11 +355,7 @@ def test_viewer_job_spec_single_price_data_falls_back(single_price_store):
     from runner.job_viewer import viewer_job_spec
 
     assert (
-        viewer_job_spec(
-            strategy_path=STRATEGY_PATH,
-            **_VIEWER_KWARGS,
-            data_dir=single_price_store,
-        )
+        viewer_job_spec(_request(), data_dir=single_price_store)
         is None
     )
 
@@ -437,11 +367,7 @@ def test_viewer_job_spec_unregistered_strategy_falls_back(store, tmp_path):
     stray.write_text("def generate_signals(df, params):\n    pass\n")
     data_root, _sha = store
     assert (
-        viewer_job_spec(
-            strategy_path=stray,
-            **_VIEWER_KWARGS,
-            data_dir=data_root,
-        )
+        viewer_job_spec(_request(strategy_path=stray), data_dir=data_root)
         is None
     )
 
@@ -461,8 +387,7 @@ def test_viewer_job_spec_honours_custom_strategies_dir(store, tmp_path):
     # The repo-default path is NOT under other_dir -> inexpressible there.
     assert (
         viewer_job_spec(
-            strategy_path=STRATEGY_PATH,
-            **_VIEWER_KWARGS,
+            _request(),
             data_dir=data_root,
             strategies_dir=other_dir,
         )
@@ -471,8 +396,7 @@ def test_viewer_job_spec_honours_custom_strategies_dir(store, tmp_path):
     # ...while the mirrored file under other_dir resolves.
     mirrored = other_dir / "example_sma" / "example_sma.py"
     spec = viewer_job_spec(
-        strategy_path=mirrored,
-        **_VIEWER_KWARGS,
+        _request(strategy_path=mirrored),
         data_dir=data_root,
         strategies_dir=other_dir,
     )
@@ -518,8 +442,7 @@ def test_run_spec_backtest_persists_viewer_contract(store, tmp_path, monkeypatch
 
     data_root, _sha = store
     spec = viewer_job_spec(
-        strategy_path=STRATEGY_PATH,
-        **{**_VIEWER_KWARGS, "parameters": {**_VIEWER_PARAMS, "fee_rate": 0.001}},
+        _request(parameters={**_VIEWER_PARAMS, "fee_rate": 0.001}),
         data_dir=data_root,
     )
     assert spec is not None
@@ -548,7 +471,8 @@ def test_run_spec_backtest_persists_viewer_contract(store, tmp_path, monkeypatch
     result = BacktestResult.load(output_path)
     assert result.trades
     assert result.meta.id.startswith("native-")
-    assert len(saved) == 1 and saved[0].meta.id == result.meta.id
+    assert len(saved) == 1
+    assert saved[0].meta.id == result.meta.id
 
     # The viewer learns the artifact path from the child's "Saved to:" log
     # line (JSON on stdout in the real subprocess); assert the record the
@@ -566,8 +490,7 @@ def test_run_spec_backtest_progress_stdout(store, tmp_path, monkeypatch, capsys)
 
     data_root, _sha = store
     spec = viewer_job_spec(
-        strategy_path=STRATEGY_PATH,
-        **{**_VIEWER_KWARGS, "parameters": {**_VIEWER_PARAMS, "fee_rate": 0.001}},
+        _request(parameters={**_VIEWER_PARAMS, "fee_rate": 0.001}),
         data_dir=data_root,
     )
     assert spec is not None
@@ -621,8 +544,7 @@ def test_job_viewer_main_cli(store, tmp_path, monkeypatch, capsys):
 
     data_root, _sha = store
     spec = viewer_job_spec(
-        strategy_path=STRATEGY_PATH,
-        **{**_VIEWER_KWARGS, "parameters": {**_VIEWER_PARAMS, "fee_rate": 0.001}},
+        _request(parameters={**_VIEWER_PARAMS, "fee_rate": 0.001}),
         data_dir=data_root,
     )
     assert spec is not None

@@ -10323,21 +10323,23 @@ async def run_backtest(payload: BacktestRunRequest) -> dict[str, Any]:
         dispatch.
         """
         try:
-            from runner.job_viewer import viewer_job_spec
+            from runner.job_viewer import ViewerJobSpecRequest, viewer_job_spec
 
             spec = viewer_job_spec(
-                strategy_path=strategy_path,
-                engine=engine,
-                symbols=symbols,
-                timeframe=timeframe,
-                start=start,
-                end=end,
-                capital=capital,
-                risk_per_trade_pct=risk_pct,
-                max_position_pct=max_position_pct,
-                max_leverage=max_leverage,
-                modeling_resolution=modeling_resolution,
-                parameters=params,
+                ViewerJobSpecRequest(
+                    strategy_path=strategy_path,
+                    engine=engine,
+                    symbols=symbols,
+                    timeframe=timeframe,
+                    start=start,
+                    end=end,
+                    capital=capital,
+                    risk_per_trade_pct=risk_pct,
+                    max_position_pct=max_position_pct,
+                    max_leverage=max_leverage,
+                    modeling_resolution=modeling_resolution,
+                    parameters=params,
+                ),
                 data_dir=str(DATA_DIR),
                 strategies_dir=STRATEGIES_DIR,
                 data_source=data_source,
@@ -10382,6 +10384,10 @@ async def run_backtest(payload: BacktestRunRequest) -> dict[str, Any]:
 
     def _run() -> None:
         env = build_backtest_child_env()
+        # Publish the legacy command before data preparation so the task
+        # record carries it while downloads run; _dispatch_command may
+        # replace it with the job-spec command once the store is pinned.
+        _build_command(env)
 
         latest_message = ""
         output_path = ""

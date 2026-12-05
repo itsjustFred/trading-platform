@@ -28,7 +28,7 @@ from shared.models import (
     Trade,
     TradeExit,
 )
-from tests.helpers import deterministic_ohlcv_frame
+from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -4143,12 +4143,10 @@ def test_backtest_run_registers_task_manager_progress(viewer_client, monkeypatch
     assert "Completed - " in log_text
 
 
-def test_backtest_run_dispatches_spec_expressible_request_to_job_viewer(
-    viewer_client, monkeypatch, tmp_path
-):
-    """#556: a request a ``JobSpec`` can express dispatches to
-    ``python -m runner.job_viewer run --spec …``; anything else keeps
-    ``runner.cli run``."""
+def _viewer_backtest_dispatch_setup(monkeypatch, tmp_path, *, symbols: list[str]):
+    """Shared fixture for the #556 dispatch tests: a registry strategy, a
+    two-sided store for each symbol, and a Popen double capturing the child
+    command."""
     import viewer.main as viewer_app_module
 
     data_dir = tmp_path / "data"
@@ -4167,24 +4165,9 @@ def test_backtest_run_dispatches_spec_expressible_request_to_job_viewer(
         viewer_app_module, "_ensure_backtest_data_availability", lambda **kwargs: []
     )
 
-    bid = deterministic_ohlcv_frame(periods=400)
-    spread = 0.02
-    two_sided = pd.DataFrame(
-        {
-            "timestamp": bid["timestamp"],
-            "bid_open": bid["open"],
-            "bid_high": bid["high"],
-            "bid_low": bid["low"],
-            "bid_close": bid["close"],
-            "bid_volume": bid["volume"],
-            "ask_open": bid["open"] + spread,
-            "ask_high": bid["high"] + spread,
-            "ask_low": bid["low"] + spread,
-            "ask_close": bid["close"] + spread,
-            "ask_volume": bid["volume"],
-        }
-    )
-    _write_store_ohlcv(data_dir, "viewersrc", "PARITY", "1h", two_sided)
+    two_sided = two_sided_ohlcv_frame(deterministic_ohlcv_frame(periods=400))
+    for symbol in symbols:
+        _write_store_ohlcv(data_dir, "viewersrc", symbol, "1h", two_sided)
 
     captured_cmd: list[str] = []
     saved_line = json.dumps({"message": f"Saved to: {tmp_path}/out.trades.json"}) + "\n"
@@ -4194,6 +4177,18 @@ def test_backtest_run_dispatches_spec_expressible_request_to_job_viewer(
         return _ImmediateExitProc([saved_line, "PROGRESS:100.00:Completed\n"])
 
     monkeypatch.setattr(viewer_app_module.subprocess, "Popen", fake_popen)
+    return viewer_app_module, captured_cmd
+
+
+def test_backtest_run_dispatches_spec_expressible_request_to_job_viewer(
+    viewer_client, monkeypatch, tmp_path
+):
+    """#556: a request a ``JobSpec`` can express dispatches to
+    ``python -m runner.job_viewer run --spec …``; anything else keeps
+    ``runner.cli run``."""
+    viewer_app_module, captured_cmd = _viewer_backtest_dispatch_setup(
+        monkeypatch, tmp_path, symbols=["PARITY"]
+    )
 
     response = viewer_client.post(
         "/api/backtests/run",
@@ -4223,51 +4218,9 @@ def test_backtest_run_keeps_cli_fallback_for_multi_symbol_request(
     """#556: a spec expands symbols into separate single-symbol jobs, which
     is NOT the shared-capital multi-symbol run the viewer asked for — the
     request must keep ``runner.cli run`` even when data and dates exist."""
-    import viewer.main as viewer_app_module
-
-    data_dir = tmp_path / "data"
-    strategies_dir = tmp_path / "strategies"
-    strategy_dir = strategies_dir / "demo_strategy"
-    strategy_dir.mkdir(parents=True)
-    (strategy_dir / "demo_strategy.py").write_text(
-        "STRATEGY_META = {'name': 'demo_strategy', 'parameters': {}}\n",
-        encoding="utf-8",
+    viewer_app_module, captured_cmd = _viewer_backtest_dispatch_setup(
+        monkeypatch, tmp_path, symbols=["PARITY", "OTHER"]
     )
-    monkeypatch.setattr(viewer_app_module, "STRATEGIES_DIR", strategies_dir)
-    monkeypatch.setattr(viewer_app_module.legacy_viewer, "STRATEGIES_DIR", strategies_dir)
-    monkeypatch.setattr(viewer_app_module, "DATA_DIR", data_dir)
-    monkeypatch.setattr(viewer_app_module, "_dolthub_pull", lambda: None)
-    monkeypatch.setattr(
-        viewer_app_module, "_ensure_backtest_data_availability", lambda **kwargs: []
-    )
-
-    bid = deterministic_ohlcv_frame(periods=400)
-    two_sided = pd.DataFrame(
-        {
-            "timestamp": bid["timestamp"],
-            "bid_open": bid["open"],
-            "bid_high": bid["high"],
-            "bid_low": bid["low"],
-            "bid_close": bid["close"],
-            "bid_volume": bid["volume"],
-            "ask_open": bid["open"] + 0.02,
-            "ask_high": bid["high"] + 0.02,
-            "ask_low": bid["low"] + 0.02,
-            "ask_close": bid["close"] + 0.02,
-            "ask_volume": bid["volume"],
-        }
-    )
-    _write_store_ohlcv(data_dir, "viewersrc", "PARITY", "1h", two_sided)
-    _write_store_ohlcv(data_dir, "viewersrc", "OTHER", "1h", two_sided)
-
-    captured_cmd: list[str] = []
-    saved_line = json.dumps({"message": f"Saved to: {tmp_path}/out.trades.json"}) + "\n"
-
-    def fake_popen(cmd, *args, **kwargs):
-        captured_cmd.extend(cmd)
-        return _ImmediateExitProc([saved_line, "PROGRESS:100.00:Completed\n"])
-
-    monkeypatch.setattr(viewer_app_module.subprocess, "Popen", fake_popen)
 
     response = viewer_client.post(
         "/api/backtests/run",

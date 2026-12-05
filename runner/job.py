@@ -631,7 +631,6 @@ def _engine_parameters(job: JobSpec, strategy_path: Path) -> dict[str, Any]:
 
 def _engine_run_request(
     job: JobSpec,
-    strategy_path: Path,
     data_root: Path,
     parameters: dict[str, Any],
 ) -> EngineRunRequest:
@@ -942,7 +941,7 @@ def run_job(
 
     parameters = _engine_parameters(job, strategy_path)
     engine, config = build_engine_run(
-        _engine_run_request(job, strategy_path, data_root, parameters)
+        _engine_run_request(job, data_root, parameters)
     )
     assert_slippage_supported(engine.name, parameters)
     errors = engine.validate_config(config)
