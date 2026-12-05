@@ -125,9 +125,10 @@ and adapter persistence all apply unchanged.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import math
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -152,6 +153,7 @@ from live_runner.promotion import (
     deployment_signal_processor_name,
     strategy_target,
 )
+from live_runner.shutdown import BrokerMutationGate
 from live_runner.signal_sources.execution_timing import timeframe_seconds
 from live_runner.symbol_class import classify_symbol
 from risk.models import TradeSignal
@@ -632,6 +634,24 @@ class _StrategyBundle:
     generate_signals: Any
 
 
+@contextlib.asynccontextmanager
+async def _always_admit_if_ungated(
+    gate: BrokerMutationGate | None,
+) -> AsyncIterator[bool]:
+    """The runner's mutation gate, or an always-admitting stand-in without one.
+
+    ``None`` means the runner was built without a shutdown ledger (standalone
+    or test construction): broker mutations run ungated, exactly as before.
+    With a gate, ``may_mutate`` is the gate's verdict - ``False`` once shutdown
+    was requested, so no new broker mutation starts during the drain.
+    """
+    if gate is None:
+        yield True
+        return
+    async with gate() as may_mutate:
+        yield may_mutate
+
+
 class InternalStrategyRunner:
     """Evaluates ACTIVE internal deployments on newly closed bars."""
 
@@ -642,11 +662,13 @@ class InternalStrategyRunner:
         load_target: Callable[[str], Any] = strategy_target,
         load_module: Callable[..., Any] = load_strategy_module,
         bar_limit: int = INTERNAL_RUNNER_BAR_LIMIT,
+        mutation_gate: BrokerMutationGate | None = None,
     ) -> None:
         self._submit_signal = submit_signal
         self._load_target = load_target
         self._load_module = load_module
         self._bar_limit = int(bar_limit)
+        self._mutation_gate = mutation_gate
         self._bundles: dict[str, _StrategyBundle] = {}
         # (deployment_id, SYMBOL) -> open time of the newest bar already acted on.
         self._last_bar: dict[tuple[str, str], pd.Timestamp] = {}
@@ -867,6 +889,12 @@ class InternalStrategyRunner:
         one is logged - the ops sink already dedupes identical alerts, and
         a ``_report_once`` marker would silence every later incident on the
         same deployment+symbol for the daemon's lifetime.
+
+        The cancel is a broker mutation, so it runs inside the shutdown
+        ledger's mutation gate when the runner was given one: the drain
+        waits for a cancel already at the broker and the stop flag refuses
+        a new one (the exit itself is unaffected - it goes through the
+        submission chokepoint, which has its own gate).
         """
         deployment_id = str(deployment.id)
         try:
@@ -891,8 +919,11 @@ class InternalStrategyRunner:
         if not refs:
             return
         try:
-            async with account_order_placement(str(deployment.account_id)):
-                outcome = await adapter.cancel_orders(refs, symbol=symbol)
+            async with _always_admit_if_ungated(self._mutation_gate) as may_mutate:
+                if not may_mutate:
+                    return
+                async with account_order_placement(str(deployment.account_id)):
+                    outcome = await adapter.cancel_orders(refs, symbol=symbol)
         except Exception as exc:  # except-kind: money-decision
             logger.exception(
                 "Internal strategy exit could not cancel the deployment's "
@@ -2166,9 +2197,18 @@ async def run_internal_strategy_loop(
     submit_signal: SubmitSignal,
     interval_seconds: float = INTERNAL_RUNNER_TICK_SECONDS,
     runner: InternalStrategyRunner | None = None,
+    mutation_gate: BrokerMutationGate | None = None,
 ) -> None:
-    """Drive ``runner`` forever. One failed tick never ends the loop."""
-    runner = runner or InternalStrategyRunner(submit_signal=submit_signal)
+    """Drive ``runner`` forever. One failed tick never ends the loop.
+
+    ``mutation_gate`` is the daemon's shutdown-ledger gate: the runner's
+    pre-exit cancel of still-working entry orders is a broker mutation the
+    drain must wait for (order submissions register themselves on the same
+    ledger inside the submission chokepoint).
+    """
+    runner = runner or InternalStrategyRunner(
+        submit_signal=submit_signal, mutation_gate=mutation_gate
+    )
     while True:
         try:
             await runner.run_once(

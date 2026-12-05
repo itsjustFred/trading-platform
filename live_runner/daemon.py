@@ -6569,6 +6569,10 @@ async def _run_daemon_locked(
                         active_adapters
                     ),
                     submit_signal=_submit_internal_strategy_signal,
+                    # The runner's pre-exit cancel of still-working entry
+                    # orders is a broker mutation like a stop amendment: the
+                    # drain waits for it and the stop flag refuses a new one.
+                    mutation_gate=_broker_mutation,
                 ),
                 name="internal-strategy-loop",
             )
