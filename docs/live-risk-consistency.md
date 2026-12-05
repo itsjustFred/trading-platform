@@ -107,9 +107,19 @@ working are added to the `max_positions` count and each is charged
 deployment's own working pendings are added to the attributed
 `max_deployment_positions` count. One slot per ORDER, not per ref: the
 ledger names an entry under its signal id and its broker order id, and the
-broker reports a working order under both. An unreadable ledger or working-order
-read refuses the entry (`UnreadableWorkingOrdersError`), fail closed like
-the unreadable-quantity case.
+broker reports a working order under both. The pending-entry read runs
+BEFORE the position read on both cap paths: a broker-side fill landing
+between the reads then counts once — as the still-working order when the
+fill preceded the working-order read, as the new position when it
+followed — and the only double-count is a fill inside the window itself,
+which over-counts (fail closed). A partially filled pending deliberately
+occupies two slots until its remainder resolves: the filled part is a
+broker position AND the unfilled remainder is still a working order.
+Only LEDGER-tracked pendings count: a working entry order placed manually
+at the broker is not in the ledger and consumes no cap slot, while manual
+positions do count through the position read. An unreadable ledger or
+working-order read refuses the entry (`UnreadableWorkingOrdersError`),
+fail closed like the unreadable-quantity case.
 
 Risk policy comes exclusively from deployment/runtime config (`RiskConfig`), state
 (`current_positions`, `current_exposure`) from the portfolio/broker source of truth. The

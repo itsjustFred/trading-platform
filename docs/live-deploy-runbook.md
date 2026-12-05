@@ -341,6 +341,12 @@ clean-up.
   `pending_cancel` here, unlike the
   entry-cancel sweep: the daemon gates the STOPPED stamp on this sweep being `complete`, and
   `pending_cancel` does not make an outcome incomplete, so it would be read as a clean sweep.)
+  The same settle budget bounds the pending-entry re-protection reads too, and it is spent
+  twice per cancelled pending — once for the parent, once for its legs — so one cancelled
+  partial fill can hold the adapter's order-book lock
+  (`live_runner/alpaca_adapter.py::_order_book_lock`) for up to ~7 s
+  (2 × 7 × 0.5 s); that is the accepted cost of never sizing the
+  re-protection OCO on a guess (#562).
 - That verification is scoped to the symbols the sweep cancelled, and the scope is those
   symbols however many cancels it took to clear them - both legs of one orphaned bracket, or two
   brackets on one symbol, do not widen it, because the daemon runs this sweep every sync tick
@@ -1184,7 +1190,15 @@ path (a sibling's pendings stay out of it, exactly like foreign positions).
 The count is per ORDER, not per ref: the ledger names one entry twice (its
 signal id, which is the broker's canonical client order id, plus the broker
 order id the placement persisted) and the broker lists a working order under
-both, so a single resting pending is one slot.
+both, so a single resting pending is one slot. The pending-entry read runs
+BEFORE the position read on both cap paths — a broker-side fill landing
+between the reads counts once (as the still-working order, or as the new
+position), never zero; only a fill inside the window itself double-counts,
+which over-refuses. A partially filled pending occupies two slots until its
+remainder resolves: the filled part is a broker position AND the unfilled
+remainder is still a working order. Only ledger-tracked pendings count — a
+working entry order placed manually at the broker consumes no cap slot,
+while manual positions do count through the position read.
 An unreadable ledger or working-order read refuses the entry with
 `UnreadableWorkingOrdersError` and an ERROR alert
 (`alert=working_pending_entries_unreadable`), the same fail-closed rule as
