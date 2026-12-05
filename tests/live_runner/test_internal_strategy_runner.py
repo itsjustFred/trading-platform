@@ -1542,7 +1542,7 @@ def test_bundle_engine_config_matches_legacy_inline_and_shared_builder(
     routing the bundle's config build through the shared builder must not
     move a single field on the money path."""
     path = _strategy_file(tmp_path, META)
-    sent, submit = _collect()
+    _, submit = _collect()
     runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
     deployment = _deployment()
 
