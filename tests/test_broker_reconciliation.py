@@ -2208,6 +2208,90 @@ def test_position_findings_alert_on_change_not_every_pass(
         assert alerts()[-1].levelname == "ERROR"
 
 
+def test_a_changed_set_inside_the_page_window_logs_info(
+    isolated_db, tmp_path, caplog, monkeypatch
+) -> None:
+    """A structurally oscillating finding set (the mid-pass fill race, a read
+    that sometimes misses its deadline) presents a new digest every pass; the
+    per-account page window bounds that to one page per interval, with the new
+    set carried in the INFO line and the served report instead of flooding the
+    ops channel."""
+    import live_runner.broker_reconciliation as broker_reconciliation_module
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    deployment_b = _second_deployment(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=999
+    )
+    _entry_signal(
+        deployment_b, qty=10.0, broker_order_id="ord-b", position_id=998
+    )
+
+    deployments = [_deployment(), _deployment(deployment_id=deployment_b)]
+    manager = _manager(tmp_path, [])
+    deploy_1 = [
+        _position_row(999, 10.0), _position_row(101, 10.0)
+    ]
+    deploy_2 = [
+        _position_row(998, 10.0), _position_row(101, 10.0)
+    ]
+
+    def alerts() -> list:
+        return [
+            record
+            for record in caplog.records
+            if getattr(record, "data", {}).get("alert")
+            == "broker_reconciliation_position_mismatch"
+        ]
+
+    with caplog.at_level("INFO"):
+        _reconcile(
+            manager,
+            deployments,
+            {ACCOUNT_ID: FakeHedgedAdapter(
+                positions=deploy_1, orders=[], stops_supported=False
+            )},
+        )
+        assert len(alerts()) == 1
+
+        # A different set inside the window: logged, not paged.
+        caplog.clear()
+        _reconcile(
+            manager,
+            deployments,
+            {ACCOUNT_ID: FakeHedgedAdapter(
+                positions=deploy_2, orders=[], stops_supported=False
+            )},
+        )
+        assert alerts() == []
+        windowed = [
+            record
+            for record in caplog.records
+            if record.getMessage().startswith(
+                "Broker reconciliation per-position findings changed within"
+            )
+        ]
+        assert windowed
+        assert windowed[-1].levelname == "INFO"
+        assert windowed[-1].data["findings_changed"] is True
+
+        # Outside the window the page goes out again.
+        monkeypatch.setattr(
+            broker_reconciliation_module, "POSITION_MISMATCH_MIN_PAGE_SECONDS", 0.0
+        )
+        caplog.clear()
+        _reconcile(
+            manager,
+            deployments,
+            {ACCOUNT_ID: FakeHedgedAdapter(
+                positions=deploy_1, orders=[], stops_supported=False
+            )},
+        )
+        assert len(alerts()) == 1
+        assert alerts()[-1].levelname == "ERROR"
+
+
 def test_budget_noise_alerts_once_per_account_not_every_pass(
     isolated_db, tmp_path, caplog
 ) -> None:
@@ -2712,6 +2796,9 @@ def test_unchanged_position_findings_never_page(
     manager = _manager(tmp_path, [])
 
     backend = _CountingBackend()
+    monkeypatch.setattr(
+        reconciliation_module, "POSITION_MISMATCH_MIN_PAGE_SECONDS", 0.0
+    )
     # A short but real dedup window: the re-page must reach the sink AFTER that
     # window, which is the production shape (the cadence is an hour, the sink's
     # window is minutes) shrunk to test scale.
@@ -2758,12 +2845,15 @@ def test_unchanged_position_findings_never_page(
 
 
 def test_a_changed_finding_set_survives_the_dedup_window(
-    isolated_db, tmp_path
+    isolated_db, tmp_path, monkeypatch
 ) -> None:
     """The sink folds only top-level scope keys into an alert's dedup key, so
     the changed-finding-set alert carries a stable digest of the set: a SECOND
     deployment's drift on the same account inside the 300 s dedup window must
-    page rather than be suppressed as a repeat of the first."""
+    page rather than be suppressed as a repeat of the first. The per-account
+    page window is neutralised so this test exercises the digest, not the page
+    limiter (covered by ``test_a_changed_set_inside_the_page_window_logs_info``)."""
+    import live_runner.broker_reconciliation as reconciliation_module
     from shared import alerts
 
     class _CountingBackend:
@@ -2795,6 +2885,9 @@ def test_a_changed_finding_set_survives_the_dedup_window(
     alerts.install_alert_sink(
         sink=sink,
         env={"OPS_ALERT_WEBHOOK_URL": "https://example.invalid/hook"},
+    )
+    monkeypatch.setattr(
+        reconciliation_module, "POSITION_MISMATCH_MIN_PAGE_SECONDS", 0.0
     )
     try:
         # First set: deployment B's lot has no open position while deployment

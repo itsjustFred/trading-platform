@@ -817,7 +817,14 @@ These findings page the ops alert channel with
 CHANGES - the alert carries a digest of the set's stable identity fields, so a
 second deployment's drift inside the sink's dedup window still pages, and a
 failing read whose message carries an elapsed time or timestamp does not read
-as a change every pass. While the set repeats the
+as a change every pass. A structurally oscillating set (the documented mid-pass
+fill race, a read that sometimes misses its deadline) presents a new digest
+every pass, so the page is bounded per account to one per
+`live_runner/broker_reconciliation.py::POSITION_MISMATCH_MIN_PAGE_SECONDS`: the
+changed set inside that window is logged at INFO and the served report carries
+it, and one page per
+`live_runner/broker_reconciliation.py::POSITION_FINDING_REPAGE_SECONDS` stays
+the cadence for a set that holds. While the set repeats the
 pass logs a plain INFO line (no alert
 marker - a marker would bypass the alert sink's level floor and page every
 pass) and re-pages on a bounded wall-clock cadence
@@ -852,9 +859,9 @@ phase's 60s deadline. Lots the budget cannot reach are reported as
 than silently passing, and the report returns to clean once the legacy lots
 close. The pass's INFO line records how many claims were answered by a
 persisted `broker_position_id` versus by the opener resolver, so a green book
-that is not opener-proven stays visible. The order is deterministic (symbol, deployment, signal id), so the
-same earliest lots are re-tried every pass and the tail lots beyond the cap
-stay unverified - and loudly reported as such - until the book shrinks.
+that is not opener-proven stays visible. The order is deterministic (lexicographic by symbol, then deployment id, then signal id), so the same earliest
+lots are re-tried every pass and the tail lots beyond the cap stay unverified -
+and loudly reported as such - until the book shrinks.
 
 A claim is only trusted when the position it names is an open position of the
 lot's own symbol, whichever answer named it. A persisted

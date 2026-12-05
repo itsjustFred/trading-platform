@@ -108,6 +108,15 @@ RECONCILIATION_REPORT_FILENAME = "broker_reconciliation_report.json"
 #: 24 hour interval would otherwise re-page once a fortnight. The sink's own
 #: 300 s dedup window has always passed by the next page.
 POSITION_FINDING_REPAGE_SECONDS = 3600.0
+#: Minimum gap between two per-position mismatch pages for one account,
+#: independent of the finding-set digest. A CHANGED set inside this window - an
+#: oscillating set (the mid-pass fill race, a read that sometimes misses its
+#: deadline) that would otherwise present a fresh digest every pass and page at
+#: every interval - is logged at INFO with the findings attached instead: the
+#: report carries the set, the page is bounded, and at the 30 s minimum
+#: reconciliation interval a genuinely new drift still pages within a minute.
+#: One page per hour while unchanged stays the cadence for a stable set.
+POSITION_MISMATCH_MIN_PAGE_SECONDS = 60.0
 #: Minimum gap between two ``account_type`` unreadable pages for one account.
 #: A marker-bearing warning bypasses the alert sink's level floor, and the
 #: cTrader adapter's own negative cache holds the unreadable read for 60 s, so
@@ -1081,6 +1090,12 @@ class BrokerReconciliationManager:
         # Last monotonic instant each account's account_type-unreadable
         # warning paged, so one page per negative window.
         self._account_type_unreadable_paged_at: dict[str, float] = {}
+        # Last monotonic instant each account's per-position mismatch page
+        # went out, and whether the last pass verified that account at all
+        # (a wedged read makes it unverified, which is a distinct operator
+        # story from drift).
+        self._position_mismatch_paged_at: dict[str, float] = {}
+        self._position_verified: dict[str, bool] = {}
         # The report-only per-position phase's in-flight reads, kept apart from
         # ``_pending_reads`` on purpose: a hung order-list read there must not
         # make the NET pass unreadable and count a streak that halts entries
@@ -1376,6 +1391,7 @@ class BrokerReconciliationManager:
             # without the guard each pass would pile another thread onto the
             # shared executor until the net path's own unbounded read queues.
             if any(not task.done() for task in pending):
+                self._position_verified[account_id] = False
                 return [
                     _finding(
                         "position_attribution_unreadable",
@@ -2072,8 +2088,35 @@ class BrokerReconciliationManager:
             if re_page:
                 self._position_finding_unchanged_since[account_id] = loop_now
             if changed or re_page:
-                logger.error(
-                    "Broker reconciliation found per-position mismatches",
+                page_now = asyncio.get_running_loop().time()
+                last_page = self._position_mismatch_paged_at.get(account_id)
+                rate_limited = (
+                    changed
+                    and last_page is not None
+                    and page_now - last_page < POSITION_MISMATCH_MIN_PAGE_SECONDS
+                )
+                if rate_limited:
+                    # A new set inside the page window (an oscillating set): the
+                    # report and this INFO line carry it, the page is bounded.
+                    logger.info(
+                        "Broker reconciliation per-position findings changed "
+                        "within the alert page window",
+                        extra={
+                            "data": {
+                                "account_id": account_id,
+                                "findings": [
+                                    finding.to_dict()
+                                    for finding in position_findings
+                                ],
+                                "findings_changed": True,
+                                "unchanged_passes": unchanged_passes,
+                            }
+                        },
+                    )
+                else:
+                    self._position_mismatch_paged_at[account_id] = page_now
+                    logger.error(
+                        "Broker reconciliation found per-position mismatches",
                     extra={
                         "data": {
                             "alert": "broker_reconciliation_position_mismatch",
@@ -2122,6 +2165,8 @@ class BrokerReconciliationManager:
             self._position_finding_repeats.pop(account_id, None)
             self._position_finding_unchanged_since.pop(account_id, None)
             self._account_type_unreadable_paged_at.pop(account_id, None)
+            self._position_mismatch_paged_at.pop(account_id, None)
+            self._position_verified.pop(account_id, None)
             if streak == 0 and account_id in self._reports:
                 logger.info(
                     "Broker reconciliation recovered",
@@ -2176,6 +2221,8 @@ class BrokerReconciliationManager:
                 self._position_finding_repeats.pop(account_id, None)
                 self._position_finding_unchanged_since.pop(account_id, None)
                 self._account_type_unreadable_paged_at.pop(account_id, None)
+                self._position_mismatch_paged_at.pop(account_id, None)
+                self._position_verified.pop(account_id, None)
                 for reads in (self._pending_reads, self._position_pending_reads):
                     if all(task.done() for task in reads.get(account_id, ())):
                         reads.pop(account_id, None)
@@ -2219,6 +2266,8 @@ class BrokerReconciliationManager:
             self._position_finding_repeats.pop(account_id, None)
             self._position_finding_unchanged_since.pop(account_id, None)
             self._account_type_unreadable_paged_at.pop(account_id, None)
+            self._position_mismatch_paged_at.pop(account_id, None)
+            self._position_verified.pop(account_id, None)
         self.write_report()
         return reports
 
