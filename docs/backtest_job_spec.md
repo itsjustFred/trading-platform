@@ -249,8 +249,11 @@ the rule is configured — including `enabled: false`, which observes the
 equity series but never refuses (live always observes its account scope
 even when the breaker is disabled).
 
-`loss_breaker` is **single-symbol only**: the native adapter refuses a
-ruled run with more than one symbol as a config error. Each symbol's
+`loss_breaker` is **single-symbol only**, and per SPEC: one job spec is
+one account-equivalent (its own `initial_capital` and its own output
+directory), so a ruled spec may not carry more than one symbol — the
+native adapter refuses a ruled run with more than one symbol as a config
+error. Each symbol's
 engine would measure the breaker on its own equity curve against the
 full `initial_capital` — an account-level limit (prop-firm daily/total
 rules, live's per-account gate) approximated per symbol under-trips on

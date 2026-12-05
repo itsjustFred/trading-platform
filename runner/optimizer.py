@@ -2201,7 +2201,41 @@ def _runtime_config_from_base_result(result: BacktestResult) -> dict[str, Any]:
         "allow_fallback_stop": value("allow_fallback_stop", True),
         "reject_missing_stop": value("reject_missing_stop", False),
         "require_explicit_column_roles": value("require_explicit_column_roles", False),
+        # #431: the configured rule set must reach every trial and the OOS
+        # holdout — a snapshot without it would optimise (and promote on) a
+        # rule-FREE run while the base artifact advertised the rule, and the
+        # only trace would be a ``loss_breaker_trips`` key that never
+        # appears. Read back from the resolved per-symbol limits the engine
+        # published under ``meta.data["rules"][<rule>][<symbol>]`` (NOT
+        # ``value("rules")``, which returns that symbol-keyed mapping
+        # verbatim): one base backtest is one symbol — the rule is
+        # single-symbol only — so its resolved block IS the rule, and the
+        # multi-symbol refusal in ``NativeAdapter`` still guards a trial
+        # whose universe widens.
+        "rules": _configured_rules_from_base_result(result),
     }
+
+
+def _configured_rules_from_base_result(
+    result: BacktestResult,
+) -> dict[str, Any] | None:
+    """The rule set a base backtest ran under, re-read from its resolved meta.
+
+    ``None`` for a rule-free base (so the runtime snapshot stays
+    byte-identical to what a rule-free run published).
+    """
+    data = result.meta.data if isinstance(result.meta.data, dict) else {}
+    published = data.get("rules")
+    if not isinstance(published, dict) or not published:
+        return None
+    rules: dict[str, Any] = {}
+    for rule_name, per_symbol in published.items():
+        if not isinstance(per_symbol, dict) or not per_symbol:
+            continue
+        resolved = next(iter(per_symbol.values()))
+        if isinstance(resolved, dict):
+            rules[rule_name] = dict(resolved)
+    return rules or None
 
 
 def _run_native_backtest(config: BacktestConfig, strategy_path: Path) -> BacktestResult:

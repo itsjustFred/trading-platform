@@ -370,9 +370,11 @@ class NativeAdapter(EngineAdapter):
             # Per-rule table, not per-rule ``if`` blocks: a rule added to
             # ``supported_rule_names`` must also list its stats keys here,
             # so a rule that publishes nothing (or only meta) fails loudly
-            # instead of passing the declared-support gate silently.
+            # instead of passing the declared-support gate silently. The
+            # table is INDEXED, not ``.get``: an unlisted rule raises here
+            # rather than yielding no keys and publishing a silent 0.
             for rule_name in sorted(configured_rule_names):
-                for key in contract.RULE_STAT_KEYS.get(rule_name, ()):
+                for key in contract.RULE_STAT_KEYS[rule_name]:
                     if key not in symbol_stats:
                         raise RuntimeError(
                             f"rules.{rule_name} is configured but "

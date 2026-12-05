@@ -413,6 +413,47 @@ def test_runtime_config_rejects_risk_above_one(tmp_path: Path):
         optimizer_module._runtime_config_from_base_result(result)
 
 
+def test_runtime_config_round_trips_a_configured_rule(tmp_path: Path):
+    # #431: the runtime snapshot is what every trial and the OOS holdout
+    # are rebuilt from, so a base that ran under ``rules.loss_breaker``
+    # must carry the rule into the trials. Without it the optimizer's
+    # target metric and promotion decision are computed on a rule-FREE
+    # run while the base artifact advertised the rule — the only trace
+    # being that ``loss_breaker_trips`` never appears in the trial stats.
+    result = _base_result(tmp_path)
+    result.meta.data["rules"] = {
+        "loss_breaker": {
+            "GOLD1": {
+                "enabled": True,
+                "daily_loss_fraction": 0.05,
+                "max_drawdown_fraction": 0.2,
+                "flatten_on_trip": False,
+            }
+        }
+    }
+
+    runtime = optimizer_module._runtime_config_from_base_result(result)
+
+    assert runtime["rules"] == {
+        "loss_breaker": {
+            "enabled": True,
+            "daily_loss_fraction": 0.05,
+            "max_drawdown_fraction": 0.2,
+            "flatten_on_trip": False,
+        }
+    }
+
+
+def test_runtime_config_leaves_rules_unset_for_a_rule_free_base(tmp_path: Path):
+    # The snapshot must stay byte-identical for a rule-free base: no
+    # ``rules`` key value to invent, and rule-free runs keep their stats.
+    result = _base_result(tmp_path)
+
+    runtime = optimizer_module._runtime_config_from_base_result(result)
+
+    assert runtime["rules"] is None
+
+
 # ─── Mutation hardening: penalty margin + empty-study guard ─────────────────
 
 
