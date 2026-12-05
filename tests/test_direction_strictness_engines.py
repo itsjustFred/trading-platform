@@ -11,7 +11,7 @@ import pytest
 
 from runner.engine import TradeEngine
 from runner.engines.pynecore_adapter import _csv_trade_direction
-from shared.database import _build_backtest_trades
+from shared.backtest_store import _build_backtest_trades
 from shared.models import normalize_direction_value
 from tests.builders import make_backtest_config
 from tests.helpers import with_zero_fees

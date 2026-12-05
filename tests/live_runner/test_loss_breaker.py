@@ -44,6 +44,7 @@ from shared.database import (
     save_live_signal,
     update_live_deployment_account,
 )
+from shared.db import core as _db_core
 from shared.models import LiveBalanceRecord, LiveDeploymentConfig, LiveSignal
 from tests.helpers.adapter import FakeLiveAdapter
 
@@ -518,7 +519,8 @@ def test_nonpositive_stored_baseline_refuses_entries():
     observe_live_loss_breaker(
         account_loss_breaker_scope("acc-neg"), "acc-neg", 100_000.0, DAY1
     )
-    from shared.database import LiveLossBreakerStateModel, get_session
+    from shared.database import LiveLossBreakerStateModel
+    from shared.db.core import get_session
 
     scope = account_loss_breaker_scope("acc-neg")
     with get_session() as session:
@@ -805,8 +807,8 @@ def _ensure_live_account(account_id: str) -> None:
     """Persist the ``live_accounts`` row deployment/breaker FKs need."""
     import shared.database as database
 
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         if session.get(database.LiveAccountModel, account_id) is None:
             session.add(
                 database.LiveAccountModel(
@@ -823,8 +825,8 @@ def _persist_deployment(
     import shared.database as database
 
     _ensure_live_account(account_id)
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         if session.get(database.LiveDeploymentModel, deployment_id) is None:
             session.add(
                 database.LiveDeploymentModel(
@@ -854,8 +856,8 @@ def _persist_fill(
     import shared.database as database
     from shared.models import LiveExecution, LiveSignal
 
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         if session.get(database.LiveAccountModel, account_id) is None:
             session.add(
                 database.LiveAccountModel(id=account_id, broker="test", name=account_id)
@@ -1300,7 +1302,7 @@ def test_unmeasurable_pnl_alert_clears_when_measurable_again(caplog):
 
     import shared.database as database
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.exec(
             update(database.LiveExecutionModel)
             .where(database.LiveExecutionModel.actual_price_observed == "absent")

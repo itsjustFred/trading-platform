@@ -218,7 +218,6 @@ from shared.database import (
     LIVE_DISPATCH_ENTRY_STATUSES,
     LIVE_DISPATCH_EXIT_STATUSES,
     LIVE_SUBMISSION_CLAIM_TTL_SECONDS,
-    DatabaseFileUnresolvableError,
     claim_live_deployment_submission,
     clear_live_deployment_stopped_enforced,
     flag_live_ledger_reconciliation,
@@ -242,6 +241,7 @@ from shared.database import (
     save_live_signal_rejection,
     update_service_status,
 )
+from shared.db.core import DatabaseFileUnresolvableError
 from shared.fill_keys import canonical_utc_timestamp
 from shared.logging import ensure_log_dir, get_logger
 from shared.lot_grid import floor_qty_to_step
@@ -254,6 +254,7 @@ from shared.models import (
     ServiceStatus,
     ServiceType,
 )
+from shared.money import is_bool_value
 from shared.sentry import capture_exception, flush_sentry, initialize_sentry
 from shared.single_instance import (
     SingleInstanceError,
@@ -1437,7 +1438,17 @@ def _round_exit_qty_to_adapter_step(
     """
     if not adapter_implements(adapter, BaseLiveAdapter.exit_qty_step):
         return float(qty)
-    step = float(adapter.exit_qty_step(symbol))
+    step_raw = adapter.exit_qty_step(symbol)
+    # (#601) ``float(True)`` is ``1.0`` — a boolean step would floor every exit
+    # to whole units. Deliberately stricter than the entry-side reader
+    # (``pre_submit_caps._adapter_qty_step`` returns ``None`` there): an exit
+    # cannot degrade to "adapter names no step" because this floor IS the
+    # step application — refuse, never guess.
+    if is_bool_value(step_raw):
+        raise ValueError(
+            f"exit quantity step for {symbol} must be a number, got {step_raw!r}"
+        )
+    step = float(step_raw)
     rounded = floor_qty_to_step(qty, step)
     if rounded <= 0.0:
         raise ExitBelowStepError(
@@ -1906,7 +1917,16 @@ async def prepare_exit_intent_order(
                 "closed.",
                 broker_qty=0.0,
             )
-        lot_qty = float(lot.get("qty") or 0.0)
+        # (#601) ``float(True)`` is ``1.0`` — a boolean lot qty must refuse like
+        # any other unreadable ledger quantity, not become a 1.0 position.
+        lot_qty_raw = lot.get("qty")
+        if is_bool_value(lot_qty_raw):
+            raise ValueError(
+                f"Exit signal for {signal.symbol}: target entry "
+                f"{target_signal_id} has a boolean qty {lot_qty_raw!r}; "
+                "refusing to size the close on it."
+            )
+        lot_qty = float(lot_qty_raw or 0.0)
         lot_action = str(lot.get("action") or "").strip().lower()
         if lot_action == "buy":
             ledger_qty = lot_qty
@@ -2362,7 +2382,7 @@ def _broker_position_qty(position: Mapping[str, object], row_index: int) -> floa
     raw = position.get("qty")
     if raw is None:
         raise _unreadable("states no qty", raw)
-    if isinstance(raw, bool):
+    if is_bool_value(raw):
         raise _unreadable(f"has a boolean qty ({raw!r})", raw)
     try:
         # `raw` is broker JSON of unknown type: a TypeError/ValueError here is the
@@ -2644,10 +2664,17 @@ async def _resolve_account_balance(
     adapter: BaseLiveAdapter,
     account_balance: float | None,
 ) -> float:
+    # (#601) broker equity is sizing input — ``float(True)`` used to become a
+    # $1 balance and ``nan``/``inf`` used to reach the engine unvalidated on
+    # the override path (which returned the raw value untouched).
     if account_balance is None:
         _, equity = await adapter.get_balance()
-        return float(equity)
-    return account_balance
+        return coerce_setting_float(
+            equity, field_name="account_balance", minimum=0.0
+        )
+    return coerce_setting_float(
+        account_balance, field_name="account_balance", minimum=0.0
+    )
 
 
 #: Metadata keys an ENTRY order must never carry to the adapter: the raw

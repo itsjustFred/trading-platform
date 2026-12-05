@@ -83,7 +83,11 @@ from shared.models import (
     TradeExit,
     normalize_direction_value,
 )
-from shared.money import is_bool_value
+from shared.money import (
+    is_bool_value,
+    parse_optional_distance,
+    parse_optional_distance_absence,
+)
 from shared.strategy_registry import engine_dead_signal_keys
 
 logger = logging.getLogger(__name__)
@@ -1875,6 +1879,10 @@ class TradeEngine:
         if key is None:
             return None
         value = row.get(key)
+        # A boolean is never a distance (#601): ``float(True)`` is ``1.0``,
+        # checked before ``pd.isna`` like every sibling level parser.
+        if is_bool_value(value):
+            raise ValueError("ATR value must be numeric")
         if pd.isna(value):
             return None
         try:
@@ -1933,6 +1941,12 @@ class TradeEngine:
         Mirrors the level discipline of ``_extract_levels``: a boolean is
         never a price, NaN means "no level on this bar", and anything else
         unreadable fails loudly rather than silently degrading the order.
+
+        The absent marker differs from ``parse_optional_distance`` on purpose:
+        a *price* is strictly positive, so ``<= 0`` is invalid data and
+        refuses, while a *distance* legitimately bottoms out at ``0.0``
+        (zero-ATR bars) and ``<= 0`` is the documented "no distance" idiom
+        — see ``_entry_signal_distance`` and ``shared.money`` (#601).
         """
         value = cls._entry_signal_raw(row, key)
         if value is None:
@@ -1941,11 +1955,30 @@ class TradeEngine:
             raise ValueError(f"{key} must be a price, got boolean {value!r}")
         try:
             level = float(value)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"{key} must be a price, got {value!r}") from exc
         if not math.isfinite(level) or level <= 0:
             raise ValueError(f"{key} must be a finite price > 0, got {value!r}")
         return level
+
+    @classmethod
+    def _entry_signal_distance(cls, row: pd.Series, key: str) -> float | None:
+        """A usable ``stop_distance``-style distance, or ``None`` when absent.
+
+        The absent-vs-refuse rule itself lives in
+        ``shared.money.parse_optional_distance`` — the same helper the risk
+        engine's ``fallback_stop`` uses, so live sizing and the native
+        backtest cannot drift on the same signal's distance (#601). NaN
+        means "no distance on this bar"; ``0.0`` — which shipped strategies
+        legitimately emit on zero-ATR bars — is the documented "no
+        distance" idiom, not a guessed stop and not a run abort. Callers
+        that also need cell *absence* (the ATR fallback gate) use the
+        two-verdict ``parse_optional_distance_absence`` from the same module —
+        never the parsed ``None``, which conflates absent with
+        present-non-positive.
+        """
+        value = cls._entry_signal_raw(row, key)
+        return parse_optional_distance(value, field=key)
 
     def _entry_order_spec(
         self, row: pd.Series, i: int
@@ -2155,7 +2188,14 @@ class TradeEngine:
                 self._to_iso(row["timestamp"]),
             )
             return
-        entry_price = float(row["close"])
+        # (#601) ``float(True)`` is ``1.0`` — a boolean bar close used to price
+        # the order at 1.0 (it survives every downstream finite/>0 check as a
+        # perfectly valid price). Refuse like the level parsers do; NaN and
+        # non-finite still refuse inside ``TradeSignal``.
+        raw_close = row["close"]
+        if is_bool_value(raw_close):
+            raise ValueError(f"close must be a price, got boolean {raw_close!r}")
+        entry_price = float(raw_close)
         order_type, pending_level, expires_index, expires_time = (
             self._entry_order_spec(row, i)
         )
@@ -2165,44 +2205,31 @@ class TradeEngine:
         # intrabar stop — exit detection only honors real stop_loss/sl_price.
         sizing_only_stop: float | None = None
         for sizing_key in ("sizing_sl_price", "sizing_stop", "sizing_sl"):
-            try:
-                raw_sizing = row.get(sizing_key)
-            except (AttributeError, KeyError):
-                raw_sizing = None
-            if raw_sizing is None:
-                continue
             # A boolean is never a price (maintainer decision 2026-11-29):
             # refuse like a bool ``stop_loss`` does. Skipping to the next
             # alias would let a malformed first spelling silently size on a
             # lower-precedence one — the same rule ``_parse_present_level``
-            # applies to SL/TP aliases. The bool check runs BEFORE
-            # ``pd.notna``, which cannot take the truth value of an
-            # array-valued cell.
-            if is_bool_value(raw_sizing):
-                raise ValueError(
-                    f"{sizing_key} must be a price, got boolean {raw_sizing!r}"
-                )
-            if pd.notna(raw_sizing):
-                try:
-                    sizing_only_stop = float(raw_sizing)
-                except (TypeError, ValueError):
-                    sizing_only_stop = None
-                break
-        stop_distance_raw = row.get("stop_distance")
-        # Same refusal for the sizing distance: ``float(True)`` is ``1.0``,
-        # which would size the order against a stop 1.0 away from the entry.
-        if is_bool_value(stop_distance_raw):
-            raise ValueError(
-                f"stop_distance must be a number, got boolean {stop_distance_raw!r}"
-            )
-        stop_distance = (
-            float(stop_distance_raw) if pd.notna(stop_distance_raw) else None
+            # applies to SL/TP aliases. ``_entry_signal_price`` applies the
+            # full discipline: absent/NaN cell -> try the next alias, any
+            # other unusable spelling raises instead of degrading to "no
+            # hint" and sizing on the fallback stop (#601).
+            candidate = self._entry_signal_price(row, sizing_key)
+            if candidate is None:
+                continue
+            sizing_only_stop = candidate
+            break
+        stop_distance_raw = self._entry_signal_raw(row, "stop_distance")
+        # One parse yields both verdicts (``parse_optional_distance_absence``):
+        # the ATR fallback arms only when the cell is truly absent —
+        # missing, or a spelling that parses to NaN ("nan", Decimal("NaN")) —
+        # exactly the set the pre-#601 ``stop_distance is None`` gate armed
+        # on. A *present* ``<= 0`` distance is the documented "no distance"
+        # idiom: it suppresses the fallback, never arms it — deriving
+        # absence from the parsed value would conflate the two and re-arm
+        # it (pre-mortem on #601, three times).
+        stop_distance, stop_distance_cell_absent = parse_optional_distance_absence(
+            stop_distance_raw, field="stop_distance"
         )
-        if stop_distance is not None and math.isnan(stop_distance):
-            # A literal "nan" cell parses to NaN; every consumer guards on
-            # ``> 0`` so it already behaves as absent — normalise it away so
-            # it cannot leak into recorded sizing meta.
-            stop_distance = None
         take_profit = float(tp_levels[0]["price"]) if tp_levels else None
         # #525: a pending order's creation-time size is only an estimate —
         # the fill re-sizes from the actual fill price — but the estimate
@@ -2219,7 +2246,11 @@ class TradeEngine:
         # ATR``, multiplier 1.0). The distance is sizing-only — it never
         # becomes ``order.stop_loss``, so no protective stop is armed.
         atr_distance = None
-        if size_from_stop is None and stop_distance is None:
+        # Gate on the CELL-absence verdict, never on the parsed value:
+        # ``stop_distance is None`` is also true for a present ``<= 0``
+        # cell, which must suppress — not arm — the fallback (pre-mortem
+        # on #601).
+        if size_from_stop is None and stop_distance_cell_absent:
             atr_distance = self._atr_sizing_distance(row)
         sizing_stop_price = size_from_stop
         if sizing_stop_price is None and atr_distance is not None:

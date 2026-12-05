@@ -29,6 +29,7 @@ from live_runner.ctrader_adapter import CTraderAuthTerminalError
 from live_runner.runtime import current_runtime
 from live_runner.shutdown import ShutdownCoordinator
 from shared.database import get_live_deployment, update_live_deployment_status
+from shared.db import core as _db_core
 from shared.models import LiveAccountConfig
 
 ACCOUNTS_ENV = Path(__file__).resolve().parents[2] / ".accounts.env"
@@ -158,8 +159,8 @@ class _PendingCancelAdapter:
 
 
 def _seed_stopped(database: Any) -> None:
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(
             database.LiveAccountModel(
                 id=ACCOUNT_ID,
@@ -332,8 +333,8 @@ def test_run_daemon_gates_submissions_on_the_injected_coordinator(
     restored to the process-wide coordinator - which this run also marked
     ``run_daemon_exit``, so it stays closed.
     """
-    database, _, _ = isolated_db_sandbox
-    database.init_db()
+    _database, _, _ = isolated_db_sandbox
+    _db_core.init_db()
     coordinator = ShutdownCoordinator(
         force_exit_fn=lambda code: pytest.fail("forced exit")
     )

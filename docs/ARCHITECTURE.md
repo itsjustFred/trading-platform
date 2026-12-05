@@ -13,9 +13,13 @@ Map of the top-level packages. Detail lives in the linked docs; decisions in
   runners, optimizer, walk-forward and `stats.py`. Contracts:
   `docs/cross-engine-backtest-contract.md`, `docs/sizing-semantics.md`,
   `docs/cleanup-16d1-money-path-semantics.md`.
-- `shared/` — canonical models (`models.py`), SQLite persistence
-  (`database.py`), constants (`DATA_DIR`, timeframes), money/fill-key/lot-grid
-  helpers, logging, Sentry, indicators. Largest and most depended-on package.
+- `shared/` — canonical models (`models.py`), SQLite persistence split by
+  owner: engine/session/migrations and the store ORM tables in `db/`
+  (`db/core.py`, `db/models.py`), backtest/portfolio/grid storage in
+  `backtest_store.py`, background-task/evidence storage in `tasks_store.py`,
+  and the live ledger/control state in `database.py`; constants (`DATA_DIR`,
+  timeframes), money/fill-key/lot-grid helpers, logging, Sentry, indicators.
+  Largest and most depended-on package.
 - `data_tools/` — OHLCV data: `catalog_builder.py`, `validate.py`,
   `resample.py`, `auto_download.py`, `dolthub_manager.py`,
   `downloaders/`. Layout: `docs/DATA_SOURCES.md`.
