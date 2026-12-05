@@ -184,12 +184,19 @@ def test_baseline_usable_rejects_a_non_positive_baseline():
     )
 
 
-def test_breached_kinds_fails_closed_when_last_equity_is_unset():
-    # ``observe`` always writes ``last_equity``, so the fallback is
-    # unreachable through live and backtest — pin that it reads as a TOTAL
-    # loss (both kinds breached), never as "no loss", so a hand-built or
-    # legacy series with no observation cannot silently disarm the breaker.
-    state = _series(day_start=100_000.0, peak=100_000.0, last=None)
+@pytest.mark.parametrize(
+    "last_equity",
+    [None, float("nan"), float("inf")],
+    ids=["unset", "nan", "inf"],
+)
+def test_breached_kinds_fails_closed_when_last_equity_is_unreadable(last_equity):
+    # ``observe`` always writes a finite ``last_equity``, so every case here
+    # is unreachable through live and backtest — pin that each reads as a
+    # TOTAL loss (both kinds breached), never as "no loss", so a hand-built
+    # or legacy series cannot silently disarm the breaker. NaN matters most:
+    # ``NaN >= limit`` is False, so the naive comparison would allow every
+    # entry through a breaker whose equity could not be read.
+    state = _series(day_start=100_000.0, peak=100_000.0, last=last_equity)
     assert loss_breaker_breached_kinds(state, _limits()) == ["daily", "drawdown"]
 
 

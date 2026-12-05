@@ -119,13 +119,9 @@ def load_ohlcv(
 #: portfolio the approximation under-trips: three symbols each down 2 %
 #: is a 6 % account loss with no trip. Until the breaker is evaluated on
 #: the shared-equity replay, a ruled multi-symbol run is a config error,
-#: not a silently optimistic backtest.
-LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE = (
-    "rules.loss_breaker requires a single-symbol run: the per-symbol "
-    "engines each measure the breaker against the full initial_capital "
-    "on their own equity curve, which under-trips on a portfolio — an "
-    "account-level breaker on the shared-equity replay is #603"
-)
+#: not a silently optimistic backtest. The message itself lives in
+#: ``runner.engines.contract`` so every seam raising it says the same
+#: words.
 
 
 def _loss_breaker_needs_single_symbol(config: BacktestConfig) -> bool:
@@ -191,7 +187,7 @@ class NativeAdapter(EngineAdapter):
         # on: a validate-only caller must not get a ruled multi-symbol
         # config that ``run()`` would refuse after work has been done.
         if _loss_breaker_needs_single_symbol(config):
-            errors.append(LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE)
+            errors.append(contract.LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE)
         return errors
 
     def run(
@@ -201,7 +197,7 @@ class NativeAdapter(EngineAdapter):
         progress_callback: ProgressCallback | None = None,
     ) -> BacktestResult:
         if _loss_breaker_needs_single_symbol(config):
-            raise ValueError(LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE)
+            raise ValueError(contract.LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE)
         rules_config = getattr(config, "rules", None)
         require_generated_strategy_approval(strategy_path)
         signal_key_errors = native_unsupported_signal_key_errors(strategy_path)

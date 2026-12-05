@@ -58,6 +58,7 @@ __all__ = [
     "EngineStatsKeys",
     "TIMEFRAME_ORDER",
     "ONE_LOWER_SPELLINGS",
+    "LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE",
 ]
 
 
@@ -571,6 +572,18 @@ BROKER_VOLUME_DROPPED_KEY = "broker_volume_dropped"
 #: arithmetic), so a sweep comparing it across runs reads latch events.
 LOSS_BREAKER_TRIPS_KEY = "loss_breaker_trips"
 LOSS_BREAKER_REFUSED_ENTRIES_KEY = "loss_breaker_refused_entries"
+
+#: The refusal a ruled multi-symbol run raises, at EVERY seam that can carry
+#: a rule (the job spec, ``expand_jobs``, ``NativeAdapter.validate_config``
+#: and ``run()``). One string lives here so the wording a caller sees cannot
+#: drift between seams — the drift is silent: each copy alone reads fine, and
+#: only a caller refusing at two seams in one run would notice.
+LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE = (
+    "rules.loss_breaker requires a single-symbol run: the per-symbol "
+    "engines each measure the breaker against the full initial_capital "
+    "on their own equity curve, which under-trips on a portfolio — an "
+    "account-level breaker on the shared-equity replay is #603"
+)
 
 #: Stats keys each configured rule MUST publish (``NativeAdapter`` refuses
 #: a run whose engine result lacks them, so a rule that publishes nothing

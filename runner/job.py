@@ -388,13 +388,7 @@ class JobSpec(BaseModel):
         """
         if self.rules is not None and self.rules.loss_breaker is not None:
             if len(self.symbols) > 1:
-                raise ValueError(
-                    "rules.loss_breaker requires a single-symbol run: the "
-                    "per-symbol jobs each measure the breaker against the "
-                    "full initial_capital on their own equity curve, which "
-                    "under-trips on a portfolio — an account-level breaker on "
-                    "the shared-equity replay is #603"
-                )
+                raise ValueError(engine_contract.LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE)
         return self
 
     @field_validator("symbols", mode="before")
@@ -491,13 +485,7 @@ def expand_jobs(spec: JobSpec) -> list[JobSpec]:
     """
     if spec.rules is not None and spec.rules.loss_breaker is not None:
         if len(spec.symbols) != 1:
-            raise ValueError(
-                "rules.loss_breaker requires a single-symbol run: the "
-                "per-symbol jobs each measure the breaker against the full "
-                "initial_capital on their own equity curve, which "
-                "under-trips on a portfolio — an account-level breaker on "
-                "the shared-equity replay is #603"
-            )
+            raise ValueError(engine_contract.LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE)
     jobs: list[JobSpec] = []
     seen: set[str] = set()
     for params in spec.param_sets:

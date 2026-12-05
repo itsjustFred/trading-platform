@@ -713,10 +713,8 @@ def test_validate_config_refuses_a_ruled_multi_symbol_run():
     # calls — the same single-symbol refusal ``run()`` raises must be
     # reported there too, or a validate-only caller gets a config ``run``
     # would refuse after work has been done.
-    from runner.engines.native_adapter import (
-        LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE,
-        NativeAdapter,
-    )
+    from runner.engines.contract import LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE
+    from runner.engines.native_adapter import NativeAdapter
     from tests.builders import make_backtest_config
 
     config = make_backtest_config(

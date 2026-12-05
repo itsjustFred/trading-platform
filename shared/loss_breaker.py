@@ -74,7 +74,12 @@ def strict_fraction(value: object, *, field_name: str) -> float:
 
 
 def utc_day_key(observed_at: datetime) -> str:
-    """The UTC calendar day ``observed_at`` falls on, as ``YYYY-MM-DD``."""
+    """The UTC calendar day ``observed_at`` falls on, as ``YYYY-MM-DD``.
+
+    A NAIVE timestamp is read as UTC — callers must not hand this local
+    wall time: SQLite stores naive UTC, and a caller with an aware
+    timestamp gets its own offset converted. Nothing else is assumed.
+    """
     if observed_at.tzinfo is None:
         aware = observed_at.replace(tzinfo=timezone.utc)
     else:
@@ -175,6 +180,12 @@ def loss_breaker_breached_kinds(
     equity is ``>=`` its fraction under the baseline (live's ``>=``: a
     breach AT the threshold counts).
 
+    An unreadable ``last_equity`` (``None``, or a non-finite value) fails
+    CLOSED: both kinds breach. It must never read as "all clear" — a NaN
+    in particular, because ``NaN >= limit`` is ``False`` and the naive
+    comparison would silently allow every entry through a breaker whose
+    equity could not be read.
+
     Caller preconditions, enforced at every call site today:
     ``loss_breaker_baseline_usable(state)`` (a non-positive baseline is
     unreadable, never "all clear") and ``limits.enabled`` (a disabled
@@ -183,7 +194,10 @@ def loss_breaker_breached_kinds(
     ``LossBreakerBreachError`` on an unusable stored row and is only
     reached with ``limits.enabled``), each check them first.
     """
-    current_equity = float(state.last_equity or 0.0)
+    current_equity = state.last_equity
+    if current_equity is None or not math.isfinite(current_equity):
+        return ["daily", "drawdown"]
+    current_equity = float(current_equity)
     daily_loss = (
         (state.day_start_equity - current_equity) / state.day_start_equity
     )

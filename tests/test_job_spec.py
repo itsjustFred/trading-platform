@@ -12,6 +12,8 @@ import yaml
 from pydantic import ValidationError
 
 import runner.job as rjob
+from runner.engines.base import BacktestConfig
+from runner.engines.contract import LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE
 from runner.engines.native_adapter import NativeAdapter
 from runner.job import (
     JobSpec,
@@ -342,6 +344,51 @@ def test_load_spec_refuses_a_multi_symbol_loss_breaker(store, tmp_path):
     spec_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
     with pytest.raises(JobSpecError, match=r"loss_breaker.*single-symbol"):
         load_spec(spec_path)
+
+
+def test_every_seam_raises_the_same_single_symbol_message(store, tmp_path):
+    # One message at all FOUR seams. The spec boundary and ``expand_jobs``
+    # each carried their own inline copy and drifted from the adapter's
+    # constant ("per-symbol jobs" vs "per-symbol engines"); each copy read
+    # fine alone, so only a caller refused at two seams in one run would
+    # notice the words change. The message now lives in
+    # ``runner.engines.contract`` and every seam raises that one string.
+    _data_root, sha = store
+    payload = _spec_payload(
+        sha,
+        symbols=["PARITY", "OTHER"],
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    with pytest.raises(ValidationError) as spec_error:
+        JobSpec.model_validate(payload)
+    assert LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE in str(spec_error.value)
+
+    # ``expand_jobs`` checks the copy it builds (``model_copy`` runs no
+    # validators), so widen one and refuse at the second seam.
+    spec = _spec(
+        sha,
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    widened = spec.model_copy(update={"symbols": ["PARITY", "OTHER"]})
+    with pytest.raises(ValueError) as expand_error:
+        expand_jobs(widened)
+    assert str(expand_error.value) == LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE
+
+    config = BacktestConfig(
+        strategy_name="two_symbol_decline",
+        symbols=["AAA", "BBB"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-03",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    adapter = NativeAdapter()
+    assert adapter.validate_config(config) == [LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE]
+    with pytest.raises(ValueError) as run_error:
+        adapter.run(config, "unused_strategy.py")
+    assert str(run_error.value) == LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE
 
 
 # ─── Expansion ───────────────────────────────────────────────────────────────
