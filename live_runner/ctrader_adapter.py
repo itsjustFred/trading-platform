@@ -18,6 +18,7 @@ from uuid import UUID, uuid4
 
 import pandas as pd
 
+from live_runner import ctrader_payload as _payload
 from live_runner.accounts_env import (
     DEFAULT_ACCOUNTS_ENV,
     parse_bool_env,
@@ -63,11 +64,6 @@ from live_runner.ledger.writer import LedgerReconciliationCause
 from live_runner.reconciliation.ctrader_scan import (
     BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
     CTraderBrokerCloseScan,
-    execution_price_presence,
-    resolve_execution_price,
-    resolve_execution_timestamp_ms,
-    resolve_filled_volume,
-    resolve_order_cumulative_volume,
 )
 from risk.signal_levels import (
     SL_METADATA_KEYS,
@@ -201,13 +197,6 @@ def _to_datetime_from_ms(timestamp_ms: int | float | None) -> datetime:
         return datetime.fromtimestamp(timestamp_value / 1000.0, tz=timezone.utc)
     except (TypeError, ValueError, OSError):
         return datetime.now(timezone.utc)
-
-
-def _to_float(value: Any, *, default: float = 0.0) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
 
 
 # ── cTrader volume unit contract ───────────────────────────────────────────────
@@ -3249,7 +3238,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         if order is None:
             return None
         trade_data = getattr(order, "tradeData", None)
-        volume = _to_float(getattr(trade_data, "volume", 0), default=0.0)
+        volume = _payload._to_float(getattr(trade_data, "volume", 0), default=0.0)
         if volume <= 0.0:
             return None
         return _broker_volume_to_qty(volume, self._scale_for(symbol).volume_per_qty)
@@ -7736,28 +7725,28 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
 
     @staticmethod
     def _resolve_execution_price(*, order: Any | None, deal: Any | None) -> float:
-        """Delegate to ``ctrader_scan.resolve_execution_price`` (#539)."""
-        return resolve_execution_price(order=order, deal=deal)
+        """Delegate to ``ctrader_payload.resolve_execution_price`` (#539)."""
+        return _payload.resolve_execution_price(order=order, deal=deal)
 
     @staticmethod
     def _execution_price_presence(*, order: Any | None, deal: Any | None) -> str:
-        """Delegate to ``ctrader_scan.execution_price_presence`` (#539)."""
-        return execution_price_presence(order=order, deal=deal)
+        """Delegate to ``ctrader_payload.execution_price_presence`` (#539)."""
+        return _payload.execution_price_presence(order=order, deal=deal)
 
     @staticmethod
     def _resolve_filled_volume(*, order: Any | None, deal: Any | None) -> float:
-        """Delegate to ``ctrader_scan.resolve_filled_volume`` (#539)."""
-        return resolve_filled_volume(order=order, deal=deal)
+        """Delegate to ``ctrader_payload.resolve_filled_volume`` (#539)."""
+        return _payload.resolve_filled_volume(order=order, deal=deal)
 
     @staticmethod
     def _resolve_execution_timestamp_ms(*, order: Any | None, deal: Any | None) -> int:
-        """Delegate to ``ctrader_scan.resolve_execution_timestamp_ms`` (#539)."""
-        return resolve_execution_timestamp_ms(order=order, deal=deal)
+        """Delegate to ``ctrader_payload.resolve_execution_timestamp_ms`` (#539)."""
+        return _payload.resolve_execution_timestamp_ms(order=order, deal=deal)
 
     @staticmethod
     def _resolve_order_cumulative_volume(order: Any | None) -> float:
-        """Delegate to ``ctrader_scan.resolve_order_cumulative_volume`` (#539)."""
-        return resolve_order_cumulative_volume(order)
+        """Delegate to ``ctrader_payload.resolve_order_cumulative_volume`` (#539)."""
+        return _payload.resolve_order_cumulative_volume(order)
 
     @staticmethod
     def _stated_order_cumulative_volume(order: Any | None) -> float | None:
@@ -7775,7 +7764,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             order, "executedVolume"
         ):
             return None
-        return _to_float(getattr(order, "executedVolume", 0.0))
+        return _payload._to_float(getattr(order, "executedVolume", 0.0))
 
     def _cumulative_qty_for_write(
         self, stated_volume: float | None, symbol: str | None

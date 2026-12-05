@@ -27,21 +27,18 @@ module and ``ctrader_adapter`` - ``get_live_signal_account_id``,
 Each module binds its own reference, so ``monkeypatch.setattr`` on
 ``live_runner.ctrader_adapter.<name>`` does NOT reach the scan code; patch
 ``live_runner.reconciliation.ctrader_scan.<name>`` (or the
-``shared.database`` attribute) instead. The payload readers (#539) keep a
-single dispatch point: the scan calls ``self._resolve_*`` like it always
-did, ``CTraderLiveAdapter``'s staticmethods delegate to the module functions
-below, and patching ``CTraderLiveAdapter._resolve_*`` steers BOTH the
-adapter's own paths and the scan. For these five readers the live patch
-targets are ``CTraderLiveAdapter._resolve_*`` /
-``live_runner.ctrader_adapter.<name>`` - patching
-``ctrader_scan.resolve_*`` directly is a dead target, because the adapter
-wrappers bind their own module-level names.
+``shared.database`` attribute) instead. The payload readers (#539) live in
+the leaf module ``live_runner.ctrader_payload``, which neither side
+re-exports: the scan calls ``self._resolve_*`` like it always did and
+``CTraderLiveAdapter``'s staticmethods delegate through the module object,
+so patching ``CTraderLiveAdapter._resolve_*`` steers BOTH the adapter's own
+paths and the scan, and patching ``ctrader_payload.<name>`` steers
+everything at once.
 """
 
 from __future__ import annotations
 
 import asyncio
-import math
 import time
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
@@ -66,7 +63,6 @@ from shared.database import (
     resolve_ledger_reconciliation_flag,
 )
 from shared.logging import get_logger
-from shared.models import PRICE_ABSENT, PRICE_OBSERVED, PRICE_SENT_BAD
 
 # The moved code logs through the adapter's logger so record metadata
 # (``name``) is unchanged by the extraction.
@@ -169,124 +165,11 @@ _TERMINAL_ORDER_STATUS_NAMES = frozenset(
 #
 # The pieces of the scan with no adapter state, broker client or database
 # access live here as module-level functions taking explicit inputs, so they
-# can be tested directly. ``CTraderLiveAdapter``'s ``_resolve_*`` staticmethods
-# delegate to the payload readers below; the scan keeps calling
+# can be tested directly. The payload field readers the scan shares with the
+# adapter's stream path live one level down in the leaf module
+# ``live_runner.ctrader_payload``; the scan reaches them only through
 # ``self._resolve_*`` so the adapter member stays the single dispatch point
-# for both the stream and reconcile paths (#539 pre-mortem).
-
-
-def resolve_execution_price(*, order: Any | None, deal: Any | None) -> float:
-    """The best readable execution price, or 0.0 when none is readable.
-
-    Guarded exactly as ``resolve_filled_volume`` below: finite and positive. It used to test
-    truthiness alone, which admitted a negative price and - worse - NaN, because ``if value:``
-    is true for NaN. A NaN row makes ``avg(actual_price)`` NaN and makes ``WHERE actual_price >
-    x`` silently skip it, so neither was a cosmetic problem.
-
-    0.0 remains the "could not be read" answer rather than an error: refusing the row would
-    drop ``filled_qty``, and a fill the database never saw is how a duplicate live order gets
-    submitted. What a reader needs is to know that the price is not evidence, and that is
-    ``execution_price_presence``, stored in ``actual_price_observed``.
-    """
-    if deal is not None:
-        value = _ctrader_adapter._to_float(getattr(deal, "executionPrice", 0.0))
-        if math.isfinite(value) and value > 0:
-            return value
-    if order is not None:
-        value = _ctrader_adapter._to_float(getattr(order, "executionPrice", 0.0))
-        if math.isfinite(value) and value > 0:
-            return value
-    return 0.0
-
-
-def execution_price_presence(*, order: Any | None, deal: Any | None) -> str:
-    """Whether a price was observed, sent-but-unusable, or never sent at all.
-
-    Three states, not two, and the third is why this exists. ``resolve_execution_price``
-    returns ``0.0`` for two different situations and a reader of the stored row cannot tell
-    them apart:
-
-        observed   a finite, positive price was read from the deal or the order
-        sent_bad   the broker sent a price and it is unusable (zero, negative, non-finite)
-        absent     no price was sent at all, on either payload
-
-    ``0.0`` is therefore never ``observed``. A price of exactly zero is ``sent_bad``, which is the
-    point: it looks like a price and is not one.
-
-    The deal is checked before the order because that is the resolver's own precedence - a
-    deal price is the executed one, an order price a fallback.
-
-    Read-only and side-effect free: it logs nothing, so a caller may ask without a second
-    copy of whatever ``resolve_execution_price`` already said.
-    """
-    for payload in (deal, order):
-        if payload is None:
-            continue
-        raw = getattr(payload, "executionPrice", None)
-        if raw is None:
-            continue
-        # ``executionPrice`` is an ``optional double``, so presence separates a sent zero from an
-        # omitted field. A payload without ``HasField`` (a test double, a replay adapter) has
-        # only the attribute being present at all, which is the same fallback the resolver
-        # uses - the value test below still decides.
-        has_field = getattr(payload, "HasField", None)
-        if has_field is not None:
-            try:
-                if not bool(has_field("executionPrice")):
-                    continue
-            except (TypeError, ValueError):
-                continue
-        value = _ctrader_adapter._to_float(raw)
-        if math.isfinite(value) and value > 0:
-            return PRICE_OBSERVED
-        return PRICE_SENT_BAD
-    return PRICE_ABSENT
-
-
-def resolve_filled_volume(*, order: Any | None, deal: Any | None) -> float:
-    if deal is not None:
-        for attribute in ("filledVolume", "volume"):
-            value = _ctrader_adapter._to_float(getattr(deal, attribute, 0.0))
-            if math.isfinite(value) and value > 0:
-                return value
-    if order is not None:
-        value = _ctrader_adapter._to_float(getattr(order, "executedVolume", 0.0))
-        if math.isfinite(value) and value > 0:
-            return value
-    return 0.0
-
-
-def resolve_execution_timestamp_ms(*, order: Any | None, deal: Any | None) -> int:
-    if deal is not None:
-        for attribute in ("executionTimestamp", "utcLastUpdateTimestamp"):
-            value = _ctrader_adapter._to_float(
-                getattr(deal, attribute, 0.0), default=0.0
-            )
-            if value > 0:
-                return int(value)
-    if order is not None:
-        value = _ctrader_adapter._to_float(
-            getattr(order, "utcLastUpdateTimestamp", 0.0), default=0.0
-        )
-        if value > 0:
-            return int(value)
-    return 0
-
-
-def resolve_order_cumulative_volume(order: Any | None) -> float:
-    """The order's cumulative executed volume, in broker units, or 0.0 when unreadable.
-
-    ``ProtoOAOrder.executedVolume`` is the total filled on the order so far - not this
-    event's slice. It is what the persistence cap compares against, and it strictly
-    increases per fill, which is why it is also part of the fill's identity when the broker
-    sent no per-fill id.
-    """
-    if order is None:
-        return 0.0
-    value = _ctrader_adapter._to_float(getattr(order, "executedVolume", 0.0))
-    if math.isfinite(value) and value > 0:
-        return value
-    return 0.0
+# for both paths (#539 pre-mortem).
 
 
 def merge_scan_ranges(ranges: list[list[int]]) -> list[list[int]]:
