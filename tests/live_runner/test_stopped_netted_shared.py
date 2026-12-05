@@ -939,6 +939,33 @@ def test_netted_stop_refuses_when_the_sibling_set_reread_fails(
     assert blocked, "the refusal must be logged under its own alert"
 
 
+def test_netted_stop_refuses_a_crypto_pair_a_sibling_only_configures(
+    isolated_db_sandbox,
+) -> None:
+    """One pair is one symbol however the sibling's config spells it.
+
+    The split compares its two sides in ``crypto_pair_key`` form. The
+    sibling's configured ``symbols`` come straight from its row, so they can
+    arrive spelled ``BTC/USD`` while the stopped deployment's signals - and
+    the broker - say ``BTCUSD``: comparing the sibling's configured list raw
+    leaves the pair "exclusive" and the sweep flattens the sibling's live
+    position on it, the exact failure this split exists to prevent.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    # Only the config carries the other spelling here: the sibling has no
+    # signal row at all, so the signal sets cannot reconcile the two.
+    _add_sibling(database, symbols=["BTC/USD"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="BTC/USD", broker_order_id="BRK-C-2")
+    adapter = _NettedAdapter()
+
+    ledger = _enforce_shared(database, adapter)
+
+    assert adapter.flattened_symbols == []
+    assert ledger == set()
+    assert not _stamped(database)
+
+
 def test_netted_stop_refuses_a_spread_betting_account(
     isolated_db_sandbox, caplog
 ) -> None:
