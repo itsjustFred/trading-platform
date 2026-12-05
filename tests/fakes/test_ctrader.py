@@ -1661,3 +1661,177 @@ def test_flatten_symbols_leaves_a_foreign_symbols_working_order_alone() -> None:
         """
     ).format(repo=str(repo))
     _run_adapter_script(code, repo)
+
+
+def test_flatten_symbols_fails_closed_when_the_post_close_position_read_fails() -> None:
+    """An unreadable post-close position read fails every wanted symbol closed.
+
+    ``_rebuild_position_book_maps`` refetches the book after the closes ran,
+    and returns ``None`` when that fetch fails - "the book could not be read"
+    is not evidence of flat. Reading the failed fetch as an empty map instead
+    would report the sweep complete and let the caller stamp the deployment
+    enforced over positions the broker may never have closed, which is the
+    failure this re-read exists to prevent. Same subprocess constraint as the
+    other adapter scenarios.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    code = textwrap.dedent(
+        """
+        import asyncio
+        import sys
+
+        sys.path.insert(0, {repo!r})
+        from tests.fakes.ctrader import (
+            FakeCTraderBroker,
+            FakeCTraderSymbol,
+            fake_ctrader_transport,
+        )
+        from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+        broker = FakeCTraderBroker(
+            account_id=46736452,
+            symbols=[FakeCTraderSymbol.fx("EURUSD", 1)],
+            mark_prices={{"EURUSD": 1.1}},
+            positions=[
+                {{
+                    "symbol": "EURUSD",
+                    "position_id": 500001,
+                    "side": 1,
+                    "volume": 50_000,
+                    "entry_price": 1.1,
+                }}
+            ],
+        )
+        with fake_ctrader_transport(broker) as (b, client):
+            adapter = CTraderLiveAdapter(
+                app_id="app",
+                app_secret="secret",
+                access_token="token",
+                account_id="46736452",
+                demo=True,
+                connect_max_attempts=1,
+                connect_timeout_seconds=10,
+            )
+
+            async def main():
+                await adapter.connect()
+                # Fail only the position read that follows the closes: the
+                # same read inside the close half still answers, so the
+                # closes themselves land.
+                reads = 0
+                real_fetch = adapter._fetch_open_positions
+
+                async def _fetch_then_outage():
+                    nonlocal reads
+                    reads += 1
+                    if reads == 1:
+                        return await real_fetch()
+                    raise RuntimeError("post-close position book unreadable")
+
+                adapter._fetch_open_positions = _fetch_then_outage
+
+                outcome = await adapter.flatten_symbols(["EURUSD"])
+                adapter._fetch_open_positions = real_fetch
+                assert not outcome.complete, outcome.describe()
+                unreadable = [
+                    item
+                    for item in outcome.failed
+                    if ":post-close-unreadable" in item
+                ]
+                assert unreadable == ["EURUSD:post-close-unreadable"], (
+                    outcome.failed
+                )
+                broker.advance(1.0)
+                assert await adapter.get_positions() == []
+                await adapter.disconnect()
+
+            asyncio.run(main())
+        print("ok")
+        """
+    ).format(repo=str(repo))
+    _run_adapter_script(code, repo)
+
+
+def test_flatten_symbols_with_no_wanted_symbol_reads_nothing() -> None:
+    """An all-blank symbol list sweeps nothing and reads nothing.
+
+    ``crypto_pair_key`` drops every blank name, so ``flatten_symbols(["", "
+    "])`` names no symbol at all. A wanted set that is already empty has
+    nothing to cancel, nothing to close and nothing to verify: every one of
+    those steps is a broker round-trip, and the post-close book rebuild even
+    refreshes the adapter's cached position maps. The sweep must return an
+    empty outcome without touching the broker. Same subprocess constraint as
+    the other adapter scenarios.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    code = textwrap.dedent(
+        """
+        import asyncio
+        import sys
+
+        sys.path.insert(0, {repo!r})
+        from tests.fakes.ctrader import (
+            FakeCTraderBroker,
+            FakeCTraderSymbol,
+            fake_ctrader_transport,
+        )
+        from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+        broker = FakeCTraderBroker(
+            account_id=46736452,
+            symbols=[FakeCTraderSymbol.fx("EURUSD", 1)],
+            mark_prices={{"EURUSD": 1.1}},
+            positions=[
+                {{
+                    "symbol": "EURUSD",
+                    "position_id": 500001,
+                    "side": 1,
+                    "volume": 50_000,
+                    "entry_price": 1.1,
+                }}
+            ],
+        )
+        with fake_ctrader_transport(broker) as (b, client):
+            adapter = CTraderLiveAdapter(
+                app_id="app",
+                app_secret="secret",
+                access_token="token",
+                account_id="46736452",
+                demo=True,
+                connect_max_attempts=1,
+                connect_timeout_seconds=10,
+            )
+
+            async def main():
+                await adapter.connect()
+                reads = 0
+                real_fetch = adapter._fetch_open_positions
+                real_reconcile = adapter._reconcile_state
+
+                async def _fetch():
+                    nonlocal reads
+                    reads += 1
+                    return await real_fetch()
+
+                async def _reconcile():
+                    nonlocal reads
+                    reads += 1
+                    return await real_reconcile()
+
+                adapter._fetch_open_positions = _fetch
+                adapter._reconcile_state = _reconcile
+                reads = 0
+
+                outcome = await adapter.flatten_symbols(["", "  "])
+                assert outcome.failed == (), outcome.describe()
+                assert outcome.unknown == (), outcome.describe()
+                assert reads == 0, f"an empty wanted set read the broker {{reads}}x"
+                # The close half never ran, so the position is untouched.
+                assert await adapter.get_positions() != []
+                await adapter.disconnect()
+
+            asyncio.run(main())
+        print("ok")
+        """
+    ).format(repo=str(repo))
+    _run_adapter_script(code, repo)

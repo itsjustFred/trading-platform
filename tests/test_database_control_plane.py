@@ -769,3 +769,34 @@ def test_scoped_stop_helpers_reject_an_empty_deployment_id(
             database.list_live_deployment_entry_signal_ids(bad)
         with pytest.raises(ValueError, match="deployment id"):
             database.list_live_deployment_order_refs_by_symbol(bad)
+
+
+def test_list_live_deployment_signal_symbols_with_no_deployment_ids_reads_nothing(
+    isolated_db_sandbox, monkeypatch
+) -> None:
+    """An empty id list is answered from the guard, not from the database.
+
+    ``crypto_pair_key`` drops every blank name, so a caller whose deployment
+    ids are all blank reaches the store with an empty set. Issuing the query
+    anyway would run ``IN ()`` - a predicate with no values, which every
+    backend treats as "match nothing" and some refuse outright - and cost a
+    session on a sweep that runs every tick. The empty answer is the same
+    either way, so the only thing that can pin the guard is the absence of
+    the read.
+    """
+    database, _, _ = isolated_db_sandbox
+    from shared.database import list_live_deployment_signal_symbols
+
+    inits = 0
+    real_init_db = database.init_db
+
+    def _counting_init_db() -> None:
+        nonlocal inits
+        inits += 1
+        real_init_db()
+
+    monkeypatch.setattr(database, "init_db", _counting_init_db)
+
+    assert list_live_deployment_signal_symbols([]) == ({}, set())
+    assert list_live_deployment_signal_symbols(["", "  "]) == ({}, set())
+    assert inits == 0, "an empty id list must not open a session"

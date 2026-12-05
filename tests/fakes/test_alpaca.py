@@ -1729,3 +1729,114 @@ def test_flatten_symbols_still_reports_a_position_that_never_clears(
     assert outcome.complete is False
     assert outcome.failed == ("AAPL",)
     assert client.close_calls == [AAPL]
+
+
+def test_flatten_symbols_fails_closed_when_the_cancel_verification_read_fails(
+    monkeypatch,
+) -> None:
+    """An unreadable cancel-verification re-read abandons the flatten.
+
+    The broker's acceptance of a cancel is not proof it applied: Alpaca paper
+    keeps an accepted cancel listed for ~0.5-1.0 s (#569), so the disarm
+    re-reads the symbol's working book inside a bounded window before it lets
+    the close run. A broker outage during that re-read is not evidence the book
+    is clear, and reading it as clear is the one way a position closes with its
+    protections still resting - so the symbol is reported ``verify:`` and the
+    sweep fails closed.
+    """
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0}, fill_seconds=0.0)
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+    real_book = adapter._working_book_on_symbol
+    reads = 0
+
+    async def _book_then_outage(_client, _symbol):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return await real_book(_client, _symbol)
+        raise RuntimeError("order book unreadable")
+
+    monkeypatch.setattr(adapter, "_working_book_on_symbol", _book_then_outage)
+
+    outcome = asyncio.run(adapter.flatten_symbols([AAPL]))
+
+    assert outcome.complete is False
+    assert outcome.failed == ("AAPL:verify:order book unreadable",)
+    assert client.close_calls == [], "an unverified disarm must not close"
+
+
+def test_flatten_symbols_never_closes_a_position_the_read_already_saw_flat(
+    monkeypatch,
+) -> None:
+    """A flat position row is not a position for the close decision.
+
+    ``_position_qty_on_symbols`` feeds the per-symbol flatten the position
+    quantity it read, and ``skip_close`` for every symbol absent from that map.
+    A broker can list a position whose quantity is zero - a residue a close
+    left, dust - and counting it would hand the flatten a ``position_qty`` of
+    ``0.0`` with ``skip_close`` off, so a ``close_position`` call that can only
+    fail runs on a symbol with nothing to close. The sweep then reports a
+    failure that can never resolve, and a stopped deployment never stamps.
+    """
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    class _FlatRowClient(FakeAlpacaTradingClient):
+        """A broker that still lists a zero-quantity position."""
+
+        def get_all_positions(self):
+            return list(self.positions.values())
+
+    client = _FlatRowClient(mark_prices={AAPL: 100.0}, fill_seconds=0.0)
+    client.positions[AAPL] = FakeAlpacaPositionRow(
+        symbol=AAPL, qty=0.0, avg_entry_price=100.0
+    )
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+
+    outcome = asyncio.run(adapter.flatten_symbols([AAPL]))
+
+    assert outcome.failed == ()
+    assert outcome.complete is True
+    assert client.close_calls == [], "a flat position is not closed"
+
+
+def test_flatten_symbols_with_no_wanted_symbol_reads_no_book(monkeypatch) -> None:
+    """An all-blank symbol list sweeps nothing and reads nothing.
+
+    ``crypto_pair_key`` drops every blank name, so ``flatten_symbols(["", "
+    "])`` names no symbol at all. The sweep must return an empty outcome
+    without a broker round-trip: a wanted set that is already empty has
+    nothing to dis-arm, nothing to close and nothing to verify, and a book it
+    cannot fail to re-read is not a book worth re-reading.
+    """
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    reads = 0
+
+    class _CountingClient(FakeAlpacaTradingClient):
+        def get_all_positions(self):
+            nonlocal reads
+            reads += 1
+            return super().get_all_positions()
+
+    client = _CountingClient(mark_prices={AAPL: 100.0}, fill_seconds=0.0)
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+
+    outcome = asyncio.run(adapter.flatten_symbols(["", "  "]))
+
+    assert outcome.failed == ()
+    assert outcome.completed == 0
+    assert reads == 0, "an empty wanted set must not read the book"
