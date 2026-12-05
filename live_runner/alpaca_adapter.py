@@ -518,7 +518,12 @@ def _order_class_text(order: Any) -> str:
 #: ``pending_*`` - still counts as live for protection purposes (a
 #: ``pending_cancel`` order can still fill in a cancel/fill race). This set
 #: drives the ancestor walk, exit markers, the heal and reprotect reconcile,
-#: and ``_iter_working_items``; it is NOT the sweeps' resting-leg boundary.
+#: ``_iter_working_items``, the exit plan's protection filter
+#: (``_add_exit_protection_candidate``), the trailing path's amendable-stop
+#: boundary (``_protective_stop_of``) and the exit's post-cancel re-read
+#: (``_working_ids_for_symbol``); it is NOT the sweeps' resting-leg boundary
+#: (``_SWEEP_GONE_LEG_STATUSES`` below), and every one of those readers is
+#: pinned against it in ``tests/test_alpaca_adapter.py``.
 _TERMINAL_ORDER_STATUSES = frozenset(
     {"filled", "canceled", "expired", "rejected", "done_for_day", "replaced"}
 )
@@ -3774,6 +3779,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         Both listings are needed: the ``status=open`` page sees top-level orders
         and OCO legs, the ``status=all`` page of filled parents sees a held
         bracket stop leg that no open listing returns (#174).
+
+        "Working" here is ``_TERMINAL_ORDER_STATUSES`` - the general
+        order-state boundary, not the sweeps' ``_SWEEP_GONE_LEG_STATUSES`` -
+        and it must stay the set the exit plan filtered its cancel ids by
+        (``_add_exit_protection_candidate``), because this result is
+        intersected with exactly those ids: a reader that disagreed about
+        ``done_for_day`` would hold the exit open on an order the plan never
+        cancelled. Nor is such an order one a cancel leaves behind - an
+        accepted cancel reads back ``canceled``/``pending_cancel`` - and a leg
+        that resumes next session on a now-flat symbol is the sweeps' job,
+        where ``_SWEEP_GONE_LEG_STATUSES`` keeps it resting.
         """
         orders = await self._listed_working_orders(client, {symbol})
         ids: set[str] = set()

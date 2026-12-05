@@ -592,7 +592,14 @@ def _working(order: object) -> bool:
 
 
 def _resting(order: object) -> bool:
-    """Whether a bracket leg still rests at the broker (any non-terminal status)."""
+    """Whether a leg still holds a position's quantity (the general terminal set).
+
+    This one models the *broker's* reservation rule - what a close is refused
+    over - so it reads the general ``_TERMINAL_ORDER_STATUSES``. The sweeps'
+    resting boundary is the narrower-one-status ``_SWEEP_GONE_LEG_STATUSES``
+    below: ``done_for_day`` does not reserve quantity today, but it resumes
+    next session, so the sweeps still rest it.
+    """
     return (
         str(getattr(order, "status", "new")).strip().lower()
         not in _TERMINAL_ORDER_STATUSES
@@ -1626,7 +1633,10 @@ def test_the_verify_window_itself_covers_papers_settle_lag() -> None:
     The recorder is passed in rather than monkeypatched over
     ``asyncio.sleep``: a process-wide patch would also silence the waits of
     any other coroutine alive in this worker, and these numbers are the
-    whole point of the test.
+    whole point of the test. A new test of this window - or a new caller of
+    it - has to record the ``sleep`` it injects, never the module-level
+    ``asyncio.sleep``: patching that one is what would make this guard
+    measure nothing (#606 review).
     """
     sleeps: list[float] = []
 
@@ -5097,6 +5107,33 @@ def test_working_ids_for_symbol_excludes_terminal_parents_and_legs() -> None:
     assert ids == {"tp-leg"}
 
 
+def test_the_exits_cancel_readers_agree_on_the_terminal_boundary() -> None:
+    """The exit's plan-time filter and its post-cancel re-read read one set.
+
+    ``_working_ids_for_symbol`` is intersected with the ids the exit plan
+    cancelled, so the two readers cannot disagree about a status without the
+    exit being held open on an order it never cancelled - or released over
+    one it did. ``done_for_day`` is the only status the sweeps keep resting
+    that this boundary does not, so it is the whole of the disagreement
+    either reader could introduce here (#606 review). The sweeps still rest
+    such a leg; this reader must not, or the exit waits on an id the plan
+    does not contain.
+    """
+    client = _BracketPositionClient(
+        positions=[_FakePosition("AAPL", 10.0)], take_profit_filled=True
+    )
+    client.parent.legs[1].status = "done_for_day"
+    adapter = _adapter(client)
+
+    candidates = adapter._exit_protection_candidates_from_orders(
+        client.orders + client.parents, symbol="AAPL", side="sell"
+    )
+    ids = asyncio.run(adapter._working_ids_for_symbol(client, "AAPL"))
+
+    assert candidates == []
+    assert ids == set()
+
+
 def test_the_sweep_boundaries_match_the_adapter() -> None:
     """The status-boundary copies cannot drift apart unnoticed.
 
@@ -5126,6 +5163,22 @@ def test_the_resting_boundary_names_every_alpaca_status() -> None:
     assert frozenset(_SWEEP_GONE_LEG_STATUSES) | frozenset(
         _NON_TERMINAL_LEG_STATUSES
     ) == {status.value for status in OrderStatus}
+
+
+def test_the_sweep_gone_set_never_names_a_working_order() -> None:
+    """No status the platform still calls working is gone for the sweeps.
+
+    ``_ALPACA_WORKING_ORDER_STATUSES`` is what ``order_state`` reports as
+    working, so a status in both sets would let the sweeps treat as gone an
+    order the rest of the platform believes is still reserving quantity
+    (#606 review). The two sets are spelled independently - a denylist here,
+    an allowlist there - and this is what keeps the spelling from drifting
+    into contradicting each other. Read off the adapter's sets rather than
+    this file's mirror, so the production boundary is what is checked.
+    """
+    assert not alpaca_module._SWEEP_GONE_LEG_STATUSES & frozenset(
+        alpaca_module._ALPACA_WORKING_ORDER_STATUSES
+    )
 
 
 def test_reconcile_reprotect_orders_uses_and_advances_the_watermark(
@@ -5761,7 +5814,18 @@ def test_protective_stop_tolerates_an_unreadable_qty() -> None:
     assert stop.qty is None
 
 
-def test_protective_stop_ignores_a_terminal_candidate() -> None:
+@pytest.mark.parametrize("status", sorted(_TERMINAL_ORDER_STATUSES))
+def test_protective_stop_ignores_a_terminal_candidate(status: str) -> None:
+    """No terminal stop is amendable, in every terminal spelling.
+
+    ``_TERMINAL_ORDER_STATUSES`` now decides what the trailing path may amend
+    as well as what the order-state readers see, so a status is only ever
+    added to it by a decision about both. Parametrized over the whole set -
+    not the one status a test happened to use - because a stop the broker
+    already filled or cancelled cannot be re-priced, and offering one for
+    amendment moves a protection that no longer exists while the log says it
+    was trailed.
+    """
     from live_runner.alpaca_adapter import _protective_stop_of
 
     order = {
@@ -5769,12 +5833,34 @@ def test_protective_stop_ignores_a_terminal_candidate() -> None:
         "symbol": "AAPL",
         "side": "sell",
         "order_type": "stop",
-        "status": "filled",
+        "status": status,
         "stop_price": 190.0,
         "qty": 1.0,
     }
 
     assert _protective_stop_of(order, order, {"AAPL": "sell"}) is None
+
+
+def test_protective_stop_still_offers_a_working_stop() -> None:
+    """The guard above does not hide a stop that is still working.
+
+    Without this the parametrized test would pass on a candidate filter that
+    rejects everything, which is the same fail-closed-looking bug in the
+    other direction: the trailing path refuses to amend a live stop.
+    """
+    from live_runner.alpaca_adapter import _protective_stop_of
+
+    order = {
+        "id": "stop-1",
+        "symbol": "AAPL",
+        "side": "sell",
+        "order_type": "stop",
+        "status": "held",
+        "stop_price": 190.0,
+        "qty": 1.0,
+    }
+
+    assert _protective_stop_of(order, order, {"AAPL": "sell"}) is not None
 
 
 def test_list_protective_stops_isolates_a_malformed_candidate() -> None:
