@@ -4605,6 +4605,17 @@ class TradeEngine:
                     "flatten_on_trip": self._loss_breaker_flatten,
                 }
             }
+        # The CONFIGURED rule set, verbatim: ``meta.data["rules"]`` above
+        # carries engine-resolved grids with provenance keys (``sources``,
+        # ``pct_*``) that the rule models forbid, so it cannot round-trip
+        # through ``BacktestRuleSet`` — the optimizer crashed re-validating
+        # it. ``rules_config`` is what a consumer rebuilds trials from.
+        # Published only when a rule is configured, keeping rule-free
+        # results byte-identical (golden fixtures pin that).
+        if self.config.rules is not None:
+            rules_config = self.config.rules.model_dump(exclude_none=True)
+            if rules_config:
+                result.meta.data["rules_config"] = rules_config
         return result
 
     def _resolve_two_sided_slippage(self, frame: pd.DataFrame) -> None:

@@ -551,6 +551,16 @@ class NativeAdapter(EngineAdapter):
         # meta (golden fixtures pin that).
         if merged_rules:
             meta.data["rules"] = merged_rules
+        # The CONFIGURED rule set verbatim (each engine publishes it too;
+        # the adapter result's meta is rebuilt here, so it is set from the
+        # run config). ``rules`` above holds resolved per-symbol grids
+        # with provenance keys the rule models forbid — consumers that
+        # rebuild a run (the optimizer's trials) need THIS block to
+        # round-trip through ``BacktestRuleSet``.
+        if rules_config is not None:
+            configured_rules = rules_config.model_dump(exclude_none=True)
+            if configured_rules:
+                meta.data["rules_config"] = configured_rules
 
         result = BacktestResult(
             meta=meta,

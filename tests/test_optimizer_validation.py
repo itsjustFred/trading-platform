@@ -420,15 +420,15 @@ def test_runtime_config_round_trips_a_configured_rule(tmp_path: Path):
     # target metric and promotion decision are computed on a rule-FREE
     # run while the base artifact advertised the rule — the only trace
     # being that ``loss_breaker_trips`` never appears in the trial stats.
+    # ``rules_config`` — the configured rule set published verbatim — is
+    # the authoritative source.
     result = _base_result(tmp_path)
-    result.meta.data["rules"] = {
+    result.meta.data["rules_config"] = {
         "loss_breaker": {
-            "GOLD1": {
-                "enabled": True,
-                "daily_loss_fraction": 0.05,
-                "max_drawdown_fraction": 0.2,
-                "flatten_on_trip": False,
-            }
+            "enabled": True,
+            "daily_loss_fraction": 0.05,
+            "max_drawdown_fraction": 0.2,
+            "flatten_on_trip": False,
         }
     }
 
@@ -444,14 +444,117 @@ def test_runtime_config_round_trips_a_configured_rule(tmp_path: Path):
     }
 
 
+def test_runtime_config_round_trips_a_broker_volume_rule(tmp_path: Path):
+    # Regression: the resolved ``rules`` meta a ruled run publishes for
+    # ``broker_volume`` carries provenance keys (``sources`` …) that
+    # ``BrokerVolumeRule`` forbids — round-tripping THAT crashed every
+    # trial in ``build_backtest_config``. ``rules_config`` carries the
+    # configured rule verbatim, so the runtime validates.
+    from runner.run_request import EngineRunRequest, build_backtest_config
+
+    result = _base_result(tmp_path)
+    result.meta.data["rules_config"] = {
+        "broker_volume": {
+            "mode": "refuse",
+            "min_volume": 0.01,
+            "volume_step": 0.01,
+        }
+    }
+    # The resolved per-symbol grid a real ruled run also publishes —
+    # with the provenance keys that must NOT leak into the runtime.
+    result.meta.data["rules"] = {
+        "broker_volume": {
+            "GOLD1": {
+                "mode": "refuse",
+                "min_volume": 0.01,
+                "volume_step": 0.01,
+                "sources": {"min_volume": "param:min_lot"},
+            }
+        }
+    }
+
+    runtime = optimizer_module._runtime_config_from_base_result(result)
+
+    assert runtime["rules"] == {
+        "broker_volume": {
+            "mode": "refuse",
+            "min_volume": 0.01,
+            "volume_step": 0.01,
+        }
+    }
+    config = build_backtest_config(
+        EngineRunRequest(
+            engine_name="native",
+            strategy_name="s",
+            symbols=("GOLD1",),
+            timeframe="1h",
+            start_date="2024-01-01",
+            end_date="2024-12-31",
+            rules=runtime["rules"],
+        )
+    )
+    assert config.rules is not None
+    assert config.rules.broker_volume is not None
+    assert config.rules.broker_volume.min_volume == pytest.approx(0.01)
+
+
+def test_runtime_config_round_trips_combined_rules_into_a_trial_request(
+    tmp_path: Path,
+):
+    # A base ruled with BOTH rules must round-trip both — and a trial
+    # ``EngineRunRequest`` splatted with the whole runtime snapshot must
+    # validate through ``build_backtest_config`` exactly like the
+    # optimizer's cell runner builds it.
+    from runner.run_request import EngineRunRequest, build_backtest_config
+
+    result = _base_result(tmp_path)
+    result.meta.data["rules_config"] = {
+        "broker_volume": {"mode": "round_up", "min_volume": 0.01},
+        "loss_breaker": {
+            "daily_loss_fraction": 0.07,
+            "flatten_on_trip": True,
+        },
+    }
+
+    runtime = optimizer_module._runtime_config_from_base_result(result)
+
+    assert runtime["rules"] == {
+        "broker_volume": {"mode": "round_up", "min_volume": 0.01},
+        "loss_breaker": {
+            "daily_loss_fraction": 0.07,
+            "flatten_on_trip": True,
+        },
+    }
+    request = EngineRunRequest(
+        engine_name="native",
+        strategy_name="s",
+        symbols=("GOLD1",),
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-12-31",
+        initial_capital=100_000.0,
+        parameters={},
+        **dict(runtime),
+    )
+    config = build_backtest_config(request)
+    assert config.rules is not None
+    assert config.rules.broker_volume is not None
+    assert config.rules.broker_volume.mode == "round_up"
+    assert config.rules.loss_breaker is not None
+    assert config.rules.loss_breaker.daily_loss_fraction == pytest.approx(0.07)
+    assert config.rules.loss_breaker.flatten_on_trip is True
+
+
 def test_runtime_config_leaves_rules_unset_for_a_rule_free_base(tmp_path: Path):
     # The snapshot must stay byte-identical for a rule-free base: no
-    # ``rules`` key value to invent, and rule-free runs keep their stats.
+    # ``rules`` key at all — ``EngineRunRequest.rules`` defaults to
+    # ``None``, so an explicit ``None`` would only add a key a rule-free
+    # run never published.
     result = _base_result(tmp_path)
 
     runtime = optimizer_module._runtime_config_from_base_result(result)
 
-    assert runtime["rules"] is None
+    assert "rules" not in runtime
 
 
 # ─── Mutation hardening: penalty margin + empty-study guard ─────────────────

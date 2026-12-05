@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from itertools import combinations
 from pathlib import Path
-from typing import Any, Callable, NoReturn
+from typing import Any, Callable, NoReturn, get_args
 from uuid import uuid4
 
 import optuna
@@ -19,6 +19,7 @@ from data_tools.auto_download import ensure_backtest_data, has_sufficient_segmen
 from runner.cli import _detect_date_range
 from runner.engines.base import BacktestConfig
 from runner.engines.native_adapter import NativeAdapter
+from runner.engines.rules import BacktestRuleSet
 from runner.optimization_diagnostics import (
     ThreeWaySplit,
     deflated_sharpe_ratio,
@@ -2205,26 +2206,45 @@ def _runtime_config_from_base_result(result: BacktestResult) -> dict[str, Any]:
         # holdout — a snapshot without it would optimise (and promote on) a
         # rule-FREE run while the base artifact advertised the rule, and the
         # only trace would be a ``loss_breaker_trips`` key that never
-        # appears. Read back from the resolved per-symbol limits the engine
-        # published under ``meta.data["rules"][<rule>][<symbol>]`` (NOT
-        # ``value("rules")``, which returns that symbol-keyed mapping
-        # verbatim): one base backtest is one symbol — the rule is
-        # single-symbol only — so its resolved block IS the rule, and the
-        # multi-symbol refusal in ``NativeAdapter`` still guards a trial
-        # whose universe widens.
-        "rules": _configured_rules_from_base_result(result),
+        # appears. Read back from ``meta.data["rules_config"]``, the
+        # configured ``BacktestRuleSet`` the engine publishes verbatim —
+        # NOT the resolved per-symbol limits under ``meta.data["rules"]``,
+        # whose provenance keys (``sources`` …) ``BacktestRuleSet``
+        # forbids and whose resolved ``None`` overrides would pin a grid
+        # the configuration never chose.
+        **_rules_runtime_entry(result),
     }
+
+
+def _rules_runtime_entry(result: BacktestResult) -> dict[str, Any]:
+    """The ``rules`` runtime-snapshot entry, omitted entirely when unset.
+
+    ``EngineRunRequest.rules`` defaults to ``None``, so a rule-free base
+    must not grow a ``"rules": None`` key — the snapshot stays
+    byte-identical to what a rule-free run published.
+    """
+    rules = _configured_rules_from_base_result(result)
+    return {"rules": rules} if rules is not None else {}
 
 
 def _configured_rules_from_base_result(
     result: BacktestResult,
 ) -> dict[str, Any] | None:
-    """The rule set a base backtest ran under, re-read from its resolved meta.
+    """The rule set a base backtest ran under, re-read from its meta.
 
-    ``None`` for a rule-free base (so the runtime snapshot stays
-    byte-identical to what a rule-free run published).
+    ``meta.data["rules_config"]`` — the configured ``BacktestRuleSet``
+    dumped verbatim — is the authoritative source. ``None`` for a
+    rule-free base.
+
+    Legacy artifacts predating ``rules_config`` only carry the resolved
+    per-symbol grids under ``meta.data["rules"]``; those are re-read as
+    a fallback, filtered to each rule model's own fields so provenance
+    keys the models forbid cannot fail ``BacktestRuleSet`` validation.
     """
     data = result.meta.data if isinstance(result.meta.data, dict) else {}
+    configured = data.get("rules_config")
+    if isinstance(configured, dict) and configured:
+        return dict(configured)
     published = data.get("rules")
     if not isinstance(published, dict) or not published:
         return None
@@ -2233,9 +2253,29 @@ def _configured_rules_from_base_result(
         if not isinstance(per_symbol, dict) or not per_symbol:
             continue
         resolved = next(iter(per_symbol.values()))
-        if isinstance(resolved, dict):
-            rules[rule_name] = dict(resolved)
+        if not isinstance(resolved, dict):
+            continue
+        model_fields = _backtest_rule_model_fields(rule_name)
+        kept = {k: v for k, v in resolved.items() if k in model_fields}
+        if kept:
+            rules[rule_name] = kept
     return rules or None
+
+
+def _backtest_rule_model_fields(rule_name: str) -> set[str]:
+    """The pydantic field names of one ``BacktestRuleSet`` member rule.
+
+    ``model_fields[rule_name].annotation`` is ``<Rule> | None`` — unwrap
+    the union to the model so its ``extra="forbid"`` field set is what
+    the resolved-meta fallback filters against. An unknown rule name
+    yields an empty set (nothing kept).
+    """
+    field = BacktestRuleSet.model_fields.get(rule_name)
+    annotation = getattr(field, "annotation", None)
+    for arg in get_args(annotation) or (annotation,):
+        if isinstance(arg, type) and issubclass(arg, BaseModel):
+            return set(arg.model_fields)
+    return set()
 
 
 def _run_native_backtest(config: BacktestConfig, strategy_path: Path) -> BacktestResult:
