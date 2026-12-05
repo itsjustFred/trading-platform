@@ -1351,6 +1351,20 @@ class BrokerReconciliationManager:
         Netted accounts, unreadable account types and adapters without the
         resolver keep the per-symbol check only.
         """
+        # One deadline for the WHOLE phase - the account-type read and both
+        # ledger reads share it - because accounts reconcile sequentially in
+        # `reconcile_once`: three sequential bounds could sum to two minutes on
+        # one account and delay every later account's pass, streak, report and
+        # entry-halt decision behind it.
+        phase_deadline = asyncio.get_running_loop().time() + (
+            POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS
+        )
+        loop_now = asyncio.get_running_loop().time
+
+        def remaining_phase_seconds(default: float) -> float:
+            """The read's own timeout, clamped to what the phase still has."""
+            return max(0.0, min(default, phase_deadline - loop_now()))
+
         if any(not task.done() for task in pending):
             # FIRST, ahead of every read this phase issues: a read that
             # outlived its timeout leaves its task in ``pending``, and without a
@@ -1413,7 +1427,9 @@ class BrokerReconciliationManager:
             # exceptions, not a hang - so every later account's pass, streak
             # and report would stall behind this one with no log naming it.
             account_type = await _shielded_read(
-                adapter.account_type(), BROKER_READ_TIMEOUT_SECONDS, pending
+                adapter.account_type(),
+                remaining_phase_seconds(BROKER_READ_TIMEOUT_SECONDS),
+                pending,
             )
         except Exception:  # except-kind: money-decision
             account_type = None
@@ -1534,14 +1550,14 @@ class BrokerReconciliationManager:
                 asyncio.to_thread(
                     list_live_account_open_position_lots, account_id
                 ),
-                POSITION_DB_READ_TIMEOUT_SECONDS,
+                remaining_phase_seconds(POSITION_DB_READ_TIMEOUT_SECONDS),
                 pending,
             )
             attributions = await _shielded_read(
                 asyncio.to_thread(
                     list_live_broker_position_attributions, account_id
                 ),
-                POSITION_DB_READ_TIMEOUT_SECONDS,
+                remaining_phase_seconds(POSITION_DB_READ_TIMEOUT_SECONDS),
                 pending,
             )
         except Exception as exc:  # except-kind: money-decision
@@ -1585,8 +1601,14 @@ class BrokerReconciliationManager:
         anonymous_rows: list[Mapping[str, Any]] = []
         duplicated_position_ids: list[int] = []
         zero_volume_position_ids: list[int] = []
+        unreadable_rows: list[Any] = []
         for row in snapshot.positions:
             if not isinstance(row, Mapping):
+                # A row shape this build cannot read (an adapter edit returning
+                # objects instead of dicts) is reported, not silently dropped:
+                # dropping it would serve verified-clean on a book the pass
+                # never examined.
+                unreadable_rows.append(row)
                 continue
             row_position_id = self._position_row_id(row)
             if row_position_id is None:
@@ -1617,6 +1639,18 @@ class BrokerReconciliationManager:
 
         findings: list[ReconciliationFinding] = []
         claims: dict[int, list[dict[str, Any]]] = {}
+        if unreadable_rows:
+            findings.append(
+                _finding(
+                    "position_attribution_unreadable",
+                    account_id=account_id,
+                    error=(
+                        f"{len(unreadable_rows)} broker position row(s) could "
+                        "not be read; the pass cannot map lots to them"
+                    ),
+                    reason="position_row_unreadable",
+                )
+            )
         if unparseable_attribution_rows:
             findings.append(
                 _finding(
@@ -1939,7 +1973,17 @@ class BrokerReconciliationManager:
                 broker_qty=self._position_row_qty(row),
                 attributed_deployment_ids=[],
             )
-            for row in anonymous_rows
+            # Sorted like every other collection this pass reports: the broker's
+            # snapshot order is not stable between passes, and an unsorted
+            # finding list flips the signature every pass, defeating the
+            # unchanged/re-page path.
+            for row in sorted(
+                anonymous_rows,
+                key=lambda row: (
+                    str(row.get("symbol") or "").strip().upper(),
+                    repr(self._position_row_qty(row)),
+                ),
+            )
         )
         # The per-pass shape of the check, so a long-lived ledger that grows
         # the query and the pass with it is visible in the log rather than
@@ -1953,6 +1997,7 @@ class BrokerReconciliationManager:
                     "attribution_rows": len(attributions),
                     "attribution_rows_unparseable": unparseable_attribution_rows,
                     "zero_volume_position_rows": len(zero_volume_position_ids),
+                    "unreadable_position_rows": len(unreadable_rows),
                     "resolver_lookups": resolver_lookups,
                     "claims_via_persisted_id": claims_via_persisted,
                     "claims_via_opener_resolver": claims_via_resolver,

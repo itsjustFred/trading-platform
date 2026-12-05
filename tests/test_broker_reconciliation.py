@@ -15,7 +15,9 @@ from live_runner.broker_reconciliation import (
     MAX_POSITION_RESOLVER_LOOKUPS,
     POSITION_READ_IN_FLIGHT_MAX_PASSES,
     AccountReconciliationReport,
+    BrokerReconciliationConfig,
     BrokerReconciliationManager,
+    BrokerStateSnapshot,
     _finding,
     load_reconciliation_report,
 )
@@ -2864,6 +2866,51 @@ def test_finding_signature_values_are_stable_across_processes() -> None:
     assert first == _finding_signature(list(findings))
     # The JSON round trip the sink and the report perform is stable too.
     assert json.loads(first) == json.loads(json.dumps(json.loads(first)))
+
+
+def test_unreadable_position_rows_are_reported(isolated_db, tmp_path) -> None:
+    """A broker position row this build cannot read (an adapter edit returning
+    objects instead of dicts) is reported, not silently dropped: dropping it
+    would serve a verified-clean pass on a book the pass never examined. The
+    account path reaches `compare_account_state` first and screams there (the
+    net view cannot read such a row either), so the pass's own branch is driven
+    directly."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
+    )
+
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+    snapshot = BrokerStateSnapshot(
+        positions=(
+            _position_row(101, 10.0),
+            object(),
+            {"symbol": "AAPL", "qty": 10.0},
+        )
+    )
+
+    findings = asyncio.run(
+        manager._position_findings(
+            account_id=ACCOUNT_ID,
+            adapter=adapter,
+            snapshot=snapshot,
+            config=BrokerReconciliationConfig(),
+            pending=set(),
+        )
+    )
+
+    unreadable = [
+        f for f in findings if f.kind == "position_attribution_unreadable"
+    ]
+    assert len(unreadable) == 1
+    assert unreadable[0].detail["reason"] == "position_row_unreadable"
+    assert "1 broker position row(s) could not be read" in unreadable[0].detail["error"]
 
 
 def test_a_hung_account_type_read_cannot_stall_the_loop(
