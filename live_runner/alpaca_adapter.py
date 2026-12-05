@@ -754,7 +754,9 @@ async def _reread_book_until_clear(
     ``still_listed`` came back empty inside the window. ``sleep`` is
     injected so a test can record the waits without patching
     ``asyncio.sleep`` process-wide, the way
-    ``_maybe_clear_exit_marker_on_full_fill`` takes its own.
+    ``_maybe_clear_exit_marker_on_full_fill`` takes its own. Its default is
+    resolved at import, so a patch applied to ``asyncio.sleep`` later does
+    not reach this window - the recorder is the supported way to observe it.
     """
     orders: list[Any] = []
     for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
@@ -5799,8 +5801,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         FLATTEN or STOPPED enforcement holds the *account* order-placement
         lock - which every one of those per-symbol sweeps runs inside - for
         the whole pass, so N stuck symbols means N verify windows back to
-        back - about 40 stuck symbols at the current ~3 s window, which is
-        where the other waiters start timing out. They time out at
+        back - ~3 s of sleeps each, plus the reads and cancels that also run
+        under the lock - so a couple of dozen stuck symbols already reaches
+        the bound other waiters face. They time out at
         ``ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`` (120 s), refuse rather than
         size or submit on a stale read, and are retried next tick (#574).
         """

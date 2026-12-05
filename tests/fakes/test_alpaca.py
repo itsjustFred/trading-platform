@@ -24,6 +24,7 @@ from alpaca.trading.requests import (
 )
 
 from tests.fakes.alpaca import (
+    _RESERVING_ORDER_STATUSES,
     _TERMINAL_ORDER_STATUSES,
     ALPACA_DEFAULT_PAGE_SIZE,
     FakeAlpacaTradingClient,
@@ -282,6 +283,27 @@ def test_the_fakes_terminal_set_is_the_adapters() -> None:
     import live_runner.alpaca_adapter as alpaca_module
 
     assert frozenset(_TERMINAL_ORDER_STATUSES) == alpaca_module._TERMINAL_ORDER_STATUSES
+
+
+def test_nothing_the_fake_reserves_is_terminal_for_the_adapter() -> None:
+    """What holds a position's quantity cannot be gone for the adapter.
+
+    The adapter's sweeps call a leg gone exactly when its status is in
+    ``_TERMINAL_ORDER_STATUSES``; this fake refuses a close while a reducing
+    order in ``_RESERVING_ORDER_STATUSES`` still holds the position's size. A
+    status in both would let the flatten verify clear over an order that is
+    still holding the position's quantity, and the orphan sweep skip one that
+    can still fill. The assertion is the second, independent tripwire on that
+    boundary - it lives beside the fake rather than in the adapter test file's
+    mirror, so reclassifying one of these statuses is red here too.
+    """
+    import live_runner.alpaca_adapter as alpaca_module
+
+    assert (
+        frozenset(_RESERVING_ORDER_STATUSES)
+        & alpaca_module._TERMINAL_ORDER_STATUSES
+        == frozenset()
+    )
 
 
 def test_a_status_all_listing_pages_and_lands_every_order_once() -> None:
