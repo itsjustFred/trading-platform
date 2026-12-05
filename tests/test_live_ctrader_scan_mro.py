@@ -24,11 +24,6 @@ _HOST_MEMBER_STUBS = frozenset(
         "_pending_close_position_active",
         "_oldest_open_exposure_ms",
         "_positive_int",
-        "_resolve_execution_price",
-        "_execution_price_presence",
-        "_resolve_filled_volume",
-        "_resolve_execution_timestamp_ms",
-        "_resolve_order_cumulative_volume",
     }
 )
 

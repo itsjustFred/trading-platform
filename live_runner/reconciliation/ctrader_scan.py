@@ -33,6 +33,7 @@ Each module binds its own reference, so ``monkeypatch.setattr`` on
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -57,6 +58,7 @@ from shared.database import (
     resolve_ledger_reconciliation_flag,
 )
 from shared.logging import get_logger
+from shared.models import PRICE_ABSENT, PRICE_OBSERVED, PRICE_SENT_BAD
 
 # The moved code logs through the adapter's logger so record metadata
 # (``name``) is unchanged by the extraction.
@@ -155,6 +157,311 @@ _TERMINAL_ORDER_STATUS_NAMES = frozenset(
 )
 
 
+# ─── pure functions (#539) ─────────────────────────────────────────────────────
+#
+# The pieces of the scan with no adapter state, broker client or database
+# access live here as module-level functions taking explicit inputs, so they
+# can be tested directly. ``CTraderLiveAdapter``'s ``_resolve_*`` staticmethods
+# delegate to the payload readers below, so ``self._resolve_*`` call sites on
+# the adapter's own paths and test patches keep working unchanged.
+
+
+def resolve_execution_price(*, order: Any | None, deal: Any | None) -> float:
+    """The best readable execution price, or 0.0 when none is readable.
+
+    Guarded exactly as ``resolve_filled_volume`` below: finite and positive. It used to test
+    truthiness alone, which admitted a negative price and - worse - NaN, because ``if value:``
+    is true for NaN. A NaN row makes ``avg(actual_price)`` NaN and makes ``WHERE actual_price >
+    x`` silently skip it, so neither was a cosmetic problem.
+
+    0.0 remains the "could not be read" answer rather than an error: refusing the row would
+    drop ``filled_qty``, and a fill the database never saw is how a duplicate live order gets
+    submitted. What a reader needs is to know that the price is not evidence, and that is
+    ``execution_price_presence``, stored in ``actual_price_observed``.
+    """
+    if deal is not None:
+        value = _ctrader_adapter._to_float(getattr(deal, "executionPrice", 0.0))
+        if math.isfinite(value) and value > 0:
+            return value
+    if order is not None:
+        value = _ctrader_adapter._to_float(getattr(order, "executionPrice", 0.0))
+        if math.isfinite(value) and value > 0:
+            return value
+    return 0.0
+
+
+def execution_price_presence(*, order: Any | None, deal: Any | None) -> str:
+    """Whether a price was observed, sent-but-unusable, or never sent at all.
+
+    Three states, not two, and the third is why this exists. ``resolve_execution_price``
+    returns ``0.0`` for two different situations and a reader of the stored row cannot tell
+    them apart:
+
+        observed   a finite, positive price was read from the deal or the order
+        sent_bad   the broker sent a price and it is unusable (zero, negative, non-finite)
+        absent     no price was sent at all, on either payload
+
+    ``0.0`` is therefore never ``observed``. A price of exactly zero is ``sent_bad``, which is the
+    point: it looks like a price and is not one.
+
+    The deal is checked before the order because that is the resolver's own precedence - a
+    deal price is the executed one, an order price a fallback.
+
+    Read-only and side-effect free: it logs nothing, so a caller may ask without a second
+    copy of whatever ``resolve_execution_price`` already said.
+    """
+    for payload in (deal, order):
+        if payload is None:
+            continue
+        raw = getattr(payload, "executionPrice", None)
+        if raw is None:
+            continue
+        # ``executionPrice`` is an ``optional double``, so presence separates a sent zero from an
+        # omitted field. A payload without ``HasField`` (a test double, a replay adapter) has
+        # only the attribute being present at all, which is the same fallback the resolver
+        # uses - the value test below still decides.
+        has_field = getattr(payload, "HasField", None)
+        if has_field is not None:
+            try:
+                if not bool(has_field("executionPrice")):
+                    continue
+            except (TypeError, ValueError):
+                continue
+        value = _ctrader_adapter._to_float(raw)
+        if math.isfinite(value) and value > 0:
+            return PRICE_OBSERVED
+        return PRICE_SENT_BAD
+    return PRICE_ABSENT
+
+
+def resolve_filled_volume(*, order: Any | None, deal: Any | None) -> float:
+    if deal is not None:
+        for attribute in ("filledVolume", "volume"):
+            value = _ctrader_adapter._to_float(getattr(deal, attribute, 0.0))
+            if math.isfinite(value) and value > 0:
+                return value
+    if order is not None:
+        value = _ctrader_adapter._to_float(getattr(order, "executedVolume", 0.0))
+        if math.isfinite(value) and value > 0:
+            return value
+    return 0.0
+
+
+def resolve_execution_timestamp_ms(*, order: Any | None, deal: Any | None) -> int:
+    if deal is not None:
+        for attribute in ("executionTimestamp", "utcLastUpdateTimestamp"):
+            value = _ctrader_adapter._to_float(
+                getattr(deal, attribute, 0.0), default=0.0
+            )
+            if value > 0:
+                return int(value)
+    if order is not None:
+        value = _ctrader_adapter._to_float(
+            getattr(order, "utcLastUpdateTimestamp", 0.0), default=0.0
+        )
+        if value > 0:
+            return int(value)
+    return 0
+
+
+def resolve_order_cumulative_volume(order: Any | None) -> float:
+    """The order's cumulative executed volume, in broker units, or 0.0 when unreadable.
+
+    ``ProtoOAOrder.executedVolume`` is the total filled on the order so far - not this
+    event's slice. It is what the persistence cap compares against, and it strictly
+    increases per fill, which is why it is also part of the fill's identity when the broker
+    sent no per-fill id.
+    """
+    if order is None:
+        return 0.0
+    value = _ctrader_adapter._to_float(getattr(order, "executedVolume", 0.0))
+    if math.isfinite(value) and value > 0:
+        return value
+    return 0.0
+
+
+def merge_scan_ranges(ranges: list[list[int]]) -> list[list[int]]:
+    """Sort ``[from, to)`` deal-time ranges and merge overlapping ones.
+
+    Invalid or empty ranges are dropped; the result is sorted by ``from``.
+    """
+    ordered = sorted(
+        (int(start), int(end))
+        for start, end in ranges
+        if int(end) > int(start)
+    )
+    merged: list[list[int]] = []
+    for start, end in ordered:
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return merged
+
+
+def broker_close_flagged_retry_windows(
+    flag_entries: list[dict[str, Any]],
+) -> list[tuple[int, list[int]]]:
+    """``(deal_id, [from, to))`` retry windows for transiently-flagged deals.
+
+    Only causes in ``BROKER_CLOSE_FLAGGED_RETRYABLE_CAUSES`` re-queue; a flag
+    without a usable timestamp falls back to its own ``created_at`` (legacy
+    flags predate ``deal_timestamp_ms``), and one with neither is skipped.
+    """
+    flagged_windows: list[tuple[int, list[int]]] = []
+    for entry in flag_entries:
+        detail = entry.get("detail")
+        if not isinstance(detail, dict):
+            continue
+        if (
+            str(detail.get("cause") or "")
+            not in BROKER_CLOSE_FLAGGED_RETRYABLE_CAUSES
+        ):
+            continue
+        try:
+            flag_deal_id = int(detail.get("deal_id") or 0)
+        except (TypeError, ValueError):
+            flag_deal_id = 0
+        try:
+            deal_ts_ms = int(detail.get("deal_timestamp_ms") or 0)
+        except (TypeError, ValueError):
+            deal_ts_ms = 0
+        if deal_ts_ms <= 0:
+            # Legacy flags predate ``deal_timestamp_ms``: the flag's own
+            # audit timestamp is the only clock left, and for a stream
+            # flag it is the close's arrival time.
+            created_at = entry.get("created_at")
+            if isinstance(created_at, datetime):
+                deal_ts_ms = int(
+                    created_at.replace(tzinfo=timezone.utc).timestamp() * 1000
+                )
+        if deal_ts_ms <= 0:
+            continue
+        flagged_windows.append(
+            (
+                flag_deal_id,
+                [
+                    deal_ts_ms - BROKER_CLOSE_FLAGGED_RETRY_MARGIN_MS,
+                    deal_ts_ms + BROKER_CLOSE_FLAGGED_RETRY_MARGIN_MS,
+                ],
+            )
+        )
+    return flagged_windows
+
+
+def broker_close_scan_pending_ranges(
+    state: Mapping[str, Any] | None,
+    flagged_windows: list[tuple[int, list[int]]],
+    booked_deal_ids: set[int],
+    *,
+    floor_ms: int,
+    now_ms: int,
+) -> list[list[int]]:
+    """The deal-time ranges a scan pass still has to cover, newest first.
+
+    Pure half of ``CTraderBrokerCloseScan._broker_close_scan_pending_ranges``:
+    ``state`` is the persisted scan cursor (``{}`` when absent),
+    ``flagged_windows`` the retry windows from
+    ``broker_close_flagged_retry_windows``, and ``booked_deal_ids`` the
+    flagged deal ids the ledger already holds - their windows are stale
+    bookkeeping and are not re-queued.
+    """
+    state = state or {}
+    covered_top = state.get("top_ms")
+    covered_floor = state.get("floor_ms")
+    try:
+        covered_top_ms = int(covered_top) if covered_top is not None else 0
+    except (TypeError, ValueError):
+        covered_top_ms = 0
+    try:
+        covered_floor_ms = (
+            int(covered_floor) if covered_floor is not None else 0
+        )
+    except (TypeError, ValueError):
+        covered_floor_ms = 0
+    pending: list[list[int]] = []
+    if covered_top_ms <= 0:
+        # No completed pass on record: the whole floor..now band is open.
+        pending.append([floor_ms, now_ms])
+    else:
+        if covered_floor_ms > floor_ms:
+            # The floor moved older: the band between them was never
+            # scanned and is now inside the lookback again.
+            pending.append([floor_ms, covered_floor_ms])
+        elif covered_floor_ms <= 0:
+            # A cursor without a floor claim proves nothing below its
+            # top: rescan the band rather than trust it.
+            pending.append([floor_ms, covered_top_ms])
+        if covered_top_ms < now_ms:
+            # The overlap re-reads a sliver below the last covered top:
+            # a deal the deal list had not yet shown, or one stamped
+            # before it by broker/local clock skew, still gets fetched.
+            pending.append(
+                [
+                    covered_top_ms - BROKER_CLOSE_SCAN_CURSOR_OVERLAP_MS,
+                    now_ms,
+                ]
+            )
+    for deal_id, window in flagged_windows:
+        if deal_id > 0 and deal_id in booked_deal_ids:
+            continue
+        pending.append(window)
+    stored_pending = state.get("pending")
+    range_pairs: list[list[int]] = []
+    if isinstance(stored_pending, list):
+        for item in stored_pending:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                continue
+            try:
+                range_pairs.append(
+                    [
+                        max(int(item[0]), floor_ms),
+                        min(int(item[1]), now_ms),
+                    ]
+                )
+            except (TypeError, ValueError):
+                continue
+    for start, end in pending:
+        range_pairs.append([max(int(start), floor_ms), min(int(end), now_ms)])
+    clamped = merge_scan_ranges(range_pairs)
+    # Newest coverage first: recent closes book before older backlog.
+    clamped.sort(key=lambda pair: pair[1], reverse=True)
+    return clamped
+
+
+def broker_close_deal_retry_ranges(
+    deal_subset: list[Any],
+    deal_scan_ranges: dict[int, list[int]],
+    *,
+    floor_ms: int,
+    now_ms: int,
+) -> list[list[int]]:
+    """``[from, to)`` windows re-queued for deals whose processing failed.
+
+    A deal with a readable timestamp gets the same narrow window a
+    transient flag retry uses; one without falls back to the scan window
+    that returned it (a superset, at most one extra deal-list request),
+    and finally to the whole scanned band rather than being lost.
+    """
+    ranges: list[list[int]] = []
+    for deal in deal_subset:
+        timestamp_ms = resolve_execution_timestamp_ms(order=None, deal=deal)
+        if timestamp_ms > 0:
+            ranges.append(
+                [
+                    timestamp_ms - BROKER_CLOSE_FLAGGED_RETRY_MARGIN_MS,
+                    timestamp_ms + BROKER_CLOSE_FLAGGED_RETRY_MARGIN_MS,
+                ]
+            )
+            continue
+        scanned = deal_scan_ranges.get(id(deal))
+        if scanned is not None:
+            ranges.append(list(scanned))
+        else:
+            ranges.append([int(floor_ms), int(now_ms)])
+    return ranges
+
+
 class CTraderBrokerCloseScan:
     """Mixin carrying the broker-side close/deal reconciliation scan.
 
@@ -218,26 +525,6 @@ class CTraderBrokerCloseScan:
 
     @staticmethod
     def _positive_int(value: Any) -> int | None:
-        raise NotImplementedError
-
-    @staticmethod
-    def _resolve_execution_price(*, order: Any | None, deal: Any | None) -> float:
-        raise NotImplementedError
-
-    @staticmethod
-    def _execution_price_presence(*, order: Any | None, deal: Any | None) -> str:
-        raise NotImplementedError
-
-    @staticmethod
-    def _resolve_filled_volume(*, order: Any | None, deal: Any | None) -> float:
-        raise NotImplementedError
-
-    @staticmethod
-    def _resolve_execution_timestamp_ms(*, order: Any | None, deal: Any | None) -> int:
-        raise NotImplementedError
-
-    @staticmethod
-    def _resolve_order_cumulative_volume(order: Any | None) -> float:
         raise NotImplementedError
 
     # ─── broker-side position closes (#144) ────────────────────────────────────────────────
@@ -625,7 +912,7 @@ class CTraderBrokerCloseScan:
         exactly like the Alpaca leg path; the deal's own ``filledVolume`` is the
         slice this fill contributes.
         """
-        filled_volume = self._resolve_filled_volume(order=order, deal=deal)
+        filled_volume = resolve_filled_volume(order=order, deal=deal)
         if filled_volume <= 0:
             return 0.0, LedgerReconciliationCause.UNUSABLE_VOLUME
         symbol = self._fill_symbol_name(order_id=order_id, order=order, deal=deal)
@@ -633,12 +920,12 @@ class CTraderBrokerCloseScan:
             return 0.0, LedgerReconciliationCause.UNUSABLE_SYMBOL
         scale = self._scale_for(symbol)
         filled_qty = _ctrader_adapter._broker_volume_to_qty(filled_volume, scale.volume_per_qty)
-        timestamp_ms = self._resolve_execution_timestamp_ms(order=order, deal=deal)
+        timestamp_ms = resolve_execution_timestamp_ms(order=order, deal=deal)
         if timestamp_ms <= 0:
             # The ledger is ordered by fill time; an invented epoch stamp could
             # not be corrected later, so the fill is refused and flagged.
             return 0.0, LedgerReconciliationCause.UNUSABLE_TIMESTAMP
-        cumulative_volume = self._resolve_order_cumulative_volume(order)
+        cumulative_volume = resolve_order_cumulative_volume(order)
         cumulative_qty = (
             _ctrader_adapter._broker_volume_to_qty(cumulative_volume, scale.volume_per_qty)
             if cumulative_volume > 0
@@ -649,8 +936,8 @@ class CTraderBrokerCloseScan:
             parent_signal_id=parent_signal_id,
             close_reason=BROKER_CLOSE_REASON_CTRADER_POSITION_CLOSE,
             filled_qty=filled_qty,
-            actual_price=self._resolve_execution_price(order=order, deal=deal),
-            actual_price_observed=self._execution_price_presence(order=order, deal=deal),
+            actual_price=resolve_execution_price(order=order, deal=deal),
+            actual_price_observed=execution_price_presence(order=order, deal=deal),
             commission=_ctrader_adapter._deal_commission(deal),
             timestamp=_ctrader_adapter._to_datetime_from_ms(timestamp_ms),
             broker_order_id=str(order_id or ""),
@@ -801,7 +1088,7 @@ class CTraderBrokerCloseScan:
             "order_id": str(order_id or ""),
             "deal_id": _ctrader_adapter._deal_id_or_none(deal),
             "execution_type": execution_type,
-            "deal_timestamp_ms": self._resolve_execution_timestamp_ms(
+            "deal_timestamp_ms": resolve_execution_timestamp_ms(
                 order=order, deal=deal
             ),
         }
@@ -993,7 +1280,7 @@ class CTraderBrokerCloseScan:
         position_id = self._position_id_from_payload(None, deal)
         if position_id is None:
             return 0
-        if self._resolve_filled_volume(order=None, deal=deal) <= 0:
+        if resolve_filled_volume(order=None, deal=deal) <= 0:
             return 0
         deal_id = _ctrader_adapter._deal_id_or_none(deal)
         if deal_id is None:
@@ -1048,7 +1335,7 @@ class CTraderBrokerCloseScan:
                                 "order_id": str(order_id),
                                 "owner_signal_ids": owner_ids,
                                 "deal_timestamp_ms": (
-                                    self._resolve_execution_timestamp_ms(
+                                    resolve_execution_timestamp_ms(
                                         order=None, deal=deal
                                     )
                                 ),
@@ -1087,7 +1374,7 @@ class CTraderBrokerCloseScan:
                     "position_id": position_id,
                     "deal_id": deal_id,
                     "order_id": str(order_id or ""),
-                    "deal_timestamp_ms": self._resolve_execution_timestamp_ms(
+                    "deal_timestamp_ms": resolve_execution_timestamp_ms(
                         order=None, deal=deal
                     ),
                     "source": "reconcile",
@@ -1122,7 +1409,7 @@ class CTraderBrokerCloseScan:
                     "position_id": position_id,
                     "deal_id": deal_id,
                     "order_id": str(order_id or ""),
-                    "deal_timestamp_ms": self._resolve_execution_timestamp_ms(
+                    "deal_timestamp_ms": resolve_execution_timestamp_ms(
                         order=None, deal=deal
                     ),
                     "parent_signal_id": parent_signal_id,
@@ -1397,18 +1684,7 @@ class CTraderBrokerCloseScan:
 
         Invalid or empty ranges are dropped; the result is sorted by ``from``.
         """
-        ordered = sorted(
-            (int(start), int(end))
-            for start, end in ranges
-            if int(end) > int(start)
-        )
-        merged: list[list[int]] = []
-        for start, end in ordered:
-            if merged and start <= merged[-1][1]:
-                merged[-1][1] = max(merged[-1][1], end)
-            else:
-                merged.append([start, end])
-        return merged
+        return merge_scan_ranges(ranges)
 
     async def _broker_close_scan_pending_ranges(
         self, *, floor_ms: int, now_ms: int
@@ -1448,41 +1724,6 @@ class CTraderBrokerCloseScan:
                 },
             )
             state = {}
-        covered_top = state.get("top_ms")
-        covered_floor = state.get("floor_ms")
-        try:
-            covered_top_ms = int(covered_top) if covered_top is not None else 0
-        except (TypeError, ValueError):
-            covered_top_ms = 0
-        try:
-            covered_floor_ms = (
-                int(covered_floor) if covered_floor is not None else 0
-            )
-        except (TypeError, ValueError):
-            covered_floor_ms = 0
-        pending: list[list[int]] = []
-        if covered_top_ms <= 0:
-            # No completed pass on record: the whole floor..now band is open.
-            pending.append([floor_ms, now_ms])
-        else:
-            if covered_floor_ms > floor_ms:
-                # The floor moved older: the band between them was never
-                # scanned and is now inside the lookback again.
-                pending.append([floor_ms, covered_floor_ms])
-            elif covered_floor_ms <= 0:
-                # A cursor without a floor claim proves nothing below its
-                # top: rescan the band rather than trust it.
-                pending.append([floor_ms, covered_top_ms])
-            if covered_top_ms < now_ms:
-                # The overlap re-reads a sliver below the last covered top:
-                # a deal the deal list had not yet shown, or one stamped
-                # before it by broker/local clock skew, still gets fetched.
-                pending.append(
-                    [
-                        covered_top_ms - BROKER_CLOSE_SCAN_CURSOR_OVERLAP_MS,
-                        now_ms,
-                    ]
-                )
         try:
             flag_entries = await asyncio.to_thread(
                 list_live_ledger_reconciliation_flag_entries,
@@ -1500,44 +1741,7 @@ class CTraderBrokerCloseScan:
                 },
             )
             flag_entries = []
-        flagged_windows: list[tuple[int, list[int]]] = []
-        for entry in flag_entries:
-            detail = entry.get("detail")
-            if not isinstance(detail, dict):
-                continue
-            if (
-                str(detail.get("cause") or "")
-                not in BROKER_CLOSE_FLAGGED_RETRYABLE_CAUSES
-            ):
-                continue
-            try:
-                flag_deal_id = int(detail.get("deal_id") or 0)
-            except (TypeError, ValueError):
-                flag_deal_id = 0
-            try:
-                deal_ts_ms = int(detail.get("deal_timestamp_ms") or 0)
-            except (TypeError, ValueError):
-                deal_ts_ms = 0
-            if deal_ts_ms <= 0:
-                # Legacy flags predate ``deal_timestamp_ms``: the flag's own
-                # audit timestamp is the only clock left, and for a stream
-                # flag it is the close's arrival time.
-                created_at = entry.get("created_at")
-                if isinstance(created_at, datetime):
-                    deal_ts_ms = int(
-                        created_at.replace(tzinfo=timezone.utc).timestamp() * 1000
-                    )
-            if deal_ts_ms <= 0:
-                continue
-            flagged_windows.append(
-                (
-                    flag_deal_id,
-                    [
-                        deal_ts_ms - BROKER_CLOSE_FLAGGED_RETRY_MARGIN_MS,
-                        deal_ts_ms + BROKER_CLOSE_FLAGGED_RETRY_MARGIN_MS,
-                    ],
-                )
-            )
+        flagged_windows = broker_close_flagged_retry_windows(flag_entries)
         retry_deal_ids = {deal_id for deal_id, _ in flagged_windows if deal_id > 0}
         booked_deal_ids: set[int] = set()
         if retry_deal_ids:
@@ -1558,31 +1762,13 @@ class CTraderBrokerCloseScan:
             booked_deal_ids = {
                 deal_id for deal_id, key in retry_keys.items() if key in booked_keys
             }
-        for deal_id, window in flagged_windows:
-            if deal_id > 0 and deal_id in booked_deal_ids:
-                continue
-            pending.append(window)
-        stored_pending = state.get("pending")
-        range_pairs: list[list[int]] = []
-        if isinstance(stored_pending, list):
-            for item in stored_pending:
-                if not isinstance(item, (list, tuple)) or len(item) != 2:
-                    continue
-                try:
-                    range_pairs.append(
-                        [
-                            max(int(item[0]), floor_ms),
-                            min(int(item[1]), now_ms),
-                        ]
-                    )
-                except (TypeError, ValueError):
-                    continue
-        for start, end in pending:
-            range_pairs.append([max(int(start), floor_ms), min(int(end), now_ms)])
-        clamped = self._merge_scan_ranges(range_pairs)
-        # Newest coverage first: recent closes book before older backlog.
-        clamped.sort(key=lambda pair: pair[1], reverse=True)
-        return clamped
+        return broker_close_scan_pending_ranges(
+            state,
+            flagged_windows,
+            booked_deal_ids,
+            floor_ms=floor_ms,
+            now_ms=now_ms,
+        )
 
     async def _reconcile_broker_side_closes(
         self,
@@ -1769,7 +1955,7 @@ class CTraderBrokerCloseScan:
         # Process chronologically even though the scan covered windows
         # newest-first: booking order stays deterministic for partial closes.
         deals.sort(
-            key=lambda deal: self._resolve_execution_timestamp_ms(
+            key=lambda deal: resolve_execution_timestamp_ms(
                 order=None, deal=deal
             )
         )
@@ -1960,25 +2146,12 @@ class CTraderBrokerCloseScan:
         that returned it (a superset, at most one extra deal-list request),
         and finally to the whole scanned band rather than being lost.
         """
-        ranges: list[list[int]] = []
-        for deal in deal_subset:
-            timestamp_ms = self._resolve_execution_timestamp_ms(
-                order=None, deal=deal
-            )
-            if timestamp_ms > 0:
-                ranges.append(
-                    [
-                        timestamp_ms - BROKER_CLOSE_FLAGGED_RETRY_MARGIN_MS,
-                        timestamp_ms + BROKER_CLOSE_FLAGGED_RETRY_MARGIN_MS,
-                    ]
-                )
-                continue
-            scanned = deal_scan_ranges.get(id(deal))
-            if scanned is not None:
-                ranges.append(list(scanned))
-            else:
-                ranges.append([int(floor_ms), int(now_ms)])
-        return ranges
+        return broker_close_deal_retry_ranges(
+            deal_subset,
+            deal_scan_ranges,
+            floor_ms=floor_ms,
+            now_ms=now_ms,
+        )
 
     async def _persist_broker_close_scan_state(
         self, pending: list[list[int]], *, floor_ms: int, now_ms: int
