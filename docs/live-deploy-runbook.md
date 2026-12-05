@@ -1340,9 +1340,9 @@ with the lock held until the process dies. The daemon requires CPython's `asynci
 worker join reads CPython's private `_default_executor`, and a foreign loop policy (e.g.
 `uvloop`, already in `requirements.txt` for other components) has no executor the join can
 verify, so the daemon refuses to start at all - `WorkerJoinUnsupportedError`, exit 5, before
-the lock is taken. Do not install a loop policy for the live daemon. `systemctl stop` sends SIGTERM, which this build does
-not handle: the daemon dies immediately with no drain (graceful SIGTERM shutdown is a separate
-change). Deploy this build as stop, deploy, start - the first rollout is **not** protected against
+the lock is taken. Do not install a loop policy for the live daemon. `systemctl stop` sends SIGTERM, which this build
+handles with the bounded drain documented under "Stopping the daemon" below - the same SIGTERM/SIGINT path, exit code
+and worst-case budget apply. Deploy this build as stop, deploy, start - the first rollout is **not** protected against
 a daemon already running an older, lockless build: stop the old daemon before starting this one.
 A systemd unit with `Restart=always` (see `scripts/setup_services.sh`)
 therefore retries a second-instance refusal (exit 3) every `RestartSec` and logs it each time:
