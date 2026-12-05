@@ -329,6 +329,7 @@ class FakeAlpacaTradingClient:
         self.close_calls: list[str] = []
         self.order_filters: list[Any] = []
         self.order_by_id_calls: list[tuple[str, Any]] = []
+        self.order_by_client_id_calls: list[str] = []
         self._seq = 0
         self._execution_seq = 0
 
@@ -473,6 +474,7 @@ class FakeAlpacaTradingClient:
     def get_order_by_client_id(self, client_order_id: str) -> FakeAlpacaOrder:
         """One order by client id - a flat fetch: the endpoint has no ``nested``
         option, so bracket legs never come back through it."""
+        self.order_by_client_id_calls.append(str(client_order_id))
         matches = [order for order in self.book() if order.client_order_id == client_order_id]
         if len(matches) == 1:
             order = matches[0]
