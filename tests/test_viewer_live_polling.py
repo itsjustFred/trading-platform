@@ -9,11 +9,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from uuid import uuid4
+
+import viewer.http_helpers
 import viewer.routers.ws
 
 
 def test_poll_rates_are_not_one_hertz():
-    import viewer.main as viewer_main
 
     assert viewer.routers.ws._LIVE_WS_ACCOUNTS_POLL_SECONDS >= 5.0
     assert viewer.routers.ws._LIVE_WS_POSITIONS_POLL_SECONDS >= 3.0
@@ -22,7 +23,6 @@ def test_poll_rates_are_not_one_hertz():
 
 
 def test_batched_balance_lookup_serves_all_accounts_in_one_query(monkeypatch):
-    import viewer.main as viewer_main
     from shared.models import LiveBalanceRecord
 
     accounts = [
@@ -52,9 +52,10 @@ def test_batched_balance_lookup_serves_all_accounts_in_one_query(monkeypatch):
 
     monkeypatch.setattr(viewer.routers.ws, "get_latest_live_balances", _batched)
     monkeypatch.setattr(
-        viewer_main, "_cached_live_accounts_payload", lambda *, force_refresh=False: accounts
+        viewer.http_helpers,
+        "_cached_live_accounts_payload",
+        lambda *, force_refresh=False: accounts,
     )
-    monkeypatch.setattr(viewer_main._vh, "_cached_live_accounts_payload", viewer_main._cached_live_accounts_payload)
 
     payload = viewer.routers.ws._live_accounts_stream_payload()
 

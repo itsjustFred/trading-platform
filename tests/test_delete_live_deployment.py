@@ -19,8 +19,8 @@ from typing import Any
 
 import pytest
 
-from shared.models import LiveExecution
 import viewer.routers.live
+from shared.models import LiveExecution
 
 
 def _deployment(database: Any, deployment_id: str = "dep-delete") -> str:
@@ -217,10 +217,8 @@ def test_the_endpoint_reports_a_refusal_as_a_conflict(monkeypatch) -> None:
         lambda deployment_id: SimpleNamespace(status="STOPPED"),
     )
     monkeypatch.setattr(
-        viewer_main_module, "list_live_deployment_submission_claims", lambda deployment_id: []
+        viewer.routers.live, "list_live_deployment_submission_claims", lambda deployment_id: []
     )
-    monkeypatch.setattr(viewer_main_module.live, "list_live_deployment_submission_claims", viewer_main_module.list_live_deployment_submission_claims)
-    monkeypatch.setattr(viewer.routers.live, "list_live_deployment_submission_claims", viewer_main_module.list_live_deployment_submission_claims)
     client = TestClient(viewer_main_module.app)
 
     # Delete is a confirmed live control, so the request names the deployment it removes.

@@ -15,11 +15,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 import viewer.main as viewer_main_module
+import viewer.routers.live
 from shared.database import (
     list_live_control_audit,
     read_live_kill_switch_scopes,
 )
-import viewer.routers.live
 
 ACCOUNT = "acc-api"
 HALT_PATH = "/api/live/kill-switch/halt"
@@ -86,8 +86,10 @@ def test_a_failed_history_read_is_marked_not_fatal(client, monkeypatch) -> None:
     def _unreadable(scope: str) -> None:
         raise OSError("database is unavailable")
 
+    import viewer.live_control as live_control_module
+
     monkeypatch.setattr(
-        viewer_main_module, "get_live_kill_switch_state", _unreadable
+        live_control_module, "get_live_kill_switch_state", _unreadable
     )
 
     response = client.get("/api/live/kill-switch")

@@ -18,14 +18,14 @@ from typing import Any
 import pandas as pd
 import pytest
 
+import viewer.http_helpers
+import viewer.routers.backtests
 from runner.slippage import (
     BarSpreadSlippage,
     FixedBpsSlippage,
     ZeroSlippage,
     resolve_slippage_model,
 )
-import viewer.http_helpers
-import viewer.routers.backtests
 
 
 class TestResolveSlippageModel:
@@ -1148,14 +1148,11 @@ class TestViewerOhlcvAssetClass:
     def test_asset_class_comes_from_the_loaded_ohlcv_path(
         self, monkeypatch, tmp_path: Path
     ) -> None:
-        import viewer.http_helpers as _vt_http_helpers
-        import viewer.main as _vt_main
         from tests.helpers import write_ohlcv
         from viewer import core
 
         monkeypatch.setattr(core, "DATA_DIR", tmp_path)
-        monkeypatch.setattr(_vt_http_helpers, "DATA_DIR", core.DATA_DIR)
-        monkeypatch.setattr(_vt_main, "DATA_DIR", _vt_http_helpers.DATA_DIR)
+        monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", core.DATA_DIR)
         write_ohlcv(
             tmp_path,
             "EURUSD",
@@ -1175,14 +1172,11 @@ class TestViewerOhlcvAssetClass:
         """``_load_ohlcv_df`` merges only the best-priority source's matches;
         the class must come from that same source, not from a competing
         dataset the loader never reads (#471 manifest store)."""
-        import viewer.http_helpers as _vt_http_helpers
-        import viewer.main as _vt_main
         from tests.helpers import write_ohlcv
         from viewer import core
 
         monkeypatch.setattr(core, "DATA_DIR", tmp_path)
-        monkeypatch.setattr(_vt_http_helpers, "DATA_DIR", core.DATA_DIR)
-        monkeypatch.setattr(_vt_main, "DATA_DIR", _vt_http_helpers.DATA_DIR)
+        monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", core.DATA_DIR)
         frame = _engine_frame()
         write_ohlcv(tmp_path, "MIXED", frame, source="aaa_src", asset_class="equities")
         write_ohlcv(tmp_path, "MIXED", frame, source="zzz_src", asset_class="crypto")
@@ -1205,25 +1199,32 @@ class TestViewerSlippageWiring:
         import viewer.routers.optimizations
         from viewer import core as legacy_module
 
-        for module in (
-            viewer_app_module,
-            viewer.http_helpers,
-            viewer.routers.backtests,
-            viewer.routers.optimizations,
-            legacy_module,
+        dir_values = {
+            "DATA_DIR": tmp_path,
+            "BACKTESTS_DIR": tmp_path / "backtests",
+            "LOG_DIR": tmp_path / "logs",
+            "LOGS_DIR": tmp_path / "logs",
+            "TASK_LOGS_DIR": tmp_path / "logs" / "tasks",
+            "OPTIMIZATIONS_DIR": tmp_path / "optimizations",
+            "PORTFOLIOS_DIR": tmp_path / "portfolios",
+        }
+        for module, names in (
+                (
+                viewer.http_helpers,
+                (
+                    "DATA_DIR",
+                    "BACKTESTS_DIR",
+                    "LOG_DIR",
+                    "TASK_LOGS_DIR",
+                    "PORTFOLIOS_DIR",
+                ),
+            ),
+            (viewer.routers.optimizations, ("OPTIMIZATIONS_DIR",)),
+            (legacy_module, tuple(dir_values)),
         ):
-            monkeypatch.setattr(module, "DATA_DIR", tmp_path, raising=False)
-            monkeypatch.setattr(module, "BACKTESTS_DIR", tmp_path / "backtests", raising=False)
-            monkeypatch.setattr(module, "LOG_DIR", tmp_path / "logs", raising=False)
-            monkeypatch.setattr(module, "LOGS_DIR", tmp_path / "logs", raising=False)
-            monkeypatch.setattr(
-                module, "TASK_LOGS_DIR", tmp_path / "logs" / "tasks", raising=False
-            )
-            monkeypatch.setattr(
-                module, "OPTIMIZATIONS_DIR", tmp_path / "optimizations", raising=False
-            )
-            monkeypatch.setattr(module, "PORTFOLIOS_DIR", tmp_path / "portfolios", raising=False)
-        viewer_app_module.DATA_TASKS.clear()
+            for name in names:
+                monkeypatch.setattr(module, name, dir_values[name])
+        viewer.http_helpers.DATA_TASKS.clear()
 
         captured: dict[str, Any] = {}
 
@@ -1358,7 +1359,6 @@ class TestViewerSlippageWiring:
     def test_run_backtest_from_signals_forwards_slippage_fields(
         self, monkeypatch, replay_client, tmp_path: Path
     ) -> None:
-        import viewer.main as viewer_app_module
 
         client, _captured = replay_client
         forwarded: list[Any] = []

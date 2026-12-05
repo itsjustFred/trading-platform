@@ -15,15 +15,14 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from tests.conftest import sandboxed_env
 import viewer.core
 import viewer.http_helpers
 import viewer.routers.backtests
+from tests.conftest import sandboxed_env
 
 
 def test_watchdog_kills_child_that_streams_forever():
     """A chatty child that never exits must be killed by the watchdog."""
-    from viewer import main as viewer_main
 
     # Child prints a line every 100ms and never exits on its own.
     cmd = [
@@ -58,7 +57,6 @@ def test_watchdog_kills_child_that_streams_forever():
 
 
 def test_watchdog_does_not_kill_child_that_finishes_in_time():
-    from viewer import main as viewer_main
 
     cmd = [sys.executable, "-c", "print('done', flush=True)"]
     proc = subprocess.Popen(
@@ -86,7 +84,6 @@ def test_watchdog_does_not_kill_child_that_finishes_in_time():
 
 def test_watchdog_reports_timed_out_child():
     """The monitor must report whether it timed out so the caller can fail the task."""
-    from viewer import main as viewer_main
 
     cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
     proc = subprocess.Popen(
@@ -114,7 +111,6 @@ def test_watchdog_reports_timed_out_child():
 
 def test_timeout_error_message_reports_configured_budget(monkeypatch):
     """The post-EOF timeout error must name the actual budget, not a hard-coded 300."""
-    from viewer import main as viewer_main
 
     monkeypatch.setattr(viewer.http_helpers, "BACKTEST_WATCHDOG_TIMEOUT_SECONDS", 60.0)
     timeout = viewer.http_helpers.BACKTEST_WATCHDOG_TIMEOUT_SECONDS
@@ -127,7 +123,6 @@ def test_watchdog_does_not_kill_its_own_process_group():
     """A child that is NOT a group leader must fall back to proc.kill():
     killpg on our own pgid would kill the caller (observed as SIGKILL to the
     whole pytest run when the runner is spawned without start_new_session)."""
-    from viewer import main as viewer_main
 
     proc = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(30)"],
@@ -156,7 +151,6 @@ def test_watchdog_kills_child_group_when_child_is_group_leader():
     the whole group (and survive doing so)."""
     import os
 
-    from viewer import main as viewer_main
 
     proc = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(30)"],
@@ -184,7 +178,6 @@ def test_watchdog_kills_child_group_when_child_is_group_leader():
 def test_watchdog_signals_timed_out_event_before_killing():
     """The shared event must be set when the watchdog kills, so the caller's
     failure path can report the timeout instead of the kill's exit code."""
-    from viewer import main as viewer_main
 
     proc = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(30)"],
@@ -210,7 +203,6 @@ def test_watchdog_signals_timed_out_event_before_killing():
 
 def test_watchdog_leaves_timed_out_event_clear_on_normal_exit():
     """A child that exits in time must NOT trip the caller's timeout flag."""
-    from viewer import main as viewer_main
 
     proc = subprocess.Popen(
         [sys.executable, "-c", "print('done', flush=True)"],
@@ -239,7 +231,6 @@ def test_run_reports_timeout_reason_not_kill_exit_code(
 ):
     """A watchdog-killed child's returncode is whatever the kill produced; the
     task error must still name the timeout budget instead of that exit code."""
-    import viewer.main as viewer_app_module
 
     strategies_dir = tmp_path / "strategies"
     strategies_dir.mkdir(parents=True, exist_ok=True)
@@ -295,12 +286,12 @@ def test_run_reports_timeout_reason_not_kill_exit_code(
     assert response.status_code == 202
     task_id = response.json()["task_id"]
 
-    task = viewer_app_module.DATA_TASKS[task_id]
+    task = viewer.http_helpers.DATA_TASKS[task_id]
     thread = task.get("thread")
     assert isinstance(thread, threading.Thread), f"task {task_id} has no worker thread"
     thread.join(timeout=30)
     assert not thread.is_alive(), "backtest worker did not reach a terminal state"
-    task = viewer_app_module.DATA_TASKS[task_id]
+    task = viewer.http_helpers.DATA_TASKS[task_id]
     assert task["status"] == "failed"
     error_text = str(task.get("error") or "")
     assert "timed out after 0" in error_text, (
@@ -315,7 +306,6 @@ def test_signal_replay_worker_marks_task_and_job_failed_on_error(
     task and job as failed, not leave them running forever (Cleanup 18-C)."""
     import pandas as pd
 
-    import viewer.main as viewer_app_module
 
     monkeypatch.setattr(
         viewer.http_helpers, "_ensure_backtest_data_availability", lambda **_kwargs: []
@@ -378,13 +368,13 @@ def test_signal_replay_worker_marks_task_and_job_failed_on_error(
     assert response.status_code == 202
     task_id = response.json()["task_id"]
 
-    task = viewer_app_module.DATA_TASKS[task_id]
+    task = viewer.http_helpers.DATA_TASKS[task_id]
     thread = task.get("thread")
     assert isinstance(thread, threading.Thread), f"task {task_id} has no worker thread"
     thread.join(timeout=30)
     assert not thread.is_alive(), "signal replay worker did not reach a terminal state"
 
-    task = viewer_app_module.DATA_TASKS[task_id]
+    task = viewer.http_helpers.DATA_TASKS[task_id]
     assert task["status"] == "failed"
     assert "replay exploded" in str(task.get("error") or "")
     job = viewer.http_helpers._running_jobs.get(task_id)

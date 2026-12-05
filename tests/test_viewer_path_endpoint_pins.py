@@ -17,7 +17,6 @@ from pathlib import Path
 
 import pytest
 
-import viewer.main as viewer_app_module
 import viewer.http_helpers
 import viewer.routers.logs
 import viewer.routers.strategies
@@ -206,10 +205,8 @@ def test_contained_asset_path_rejects_a_symlinked_file_below_the_base(
 @pytest.mark.parametrize("raw", ["", "   ", "x\x00y.csv", str(Path(os.sep) / "etc" / "passwd")])
 def test_contained_client_data_file_rejects_unusable_paths(monkeypatch, tmp_path, raw):
     monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(viewer_app_module, "DATA_DIR", viewer.http_helpers.DATA_DIR)
-
     assert (
-        viewer_app_module._contained_client_data_file(raw, allowed_suffix=".csv") is None
+        viewer.http_helpers._contained_client_data_file(raw, allowed_suffix=".csv") is None
     )
 
 
@@ -228,11 +225,10 @@ def test_contained_client_data_file_resolves_a_relative_path_from_cwd(
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", data_dir)
-    monkeypatch.setattr(viewer_app_module, "DATA_DIR", viewer.http_helpers.DATA_DIR)
     monkeypatch.chdir(elsewhere)
 
     assert (
-        viewer_app_module._contained_client_data_file(
+        viewer.http_helpers._contained_client_data_file(
             "ohlcv/x.parquet", allowed_suffix=".parquet"
         )
         is None
@@ -251,6 +247,6 @@ def test_contained_client_data_file_accepts_a_dotdot_that_resolves_inside(
     with_dotdot = str(data_dir / "ohlcv" / ".." / "ohlcv" / "x.parquet")
 
     assert (
-        viewer_app_module._contained_client_data_file(with_dotdot, allowed_suffix=".parquet")
+        viewer.http_helpers._contained_client_data_file(with_dotdot, allowed_suffix=".parquet")
         == target.resolve()
     )

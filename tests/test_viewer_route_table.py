@@ -5,6 +5,11 @@ matches routes in registration order, so the split must not reorder,
 rename or drop a single route. This test pins the exact route table
 (path, methods, endpoint name, route class) and the generated OpenAPI
 schema against goldens captured on the pre-split ``main``.
+
+If a viewer request/response model legitimately changes, regenerate the
+goldens deliberately (never to silence an accidental diff):
+
+    uv run python tests/test_viewer_route_table.py
 """
 
 from __future__ import annotations
@@ -57,3 +62,12 @@ def test_route_table_matches_pre_split_snapshot() -> None:
 def test_openapi_schema_matches_pre_split_snapshot() -> None:
     golden = json.loads((_GOLDEN_DIR / "openapi.json").read_text(encoding="utf-8"))
     assert viewer_app_module.app.openapi() == golden
+
+
+if __name__ == "__main__":
+    (_GOLDEN_DIR / "routes.json").write_text(
+        json.dumps(_route_table(), indent=1), encoding="utf-8"
+    )
+    (_GOLDEN_DIR / "openapi.json").write_text(
+        json.dumps(viewer_app_module.app.openapi(), indent=1), encoding="utf-8"
+    )

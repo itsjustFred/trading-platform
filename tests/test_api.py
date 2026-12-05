@@ -20,7 +20,6 @@ from shared.models import (
     TradeExit,
 )
 from shared.strategy_registry import DEFAULT_STRATEGIES_DIR, load_strategy_meta
-import viewer.core
 
 SEED_BACKTEST_ID = "seed-example-sma-20240101"
 
@@ -109,34 +108,35 @@ def isolated_viewer(monkeypatch, tmp_path):
     import shared.database as database
     import viewer.http_helpers
     import viewer.main as viewer_main_module
-    import viewer.routers.backtests
     import viewer.routers.optimizations
     import viewer.state as state_module
 
     legacy_module = viewer.core
 
     # Dir constants are bound per-module after the S07 router split: shared
-    # ones live in ``viewer.http_helpers`` (read via ``_vh.<name>``), router-
-    # local aliases live on their router module, and the legacy copies stay on
-    # ``viewer.core``. Patch every binding site so whichever namespace the
-    # exercised code reads sees the tmp tree.
-    for module in (
-        viewer_main_module,
-        viewer.http_helpers,
-        viewer.routers.backtests,
-        viewer.routers.optimizations,
-        legacy_module,
+    # ones live in ``viewer.http_helpers`` (read via ``_vh.<name>``), the
+    # optimizations router keeps its own ``OPTIMIZATIONS_DIR`` alias, and the
+    # legacy copies stay on ``viewer.core``. Patch exactly the names each
+    # module binds — a missing attribute must fail loudly, not be skipped.
+    dir_values = {
+        "DATA_DIR": tmp_path,
+        "BACKTESTS_DIR": tmp_path / "backtests",
+        "LOG_DIR": tmp_path / "logs",
+        "LOGS_DIR": tmp_path / "logs",
+        "TASK_LOGS_DIR": tmp_path / "logs" / "tasks",
+        "OPTIMIZATIONS_DIR": tmp_path / "optimizations",
+        "PORTFOLIOS_DIR": tmp_path / "portfolios",
+    }
+    for module, names in (
+        (
+            viewer.http_helpers,
+            ("DATA_DIR", "BACKTESTS_DIR", "LOG_DIR", "TASK_LOGS_DIR", "PORTFOLIOS_DIR"),
+        ),
+        (viewer.routers.optimizations, ("OPTIMIZATIONS_DIR",)),
+        (legacy_module, tuple(dir_values)),
     ):
-        for name, value in (
-            ("DATA_DIR", tmp_path),
-            ("BACKTESTS_DIR", tmp_path / "backtests"),
-            ("LOG_DIR", tmp_path / "logs"),
-            ("LOGS_DIR", tmp_path / "logs"),
-            ("TASK_LOGS_DIR", tmp_path / "logs" / "tasks"),
-            ("OPTIMIZATIONS_DIR", tmp_path / "optimizations"),
-            ("PORTFOLIOS_DIR", tmp_path / "portfolios"),
-        ):
-            monkeypatch.setattr(module, name, value, raising=False)
+        for name in names:
+            monkeypatch.setattr(module, name, dir_values[name])
 
     engine = database.create_engine(
         f"sqlite:///{(tmp_path / 'viewer-tests.db').as_posix()}",

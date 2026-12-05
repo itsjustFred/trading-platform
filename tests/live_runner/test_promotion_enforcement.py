@@ -26,6 +26,9 @@ from typing import Any, Iterator
 import pytest
 from fastapi.testclient import TestClient
 
+import viewer.http_helpers as vh
+import viewer.routers.live as vrl
+import viewer.routers.services as vrs
 from live_runner import daemon
 from live_runner import promotion as live_promotion
 from live_runner.base_adapter import BaseLiveAdapter
@@ -41,9 +44,6 @@ from tests.test_promotion_gate import (
     strategy_deployment,
     use_strategies_dir,
 )
-import viewer.http_helpers as vh
-import viewer.routers.live as vrl
-import viewer.routers.services as vrs
 
 
 @pytest.fixture
@@ -344,14 +344,12 @@ def test_demo_only_block_still_drops_a_non_demo_adapter_for_promoted_code(
 
 
 def _discovery(monkeypatch: pytest.MonkeyPatch, viewer, accounts: Any) -> None:
-    import viewer.main as _vt_main
     def _payload(*args: Any, **kwargs: Any):
         if isinstance(accounts, Exception):
             raise accounts
         return accounts
 
     monkeypatch.setattr(vh, "_cached_live_accounts_payload", _payload)
-    monkeypatch.setattr(_vt_main, "_cached_live_accounts_payload", vh._cached_live_accounts_payload)
 
 
 @pytest.mark.parametrize(
@@ -379,13 +377,11 @@ def test_viewer_broker_reported_demo_flag_fails_closed(
 def test_viewer_broker_verdict_is_fresh_not_the_30s_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     """A broker that reclassifies the account must be seen at once, not after the cache TTL."""
     import viewer.live_control as live_control
-    import viewer.main as viewer
 
     answers = [[{"id": "a", "is_demo": True, "is_demo_asserted": True}]]
     monkeypatch.setattr(vh, "_discover_live_accounts_payload", lambda: answers[0])
-    monkeypatch.setattr(viewer, "_discover_live_accounts_payload", vh._discover_live_accounts_payload)
     # Warm the 30 s discovery cache with the account as demo.
-    viewer._cached_live_accounts_payload(force_refresh=True)
+    vh._cached_live_accounts_payload(force_refresh=True)
 
     answers[0] = [{"id": "a", "is_demo": False, "is_demo_asserted": True}]
     assert asyncio.run(live_control.broker_reported_demo_flag("a")) is False
@@ -400,7 +396,6 @@ def _top_n(
 ):
     import viewer.main as viewer
 
-    monkeypatch.setattr(viewer, "_seed_default_live_accounts", lambda: None)
     account: dict[str, Any] = {"id": "ct-1", "broker": "ctrader"}
     if is_demo is not None:
         account.update(is_demo=is_demo, is_demo_asserted=True)
@@ -410,7 +405,6 @@ def _top_n(
         "list_live_accounts",
         lambda: [LiveAccountConfig(id="ct-1", broker="ctrader", name="cTrader")],
     )
-    monkeypatch.setattr(viewer, "list_live_accounts", vh.list_live_accounts)
     monkeypatch.setattr(
         vh,
         "list_backtest_metadata_rows",
@@ -516,11 +510,11 @@ def _viewer_log_records(viewer: ModuleType) -> Iterator[list[logging.LogRecord]]
             records.append(record)
 
     handler = _Capture()
-    viewer.logger.addHandler(handler)
+    vh.logger.addHandler(handler)
     try:
         yield records
     finally:
-        viewer.logger.removeHandler(handler)
+        vh.logger.removeHandler(handler)
 
 
 def test_viewer_top_n_pause_on_real_money_is_logged_with_the_reason(
@@ -589,7 +583,6 @@ def _create(
     import viewer.main as viewer
     from shared.models import Service, ServiceStatus, ServiceType
 
-    monkeypatch.setattr(viewer, "_seed_default_live_accounts", lambda: None)
     _discovery(monkeypatch, viewer, discovery)
     monkeypatch.setattr(
         vrs,

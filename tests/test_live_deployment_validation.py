@@ -18,8 +18,9 @@ from typing import Any
 import pytest
 import yaml
 
-from shared.models import STORED_ROW_CONTEXT, LiveAccountConfig, LiveDeploymentConfig
+import viewer.http_helpers
 import viewer.routers.live
+from shared.models import STORED_ROW_CONTEXT, LiveAccountConfig, LiveDeploymentConfig
 
 ACCOUNT_ID = "acc-matrix"
 TARGET_ACCOUNT_ID = "acc-matrix-target"
@@ -78,7 +79,7 @@ def _create_api(monkeypatch, spec) -> str | None:
     import viewer.main as viewer_main_module
 
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "_cached_live_accounts_payload",
         lambda *args, **kwargs: [
             {
@@ -89,7 +90,6 @@ def _create_api(monkeypatch, spec) -> str | None:
             }
         ],
     )
-    monkeypatch.setattr(viewer_main_module._vh, "_cached_live_accounts_payload", viewer_main_module._cached_live_accounts_payload)
     client = TestClient(viewer_main_module.app)
     response = client.post(
         "/api/live/deployments",
@@ -461,7 +461,6 @@ def test_accounts_env_values_reach_the_validator_at_every_entry_point(
     monkeypatch.setattr(loss_breaker_module, "_accounts_env_values", lambda: {})
     spec = _deployment_spec()
 
-    import viewer.main as viewer_main_module
 
     monkeypatch.setattr(
         viewer.routers.live, "_accounts_env_values_for_validation", lambda: dict(env)
@@ -559,7 +558,6 @@ def test_repoint_resolves_env_scoped_limits_against_the_target_account(
     afterwards are the target's. A malformed value under the target's env key
     must refuse the re-point; one under the source's must not."""
     import shared.database as database_module
-    import viewer.main as viewer_main_module
 
     database, _engine, _data_dir = isolated_db_sandbox
     _seed_accounts(database)

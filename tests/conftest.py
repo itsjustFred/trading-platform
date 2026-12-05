@@ -1648,13 +1648,14 @@ def _no_viewer_interrupted_task_resume():
     ``_no_dukascopy_sdk_network`` can only blunt, not prevent).
 
     Only the lifespan entry point is stubbed: tests that exercise resume call
-    ``viewer.main._resume_interrupted_tasks`` directly and still see the real
-    function. ``app.router.lifespan_context`` is what ``TestClient`` runs on
-    ``__enter__``, so wrapping it covers every ``with TestClient(app)`` in the
-    suite without touching production code. ``viewer.main`` is imported here so
-    a test that imports it lazily still gets the wrapped app.
+    ``viewer.tasks.recovery.resume_interrupted_tasks`` directly and still see
+    the real function. ``app.router.lifespan_context`` is what ``TestClient``
+    runs on ``__enter__``, so wrapping it covers every ``with TestClient(app)``
+    in the suite without touching production code. ``viewer.main`` is imported
+    here so a test that imports it lazily still gets the wrapped app.
     """
     import viewer.main as viewer_main_module
+    import viewer.tasks.recovery as recovery_module
 
     app = viewer_main_module.app
     original_lifespan = app.router.lifespan_context
@@ -1662,7 +1663,9 @@ def _no_viewer_interrupted_task_resume():
     @contextlib.asynccontextmanager
     async def _lifespan_without_task_resume(lifespan_app):
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(viewer_main_module, "_resume_interrupted_tasks", lambda: None)
+            patch.setattr(
+                recovery_module, "resume_interrupted_tasks", lambda: None
+            )
             async with original_lifespan(lifespan_app):
                 yield
 
@@ -1785,8 +1788,10 @@ def _reset_viewer_runtime_state(viewer_main_module=None) -> None:
     legacy_module = (
         getattr(module, "legacy_viewer", None)
         if module is not None
-        else sys.modules.get("viewer.core")
+        else None
     )
+    if legacy_module is None:
+        legacy_module = sys.modules.get("viewer.core")
     if module is None and legacy_module is None:
         return
     import viewer.http_helpers
@@ -1885,36 +1890,38 @@ def viewer_client(monkeypatch, tmp_path, viewer_app):
     import viewer.core
     import viewer.http_helpers
     import viewer.main as viewer_app_module
-    import viewer.routers.backtests
     import viewer.routers.optimizations
 
     legacy_module = viewer.core
 
     # Dir constants are bound per-module after the S07 router split: shared
-    # ones live in ``viewer.http_helpers`` (read via ``_vh.<name>``), router-
-    # local aliases live on their router module, and the legacy copies stay on
-    # ``viewer.core``. Patch every binding site so whichever namespace the
-    # exercised code reads sees the tmp tree.
-    dir_patch_modules = (
-        viewer_app_module,
-        viewer.http_helpers,
-        viewer.routers.backtests,
-        viewer.routers.optimizations,
-        legacy_module,
-    )
-    for module in dir_patch_modules:
-        for name, value in (
-            ("DATA_DIR", tmp_path),
-            ("BACKTESTS_DIR", tmp_path / "backtests"),
-            ("LOG_DIR", tmp_path / "logs"),
-            ("LOGS_DIR", tmp_path / "logs"),
-            ("TASK_LOGS_DIR", tmp_path / "logs" / "tasks"),
-            ("OPTIMIZATIONS_DIR", tmp_path / "optimizations"),
-            ("PORTFOLIOS_DIR", tmp_path / "portfolios"),
-        ):
-            monkeypatch.setattr(module, name, value, raising=False)
+    # ones live in ``viewer.http_helpers`` (read via ``_vh.<name>``), the
+    # optimizations router keeps its own ``OPTIMIZATIONS_DIR`` alias, and the
+    # legacy copies stay on ``viewer.core``. Patch exactly the names each
+    # module binds — a missing attribute must fail loudly, not be skipped.
+    dir_values = {
+        "DATA_DIR": tmp_path,
+        "BACKTESTS_DIR": tmp_path / "backtests",
+        "LOG_DIR": tmp_path / "logs",
+        "LOGS_DIR": tmp_path / "logs",
+        "TASK_LOGS_DIR": tmp_path / "logs" / "tasks",
+        "OPTIMIZATIONS_DIR": tmp_path / "optimizations",
+        "PORTFOLIOS_DIR": tmp_path / "portfolios",
+    }
+    for module, names in (
+        (
+            viewer.http_helpers,
+            ("DATA_DIR", "BACKTESTS_DIR", "LOG_DIR", "TASK_LOGS_DIR", "PORTFOLIOS_DIR"),
+        ),
+        (viewer.routers.optimizations, ("OPTIMIZATIONS_DIR",)),
+        (legacy_module, tuple(dir_values)),
+    ):
+        for name in names:
+            monkeypatch.setattr(module, name, dir_values[name])
 
-    monkeypatch.setattr(viewer_app_module, "list_backtest_ids", lambda: [])
+    import shared.database as shared_database
+
+    monkeypatch.setattr(shared_database, "list_backtest_ids", lambda: [])
     monkeypatch.setattr(viewer.http_helpers, "load_backtest_result", lambda _backtest_id: None)
     monkeypatch.setattr(viewer.http_helpers, "save_result_to_sqlite", lambda _result: None)
     monkeypatch.setattr(

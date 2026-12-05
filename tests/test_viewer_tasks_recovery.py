@@ -2,8 +2,8 @@
 
 These pin the behaviour of the task-recovery spec parsing block that moved
 out of ``viewer/main.py``: typed-spec parsing, executable-command scrubbing,
-and request rebuilding. ``viewer.main`` keeps private aliases, so the route
-module and existing tests are unaffected.
+and request rebuilding. Collaborators resolve on ``viewer.http_helpers`` (and
+``viewer.routers.backtests``) at call time, so tests patch those modules.
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ def test_parse_recovery_spec_rejects_missing_wrong_kind_and_executables():
 
 
 def test_backtest_request_from_recovery_spec_builds_typed_request():
-    import viewer.main as viewer_main_module
+    import viewer.http_helpers
     from viewer.tasks import recovery
 
     parsed = recovery.parse_recovery_spec(
@@ -79,7 +79,7 @@ def test_backtest_request_from_recovery_spec_builds_typed_request():
 
     request = recovery.backtest_request_from_recovery_spec(parsed)
 
-    assert isinstance(request, viewer_main_module.BacktestRunRequest)
+    assert isinstance(request, viewer.http_helpers.BacktestRunRequest)
     assert request.strategy == "demo"
     assert request.engine == "native"
     assert request.symbols == ["AAPL"]
@@ -197,10 +197,10 @@ def test_contains_executable_command_detects_nested_keys():
 
 
 def test_download_task_spec_round_trips_through_parser():
-    import viewer.main as viewer_main_module
+    import viewer.http_helpers
     from viewer.tasks import recovery
 
-    prepared = viewer_main_module._PreparedDownloadRequest(
+    prepared = viewer.http_helpers._PreparedDownloadRequest(
         source="yfinance",
         symbols="AAPL",
         timeframes="1d,5m",
@@ -256,7 +256,7 @@ def test_recovery_executable_keys_match_database_scrubber():
 def test_mark_task_manual_required_strips_key_variants_from_task(monkeypatch):
     import threading
 
-    import viewer.main as viewer_main_module
+    import viewer.http_helpers
     from viewer.tasks import recovery
 
     persisted = []
@@ -267,26 +267,21 @@ def test_mark_task_manual_required_strips_key_variants_from_task(monkeypatch):
         "progress": 10.0,
         "details": {"inner": {"commandLine": "echo nested"}},
     }
-    monkeypatch.setattr(viewer_main_module, "DATA_TASKS_LOCK", threading.Lock())
-    monkeypatch.setattr(viewer_main_module._vh, "DATA_TASKS_LOCK", viewer_main_module.DATA_TASKS_LOCK)
-    monkeypatch.setattr(viewer_main_module, "DATA_TASKS", {"t1": task})
-    monkeypatch.setattr(viewer_main_module._vh, "DATA_TASKS", viewer_main_module.DATA_TASKS)
+    monkeypatch.setattr(viewer.http_helpers, "DATA_TASKS_LOCK", threading.Lock())
+    monkeypatch.setattr(viewer.http_helpers, "DATA_TASKS", {"t1": task})
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "_persist_task_snapshot",
         lambda _task_id, snapshot: persisted.append(snapshot),
     )
-    monkeypatch.setattr(viewer_main_module._vh, "_persist_task_snapshot", viewer_main_module._persist_task_snapshot)
     monkeypatch.setattr(
-        viewer_main_module, "upsert_background_task_record", lambda **kwargs: upserts.append(kwargs)
+        viewer.http_helpers,
+        "upsert_background_task_record",
+        lambda **kwargs: upserts.append(kwargs),
     )
-    monkeypatch.setattr(viewer_main_module._vh, "upsert_background_task_record", viewer_main_module.upsert_background_task_record)
-    monkeypatch.setattr(viewer_main_module, "_now_iso", lambda: "2026-01-01T00:00:00+00:00")
-    monkeypatch.setattr(viewer_main_module._vh, "_now_iso", viewer_main_module._now_iso)
-    monkeypatch.setattr(viewer_main_module, "redact_text", lambda text: text)
-    monkeypatch.setattr(viewer_main_module._vh, "redact_text", viewer_main_module.redact_text)
-    monkeypatch.setattr(viewer_main_module, "_json_safe", lambda value: value)
-    monkeypatch.setattr(viewer_main_module._vh, "_json_safe", viewer_main_module._json_safe)
+    monkeypatch.setattr(viewer.http_helpers, "_now_iso", lambda: "2026-01-01T00:00:00+00:00")
+    monkeypatch.setattr(viewer.http_helpers, "redact_text", lambda text: text)
+    monkeypatch.setattr(viewer.http_helpers, "_json_safe", lambda value: value)
 
     recovery.mark_task_manual_required(
         {"type": "data", "id": "t1"}, "t1", {"command": "echo secret"}, "bad spec"
@@ -300,50 +295,56 @@ def test_mark_task_manual_required_strips_key_variants_from_task(monkeypatch):
     assert upserts[0]["status"] == "manual_required"
 
 
-def test_viewer_main_collaborators_resolve_at_call_time(monkeypatch):
-    """``_main()`` must re-resolve ``viewer.main`` per call so patches propagate."""
-    import viewer.main as viewer_main_module
+def test_helpers_lookup_resolves_at_call_time(monkeypatch):
+    """``_helpers()`` must re-resolve ``viewer.http_helpers`` per call.
+
+    Recovery collaborators are looked up on ``viewer.http_helpers`` inside
+    each call so monkeypatches on that module keep propagating.
+    """
+    import viewer.http_helpers
     from viewer.tasks import recovery
 
     monkeypatch.setattr(
-        viewer_main_module, "_contains_executable_command", lambda _value: True
+        viewer.http_helpers, "_contains_executable_command", lambda _value: True
     )
 
     assert recovery.parse_recovery_spec({"task_spec": _data_spec()}, "data") is None
 
 
 def test_executable_key_gate_reads_module_local_set(monkeypatch):
-    """Patching ``viewer.main._RECOVERY_EXECUTABLE_KEYS`` must not widen the gate.
+    """Patching ``viewer.http_helpers._RECOVERY_EXECUTABLE_KEYS`` must not widen the gate.
 
     ``is_executable_recovery_key`` deliberately reads the module-local set so
-    the safety gate cannot be desynced through the ``viewer.main`` alias.
+    the safety gate cannot be desynced through the ``viewer.http_helpers``
+    alias.
     """
-    import viewer.main as viewer_main_module
+    import viewer.http_helpers
     from viewer.tasks import recovery
 
     monkeypatch.setattr(
-        viewer_main_module, "_RECOVERY_EXECUTABLE_KEYS", {"totallynewkey"}
+        viewer.http_helpers, "_RECOVERY_EXECUTABLE_KEYS", {"totallynewkey"}
     )
 
     assert recovery.is_executable_recovery_key("command") is True
     assert recovery.is_executable_recovery_key("totally_new_key") is False
 
 
-def test_every_main_lookup_has_a_viewer_main_attribute():
-    """Every ``_main().<name>`` recovery uses must exist on ``viewer.main``.
+def test_every_helpers_lookup_resolves_on_http_helpers():
+    """Every ``_helpers().<name>`` lookup must resolve on ``viewer.http_helpers``.
 
-    ``viewer.main`` keeps private aliases for the moved names; a new lookup
-    added in ``recovery.py`` without a matching alias would AttributeError on
-    the recovery path at runtime.
+    ``recovery`` resolves its collaborators lazily through ``_helpers()``;
+    ``viewer.http_helpers`` carries the aliases. If a lookup names a
+    collaborator that does not exist there, the failure only surfaces on the
+    recovery path at runtime.
     """
     import re
     from pathlib import Path
 
-    import viewer.main as viewer_main_module
+    import viewer.http_helpers as http_helpers
     from viewer.tasks import recovery
 
     source = Path(recovery.__file__).read_text()
-    looked_up = set(re.findall(r"_main\(\)\.(_?[A-Za-z]\w*)", source))
+    looked_up = set(re.findall(r"_helpers\(\)\.(_?[A-Za-z]\w*)", source))
 
-    missing = sorted(name for name in looked_up if not hasattr(viewer_main_module, name))
+    missing = sorted(name for name in looked_up if not hasattr(http_helpers, name))
     assert missing == []

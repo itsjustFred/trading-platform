@@ -1,6 +1,6 @@
 """API tests for the LLM codegen review gate (F25, Cleanup 16-C).
 
-Seams under test (FastAPI routes in ``viewer.main``):
+Seams under test (FastAPI routes in ``viewer.routers.strategies``):
 - ``GET  /api/strategies/{relative_file:path}/approval`` reports whether the
   file's current content is covered by a SHA256-bound approval;
 - ``POST /api/strategies/{relative_file:path}/approve`` records that approval.
@@ -12,9 +12,7 @@ import pytest
 
 fastapi_testclient = pytest.importorskip("fastapi.testclient")
 
-from viewer.http_helpers import STRATEGIES_DIR
 from viewer.main import app  # noqa: E402
-import viewer.http_helpers
 
 
 @pytest.fixture
