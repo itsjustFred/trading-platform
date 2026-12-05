@@ -474,11 +474,6 @@ class TradeEngine:
         self._loss_breaker_series: LossBreakerSeries | None = None
         self._loss_breaker_trips = 0
         self._loss_breaker_refused_entries = 0
-        # Set when the most recent equity observation was unusable
-        # (non-finite or <= 0): live's entry gate fails closed on an
-        # unreadable equity read; a later usable observation clears it,
-        # exactly like a later broker balance poll would.
-        self._loss_breaker_equity_unusable = False
 
     def _resolve_loss_breaker_rule(
         self,
@@ -4200,8 +4195,6 @@ class TradeEngine:
         equity = float(self.equity)
         if not math.isfinite(equity) or equity <= 0:
             return True
-        if self._loss_breaker_equity_unusable:
-            return True
         state = self._loss_breaker_series
         if state is None:
             # No observation yet — live's first-ever observation only seeds
@@ -4228,10 +4221,9 @@ class TradeEngine:
         equity = float(self.equity)
         if not math.isfinite(equity) or equity <= 0:
             # Live skips the observation on unusable equity; the entry
-            # gate still fails closed on the fresh read.
-            self._loss_breaker_equity_unusable = True
+            # gate's own fail-closed read of ``self.equity`` — the same
+            # value — already refuses until a usable bar clears it.
             return
-        self._loss_breaker_equity_unusable = False
         self._loss_breaker_series = observe_loss_breaker_series(
             self._loss_breaker_series,
             equity,
