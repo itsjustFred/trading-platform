@@ -248,12 +248,15 @@ def cell_job_spec(
 
     ``modeling_resolution`` defaults to ``"main_timeframe"`` — the
     ``EngineRunRequest`` default the ``grid_tester``/``backtest_matrix``
-    cell runners have always used (``backtest_grid`` passes its own
-    ``intrabar_resolution or "open_close"`` explicitly) — NOT the
-    ``JobSpec`` field default (``"open_close"``), so a migrated cell keeps
-    its exact engine config. ``warmup_start`` passes through to the spec
-    verbatim; an invalid value fails validation and returns ``None`` (the
-    cell keeps its legacy path, which has no warmup knob either).
+    cell runners have always used — NOT the ``JobSpec`` field default
+    (``"open_close"``). Each caller therefore resolves the same
+    ``modeling_resolution`` its legacy cell path resolves:
+    ``grid_tester``/``backtest_matrix`` through this default (their legacy
+    ``EngineRunRequest`` omits the field), ``backtest_grid`` through its
+    own explicit ``intrabar_resolution or "open_close"`` argument.
+    ``warmup_start`` passes through to the spec verbatim; an invalid value
+    fails validation and returns ``None`` (the cell keeps its legacy path,
+    which has no warmup knob either).
     """
     if str(engine_name or "").strip().lower() not in _JOB_EXPRESSIBLE_ENGINES:
         return None
