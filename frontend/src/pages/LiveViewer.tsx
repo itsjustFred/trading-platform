@@ -25,6 +25,12 @@ import { useLivePositions, useLiveQuotes, useLiveSignalLog } from "../api/querie
 import { toChartTime as toChartTimeUnix } from "../lib/liveChartTime";
 import { describeError } from "../lib/errorMessage";
 import { formatSignedPercent, formatSignedUsd, formatUsd } from "../lib/statFormat";
+import {
+  formatMetricValue,
+  metricValue,
+  metricValueTooltip,
+  type MetricValue,
+} from "../lib/metricValue";
 import { stringifyUnknownValue } from "../lib/unknownValue";
 import {
   useLiveExecutionsStream,
@@ -44,9 +50,9 @@ import { TradeTable, type TradeTableRow } from "../components/TradeTable";
 type AccountHeaderStats = {
   balance: number;
   equity: number;
-  totalPnl: number;
-  dailyPnl: number;
-  dailyPnlPct: number;
+  totalPnl: MetricValue;
+  dailyPnl: MetricValue;
+  dailyPnlPct: number | null;
 };
 
 type ViewerTrade = {
@@ -349,26 +355,41 @@ export function LiveViewerPage() {
       positions.length > 0
         ? currentBalance + positions.reduce((sum, item) => sum + asFinite(item.unrealized_pnl, 0), 0)
         : currentBalance;
-    const realizedPnl = trades.reduce((sum, row) => sum + asFinite(row.pnl, 0), 0);
+    // A trade whose exit price was unknown maps to pnl: null; summing it as
+    // zero would report a smaller, wrong-looking total as if it were real
+    // (#124). One unknown PnL makes the whole reduction unknown (G22).
+    const unknownPnlCount = trades.filter((row) => row.pnl === null).length;
+    const pnlMissingReason =
+      unknownPnlCount > 0
+        ? `${unknownPnlCount} closed trade(s) have an unknown exit price`
+        : null;
+    const realizedPnl =
+      unknownPnlCount > 0
+        ? null
+        : trades.reduce((sum, row) => sum + asFinite(row.pnl, 0), 0);
     const unrealizedPnl = positions.reduce((sum, row) => sum + asFinite(row.unrealized_pnl, 0), 0);
-    const totalPnl = realizedPnl + unrealizedPnl;
+    const totalPnl =
+      realizedPnl === null ? null : realizedPnl + unrealizedPnl;
 
     const now = Date.now();
     const oneDayAgo = now - 24 * 60 * 60 * 1000;
-    const dailyPnl = trades
-      .filter((trade) => {
-        const ts = Date.parse(trade.time);
-        return Number.isFinite(ts) && ts >= oneDayAgo;
-      })
-      .reduce((sum, trade) => sum + asFinite(trade.pnl, 0), 0);
-    const base = Math.max(1, currentBalance - dailyPnl);
-    const dailyPnlPct = (dailyPnl / base) * 100;
+    const dailyTrades = trades.filter((trade) => {
+      const ts = Date.parse(trade.time);
+      return Number.isFinite(ts) && ts >= oneDayAgo;
+    });
+    const dailyUnknownCount = dailyTrades.filter((row) => row.pnl === null).length;
+    const dailyPnl =
+      dailyUnknownCount > 0
+        ? null
+        : dailyTrades.reduce((sum, trade) => sum + asFinite(trade.pnl, 0), 0);
+    const base = Math.max(1, currentBalance - (dailyPnl ?? 0));
+    const dailyPnlPct = dailyPnl === null ? null : (dailyPnl / base) * 100;
 
     return {
       balance: currentBalance,
       equity: currentEquity,
-      totalPnl,
-      dailyPnl,
+      totalPnl: metricValue(totalPnl, pnlMissingReason),
+      dailyPnl: metricValue(dailyPnl, pnlMissingReason),
       dailyPnlPct,
     };
   }, [account, positions, trades]);
@@ -452,13 +473,31 @@ export function LiveViewerPage() {
           <HeaderStatCard label="Equity" value={formatUsd(headerStats.equity)} />
           <HeaderStatCard
             label="Daily P&L"
-            value={`${formatSignedUsd(headerStats.dailyPnl)} (${formatSignedPercent(headerStats.dailyPnlPct)})`}
-            tone={headerStats.dailyPnl >= 0 ? "positive" : "negative"}
+            value={
+              headerStats.dailyPnl.value === null
+                ? formatMetricValue(headerStats.dailyPnl, (v) => formatSignedUsd(v))
+                : `${formatSignedUsd(headerStats.dailyPnl.value)} (${formatSignedPercent(headerStats.dailyPnlPct ?? 0)})`
+            }
+            title={metricValueTooltip(headerStats.dailyPnl)}
+            tone={
+              headerStats.dailyPnl.value === null
+                ? "neutral"
+                : headerStats.dailyPnl.value >= 0
+                  ? "positive"
+                  : "negative"
+            }
           />
           <HeaderStatCard
             label="Total P&L"
-            value={formatSignedUsd(headerStats.totalPnl)}
-            tone={headerStats.totalPnl >= 0 ? "positive" : "negative"}
+            value={formatMetricValue(headerStats.totalPnl, (v) => formatSignedUsd(v))}
+            title={metricValueTooltip(headerStats.totalPnl)}
+            tone={
+              headerStats.totalPnl.value === null
+                ? "neutral"
+                : headerStats.totalPnl.value >= 0
+                  ? "positive"
+                  : "negative"
+            }
           />
           <HeaderStatCard
             label="Open Positions"
@@ -939,11 +978,13 @@ const HeaderStatCard = memo(function HeaderStatCard({
   value,
   subtitle,
   tone = "neutral",
+  title,
 }: {
   label: string;
   value: string;
   subtitle?: string;
   tone?: "neutral" | "positive" | "negative";
+  title?: string;
 }) {
   const toneColor = viewerToneColor(tone);
   return (
@@ -958,7 +999,7 @@ const HeaderStatCard = memo(function HeaderStatCard({
       <div style={{ fontSize: "0.68rem", color: "var(--color-text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }}>
         {label}
       </div>
-      <div style={{ marginTop: "5px", fontWeight: 700, fontSize: "0.96rem", color: toneColor }}>
+      <div style={{ marginTop: "5px", fontWeight: 700, fontSize: "0.96rem", color: toneColor }} title={title}>
         {value}
       </div>
       {subtitle ? (

@@ -170,6 +170,7 @@ test("every payload declares every key, and every cell is a decision", async () 
       "backtest_page",
       "backtest_stats",
       "live_account_stats",
+      "matrix_grid",
       "optimization_panel_stats",
       "portfolio_combined_stats",
       "portfolio_contributions",

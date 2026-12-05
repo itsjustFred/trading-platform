@@ -117,6 +117,22 @@ function tradeChartLink(trade: PortfolioTrade): string | null {
   return `/backtests/${encodeURIComponent(backtestId)}/trade/${Math.trunc(nr)}`;
 }
 
+/**
+ * Percent cell for a portfolio_contributions metric. The scale is the one the
+ * payload declares; an unmeasured (null or non-finite) value renders "—",
+ * never a fabricated 0.00% (G22).
+ */
+function formatContributionPercent(
+  value: number | null | undefined,
+  key: "psr" | "max_drawdown" | "cagr" | "win_rate",
+  digits = 2,
+  options?: { prefix?: string },
+): string {
+  const points = toPercentPointsForKey("portfolio_contributions", key, value);
+  if (points == null) return "—";
+  return `${options?.prefix ?? ""}${points.toFixed(digits)}%`;
+}
+
 export function PortfolioDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -942,27 +958,28 @@ function ContributionTable({
                 {row.sharpe_ratio != null ? Number(row.sharpe_ratio).toFixed(3) : UNAVAILABLE_STAT_TEXT}
               </td>
               <td style={tdStyle}>
-                {row.psr != null
-                  ? `${(toPercentPointsForKey("portfolio_contributions", "psr", Number(row.psr)) ?? 0).toFixed(1)}%`
-                  : "—"}
+                {formatContributionPercent(row.psr, "psr", 1)}
               </td>
               <td style={tdStyle}>
                 {row.p_value != null ? Number(row.p_value).toFixed(4) : "—"}
               </td>
               <td style={{ ...tdStyle, color: "#f85149" }}>
-                {row.max_drawdown != null
-                  ? `-${(toPercentPointsForKey("portfolio_contributions", "max_drawdown", Number(row.max_drawdown)) ?? 0).toFixed(2)}%`
-                  : "—"}
+                {formatContributionPercent(row.max_drawdown, "max_drawdown", 2, {
+                  prefix: "-",
+                })}
               </td>
               <td
                 style={{
                   ...tdStyle,
-                  color: Number(row.cagr || 0) >= 0 ? "#3fb950" : "#f85149",
+                  color:
+                    row.cagr != null && Number(row.cagr) >= 0
+                      ? "#3fb950"
+                      : row.cagr != null
+                        ? "#f85149"
+                        : undefined,
                 }}
               >
-                {row.cagr != null
-                  ? `${(toPercentPointsForKey("portfolio_contributions", "cagr", Number(row.cagr)) ?? 0).toFixed(2)}%`
-                  : "—"}
+                {formatContributionPercent(row.cagr, "cagr", 2)}
               </td>
               {/* This payload rescales win_rate to percent points while the
                   portfolio's combined_stats serves a fraction: the flat
@@ -971,9 +988,7 @@ function ContributionTable({
                   drawdown and CAGR cells beside it: `?? 0` would report an
                   unmeasured win rate as a measured 0.00%. */}
               <td style={tdStyle}>
-                {row.win_rate != null
-                  ? `${(toPercentPointsForKey("portfolio_contributions", "win_rate", row.win_rate) ?? 0).toFixed(2)}%`
-                  : "—"}
+                {formatContributionPercent(row.win_rate, "win_rate", 2)}
               </td>
               <td style={tdStyle}>{row.trade_count}</td>
               <td

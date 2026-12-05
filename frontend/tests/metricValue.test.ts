@@ -31,7 +31,7 @@ const { MetricValueText } = (await bundleComponent("metric-value-text", {
   MetricValueText: ComponentType<Record<string, unknown>>;
 };
 
-const window = installJsdom();
+installJsdom();
 const { createRoot } = await import("react-dom/client");
 
 test("metricValue keeps a measured number and drops non-finite input", () => {

@@ -58,6 +58,7 @@ export const METRIC_PAYLOADS = [
   "portfolio_contributions",
   "live_account_stats",
   "optimization_panel_stats",
+  "matrix_grid",
 ] as const;
 
 export type MetricPayload = (typeof METRIC_PAYLOADS)[number];
@@ -169,6 +170,20 @@ export const PERCENT_METRIC_SCALES_BY_PAYLOAD = {
     cagr: "fraction",
     psr: "fraction",
     total_return: "fraction",
+  },
+  // GET /api/grid/{strategy} — the matrix-grid-overview.json artifact
+  // produced by scripts/generate_matrix_grid_overview.py from
+  // runner/backtest_grid.py canonical stats. net_profit_pct is derived as
+  // total_return * 100 (percent points); cagr, win_rate and max_drawdown_pct
+  // stay canonical fractions. psr is a raw 0-1 ratio, not a percent.
+  matrix_grid: {
+    net_profit_pct: "points",
+    win_rate: "fraction",
+    max_drawdown_pct: "fraction",
+    max_drawdown: "not-applicable",
+    cagr: "fraction",
+    psr: "fraction",
+    total_return: "not-applicable",
   },
 } as const satisfies Record<
   MetricPayload,

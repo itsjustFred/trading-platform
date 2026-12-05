@@ -15,7 +15,11 @@ import {
   getLiveStats,
   getLiveTrades,
 } from "../api/client";
-import { liveWinRateToPoints } from "../api/metricScale";
+import {
+  liveWinRateToPoints,
+  requireMetricScale,
+  toPercentPoints,
+} from "../api/metricScale";
 import type {
   LiveAccountStats,
   LiveBalanceRecord,
@@ -24,18 +28,30 @@ import type {
 import { SignalReplayModal } from "../components/SignalReplayModal";
 import { TradeTable, type TradeTableRow } from "../components/TradeTable";
 import { describeError } from "../lib/errorMessage";
+import {
+  formatMetricValue,
+  metricValue,
+  metricValueTooltip,
+  missingMetric,
+  missingReasonFor,
+  type MetricValue,
+} from "../lib/metricValue";
 import { stringifyUnknownValue } from "../lib/unknownValue";
 import { formatPercent, formatSignedUsd, formatUsd } from "../lib/statFormat";
 import { calculateRealizedTradeStats } from "../lib/livePositionMath";
 
 const LIVE_DETAIL_POLL_MS = 30000;
 type LiveDetailStats = {
-  totalTrades: number;
-  winningTrades: number;
-  losingTrades: number;
-  winRate: number;
-  totalPnl: number;
-  maxDrawdown: number;
+  totalTrades: MetricValue;
+  winningTrades: MetricValue;
+  losingTrades: MetricValue;
+  winRate: MetricValue;
+  /** Gross realized PnL before commissions. */
+  totalPnl: MetricValue;
+  /** Net PnL after the closed round trips' commissions. */
+  netPnl: MetricValue;
+  /** Max drawdown in percent points (the payload's declared scale). */
+  maxDrawdown: MetricValue;
   currentBalance: number;
   currentEquity: number;
 };
@@ -49,12 +65,14 @@ export function LiveDetailPage() {
   const [trades, setTrades] = useState<LiveTradeSlippage[]>([]);
   const [deploymentIds, setDeploymentIds] = useState<string[]>([]);
   const [stats, setStats] = useState<LiveDetailStats>({
-    totalTrades: 0,
-    winningTrades: 0,
-    losingTrades: 0,
-    winRate: 0,
-    totalPnl: 0,
-    maxDrawdown: 0,
+    // Unknown until the payload lands: never a measured-looking 0 (G22).
+    totalTrades: missingMetric("stats have not loaded yet"),
+    winningTrades: missingMetric("stats have not loaded yet"),
+    losingTrades: missingMetric("stats have not loaded yet"),
+    winRate: missingMetric("stats have not loaded yet"),
+    totalPnl: missingMetric("stats have not loaded yet"),
+    netPnl: missingMetric("stats have not loaded yet"),
+    maxDrawdown: missingMetric("stats have not loaded yet"),
     currentBalance: 0,
     currentEquity: 0,
   });
@@ -143,7 +161,14 @@ export function LiveDetailPage() {
         ? Number.NaN
         : -asFiniteNumber(row.slippage, 0) * asFiniteNumber(row.filled_qty, 0) * directionFactor;
     const fallbackPnl = Number.isFinite(slippagePnl) ? slippagePnl : null;
-    const resolvedPnl = Number.isFinite(metadataPnl) ? metadataPnl : fallbackPnl;
+    // An unpriced fill (actual_price null) has no measurable PnL: metadata
+    // must not resurrect a number for it (#124).
+    const resolvedPnl =
+      row.actual_price === null
+        ? null
+        : Number.isFinite(metadataPnl)
+          ? metadataPnl
+          : fallbackPnl;
 
     const durationFromMeta = stringifyUnknownMetadata(
       metadata?.duration ?? metadata?.holding_time ?? metadata?.bars_held,
@@ -328,27 +353,68 @@ export function LiveDetailPage() {
           marginBottom: "16px",
         }}
       >
-        <MetricCard label="Total Trades" value={formatCount(stats.totalTrades)} />
-        <MetricCard label="Winning" value={formatCount(stats.winningTrades)} valueColor="#86efac" />
-        <MetricCard label="Losing" value={formatCount(stats.losingTrades)} valueColor="#fecaca" />
         <MetricCard
-          label="Win Rate"
-          value={Number.isFinite(stats.winRate) ? formatPercent(stats.winRate) : "incomplete"}
+          label="Total Trades"
+          metric={stats.totalTrades}
+          format={(v) => v.toLocaleString("en-US")}
         />
         <MetricCard
-          label="Total PnL"
-          value={Number.isFinite(stats.totalPnl) ? formatSignedUsd(stats.totalPnl) : "incomplete"}
+          label="Winning"
+          metric={stats.winningTrades}
+          format={(v) => v.toLocaleString("en-US")}
+          valueColor="#86efac"
+        />
+        <MetricCard
+          label="Losing"
+          metric={stats.losingTrades}
+          format={(v) => v.toLocaleString("en-US")}
+          valueColor="#fecaca"
+        />
+        <MetricCard
+          label="Win Rate"
+          metric={stats.winRate}
+          format={(v) => formatPercent(v)}
+        />
+        <MetricCard
+          label="Total PnL (gross)"
+          metric={stats.totalPnl}
+          format={(v) => formatSignedUsd(v)}
           valueColor={
-            Number.isFinite(stats.totalPnl)
-              ? stats.totalPnl >= 0
+            stats.totalPnl.value != null
+              ? stats.totalPnl.value >= 0
                 ? "#86efac"
                 : "#fecaca"
               : undefined
           }
         />
-        <MetricCard label="Current Balance" value={formatUsd(stats.currentBalance)} />
-        <MetricCard label="Current Equity" value={formatUsd(stats.currentEquity)} />
-        <MetricCard label="Max Drawdown" value={formatPercent(stats.maxDrawdown)} valueColor="#fca5a5" />
+        <MetricCard
+          label="Net PnL"
+          metric={stats.netPnl}
+          format={(v) => formatSignedUsd(v)}
+          valueColor={
+            stats.netPnl.value != null
+              ? stats.netPnl.value >= 0
+                ? "#86efac"
+                : "#fecaca"
+              : undefined
+          }
+        />
+        <MetricCard
+          label="Current Balance"
+          metric={metricValue(stats.currentBalance)}
+          format={(v) => formatUsd(v)}
+        />
+        <MetricCard
+          label="Current Equity"
+          metric={metricValue(stats.currentEquity)}
+          format={(v) => formatUsd(v)}
+        />
+        <MetricCard
+          label="Max Drawdown"
+          metric={stats.maxDrawdown}
+          format={(v) => formatPercent(v)}
+          valueColor="#fca5a5"
+        />
       </div>
 
       <div
@@ -470,11 +536,13 @@ function LiveEquityChart({
 
 const MetricCard = memo(function MetricCard({
   label,
-  value,
+  metric,
+  format,
   valueColor,
 }: {
   label: string;
-  value: string;
+  metric: MetricValue;
+  format: (value: number) => string;
   valueColor?: string;
 }) {
   return (
@@ -497,6 +565,7 @@ const MetricCard = memo(function MetricCard({
         {label}
       </div>
       <div
+        title={metricValueTooltip(metric)}
         style={{
           marginTop: "6px",
           fontSize: "1.02rem",
@@ -504,15 +573,11 @@ const MetricCard = memo(function MetricCard({
           color: valueColor ?? "#e2e8f0",
         }}
       >
-        {value}
+        {formatMetricValue(metric, format)}
       </div>
     </div>
   );
 });
-
-function formatCount(value: number): string {
-  return Number.isFinite(value) ? String(value) : "incomplete";
-}
 
 function normalizeStats(
   stats: LiveAccountStats,
@@ -521,28 +586,43 @@ function normalizeStats(
 ): LiveDetailStats {
   const fallback = buildFallbackStats(balances, trades);
   const pnlIncomplete = stats.pnl_complete === false || stats.total_pnl === null;
+  const reason = (key: string) => missingReasonFor(stats.missing_reasons, key);
+  // A stat the server marks incomplete is unknown (missing), never a fallback
+  // number and never a fabricated zero (#124, G22).
+  const realizedMetric = (key: string, value: number | null): MetricValue =>
+    pnlIncomplete ? missingMetric(reason(key)) : metricValue(value, reason(key));
+  const netPnlComplete = stats.net_pnl_complete !== false && stats.net_pnl != null;
   return {
-    // Win/loss counts are as incomplete as the PnL: unknown (NaN), never a fallback number.
-    totalTrades: pnlIncomplete
-      ? Number.NaN
-      : asFiniteNumber(stats.total_trades, fallback.totalTrades),
-    winningTrades: pnlIncomplete
-      ? Number.NaN
-      : asFiniteNumber(stats.winning_trades, fallback.winningTrades),
-    losingTrades: pnlIncomplete
-      ? Number.NaN
-      : asFiniteNumber(stats.losing_trades, fallback.losingTrades),
-    winRate: pnlIncomplete
-      ? Number.NaN
-      : (liveWinRateToPoints(stats.win_rate) ?? fallback.winRate),
-    // An incomplete server result stays unknown; it must not fall back to a number (#124).
-    totalPnl:
-      stats.pnl_complete === false || stats.total_pnl === null
-        ? Number.NaN
-        : asFiniteNumber(stats.total_pnl, fallback.totalPnl),
-    maxDrawdown: toDrawdownPercent(
-      stats.max_drawdown_pct ?? stats.max_drawdown,
-      fallback.maxDrawdown,
+    totalTrades: realizedMetric(
+      "total_trades",
+      finiteOrNull(stats.total_trades),
+    ),
+    winningTrades: realizedMetric(
+      "winning_trades",
+      finiteOrNull(stats.winning_trades),
+    ),
+    losingTrades: realizedMetric(
+      "losing_trades",
+      finiteOrNull(stats.losing_trades),
+    ),
+    winRate: realizedMetric(
+      "win_rate",
+      pnlIncomplete ? null : liveWinRateToPoints(stats.win_rate),
+    ),
+    // Gross realized PnL; net PnL gets its own card so commissions are not
+    // silently netted into (or hidden from) the headline figure (#149).
+    totalPnl: realizedMetric("total_pnl", finiteOrNull(stats.total_pnl)),
+    netPnl: netPnlComplete
+      ? metricValue(finiteOrNull(stats.net_pnl), reason("net_pnl"))
+      : missingMetric(reason("net_pnl")),
+    // The payload declares max_drawdown_pct in percent points; never guess a
+    // scale from the magnitude (that turned an absolute-dollar drawdown into
+    // a percent, or vice versa).
+    maxDrawdown: metricValue(
+      toPercentPoints(
+        stats.max_drawdown_pct,
+        requireMetricScale("live_account_stats", "max_drawdown_pct"),
+      ),
     ),
     currentBalance: asFiniteNumber(stats.current_balance, fallback.currentBalance),
     currentEquity: asFiniteNumber(stats.current_equity, fallback.currentEquity),
@@ -553,9 +633,12 @@ function buildFallbackStats(
   balances: LiveBalanceRecord[],
   trades: LiveTradeSlippage[],
 ): LiveDetailStats {
-  const totalTrades = trades.length;
   const realized = calculateRealizedTradeStats(trades);
-  const winRate = totalTrades > 0 ? (realized.winningTrades / totalTrades) * 100 : 0;
+  const totalTrades = trades.length;
+  const winRate =
+    totalTrades > 0 && Number.isFinite(realized.winningTrades)
+      ? (realized.winningTrades / totalTrades) * 100
+      : null;
   // NaN winningTrades (an unpriced fill) propagates into winRate: unknown, not 0.
   const currentBalance =
     balances.length > 0
@@ -565,13 +648,21 @@ function buildFallbackStats(
     balances.length > 0
       ? asFiniteNumber(balances.at(-1)?.equity, 0)
       : 0;
+  const incompleteReason = realized.complete
+    ? null
+    : `${realized.unpricedFills} fill(s) have an unknown price`;
+  const realizedMetric = (value: number): MetricValue =>
+    realized.complete ? metricValue(value) : missingMetric(incompleteReason);
   return {
-    totalTrades,
-    winningTrades: realized.winningTrades,
-    losingTrades: realized.losingTrades,
-    winRate,
-    totalPnl: realized.totalPnl,
-    maxDrawdown: maxDrawdownFromBalances(balances),
+    totalTrades: metricValue(totalTrades),
+    winningTrades: realizedMetric(realized.winningTrades),
+    losingTrades: realizedMetric(realized.losingTrades),
+    winRate: metricValue(winRate, incompleteReason),
+    totalPnl: realizedMetric(realized.totalPnl),
+    // The fallback walk has no commission data at all, so net PnL is unknown
+    // rather than equal to gross.
+    netPnl: missingMetric("commission data is not available on this endpoint"),
+    maxDrawdown: metricValue(maxDrawdownFromBalances(balances)),
     currentBalance,
     currentEquity,
   };
@@ -602,25 +693,21 @@ function maxDrawdownFromBalances(balances: LiveBalanceRecord[]): number {
 
 
 
-function toDrawdownPercent(value: unknown, fallback = 0): number {
-  const numeric = Math.abs(asFiniteNumber(value, fallback));
-  if (numeric > 0 && numeric <= 1) {
-    return numeric * 100;
-  }
-  return numeric;
+function asFiniteNumber(value: unknown, fallback: number): number {
+  const numeric = finiteOrNull(value);
+  return numeric ?? fallback;
 }
 
-function asFiniteNumber(value: unknown, fallback: number): number {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
+/** A finite number or null; unlike `asFiniteNumber` it never invents a fallback. */
+function finiteOrNull(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
   }
-  if (typeof value === "string") {
+  if (typeof value === "string" && value.trim() !== "") {
     const numeric = Number(value);
-    if (Number.isFinite(numeric)) {
-      return numeric;
-    }
+    return Number.isFinite(numeric) ? numeric : null;
   }
-  return fallback;
+  return null;
 }
 
 function stringifyUnknownMetadata(value: unknown): string {

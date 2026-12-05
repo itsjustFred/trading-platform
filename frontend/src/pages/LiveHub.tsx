@@ -40,6 +40,7 @@ import { useToast } from "../components/toastContext";
 import { describeError } from "../lib/errorMessage";
 import { liveAccountLabel, liveAccountOptionLabel } from "../lib/liveAccount";
 import { calculateRealizedTradeStats } from "../lib/livePositionMath";
+import { missingReasonFor } from "../lib/metricValue";
 import { stringifyUnknownValue } from "../lib/unknownValue";
 import { formatPercent, formatSignedUsd } from "../lib/statFormat";
 
@@ -81,7 +82,9 @@ type LiveHubAccountStats = {
   winRate: number;
   totalPnl: number;
   sparkline: number[];
-  openPositions: number;
+  openPositions: number | null;
+  /** Why each NaN stat is missing, keyed by payload field name (G22). */
+  missingReasons?: Record<string, string>;
 };
 
 
@@ -331,7 +334,7 @@ export function LiveHubPage() {
             const openPositions =
               positionsResult.status === "fulfilled"
                 ? positionsResult.value.positions.length
-                : 0;
+                : null;
 
             if (statsResult.status === "fulfilled") {
               return [
@@ -982,11 +985,13 @@ export function LiveHubPage() {
           {accounts.map((account) => {
             const accountCards = groupedByAccount.get(account.id) ?? [];
             const accountStats = statsByAccount[account.id];
-            const tradesCount = accountStats?.tradesCount ?? 0;
-            const winRate = accountStats?.winRate ?? 0;
-            const totalPnl = accountStats?.totalPnl ?? 0;
+            // Stats that have not loaded (or failed) are unknown, not zero:
+            // NaN renders "incomplete", never a fabricated $0.00 (G22).
+            const tradesCount = accountStats?.tradesCount ?? Number.NaN;
+            const winRate = accountStats?.winRate ?? Number.NaN;
+            const totalPnl = accountStats?.totalPnl ?? Number.NaN;
             const sparklinePoints = accountStats?.sparkline ?? [];
-            const openPositions = accountStats?.openPositions ?? 0;
+            const openPositions = accountStats?.openPositions ?? null;
             const hasNoTradeData = tradesCount === 0 && sparklinePoints.length === 0;
             const loginId = account.broker_login || account.login || null;
             const ctidId = account.ctid || null;
@@ -1049,7 +1054,7 @@ export function LiveHubPage() {
                         color: "#bfdbfe",
                       }}
                     >
-                      Open {openPositions}
+                      Open {openPositions ?? "—"}
                     </span>
                   </div>
                 </div>
@@ -1119,7 +1124,10 @@ export function LiveHubPage() {
                 >
                   <div style={miniStatStyle}>
                     <span style={miniStatLabelStyle}>Trades</span>
-                    <span style={miniStatValueStyle}>
+                    <span
+                      style={miniStatValueStyle}
+                      title={missingReasonFor(accountStats?.missingReasons, "total_trades") ?? undefined}
+                    >
                       {Number.isFinite(tradesCount) ? tradesCount : "incomplete"}
                     </span>
                   </div>
@@ -1134,13 +1142,17 @@ export function LiveHubPage() {
                             : "#fecaca"
                           : undefined,
                       }}
+                      title={missingReasonFor(accountStats?.missingReasons, "total_pnl") ?? undefined}
                     >
                       {Number.isFinite(totalPnl) ? formatSignedUsd(totalPnl) : "incomplete"}
                     </span>
                   </div>
                   <div style={miniStatStyle}>
                     <span style={miniStatLabelStyle}>Win Rate</span>
-                    <span style={winRateBadgeStyle(winRate)}>
+                    <span
+                      style={winRateBadgeStyle(winRate)}
+                      title={missingReasonFor(accountStats?.missingReasons, "win_rate") ?? undefined}
+                    >
                       {Number.isFinite(winRate) ? formatPercent(winRate) : "incomplete"}
                     </span>
                   </div>
@@ -1360,7 +1372,7 @@ function winRateBadgeStyle(rate: number): React.CSSProperties {
 function normalizeLiveHubStats(
   stats: LiveAccountStats,
   balances: LiveBalanceRecord[],
-  openPositions: number,
+  openPositions: number | null,
 ): LiveHubAccountStats {
   const pnlIncomplete = stats.pnl_complete === false || stats.total_pnl === null;
   const tradesCount = pnlIncomplete ? Number.NaN : asFiniteNumber(stats.total_trades, 0);
@@ -1376,6 +1388,7 @@ function normalizeLiveHubStats(
     winRate,
     totalPnl,
     openPositions,
+    missingReasons: stats.missing_reasons,
     sparkline: balances
       .map((item) => asFiniteNumber(item.equity, Number.NaN))
       .filter((value) => Number.isFinite(value)),
@@ -1385,7 +1398,7 @@ function normalizeLiveHubStats(
 function buildLiveHubFallbackStats(
   balances: LiveBalanceRecord[],
   trades: LiveTradeSlippage[],
-  openPositions: number,
+  openPositions: number | null,
 ): LiveHubAccountStats {
   const tradesCount = trades.length;
   const realized = calculateRealizedTradeStats(trades);
