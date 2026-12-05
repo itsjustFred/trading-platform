@@ -1232,6 +1232,9 @@ def test_backtest_grid_cell_fails_on_store_fault_not_pin_race(
         def __init__(self):
             self.calls = 0
 
+        def validate_config(self, config):
+            return []
+
         def run(self, config, strategy_path, progress_callback=None):
             self.calls += 1
             return SimpleNamespace(stats={"total_trades": 0}, trades=[])
@@ -1261,6 +1264,53 @@ def test_backtest_grid_cell_fails_on_store_fault_not_pin_race(
     # The legacy path is never attempted: running unpinned on a broken
     # store is exactly what the pin exists to prevent.
     assert engine.calls == 0
+
+
+def test_backtest_grid_failed_cell_keeps_its_pin_fallback_marker(
+    store, tmp_path, monkeypatch
+):
+    """A cell that degraded to the legacy path (pin race) and then failed
+    must still count as unpinned, like ``grid_tester`` and
+    ``backtest_matrix`` error rows: the in-process failed row keeps
+    ``pin_fallback`` so ``pin_fallback_cells`` does not undercount."""
+    import runner.backtest_grid as bg
+
+    data_root, _sha = store
+    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: {})
+
+    def _race(spec, out, **kwargs):
+        raise rjob.ManifestMismatchError("manifest rewritten by a sibling cell")
+
+    class RejectingEngine:
+        name = "native"
+
+        def validate_config(self, config):
+            return ["boom"]
+
+        def run(self, config, strategy_path, progress_callback=None):
+            raise AssertionError("a rejected config must not run")
+
+    monkeypatch.setattr(bg, "run_job", _race)
+    monkeypatch.setattr(bg, "get_engine", lambda name: RejectingEngine())
+
+    request = bg.CellRequest(
+        strategy=str(rjob.resolve_strategy_path("example_sma")),
+        symbol="PARITY",
+        timeframe="1h",
+        start="2024-01-01",
+        end="2024-06-30",
+        engine="native",
+        capital=100_000.0,
+        risk_pct=0.01,
+        params={"fees": "zero"},
+        output_dir=tmp_path / "cells",
+        data_dir=str(data_root),
+        save_sqlite=False,
+    )
+    record = bg.run_one_backtest_in_process(request)
+
+    assert record["status"] == "failed"
+    assert record.get("pin_fallback") is True
 
 
 @pytest.mark.parametrize("intrabar_source", ["other_src", "base_src"])
@@ -1822,12 +1872,10 @@ def test_backtest_grid_cell_falls_back_for_non_native_engine(
     assert record["status"] == "failed"
     assert "fake engine marker" in record["error"]
     # ``cell_job_spec`` returned None — the cell was never pin-eligible,
-    # so it is legacy by design and carries no degradation marker.
-    # (``spec_inexpressible`` is only stamped on completed cells — a
-    # failed cell's record is built by the error path, which has no
-    # spec outcome to report.)
+    # so it carries no pin-degradation marker, but its failed row keeps
+    # ``spec_inexpressible`` like grid_tester/backtest_matrix error rows.
     assert "pin_fallback" not in record
-    assert "spec_inexpressible" not in record
+    assert record.get("spec_inexpressible") is True
 
 
 def test_backtest_grid_cell_marks_spec_inexpressible(

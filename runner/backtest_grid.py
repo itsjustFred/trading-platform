@@ -601,14 +601,19 @@ class CellRequest:
     max_position_pct: float | None = None
 
 
-def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
+def _run_backtest_in_process_body(
+    request: CellRequest, routing: dict[str, bool] | None = None
+) -> dict[str, Any]:
     """Run the engine for one cell and persist the result.
 
     Reads the cell knobs through ``request`` (single source of truth); only the
     short-lived locals used several times in a row are unpacked. Returns the
     extra cell fields (e.g. ``auto_downloaded_data``); raising propagates to
-    the caller's failure classification.
+    the caller's failure classification. ``routing`` receives the
+    ``pin_fallback``/``spec_inexpressible`` markers as soon as they are known,
+    so a cell that degraded and then failed still counts as unpinned.
     """
+    routing = {} if routing is None else routing
     strategy = request.strategy
     require_generated_strategy_approval(strategy)
     symbol = request.symbol
@@ -669,6 +674,8 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
     backtest_result: BacktestResult | None = None
     pin_fallback = False
     spec_inexpressible = spec is None
+    if spec_inexpressible:
+        routing["spec_inexpressible"] = True
     if spec is not None:
         # run_job writes its own artifact layout into a scratch dir; the
         # cell contract below re-persists the SAME BacktestResult at the
@@ -690,6 +697,7 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
                     symbol, timeframe, exc,
                 )
                 pin_fallback = True
+                routing["pin_fallback"] = True
             else:
                 backtest_result = BacktestResult.load(job_result.result_path)
         if backtest_result is not None:
@@ -847,14 +855,17 @@ def run_one_backtest_in_process(request: CellRequest, cell: dict[str, Any] | Non
     if result["status"] != "pending":
         return result
 
+    # Routing markers survive a failed row, like grid_tester/backtest_matrix.
+    routing: dict[str, bool] = {}
     try:
-        result.update(_run_backtest_in_process_body(request))
+        result.update(_run_backtest_in_process_body(request, routing))
         result.update(read_backtest_stats(Path(result["output"])))
         result.update({"status": "ok", "returncode": 0})
     except ValidationError as exc:
-        result.update({"status": "failed", "returncode": 2, "error": str(exc)})
+        result.update({"status": "failed", "returncode": 2, "error": str(exc), **routing})
     except Exception as exc:  # except-kind: loop-survival - failure recorded as a failed row
-        result.update({"status": "failed", "returncode": 1, "error": f"{exc}\n{traceback.format_exc()[-4000:]}"})
+        error = f"{exc}\n{traceback.format_exc()[-4000:]}"
+        result.update({"status": "failed", "returncode": 1, "error": error, **routing})
 
     result["finished_at"] = datetime.now(timezone.utc).isoformat()
     return result
