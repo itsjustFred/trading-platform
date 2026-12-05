@@ -616,14 +616,6 @@ class BaseLiveAdapter(ABC):
     _connected: bool | None = None
     _authenticated: bool | None = None
 
-    #: The daemon's shutdown drain guard for broker mutations this adapter
-    #: submits outside the daemon's chokepoints (the pending-entry
-    #: re-protection ``cancel_orders`` places for a partially filled parent).
-    #: ``None`` - tests and non-daemon callers - means ungated. The shape is
-    #: ``live_runner.shutdown.BrokerMutationGate``; the daemon binds
-    #: ``_broker_mutation`` when it creates the adapter.
-    mutation_gate: Callable[[], AbstractAsyncContextManager[bool]] | None = None
-
     @property
     def order_placement_account_id(self) -> str:
         """The ``live_accounts.id`` whose broker book this adapter mutates.

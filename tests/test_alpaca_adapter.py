@@ -18,6 +18,7 @@ from uuid import uuid4
 
 import pytest
 
+import live_runner.daemon as daemon
 from live_runner import alpaca_adapter as alpaca_module
 from live_runner.alpaca_adapter import (
     _ALPACA_HELD_LEG_LOOKUP_LIMIT,
@@ -28,6 +29,8 @@ from live_runner.alpaca_adapter import (
     _order_legs,
 )
 from live_runner.base_adapter import ProtectiveStop, is_order_not_submitted
+from live_runner.runtime import current_runtime
+from live_runner.shutdown import ShutdownCoordinator
 from shared.models import LiveSignal
 from shared.money import MoneyParseError
 
@@ -11939,66 +11942,46 @@ def test_cancel_that_settles_expired_still_reprotects_the_fill() -> None:
     assert [float(o.qty) for o in client.submitted] == [40.0]
 
 
-# #562 pre-mortem (ed07911c): the pending-cancel sweeps run outside the
-# daemon's ``_broker_mutation`` gate, so the re-protection submit inside
-# ``cancel_orders`` must consult the adapter's own bound gate — once
-# shutdown is requested no new order goes out, and the unprotected fill is
-# a CRITICAL alert rather than a silent skip.
-def _shutdown_gate():
-    import contextlib
 
-    @contextlib.asynccontextmanager
-    async def _gate():
-        yield False
+class _SigtermDuringCancelClient(_FakeTradingClient):
+    """SIGTERM lands while the parent cancel is at the broker."""
 
-    return _gate
+    coordinator: ShutdownCoordinator
+
+    def cancel_order_by_id(self, order_id: str) -> None:
+        self.coordinator.request("SIGTERM")
+        super().cancel_order_by_id(order_id)
 
 
-def test_reprotect_submit_is_refused_once_shutdown_is_requested(
+def test_shutdown_requested_mid_cancel_still_reprotects_the_fill(
     caplog: Any,
 ) -> None:
+    """#562 re-check m: the kill-switch, STOPPED and supersede sweeps call
+    ``cancel_orders`` inside an admitted ``_broker_mutation`` the drain waits
+    for. Once the cancel has cascaded the bracket legs away, a shutdown
+    requested meanwhile must not leave the filled shares without the OCO
+    that replaces them (a protective submit is never refused)."""
+    coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
+    current_runtime().active_shutdown = coordinator
     entry_id = str(uuid4())
     parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
-    client = _FakeTradingClient(
+    client = _SigtermDuringCancelClient(
         orders=[parent],
         positions=[_FakePosition("NVDA", 40.0)],
         faithful_leg_nesting=True,
     )
+    client.coordinator = coordinator
     adapter = _adapter(client)
-    adapter.mutation_gate = _shutdown_gate()
+
+    async def _sweep() -> None:
+        coordinator.bind(asyncio.get_running_loop())
+        async with daemon._broker_mutation() as admitted:
+            assert admitted
+            await adapter.cancel_orders({entry_id}, symbol="NVDA")
 
     with caplog.at_level("WARNING"):
-        outcome = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+        asyncio.run(_sweep())
 
-    assert outcome.completed == 1
-    assert client.submitted == []
-    assert any(
-        record.levelname == "CRITICAL" and "unprotected" in record.getMessage()
-        for record in caplog.records
-    )
-
-
-def test_reprotect_submit_runs_under_an_admitting_gate() -> None:
-    import contextlib
-
-    admitted: list[bool] = []
-
-    @contextlib.asynccontextmanager
-    async def _gate():
-        admitted.append(True)
-        yield True
-
-    entry_id = str(uuid4())
-    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
-    client = _FakeTradingClient(
-        orders=[parent],
-        positions=[_FakePosition("NVDA", 40.0)],
-        faithful_leg_nesting=True,
-    )
-    adapter = _adapter(client)
-    adapter.mutation_gate = _gate
-
-    asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
-
-    assert admitted == [True]
+    assert client.cancelled, "the parent cancel went out"
     assert [float(o.qty) for o in client.submitted] == [40.0]
+    assert not [r for r in caplog.records if r.levelname == "CRITICAL"]

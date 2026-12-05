@@ -6720,31 +6720,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 },
             )
             return
-        # The cancel sweeps that reach this path run outside the daemon's
-        # ``_broker_mutation`` gate, so the submit consults the gate the
-        # daemon bound at adapter creation: once shutdown is requested no
-        # new order goes out, and the unprotected fill is a CRITICAL alert
-        # rather than a silently dropped protection.
-        gate = self.mutation_gate
-        if gate is not None:
-            async with gate() as may_mutate:
-                if not may_mutate:
-                    logger.critical(
-                        "ALERT: Alpaca pending-entry re-protection for %s "
-                        "refused: the daemon is shutting down and the filled "
-                        "shares may be unprotected",
-                        symbol,
-                        extra={"data": {"symbol": symbol}},
-                    )
-                    return
-                await self._place_exit_protection(
-                    client,
-                    plan,
-                    qty=qty,
-                    signal_id=None,
-                    reason="pending entry partial-fill cancel",
-                )
-            return
         await self._place_exit_protection(
             client,
             plan,
