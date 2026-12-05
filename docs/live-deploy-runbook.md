@@ -875,25 +875,23 @@ dust amount on a partial fill, the configured tolerance, and `budget_cause`
 (which resolver bound - the lookup cap, the phase deadline, or a read of this
 pass still in flight - tripped first is a per-pass accident): every one of them
 stays in the finding detail the report serves, but none of them may move the
-digest, or an unchanged set reads as changed and pages at every interval. A second deployment's drift pages at the next page
-window edge (one page per account per
-`live_runner/broker_reconciliation.py::POSITION_MISMATCH_MIN_PAGE_SECONDS`) and is
-logged at INFO with `findings_changed: true` until then; a structurally
-oscillating set is bounded to that same one page per window per account instead
-of flooding the channel. A structurally oscillating set (the documented mid-pass
-fill race, a read that sometimes misses its deadline) presents a new digest
-every pass, so the page is bounded per account to one per
-`live_runner/broker_reconciliation.py::POSITION_MISMATCH_MIN_PAGE_SECONDS`: the
-changed set inside that window is logged at INFO and the served report carries
-it, and one page per
-`live_runner/broker_reconciliation.py::POSITION_FINDING_REPAGE_SECONDS` stays
-the cadence for a set that holds. While the set repeats the
-pass logs a plain INFO line (no alert
-marker - a marker would bypass the alert sink's level floor and page every
-pass) and re-pages on a bounded wall-clock cadence
+digest, or an unchanged set reads as changed and pages at every interval.
+
+Pages are bounded per ACCOUNT, independent of the digest: at most one page
+per account per
+`live_runner/broker_reconciliation.py::POSITION_MISMATCH_MIN_PAGE_SECONDS`,
+whatever set trips it. A changed set inside the window - a second
+deployment's new drift, or a structurally oscillating set (the documented
+mid-pass fill race, a read that sometimes misses its deadline) that would
+otherwise present a fresh digest every pass - is logged at INFO with
+`findings_changed: true`, the served report carries it, and its page is owed
+to the next window edge rather than dropped. While a set repeats unchanged
+the pass logs a plain INFO line (no alert marker - a marker would bypass the
+alert sink's level floor and page every pass) and re-pages on a bounded
+wall-clock cadence
 (`live_runner/broker_reconciliation.py::POSITION_FINDING_REPAGE_SECONDS`,
-one page per hour while the set holds) so a set nobody acts on cannot go quiet; the served report
-carries the set itself on every pass. Disabling reconciliation for an account
+one page per hour while the set holds) so a set nobody acts on cannot go
+quiet. Disabling reconciliation for an account
 clears the alert memory with the streak, so re-enabling it re-pages the first
 drifted pass. They mark the report
 `ok: false` / `mismatches: true`, but they deliberately do **not** feed
@@ -901,7 +899,8 @@ drifted pass. They mark the report
 keeps that blast radius. Netted accounts, Alpaca and
 accounts whose type cannot be proven reconcile per-symbol only.
 
-A skipped per-position pass is never silent, and never reads green either: a
+A skipped per-position pass is never silent: `ok` stays the net floor's
+verdict, and `position_check_verified: false` is what marks the skip. A
 proven-hedging account whose per-position check was skipped serves
 `position_check_verified: false` in the account's report entry (`true` also
 for an account whose per-position check cannot run at all - netted, unproven,
@@ -930,8 +929,10 @@ calls - one call can read several positions' order lists of that symbol, each
 bounded by its own broker timeout and the phase's shared deadline. Lots the budget cannot reach are reported as
 `position_attribution_unreadable` - named by symbol and signal id - rather
 than silently passing, and the report returns to clean once the legacy lots
-close. An open position that may belong to a budget-skipped lot is reported with
-`reason=resolver_budget_exhausted` and `possible_owner_signal_ids`, so it cannot
+close. An open position that may belong to such an unverified lot is reported
+with a `reason` (`resolver_budget_exhausted` or `resolver_no_match` when one
+candidate explains it, `unverified_attribution` when several do) and
+`possible_owner_signal_ids`, so it cannot
 be read as a phantom orphan an operator would close. The pass's INFO line records how many claims were answered by a
 persisted `broker_position_id` versus by the opener resolver, so a green book
 that is not opener-proven stays visible. The order is deterministic (lexicographic by symbol, then deployment id, then signal id), so the same earliest
@@ -949,7 +950,10 @@ it. Two broker rows for one position id are reported as
 from the pass.
 
 The per-position pass runs outside the account order-placement lock and may
-run concurrently with a live fill, so a finding on a book that is filling
+run concurrently with a live fill. Both ledger reads are issued right after
+the broker snapshot - before compare, the terminal-order lookups and the
+halt machine - so the race window is the snapshot read itself rather than
+the whole slow phase; a finding on a book that is filling
 mid-pass is a lead to verify, never an action.
 
 `position_lot_qty_mismatch` compares the ledger's own residual attribution
