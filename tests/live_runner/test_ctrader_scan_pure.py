@@ -460,3 +460,39 @@ def test_scan_retry_ranges_dispatch_through_the_adapter_member() -> None:
         [deal], {}, floor_ms=FLOOR, now_ms=NOW
     )
     assert ranges == [[ts - RETRY_MARGIN_MS, ts + RETRY_MARGIN_MS]]
+
+
+def test_mixin_never_calls_the_module_readers_directly() -> None:
+    """Static guard for the single dispatch point: inside
+    ``CTraderBrokerCloseScan`` the five payload readers may only be reached
+    as ``self._resolve_*`` / ``self._execution_price_presence`` - a direct
+    module-function call would let the adapter-member patch idiom silently
+    stop steering the scan."""
+    import ast
+    from pathlib import Path
+
+    source = Path(scan.__file__).read_text()
+    tree = ast.parse(source)
+    mixin = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "CTraderBrokerCloseScan"
+    )
+    readers = {
+        "resolve_execution_price",
+        "execution_price_presence",
+        "resolve_filled_volume",
+        "resolve_execution_timestamp_ms",
+        "resolve_order_cumulative_volume",
+    }
+    offenders = [
+        node.lineno
+        for node in ast.walk(mixin)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in readers
+    ]
+    assert offenders == [], (
+        f"direct module-reader calls inside the mixin at lines {offenders}; "
+        "dispatch must go through self._resolve_*"
+    )

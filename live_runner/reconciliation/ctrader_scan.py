@@ -313,7 +313,10 @@ def broker_close_flagged_retry_windows(
 ) -> list[tuple[int, list[int]]]:
     """``(deal_id, [from, to))`` retry windows for transiently-flagged deals.
 
-    Only causes in ``BROKER_CLOSE_FLAGGED_RETRYABLE_CAUSES`` re-queue; a flag
+    ``flag_entries`` rows are the ``{"detail", "created_at"}`` dicts
+    ``list_live_ledger_reconciliation_flag_entries`` returns; a row without
+    a dict ``detail`` is skipped. Only causes in
+    ``BROKER_CLOSE_FLAGGED_RETRYABLE_CAUSES`` re-queue; a flag
     without a usable timestamp falls back to its own ``created_at`` (legacy
     flags predate ``deal_timestamp_ms``), and one with neither is skipped.
     """
