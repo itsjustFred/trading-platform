@@ -377,6 +377,39 @@ def test_pending_entry_skips_deviation_but_prices_caps_at_quote():
         )
 
 
+def test_pending_entry_with_an_unparsable_spec_is_refused_not_crashed():
+    """#562 code-review: a pending marker whose spec the contract parser
+    REFUSES (a malformed level or expiry bound) is a signal problem, not a
+    caps crash. ``enforce_pre_submit_caps`` is the last line of defence
+    before the broker, so an unparsable spec is a clean cap violation — the
+    submission is refused with a reason instead of raising out of the
+    caps and leaving the lease and the outcome unknown."""
+    deployment = _deployment()
+    broker = _Broker()
+    signal = _signal(
+        deployment,
+        action="buy",
+        metadata={
+            "entry_price": 90.0,
+            "stop_loss": 95.0,
+            "take_profit": 110.0,
+            "pending_entry_order_type": "limit",
+            "pending_entry_level": "not-a-price",
+        },
+    )
+
+    with pytest.raises(PreSubmitCapViolation, match="pending_entry"):
+        _run(
+            enforce_pre_submit_caps(
+                broker,
+                deployment,
+                signal,
+                qty=1.0,
+                risk_config=_risk_config(),
+            )
+        )
+
+
 def test_pending_entry_prices_caps_at_level_when_it_is_higher():
     # A buy stop resting at 110 with the ask at 100 fills nearer 110 than
     # 100: 90 * 110 * 1.0 = 9_900 > 9_500 refuses, where quote pricing

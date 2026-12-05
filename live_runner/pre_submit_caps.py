@@ -744,7 +744,15 @@ async def enforce_pre_submit_caps(
     pending_entry = is_pending_entry_signal(signal.metadata)
     pending_level: float | None = None
     if pending_entry:
-        pending_spec = pending_entry_spec(signal.metadata)
+        try:
+            pending_spec = pending_entry_spec(signal.metadata)
+        except ValueError as exc:
+            # #562 code-review: a malformed pending spec RAISES here (a bad
+            # level, an unparsable expiry bound), and this is the last line of
+            # defence before the broker — the signal is refused as a cap
+            # violation instead of an exception escaping the caps and leaving
+            # the submission lease held with an unknown outcome.
+            await _fail("unresolved_pending_level", str(exc))
         if pending_spec is None:
             await _fail(
                 "unresolved_pending_level",
@@ -768,8 +776,10 @@ async def enforce_pre_submit_caps(
     if pending_entry and pending_level is not None:
         # Notional grows with price on either side, so the higher of the
         # resting trigger and the live quote is the conservative bound:
-        # accurate for a limit filling at its level, and it catches a
-        # stop whose level the market has already run past.
+        # for a buy limit resting BELOW the market the live quote wins
+        # (the fill can go no higher than it), for a buy stop resting
+        # ABOVE the market the level wins (it catches a level the market
+        # has already run past).
         cap_price = max(pending_level, quote_price)
         figures["pending_entry_level"] = pending_level
         figures["cap_price"] = cap_price

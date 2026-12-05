@@ -2396,7 +2396,11 @@ class InternalStrategyRunner:
                             # live/backtest expiry parity silently differ.
                             self._report_once(
                                 state_key[0],
-                                f"pending_bar_expiry_session:{symbol}",
+                                # Keyed per deployment: two deployments may
+                                # trade the same session-bound symbol, and a
+                                # symbol-only key would silence the second
+                                # one's warning for the process lifetime.
+                                f"pending_bar_expiry_session:{state_key[0]}:{symbol}",
                                 "Internal strategy pending entry uses a "
                                 "bar-count expiry on a session-bound "
                                 "symbol; the absolute expiry approximates "
