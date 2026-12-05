@@ -139,14 +139,16 @@ def deterministic_ohlcv_frame(*, periods: int = 300, start: float = 100.0) -> pd
     )
 
 
-def two_sided_ohlcv_frame(*, periods: int = 1500) -> pd.DataFrame:
+def tiled_two_sided_ohlcv_frame(*, periods: int = 1500) -> pd.DataFrame:
     """Oscillating bid OHLC with ``ask_*`` quotes a fixed spread above.
 
     The deterministic two-sided layout ``fills: bid_ask`` requires. The
     price path is ``deterministic_ohlcv_frame``'s 100-bar cycle tiled to
-    ``periods`` — each cycle returns to the start price, so tiling the
-    300-bar frame reproduces the longer oscillating series exactly, with
-    hourly timestamps from 2024-01-01. Ask side = bid side + ``spread``.
+    ``periods`` — each 300-bar cycle returns to the start price, so for
+    ``periods > 300`` the series is REPEATED CYCLES with a price reset at
+    every cycle boundary, not one continuous path; tests needing a long
+    unbroken trend must build their own frame. Timestamps are hourly from
+    2024-01-01. Ask side = bid side + ``spread``.
     """
     spread = 0.02
     base = deterministic_ohlcv_frame(periods=300)

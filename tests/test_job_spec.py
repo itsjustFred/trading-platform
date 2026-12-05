@@ -26,7 +26,7 @@ from runner.job import (
 )
 from shared import ohlcv_store
 from shared.models import Trade, TradeExit
-from tests.helpers import two_sided_ohlcv_frame
+from tests.helpers import tiled_two_sided_ohlcv_frame
 
 
 def _deterministic_ohlcv(periods: int = 1500) -> pd.DataFrame:
@@ -63,7 +63,7 @@ def _deterministic_two_sided_ohlcv(periods: int = 1500) -> pd.DataFrame:
     layout ``fills: bid_ask`` requires. ``_deterministic_ohlcv`` only ever
     emits its 3-cycle (300-bar) path, so ``periods`` above that still yields
     300 rows — the shared helper is pinned to the same length."""
-    return two_sided_ohlcv_frame(periods=min(periods, 300))
+    return tiled_two_sided_ohlcv_frame(periods=min(periods, 300))
 
 
 @pytest.fixture

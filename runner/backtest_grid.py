@@ -334,9 +334,17 @@ def _cell_identity(
 
 
 def _stamp_cell_identity(
-    path: Path, identity: Mapping[str, Any]
+    path: Path,
+    identity: Mapping[str, Any],
+    extra_meta: Mapping[str, Any] | None = None,
 ) -> bool:
     """Write a cell's identity into its persisted artifact.
+
+    ``extra_meta`` carries routing-provenance markers (e.g.
+    ``spec_inexpressible``) the subprocess path cannot set any other way —
+    ``runner.cli`` knows nothing about job-spec routing, so the parent
+    stamps them here and ``--resume`` can rebuild the row's markers from
+    the artifact.
 
     Returns False when the artifact could not be stamped, which the caller must
     treat as a failed cell: an unstamped artifact is one that the next
@@ -351,7 +359,11 @@ def _stamp_cell_identity(
             if isinstance(backtest_result.meta.data, dict)
             else {}
         )
-        backtest_result.meta.data = {**data, GRID_IDENTITY_KEY: dict(identity)}
+        backtest_result.meta.data = {
+            **data,
+            GRID_IDENTITY_KEY: dict(identity),
+            **dict(extra_meta or {}),
+        }
         backtest_result.save(path)
     except (ValidationError, OSError, ValueError) as exc:
         logger.warning("Could not stamp the grid identity on %s: %s", path, exc)
@@ -420,6 +432,14 @@ def _init_cell_result(request: CellRequest) -> dict[str, Any]:
                 merge_canonical_stats(backtest_result)
                 backtest_result.save(path)
                 result.update(read_backtest_stats(path))
+                # Routing provenance lives on the artifact (``pin_fallback``
+                # is stamped by the cell body, ``spec_inexpressible`` by
+                # both cell bodies and the subprocess stamp) — copy it onto
+                # the reused row or a resumed grid would report zero
+                # unpinned cells for artifacts that ran unpinned.
+                for marker in ("pin_fallback", "spec_inexpressible"):
+                    if existing_meta.get(marker):
+                        result[marker] = True
                 result.update(
                     {
                         "status": "skipped_existing",
@@ -716,6 +736,11 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
         # too so a persisted trades.json shows on its own that the run
         # was unpinned — no cross-referencing grid_summary.json needed.
         backtest_result.meta.data["pin_fallback"] = True
+    if spec_inexpressible:
+        # Same provenance stamp as ``pin_fallback``: the artifact alone
+        # must show the cell ran without a manifest pin, and ``--resume``
+        # rebuilds the row marker from it.
+        backtest_result.meta.data["spec_inexpressible"] = True
     # #130: engines outside the slippage scope record an explicit "not
     # modeled" note on every cell artifact — the same record `runner.cli
     # run` writes — never silence. Slippage-capable engines (native)
@@ -768,10 +793,10 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
         # never expressible carry no marker — they are legacy by design,
         # not degraded.
         **({"pin_fallback": True} if pin_fallback else {}),
-        # Routing provenance: the spec could not express this cell at
-        # all, so it ran unpinned by definition. Mutually exclusive with
-        # ``pin_fallback``. Only in-process cells are marked — the
-        # subprocess path never attempts the spec.
+        # Routing provenance: the cell ran without a manifest pin —
+        # either the spec could not express it at all, or the subprocess
+        # path never attempted one. Mutually exclusive with
+        # ``pin_fallback`` (a spec WAS built and its pin failed).
         **({"spec_inexpressible": True} if spec_inexpressible else {}),
     }
 
@@ -898,8 +923,15 @@ def run_one_backtest(
             # `runner.cli` knows nothing about grid identity, so the parent
             # stamps it here. An unstamped artifact is a cell the next
             # --resume must refuse, so it is a failed cell, not a slow one.
+            # The subprocess path never attempts ``cell_job_spec`` — every
+            # subprocess cell ran without a manifest pin, so it carries the
+            # same ``spec_inexpressible`` marker an in-process cell whose
+            # spec returned None carries; the grid summary counts it and a
+            # later --resume rebuilds the marker from the artifact.
             identity = _cell_identity(request, resolved_start, resolved_end)
-            if not _stamp_cell_identity(path, identity):
+            if not _stamp_cell_identity(
+                path, identity, extra_meta={"spec_inexpressible": True}
+            ):
                 result["status"] = "failed"
                 result["error"] = (
                     f"grid identity could not be stamped on {path}; the cell is "
@@ -908,6 +940,7 @@ def run_one_backtest(
                 return result
             result.update(read_backtest_stats(path))
             result["grid_identity"] = identity["fingerprint"]
+            result["spec_inexpressible"] = True
             result["status"] = "ok"
         else:
             result["status"] = "failed"
@@ -947,6 +980,8 @@ def write_matrix_csv(output_dir: Path, rows: list[dict[str, Any]]) -> Path:
         "win_rate",
         "daily_return_count",
         "grid_identity",
+        "pin_fallback",
+        "spec_inexpressible",
         "output",
         "error",
     ]

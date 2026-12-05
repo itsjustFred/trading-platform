@@ -21,11 +21,11 @@ from runner.engines.registry import get_engine
 from runner.job_grid import cell_job_spec, run_cell_job
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared import ohlcv_store
-from tests.helpers import two_sided_ohlcv_frame
+from tests.helpers import tiled_two_sided_ohlcv_frame
 
 
 def _two_sided_frame(periods: int = 1500) -> pd.DataFrame:
-    return two_sided_ohlcv_frame(periods=periods)
+    return tiled_two_sided_ohlcv_frame(periods=periods)
 
 
 def _single_price_frame(periods: int = 800) -> pd.DataFrame:
@@ -482,7 +482,7 @@ def test_cell_from_job_result_matches_grid_tester_payload(store):
     data_root, _sha = store
     spec = cell_job_spec(**_cell_kwargs(data_root))
     assert spec is not None
-    job_result = run_cell_job(spec, data_dir=data_root)
+    job_result = run_cell_job(spec, data_root=data_root)
     cell = _cell_from_stats(
         cell_stats(job_result),
         has_trades=job_result.trade_count > 0,
@@ -508,7 +508,7 @@ def test_run_job_reverifies_manifest_pin_after_engine_run(store, monkeypatch):
     monkeypatch.setattr(rjob, "manifest_sha256", lambda *a, **k: next(calls))
 
     with pytest.raises(rjob.ManifestMismatchError):
-        run_cell_job(spec, data_dir=data_root)
+        run_cell_job(spec, data_root=data_root)
 
 
 def test_run_cell_job_artifact_paths_do_not_survive(store):
@@ -519,7 +519,7 @@ def test_run_cell_job_artifact_paths_do_not_survive(store):
     data_root, _sha = store
     spec = cell_job_spec(**_cell_kwargs(data_root))
     assert spec is not None
-    job_result = run_cell_job(spec, data_dir=data_root)
+    job_result = run_cell_job(spec, data_root=data_root)
     for attr in ("result_path", "trades_path", "stats_path"):
         path = getattr(job_result, attr, None)
         assert path is None or not Path(path).exists(), (attr, path)
@@ -1191,15 +1191,27 @@ def test_no_runner_reads_canonical_stats_off_a_job_result():
     import re
 
     import runner.backtest_grid as grid_module
-    import runner.backtest_matrix as matrix_module
-    import runner.grid_tester as tester_module
 
-    for module in (grid_module, tester_module, matrix_module):
-        source = Path(module.__file__).read_text()
-        assert not re.search(r"job_result\.stats\b", source), module.__name__
-        assert not re.search(r"run_cell_job\([^)]*\)\.stats\b", source), (
-            module.__name__
-        )
+    # Scan EVERY runner module that can hold a JobResult — a hard-coded
+    # module list is exactly how a fourth cell runner would slip past.
+    runner_dir = Path(grid_module.__file__).resolve().parent
+    modules = []
+    for path in sorted(runner_dir.glob("*.py")):
+        source = path.read_text()
+        if re.search(r"\b(run_job|run_cell_job|JobResult)\b", source):
+            modules.append((path.stem, source))
+    assert {name for name, _ in modules} >= {
+        "backtest_grid",
+        "backtest_matrix",
+        "grid_tester",
+        "job",
+        "job_grid",
+    }
+
+    tester_source = matrix_source = ""
+    for name, source in modules:
+        assert not re.search(r"job_result\.stats\b", source), name
+        assert not re.search(r"run_cell_job\([^)]*\)\.stats\b", source), name
         # Renaming the local must not evade the guard: bind every name
         # assigned from ``run_job``/``run_cell_job`` and assert ``.stats``
         # is never read off it — ``JobResult.stats`` is the canonical
@@ -1207,16 +1219,17 @@ def test_no_runner_reads_canonical_stats_off_a_job_result():
         for bound in re.findall(
             r"(\w+)\s*=\s*(?:run_job|run_cell_job)\(", source
         ):
-            assert not re.search(rf"\b{bound}\.stats\b", source), (
-                module.__name__,
-                bound,
-            )
+            assert not re.search(rf"\b{bound}\.stats\b", source), (name, bound)
+        if name == "grid_tester":
+            tester_source = source
+        elif name == "backtest_matrix":
+            matrix_source = source
     # The two runners that build cell payloads from a JobResult must go
     # through ``cell_stats`` — the single stats-convention decision
     # point. (``backtest_grid`` re-persists the full artifact instead;
     # its docstring records why it does not consume the helper.)
-    for module in (tester_module, matrix_module):
-        assert "cell_stats(" in Path(module.__file__).read_text()
+    assert "cell_stats(" in tester_source
+    assert "cell_stats(" in matrix_source
 
 
 def test_engine_stats_snapshot_precedes_canonical_post_processing():
@@ -1395,6 +1408,48 @@ def test_backtest_grid_cell_marks_spec_inexpressible(
     assert record["status"] == "ok", record.get("error")
     assert record["spec_inexpressible"] is True
     assert "pin_fallback" not in record
+    # The artifact carries the same stamp so a later ``--resume`` can
+    # rebuild the row marker instead of reporting the cell as pinned.
+    from shared.models import BacktestResult
+
+    artifact = BacktestResult.load(Path(record["output"]))
+    assert artifact.meta.data["spec_inexpressible"] is True
+
+
+def test_run_cell_job_forwards_data_root_to_run_job(monkeypatch):
+    """``run_cell_job`` shares ``cell_job_spec``'s ``data_root`` name so a
+    caller cannot pin store A and silently run store B: whatever root the
+    spec was built against must be the root ``run_job`` resolves."""
+    captured: dict = {}
+    sentinel = object()
+
+    def fake_run_job(spec, out_dir, **kwargs):
+        captured.update(kwargs)
+        return sentinel
+
+    monkeypatch.setattr(job_grid, "run_job", fake_run_job)
+    spec = rjob.JobSpec.model_validate(
+        {
+            "version": 1,
+            "strategy": "demo",
+            "engine": "platform",
+            "params": {},
+            "symbols": ["AAPL"],
+            "timeframes": ["1d"],
+            "range": {"from": "2024-01-01", "to": "2024-01-05"},
+            "data": {"source": "yfinance", "manifest_sha": "0" * 64},
+            "fills": "bid_ask",
+        }
+    )
+
+    assert (
+        run_cell_job(
+            spec, data_root="/tmp/store-x", strategies_root="/tmp/strat"
+        )
+        is sentinel
+    )
+    assert captured["data_dir"] == "/tmp/store-x"
+    assert captured["strategies_dir"] == "/tmp/strat"
 
 
 # ─── Persisted artifact parity: legacy vs job path ────────────────────────────
@@ -1546,6 +1601,12 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
     job_meta.pop("created_at")
     legacy_data = legacy_meta.pop("data")
     job_data = job_meta.pop("data")
+    # Routing-provenance stamps are cell-runner metadata, not market data:
+    # the forced-legacy run is spec-inexpressible by construction while
+    # the routed run is pinned, so the markers legitimately differ.
+    for marker in ("pin_fallback", "spec_inexpressible"):
+        legacy_data.pop(marker, None)
+        job_data.pop(marker, None)
     assert legacy_meta == job_meta
     for key, value in legacy_data.items():
         assert job_data.get(key) == value, key
@@ -1575,6 +1636,9 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
     ) = job_sqlite
     assert legacy_trades == job_trades
     assert legacy_equity == job_equity
+    for marker in ("pin_fallback", "spec_inexpressible"):
+        legacy_row_data.pop(marker, None)
+        job_row_data.pop(marker, None)
     for key, value in legacy_row_data.items():
         assert job_row_data.get(key) == value, key
     assert set(job_row_data) - set(legacy_row_data) <= (

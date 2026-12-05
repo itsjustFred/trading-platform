@@ -326,10 +326,15 @@ def cell_stats(job_result: JobResult) -> dict[str, Any]:
 def run_cell_job(
     spec: JobSpec,
     *,
-    data_dir: str | Path = "",
-    strategies_dir: str | Path = DEFAULT_STRATEGIES_DIR,
+    data_root: str | Path = "",
+    strategies_root: str | Path = DEFAULT_STRATEGIES_DIR,
 ) -> JobResult:
     """Run one cell spec through :func:`run_job` into a scratch directory.
+
+    The root parameters deliberately share ``cell_job_spec``'s names
+    (``data_root``): a caller that pins the spec against a non-default
+    store must pass the SAME root here — a silently different default
+    would run the engine against data the manifest pin never proved.
 
     Callers consume ``JobResult.engine_stats``/``trade_count`` for cell
     payloads (``engine_stats`` is the engine's own stats dict, identical to
@@ -345,6 +350,6 @@ def run_cell_job(
         return run_job(
             spec,
             scratch,
-            data_dir=data_dir,
-            strategies_dir=strategies_dir,
+            data_dir=data_root,
+            strategies_dir=strategies_root,
         )
