@@ -4,8 +4,8 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Any
 
-from shared.database import upsert_background_task_record
 from shared.logging import get_logger
+from shared.tasks_store import upsert_background_task_record
 from signal_bots.health_check import check_signal_bots
 
 logger = get_logger("scheduler")

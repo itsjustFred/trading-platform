@@ -7,6 +7,7 @@ from typing import Any
 
 from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE, RiskConfig
 from risk.models import RiskDecision, SizedOrder, TradeSignal
+from shared.money import is_bool_value, parse_optional_distance
 from shared.trailing import (
     RISK_ENGINE_SUPPORTED_TRAILING_MODES,
     TRAILING_MODE_NONE,
@@ -48,14 +49,23 @@ class RiskEngine:
         under-scale on high-priced assets and produce drastically oversized
         positions.
         """
-        if stop_distance is not None and float(stop_distance) > 0:
-            return float(stop_distance)
+        distance = parse_optional_distance(stop_distance, field="stop_distance")
+        if distance is not None:
+            return distance
         # C1: finite-guard ATR — NaN/negative/garbage values are rejected,
         # never silently healed (abs() + 0.02 fallback hid bad inputs).
         if atr is not None:
+            if is_bool_value(atr):
+                raise ValueError(
+                    f"ATR value {atr!r} is a boolean, not a number; refusing "
+                    "to size on an uninterpretable stop distance."
+                )
             try:
                 atr_value = float(atr)
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, ArithmeticError) as exc:
+                # ArithmeticError covers OverflowError (``float(10**400)``)
+                # and DecimalException — same tuple as the shared money
+                # parsers (pre-mortem on #601).
                 raise ValueError(
                     f"ATR value {atr!r} is not a number; refusing to size "
                     "on an uninterpretable stop distance."
@@ -209,7 +219,7 @@ class RiskEngine:
 
     @staticmethod
     def _finite_number(value: Any, field_name: str) -> float:
-        if isinstance(value, bool):
+        if is_bool_value(value):
             raise ValueError(f"{field_name} must be numeric")
         try:
             parsed = float(value)
@@ -224,9 +234,12 @@ class RiskEngine:
         """Caller ceiling as a fraction of balance; ``math.inf`` = uncapped.
 
         ``inf`` is not JSON-safe, so decision metadata records it as
-        ``"uncapped"``.
+        ``"uncapped"``. This deliberately does NOT delegate to
+        ``_finite_number``: ``+inf`` is the documented "uncapped" value here
+        while it is refused for prices — the two helpers disagree on ``inf``
+        on purpose (#601).
         """
-        if isinstance(value, bool):
+        if is_bool_value(value):
             raise ValueError(f"{field_name} must be numeric")
         try:
             parsed = float(value)
@@ -256,7 +269,7 @@ class RiskEngine:
         ``None``): protocols whose reference implementation applies no
         position cap pass it. Finite values must be positive integers.
         """
-        if isinstance(value, bool):
+        if is_bool_value(value):
             raise ValueError("max_positions must be an integer")
         try:
             numeric = float(value)
@@ -385,9 +398,13 @@ class RiskEngine:
         exposure = self._finite_number(current_exposure, "current_exposure")
         if exposure < 0:
             raise ValueError("current_exposure must be >= 0")
-        raw_positions = signal.metadata.get("current_positions", 0) or 0
-        if isinstance(raw_positions, bool):
+        raw_positions = signal.metadata.get("current_positions", 0)
+        # The boolean check must precede ``or 0``: ``False or 0`` is ``0``,
+        # so a falsy boolean would slip past the refusal as "no positions"
+        # (pre-mortem on #601).
+        if is_bool_value(raw_positions):
             raise ValueError("current_positions must be an integer")
+        raw_positions = raw_positions or 0
         try:
             numeric_positions = float(raw_positions)
         except (TypeError, ValueError, OverflowError) as exc:
@@ -641,7 +658,10 @@ class RiskEngine:
         *,
         market_price: float,
     ) -> float | None:
-        price = float(market_price)
+        # (#601) ``float(market_price)`` let NaN through ``<= 0`` (NaN compares
+        # False) and ``float(True)`` became a 1.0 quote — validate before the
+        # arithmetic, on every trailing mode.
+        price = self._finite_number(market_price, "market_price")
         if price <= 0:
             raise ValueError("market_price must be > 0")
 

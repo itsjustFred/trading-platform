@@ -30,6 +30,7 @@ from shared.database import (
     save_live_execution,
     save_live_signal,
 )
+from shared.db import core as _db_core
 from shared.models import LiveAccountConfig, LiveExecution
 from tests.builders import make_live_signal
 from tests.test_daemon_control_plane import (
@@ -108,7 +109,7 @@ def _clear_episode_state():
 
 def _add_sibling(database, *, status: str = "ACTIVE") -> None:
     """A second deployment on the same account - the sibling the sweep must spare."""
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveDeploymentModel(
                 id=SIBLING_ID,
@@ -308,7 +309,7 @@ def test_scoped_stop_escalation_resets_when_the_episode_ends(
     )
 
     def _set_status(status: str) -> None:
-        with database.get_session() as session:
+        with _db_core.get_session() as session:
             row = session.get(database.LiveDeploymentModel, DEPLOYMENT_ID)
             assert row is not None
             row.status = status
@@ -458,7 +459,7 @@ def test_shared_account_refusal_alerts_again_on_a_new_stopped_episode(
     adapter = _ScopedAdapter(account_kind="netted")
 
     def _set_status(status: str) -> None:
-        with database.get_session() as session:
+        with _db_core.get_session() as session:
             row = session.get(database.LiveDeploymentModel, DEPLOYMENT_ID)
             assert row is not None
             row.status = status
@@ -888,7 +889,7 @@ def test_scoped_stop_blank_symbol_signal_row_blocks_the_stamp(
     _entry_signal(
         database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1"
     )
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveSignalModel(
                 id="sig-blank",
