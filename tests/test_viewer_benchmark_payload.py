@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pandas as pd
 import pytest
 
-from viewer.main import (  # noqa: E402
+from viewer.routers.symbols import (  # noqa: E402
     _benchmark_equity_points,
     _filter_benchmark_df,
     _load_benchmark_daily_df,

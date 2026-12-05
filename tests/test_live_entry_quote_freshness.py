@@ -39,6 +39,7 @@ import live_runner.daemon as daemon
 from live_runner.base_adapter import BaseLiveAdapter, LiveQuote
 from shared.models import LiveDeploymentConfig, LiveSignal
 from tests.builders import make_live_deployment, make_live_signal
+import viewer.routers.live
 
 #: 21:00 ET on a trading day: the review's after-hours Discord buy.
 NOW = datetime(2026, 11, 10, 2, 0, tzinfo=timezone.utc)
@@ -437,7 +438,7 @@ def _api_client(monkeypatch, created: list):
 
     monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "_ensure_live_account_for_deployment",
         lambda account_id: {
             "id": account_id,
@@ -451,7 +452,7 @@ def _api_client(monkeypatch, created: list):
         created.append(deployment)
         return deployment
 
-    monkeypatch.setattr(viewer_main_module, "create_live_deployment", _create)
+    monkeypatch.setattr(viewer.routers.live, "create_live_deployment", _create)
     return TestClient(viewer_main_module.app)
 
 
@@ -493,6 +494,7 @@ def test_api_accepts_valid_gate_settings(monkeypatch):
         "_cached_live_accounts_payload",
         lambda **_: [{"id": "acc-gate", "is_demo": True, "is_demo_asserted": True}],
     )
+    monkeypatch.setattr(viewer_main_module._vh, "_cached_live_accounts_payload", viewer_main_module._cached_live_accounts_payload)
 
     response = client.post(
         "/api/live/deployments",

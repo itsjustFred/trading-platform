@@ -24,6 +24,8 @@ from runner.slippage import (
     ZeroSlippage,
     resolve_slippage_model,
 )
+import viewer.http_helpers
+import viewer.routers.backtests
 
 
 class TestResolveSlippageModel:
@@ -1146,10 +1148,14 @@ class TestViewerOhlcvAssetClass:
     def test_asset_class_comes_from_the_loaded_ohlcv_path(
         self, monkeypatch, tmp_path: Path
     ) -> None:
+        import viewer.http_helpers as _vt_http_helpers
+        import viewer.main as _vt_main
         from tests.helpers import write_ohlcv
         from viewer import core
 
         monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+        monkeypatch.setattr(_vt_http_helpers, "DATA_DIR", core.DATA_DIR)
+        monkeypatch.setattr(_vt_main, "DATA_DIR", _vt_http_helpers.DATA_DIR)
         write_ohlcv(
             tmp_path,
             "EURUSD",
@@ -1169,10 +1175,14 @@ class TestViewerOhlcvAssetClass:
         """``_load_ohlcv_df`` merges only the best-priority source's matches;
         the class must come from that same source, not from a competing
         dataset the loader never reads (#471 manifest store)."""
+        import viewer.http_helpers as _vt_http_helpers
+        import viewer.main as _vt_main
         from tests.helpers import write_ohlcv
         from viewer import core
 
         monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+        monkeypatch.setattr(_vt_http_helpers, "DATA_DIR", core.DATA_DIR)
+        monkeypatch.setattr(_vt_main, "DATA_DIR", _vt_http_helpers.DATA_DIR)
         frame = _engine_frame()
         write_ohlcv(tmp_path, "MIXED", frame, source="aaa_src", asset_class="equities")
         write_ohlcv(tmp_path, "MIXED", frame, source="zzz_src", asset_class="crypto")
@@ -1189,20 +1199,30 @@ class TestViewerSlippageWiring:
     def replay_client(self, monkeypatch, tmp_path: Path):
         from fastapi.testclient import TestClient
 
+        import viewer.http_helpers
         import viewer.main as viewer_app_module
+        import viewer.routers.backtests
+        import viewer.routers.optimizations
         from viewer import core as legacy_module
 
-        for module in (viewer_app_module, legacy_module):
-            monkeypatch.setattr(module, "DATA_DIR", tmp_path)
-            monkeypatch.setattr(module, "BACKTESTS_DIR", tmp_path / "backtests")
-            monkeypatch.setattr(module, "LOGS_DIR", tmp_path / "logs")
+        for module in (
+            viewer_app_module,
+            viewer.http_helpers,
+            viewer.routers.backtests,
+            viewer.routers.optimizations,
+            legacy_module,
+        ):
+            monkeypatch.setattr(module, "DATA_DIR", tmp_path, raising=False)
+            monkeypatch.setattr(module, "BACKTESTS_DIR", tmp_path / "backtests", raising=False)
+            monkeypatch.setattr(module, "LOG_DIR", tmp_path / "logs", raising=False)
+            monkeypatch.setattr(module, "LOGS_DIR", tmp_path / "logs", raising=False)
             monkeypatch.setattr(
-                module, "TASK_LOGS_DIR", tmp_path / "logs" / "tasks"
+                module, "TASK_LOGS_DIR", tmp_path / "logs" / "tasks", raising=False
             )
             monkeypatch.setattr(
-                module, "OPTIMIZATIONS_DIR", tmp_path / "optimizations"
+                module, "OPTIMIZATIONS_DIR", tmp_path / "optimizations", raising=False
             )
-            monkeypatch.setattr(module, "PORTFOLIOS_DIR", tmp_path / "portfolios")
+            monkeypatch.setattr(module, "PORTFOLIOS_DIR", tmp_path / "portfolios", raising=False)
         viewer_app_module.DATA_TASKS.clear()
 
         captured: dict[str, Any] = {}
@@ -1240,13 +1260,13 @@ class TestViewerSlippageWiring:
                 )
 
         monkeypatch.setattr(
-            viewer_app_module, "SignalReplayAdapter", _FakeAdapter
+            viewer.routers.backtests, "SignalReplayAdapter", _FakeAdapter
         )
         monkeypatch.setattr(
-            viewer_app_module, "save_result_to_sqlite", lambda _r: None
+            viewer.http_helpers, "save_result_to_sqlite", lambda _r: None
         )
         monkeypatch.setattr(
-            viewer_app_module, "_upsert_backtest_meta_cache", lambda _i: None
+            viewer.http_helpers, "_upsert_backtest_meta_cache", lambda _i: None
         )
         return TestClient(viewer_app_module.app), captured
 
@@ -1348,7 +1368,7 @@ class TestViewerSlippageWiring:
             return {"task_id": "fake", "job_id": "fake", "status": "queued"}
 
         monkeypatch.setattr(
-            viewer_app_module, "run_backtest_signals", _fake_run_signals
+            viewer.routers.backtests, "run_backtest_signals", _fake_run_signals
         )
 
         slippage = {

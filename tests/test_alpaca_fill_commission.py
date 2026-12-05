@@ -45,6 +45,7 @@ from shared.models import (
 )
 from tests.builders import make_live_signal
 from tests.helpers.adapter import FakeLiveAdapter
+import viewer.http_helpers
 
 ACCOUNT = "alpaca-acc-124"
 DEPLOYMENT = "dep-alpaca-124"
@@ -756,12 +757,12 @@ def test_viewer_live_trades_keep_unknown_commission_unknown(monkeypatch):
         "broker_order_id": "bo",
         "signal_metadata": {},
     }
-    monkeypatch.setattr(viewer_main, "list_live_deployments_for_account", lambda _a: [])
+    monkeypatch.setattr(viewer.http_helpers, "list_live_deployments_for_account", lambda _a: [])
     monkeypatch.setattr(
-        viewer_main, "list_live_signal_executions_for_deployments", lambda _ids: [row]
+        viewer.http_helpers, "list_live_signal_executions_for_deployments", lambda _ids: [row]
     )
 
-    payload = asyncio.run(viewer_main._live_trades_payload(ACCOUNT))
+    payload = asyncio.run(viewer.http_helpers._live_trades_payload(ACCOUNT))
 
     assert payload["trades"][0]["commission"] is None
 
@@ -2723,12 +2724,12 @@ def test_viewer_live_trades_keep_an_unusable_price_unknown(monkeypatch):
         "broker_order_id": "bo",
         "signal_metadata": {},
     }
-    monkeypatch.setattr(viewer_main, "list_live_deployments_for_account", lambda _a: [])
+    monkeypatch.setattr(viewer.http_helpers, "list_live_deployments_for_account", lambda _a: [])
     monkeypatch.setattr(
-        viewer_main, "list_live_signal_executions_for_deployments", lambda _ids: [row]
+        viewer.http_helpers, "list_live_signal_executions_for_deployments", lambda _ids: [row]
     )
 
-    trade = asyncio.run(viewer_main._live_trades_payload(ACCOUNT))["trades"][0]
+    trade = asyncio.run(viewer.http_helpers._live_trades_payload(ACCOUNT))["trades"][0]
 
     assert trade["actual_price"] is None
     assert trade["slippage"] is None

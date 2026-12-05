@@ -325,6 +325,7 @@ def test_drain_live_deployment_submissions_reports_drain_states(monkeypatch):
     monkeypatch.setattr(
         viewer_main_module, "list_live_deployment_submission_claims", lambda _id: []
     )
+    monkeypatch.setattr(viewer_main_module.live, "list_live_deployment_submission_claims", viewer_main_module.list_live_deployment_submission_claims)
     drained = asyncio.run(drain_live_deployment_submissions("dep-1"))
     assert drained.outcome is LiveSubmissionDrainOutcome.DRAINED
     assert drained.complete is True
@@ -371,6 +372,7 @@ def test_broker_reported_demo_flag_reads_discovery(monkeypatch):
             {"id": "acc-4"},
         ],
     )
+    monkeypatch.setattr(viewer_main_module._vh, "_cached_live_accounts_payload", viewer_main_module._cached_live_accounts_payload)
     assert asyncio.run(broker_reported_demo_flag("acc-1")) is True
     assert asyncio.run(broker_reported_demo_flag("acc-2")) is False
     assert asyncio.run(broker_reported_demo_flag("acc-3")) is None
@@ -381,6 +383,7 @@ def test_broker_reported_demo_flag_reads_discovery(monkeypatch):
         raise RuntimeError("discovery down")
 
     monkeypatch.setattr(viewer_main_module, "_cached_live_accounts_payload", _boom)
+    monkeypatch.setattr(viewer_main_module._vh, "_cached_live_accounts_payload", viewer_main_module._cached_live_accounts_payload)
     assert asyncio.run(broker_reported_demo_flag("acc-1")) is None
 
 
@@ -393,6 +396,7 @@ def test_reverify_account_against_broker_fails_closed(monkeypatch):
         "_discover_live_accounts_payload",
         lambda: [{"id": "acc-1", "is_demo": True}],
     )
+    monkeypatch.setattr(viewer_main_module._vh, "_discover_live_accounts_payload", viewer_main_module._discover_live_accounts_payload)
     assert asyncio.run(reverify_account_against_broker("acc-1")) is True
 
     monkeypatch.setattr(
@@ -411,6 +415,7 @@ def test_reverify_account_against_broker_fails_closed(monkeypatch):
         raise RuntimeError("discovery down")
 
     monkeypatch.setattr(viewer_main_module, "_discover_live_accounts_payload", _boom)
+    monkeypatch.setattr(viewer_main_module._vh, "_discover_live_accounts_payload", viewer_main_module._discover_live_accounts_payload)
     assert asyncio.run(reverify_account_against_broker("acc-1")) is False
 
 
@@ -464,6 +469,7 @@ def test_live_kill_switch_state_payload_combines_state_and_history(monkeypatch):
     monkeypatch.setattr(
         viewer_main_module, "read_kill_switch_state", lambda: state
     )
+    monkeypatch.setattr(viewer_main_module.live, "read_kill_switch_state", viewer_main_module.read_kill_switch_state)
     monkeypatch.setattr(
         viewer_main_module,
         "kill_switch_payload",
@@ -501,17 +507,20 @@ def test_ensure_live_account_for_deployment_paths(monkeypatch):
     monkeypatch.setattr(
         viewer_main_module, "list_live_accounts", lambda: [existing]
     )
+    monkeypatch.setattr(viewer_main_module._vh, "list_live_accounts", viewer_main_module.list_live_accounts)
     monkeypatch.setattr(
         viewer_main_module,
         "_serialize_live_account_payload",
         lambda account: {"id": account.id, "broker": account.broker},
     )
+    monkeypatch.setattr(viewer_main_module.live, "_serialize_live_account_payload", viewer_main_module._serialize_live_account_payload)
     assert ensure_live_account_for_deployment("acc-1") == {
         "id": "acc-1",
         "broker": "alpaca",
     }
 
     monkeypatch.setattr(viewer_main_module, "list_live_accounts", lambda: [])
+    monkeypatch.setattr(viewer_main_module._vh, "list_live_accounts", viewer_main_module.list_live_accounts)
     monkeypatch.setattr(
         viewer_main_module,
         "_cached_live_accounts_payload",
@@ -525,6 +534,7 @@ def test_ensure_live_account_for_deployment_paths(monkeypatch):
             }
         ],
     )
+    monkeypatch.setattr(viewer_main_module._vh, "_cached_live_accounts_payload", viewer_main_module._cached_live_accounts_payload)
     ensured = []
     monkeypatch.setattr(
         viewer_main_module,
@@ -552,9 +562,11 @@ def test_ensure_live_account_for_deployment_paths(monkeypatch):
     monkeypatch.setattr(
         viewer_main_module, "get_live_account", lambda account_id: persisted
     )
+    monkeypatch.setattr(viewer_main_module._vh, "get_live_account", viewer_main_module.get_live_account)
     assert ensure_live_account_for_deployment("acc-3")["id"] == "acc-3"
 
     monkeypatch.setattr(viewer_main_module, "get_live_account", lambda _id: None)
+    monkeypatch.setattr(viewer_main_module._vh, "get_live_account", viewer_main_module.get_live_account)
     with pytest.raises(HTTPException) as missing:
         ensure_live_account_for_deployment("acc-missing")
     assert missing.value.status_code == 400

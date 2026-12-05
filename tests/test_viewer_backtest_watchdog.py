@@ -16,6 +16,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from tests.conftest import sandboxed_env
+import viewer.core
+import viewer.http_helpers
+import viewer.routers.backtests
 
 
 def test_watchdog_kills_child_that_streams_forever():
@@ -39,7 +42,7 @@ def test_watchdog_kills_child_that_streams_forever():
         env=sandboxed_env(),
     )
     try:
-        viewer_main._monitor_backtest_process(
+        viewer.http_helpers._monitor_backtest_process(
             proc,
             timeout_seconds=1.0,
             poll_interval=0.05,
@@ -67,7 +70,7 @@ def test_watchdog_does_not_kill_child_that_finishes_in_time():
         env=sandboxed_env(),
     )
     try:
-        outcome = viewer_main._monitor_backtest_process(
+        outcome = viewer.http_helpers._monitor_backtest_process(
             proc,
             timeout_seconds=15.0,
             poll_interval=0.05,
@@ -95,7 +98,7 @@ def test_watchdog_reports_timed_out_child():
     )
     outcome = None
     try:
-        outcome = viewer_main._monitor_backtest_process(
+        outcome = viewer.http_helpers._monitor_backtest_process(
             proc,
             timeout_seconds=0.5,
             poll_interval=0.05,
@@ -113,8 +116,8 @@ def test_timeout_error_message_reports_configured_budget(monkeypatch):
     """The post-EOF timeout error must name the actual budget, not a hard-coded 300."""
     from viewer import main as viewer_main
 
-    monkeypatch.setattr(viewer_main, "BACKTEST_WATCHDOG_TIMEOUT_SECONDS", 60.0)
-    timeout = viewer_main.BACKTEST_WATCHDOG_TIMEOUT_SECONDS
+    monkeypatch.setattr(viewer.http_helpers, "BACKTEST_WATCHDOG_TIMEOUT_SECONDS", 60.0)
+    timeout = viewer.http_helpers.BACKTEST_WATCHDOG_TIMEOUT_SECONDS
     message = f"Backtest timed out after {timeout:.0f} seconds"
     assert "60" in message
     assert "300" not in message
@@ -138,7 +141,7 @@ def test_watchdog_does_not_kill_its_own_process_group():
     try:
         # The child shares our process group here (no start_new_session).
         assert os.getpgid(proc.pid) != proc.pid
-        viewer_main._kill_process_group(proc)
+        viewer.http_helpers._kill_process_group(proc)
         proc.wait(timeout=10)
     finally:
         if proc.poll() is None:
@@ -165,7 +168,7 @@ def test_watchdog_kills_child_group_when_child_is_group_leader():
     )
     try:
         assert os.getpgid(proc.pid) == proc.pid
-        outcome = viewer_main._monitor_backtest_process(
+        outcome = viewer.http_helpers._monitor_backtest_process(
             proc, timeout_seconds=0.5, poll_interval=0.05
         )
         proc.wait(timeout=10)
@@ -192,7 +195,7 @@ def test_watchdog_signals_timed_out_event_before_killing():
     )
     timed_out = threading.Event()
     try:
-        outcome = viewer_main._monitor_backtest_process(
+        outcome = viewer.http_helpers._monitor_backtest_process(
             proc, timeout_seconds=0.5, poll_interval=0.05, timed_out=timed_out
         )
         proc.wait(timeout=10)
@@ -218,7 +221,7 @@ def test_watchdog_leaves_timed_out_event_clear_on_normal_exit():
     )
     timed_out = threading.Event()
     try:
-        outcome = viewer_main._monitor_backtest_process(
+        outcome = viewer.http_helpers._monitor_backtest_process(
             proc, timeout_seconds=15.0, poll_interval=0.05, timed_out=timed_out
         )
         proc.wait(timeout=10)
@@ -243,15 +246,15 @@ def test_run_reports_timeout_reason_not_kill_exit_code(
     strategy_file = strategies_dir / "demo_strategy.py"
     strategy_file.write_text("class DemoStrategy:\n    pass\n", encoding="utf-8")
 
-    monkeypatch.setattr(viewer_app_module, "STRATEGIES_DIR", strategies_dir)
-    monkeypatch.setattr(viewer_app_module.legacy_viewer, "STRATEGIES_DIR", strategies_dir)
-    monkeypatch.setattr(viewer_app_module, "_dolthub_pull", lambda: None)
+    monkeypatch.setattr(viewer.http_helpers, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer.core, "STRATEGIES_DIR", viewer.http_helpers.STRATEGIES_DIR)
+    monkeypatch.setattr(viewer.http_helpers, "_dolthub_pull", lambda: None)
     monkeypatch.setattr(
-        viewer_app_module, "_ensure_backtest_data_availability", lambda **kwargs: []
+        viewer.http_helpers, "_ensure_backtest_data_availability", lambda **kwargs: []
     )
-    monkeypatch.setattr(viewer_app_module, "BACKTEST_WATCHDOG_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(viewer.http_helpers, "BACKTEST_WATCHDOG_TIMEOUT_SECONDS", 0.5)
 
-    # `viewer_app_module.subprocess` is the global subprocess module, so patch
+    # `viewer.http_helpers.subprocess` is the global subprocess module, so patch
     # the attribute the worker reads and call the real Popen captured here.
     real_popen = subprocess.Popen
 
@@ -278,7 +281,7 @@ def test_run_reports_timeout_reason_not_kill_exit_code(
         # the other caller, and it inherits this process's already-swept one.
         return real_popen(cmd, *args, **kwargs)  # sandbox-env: caller's kwargs; see above
 
-    monkeypatch.setattr(viewer_app_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(viewer.http_helpers.subprocess, "Popen", fake_popen)
 
     response = viewer_client.post(
         "/api/backtests/run",
@@ -315,11 +318,11 @@ def test_signal_replay_worker_marks_task_and_job_failed_on_error(
     import viewer.main as viewer_app_module
 
     monkeypatch.setattr(
-        viewer_app_module, "_ensure_backtest_data_availability", lambda **_kwargs: []
+        viewer.http_helpers, "_ensure_backtest_data_availability", lambda **_kwargs: []
     )
-    monkeypatch.setattr(viewer_app_module, "_upsert_backtest_meta_cache", lambda _id: None)
+    monkeypatch.setattr(viewer.http_helpers, "_upsert_backtest_meta_cache", lambda _id: None)
     monkeypatch.setattr(
-        viewer_app_module.legacy_viewer,
+        viewer.core,
         "_load_ohlcv_df",
         lambda symbol, timeframe: pd.DataFrame(
             {
@@ -348,7 +351,7 @@ def test_signal_replay_worker_marks_task_and_job_failed_on_error(
             raise _ReplayBoom("replay exploded")
 
     monkeypatch.setattr(
-        viewer_app_module, "SignalReplayAdapter", _ExplodingSignalReplayAdapter
+        viewer.routers.backtests, "SignalReplayAdapter", _ExplodingSignalReplayAdapter
     )
 
     response = viewer_client.post(
@@ -384,6 +387,6 @@ def test_signal_replay_worker_marks_task_and_job_failed_on_error(
     task = viewer_app_module.DATA_TASKS[task_id]
     assert task["status"] == "failed"
     assert "replay exploded" in str(task.get("error") or "")
-    job = viewer_app_module._running_jobs.get(task_id)
+    job = viewer.http_helpers._running_jobs.get(task_id)
     assert job is not None, f"job record for {task_id} is gone"
     assert job.get("status") == "failed"

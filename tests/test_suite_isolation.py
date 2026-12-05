@@ -103,6 +103,7 @@ def test_platform_constants_resolve_outside_the_repo_data_and_log_dirs() -> None
     import shared.constants as constants
     import shared.database as database
     import shared.logging as shared_logging
+    import viewer.http_helpers as viewer_http_helpers
     import viewer.main as viewer
 
     for name, path in (
@@ -111,7 +112,8 @@ def test_platform_constants_resolve_outside_the_repo_data_and_log_dirs() -> None
         ("constants.LOG_DIR", constants.LOG_DIR),
         ("shared.logging.LOG_DIR", shared_logging.LOG_DIR),
         ("viewer.LOG_DIR", viewer.LOG_DIR),
-        ("viewer.TASK_LOGS_DIR", viewer.TASK_LOGS_DIR),
+        ("viewer.http_helpers.LOG_DIR", viewer_http_helpers.LOG_DIR),
+        ("viewer.TASK_LOGS_DIR", viewer_http_helpers.TASK_LOGS_DIR),
         ("database.DATA_DIR", database.DATA_DIR),
         ("database.DB_PATH", database.DB_PATH),
     ):

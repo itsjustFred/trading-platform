@@ -1789,6 +1789,8 @@ def _reset_viewer_runtime_state(viewer_main_module=None) -> None:
     )
     if module is None and legacy_module is None:
         return
+    import viewer.http_helpers
+
     if module is not None:
         with _viewer_state_lock(state_module._STRATEGIES_CACHE_LOCK, "_STRATEGIES_CACHE_LOCK"):
             state_module._STRATEGIES_CACHE["payload"] = []
@@ -1819,7 +1821,7 @@ def _reset_viewer_runtime_state(viewer_main_module=None) -> None:
         ):
             state_module._TASK_CACHE_HYDRATED = False
         with _viewer_state_lock(state_module._DATA_VIEWS_CACHE_LOCK, "_DATA_VIEWS_CACHE_LOCK"):
-            module._invalidate_data_views_cache()
+            viewer.http_helpers._invalidate_data_views_cache()
             state_module._DATA_VIEWS_PREWARM_DONE = False
         with _viewer_state_lock(
             state_module._COALESCED_CLEANUP_STATE_LOCK, "_COALESCED_CLEANUP_STATE_LOCK"
@@ -1880,21 +1882,41 @@ def viewer_client(monkeypatch, tmp_path, viewer_app):
     """Shared viewer TestClient with DATA_DIR-scoped storage paths."""
     from fastapi.testclient import TestClient as _TestClient
 
+    import viewer.core
+    import viewer.http_helpers
     import viewer.main as viewer_app_module
+    import viewer.routers.backtests
+    import viewer.routers.optimizations
 
-    legacy_module = viewer_app_module.legacy_viewer
+    legacy_module = viewer.core
 
-    for module in (viewer_app_module, legacy_module):
-        monkeypatch.setattr(module, "DATA_DIR", tmp_path)
-        monkeypatch.setattr(module, "BACKTESTS_DIR", tmp_path / "backtests")
-        monkeypatch.setattr(module, "LOGS_DIR", tmp_path / "logs")
-        monkeypatch.setattr(module, "TASK_LOGS_DIR", tmp_path / "logs" / "tasks")
-        monkeypatch.setattr(module, "OPTIMIZATIONS_DIR", tmp_path / "optimizations")
-        monkeypatch.setattr(module, "PORTFOLIOS_DIR", tmp_path / "portfolios")
+    # Dir constants are bound per-module after the S07 router split: shared
+    # ones live in ``viewer.http_helpers`` (read via ``_vh.<name>``), router-
+    # local aliases live on their router module, and the legacy copies stay on
+    # ``viewer.core``. Patch every binding site so whichever namespace the
+    # exercised code reads sees the tmp tree.
+    dir_patch_modules = (
+        viewer_app_module,
+        viewer.http_helpers,
+        viewer.routers.backtests,
+        viewer.routers.optimizations,
+        legacy_module,
+    )
+    for module in dir_patch_modules:
+        for name, value in (
+            ("DATA_DIR", tmp_path),
+            ("BACKTESTS_DIR", tmp_path / "backtests"),
+            ("LOG_DIR", tmp_path / "logs"),
+            ("LOGS_DIR", tmp_path / "logs"),
+            ("TASK_LOGS_DIR", tmp_path / "logs" / "tasks"),
+            ("OPTIMIZATIONS_DIR", tmp_path / "optimizations"),
+            ("PORTFOLIOS_DIR", tmp_path / "portfolios"),
+        ):
+            monkeypatch.setattr(module, name, value, raising=False)
 
     monkeypatch.setattr(viewer_app_module, "list_backtest_ids", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "load_backtest_result", lambda _backtest_id: None)
-    monkeypatch.setattr(viewer_app_module, "save_result_to_sqlite", lambda _result: None)
+    monkeypatch.setattr(viewer.http_helpers, "load_backtest_result", lambda _backtest_id: None)
+    monkeypatch.setattr(viewer.http_helpers, "save_result_to_sqlite", lambda _result: None)
     monkeypatch.setattr(
         viewer_app_module,
         "migrate_json_to_sqlite",

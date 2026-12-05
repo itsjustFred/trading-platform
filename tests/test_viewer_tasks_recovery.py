@@ -268,18 +268,25 @@ def test_mark_task_manual_required_strips_key_variants_from_task(monkeypatch):
         "details": {"inner": {"commandLine": "echo nested"}},
     }
     monkeypatch.setattr(viewer_main_module, "DATA_TASKS_LOCK", threading.Lock())
+    monkeypatch.setattr(viewer_main_module._vh, "DATA_TASKS_LOCK", viewer_main_module.DATA_TASKS_LOCK)
     monkeypatch.setattr(viewer_main_module, "DATA_TASKS", {"t1": task})
+    monkeypatch.setattr(viewer_main_module._vh, "DATA_TASKS", viewer_main_module.DATA_TASKS)
     monkeypatch.setattr(
         viewer_main_module,
         "_persist_task_snapshot",
         lambda _task_id, snapshot: persisted.append(snapshot),
     )
+    monkeypatch.setattr(viewer_main_module._vh, "_persist_task_snapshot", viewer_main_module._persist_task_snapshot)
     monkeypatch.setattr(
         viewer_main_module, "upsert_background_task_record", lambda **kwargs: upserts.append(kwargs)
     )
+    monkeypatch.setattr(viewer_main_module._vh, "upsert_background_task_record", viewer_main_module.upsert_background_task_record)
     monkeypatch.setattr(viewer_main_module, "_now_iso", lambda: "2026-01-01T00:00:00+00:00")
+    monkeypatch.setattr(viewer_main_module._vh, "_now_iso", viewer_main_module._now_iso)
     monkeypatch.setattr(viewer_main_module, "redact_text", lambda text: text)
+    monkeypatch.setattr(viewer_main_module._vh, "redact_text", viewer_main_module.redact_text)
     monkeypatch.setattr(viewer_main_module, "_json_safe", lambda value: value)
+    monkeypatch.setattr(viewer_main_module._vh, "_json_safe", viewer_main_module._json_safe)
 
     recovery.mark_task_manual_required(
         {"type": "data", "id": "t1"}, "t1", {"command": "echo secret"}, "bad spec"

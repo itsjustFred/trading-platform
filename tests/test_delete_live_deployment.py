@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 from shared.models import LiveExecution
+import viewer.routers.live
 
 
 def _deployment(database: Any, deployment_id: str = "dep-delete") -> str:
@@ -202,22 +203,24 @@ def test_the_endpoint_reports_a_refusal_as_a_conflict(monkeypatch) -> None:
     import viewer.main as viewer_main_module
 
     def _refuse(deployment_id: str) -> bool:
-        raise viewer_main_module.LiveDeploymentInUseError(
+        raise viewer.routers.live.LiveDeploymentInUseError(
             deployment_id, signal_count=1, execution_count=2
         )
 
-    monkeypatch.setattr(viewer_main_module, "delete_live_deployment", _refuse)
+    monkeypatch.setattr(viewer.routers.live, "delete_live_deployment", _refuse)
     # The endpoint reads the row (to remember its status and to know whether the claim gate
     # needs closing) before deleting. A STOPPED row needs no gate write, so this isolates the
     # refusal path from the drain machinery.
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "get_live_deployment",
         lambda deployment_id: SimpleNamespace(status="STOPPED"),
     )
     monkeypatch.setattr(
         viewer_main_module, "list_live_deployment_submission_claims", lambda deployment_id: []
     )
+    monkeypatch.setattr(viewer_main_module.live, "list_live_deployment_submission_claims", viewer_main_module.list_live_deployment_submission_claims)
+    monkeypatch.setattr(viewer.routers.live, "list_live_deployment_submission_claims", viewer_main_module.list_live_deployment_submission_claims)
     client = TestClient(viewer_main_module.app)
 
     # Delete is a confirmed live control, so the request names the deployment it removes.
@@ -246,7 +249,7 @@ def test_an_unconfirmed_delete_is_refused_before_any_delete_is_attempted(monkeyp
         attempts.append(deployment_id)
         return True
 
-    monkeypatch.setattr(viewer_main_module, "delete_live_deployment", _record)
+    monkeypatch.setattr(viewer.routers.live, "delete_live_deployment", _record)
     client = TestClient(viewer_main_module.app)
 
     response = client.delete("/api/live/deployments/dep-keep")

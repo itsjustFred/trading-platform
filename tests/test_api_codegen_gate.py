@@ -12,14 +12,16 @@ import pytest
 
 fastapi_testclient = pytest.importorskip("fastapi.testclient")
 
-from viewer.main import STRATEGIES_DIR, app  # noqa: E402
+from viewer.http_helpers import STRATEGIES_DIR
+from viewer.main import app  # noqa: E402
+import viewer.http_helpers
 
 
 @pytest.fixture
 def client(monkeypatch, tmp_path):
     strategies_dir = tmp_path / "strategies"
     strategies_dir.mkdir()
-    monkeypatch.setattr("viewer.main.STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr("viewer.http_helpers.STRATEGIES_DIR", strategies_dir)
     with fastapi_testclient.TestClient(app) as test_client:
         yield test_client, strategies_dir
 

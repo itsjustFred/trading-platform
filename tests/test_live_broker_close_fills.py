@@ -34,6 +34,7 @@ from live_runner.alpaca_adapter import AlpacaLiveAdapter
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.builders import make_live_deployment, make_live_signal
 from tests.conftest import seed_live_deployments
+import viewer.http_helpers
 
 ACCOUNT = "fixture-account"
 ACCOUNT_ID = "alpaca-144"
@@ -1138,12 +1139,12 @@ def test_broker_close_fills_stay_out_of_the_trades_payload(database, monkeypatch
     parent = _persist_entry(database)
     database.record_live_broker_side_close_fill(**_close_fill_kwargs(database, parent))
     monkeypatch.setattr(
-        viewer_main,
+        viewer.http_helpers,
         "list_live_deployments_for_account",
         lambda _a: [SimpleNamespace(id=DEP_ENTRY, strategy_name="", account_id=ACCOUNT)],
     )
 
-    payload = asyncio.run(viewer_main._live_trades_payload(ACCOUNT))
+    payload = asyncio.run(viewer.http_helpers._live_trades_payload(ACCOUNT))
 
     assert [row["signal_id"] for row in payload["trades"]] == [parent]
     # The serializer still serves the close row (stats price it from actual prices) but
@@ -1166,12 +1167,12 @@ def test_broker_close_rows_carry_their_own_source_and_fill_price(
     parent = _persist_entry(database)
     database.record_live_broker_side_close_fill(**_close_fill_kwargs(database, parent))
     monkeypatch.setattr(
-        viewer_main,
+        viewer.http_helpers,
         "list_live_deployments_for_account",
         lambda _a: [SimpleNamespace(id=DEP_ENTRY, strategy_name="", account_id=ACCOUNT)],
     )
 
-    payload = asyncio.run(viewer_main._live_signals_payload(ACCOUNT))
+    payload = asyncio.run(viewer.http_helpers._live_signals_payload(ACCOUNT))
 
     by_id = {row["signal_id"]: row for row in payload["signals"]}
     close = by_id[database.broker_close_signal_id(parent)]

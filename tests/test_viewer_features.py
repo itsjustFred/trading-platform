@@ -28,6 +28,13 @@ from shared.models import (
     Trade,
     TradeExit,
 )
+import viewer.core
+import viewer.http_helpers
+import viewer.routers.backtests
+import viewer.routers.data
+import viewer.routers.optimizations
+import viewer.routers.portfolios
+import viewer.routers.services
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -205,7 +212,7 @@ def test_grid_strategy_endpoint_returns_rows_and_trade_samples(
         encoding="utf-8",
     )
 
-    monkeypatch.setattr(viewer_app_module, "MATRIX_GRID_OVERVIEW_PATH", overview_path)
+    monkeypatch.setattr(viewer.routers.backtests, "MATRIX_GRID_OVERVIEW_PATH", overview_path)
 
     result = BacktestResult(
         meta=BacktestMeta(
@@ -239,7 +246,7 @@ def test_grid_strategy_endpoint_returns_rows_and_trade_samples(
         equity_curve=[],
         stats={},
     )
-    monkeypatch.setattr(viewer_app_module, "load_backtest_result", lambda backtest_id: result if backtest_id == "bt_grid_spy_1d" else None)
+    monkeypatch.setattr(viewer.http_helpers, "load_backtest_result", lambda backtest_id: result if backtest_id == "bt_grid_spy_1d" else None)
 
     resp = viewer_client.get("/api/grid/example_sma?trades_limit=2")
 
@@ -276,7 +283,7 @@ def test_grid_strategy_endpoint_returns_404_for_unknown_strategy(
         ),
         encoding="utf-8",
     )
-    monkeypatch.setattr(viewer_app_module, "MATRIX_GRID_OVERVIEW_PATH", overview_path)
+    monkeypatch.setattr(viewer.routers.backtests, "MATRIX_GRID_OVERVIEW_PATH", overview_path)
 
     resp = viewer_client.get("/api/grid/missing_strategy")
 
@@ -344,7 +351,7 @@ def test_data_check_endpoint_reports_availability_from_catalog(viewer_client, mo
     import viewer.main as viewer_app_module
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_cached_catalog_ohlcv_entries",
         lambda: [
             {
@@ -381,7 +388,7 @@ def test_data_check_endpoint_reports_availability_from_catalog(viewer_client, mo
 def test_backtest_boundary_gap_tolerance_allows_small_leading_gap():
     import viewer.main as viewer_app_module
 
-    allowed, reason = viewer_app_module._allow_small_backtest_boundary_gap(
+    allowed, reason = viewer.http_helpers._allow_small_backtest_boundary_gap(
         requested_start="2008-01-01",
         requested_end="2008-01-02",
         available_start="2008-01-02",
@@ -395,7 +402,7 @@ def test_backtest_boundary_gap_tolerance_allows_small_leading_gap():
 def test_backtest_boundary_gap_tolerance_rejects_large_gap():
     import viewer.main as viewer_app_module
 
-    allowed, reason = viewer_app_module._allow_small_backtest_boundary_gap(
+    allowed, reason = viewer.http_helpers._allow_small_backtest_boundary_gap(
         requested_start="2008-01-01",
         requested_end="2008-01-02",
         available_start="2008-02-01",
@@ -423,7 +430,7 @@ def test_static_spa_middleware_returns_404_for_missing_js_asset(viewer_client):
 def test_static_spa_middleware_reports_missing_frontend_build(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "STATIC_DIR", tmp_path)
+    monkeypatch.setattr(viewer.http_helpers, "STATIC_DIR", tmp_path)
     resp = viewer_client.get("/strategies")
     assert resp.status_code == 503
     assert "frontend not built" in resp.text.lower()
@@ -1089,9 +1096,10 @@ def test_data_overview_reads_each_manifest_once_without_parquet_opens(
             super().__init__(*args, **kwargs)
 
     monkeypatch.setattr(pq, "ParquetFile", CountingParquetFile)
-    monkeypatch.setattr(viewer_app_module, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(viewer_app_module, "DATA_DIR", viewer.http_helpers.DATA_DIR)
 
-    payload = viewer_app_module._get_data_views()
+    payload = viewer.http_helpers._get_data_views()
 
     assert payload["overview_categories"]
     assert len(manifest_calls) <= 10, (
@@ -1158,9 +1166,8 @@ def test_data_scan_reads_parquet_footer_when_file_is_newer_than_manifest(
     file_stat = os.stat(parquet_path)
     os.utime(parquet_path, ns=(file_stat.st_atime_ns, manifest_mtime_ns + 1))
 
-    monkeypatch.setattr(viewer_app_module, "DATA_DIR", tmp_path)
-
-    entries = viewer_app_module._scan_single_file_ohlcv_entries({})
+    monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", tmp_path)
+    entries = viewer.http_helpers._scan_single_file_ohlcv_entries({})
 
     assert len(entries) == 1
     assert entries[0]["rows"] == 5
@@ -1213,7 +1220,7 @@ def test_data_endpoints_reuse_catalog_summary_for_unchanged_files(
     def fail_if_parquet_read(_: Path) -> dict[str, object]:
         raise AssertionError("_read_parquet_summary should not be called for unchanged files")
 
-    monkeypatch.setattr(viewer_app_module, "_read_parquet_summary", fail_if_parquet_read)
+    monkeypatch.setattr(viewer.http_helpers, "_read_parquet_summary", fail_if_parquet_read)
 
     overview_resp = viewer_client.get("/api/data/overview")
 
@@ -1621,7 +1628,7 @@ def test_data_download_routes_dukascopy_through_pipeline(viewer_client, monkeypa
         captured.update(kwargs)
         return {"task_id": task_id, "status": "starting"}
 
-    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
+    monkeypatch.setattr(viewer.http_helpers, "_LEGACY_START_DATA_TASK", fake_start)
 
     resp = viewer_client.post(
         "/api/data/download",
@@ -1645,7 +1652,7 @@ def test_data_download_routes_dukascopy_through_pipeline(viewer_client, monkeypa
     assert "--upload" not in cmd
     assert "data_tools.downloaders.jforex_dl" not in cmd
     assert "data_tools.dukascopy.native" not in cmd
-    assert cmd[cmd.index("--data-dir") + 1] == str(viewer_app_module.DATA_DIR)
+    assert cmd[cmd.index("--data-dir") + 1] == str(viewer.http_helpers.DATA_DIR)
     assert cmd[cmd.index("--symbols") + 1] == "EURUSD"
     assert cmd[cmd.index("--start") + 1] == "2026-01-01"
     # The UI end date is inclusive; the pipeline fetch window is exclusive.
@@ -1682,7 +1689,7 @@ def test_data_download_accepts_full_dukascopy_timeframe_set(viewer_client, monke
         captured["cmd"] = cmd
         return {"task_id": task_id, "status": "starting"}
 
-    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
+    monkeypatch.setattr(viewer.http_helpers, "_LEGACY_START_DATA_TASK", fake_start)
 
     resp = viewer_client.post(
         "/api/data/download",
@@ -1711,7 +1718,7 @@ def test_data_download_rejects_tick_scope_without_start(viewer_client, monkeypat
     import viewer.main as viewer_app_module
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_LEGACY_START_DATA_TASK",
         lambda task_id, cmd, **kwargs: {"task_id": task_id, "status": "starting"},
     )
@@ -1789,7 +1796,7 @@ def test_dukascopy_pipeline_timeframes_cover_whitelist(viewer_client):
             dukascopy_pipeline.TIMEFRAME_WHITELIST
         )
     for timeframe in dukascopy_pipeline.TIMEFRAME_WHITELIST:
-        genesis = viewer_app_module._normalize_dukascopy_genesis_timeframe(timeframe)
+        genesis = viewer.http_helpers._normalize_dukascopy_genesis_timeframe(timeframe)
         # Whatever genesis spelling a request carries must map back to the
         # whitelisted platform token, or the API would refuse a served tf.
         assert platform_timeframe_spelling(genesis) == timeframe
@@ -1844,7 +1851,7 @@ def test_data_download_coalesces_identical_active_request(viewer_client, monkeyp
                 return
             starts.append("started")
 
-    monkeypatch.setattr(viewer_app_module.legacy_viewer.threading, "Thread", _NoStartThread)
+    monkeypatch.setattr(viewer.core.threading, "Thread", _NoStartThread)
     payload = {
         "source": "dukascopy",
         "symbols": "EURUSD",
@@ -1884,12 +1891,12 @@ def test_data_download_does_not_apply_recovery_metadata_to_coalesced_registratio
             pass
 
     recovery_task_ids: list[str] = []
-    monkeypatch.setattr(viewer_app_module.legacy_viewer.threading, "Thread", _NoStartThread)
     monkeypatch.setattr(
         viewer_app_module,
         "_apply_recovery_data_metadata",
         lambda task_id, **kwargs: recovery_task_ids.append(task_id),
     )
+    monkeypatch.setattr(viewer_app_module._vh, "_apply_recovery_data_metadata", viewer_app_module._apply_recovery_data_metadata)
     payload = {
         "source": "yfinance",
         "symbols": "AAPL",
@@ -1925,7 +1932,7 @@ def test_data_download_scopes_dukascopy_requests_the_pipeline_serves(
             nonlocal starts
             starts += 1
 
-    monkeypatch.setattr(viewer_app_module.legacy_viewer.threading, "Thread", _NoStartThread)
+    monkeypatch.setattr(viewer.core.threading, "Thread", _NoStartThread)
     payload = {
         "source": "dukascopy",
         "symbols": "EURUSD",
@@ -1969,7 +1976,7 @@ def test_data_download_coalesces_dukascopy_symbol_aliases(viewer_client, monkeyp
             nonlocal starts
             starts += 1
 
-    monkeypatch.setattr(viewer_app_module.legacy_viewer.threading, "Thread", _NoStartThread)
+    monkeypatch.setattr(viewer.core.threading, "Thread", _NoStartThread)
     payload = {
         "source": "dukascopy",
         "timeframes": "m1",
@@ -2005,7 +2012,7 @@ def test_data_download_coalesces_equivalent_timeframe_aliases(
             nonlocal starts
             starts += 1
 
-    monkeypatch.setattr(viewer_app_module.legacy_viewer.threading, "Thread", _NoStartThread)
+    monkeypatch.setattr(viewer.core.threading, "Thread", _NoStartThread)
     payload = {
         "source": "yfinance",
         "symbols": "AAPL",
@@ -2037,7 +2044,7 @@ def test_download_registry_coalesces_concurrent_identical_requests(viewer_client
     def register(index: int) -> None:
         barrier.wait()
         record = {"id": f"task-{index:03d}", "status": "starting"}
-        existing = viewer_app_module.legacy_viewer._register_download_task(
+        existing = viewer.core._register_download_task(
             record, request_key
         )
         with results_lock:
@@ -2052,7 +2059,7 @@ def test_download_registry_coalesces_concurrent_identical_requests(viewer_client
     assert all(not worker.is_alive() for worker in workers)
     assert sum(result is None for result in results) == 1
     assert sum(result is not None for result in results) == 1
-    assert len(viewer_app_module.legacy_viewer.DATA_TASKS) == 1
+    assert len(viewer.core.DATA_TASKS) == 1
 
 
 def test_singleflight_starter_failure_leaves_failed_record_for_coalesced_id(
@@ -2071,7 +2078,7 @@ def test_singleflight_starter_failure_leaves_failed_record_for_coalesced_id(
 
     def launch() -> None:
         try:
-            viewer_app_module.legacy_viewer._start_singleflight_download(
+            viewer.core._start_singleflight_download(
                 "task-primary", "same-request", failing_starter
             )
         except RuntimeError as exc:  # pragma: no cover - asserted below
@@ -2081,7 +2088,7 @@ def test_singleflight_starter_failure_leaves_failed_record_for_coalesced_id(
     worker.start()
     assert entered.wait(timeout=2)
 
-    coalesced = viewer_app_module.legacy_viewer._start_singleflight_download(
+    coalesced = viewer.core._start_singleflight_download(
         "task-coalesced",
         "same-request",
         lambda _task_id: {"task_id": _task_id, "status": "running"},
@@ -2097,12 +2104,12 @@ def test_singleflight_starter_failure_leaves_failed_record_for_coalesced_id(
     assert not worker.is_alive()
     assert [str(error) for error in starter_errors] == ["worker launch failed"]
 
-    failed = viewer_app_module.legacy_viewer.DATA_TASKS["task-primary"]
+    failed = viewer.core.DATA_TASKS["task-primary"]
     assert failed["status"] == "failed"
     assert failed["error"] == "worker launch failed"
     assert "download_request_key" not in failed
 
-    retry = viewer_app_module.legacy_viewer._start_singleflight_download(
+    retry = viewer.core._start_singleflight_download(
         "task-retry",
         "same-request",
         lambda task_id: {"task_id": task_id, "status": "running"},
@@ -2125,7 +2132,7 @@ def test_data_download_does_not_coalesce_different_options_or_finished_task(
         def start(self) -> None:
             starts.append("started")
 
-    monkeypatch.setattr(viewer_app_module.legacy_viewer.threading, "Thread", _NoStartThread)
+    monkeypatch.setattr(viewer.core.threading, "Thread", _NoStartThread)
     payload = {
         "source": "dukascopy",
         "symbols": "EURUSD",
@@ -2139,7 +2146,7 @@ def test_data_download_does_not_coalesce_different_options_or_finished_task(
     different = viewer_client.post(
         "/api/data/download", json={**payload, "end": "2026-01-03"}
     )
-    viewer_app_module._mark_task_finished(
+    viewer.http_helpers._mark_task_finished(
         first.json()["task_id"], status="completed", returncode=0
     )
     retried = viewer_client.post("/api/data/download", json=payload)
@@ -2183,7 +2190,7 @@ def test_data_download_coalesces_options_irrelevant_to_source(
             nonlocal starts
             starts += 1
 
-    monkeypatch.setattr(viewer_app_module.legacy_viewer.threading, "Thread", _NoStartThread)
+    monkeypatch.setattr(viewer.core.threading, "Thread", _NoStartThread)
     payload = {
         "source": source,
         "symbols": "EURUSD",
@@ -2232,8 +2239,8 @@ def test_dukascopy_request_key_ignores_pipeline_irrelevant_options(overrides):
         "query_timeout_seconds": 900,
     }
 
-    baseline_key = viewer_app_module._download_request_key_for_source(identity)
-    different_key = viewer_app_module._download_request_key_for_source(
+    baseline_key = viewer.http_helpers._download_request_key_for_source(identity)
+    different_key = viewer.http_helpers._download_request_key_for_source(
         {**identity, **overrides}
     )
 
@@ -2262,13 +2269,13 @@ def test_dukascopy_request_key_keeps_scope_when_pipeline_supports_it(monkeypatch
         "options": {},
     }
 
-    baseline = viewer_app_module._download_request_key_for_source(identity)
+    baseline = viewer.http_helpers._download_request_key_for_source(identity)
     # ``timeframes`` is real fetch scope and must split the key; the
     # side/merge fields are ignored by ``update_dataset`` (the pipeline
     # always publishes two-sided), so they collapse — keying on them would
     # run redundant identical downloads (#488 review).
     assert (
-        viewer_app_module._download_request_key_for_source(
+        viewer.http_helpers._download_request_key_for_source(
             {**identity, "timeframes": ["h1"]}
         )
         != baseline
@@ -2279,7 +2286,7 @@ def test_dukascopy_request_key_keeps_scope_when_pipeline_supports_it(monkeypatch
         {"merge_s1": True},
     ):
         assert (
-            viewer_app_module._download_request_key_for_source(
+            viewer.http_helpers._download_request_key_for_source(
                 {**identity, **override}
             )
             == baseline
@@ -2292,7 +2299,7 @@ def test_dukascopy_request_key_keeps_scope_when_pipeline_supports_it(monkeypatch
         {"options": {"foo": "bar"}},
     ):
         assert (
-            viewer_app_module._download_request_key_for_source(
+            viewer.http_helpers._download_request_key_for_source(
                 {**identity, **override}
             )
             == baseline
@@ -2306,7 +2313,7 @@ def test_dukascopy_request_identity_covers_every_scoped_fetch_param():
     import viewer.main as viewer_app_module
     from data_tools.dukascopy import pipeline as dukascopy_pipeline
 
-    identity = viewer_app_module._dukascopy_request_identity(
+    identity = viewer.http_helpers._dukascopy_request_identity(
         {
             "source": "dukascopy",
             "symbols": ["EURUSD"],
@@ -2330,9 +2337,9 @@ def test_dukascopy_request_identity_covers_every_scoped_fetch_param():
         "end": "2026-01-02",
         "merge_tick": False,
     }
-    assert viewer_app_module._download_request_key_for_source(
+    assert viewer.http_helpers._download_request_key_for_source(
         base
-    ) == viewer_app_module._download_request_key_for_source(
+    ) == viewer.http_helpers._download_request_key_for_source(
         {**base, "merge_tick": True}
     )
 
@@ -2353,9 +2360,9 @@ def test_dukascopy_request_key_normalizes_timeframe_spellings_when_scoped(
         "start": "2026-01-01",
         "end": "2026-01-02",
     }
-    assert viewer_app_module._download_request_key_for_source(
+    assert viewer.http_helpers._download_request_key_for_source(
         {**base, "timeframes": ["m1", "h1"]}
-    ) == viewer_app_module._download_request_key_for_source(
+    ) == viewer.http_helpers._download_request_key_for_source(
         {**base, "timeframes": ["1m", "1h"]}
     )
 
@@ -2373,14 +2380,14 @@ def test_dukascopy_request_key_distinguishes_date_ranges():
         "end": "2026-01-02",
     }
 
-    assert viewer_app_module._download_request_key_for_source(
+    assert viewer.http_helpers._download_request_key_for_source(
         identity
-    ) != viewer_app_module._download_request_key_for_source(
+    ) != viewer.http_helpers._download_request_key_for_source(
         {**identity, "end": "2026-01-03"}
     )
-    assert viewer_app_module._download_request_key_for_source(
+    assert viewer.http_helpers._download_request_key_for_source(
         identity
-    ) != viewer_app_module._download_request_key_for_source(
+    ) != viewer.http_helpers._download_request_key_for_source(
         {**identity, "start": "2025-12-01"}
     )
 
@@ -2401,10 +2408,10 @@ def test_dukascopy_request_key_clamps_end_to_last_complete_day():
         "start": "2026-01-01",
         "end": last_complete.isoformat(),
     }
-    base_key = viewer_app_module._download_request_key_for_source(identity)
+    base_key = viewer.http_helpers._download_request_key_for_source(identity)
     for days_ahead in (1, 30):
         end = (last_complete + timedelta(days=days_ahead)).isoformat()
-        assert viewer_app_module._download_request_key_for_source(
+        assert viewer.http_helpers._download_request_key_for_source(
             {**identity, "end": end}
         ) == base_key
 
@@ -2423,9 +2430,9 @@ def test_download_request_key_collapses_jforex_alias():
     }
     jforex_identity = {**identity, "source": "jforex"}
 
-    assert viewer_app_module._download_request_key_for_source(
+    assert viewer.http_helpers._download_request_key_for_source(
         jforex_identity
-    ) == viewer_app_module._download_request_key_for_source(identity)
+    ) == viewer.http_helpers._download_request_key_for_source(identity)
 
 
 def test_data_download_coalesces_dolthub_requests_with_unused_fields(
@@ -2444,7 +2451,7 @@ def test_data_download_coalesces_dolthub_requests_with_unused_fields(
             nonlocal starts
             starts += 1
 
-    monkeypatch.setattr(viewer_app_module.legacy_viewer.threading, "Thread", _NoStartThread)
+    monkeypatch.setattr(viewer.core.threading, "Thread", _NoStartThread)
 
     first = viewer_client.post(
         "/api/data/download",
@@ -2508,7 +2515,7 @@ def test_data_download_thread_start_failure_allows_retry(viewer_client, monkeypa
                 raise RuntimeError("thread unavailable")
 
     monkeypatch.setattr(
-        viewer_app_module.legacy_viewer.threading, "Thread", _FailThenStartThread
+        viewer.core.threading, "Thread", _FailThenStartThread
     )
     payload = {
         "source": "dukascopy",
@@ -2560,7 +2567,7 @@ def test_data_download_thread_construction_failure_allows_retry(
                 self._real.start()
 
     monkeypatch.setattr(
-        viewer_app_module.legacy_viewer.threading, "Thread", _FailThenConstructThread
+        viewer.core.threading, "Thread", _FailThenConstructThread
     )
     payload = {
         "source": "yfinance",
@@ -2594,7 +2601,7 @@ def test_data_download_releases_request_key_when_task_finishes(
             # The lifecycle transition is driven explicitly by the test.
             pass
 
-    monkeypatch.setattr(viewer_app_module.legacy_viewer.threading, "Thread", _NoStartThread)
+    monkeypatch.setattr(viewer.core.threading, "Thread", _NoStartThread)
     payload = {
         "source": "dukascopy",
         "symbols": "EURUSD",
@@ -2607,7 +2614,7 @@ def test_data_download_releases_request_key_when_task_finishes(
 
     assert "download_request_key" in viewer_app_module.DATA_TASKS[task_id]
 
-    viewer_app_module._mark_task_finished(
+    viewer.http_helpers._mark_task_finished(
         task_id,
         status=status,
         returncode=0 if status == "completed" else 1,
@@ -2639,14 +2646,14 @@ def test_data_download_discards_persisted_record_for_coalesced_request(
             # Persistence behavior is tested without launching a worker thread.
             pass
 
-    monkeypatch.setattr(viewer_app_module.legacy_viewer.threading, "Thread", _NoStartThread)
     monkeypatch.setattr(
         viewer_app_module,
         "_persist_task_snapshot",
         lambda task_id, _task: persisted.add(task_id),
     )
+    monkeypatch.setattr(viewer_app_module._vh, "_persist_task_snapshot", viewer_app_module._persist_task_snapshot)
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "delete_background_task_record",
         lambda task_id: deleted.add(task_id) or True,
     )
@@ -2673,11 +2680,12 @@ def test_coalesced_cleanup_state_updates_are_serialized(tmp_path, monkeypatch):
     import viewer.main as viewer_app_module
     import viewer.state as viewer_state_module
 
-    monkeypatch.setattr(viewer_app_module, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(viewer_app_module, "DATA_DIR", viewer.http_helpers.DATA_DIR)
     first_write_started = threading.Event()
     release_first_write = threading.Event()
     write_calls: list[dict] = []
-    real_write = viewer_app_module._write_coalesced_cleanup_state
+    real_write = viewer.http_helpers._write_coalesced_cleanup_state
 
     def blocking_write(state):
         write_calls.append(dict(state))
@@ -2686,7 +2694,7 @@ def test_coalesced_cleanup_state_updates_are_serialized(tmp_path, monkeypatch):
             assert release_first_write.wait(timeout=2)
         real_write(state)
 
-    monkeypatch.setattr(viewer_app_module, "_write_coalesced_cleanup_state", blocking_write)
+    monkeypatch.setattr(viewer.http_helpers, "_write_coalesced_cleanup_state", blocking_write)
 
     # Spy on the state lock itself: ``second_attempted`` must fire when the
     # second thread *attempts* the acquire — proving it was actually blocked
@@ -2716,14 +2724,14 @@ def test_coalesced_cleanup_state_updates_are_serialized(tmp_path, monkeypatch):
     )
 
     first = threading.Thread(
-        target=viewer_app_module._update_coalesced_cleanup_state,
+        target=viewer.http_helpers._update_coalesced_cleanup_state,
         args=("cleanup-0001",),
         kwargs={"attempts": 1, "exhausted": False},
         name="first-writer",
     )
 
     def run_second():
-        viewer_app_module._update_coalesced_cleanup_state(
+        viewer.http_helpers._update_coalesced_cleanup_state(
             "cleanup-0002", attempts=1, exhausted=False
         )
 
@@ -2738,7 +2746,7 @@ def test_coalesced_cleanup_state_updates_are_serialized(tmp_path, monkeypatch):
     second.join(timeout=2)
     assert not first.is_alive() and not second.is_alive()
 
-    state = viewer_app_module._load_coalesced_cleanup_state()
+    state = viewer.http_helpers._load_coalesced_cleanup_state()
     assert set(state) == {"cleanup-0001", "cleanup-0002"}
     assert set(write_calls[0]) == {"cleanup-0001"}
     assert set(write_calls[1]) == {"cleanup-0001", "cleanup-0002"}
@@ -2764,14 +2772,15 @@ def test_coalesced_cleanup_failure_persists_retryable_marker(
         delete_attempts.append(task_id)
         raise RuntimeError("database unavailable")
 
-    monkeypatch.setattr(viewer_app_module, "delete_background_task_record", fail_delete)
+    monkeypatch.setattr(viewer.http_helpers, "delete_background_task_record", fail_delete)
     monkeypatch.setattr(
         viewer_app_module,
         "upsert_background_task_record",
         lambda **record: persisted_markers.append(record),
     )
+    monkeypatch.setattr(viewer_app_module._vh, "upsert_background_task_record", viewer_app_module.upsert_background_task_record)
 
-    viewer_app_module._discard_coalesced_download_registration("task-provisional")
+    viewer.http_helpers._discard_coalesced_download_registration("task-provisional")
 
     assert delete_attempts == ["task-provisional"]
     assert "task-provisional" not in viewer_app_module.DATA_TASKS
@@ -2802,8 +2811,9 @@ def test_coalesced_cleanup_failure_persists_retryable_marker(
             }
         ],
     )
+    monkeypatch.setattr(viewer_app_module._vh, "list_background_task_records", viewer_app_module.list_background_task_records)
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "delete_background_task_record",
         lambda task_id: delete_attempts.append(task_id) or True,
     )
@@ -2815,7 +2825,7 @@ def test_coalesced_cleanup_failure_persists_retryable_marker(
             "status": "running",
         }
 
-    viewer_app_module._hydrate_task_cache_once(force=True)
+    viewer.http_helpers._hydrate_task_cache_once(force=True)
 
     assert delete_attempts == ["task-provisional", "task-provisional"]
     assert "task-provisional" not in viewer_app_module.DATA_TASKS
@@ -2845,14 +2855,15 @@ def test_coalesced_cleanup_marker_failure_retries_from_memory(
     def fail_upsert(**_record) -> None:
         raise RuntimeError("database unavailable")
 
-    monkeypatch.setattr(viewer_app_module, "delete_background_task_record", fail_delete)
+    monkeypatch.setattr(viewer.http_helpers, "delete_background_task_record", fail_delete)
     monkeypatch.setattr(
         viewer_app_module,
         "upsert_background_task_record",
         fail_upsert,
     )
+    monkeypatch.setattr(viewer_app_module._vh, "upsert_background_task_record", viewer_app_module.upsert_background_task_record)
 
-    viewer_app_module._discard_coalesced_download_registration(task_id)
+    viewer.http_helpers._discard_coalesced_download_registration(task_id)
 
     assert delete_attempts == [task_id]
     assert task_id not in viewer_app_module.DATA_TASKS
@@ -2871,8 +2882,9 @@ def test_coalesced_cleanup_marker_failure_retries_from_memory(
             }
         ],
     )
+    monkeypatch.setattr(viewer_app_module._vh, "list_background_task_records", viewer_app_module.list_background_task_records)
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "delete_background_task_record",
         lambda value: delete_attempts.append(value) or True,
     )
@@ -2880,7 +2892,7 @@ def test_coalesced_cleanup_marker_failure_retries_from_memory(
     viewer_state_module._COALESCED_CLEANUP_ORDER.clear()
     viewer_state_module._COALESCED_CLEANUP_ATTEMPTS.clear()
 
-    viewer_app_module._hydrate_task_cache_once(force=True)
+    viewer.http_helpers._hydrate_task_cache_once(force=True)
 
     assert delete_attempts == [task_id, task_id]
     assert task_id not in viewer_app_module.DATA_TASKS
@@ -2901,16 +2913,17 @@ def test_coalesced_cleanup_exhaustion_is_terminal_across_restart(
         delete_attempts.append(value)
         raise RuntimeError("database unavailable")
 
-    monkeypatch.setattr(viewer_app_module, "delete_background_task_record", fail_delete)
+    monkeypatch.setattr(viewer.http_helpers, "delete_background_task_record", fail_delete)
     monkeypatch.setattr(
         viewer_app_module,
         "upsert_background_task_record",
         lambda **record: persisted.append(record),
     )
+    monkeypatch.setattr(viewer_app_module._vh, "upsert_background_task_record", viewer_app_module.upsert_background_task_record)
 
-    viewer_app_module._discard_coalesced_download_registration(task_id)
+    viewer.http_helpers._discard_coalesced_download_registration(task_id)
     for _ in range(viewer_state_module._COALESCED_CLEANUP_MAX_ATTEMPTS - 1):
-        viewer_app_module._retry_coalesced_cleanup(task_id)
+        viewer.http_helpers._retry_coalesced_cleanup(task_id)
 
     terminal = [record for record in persisted if record.get("status") == "cleanup_exhausted"]
     assert terminal
@@ -2936,8 +2949,9 @@ def test_coalesced_cleanup_exhaustion_is_terminal_across_restart(
             }
         ],
     )
+    monkeypatch.setattr(viewer_app_module._vh, "list_background_task_records", viewer_app_module.list_background_task_records)
 
-    viewer_app_module._hydrate_task_cache_once(force=True)
+    viewer.http_helpers._hydrate_task_cache_once(force=True)
 
     assert delete_attempts == []
     assert task_id not in viewer_app_module.DATA_TASKS
@@ -2950,7 +2964,7 @@ def test_coalesced_cleanup_exhausted_memory_is_bounded(monkeypatch):
     monkeypatch.setattr(viewer_state_module, "_COALESCED_CLEANUP_MAX_ENTRIES", 2)
     viewer_state_module._COALESCED_CLEANUP_EXHAUSTED.clear()
     for index in range(3):
-        viewer_app_module._remember_coalesced_cleanup_exhausted(f"exhausted-{index}")
+        viewer.http_helpers._remember_coalesced_cleanup_exhausted(f"exhausted-{index}")
 
     assert len(viewer_state_module._COALESCED_CLEANUP_EXHAUSTED) == 2
     viewer_state_module._COALESCED_CLEANUP_EXHAUSTED.clear()
@@ -2971,12 +2985,12 @@ def test_hydrated_cache_retries_pending_coalesced_cleanup(viewer_client, monkeyp
         viewer_state_module._COALESCED_CLEANUP_PENDING.add(task_id)
     monkeypatch.setattr(viewer_state_module, "_TASK_CACHE_HYDRATED", True)
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "delete_background_task_record",
         lambda deleted_task_id: deleted.append(deleted_task_id) or True,
     )
 
-    assert viewer_app_module._hydrate_task_cache_once() == 0
+    assert viewer.http_helpers._hydrate_task_cache_once() == 0
     assert deleted == [task_id]
     assert task_id not in viewer_app_module.DATA_TASKS
     assert task_id not in viewer_state_module._COALESCED_CLEANUP_PENDING
@@ -2997,17 +3011,17 @@ def test_task_lookup_retries_pending_coalesced_cleanup_without_hydrating(
     delete_attempts: list[str] = []
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "get_background_task_record",
         lambda _task_id: cleanup_record,
     )
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "delete_background_task_record",
         lambda task_id: delete_attempts.append(task_id) or True,
     )
 
-    assert viewer_app_module._get_task("task-provisional") is None
+    assert viewer.http_helpers._get_task("task-provisional") is None
     assert delete_attempts == ["task-provisional"]
     assert "task-provisional" not in viewer_app_module.DATA_TASKS
 
@@ -3027,7 +3041,7 @@ def test_task_lookup_evicts_cached_task_when_persisted_cleanup_marker_appears(
         }
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "get_background_task_record",
         lambda _task_id: {
             "id": task_id,
@@ -3038,12 +3052,12 @@ def test_task_lookup_evicts_cached_task_when_persisted_cleanup_marker_appears(
     )
     delete_attempts: list[str] = []
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "delete_background_task_record",
         lambda value: delete_attempts.append(value) or True,
     )
 
-    assert viewer_app_module._get_task(task_id) is None
+    assert viewer.http_helpers._get_task(task_id) is None
     assert delete_attempts == [task_id]
     assert task_id not in viewer_app_module.DATA_TASKS
 
@@ -3063,7 +3077,7 @@ def test_task_snapshot_hides_cached_task_when_cleanup_marker_appears(
         }
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "get_background_task_record",
         lambda _task_id: {
             "id": task_id,
@@ -3073,12 +3087,12 @@ def test_task_snapshot_hides_cached_task_when_cleanup_marker_appears(
         },
     )
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "delete_background_task_record",
         lambda _task_id: True,
     )
 
-    assert viewer_app_module._snapshot_task(task_id) is None
+    assert viewer.http_helpers._snapshot_task(task_id) is None
     assert task_id not in viewer_app_module.DATA_TASKS
 
 
@@ -3094,7 +3108,7 @@ def test_data_download_accepts_jforex_source_as_pipeline_alias(viewer_client, mo
         captured.update(kwargs)
         return {"task_id": task_id, "status": "starting"}
 
-    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
+    monkeypatch.setattr(viewer.http_helpers, "_LEGACY_START_DATA_TASK", fake_start)
 
     resp = viewer_client.post(
         "/api/data/download",
@@ -3153,7 +3167,7 @@ def test_data_download_dukascopy_and_jforex_alias_share_pipeline_command(
         captured.append(payload)
         return {"task_id": task_id, "status": "starting"}
 
-    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
+    monkeypatch.setattr(viewer.http_helpers, "_LEGACY_START_DATA_TASK", fake_start)
 
     dukascopy_resp = viewer_client.post(
         "/api/data/download",
@@ -3199,6 +3213,7 @@ def test_data_download_builds_yfinance_command_with_timeframes_and_dates(viewer_
         return {"task_id": task_id, "status": "starting"}
 
     monkeypatch.setattr(viewer_app_module, "_start_data_task", fake_start)
+    monkeypatch.setattr(viewer_app_module._vh, "_start_data_task", viewer_app_module._start_data_task)
 
     resp = viewer_client.post(
         "/api/data/download",
@@ -3236,6 +3251,7 @@ def test_data_download_builds_huggingface_and_alpaca_commands(viewer_client, mon
         return {"task_id": task_id, "status": "starting"}
 
     monkeypatch.setattr(viewer_app_module, "_start_data_task", fake_start)
+    monkeypatch.setattr(viewer_app_module._vh, "_start_data_task", viewer_app_module._start_data_task)
 
     hf_resp = viewer_client.post(
         "/api/data/download",
@@ -3308,7 +3324,7 @@ def test_auto_download_source_prefers_yfinance_for_non_forex_symbols():
 def test_auto_download_source_plan_splits_us_intraday_range(viewer_client):
     import viewer.main as viewer_app_module
 
-    split_plan = viewer_app_module._auto_download_source_plan(
+    split_plan = viewer.http_helpers._auto_download_source_plan(
         symbol="AAPL",
         timeframe="1h",
         start="2025-06-20",
@@ -3319,7 +3335,7 @@ def test_auto_download_source_plan_splits_us_intraday_range(viewer_client):
         {"source": "alpaca", "start": "2025-07-01", "end": "2025-08-05"},
     ]
 
-    alpaca_only_plan = viewer_app_module._auto_download_source_plan(
+    alpaca_only_plan = viewer.http_helpers._auto_download_source_plan(
         symbol="AAPL",
         timeframe="1h",
         start="2025-08-01",
@@ -3359,7 +3375,7 @@ def test_download_missing_ohlcv_data_falls_back_to_yfinance_when_alpaca_credenti
         SimpleNamespace(YFinanceDownloader=_RecordingYFinanceDownloader),
     )
 
-    viewer_app_module._download_missing_ohlcv_data(
+    viewer.http_helpers._download_missing_ohlcv_data(
         symbol="AAPL",
         timeframe="1m",
         start="2026-03-31",
@@ -3381,12 +3397,12 @@ def test_data_cache_invalidate_endpoint_returns_stats(viewer_client, monkeypatch
     import viewer.main as viewer_app_module
 
     monkeypatch.setattr(
-        viewer_app_module.cache_manager,
+        viewer.http_helpers.cache_manager,
         "invalidate_cache",
         lambda *_args, **_kwargs: 2,
     )
     monkeypatch.setattr(
-        viewer_app_module.cache_manager,
+        viewer.http_helpers.cache_manager,
         "get_cache_stats",
         lambda: {"entries": 0, "invalidations": 2},
     )
@@ -3404,7 +3420,7 @@ def test_data_overview_uses_cached_catalog_entries(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_cached_catalog_ohlcv_entries",
         lambda: [
             {
@@ -3419,7 +3435,7 @@ def test_data_overview_uses_cached_catalog_entries(viewer_client, monkeypatch):
         ],
     )
     monkeypatch.setattr(
-        viewer_app_module.cache_manager,
+        viewer.http_helpers.cache_manager,
         "get_overview_metadata",
         lambda *_args, **_kwargs: {"summary": {"total_datasets": 1}},
     )
@@ -3476,10 +3492,10 @@ def test_data_views_normalize_timeframe_aliases_in_catalog(viewer_client, tmp_pa
 def test_list_symbols_reuses_precomputed_data_views(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
 
-    viewer_app_module._invalidate_data_views_cache()
+    viewer.http_helpers._invalidate_data_views_cache()
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_cached_catalog_ohlcv_entries",
         lambda: [
             {
@@ -3512,7 +3528,7 @@ def test_list_symbols_reuses_precomputed_data_views(viewer_client, monkeypatch):
     assert payload_1["categories"]["equity"] == ["AAPL"]
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_cached_catalog_ohlcv_entries",
         lambda: (_ for _ in ()).throw(
             AssertionError("_cached_catalog_ohlcv_entries should not run when data views are cached")
@@ -3531,7 +3547,7 @@ def test_data_tasks_list_and_controls(viewer_client, tmp_path):
     log_file = tmp_path / "logs" / "tasks" / f"task_{task_id}.log"
     log_file.parent.mkdir(parents=True, exist_ok=True)
     log_file.write_text("✅ step complete\n", encoding="utf-8")
-    viewer_app_module.DATA_TASKS[task_id] = viewer_app_module._create_task_record(
+    viewer_app_module.DATA_TASKS[task_id] = viewer.http_helpers._create_task_record(
         task_id,
         name="Download EURUSD tick",
         description="Dukascopy download for EURUSD tick data.",
@@ -3542,7 +3558,7 @@ def test_data_tasks_list_and_controls(viewer_client, tmp_path):
         control_mode="thread",
         supports_control=True,
     )
-    viewer_app_module._set_task_status(task_id, "running")
+    viewer.http_helpers._set_task_status(task_id, "running")
 
     list_resp = viewer_client.get("/api/data/tasks")
     assert list_resp.status_code == 200
@@ -3576,7 +3592,7 @@ def test_tasks_alias_returns_enriched_fields(viewer_client, tmp_path):
     task_id = "alias-fields-task"
     log_file = tmp_path / "logs" / "tasks" / f"task_{task_id}.log"
     log_file.parent.mkdir(parents=True, exist_ok=True)
-    viewer_app_module.DATA_TASKS[task_id] = viewer_app_module._create_task_record(
+    viewer_app_module.DATA_TASKS[task_id] = viewer.http_helpers._create_task_record(
         task_id,
         name="Optimize SMA window",
         description="Optimization task",
@@ -3587,8 +3603,8 @@ def test_tasks_alias_returns_enriched_fields(viewer_client, tmp_path):
         control_mode="thread",
         supports_control=False,
     )
-    viewer_app_module._set_task_status(task_id, "running")
-    viewer_app_module._update_task_progress(
+    viewer.http_helpers._set_task_status(task_id, "running")
+    viewer.http_helpers._update_task_progress(
         task_id,
         percent=25.0,
         current="Trial 1/4",
@@ -3619,7 +3635,7 @@ def test_data_tasks_running_eta_is_exposed(viewer_client, tmp_path):
     task_id = "running-eta-task"
     log_file = tmp_path / "logs" / "tasks" / f"task_{task_id}.log"
     log_file.parent.mkdir(parents=True, exist_ok=True)
-    viewer_app_module.DATA_TASKS[task_id] = viewer_app_module._create_task_record(
+    viewer_app_module.DATA_TASKS[task_id] = viewer.http_helpers._create_task_record(
         task_id,
         name="Download GBPUSD h1",
         description="Long-running download.",
@@ -3630,14 +3646,14 @@ def test_data_tasks_running_eta_is_exposed(viewer_client, tmp_path):
         control_mode="thread",
         supports_control=True,
     )
-    viewer_app_module._set_task_status(task_id, "running")
-    viewer_app_module._update_task_progress(
+    viewer.http_helpers._set_task_status(task_id, "running")
+    viewer.http_helpers._update_task_progress(
         task_id,
         percent=40.0,
         current="Downloading chunk 4/10",
         total=10,
     )
-    viewer_app_module._update_task_fields(
+    viewer.http_helpers._update_task_fields(
         task_id,
         started_at="2026-03-27T10:00:00+00:00",
     )
@@ -3658,7 +3674,7 @@ def test_failed_task_can_restart(viewer_client, tmp_path):
     task_id = "failed-task"
     log_file = tmp_path / "logs" / "tasks" / f"task_{task_id}.log"
     log_file.parent.mkdir(parents=True, exist_ok=True)
-    viewer_app_module.DATA_TASKS[task_id] = viewer_app_module._create_task_record(
+    viewer_app_module.DATA_TASKS[task_id] = viewer.http_helpers._create_task_record(
         task_id,
         name="Download EURUSD",
         description="Should be retryable.",
@@ -3669,7 +3685,7 @@ def test_failed_task_can_restart(viewer_client, tmp_path):
         control_mode="thread",
         supports_control=True,
     )
-    viewer_app_module._mark_task_finished(task_id, status="failed", returncode=1, error="network")
+    viewer.http_helpers._mark_task_finished(task_id, status="failed", returncode=1, error="network")
 
     list_resp = viewer_client.get("/api/data/tasks")
     assert list_resp.status_code == 200
@@ -3690,7 +3706,7 @@ def test_failed_jforex_task_restart_marks_interrupted(viewer_client, tmp_path):
     task_id = "failed-jforex"
     log_file = tmp_path / "logs" / "tasks" / f"task_{task_id}.log"
     log_file.parent.mkdir(parents=True, exist_ok=True)
-    viewer_app_module.DATA_TASKS[task_id] = viewer_app_module._create_task_record(
+    viewer_app_module.DATA_TASKS[task_id] = viewer.http_helpers._create_task_record(
         task_id,
         name="JForex download",
         description="Manual restart required.",
@@ -3701,8 +3717,8 @@ def test_failed_jforex_task_restart_marks_interrupted(viewer_client, tmp_path):
         control_mode="thread",
         supports_control=True,
     )
-    viewer_app_module._update_task_fields(task_id, downloader="jforex")
-    viewer_app_module._mark_task_finished(
+    viewer.http_helpers._update_task_fields(task_id, downloader="jforex")
+    viewer.http_helpers._mark_task_finished(
         task_id, status="failed", returncode=1, error="jforex error"
     )
 
@@ -3721,7 +3737,7 @@ def test_data_task_delete_removes_finished_task(viewer_client, tmp_path):
     log_file = tmp_path / "logs" / "tasks" / f"task_{task_id}.log"
     log_file.parent.mkdir(parents=True, exist_ok=True)
     log_file.write_text("Done.\n")
-    viewer_app_module.DATA_TASKS[task_id] = viewer_app_module._create_task_record(
+    viewer_app_module.DATA_TASKS[task_id] = viewer.http_helpers._create_task_record(
         task_id,
         name="Completed download",
         description="Finished task",
@@ -3732,7 +3748,7 @@ def test_data_task_delete_removes_finished_task(viewer_client, tmp_path):
         control_mode="thread",
         supports_control=True,
     )
-    viewer_app_module._set_task_status(task_id, "completed")
+    viewer.http_helpers._set_task_status(task_id, "completed")
 
     resp = viewer_client.delete(f"/api/data/tasks/{task_id}")
 
@@ -3747,7 +3763,7 @@ def test_data_task_delete_rejects_active_task(viewer_client, tmp_path):
     task_id = "active-task"
     log_file = tmp_path / "logs" / "tasks" / f"task_{task_id}.log"
     log_file.parent.mkdir(parents=True, exist_ok=True)
-    viewer_app_module.DATA_TASKS[task_id] = viewer_app_module._create_task_record(
+    viewer_app_module.DATA_TASKS[task_id] = viewer.http_helpers._create_task_record(
         task_id,
         name="Running download",
         description="Still active",
@@ -3758,7 +3774,7 @@ def test_data_task_delete_rejects_active_task(viewer_client, tmp_path):
         control_mode="thread",
         supports_control=True,
     )
-    viewer_app_module._set_task_status(task_id, "running")
+    viewer.http_helpers._set_task_status(task_id, "running")
 
     resp = viewer_client.delete(f"/api/data/tasks/{task_id}")
 
@@ -3779,7 +3795,7 @@ def test_data_task_logs_endpoint_returns_empty_logs_when_file_missing(
         "log_file": str(tmp_path / "logs" / "tasks" / f"task_{task_id}.log"),
     }
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "get_background_task_record",
         lambda _task_id: {"id": task_id, "type": "data", "status": "running", "config_json": {}},
     )
@@ -3802,7 +3818,7 @@ def test_data_task_logs_endpoint_returns_full_logs(viewer_client, tmp_path, monk
         "log_file": str(log_file),
     }
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "get_background_task_record",
         lambda _task_id: {"id": task_id, "type": "data", "status": "completed", "config_json": {}},
     )
@@ -3833,7 +3849,7 @@ def test_data_task_logs_endpoint_bounds_and_redacts_output(
         "log_file": str(log_file),
     }
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "get_background_task_record",
         lambda _task_id: {"id": task_id, "type": "data", "status": "running", "config_json": {}},
     )
@@ -3882,7 +3898,7 @@ def test_service_payload_redacts_structured_secrets():
         created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
     )
 
-    payload = viewer_app_module._serialize_service_payload(service)
+    payload = viewer.routers.services._serialize_service_payload(service)
 
     assert payload["config"]["secret_key"] == "[Filtered]"
     assert payload["config"]["app_secret"] == "[Filtered]"
@@ -3928,8 +3944,8 @@ def test_start_data_task_writes_task_logs_and_refreshes_catalog(
     def fake_info(message: str, *args, **kwargs) -> None:
         routed_logs.append(message % args if args else message)
 
-    monkeypatch.setattr(viewer_app_module.legacy_viewer, "_refresh_catalog", fake_refresh)
-    monkeypatch.setattr(viewer_app_module.legacy_viewer.logger, "info", fake_info)
+    monkeypatch.setattr(viewer.core, "_refresh_catalog", fake_refresh)
+    monkeypatch.setattr(viewer.core.logger, "info", fake_info)
 
     task_id = "streamed-task"
     viewer_app_module._start_data_task(
@@ -3994,7 +4010,7 @@ def test_optimization_run_starts_background_task(viewer_client, monkeypatch, tmp
             progress_callback(100.0, f"Optimization finished: {output_path.name}")
         return payload
 
-    monkeypatch.setattr(viewer_app_module, "execute_optimization", fake_execute)
+    monkeypatch.setattr(viewer.routers.optimizations, "execute_optimization", fake_execute)
 
     resp = viewer_client.post(
         "/api/optimizations/run",
@@ -4032,7 +4048,7 @@ def test_optimization_run_rejects_train_split_above_max_before_queueing(viewer_c
     import viewer.main as viewer_app_module
 
     monkeypatch.setattr(
-        viewer_app_module.threading,
+        viewer.http_helpers.threading,
         "Thread",
         lambda *args, **kwargs: SimpleNamespace(start=lambda: None),
     )
@@ -4064,14 +4080,14 @@ def test_backtest_run_registers_task_manager_progress(viewer_client, monkeypatch
     strategy_file = strategies_dir / "demo_strategy.py"
     strategy_file.write_text("class DemoStrategy:\n    pass\n", encoding="utf-8")
 
-    monkeypatch.setattr(viewer_app_module, "STRATEGIES_DIR", strategies_dir)
-    monkeypatch.setattr(viewer_app_module.legacy_viewer, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer.http_helpers, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer.core, "STRATEGIES_DIR", viewer.http_helpers.STRATEGIES_DIR)
 
     expected_output = tmp_path / "backtests" / "demo_20260101_120000.trades.json"
     expected_output.parent.mkdir(parents=True, exist_ok=True)
 
-    monkeypatch.setattr(viewer_app_module, "_dolthub_pull", lambda: None)
-    monkeypatch.setattr(viewer_app_module, "_ensure_backtest_data_availability", lambda **kwargs: [])
+    monkeypatch.setattr(viewer.http_helpers, "_dolthub_pull", lambda: None)
+    monkeypatch.setattr(viewer.http_helpers, "_ensure_backtest_data_availability", lambda **kwargs: [])
 
     def fake_popen(cmd, *args, **kwargs):
         assert cmd[:4] == [sys.executable, "-u", "-m", "runner.cli"]
@@ -4089,7 +4105,7 @@ def test_backtest_run_registers_task_manager_progress(viewer_client, monkeypatch
             ]
         )
 
-    monkeypatch.setattr(viewer_app_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(viewer.http_helpers.subprocess, "Popen", fake_popen)
 
     response = viewer_client.post(
         "/api/backtests/run",
@@ -4157,9 +4173,9 @@ def test_backtest_run_rejects_native_use_trailing_sl(viewer_client, monkeypatch,
         "STRATEGY_META = {'name': 'custom_swings_supertrend'}\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(viewer_app_module, "STRATEGIES_DIR", strategies_dir)
-    monkeypatch.setattr(viewer_app_module.legacy_viewer, "STRATEGIES_DIR", strategies_dir)
-    monkeypatch.setattr(viewer_app_module, "_dolthub_pull", lambda: None)
+    monkeypatch.setattr(viewer.http_helpers, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer.core, "STRATEGIES_DIR", viewer.http_helpers.STRATEGIES_DIR)
+    monkeypatch.setattr(viewer.http_helpers, "_dolthub_pull", lambda: None)
 
     response = viewer_client.post(
         "/api/backtests/run",
@@ -4188,7 +4204,7 @@ def test_backtest_run_signals_registers_task_manager_progress(viewer_client, mon
     adapter_run_kwargs: dict[str, object] = {}
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "list_live_deployments",
         lambda: [
             SimpleNamespace(
@@ -4218,12 +4234,12 @@ def test_backtest_run_signals_registers_task_manager_progress(viewer_client, mon
             }
         ]
 
-    monkeypatch.setattr(viewer_app_module, "list_live_signals_for_replay", _fake_replay_query)
-    monkeypatch.setattr(viewer_app_module, "_ensure_backtest_data_availability", lambda **_kwargs: [])
-    monkeypatch.setattr(viewer_app_module, "_upsert_backtest_meta_cache", lambda _backtest_id: None)
+    monkeypatch.setattr(viewer.routers.backtests, "list_live_signals_for_replay", _fake_replay_query)
+    monkeypatch.setattr(viewer.http_helpers, "_ensure_backtest_data_availability", lambda **_kwargs: [])
+    monkeypatch.setattr(viewer.http_helpers, "_upsert_backtest_meta_cache", lambda _backtest_id: None)
 
     monkeypatch.setattr(
-        viewer_app_module.legacy_viewer,
+        viewer.core,
         "_load_ohlcv_df",
         lambda symbol, timeframe: _tiny_replay_ohlcv_df(),
     )
@@ -4242,7 +4258,7 @@ def test_backtest_run_signals_registers_task_manager_progress(viewer_client, mon
                 progress_callback(100.0, "done")
             return _completed_signal_replay_result("signal-replay-unit", "discord")
 
-    monkeypatch.setattr(viewer_app_module, "SignalReplayAdapter", _FakeSignalReplayAdapter)
+    monkeypatch.setattr(viewer.routers.backtests, "SignalReplayAdapter", _FakeSignalReplayAdapter)
 
     response = viewer_client.post(
         "/api/backtests/run-signals",
@@ -4307,7 +4323,7 @@ def test_backtest_run_from_signals_csv_forwards_to_replay(viewer_client, monkeyp
         captured["payload"] = payload
         return {"task_id": "sigcsv01", "job_id": "sigcsv01", "status": "queued"}
 
-    monkeypatch.setattr(viewer_app_module, "run_backtest_signals", _fake_run_backtest_signals)
+    monkeypatch.setattr(viewer.routers.backtests, "run_backtest_signals", _fake_run_backtest_signals)
 
     response = viewer_client.post(
         "/api/backtests/run-from-signals",
@@ -4355,7 +4371,7 @@ def test_backtest_run_from_signals_csv_date_only_end_is_inclusive(viewer_client,
         captured["payload"] = payload
         return {"task_id": "sigcsv02", "job_id": "sigcsv02", "status": "queued"}
 
-    monkeypatch.setattr(viewer_app_module, "run_backtest_signals", _fake_run_backtest_signals)
+    monkeypatch.setattr(viewer.routers.backtests, "run_backtest_signals", _fake_run_backtest_signals)
 
     response = viewer_client.post(
         "/api/backtests/run-from-signals",
@@ -4443,34 +4459,34 @@ def test_backtest_run_from_signals_requires_an_explicit_fee_declaration(viewer_c
 def test_signal_replay_fee_params_map_cli_style_flags():
     import viewer.main as viewer_app_module
 
-    payload = viewer_app_module.BacktestRunSignalsRequest(
+    payload = viewer.routers.backtests.BacktestRunSignalsRequest(
         start_date="2024-01-01",
         end_date="2024-01-02",
         fee_rate=0.001,
         fee_flat_per_trade=2.0,
     )
-    assert viewer_app_module._validated_signal_replay_fee_params(payload) == {
+    assert viewer.routers.backtests._validated_signal_replay_fee_params(payload) == {
         "fee_rate": 0.001,
         "fee_flat_per_trade": 2.0,
     }
 
-    payload = viewer_app_module.BacktestRunSignalsRequest(
+    payload = viewer.routers.backtests.BacktestRunSignalsRequest(
         start_date="2024-01-01",
         end_date="2024-01-02",
         fee_rate=0.001,
     )
-    assert viewer_app_module._validated_signal_replay_fee_params(payload) == {
+    assert viewer.routers.backtests._validated_signal_replay_fee_params(payload) == {
         "fee_rate": 0.001
     }
 
     # fee_rate=0.0 is a declared (zero-rate) cost model, not "missing": the
     # `is not None` check must keep it.
-    payload = viewer_app_module.BacktestRunSignalsRequest(
+    payload = viewer.routers.backtests.BacktestRunSignalsRequest(
         start_date="2024-01-01",
         end_date="2024-01-02",
         fee_rate=0.0,
     )
-    assert viewer_app_module._validated_signal_replay_fee_params(payload) == {
+    assert viewer.routers.backtests._validated_signal_replay_fee_params(payload) == {
         "fee_rate": 0.0
     }
 
@@ -4525,7 +4541,7 @@ def test_backtest_run_from_signals_discord_forwards_fee_fields(viewer_client, mo
         captured["payload"] = payload
         return {"task_id": "sigdisc1", "job_id": "sigdisc1", "status": "queued"}
 
-    monkeypatch.setattr(viewer_app_module, "run_backtest_signals", _fake_run_backtest_signals)
+    monkeypatch.setattr(viewer.routers.backtests, "run_backtest_signals", _fake_run_backtest_signals)
 
     response = viewer_client.post(
         "/api/backtests/run-from-signals",
@@ -4566,7 +4582,7 @@ def test_backtest_run_from_signals_csv_forwards_fee_rate(viewer_client, monkeypa
         captured["payload"] = payload
         return {"task_id": "sigcsv03", "job_id": "sigcsv03", "status": "queued"}
 
-    monkeypatch.setattr(viewer_app_module, "run_backtest_signals", _fake_run_backtest_signals)
+    monkeypatch.setattr(viewer.routers.backtests, "run_backtest_signals", _fake_run_backtest_signals)
 
     response = viewer_client.post(
         "/api/backtests/run-from-signals",
@@ -4681,7 +4697,7 @@ def test_thread_bound_task_log_handler_emits_without_shadowing_handle(viewer_cli
     original_propagate = logger.propagate
 
     with log_file.open("a", encoding="utf-8", buffering=1) as handle:
-        handler = viewer_app_module._ThreadBoundTaskLogHandler(
+        handler = viewer.routers.optimizations._ThreadBoundTaskLogHandler(
             task_id=task_id,
             handle=handle,
             source="optimization",
@@ -5161,7 +5177,7 @@ def test_backtests_list_uses_persisted_runner_stats(viewer_client, monkeypatch):
     import viewer.state as viewer_state_module
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "list_backtest_metadata_rows",
         lambda: [
             {
@@ -5225,7 +5241,7 @@ def test_backtests_list_filters_and_sorts_new_stat_fields(viewer_client, monkeyp
     import viewer.state as viewer_state_module
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "list_backtest_metadata_rows",
         lambda: [
             {
@@ -5304,7 +5320,7 @@ def test_backtests_list_sorts_unmeasured_metrics_last_in_both_directions(
         }
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "list_backtest_metadata_rows",
         lambda: [
             _row("bt-unknown", None),
@@ -5337,7 +5353,7 @@ def test_measured_sort_field_sets_cover_every_numeric_sort_field():
     sort an unmeasured ``None`` as a fabricated 0/string."""
     import viewer.main as viewer_app_module
 
-    assert viewer_app_module._BACKTEST_MEASURED_SORT_FIELDS == {
+    assert viewer.routers.backtests._BACKTEST_MEASURED_SORT_FIELDS == {
         "trade_count",
         "win_rate",
         "total_return",
@@ -5347,7 +5363,7 @@ def test_measured_sort_field_sets_cover_every_numeric_sort_field():
         "p_value",
         "max_drawdown",
     }
-    assert viewer_app_module._PORTFOLIO_MEASURED_SORT_FIELDS == {
+    assert viewer.routers.portfolios._PORTFOLIO_MEASURED_SORT_FIELDS == {
         "trade_count",
         "total_return",
         "sharpe_ratio",
@@ -5360,13 +5376,13 @@ def test_measured_sort_field_sets_cover_every_numeric_sort_field():
     # The sort-key branches must treat every measured field numerically: a
     # field added to a set but missed by its key function would fall through
     # to the string branch and mis-classify nulls.
-    for field in viewer_app_module._BACKTEST_MEASURED_SORT_FIELDS:
+    for field in viewer.routers.backtests._BACKTEST_MEASURED_SORT_FIELDS:
         assert not isinstance(
-            viewer_app_module._backtest_sort_key({}, field), str
+            viewer.routers.backtests._backtest_sort_key({}, field), str
         ), field
-    for field in viewer_app_module._PORTFOLIO_MEASURED_SORT_FIELDS:
+    for field in viewer.routers.portfolios._PORTFOLIO_MEASURED_SORT_FIELDS:
         assert not isinstance(
-            viewer_app_module._portfolio_sort_key({}, field), str
+            viewer.routers.portfolios._portfolio_sort_key({}, field), str
         ), field
 
 
@@ -5381,7 +5397,7 @@ def test_measured_sort_fields_match_published_payload_keys():
     import viewer.main as viewer_app_module
     from shared import database as shared_database
 
-    portfolio_summary = viewer_app_module._portfolio_summary_from_payload(
+    portfolio_summary = viewer.http_helpers._portfolio_summary_from_payload(
         {
             "id": "pf-parity",
             "name": "parity",
@@ -5391,7 +5407,7 @@ def test_measured_sort_fields_match_published_payload_keys():
         }
     )
     assert (
-        viewer_app_module._PORTFOLIO_MEASURED_SORT_FIELDS
+        viewer.routers.portfolios._PORTFOLIO_MEASURED_SORT_FIELDS
         <= set(portfolio_summary)
     )
 
@@ -5412,7 +5428,7 @@ def test_measured_sort_fields_match_published_payload_keys():
         3,
     )
     assert (
-        viewer_app_module._BACKTEST_MEASURED_SORT_FIELDS <= set(backtest_row)
+        viewer.routers.backtests._BACKTEST_MEASURED_SORT_FIELDS <= set(backtest_row)
     )
 
 
@@ -5427,7 +5443,7 @@ def test_portfolio_list_preserves_unmeasured_metrics_as_null(
     import viewer.main as viewer_app_module
     import viewer.state as viewer_state_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
     with viewer_state_module._PORTFOLIO_META_CACHE_LOCK:
         viewer_state_module._PORTFOLIO_META_CACHE.clear()
         viewer_state_module._PORTFOLIO_META_CACHE_WARMED = False
@@ -5527,7 +5543,7 @@ def test_backtests_run_returns_400_for_unloadable_strategy_meta(
     bad_strategy = tmp_path / "bad_meta_strategy.py"
     bad_strategy.write_text("STRATEGY_META = object()\n", encoding="utf-8")
     monkeypatch.setattr(
-        viewer_app_module, "_strategy_path", lambda _name: bad_strategy
+        viewer.http_helpers, "_strategy_path", lambda _name: bad_strategy
     )
 
     response = viewer_client.post(
@@ -5549,7 +5565,7 @@ def test_backtests_all_returns_cached_metadata_payload(viewer_client, monkeypatc
     import viewer.state as viewer_state_module
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "list_backtest_metadata_rows",
         lambda: [
             {
@@ -5625,7 +5641,7 @@ def test_backtests_all_can_include_equity_preview(viewer_client, monkeypatch):
     import viewer.state as viewer_state_module
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "list_backtest_metadata_rows",
         lambda: [
             {
@@ -5649,7 +5665,7 @@ def test_backtests_all_can_include_equity_preview(viewer_client, monkeypatch):
         ],
     )
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "load_backtest_equity_preview_map",
         lambda backtest_ids, limit=50: {"with-preview": [100000.0, 100120.0, 100180.0]},
     )
@@ -5671,7 +5687,7 @@ def test_backtests_all_uses_cached_equity_preview_only(viewer_client, monkeypatc
     import viewer.state as viewer_state_module
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "list_backtest_metadata_rows",
         lambda: [
             {
@@ -5695,7 +5711,7 @@ def test_backtests_all_uses_cached_equity_preview_only(viewer_client, monkeypatc
         ],
     )
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "load_backtest_equity_preview_map",
         lambda backtest_ids, limit=50: {"cache-preview": [100000.0, 100050.0]},
     )
@@ -5703,7 +5719,7 @@ def test_backtests_all_uses_cached_equity_preview_only(viewer_client, monkeypatc
     def _fail_if_called(*_args, **_kwargs):
         raise AssertionError("Per-item equity preview DB loader should not be called for /api/backtests/all")
 
-    monkeypatch.setattr(viewer_app_module, "load_backtest_equity_preview_points", _fail_if_called)
+    monkeypatch.setattr(viewer.http_helpers, "load_backtest_equity_preview_points", _fail_if_called)
 
     with viewer_state_module._BACKTEST_META_CACHE_LOCK:
         viewer_state_module._BACKTEST_META_CACHE.clear()
@@ -5722,7 +5738,7 @@ def test_backtests_all_uses_cached_preview_fallback_limit(viewer_client, monkeyp
     import viewer.state as viewer_state_module
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "list_backtest_metadata_rows",
         lambda: [
             {
@@ -5746,7 +5762,7 @@ def test_backtests_all_uses_cached_preview_fallback_limit(viewer_client, monkeyp
         ],
     )
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "load_backtest_equity_preview_map",
         lambda backtest_ids, limit=50: {"fallback-preview": [100000.0, 100040.0, 100080.0]},
     )
@@ -5770,7 +5786,7 @@ def test_backtest_equity_preview_endpoint_uses_cache(viewer_client, monkeypatch)
     calls = {"count": 0}
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "list_backtest_metadata_rows",
         lambda: [
             {
@@ -5804,7 +5820,7 @@ def test_backtest_equity_preview_endpoint_uses_cache(viewer_client, monkeypatch)
             EquityPoint(time="2024-01-03T00:00:00Z", equity=100180.0),
         ]
 
-    monkeypatch.setattr(viewer_app_module, "load_backtest_equity_preview_points", _fake_preview_loader)
+    monkeypatch.setattr(viewer.http_helpers, "load_backtest_equity_preview_points", _fake_preview_loader)
     with viewer_state_module._BACKTEST_META_CACHE_LOCK:
         viewer_state_module._BACKTEST_META_CACHE.clear()
     with viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
@@ -5826,7 +5842,7 @@ def test_strategies_endpoint_includes_latest_equity_preview(viewer_client, monke
 
     strategy_file = tmp_path / "demo_strategy.py"
     strategy_file.write_text("STRATEGY_META = {}", encoding="utf-8")
-    entry = viewer_app_module.StrategyEntry(
+    entry = viewer.http_helpers.StrategyEntry(
         slug="demo-strategy",
         file_path=strategy_file,
         relative_file="demo_strategy.py",
@@ -5843,9 +5859,9 @@ def test_strategies_endpoint_includes_latest_equity_preview(viewer_client, monke
 
     warmed_ids: dict[str, list[str]] = {}
 
-    monkeypatch.setattr(viewer_app_module, "_safe_strategy_entries", lambda: [entry])
+    monkeypatch.setattr(viewer.http_helpers, "_safe_strategy_entries", lambda: [entry])
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_snapshot_backtest_meta_cache",
         lambda: [
             {
@@ -5863,12 +5879,12 @@ def test_strategies_endpoint_includes_latest_equity_preview(viewer_client, monke
         ],
     )
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_bulk_warm_backtest_equity_preview",
         lambda backtest_ids, limit=50: warmed_ids.setdefault("ids", list(backtest_ids)),
     )
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_cached_backtest_equity_preview_only",
         lambda backtest_id, limit=50: [100000.0, 100200.0, 100350.0] if backtest_id == "demo-latest" else [],
     )
@@ -5947,10 +5963,10 @@ def test_backtests_cache_refreshes_when_sqlite_changes(viewer_client, monkeypatc
         def stat():
             return _FakeStat(mtime_state["value"])
 
-    monkeypatch.setattr(viewer_app_module, "list_backtest_metadata_rows", _list_rows)
-    monkeypatch.setattr(viewer_app_module, "BACKTEST_DB_PATH", _FakeDbPath())
+    monkeypatch.setattr(viewer.http_helpers, "list_backtest_metadata_rows", _list_rows)
+    monkeypatch.setattr(viewer.http_helpers, "BACKTEST_DB_PATH", _FakeDbPath())
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "load_backtest_equity_preview_map",
         lambda backtest_ids, limit=50: {"cache-mtime-demo": [100000.0, 100050.0]},
     )
@@ -6048,7 +6064,7 @@ def test_backtest_delete_database_failure_restores_json_and_reports_failed(
     def fail_delete(_backtest_id: str) -> bool:
         raise RuntimeError("database unavailable")
 
-    monkeypatch.setattr(viewer_app_module, "delete_backtest", fail_delete)
+    monkeypatch.setattr(viewer.http_helpers, "delete_backtest", fail_delete)
     response = viewer_client.post(
         "/api/backtests/delete-bulk", json={"ids": ["delete-failure"]}
     )
@@ -6084,7 +6100,7 @@ def test_backtest_delete_cleanup_failure_is_recoverable_and_truthful(
             raise OSError("artifact cleanup failed")
         original_unlink(path, missing_ok=missing_ok)
 
-    monkeypatch.setattr(viewer_app_module, "delete_backtest", delete_from_db)
+    monkeypatch.setattr(viewer.http_helpers, "delete_backtest", delete_from_db)
     monkeypatch.setattr(Path, "unlink", fail_staged_unlink)
     response = viewer_client.post(
         "/api/backtests/delete-bulk", json={"ids": ["delete-pending"]}
@@ -6123,7 +6139,7 @@ def test_portfolio_delete_database_failure_restores_json_and_reports_failed(
     def fail_delete(_portfolio_id: str) -> bool:
         raise RuntimeError("database unavailable")
 
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", fail_delete)
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", fail_delete)
     response = viewer_client.post(
         "/api/portfolios/delete-bulk", json={"ids": ["delete-failure"]}
     )
@@ -6353,14 +6369,14 @@ def test_portfolio_trade_pnl_survives_payload_normalization(viewer_client, monke
         ],
         equity_curve=[],
     )
-    monkeypatch.setattr(viewer_app_module, "_load_result", lambda _backtest_id: result)
+    monkeypatch.setattr(viewer.http_helpers, "_load_result", lambda _backtest_id: result)
     monkeypatch.setattr(
-        viewer_app_module.legacy_viewer,
+        viewer.core,
         "_trade_to_viewer",
         lambda _trade: dict(backtest_trade),
     )
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_ensure_equity_curve",
         lambda _result, *, initial_capital: [
             EquityPoint(time="2024-01-02T00:00:00+00:00", equity=initial_capital * 1.01)
@@ -6368,7 +6384,7 @@ def test_portfolio_trade_pnl_survives_payload_normalization(viewer_client, monke
     )
 
     components, component_returns, trades = (
-        viewer_app_module._build_portfolio_components_from_backtests(
+        viewer.routers.portfolios._build_portfolio_components_from_backtests(
             [
                 {
                     "component_id": "component-weight",
@@ -6384,7 +6400,7 @@ def test_portfolio_trade_pnl_survives_payload_normalization(viewer_client, monke
             account_capital=100000.0,
         )
     )
-    normalized = viewer_app_module._normalize_portfolio_payload(
+    normalized = viewer.http_helpers._normalize_portfolio_payload(
         {
             "id": "portfolio-weight",
             "account_capital": 100000.0,
@@ -6425,7 +6441,7 @@ def test_portfolio_contributions_fallback_to_backtest_metrics(viewer_client, mon
     import viewer.main as viewer_app_module
     import viewer.state as viewer_state_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
     with viewer_state_module._PORTFOLIO_META_CACHE_LOCK:
         viewer_state_module._PORTFOLIO_META_CACHE.clear()
         viewer_state_module._PORTFOLIO_META_CACHE_WARMED = False
@@ -6460,12 +6476,12 @@ def test_portfolio_contributions_fallback_to_backtest_metrics(viewer_client, mon
     )
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_load_result",
         lambda backtest_id: (SimpleNamespace(stats={}, trades=[]) if backtest_id == "fallback-backtest" else None),
     )
     monkeypatch.setattr(
-        viewer_app_module.legacy_viewer,
+        viewer.core,
         "_canonical_stats_from_result",
         lambda _result: {
             "total_return": 0.18,
@@ -6498,7 +6514,6 @@ def test_portfolio_contributions_keep_unmeasured_metrics_null(
     import viewer.main as viewer_app_module
     import viewer.state as viewer_state_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
     with viewer_state_module._PORTFOLIO_META_CACHE_LOCK:
         viewer_state_module._PORTFOLIO_META_CACHE.clear()
         viewer_state_module._PORTFOLIO_META_CACHE_WARMED = False
@@ -6531,14 +6546,14 @@ def test_portfolio_contributions_keep_unmeasured_metrics_null(
     )
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_load_result",
         lambda backtest_id: (
             SimpleNamespace(stats={}, trades=[]) if backtest_id == "unknown-backtest" else None
         ),
     )
     monkeypatch.setattr(
-        viewer_app_module.legacy_viewer,
+        viewer.core,
         "_canonical_stats_from_result",
         lambda _result: {
             "total_return": 0.1,
@@ -6551,6 +6566,7 @@ def test_portfolio_contributions_keep_unmeasured_metrics_null(
             "cagr": 0.2,
         },
     )
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
 
     response = viewer_client.get(
         "/api/portfolios/portfolio-contrib-unknown/contributions?group_by=strategy"
@@ -6572,7 +6588,6 @@ def test_portfolio_contributions_without_backtest_publish_null_metrics(
     import viewer.main as viewer_app_module
     import viewer.state as viewer_state_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
     with viewer_state_module._PORTFOLIO_META_CACHE_LOCK:
         viewer_state_module._PORTFOLIO_META_CACHE.clear()
         viewer_state_module._PORTFOLIO_META_CACHE_WARMED = False
@@ -6602,6 +6617,7 @@ def test_portfolio_contributions_without_backtest_publish_null_metrics(
         ),
         encoding="utf-8",
     )
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
 
     response = viewer_client.get(
         "/api/portfolios/portfolio-contrib-unlinked/contributions?group_by=strategy"
@@ -6621,7 +6637,7 @@ def test_contribution_payload_publishes_every_foldable_metric():
     """
     import viewer.main as viewer_app_module
 
-    bucket = viewer_app_module._new_contribution_bucket(
+    bucket = viewer.http_helpers._new_contribution_bucket(
         normalized_group="strategy",
         key="strategy",
         component_id="component-1",
@@ -6629,14 +6645,14 @@ def test_contribution_payload_publishes_every_foldable_metric():
         symbol="",
         timeframe="",
     )
-    payload = viewer_app_module._portfolio_contribution_payload(
+    payload = viewer.http_helpers._portfolio_contribution_payload(
         bucket,
         group="strategy",
         total_return=1.0,
         total_drawdown=1.0,
         total_pnl=1.0,
     )
-    for metric in viewer_app_module._FOLDABLE_CONTRIBUTION_METRICS:
+    for metric in viewer.http_helpers._FOLDABLE_CONTRIBUTION_METRICS:
         assert metric in payload, metric
         # An empty bucket measured nothing: every folded metric is null.
         assert payload[metric] is None, metric
@@ -6658,7 +6674,7 @@ def test_portfolios_list_sorts_unmeasured_metrics_last_in_both_directions(
         }
 
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.routers.portfolios,
         "_snapshot_portfolio_meta_cache",
         lambda: [
             _row("pf-unknown", None),
@@ -6687,8 +6703,8 @@ def test_portfolios_list_sorts_unmeasured_metrics_last_in_both_directions(
 def test_remove_empty_portfolios_endpoint_removes_only_empty(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
 
     portfolios_dir = tmp_path / "portfolios"
     portfolios_dir.mkdir(parents=True, exist_ok=True)
@@ -6755,8 +6771,8 @@ def test_remove_empty_portfolios_endpoint_removes_only_empty(viewer_client, monk
 def test_remove_empty_portfolios_dry_run_deletes_nothing(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
 
     portfolios_dir = tmp_path / "portfolios"
     portfolios_dir.mkdir(parents=True, exist_ok=True)
@@ -6785,8 +6801,8 @@ def test_remove_empty_portfolios_dry_run_deletes_nothing(viewer_client, monkeypa
 def test_remove_empty_portfolios_confirm_without_ids_returns_400(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
 
     response = viewer_client.post(
         "/api/portfolios/remove-empty",
@@ -6799,8 +6815,8 @@ def test_remove_empty_portfolios_confirm_without_ids_returns_400(viewer_client, 
 def test_remove_empty_portfolios_id_no_longer_empty_skipped(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
 
     portfolios_dir = tmp_path / "portfolios"
     portfolios_dir.mkdir(parents=True, exist_ok=True)
@@ -6867,8 +6883,8 @@ def test_remove_empty_portfolios_id_no_longer_empty_skipped(viewer_client, monke
 def test_remove_empty_portfolios_retry_safe(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
 
     portfolios_dir = tmp_path / "portfolios"
     portfolios_dir.mkdir(parents=True, exist_ok=True)
@@ -6917,11 +6933,11 @@ def test_remove_empty_portfolios_retry_safe(viewer_client, monkeypatch, tmp_path
 def test_remove_empty_backtests_dry_run_and_confirm(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
     # Monkeypatch the backtest metadata cache to return test data
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_snapshot_backtest_meta_cache",
         lambda: [
             {
@@ -6951,13 +6967,13 @@ def test_remove_empty_backtests_dry_run_and_confirm(viewer_client, monkeypatch, 
         if backtest_id == "backtest-with-trades":
             return "no_longer_empty"
         return "not_found"
-    monkeypatch.setattr(viewer_app_module, "_empty_backtest_skip_reason", fake_skip_reason)
+    monkeypatch.setattr(viewer.routers.backtests, "_empty_backtest_skip_reason", fake_skip_reason)
     # Monkeypatch the delete function
     deleted_files = set()
     def fake_delete(backtest_id):
         deleted_files.add(backtest_id)
         return {"id": backtest_id, "status": "deleted", "database": "deleted", "artifact": "deleted"}
-    monkeypatch.setattr(viewer_app_module, "_delete_backtest_with_artifacts", fake_delete)
+    monkeypatch.setattr(viewer.routers.backtests, "_delete_backtest_with_artifacts", fake_delete)
 
     # Phase 1: dry run
     response = viewer_client.post("/api/backtests/remove-empty")
@@ -6991,11 +7007,11 @@ def _seed_zero_trade_backtest(monkeypatch, tmp_path, *, backtest_id="backtest-em
     """
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
-    monkeypatch.setattr(viewer_app_module, "delete_backtest", lambda _backtest_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "delete_backtest", lambda _backtest_id: False)
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_snapshot_backtest_meta_cache",
         lambda: [
             {
@@ -7030,10 +7046,10 @@ def _patch_backtest_metadata_row(monkeypatch, row):
         def unreadable_row(_backtest_id):
             raise row
 
-        monkeypatch.setattr(viewer_app_module, "load_backtest_metadata_row", unreadable_row)
+        monkeypatch.setattr(viewer.http_helpers, "load_backtest_metadata_row", unreadable_row)
         return
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "load_backtest_metadata_row",
         lambda _backtest_id: row,
     )
@@ -7112,8 +7128,8 @@ def test_remove_empty_backtests_recheck_failure_skips(viewer_client, monkeypatch
 def test_remove_empty_portfolios_recheck_failure_skips(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
 
     portfolios_dir = tmp_path / "portfolios"
     portfolios_dir.mkdir(parents=True, exist_ok=True)
@@ -7138,7 +7154,7 @@ def test_remove_empty_portfolios_recheck_failure_skips(viewer_client, monkeypatc
 
     # Arm the failure only now: the first snapshot read after this is the confirm
     # re-check (it runs before any deletion), so that is the read that fails.
-    real_snapshot = viewer_app_module._snapshot_portfolio_payloads
+    real_snapshot = viewer.http_helpers._snapshot_portfolio_payloads
     snapshot_calls: list[int] = []
 
     def flaky_snapshot():
@@ -7147,7 +7163,7 @@ def test_remove_empty_portfolios_recheck_failure_skips(viewer_client, monkeypatc
             raise RuntimeError("portfolio store is unavailable")
         return real_snapshot()
 
-    monkeypatch.setattr(viewer_app_module, "_snapshot_portfolio_payloads", flaky_snapshot)
+    monkeypatch.setattr(viewer.http_helpers, "_snapshot_portfolio_payloads", flaky_snapshot)
 
     response = viewer_client.post(
         "/api/portfolios/remove-empty",
@@ -7187,8 +7203,8 @@ def test_remove_empty_backtests_recheck_still_empty_deletes(viewer_client, monke
 def test_deduplicate_portfolios_dry_run_and_confirm(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
 
     portfolios_dir = tmp_path / "portfolios"
     portfolios_dir.mkdir(parents=True, exist_ok=True)
@@ -7296,8 +7312,8 @@ def test_deduplicate_portfolios_dry_run_and_confirm(viewer_client, monkeypatch, 
 def test_deduplicate_portfolios_confirm_without_ids_returns_400(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
 
     response = viewer_client.post(
         "/api/portfolios/deduplicate",
@@ -7310,8 +7326,8 @@ def test_deduplicate_portfolios_confirm_without_ids_returns_400(viewer_client, m
 def test_deduplicate_portfolios_id_now_kept_skipped(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
 
     portfolios_dir = tmp_path / "portfolios"
     portfolios_dir.mkdir(parents=True, exist_ok=True)
@@ -7393,8 +7409,8 @@ def test_deduplicate_portfolios_id_now_kept_skipped(viewer_client, monkeypatch, 
 def test_deduplicate_portfolios_kept_id_skipped(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
 
     portfolios_dir = tmp_path / "portfolios"
     portfolios_dir.mkdir(parents=True, exist_ok=True)
@@ -7459,11 +7475,11 @@ def test_deduplicate_portfolios_kept_id_skipped(viewer_client, monkeypatch, tmp_
 def test_deduplicate_backtests_dry_run_and_confirm(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
     # Monkeypatch the duplicate backtest members to return test data
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.routers.backtests,
         "_duplicate_backtest_members",
         lambda: [
             {
@@ -7497,7 +7513,7 @@ def test_deduplicate_backtests_dry_run_and_confirm(viewer_client, monkeypatch, t
     def fake_delete(backtest_id):
         deleted_files.add(backtest_id)
         return {"id": backtest_id, "status": "deleted", "database": "deleted", "artifact": "deleted"}
-    monkeypatch.setattr(viewer_app_module, "_delete_backtest_with_artifacts", fake_delete)
+    monkeypatch.setattr(viewer.routers.backtests, "_delete_backtest_with_artifacts", fake_delete)
 
     # Phase 1: dry run
     response = viewer_client.post("/api/backtests/deduplicate")
@@ -7524,10 +7540,10 @@ def test_deduplicate_backtests_dry_run_and_confirm(viewer_client, monkeypatch, t
 def test_deduplicate_backtests_kept_id_skipped(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.routers.backtests,
         "_duplicate_backtest_members",
         lambda: [
             {
@@ -7567,7 +7583,7 @@ def test_deduplicate_backtests_kept_id_skipped(viewer_client, monkeypatch, tmp_p
             "artifact": "deleted",
         }
 
-    monkeypatch.setattr(viewer_app_module, "_delete_backtest_with_artifacts", fake_delete)
+    monkeypatch.setattr(viewer.routers.backtests, "_delete_backtest_with_artifacts", fake_delete)
 
     # Confirm the kept newest entry itself: it must never be deleted
     response = viewer_client.post(
@@ -7586,9 +7602,9 @@ def test_deduplicate_backtests_kept_id_skipped(viewer_client, monkeypatch, tmp_p
 def test_deduplicate_backtests_keeps_newest_real_grouping(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
-    monkeypatch.setattr(viewer_app_module, "_snapshot_backtest_meta_cache", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "_snapshot_backtest_meta_cache", lambda: [])
     # Same fingerprint fields, different created_at: the real grouping must keep the newer one
     shared_fields = {
         "strategy_name": "Test",
@@ -7602,7 +7618,7 @@ def test_deduplicate_backtests_keeps_newest_real_grouping(viewer_client, monkeyp
         {"id": "backtest-older", "created_at": "2026-01-01T00:00:00Z", **shared_fields},
         {"id": "backtest-newer", "created_at": "2026-01-02T00:00:00Z", **shared_fields},
     ]
-    monkeypatch.setattr(viewer_app_module, "list_backtest_fingerprint_rows", lambda: rows)
+    monkeypatch.setattr(viewer.routers.backtests, "list_backtest_fingerprint_rows", lambda: rows)
 
     response = viewer_client.post("/api/backtests/deduplicate")
     assert response.status_code == 200
@@ -7615,10 +7631,10 @@ def test_remove_empty_portfolios_partial_failure_middle_leaves_earlier_deleted(
     viewer_client, monkeypatch, tmp_path
 ):
     import viewer.main as viewer_app_module
-    from viewer.main import _delete_portfolio_with_artifacts
+    from viewer.routers.portfolios import _delete_portfolio_with_artifacts
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
 
     portfolios_dir = tmp_path / "portfolios"
     portfolios_dir.mkdir(parents=True, exist_ok=True)
@@ -7649,7 +7665,7 @@ def test_remove_empty_portfolios_partial_failure_middle_leaves_earlier_deleted(
         if portfolio_id == "portfolio-empty1":
             raise RuntimeError("Simulated failure")
         return original_delete(portfolio_id)
-    monkeypatch.setattr(viewer_app_module, "_delete_portfolio_with_artifacts", failing_delete)
+    monkeypatch.setattr(viewer.routers.portfolios, "_delete_portfolio_with_artifacts", failing_delete)
 
     # Phase 2: confirm with all three ids
     response = viewer_client.post(
@@ -7674,10 +7690,10 @@ def test_deduplicate_portfolios_partial_failure_reports_per_item(
     viewer_client, monkeypatch, tmp_path
 ):
     import viewer.main as viewer_app_module
-    from viewer.main import _delete_portfolio_with_artifacts
+    from viewer.routers.portfolios import _delete_portfolio_with_artifacts
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
 
     portfolios_dir = tmp_path / "portfolios"
     portfolios_dir.mkdir(parents=True, exist_ok=True)
@@ -7730,7 +7746,7 @@ def test_deduplicate_portfolios_partial_failure_reports_per_item(
         if portfolio_id == candidate_ids[1]:
             raise RuntimeError("Simulated failure")
         return original_delete(portfolio_id)
-    monkeypatch.setattr(viewer_app_module, "_delete_portfolio_with_artifacts", failing_delete)
+    monkeypatch.setattr(viewer.routers.portfolios, "_delete_portfolio_with_artifacts", failing_delete)
 
     # Phase 2: confirm with all three candidate ids
     response = viewer_client.post(
@@ -7761,10 +7777,10 @@ def test_deduplicate_backtests_partial_failure_reports_per_item(
 ):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.routers.backtests,
         "_duplicate_backtest_members",
         lambda: [
             {
@@ -7811,7 +7827,7 @@ def test_deduplicate_backtests_partial_failure_reports_per_item(
             raise RuntimeError("Simulated failure")
         deleted_files.add(backtest_id)
         return {"id": backtest_id, "status": "deleted", "database": "deleted", "artifact": "deleted"}
-    monkeypatch.setattr(viewer_app_module, "_delete_backtest_with_artifacts", fake_delete)
+    monkeypatch.setattr(viewer.routers.backtests, "_delete_backtest_with_artifacts", fake_delete)
 
     # Phase 1: dry run
     response = viewer_client.post("/api/backtests/deduplicate")
@@ -7846,7 +7862,7 @@ def test_deduplicate_backtests_partial_failure_reports_per_item(
 def test_portfolio_trades_normalize_qty_and_side_fields(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
 
     portfolios_dir = tmp_path / "portfolios"
     portfolios_dir.mkdir(parents=True, exist_ok=True)
@@ -7905,7 +7921,7 @@ def test_portfolio_trades_normalize_qty_and_side_fields(viewer_client, monkeypat
 def test_portfolio_trades_enrich_missing_fields_from_backtest(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
 
     backtests_dir = tmp_path / "backtests"
     backtests_dir.mkdir(parents=True, exist_ok=True)
@@ -8008,8 +8024,8 @@ def test_agent_convert_endpoint_starts_background_agent(viewer_client, monkeypat
         captured["launch_task_id"] = task_id
         captured["launch_payload"] = payload
 
-    monkeypatch.setattr(viewer_app_module, "_queue_agent_task", fake_queue)
-    monkeypatch.setattr(viewer_app_module, "_launch_agent_task", fake_launch)
+    monkeypatch.setattr(viewer.routers.data, "_queue_agent_task", fake_queue)
+    monkeypatch.setattr(viewer.routers.data, "_launch_agent_task", fake_launch)
 
     resp = viewer_client.post(
         "/api/agent/convert",
@@ -8026,8 +8042,8 @@ def test_agent_convert_endpoint_starts_background_agent(viewer_client, monkeypat
         "code": "//@version=5\nstrategy('x')",
         "strategy_name": "Signal Forge",
         "engine": None,
-        "provider": viewer_app_module.DEFAULT_LLM_PROVIDER_NAME,
-        "model": viewer_app_module.DEFAULT_MODEL_NAME,
+        "provider": viewer.routers.data.DEFAULT_LLM_PROVIDER_NAME,
+        "model": viewer.routers.data.DEFAULT_MODEL_NAME,
         "symbols": None,
         "timeframe": None,
         "start": None,
@@ -8173,7 +8189,7 @@ def generate_signals(df, params):
         encoding="utf-8",
     )
     strategy_dir.joinpath("README.md").write_text("# Demo Strategy\n\nThis is markdown.\n", encoding="utf-8")
-    monkeypatch.setattr(viewer_app_module, "STRATEGIES_DIR", strategies_root)
+    monkeypatch.setattr(viewer.http_helpers, "STRATEGIES_DIR", strategies_root)
 
     detail_resp = viewer_client.get("/api/strategies/demo")
 
@@ -8270,12 +8286,12 @@ def test_log_endpoints_cap_response_lines(viewer_client, monkeypatch, path):
         for index in range(2001)
     ]
     monkeypatch.setattr(
-        viewer_app_module.legacy_viewer,
+        viewer.core,
         "_collect_log_entries",
         lambda _paths, **_kwargs: entries,
     )
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.routers.services,
         "get_service",
         lambda _service_id: SimpleNamespace(
             id="service-log-test",
@@ -8285,7 +8301,7 @@ def test_log_endpoints_cap_response_lines(viewer_client, monkeypatch, path):
         ),
     )
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.routers.services,
         "_entry_matches_service_log",
         lambda *_args, **_kwargs: True,
     )
@@ -8406,7 +8422,7 @@ def test_service_logs_endpoint_filters_before_line_budget(viewer_client, monkeyp
         "\n".join(service_lines + noise_lines) + "\n", encoding="utf-8"
     )
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.routers.services,
         "get_service",
         lambda _service_id: SimpleNamespace(
             id="service-log-bulk",
@@ -8416,7 +8432,7 @@ def test_service_logs_endpoint_filters_before_line_budget(viewer_client, monkeyp
         ),
     )
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.routers.services,
         "_entry_matches_service_log",
         lambda *_args, **_kwargs: True,
     )
@@ -8462,32 +8478,32 @@ def test_download_and_verify_checks_normalized_timeframe(monkeypatch):
     def _fake_verify(**kwargs):
         checked.append(str(kwargs["timeframe"]))
 
-    monkeypatch.setattr(viewer_app_module, "_build_ohlcv_availability_index", lambda: {})
+    monkeypatch.setattr(viewer.http_helpers, "_build_ohlcv_availability_index", lambda: {})
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_data_check_result",
         lambda **kwargs: {"available": True},
     )
     monkeypatch.setattr(
-        viewer_app_module, "_verify_missing_download_coverage", _fake_verify
+        viewer.http_helpers, "_verify_missing_download_coverage", _fake_verify
     )
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_auto_download_source_plan",
         lambda **kwargs: [],
     )
     monkeypatch.setattr(
-        viewer_app_module, "_download_missing_ohlcv_data", lambda **kwargs: None
+        viewer.http_helpers, "_download_missing_ohlcv_data", lambda **kwargs: None
     )
     monkeypatch.setattr(
-        viewer_app_module.cache_manager,
+        viewer.http_helpers.cache_manager,
         "invalidate_cache",
         lambda *args, **kwargs: None,
     )
-    monkeypatch.setattr(viewer_app_module, "_invalidate_data_views_cache", lambda: None)
-    monkeypatch.setattr(viewer_app_module, "_refresh_catalog", lambda: None)
+    monkeypatch.setattr(viewer.http_helpers, "_invalidate_data_views_cache", lambda: None)
+    monkeypatch.setattr(viewer.http_helpers, "_refresh_catalog", lambda: None)
 
-    viewer_app_module._download_and_verify_missing_data(
+    viewer.http_helpers._download_and_verify_missing_data(
         [{"symbol": "SP500", "source": "dukascopy", "missing_range": None}],
         normalized_timeframe="1m",
         start="2024-01-01",
@@ -8506,10 +8522,10 @@ def test_verify_missing_download_coverage_uses_given_timeframe(monkeypatch):
         checked.append(timeframe)
         return {"available": True}
 
-    monkeypatch.setattr(viewer_app_module, "_build_ohlcv_availability_index", lambda: {})
-    monkeypatch.setattr(viewer_app_module, "_data_check_result", _fake_data_check)
+    monkeypatch.setattr(viewer.http_helpers, "_build_ohlcv_availability_index", lambda: {})
+    monkeypatch.setattr(viewer.http_helpers, "_data_check_result", _fake_data_check)
 
-    viewer_app_module._verify_missing_download_coverage(
+    viewer.http_helpers._verify_missing_download_coverage(
         symbol="SP500",
         timeframe="1m",
         start="2024-01-01",
@@ -8525,10 +8541,10 @@ def test_availability_index_resolves_legacy_symbol_spellings(monkeypatch):
     import viewer.main as viewer_app_module
 
     monkeypatch.setattr(
-        viewer_app_module, "_cached_catalog_ohlcv_entries", lambda: []
+        viewer.http_helpers, "_cached_catalog_ohlcv_entries", lambda: []
     )
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_aggregate_symbol_timeframe_entries",
         lambda entries: [
             {
@@ -8546,10 +8562,10 @@ def test_availability_index_resolves_legacy_symbol_spellings(monkeypatch):
         ],
     )
 
-    index = viewer_app_module._build_ohlcv_availability_index()
+    index = viewer.http_helpers._build_ohlcv_availability_index()
     assert index[("NAS100", "1h")]["start"] == "2021-01-01"
     for spelling in ("US100", "NAS100"):
-        result = viewer_app_module._data_check_result(
+        result = viewer.http_helpers._data_check_result(
             symbol=spelling, timeframe="1h", availability_index=index
         )
         assert result["available"] is True
@@ -8561,10 +8577,10 @@ def test_availability_index_prefers_widest_alias_coverage(monkeypatch):
     import viewer.main as viewer_app_module
 
     monkeypatch.setattr(
-        viewer_app_module, "_cached_catalog_ohlcv_entries", lambda: []
+        viewer.http_helpers, "_cached_catalog_ohlcv_entries", lambda: []
     )
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_aggregate_symbol_timeframe_entries",
         lambda entries: [
             {
@@ -8582,7 +8598,7 @@ def test_availability_index_prefers_widest_alias_coverage(monkeypatch):
         ],
     )
 
-    index = viewer_app_module._build_ohlcv_availability_index()
+    index = viewer.http_helpers._build_ohlcv_availability_index()
     entry = index[("NAS100", "1h")]
     assert entry["symbol"] == "USTEC"
     assert entry["start"] == "2020-01-01"
@@ -8594,10 +8610,10 @@ def test_availability_index_canonical_wins_span_ties(monkeypatch):
     import viewer.main as viewer_app_module
 
     monkeypatch.setattr(
-        viewer_app_module, "_cached_catalog_ohlcv_entries", lambda: []
+        viewer.http_helpers, "_cached_catalog_ohlcv_entries", lambda: []
     )
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_aggregate_symbol_timeframe_entries",
         lambda entries: [
             {
@@ -8615,7 +8631,7 @@ def test_availability_index_canonical_wins_span_ties(monkeypatch):
         ],
     )
 
-    index = viewer_app_module._build_ohlcv_availability_index()
+    index = viewer.http_helpers._build_ohlcv_availability_index()
     assert index[("NAS100", "1h")]["symbol"] == "NAS100"
 
 
@@ -8631,20 +8647,20 @@ def test_verify_missing_download_coverage_resolves_alias_symbols(monkeypatch):
         }
     }
     monkeypatch.setattr(
-        viewer_app_module, "_build_ohlcv_availability_index", lambda: index
+        viewer.http_helpers, "_build_ohlcv_availability_index", lambda: index
     )
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_data_check_result",
         lambda **kwargs: {"available": False},
     )
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "_allow_small_backtest_boundary_gap",
         lambda **kwargs: (True, "within tolerance"),
     )
 
-    viewer_app_module._verify_missing_download_coverage(
+    viewer.http_helpers._verify_missing_download_coverage(
         symbol="US100",
         timeframe="1h",
         start="2019-12-30",
@@ -8664,10 +8680,10 @@ def test_ensure_backtest_data_availability_canonicalizes_dukascopy_aliases(monke
         return []
 
     monkeypatch.setattr(
-        viewer_app_module, "_collect_missing_backtest_data", _fake_collect
+        viewer.http_helpers, "_collect_missing_backtest_data", _fake_collect
     )
 
-    result = viewer_app_module._ensure_backtest_data_availability(
+    result = viewer.http_helpers._ensure_backtest_data_availability(
         symbols=["US100", "NAS100", "AAPL"],
         timeframe="1h",
     )
@@ -8693,6 +8709,7 @@ def test_resume_dispatches_backtest_recovery_to_bound_helper(monkeypatch):
         "list_background_task_records",
         lambda **_kwargs: [record],
     )
+    monkeypatch.setattr(viewer_app_module._vh, "list_background_task_records", viewer_app_module.list_background_task_records)
     monkeypatch.setattr(
         viewer_app_module,
         "_resume_interrupted_backtest_task",
@@ -8735,11 +8752,13 @@ def test_backtest_recovery_builds_request_from_typed_spec(monkeypatch):
         "_run_backtest_sync",
         lambda runner, request: started.append((runner, request)) or {"task_id": "task-new"},
     )
+    monkeypatch.setattr(viewer_app_module._vh, "_run_backtest_sync", viewer_app_module._run_backtest_sync)
     monkeypatch.setattr(
         viewer_app_module,
         "upsert_background_task_record",
         lambda **kwargs: persisted.append(kwargs),
     )
+    monkeypatch.setattr(viewer_app_module._vh, "upsert_background_task_record", viewer_app_module.upsert_background_task_record)
 
     viewer_app_module._resume_interrupted_backtest_task(
         record,
@@ -8758,7 +8777,7 @@ def test_backtest_recovery_builds_request_from_typed_spec(monkeypatch):
 def test_internal_error_detail_is_generic_and_redacted():
     import viewer.main as viewer_app_module
 
-    detail = viewer_app_module._internal_error_detail(
+    detail = viewer.http_helpers._internal_error_detail(
         RuntimeError("Authorization: Bearer api-secret"),
         "test operation",
     )
@@ -8788,6 +8807,7 @@ def test_data_recovery_rejects_persisted_command_without_typed_spec(monkeypatch)
         "_start_data_task",
         lambda *args, **kwargs: started.append((args, kwargs)),
     )
+    monkeypatch.setattr(viewer_app_module._vh, "_start_data_task", viewer_app_module._start_data_task)
 
     viewer_app_module._resume_interrupted_data_task(record, "task-recovery", record["config_json"])
 
@@ -8823,11 +8843,13 @@ def test_typed_only_unsupported_recovery_is_manual_and_not_executable(monkeypatc
         "upsert_background_task_record",
         lambda **kwargs: updates.append(kwargs),
     )
+    monkeypatch.setattr(viewer_app_module._vh, "upsert_background_task_record", viewer_app_module.upsert_background_task_record)
     monkeypatch.setattr(
         viewer_app_module,
         "_start_data_task",
         lambda *args, **kwargs: started.append((args, kwargs)),
     )
+    monkeypatch.setattr(viewer_app_module._vh, "_start_data_task", viewer_app_module._start_data_task)
 
     viewer_app_module._resume_interrupted_data_task(
         record, "task-typed-only", record["config_json"]
@@ -8867,7 +8889,7 @@ def test_manual_recovery_typed_only_unsupported_is_not_executable(
     started: list[tuple] = []
     updates: list[dict] = []
     monkeypatch.setattr(
-        viewer_app_module, "get_background_task_record", lambda _task_id: record
+        viewer.http_helpers, "get_background_task_record", lambda _task_id: record
     )
     monkeypatch.setattr(
         viewer_app_module,
@@ -8879,6 +8901,7 @@ def test_manual_recovery_typed_only_unsupported_is_not_executable(
         "upsert_background_task_record",
         lambda **kwargs: updates.append(kwargs),
     )
+    monkeypatch.setattr(viewer_app_module._vh, "upsert_background_task_record", viewer_app_module.upsert_background_task_record)
 
     response = viewer_client.post(f"/api/data/tasks/{task_id}/restart")
 
@@ -8915,6 +8938,7 @@ def test_typed_data_recovery_rebuilds_request_and_ignores_command(monkeypatch):
         "_start_generic_download",
         lambda task_id, request, **kwargs: started.append((task_id, request, kwargs)),
     )
+    monkeypatch.setattr(viewer_app_module._vh, "_start_generic_download", viewer_app_module._start_generic_download)
 
     viewer_app_module._resume_interrupted_data_task(record, "task-recovery", record["config_json"])
 
@@ -9225,7 +9249,7 @@ def test_singleflight_requester_invalidates_reservation_from_old_boot(monkeypatc
 def test_singleflight_reservation_is_invalidated_after_restart():
     import viewer.main as viewer_app_module
 
-    task = viewer_app_module._build_task_from_record(
+    task = viewer.http_helpers._build_task_from_record(
         {
             "id": "task-stale-reservation",
             "type": "data",
@@ -9244,7 +9268,7 @@ def test_singleflight_reservation_is_invalidated_after_restart():
     assert "owner_token" not in task
     assert "invalidated by server restart" in task["error"]
 
-    terminal = viewer_app_module._build_task_from_record(
+    terminal = viewer.http_helpers._build_task_from_record(
         {
             "id": "task-terminal-reservation",
             "type": "data",
@@ -9264,7 +9288,7 @@ def test_singleflight_reservation_is_invalidated_after_restart():
 def test_singleflight_runtime_state_is_in_persisted_task_config():
     import viewer.main as viewer_app_module
 
-    config = viewer_app_module._task_config_payload(
+    config = viewer.http_helpers._task_config_payload(
         {
             "id": "task-persisted-reservation",
             "kind": "data",
@@ -9305,7 +9329,7 @@ def test_task_status_evidence_mapping_is_exhaustive_and_fail_closed():
 def test_unknown_persisted_task_status_requires_manual_review():
     import viewer.main as viewer_app_module
 
-    task = viewer_app_module._build_task_from_record(
+    task = viewer.http_helpers._build_task_from_record(
         {
             "id": "task-unknown",
             "type": "data",
@@ -9328,6 +9352,7 @@ def test_task_snapshot_does_not_persist_executable_command_fields(monkeypatch):
         "upsert_background_task_record",
         lambda **kwargs: persisted.append(kwargs),
     )
+    monkeypatch.setattr(viewer_app_module._vh, "upsert_background_task_record", viewer_app_module.upsert_background_task_record)
     viewer_app_module._persist_task_snapshot(
         "task-command",
         {
@@ -9383,7 +9408,7 @@ def test_recovery_spec_round_trip_uses_typed_data_fields():
         symbol_list=["AAPL"],
         timeframe_list=["1d", "5m"],
     )
-    spec = viewer_app_module._download_task_spec(request)
+    spec = viewer.http_helpers._download_task_spec(request)
     parsed = viewer_app_module._parse_recovery_spec({"task_spec": spec}, "data")
     assert parsed is not None
     recovered = viewer_app_module._download_request_from_recovery_spec(parsed)
@@ -9458,12 +9483,15 @@ def test_failed_backtest_recovery_persists_final_manual_record(monkeypatch):
         raise RuntimeError("worker failed")
 
     monkeypatch.setattr(viewer_app_module, "_run_backtest_sync", fail_recovery)
+    monkeypatch.setattr(viewer_app_module._vh, "_run_backtest_sync", viewer_app_module._run_backtest_sync)
     monkeypatch.setattr(viewer_app_module, "_persist_task_snapshot", lambda *_args: None)
+    monkeypatch.setattr(viewer_app_module._vh, "_persist_task_snapshot", viewer_app_module._persist_task_snapshot)
     monkeypatch.setattr(
         viewer_app_module,
         "upsert_background_task_record",
         lambda **kwargs: persisted.append(kwargs),
     )
+    monkeypatch.setattr(viewer_app_module._vh, "upsert_background_task_record", viewer_app_module.upsert_background_task_record)
     viewer_app_module.DATA_TASKS.pop(record["id"], None)
 
     viewer_app_module._resume_interrupted_backtest_task(
@@ -9484,7 +9512,7 @@ def test_live_websocket_payload_redacts_nested_secrets_and_unknown_objects():
         def __str__(self):
             return "gateway api_key=gateway-key-secret status=ok"
 
-    safe = viewer_app_module._redact_ws_message(
+    safe = viewer.http_helpers._redact_ws_message(
         {
             "type": "snapshot",
             "data": {
@@ -9526,7 +9554,7 @@ def generate_signals(df, params):
         + "\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(viewer_app_module, "STRATEGIES_DIR", strategies_root)
+    monkeypatch.setattr(viewer.http_helpers, "STRATEGIES_DIR", strategies_root)
 
     resp = viewer_client.get("/api/strategies/demo/demo.py")
 
@@ -9622,8 +9650,8 @@ def test_deduplicate_portfolios_confirm_rechecks_each_id_before_delete(
     """
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
 
     portfolios_dir = tmp_path / "portfolios"
     portfolios_dir.mkdir(parents=True, exist_ok=True)
@@ -9637,7 +9665,7 @@ def test_deduplicate_portfolios_confirm_rechecks_each_id_before_delete(
     assert dry_run_payload["kept_ids"] == ["portfolio-a"]
     assert dry_run_payload["candidate_ids"] == ["portfolio-b", "portfolio-c"]
 
-    real_delete = viewer_app_module._delete_portfolio_with_artifacts
+    real_delete = viewer.routers.portfolios._delete_portfolio_with_artifacts
     deleted: list[str] = []
 
     def delete_and_remove_kept_on_first_call(portfolio_id):
@@ -9649,7 +9677,7 @@ def test_deduplicate_portfolios_confirm_rechecks_each_id_before_delete(
         return result
 
     monkeypatch.setattr(
-        viewer_app_module, "_delete_portfolio_with_artifacts", delete_and_remove_kept_on_first_call
+        viewer.routers.portfolios, "_delete_portfolio_with_artifacts", delete_and_remove_kept_on_first_call
     )
 
     response = viewer_client.post(
@@ -9676,12 +9704,12 @@ def test_deduplicate_backtests_confirm_rechecks_each_id_before_delete(
     """
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "delete_portfolio_record", lambda _portfolio_id: False)
+    monkeypatch.setattr(viewer.http_helpers, "list_portfolio_records", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "delete_portfolio_record", lambda _portfolio_id: False)
 
     alive = {"a", "b", "c"}
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.routers.backtests,
         "_duplicate_backtest_members",
         _duplicate_group_fake(alive, _GROUP_CREATED),
     )
@@ -9700,7 +9728,7 @@ def test_deduplicate_backtests_confirm_rechecks_each_id_before_delete(
             "artifact": "deleted",
         }
 
-    monkeypatch.setattr(viewer_app_module, "_delete_backtest_with_artifacts", fake_delete)
+    monkeypatch.setattr(viewer.routers.backtests, "_delete_backtest_with_artifacts", fake_delete)
 
     response = viewer_client.post(
         "/api/backtests/deduplicate",
@@ -9735,7 +9763,7 @@ def test_deduplicate_backtests_recheck_error_skips_item_and_reports_rest(
             raise RuntimeError("database is unavailable")
         return read_group()
 
-    monkeypatch.setattr(viewer_app_module, "_duplicate_backtest_members", members_or_fail)
+    monkeypatch.setattr(viewer.routers.backtests, "_duplicate_backtest_members", members_or_fail)
     deleted: list[str] = []
 
     def fake_delete(backtest_id):
@@ -9750,7 +9778,7 @@ def test_deduplicate_backtests_recheck_error_skips_item_and_reports_rest(
             "artifact": "deleted",
         }
 
-    monkeypatch.setattr(viewer_app_module, "_delete_backtest_with_artifacts", fake_delete)
+    monkeypatch.setattr(viewer.routers.backtests, "_delete_backtest_with_artifacts", fake_delete)
 
     response = viewer_client.post(
         "/api/backtests/deduplicate",
@@ -9780,7 +9808,7 @@ def test_deduplicate_portfolios_recheck_error_skips_item_and_reports_rest(
             raise RuntimeError("portfolio store is unavailable")
         return read_group()
 
-    monkeypatch.setattr(viewer_app_module, "_duplicate_portfolio_members", members_or_fail)
+    monkeypatch.setattr(viewer.routers.portfolios, "_duplicate_portfolio_members", members_or_fail)
     deleted: list[str] = []
 
     def fake_delete(portfolio_id):
@@ -9795,7 +9823,7 @@ def test_deduplicate_portfolios_recheck_error_skips_item_and_reports_rest(
             "artifact": "deleted",
         }
 
-    monkeypatch.setattr(viewer_app_module, "_delete_portfolio_with_artifacts", fake_delete)
+    monkeypatch.setattr(viewer.routers.portfolios, "_delete_portfolio_with_artifacts", fake_delete)
 
     response = viewer_client.post(
         "/api/portfolios/deduplicate",
@@ -9814,11 +9842,11 @@ def _stub_signal_replay_pipeline(viewer_app_module, monkeypatch, adapter_init_kw
     """Shared stubs for run-signals tests: capture adapter kwargs, return a
     minimal completed BacktestResult from the fake adapter."""
     monkeypatch.setattr(
-        viewer_app_module, "_ensure_backtest_data_availability", lambda **_kwargs: []
+        viewer.http_helpers, "_ensure_backtest_data_availability", lambda **_kwargs: []
     )
-    monkeypatch.setattr(viewer_app_module, "_upsert_backtest_meta_cache", lambda _backtest_id: None)
+    monkeypatch.setattr(viewer.http_helpers, "_upsert_backtest_meta_cache", lambda _backtest_id: None)
     monkeypatch.setattr(
-        viewer_app_module.legacy_viewer,
+        viewer.core,
         "_load_ohlcv_df",
         lambda symbol, timeframe: _tiny_replay_ohlcv_df(),
     )
@@ -9830,7 +9858,7 @@ def _stub_signal_replay_pipeline(viewer_app_module, monkeypatch, adapter_init_kw
         def run(self, **kwargs):
             return _completed_signal_replay_result("signal-replay-leverage", "manual")
 
-    monkeypatch.setattr(viewer_app_module, "SignalReplayAdapter", _FakeSignalReplayAdapter)
+    monkeypatch.setattr(viewer.routers.backtests, "SignalReplayAdapter", _FakeSignalReplayAdapter)
 
 
 def _leverage_replay_payload(**overrides):
@@ -9928,11 +9956,11 @@ def test_backtest_run_accepts_position_pct_above_one(viewer_client, monkeypatch,
     (strategies_dir / "demo_strategy.py").write_text(
         "class DemoStrategy:\n    pass\n", encoding="utf-8"
     )
-    monkeypatch.setattr(viewer_app_module, "STRATEGIES_DIR", strategies_dir)
-    monkeypatch.setattr(viewer_app_module.legacy_viewer, "STRATEGIES_DIR", strategies_dir)
-    monkeypatch.setattr(viewer_app_module, "_dolthub_pull", lambda: None)
+    monkeypatch.setattr(viewer.http_helpers, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer.core, "STRATEGIES_DIR", viewer.http_helpers.STRATEGIES_DIR)
+    monkeypatch.setattr(viewer.http_helpers, "_dolthub_pull", lambda: None)
     monkeypatch.setattr(
-        viewer_app_module, "_ensure_backtest_data_availability", lambda **kwargs: []
+        viewer.http_helpers, "_ensure_backtest_data_availability", lambda **kwargs: []
     )
 
     captured_cmd: list[str] = []
@@ -9942,7 +9970,7 @@ def test_backtest_run_accepts_position_pct_above_one(viewer_client, monkeypatch,
         captured_cmd.extend(cmd)
         return _ImmediateExitProc([saved_line, "PROGRESS:100.00:Completed\n"])
 
-    monkeypatch.setattr(viewer_app_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(viewer.http_helpers.subprocess, "Popen", fake_popen)
 
     response = viewer_client.post(
         "/api/backtests/run",
@@ -10003,7 +10031,7 @@ def test_data_download_clamps_end_to_last_complete_day(viewer_client, monkeypatc
         captured["cmd"] = cmd
         return {"task_id": task_id, "status": "starting"}
 
-    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
+    monkeypatch.setattr(viewer.http_helpers, "_LEGACY_START_DATA_TASK", fake_start)
 
     last_complete = dukascopy_pipeline.last_complete_utc_day()
     today = last_complete + timedelta(days=1)
@@ -10037,7 +10065,7 @@ def test_collect_dukascopy_genesis_resolves_alias_symbols():
         "NAS100": {"h1": "2015-01-01", "d1": "2015-01-01"},
         "EURUSD": {"h1": "2003-05-04"},
     }
-    coverage = viewer_app_module._collect_dukascopy_genesis(
+    coverage = viewer.routers.data._collect_dukascopy_genesis(
         genesis_index, symbols=["US100", "EURUSD"], timeframes=["h1"]
     )
 
@@ -10057,11 +10085,11 @@ def test_run_backtest_canonicalizes_alias_symbols(viewer_client, monkeypatch, tm
     (strategies_dir / "demo_strategy.py").write_text(
         "class DemoStrategy:\n    pass\n", encoding="utf-8"
     )
-    monkeypatch.setattr(viewer_app_module, "STRATEGIES_DIR", strategies_dir)
-    monkeypatch.setattr(viewer_app_module.legacy_viewer, "STRATEGIES_DIR", strategies_dir)
-    monkeypatch.setattr(viewer_app_module, "_dolthub_pull", lambda: None)
+    monkeypatch.setattr(viewer.http_helpers, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer.core, "STRATEGIES_DIR", viewer.http_helpers.STRATEGIES_DIR)
+    monkeypatch.setattr(viewer.http_helpers, "_dolthub_pull", lambda: None)
     monkeypatch.setattr(
-        viewer_app_module, "_ensure_backtest_data_availability", lambda **kwargs: []
+        viewer.http_helpers, "_ensure_backtest_data_availability", lambda **kwargs: []
     )
 
     captured_cmd: list[str] = []
@@ -10071,7 +10099,7 @@ def test_run_backtest_canonicalizes_alias_symbols(viewer_client, monkeypatch, tm
         captured_cmd.extend(cmd)
         return _ImmediateExitProc([saved_line, "PROGRESS:100.00:Completed\n"])
 
-    monkeypatch.setattr(viewer_app_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(viewer.http_helpers.subprocess, "Popen", fake_popen)
 
     response = viewer_client.post(
         "/api/backtests/run",
@@ -10229,13 +10257,13 @@ def test_preferred_asset_class_demotes_generic_equity_labels() -> None:
     sorts after "equity", so this also pins the demotion itself."""
     import viewer.main as viewer_app_module
 
-    assert viewer_app_module._preferred_asset_class(["equity", "etf"]) == "etf"  # noqa: SLF001
-    assert viewer_app_module._preferred_asset_class(["equity", "bond"]) == "bond"  # noqa: SLF001
-    assert viewer_app_module._preferred_asset_class(["equity", "futures"]) == "futures"  # noqa: SLF001
+    assert viewer.http_helpers._preferred_asset_class(["equity", "etf"]) == "etf"  # noqa: SLF001
+    assert viewer.http_helpers._preferred_asset_class(["equity", "bond"]) == "bond"  # noqa: SLF001
+    assert viewer.http_helpers._preferred_asset_class(["equity", "futures"]) == "futures"  # noqa: SLF001
     assert (
-        viewer_app_module._preferred_asset_class(["equity", "stock"]) == "equity"  # noqa: SLF001
+        viewer.http_helpers._preferred_asset_class(["equity", "stock"]) == "equity"  # noqa: SLF001
     )
-    assert viewer_app_module._preferred_asset_class([]) == ""  # noqa: SLF001
+    assert viewer.http_helpers._preferred_asset_class([]) == ""  # noqa: SLF001
 
 
 def test_data_merge_sentinel_never_surfaces_in_details_or_classes(
@@ -10311,7 +10339,7 @@ def test_merge_sentinel_in_asset_classes_never_becomes_the_class() -> None:
     would win the non-generic fallback)."""
     import viewer.main as viewer_app_module
 
-    payload = viewer_app_module._aggregate_ohlcv_entry_payload(  # noqa: SLF001
+    payload = viewer.http_helpers._aggregate_ohlcv_entry_payload(  # noqa: SLF001
         {
             "symbol": "SPY",
             "timeframe": "1d",

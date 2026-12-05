@@ -24,6 +24,11 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
+import viewer.core
+import viewer.http_helpers
+import viewer.routers.backtests
+import viewer.routers.optimizations
+import viewer.routers.portfolios
 
 
 def _make_parquet(path: Path) -> None:
@@ -72,17 +77,35 @@ def _write_store_ohlcv(
 @pytest.fixture
 def security_client(monkeypatch, tmp_path) -> TestClient:
     """Viewer client with DATA_DIR pointed at an isolated tmp tree."""
+    import viewer.http_helpers
     import viewer.main as viewer_app_module
+    import viewer.routers.backtests
+    import viewer.routers.optimizations
     import viewer.state as state_module
     from viewer import core as legacy_module
 
-    for module in (viewer_app_module, legacy_module):
-        monkeypatch.setattr(module, "DATA_DIR", tmp_path)
-        monkeypatch.setattr(module, "BACKTESTS_DIR", tmp_path / "backtests")
-        monkeypatch.setattr(module, "LOGS_DIR", tmp_path / "logs")
-        monkeypatch.setattr(module, "TASK_LOGS_DIR", tmp_path / "logs" / "tasks")
-        monkeypatch.setattr(module, "OPTIMIZATIONS_DIR", tmp_path / "optimizations")
-        monkeypatch.setattr(module, "PORTFOLIOS_DIR", tmp_path / "portfolios")
+    # Dir constants are bound per-module after the S07 router split: shared
+    # ones live in ``viewer.http_helpers`` (read via ``_vh.<name>``), router-
+    # local aliases live on their router module, and the legacy copies stay on
+    # ``viewer.core``. Patch every binding site so whichever namespace the
+    # exercised code reads sees the tmp tree.
+    for module in (
+        viewer_app_module,
+        viewer.http_helpers,
+        viewer.routers.backtests,
+        viewer.routers.optimizations,
+        legacy_module,
+    ):
+        for name, value in (
+            ("DATA_DIR", tmp_path),
+            ("BACKTESTS_DIR", tmp_path / "backtests"),
+            ("LOG_DIR", tmp_path / "logs"),
+            ("LOGS_DIR", tmp_path / "logs"),
+            ("TASK_LOGS_DIR", tmp_path / "logs" / "tasks"),
+            ("OPTIMIZATIONS_DIR", tmp_path / "optimizations"),
+            ("PORTFOLIOS_DIR", tmp_path / "portfolios"),
+        ):
+            monkeypatch.setattr(module, name, value, raising=False)
 
     viewer_app_module.DATA_TASKS.clear()
     state_module._COALESCED_CLEANUP_PENDING.clear()
@@ -133,8 +156,8 @@ def test_backtest_run_rejects_strategy_path_outside_strategies_dir(
             launched.append(cmd)
         raise AssertionError("subprocess must not be started for escaped paths")
 
-    monkeypatch.setattr(viewer_app_module.subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(viewer_app_module, "_dolthub_pull", lambda: None)
+    monkeypatch.setattr(viewer.http_helpers.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(viewer.http_helpers, "_dolthub_pull", lambda: None)
 
     outside = tmp_path / "outside" / "evil.py"
     outside.parent.mkdir(parents=True, exist_ok=True)
@@ -169,12 +192,12 @@ def test_backtest_run_resolves_registry_identifier(
         meta={"name": "Demo"},
     )
     monkeypatch.setattr(
-        viewer_app_module.legacy_viewer, "_strategy_entries", lambda: [entry]
+        viewer.core, "_strategy_entries", lambda: [entry]
     )
-    monkeypatch.setattr(viewer_app_module, "_dolthub_pull", lambda: None)
     monkeypatch.setattr(
-        viewer_app_module, "_ensure_backtest_data_availability", lambda **kwargs: []
+        viewer.http_helpers, "_ensure_backtest_data_availability", lambda **kwargs: []
     )
+    monkeypatch.setattr(viewer.http_helpers, "_dolthub_pull", lambda: None)
 
     class _FakeProc:
         def __init__(self, lines):
@@ -193,7 +216,7 @@ def test_backtest_run_resolves_registry_identifier(
     def fake_popen(cmd, *args, **kwargs):
         return _FakeProc(["PROGRESS:100.00:Completed - 0 trades found\n"])
 
-    monkeypatch.setattr(viewer_app_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(viewer.http_helpers.subprocess, "Popen", fake_popen)
 
     response = security_client.post(
         "/api/backtests/run",
@@ -249,9 +272,9 @@ def test_delete_symbol_data_removes_contained_parquet(
 
     target = tmp_path / "ohlcv" / "dukascopy" / "forex" / "EURUSD" / "1h.parquet"
     _make_parquet(target)
-    monkeypatch.setattr(viewer_app_module, "_refresh_catalog", lambda: None)
-    monkeypatch.setattr(viewer_app_module.cache_manager, "invalidate_cache", lambda *a, **k: None)
-    monkeypatch.setattr(viewer_app_module, "_invalidate_data_views_cache", lambda: None)
+    monkeypatch.setattr(viewer.http_helpers, "_refresh_catalog", lambda: None)
+    monkeypatch.setattr(viewer.http_helpers.cache_manager, "invalidate_cache", lambda *a, **k: None)
+    monkeypatch.setattr(viewer.http_helpers, "_invalidate_data_views_cache", lambda: None)
 
     response = security_client.delete(f"/api/data/symbol?path={target}")
 
@@ -273,11 +296,11 @@ def test_delete_symbol_data_manifest_write_precedes_unlink(
     from shared import ohlcv_store
 
     target = _write_store_ohlcv(tmp_path, "dukascopy", "EURUSD", "1h")
-    monkeypatch.setattr(viewer_app_module, "_refresh_catalog", lambda: None)
+    monkeypatch.setattr(viewer.http_helpers, "_refresh_catalog", lambda: None)
     monkeypatch.setattr(
-        viewer_app_module.cache_manager, "invalidate_cache", lambda *a, **k: None
+        viewer.http_helpers.cache_manager, "invalidate_cache", lambda *a, **k: None
     )
-    monkeypatch.setattr(viewer_app_module, "_invalidate_data_views_cache", lambda: None)
+    monkeypatch.setattr(viewer.http_helpers, "_invalidate_data_views_cache", lambda: None)
 
     def _boom(*args, **kwargs):
         raise OSError("manifest write failed")
@@ -306,11 +329,11 @@ def test_delete_symbol_data_restores_manifest_when_unlink_fails(
     from shared import ohlcv_store
 
     target = _write_store_ohlcv(tmp_path, "dukascopy", "EURUSD", "1h")
-    monkeypatch.setattr(viewer_app_module, "_refresh_catalog", lambda: None)
+    monkeypatch.setattr(viewer.http_helpers, "_refresh_catalog", lambda: None)
     monkeypatch.setattr(
-        viewer_app_module.cache_manager, "invalidate_cache", lambda *a, **k: None
+        viewer.http_helpers.cache_manager, "invalidate_cache", lambda *a, **k: None
     )
-    monkeypatch.setattr(viewer_app_module, "_invalidate_data_views_cache", lambda: None)
+    monkeypatch.setattr(viewer.http_helpers, "_invalidate_data_views_cache", lambda: None)
 
     def _boom_unlink(self, *args, **kwargs):
         raise OSError("unlink failed")
@@ -340,7 +363,7 @@ def test_asset_class_categories_cover_canonical_spellings():
     canonical = (
         venue_calendar.US_EQUITY_ASSET_CLASSES | venue_calendar.INDEX_ASSET_CLASSES
     )
-    missing = canonical - set(viewer_app_module._ASSET_CLASS_CATEGORIES)
+    missing = canonical - set(viewer.http_helpers._ASSET_CLASS_CATEGORIES)
     assert not missing, f"asset-class spellings without a viewer category: {missing}"
 
 
@@ -428,8 +451,8 @@ def test_optimization_get_handler_rejects_traversal_id(security_client, tmp_path
         json.dumps({"id": "secret", "secret_marker": "LEAKED"}), encoding="utf-8"
     )
 
-    with pytest.raises(viewer_app_module.HTTPException) as exc_info:
-        asyncio.run(viewer_app_module.get_optimization("../secret"))
+    with pytest.raises(viewer.http_helpers.HTTPException) as exc_info:
+        asyncio.run(viewer.routers.optimizations.get_optimization("../secret"))
     assert exc_info.value.status_code == 404
     assert secret.exists()
 
@@ -465,8 +488,8 @@ def test_portfolio_get_handler_rejects_traversal_id(security_client, tmp_path):
         json.dumps({"id": "secret", "name": "LEAKED"}), encoding="utf-8"
     )
 
-    with pytest.raises(viewer_app_module.HTTPException) as exc_info:
-        asyncio.run(viewer_app_module.get_portfolio("../secret"))
+    with pytest.raises(viewer.http_helpers.HTTPException) as exc_info:
+        asyncio.run(viewer.routers.portfolios.get_portfolio("../secret"))
     assert exc_info.value.status_code == 404
     assert secret.exists()
 
@@ -512,10 +535,10 @@ def test_portfolio_payload_loader_rejects_path_traversal_id(security_client, tmp
         json.dumps({"id": "secret", "name": "LEAKED"}), encoding="utf-8"
     )
 
-    with pytest.raises(viewer_app_module.HTTPException) as exc_info:
+    with pytest.raises(viewer.http_helpers.HTTPException) as exc_info:
         viewer_app_module._load_portfolio_payload("../secret")
     assert exc_info.value.status_code == 404
-    with pytest.raises(viewer_app_module.HTTPException):
+    with pytest.raises(viewer.http_helpers.HTTPException):
         viewer_app_module._load_portfolio_payload("..\\secret")
 
 
@@ -550,11 +573,11 @@ def test_portfolio_rename_handler_rejects_traversal_id(security_client, tmp_path
     original = json.dumps({"id": "secret", "name": "original"})
     secret.write_text(original, encoding="utf-8")
 
-    with pytest.raises(viewer_app_module.HTTPException) as exc_info:
+    with pytest.raises(viewer.http_helpers.HTTPException) as exc_info:
         asyncio.run(
-            viewer_app_module.rename_portfolio(
+            viewer.routers.portfolios.rename_portfolio(
                 "../secret",
-                viewer_app_module.NameUpdateRequest(name="pwned"),
+                viewer.http_helpers.NameUpdateRequest(name="pwned"),
             )
         )
     assert exc_info.value.status_code == 404
@@ -573,11 +596,11 @@ def test_portfolio_rename_missing_id_returns_404_and_creates_no_file(
     portfolios_dir.mkdir(parents=True, exist_ok=True)
     missing_id = f"missing-{uuid.uuid4().hex}"
 
-    with pytest.raises(viewer_app_module.HTTPException) as exc_info:
+    with pytest.raises(viewer.http_helpers.HTTPException) as exc_info:
         asyncio.run(
-            viewer_app_module.rename_portfolio(
+            viewer.routers.portfolios.rename_portfolio(
                 missing_id,
-                viewer_app_module.NameUpdateRequest(name="new-name"),
+                viewer.http_helpers.NameUpdateRequest(name="new-name"),
             )
         )
     assert exc_info.value.status_code == 404
@@ -603,13 +626,13 @@ def test_portfolio_rename_updates_enumerated_portfolio_file(
     )
     saved: list[object] = []
     monkeypatch.setattr(
-        viewer_app_module, "save_portfolio_record", saved.append
+        viewer.routers.portfolios, "save_portfolio_record", saved.append
     )
 
     result = asyncio.run(
-        viewer_app_module.rename_portfolio(
+        viewer.routers.portfolios.rename_portfolio(
             portfolio_id,
-            viewer_app_module.NameUpdateRequest(name="new-name"),
+            viewer.http_helpers.NameUpdateRequest(name="new-name"),
         )
     )
 
@@ -643,17 +666,17 @@ def test_portfolio_rename_db_only_portfolio_skips_file_write(
         "trades": [],
     }
     monkeypatch.setattr(
-        viewer_app_module, "load_portfolio_record", lambda _id: record_payload
+        viewer.routers.portfolios, "load_portfolio_record", lambda _id: record_payload
     )
     saved: list[object] = []
     monkeypatch.setattr(
-        viewer_app_module, "save_portfolio_record", saved.append
+        viewer.routers.portfolios, "save_portfolio_record", saved.append
     )
 
     result = asyncio.run(
-        viewer_app_module.rename_portfolio(
+        viewer.routers.portfolios.rename_portfolio(
             portfolio_id,
-            viewer_app_module.NameUpdateRequest(name="renamed"),
+            viewer.http_helpers.NameUpdateRequest(name="renamed"),
         )
     )
 
@@ -693,14 +716,14 @@ def test_portfolio_rename_failed_dump_leaves_original_file_intact(
     monkeypatch.setattr(viewer_app_module.json, "dump", failing_dump)
     saved: list[object] = []
     monkeypatch.setattr(
-        viewer_app_module, "save_portfolio_record", saved.append
+        viewer.routers.portfolios, "save_portfolio_record", saved.append
     )
 
-    with pytest.raises(viewer_app_module.HTTPException) as exc_info:
+    with pytest.raises(viewer.http_helpers.HTTPException) as exc_info:
         asyncio.run(
-            viewer_app_module.rename_portfolio(
+            viewer.routers.portfolios.rename_portfolio(
                 portfolio_id,
-                viewer_app_module.NameUpdateRequest(name="new-name"),
+                viewer.http_helpers.NameUpdateRequest(name="new-name"),
             )
         )
 
@@ -749,19 +772,19 @@ def test_portfolio_rename_skips_symlinked_json_entry(
         "trades": [],
     }
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.routers.portfolios,
         "load_portfolio_record",
         lambda _id: record_payload if _id == "linked" else None,
     )
     saved: list[object] = []
     monkeypatch.setattr(
-        viewer_app_module, "save_portfolio_record", saved.append
+        viewer.routers.portfolios, "save_portfolio_record", saved.append
     )
 
     result = asyncio.run(
-        viewer_app_module.rename_portfolio(
+        viewer.routers.portfolios.rename_portfolio(
             "linked",
-            viewer_app_module.NameUpdateRequest(name="renamed"),
+            viewer.http_helpers.NameUpdateRequest(name="renamed"),
         )
     )
 
@@ -794,18 +817,18 @@ def test_portfolio_rename_unsafe_id_with_db_record_returns_404(
         "trades": [],
     }
     monkeypatch.setattr(
-        viewer_app_module, "load_portfolio_record", lambda _id: record_payload
+        viewer.routers.portfolios, "load_portfolio_record", lambda _id: record_payload
     )
     saved: list[object] = []
     monkeypatch.setattr(
-        viewer_app_module, "save_portfolio_record", saved.append
+        viewer.routers.portfolios, "save_portfolio_record", saved.append
     )
 
-    with pytest.raises(viewer_app_module.HTTPException) as exc_info:
+    with pytest.raises(viewer.http_helpers.HTTPException) as exc_info:
         asyncio.run(
-            viewer_app_module.rename_portfolio(
+            viewer.routers.portfolios.rename_portfolio(
                 "../evil",
-                viewer_app_module.NameUpdateRequest(name="pwned"),
+                viewer.http_helpers.NameUpdateRequest(name="pwned"),
             )
         )
 
@@ -881,11 +904,11 @@ def test_signal_replay_accepts_csv_inside_data_dir(
             captured["run_kwargs"] = kwargs
             return result
 
-    monkeypatch.setattr(viewer_app_module, "SignalReplayAdapter", _FakeAdapter)
-    monkeypatch.setattr(viewer_app_module, "save_result_to_sqlite", lambda _r: None)
-    monkeypatch.setattr(viewer_app_module, "_upsert_backtest_meta_cache", lambda _i: None)
+    monkeypatch.setattr(viewer.routers.backtests, "SignalReplayAdapter", _FakeAdapter)
+    monkeypatch.setattr(viewer.http_helpers, "save_result_to_sqlite", lambda _r: None)
+    monkeypatch.setattr(viewer.http_helpers, "_upsert_backtest_meta_cache", lambda _i: None)
     monkeypatch.setattr(
-        viewer_app_module,
+        viewer.http_helpers,
         "legacy_viewer",
         SimpleNamespace(
             _load_ohlcv_df=lambda symbol, timeframe: pd.DataFrame(
@@ -955,7 +978,9 @@ def test_resample_accepts_source_path_inside_data_dir(
         return {"task_id": task_id, "status": "starting"}
 
     monkeypatch.setattr(legacy_module, "_start_data_task", fake_start)
-    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
+    monkeypatch.setattr(viewer_app_module._vh, "_start_data_task", legacy_module._start_data_task)
+    monkeypatch.setattr(viewer_app_module, "_start_data_task", viewer_app_module._vh._start_data_task)
+    monkeypatch.setattr(viewer.http_helpers, "_LEGACY_START_DATA_TASK", fake_start)
 
     response = security_client.post(
         "/api/data/resample",
@@ -983,8 +1008,8 @@ def test_safe_asset_id_rejects_traversal_and_separators():
     import viewer.main as viewer_app_module
 
     for raw in ("..", ".", "", "  ", "a/b", "a\\b", "../secret", "id/../x", "a\nb"):
-        assert viewer_app_module._safe_asset_id(raw) == "", f"{raw!r} must be rejected"
-    assert viewer_app_module._safe_asset_id(" valid-id_1.2 ") == "valid-id_1.2"
+        assert viewer.http_helpers._safe_asset_id(raw) == "", f"{raw!r} must be rejected"
+    assert viewer.http_helpers._safe_asset_id(" valid-id_1.2 ") == "valid-id_1.2"
 
 
 def test_contained_asset_path_never_leaves_base_dir(security_client, tmp_path):
@@ -995,15 +1020,15 @@ def test_contained_asset_path_never_leaves_base_dir(security_client, tmp_path):
     secret = backtests_dir.parent / "secret.trades.json"
     secret.write_text("{}", encoding="utf-8")
 
-    contained = viewer_app_module._contained_asset_path(
-        backtests_dir, "abc123", viewer_app_module.BACKTEST_TRADES_SUFFIX
+    contained = viewer.http_helpers._contained_asset_path(
+        backtests_dir, "abc123", viewer.http_helpers.BACKTEST_TRADES_SUFFIX
     )
     assert contained == (backtests_dir / "abc123.trades.json").resolve()
     assert contained.parent == backtests_dir.resolve()
 
     for raw in ("../secret", "..%2Fsecret", "a/b", "", None, "sub/dir/id"):
         assert (
-            viewer_app_module._contained_asset_path(backtests_dir, raw, ".json") is None
+            viewer.http_helpers._contained_asset_path(backtests_dir, raw, ".json") is None
         ), f"{raw!r} must not resolve to an unlink path"
     assert secret.exists()
 
@@ -1013,7 +1038,8 @@ def test_contained_client_data_file_rejects_escape_via_dotdot(
 ):
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(viewer_app_module, "DATA_DIR", viewer.http_helpers.DATA_DIR)
     data_root = tmp_path / "signals"
     data_root.mkdir(parents=True, exist_ok=True)
     outside = Path(tempfile.mkdtemp()) / "outside.csv"
@@ -1067,11 +1093,13 @@ def test_strategy_path_resolves_only_regular_files_inside_strategies_dir(
     joining an absolute path), and directories must not resolve even when
     they exist, because the value is handed to a subprocess as a code file.
     """
+    import viewer.http_helpers as _vt_http_helpers
     from viewer import core as legacy_module
 
     strategies_dir = tmp_path / "strategies"
     strategies_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(legacy_module, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(_vt_http_helpers, "STRATEGIES_DIR", legacy_module.STRATEGIES_DIR)
 
     (strategies_dir / "demo.py").write_text("STRATEGY_META = {'name': 'D'}\n")
     nested = strategies_dir / "nested"
@@ -1099,7 +1127,8 @@ def test_contained_client_data_file_accepts_signals_dir_and_widened_trees(
     """
     import viewer.main as viewer_app_module
 
-    monkeypatch.setattr(viewer_app_module, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(viewer_app_module, "DATA_DIR", viewer.http_helpers.DATA_DIR)
     signals_csv = tmp_path / "signals" / "signals_demo.csv"
     signals_csv.parent.mkdir(parents=True, exist_ok=True)
     signals_csv.write_text("Symbol;Action\nAAPL;buy\n", encoding="utf-8")
@@ -1128,9 +1157,13 @@ def test_contained_client_data_file_accepts_signals_dir_and_widened_trees(
 
 
 def test_viewer_ohlcv_loader_rejects_wildcard_identity_and_match_budget(monkeypatch, tmp_path):
+    import viewer.http_helpers as _vt_http_helpers
+    import viewer.main as _vt_main
     from viewer import core
 
     monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(_vt_http_helpers, "DATA_DIR", core.DATA_DIR)
+    monkeypatch.setattr(_vt_main, "DATA_DIR", _vt_http_helpers.DATA_DIR)
     core._OHLCV_DF_CACHE.clear()
     _write_store_ohlcv(tmp_path, "dukascopy", "EURUSD", asset_class="forex")
 
@@ -1162,9 +1195,13 @@ def test_viewer_ohlcv_candidates_use_the_store_dataset_ranking(
     store's dataset ranking (asset-class plausibility, then source
     priority), not a private table — a huggingface copy outranks dukascopy
     for ``find_dataset``, so the chart must show huggingface too."""
+    import viewer.http_helpers as _vt_http_helpers
+    import viewer.main as _vt_main
     from viewer import core
 
     monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(_vt_http_helpers, "DATA_DIR", core.DATA_DIR)
+    monkeypatch.setattr(_vt_main, "DATA_DIR", _vt_http_helpers.DATA_DIR)
     core._OHLCV_DF_CACHE.clear()
     _write_store_ohlcv(tmp_path, "dukascopy", "EURUSD", asset_class="forex")
     _write_store_ohlcv(tmp_path, "huggingface", "EURUSD", asset_class="forex")
@@ -1180,9 +1217,13 @@ def test_viewer_ohlcv_candidates_use_the_store_dataset_ranking(
 
 
 def test_viewer_ohlcv_loader_enforces_byte_budget(monkeypatch, tmp_path):
+    import viewer.http_helpers as _vt_http_helpers
+    import viewer.main as _vt_main
     from viewer import core
 
     monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(_vt_http_helpers, "DATA_DIR", core.DATA_DIR)
+    monkeypatch.setattr(_vt_main, "DATA_DIR", _vt_http_helpers.DATA_DIR)
     monkeypatch.setattr(core, "_OHLCV_MAX_BYTES", 1)
     core._OHLCV_DF_CACHE.clear()
     _write_store_ohlcv(tmp_path, "dukascopy", "EURUSD", asset_class="forex")
@@ -1192,9 +1233,13 @@ def test_viewer_ohlcv_loader_enforces_byte_budget(monkeypatch, tmp_path):
 
 
 def test_viewer_ohlcv_loader_reads_only_canonical_columns(monkeypatch, tmp_path):
+    import viewer.http_helpers as _vt_http_helpers
+    import viewer.main as _vt_main
     from viewer import core
 
     monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(_vt_http_helpers, "DATA_DIR", core.DATA_DIR)
+    monkeypatch.setattr(_vt_main, "DATA_DIR", _vt_http_helpers.DATA_DIR)
     core._OHLCV_DF_CACHE.clear()
     _write_store_ohlcv(
         tmp_path,
@@ -1231,9 +1276,13 @@ def test_viewer_ohlcv_loader_reads_only_canonical_columns(monkeypatch, tmp_path)
 
 
 def test_viewer_ohlcv_loader_rejects_noncanonical_schema_before_read(monkeypatch, tmp_path):
+    import viewer.http_helpers as _vt_http_helpers
+    import viewer.main as _vt_main
     from viewer import core
 
     monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(_vt_http_helpers, "DATA_DIR", core.DATA_DIR)
+    monkeypatch.setattr(_vt_main, "DATA_DIR", _vt_http_helpers.DATA_DIR)
     core._OHLCV_DF_CACHE.clear()
     _write_store_ohlcv(
         tmp_path,
@@ -1262,9 +1311,13 @@ def test_viewer_ohlcv_loader_rejects_noncanonical_schema_before_read(monkeypatch
 
 
 def test_viewer_ohlcv_loader_maps_mixed_case_columns_to_canonical_names(monkeypatch, tmp_path):
+    import viewer.http_helpers as _vt_http_helpers
+    import viewer.main as _vt_main
     from viewer import core
 
     monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(_vt_http_helpers, "DATA_DIR", core.DATA_DIR)
+    monkeypatch.setattr(_vt_main, "DATA_DIR", _vt_http_helpers.DATA_DIR)
     core._OHLCV_DF_CACHE.clear()
     _write_store_ohlcv(
         tmp_path,
@@ -1305,9 +1358,13 @@ def test_viewer_ohlcv_loader_maps_mixed_case_columns_to_canonical_names(monkeypa
 def test_viewer_ohlcv_loader_rejects_mixed_case_schema_missing_canonical_column(
     monkeypatch, tmp_path
 ):
+    import viewer.http_helpers as _vt_http_helpers
+    import viewer.main as _vt_main
     from viewer import core
 
     monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(_vt_http_helpers, "DATA_DIR", core.DATA_DIR)
+    monkeypatch.setattr(_vt_main, "DATA_DIR", _vt_http_helpers.DATA_DIR)
     core._OHLCV_DF_CACHE.clear()
     _write_store_ohlcv(
         tmp_path,
@@ -1337,9 +1394,13 @@ def test_viewer_ohlcv_loader_rejects_mixed_case_schema_missing_canonical_column(
 def test_viewer_ohlcv_loader_defers_footer_reads_to_signature_cache_misses(
     monkeypatch, tmp_path
 ):
+    import viewer.http_helpers as _vt_http_helpers
+    import viewer.main as _vt_main
     from viewer import core
 
     monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(_vt_http_helpers, "DATA_DIR", core.DATA_DIR)
+    monkeypatch.setattr(_vt_main, "DATA_DIR", _vt_http_helpers.DATA_DIR)
     core._OHLCV_DF_CACHE.clear()
     _write_store_ohlcv(
         tmp_path,
@@ -1369,9 +1430,13 @@ def test_viewer_ohlcv_loader_defers_footer_reads_to_signature_cache_misses(
 
 
 def test_viewer_ohlcv_loader_rechecks_signature_when_source_changes(monkeypatch, tmp_path):
+    import viewer.http_helpers as _vt_http_helpers
+    import viewer.main as _vt_main
     from viewer import core
 
     monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(_vt_http_helpers, "DATA_DIR", core.DATA_DIR)
+    monkeypatch.setattr(_vt_main, "DATA_DIR", _vt_http_helpers.DATA_DIR)
     core._OHLCV_DF_CACHE.clear()
     path = _write_store_ohlcv(tmp_path, "dukascopy", "EURUSD", asset_class="forex")
 
@@ -1416,14 +1481,18 @@ def test_task_routes_reject_invalid_task_ids(viewer_client):
     from fastapi import HTTPException
 
     with pytest.raises(HTTPException) as exc_info:
-        viewer_app_module._validated_task_id("../escape")
+        viewer.http_helpers._validated_task_id("../escape")
     assert exc_info.value.status_code == 400
 
 
 def test_viewer_ohlcv_loader_rejects_row_budget_before_materialization(monkeypatch, tmp_path):
+    import viewer.http_helpers as _vt_http_helpers
+    import viewer.main as _vt_main
     from viewer import core
 
     monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(_vt_http_helpers, "DATA_DIR", core.DATA_DIR)
+    monkeypatch.setattr(_vt_main, "DATA_DIR", _vt_http_helpers.DATA_DIR)
     monkeypatch.setattr(core, "_OHLCV_MAX_ROWS", 3)
     core._OHLCV_DF_CACHE.clear()
     _write_store_ohlcv(tmp_path, "dukascopy", "EURUSD", asset_class="forex")
@@ -1443,8 +1512,8 @@ def test_failed_maintenance_rollback_retains_journal_and_requires_manual_cleanup
 
     artifact = tmp_path / "asset-1.json"
     artifact.write_text("payload", encoding="utf-8")
-    journal = viewer_app_module._maintenance_journal_path(artifact)
-    staged = viewer_app_module._maintenance_staged_path(artifact)
+    journal = viewer.http_helpers._maintenance_journal_path(artifact)
+    staged = viewer.http_helpers._maintenance_staged_path(artifact)
     real_replace = viewer_app_module.os.replace
 
     def fail_restore(source, destination):
@@ -1457,7 +1526,7 @@ def test_failed_maintenance_rollback_retains_journal_and_requires_manual_cleanup
     def fail_database_delete(_asset_id):
         raise OSError("database delete failed")
 
-    result = viewer_app_module._delete_asset_with_artifacts(
+    result = viewer.http_helpers._delete_asset_with_artifacts(
         "asset-1",
         kind="portfolio",
         artifact_path=artifact,
@@ -1471,7 +1540,7 @@ def test_failed_maintenance_rollback_retains_journal_and_requires_manual_cleanup
     assert staged.exists()
     assert not artifact.exists()
     assert json.loads(journal.read_text(encoding="utf-8"))["phase"] == "rollback_failed"
-    assert not viewer_app_module._recover_maintenance_delete_journal(
+    assert not viewer.http_helpers._recover_maintenance_delete_journal(
         journal,
         kind="portfolio",
         expected_path=artifact,
@@ -1501,11 +1570,13 @@ def _trades_result(backtest_id: str):
 
 
 def test_contained_backtest_result_path_refuses_escape(monkeypatch, tmp_path):
+    import viewer.http_helpers as _vt_http_helpers
     from viewer import core
 
     backtests_dir = tmp_path / "backtests"
     backtests_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(core, "BACKTESTS_DIR", backtests_dir)
+    monkeypatch.setattr(_vt_http_helpers, "BACKTESTS_DIR", core.BACKTESTS_DIR)
 
     expected = (backtests_dir / "abc-123_X.Y").resolve()
     assert (
@@ -1576,7 +1647,7 @@ def test_backtest_stats_endpoint_never_reads_outside_backtests_dir(
     backtests_dir.mkdir(parents=True, exist_ok=True)
     # Pin the stored-row lookup to miss so the JSON fallback — the path the
     # bare join used to take — is what the spy observes.
-    monkeypatch.setattr(viewer_app_module, "load_backtest_result", lambda _id: None)
+    monkeypatch.setattr(viewer.http_helpers, "load_backtest_result", lambda _id: None)
     load_calls = _spy_backtest_result_load(monkeypatch)
 
     # A perfectly valid artifact parked OUTSIDE the backtests tree: if the
@@ -1609,7 +1680,7 @@ def test_backtest_rename_refuses_an_id_that_escapes_backtests_dir(
     import viewer.main as viewer_app_module
 
     result = _trades_result("row-loaded")
-    monkeypatch.setattr(viewer_app_module, "_load_result", lambda _id: result)
+    monkeypatch.setattr(viewer.http_helpers, "_load_result", lambda _id: result)
 
     response = security_client.patch(
         "/api/backtests/..%2Fescape",
@@ -1621,8 +1692,8 @@ def test_backtest_rename_refuses_an_id_that_escapes_backtests_dir(
     # id itself: a stored row loaded by id is never written outside the tree.
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(
-            viewer_app_module.rename_backtest(
-                "../escape", viewer_app_module.NameUpdateRequest(name="x")
+            viewer.routers.backtests.rename_backtest(
+                "../escape", viewer.http_helpers.NameUpdateRequest(name="x")
             )
         )
     assert exc_info.value.status_code == 400
@@ -1657,11 +1728,13 @@ def test_core_load_result_never_reads_outside_backtests_dir(monkeypatch, tmp_pat
     space — so a regression to the bare join is caught by the spy, not just
     by the return value.
     """
+    import viewer.http_helpers as _vt_http_helpers
     from viewer import core
 
     backtests_dir = tmp_path / "backtests"
     backtests_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(core, "BACKTESTS_DIR", backtests_dir)
+    monkeypatch.setattr(_vt_http_helpers, "BACKTESTS_DIR", core.BACKTESTS_DIR)
     calls = _spy_backtest_result_load(monkeypatch)
 
     _trades_result("escape").save(tmp_path / "escape.trades.json")
@@ -1688,9 +1761,9 @@ def test_main_load_result_never_reads_outside_backtests_dir(monkeypatch, tmp_pat
 
     backtests_dir = tmp_path / "backtests"
     backtests_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(viewer_app_module, "BACKTESTS_DIR", backtests_dir)
-    monkeypatch.setattr(viewer_app_module, "load_backtest_result", lambda _id: None)
-    monkeypatch.setattr(viewer_app_module, "save_result_to_sqlite", lambda _r: None)
+    monkeypatch.setattr(viewer.http_helpers, "BACKTESTS_DIR", backtests_dir)
+    monkeypatch.setattr(viewer.http_helpers, "load_backtest_result", lambda _id: None)
+    monkeypatch.setattr(viewer.http_helpers, "save_result_to_sqlite", lambda _r: None)
     calls = _spy_backtest_result_load(monkeypatch)
 
     _trades_result("escape").save(tmp_path / "escape.trades.json")
@@ -1700,6 +1773,6 @@ def test_main_load_result_never_reads_outside_backtests_dir(monkeypatch, tmp_pat
     _trades_result("real").save(backtests_dir / "real.trades.json")
 
     for bad_id in ("../escape", "..", "a/b", absolute_id, "id name"):
-        assert viewer_app_module._load_result(bad_id) is None, bad_id
-    assert viewer_app_module._load_result("real") is not None
+        assert viewer.http_helpers._load_result(bad_id) is None, bad_id
+    assert viewer.http_helpers._load_result("real") is not None
     assert calls == [str((backtests_dir / "real.trades.json").resolve())]

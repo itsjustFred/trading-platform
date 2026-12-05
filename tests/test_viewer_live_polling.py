@@ -9,15 +9,16 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from uuid import uuid4
+import viewer.routers.ws
 
 
 def test_poll_rates_are_not_one_hertz():
     import viewer.main as viewer_main
 
-    assert viewer_main._LIVE_WS_ACCOUNTS_POLL_SECONDS >= 5.0
-    assert viewer_main._LIVE_WS_POSITIONS_POLL_SECONDS >= 3.0
-    assert viewer_main._LIVE_WS_SIGNALS_POLL_SECONDS >= 3.0
-    assert viewer_main._LIVE_WS_EXECUTIONS_POLL_SECONDS >= 3.0
+    assert viewer.routers.ws._LIVE_WS_ACCOUNTS_POLL_SECONDS >= 5.0
+    assert viewer.routers.ws._LIVE_WS_POSITIONS_POLL_SECONDS >= 3.0
+    assert viewer.routers.ws._LIVE_WS_SIGNALS_POLL_SECONDS >= 3.0
+    assert viewer.routers.ws._LIVE_WS_EXECUTIONS_POLL_SECONDS >= 3.0
 
 
 def test_batched_balance_lookup_serves_all_accounts_in_one_query(monkeypatch):
@@ -49,12 +50,13 @@ def test_batched_balance_lookup_serves_all_accounts_in_one_query(monkeypatch):
         queries.append(sorted(account_ids))
         return {"acc-1": record_a, "acc-2": record_b}
 
-    monkeypatch.setattr(viewer_main, "get_latest_live_balances", _batched)
+    monkeypatch.setattr(viewer.routers.ws, "get_latest_live_balances", _batched)
     monkeypatch.setattr(
         viewer_main, "_cached_live_accounts_payload", lambda *, force_refresh=False: accounts
     )
+    monkeypatch.setattr(viewer_main._vh, "_cached_live_accounts_payload", viewer_main._cached_live_accounts_payload)
 
-    payload = viewer_main._live_accounts_stream_payload()
+    payload = viewer.routers.ws._live_accounts_stream_payload()
 
     assert queries == [["acc-1", "acc-2"]], "one batched query, not one per account"
     by_id = {item["id"]: item for item in payload["accounts"]}

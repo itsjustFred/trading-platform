@@ -18,6 +18,9 @@ from pathlib import Path
 import pytest
 
 import viewer.main as viewer_app_module
+import viewer.http_helpers
+import viewer.routers.logs
+import viewer.routers.strategies
 
 
 @pytest.fixture
@@ -48,7 +51,7 @@ def test_static_middleware_does_not_serve_a_symlink_escape(
     symlink_or_skip(static_dir / "leak.js", secret)
     symlink_or_skip(static_dir / "leak.txt", secret)
     symlink_or_skip(static_dir / "leakpage", secret)
-    monkeypatch.setattr(viewer_app_module, "STATIC_DIR", static_dir)
+    monkeypatch.setattr(viewer.http_helpers, "STATIC_DIR", static_dir)
 
     served = viewer_client.get("/app.js")
     assert served.status_code == 200
@@ -75,16 +78,16 @@ def test_static_middleware_does_not_serve_a_symlink_escape(
 def test_log_endpoint_rejects_a_traversing_name(viewer_client, tmp_path, log_name):
     (tmp_path / "secret.log").write_text("SECRET-MARKER", encoding="utf-8")
 
-    with pytest.raises(viewer_app_module.HTTPException) as exc_info:
-        asyncio.run(viewer_app_module.get_log(log_name))
+    with pytest.raises(viewer.http_helpers.HTTPException) as exc_info:
+        asyncio.run(viewer.routers.logs.get_log(log_name))
 
     assert exc_info.value.status_code == 403
     assert exc_info.value.detail == "Access denied"
 
 
 def test_log_endpoint_rejects_a_nul_byte_with_400(viewer_client, tmp_path):
-    with pytest.raises(viewer_app_module.HTTPException) as exc_info:
-        asyncio.run(viewer_app_module.get_log("x\x00y.log"))
+    with pytest.raises(viewer.http_helpers.HTTPException) as exc_info:
+        asyncio.run(viewer.routers.logs.get_log("x\x00y.log"))
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == "Invalid log path"
@@ -103,9 +106,9 @@ def test_task_log_path_accepts_a_symlinked_task_logs_dir(
     real.mkdir()
     link = tmp_path / "task-logs"
     symlink_or_skip(link, real, target_is_directory=True)
-    monkeypatch.setattr(viewer_app_module, "TASK_LOGS_DIR", link)
+    monkeypatch.setattr(viewer.http_helpers, "TASK_LOGS_DIR", link)
 
-    assert viewer_app_module._validated_task_log_path("task-1234abcd") == (
+    assert viewer.http_helpers._validated_task_log_path("task-1234abcd") == (
         real / "task_task-1234abcd.log"
     ).resolve()
 
@@ -115,13 +118,13 @@ def test_task_log_path_rejects_a_symlinked_log_file(
 ):
     task_logs = tmp_path / "task-logs"
     task_logs.mkdir()
-    monkeypatch.setattr(viewer_app_module, "TASK_LOGS_DIR", task_logs)
+    monkeypatch.setattr(viewer.http_helpers, "TASK_LOGS_DIR", task_logs)
     secret = tmp_path / "secret.log"
     secret.write_text("SECRET-MARKER", encoding="utf-8")
     symlink_or_skip(task_logs / "task_task-1234abcd.log", secret)
 
-    with pytest.raises(viewer_app_module.HTTPException) as exc_info:
-        viewer_app_module._validated_task_log_path("task-1234abcd")
+    with pytest.raises(viewer.http_helpers.HTTPException) as exc_info:
+        viewer.http_helpers._validated_task_log_path("task-1234abcd")
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == "Invalid task log path"
@@ -139,10 +142,10 @@ def test_task_log_path_rejects_a_symlinked_log_file(
 def test_codegen_gate_strategy_path_rejects_escapes(monkeypatch, tmp_path, relative_file):
     strategies_dir = tmp_path / "strategies"
     strategies_dir.mkdir()
-    monkeypatch.setattr(viewer_app_module, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer.http_helpers, "STRATEGIES_DIR", strategies_dir)
 
-    with pytest.raises(viewer_app_module.HTTPException) as exc_info:
-        viewer_app_module._codegen_gate_strategy_path(relative_file)
+    with pytest.raises(viewer.http_helpers.HTTPException) as exc_info:
+        viewer.routers.strategies._codegen_gate_strategy_path(relative_file)
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == "Invalid strategy file path"
@@ -156,10 +159,10 @@ def test_codegen_gate_strategy_path_rejects_a_nul_byte_with_400(monkeypatch, tmp
     """
     strategies_dir = tmp_path / "strategies"
     strategies_dir.mkdir()
-    monkeypatch.setattr(viewer_app_module, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer.http_helpers, "STRATEGIES_DIR", strategies_dir)
 
-    with pytest.raises(viewer_app_module.HTTPException) as exc_info:
-        viewer_app_module._codegen_gate_strategy_path("a\x00b.py")
+    with pytest.raises(viewer.http_helpers.HTTPException) as exc_info:
+        viewer.routers.strategies._codegen_gate_strategy_path("a\x00b.py")
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == "Invalid strategy file path"
@@ -178,7 +181,7 @@ def test_contained_asset_path_accepts_a_symlinked_base(tmp_path, symlink_or_skip
     link = tmp_path / "linked-backtests"
     symlink_or_skip(link, real, target_is_directory=True)
 
-    assert viewer_app_module._contained_asset_path(link, "abc", ".json") == (
+    assert viewer.http_helpers._contained_asset_path(link, "abc", ".json") == (
         real / "abc.json"
     ).resolve()
 
@@ -192,7 +195,7 @@ def test_contained_asset_path_rejects_a_symlinked_file_below_the_base(
     secret.write_text("{}", encoding="utf-8")
     symlink_or_skip(base / "abc.json", secret)
 
-    assert viewer_app_module._contained_asset_path(base, "abc", ".json") is None
+    assert viewer.http_helpers._contained_asset_path(base, "abc", ".json") is None
 
 
 # ---------------------------------------------------------------------------
@@ -202,7 +205,8 @@ def test_contained_asset_path_rejects_a_symlinked_file_below_the_base(
 
 @pytest.mark.parametrize("raw", ["", "   ", "x\x00y.csv", str(Path(os.sep) / "etc" / "passwd")])
 def test_contained_client_data_file_rejects_unusable_paths(monkeypatch, tmp_path, raw):
-    monkeypatch.setattr(viewer_app_module, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(viewer_app_module, "DATA_DIR", viewer.http_helpers.DATA_DIR)
 
     assert (
         viewer_app_module._contained_client_data_file(raw, allowed_suffix=".csv") is None
@@ -223,7 +227,8 @@ def test_contained_client_data_file_resolves_a_relative_path_from_cwd(
     (data_dir / "ohlcv" / "x.parquet").write_text("", encoding="utf-8")
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    monkeypatch.setattr(viewer_app_module, "DATA_DIR", data_dir)
+    monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", data_dir)
+    monkeypatch.setattr(viewer_app_module, "DATA_DIR", viewer.http_helpers.DATA_DIR)
     monkeypatch.chdir(elsewhere)
 
     assert (
@@ -242,7 +247,7 @@ def test_contained_client_data_file_accepts_a_dotdot_that_resolves_inside(
     (data_dir / "ohlcv").mkdir(parents=True)
     target = data_dir / "ohlcv" / "x.parquet"
     target.write_text("", encoding="utf-8")
-    monkeypatch.setattr(viewer_app_module, "DATA_DIR", data_dir)
+    monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", data_dir)
     with_dotdot = str(data_dir / "ohlcv" / ".." / "ohlcv" / "x.parquet")
 
     assert (
