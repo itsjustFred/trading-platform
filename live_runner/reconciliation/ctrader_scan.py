@@ -27,7 +27,11 @@ module and ``ctrader_adapter`` - ``get_live_signal_account_id``,
 Each module binds its own reference, so ``monkeypatch.setattr`` on
 ``live_runner.ctrader_adapter.<name>`` does NOT reach the scan code; patch
 ``live_runner.reconciliation.ctrader_scan.<name>`` (or the
-``shared.database`` attribute) instead.
+``shared.database`` attribute) instead. The same split applies to the
+payload readers (#539): the scan calls this module's ``resolve_*`` /
+``execution_price_presence`` functions directly, so patching
+``CTraderLiveAdapter._resolve_*`` reaches only the adapter's own paths -
+patch ``live_runner.reconciliation.ctrader_scan.<name>`` to steer the scan.
 """
 
 from __future__ import annotations
