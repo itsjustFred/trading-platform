@@ -227,6 +227,7 @@ from shared.database import (
     LIVE_DISPATCH_EXIT_STATUSES,
     LIVE_SUBMISSION_CLAIM_TTL_SECONDS,
     DatabaseFileUnresolvableError,
+    LiveUnfilledEntryOrder,
     claim_live_deployment_submission,
     clear_live_deployment_stopped_enforced,
     flag_live_ledger_reconciliation,
@@ -239,7 +240,7 @@ from shared.database import (
     list_live_deployment_open_position_lots,
     list_live_deployment_order_refs_by_symbol,
     list_live_deployment_pending_entry_orders,
-    list_live_deployment_unfilled_entry_order_refs,
+    list_live_deployment_unfilled_entry_orders,
     list_live_deployment_unfilled_exit_orders,
     list_live_deployments,
     list_live_deployments_for_account,
@@ -2520,25 +2521,33 @@ class UnreadableWorkingOrdersError(RuntimeError):
     """
 
 
-async def _working_unfilled_entry_refs(
+async def _working_unfilled_entry_orders(
     adapter: BaseLiveAdapter,
     deployment_ids: Iterable[str],
-) -> set[str]:
-    """Order refs the ledger shows unfilled AND the broker still works (#562).
+) -> list[LiveUnfilledEntryOrder]:
+    """Unfilled entry orders the ledger shows AND the broker still works (#562).
 
-    The ledger's ``list_live_deployment_unfilled_entry_order_refs`` is the
-    candidate set per deployment (entry signals whose persisted fills leave
-    quantity outstanding - a pending LIMIT's unfilled remainder still
-    rests); ``adapter.working_order_ids()`` is what proves such an order is
-    still live at the broker rather than dead. Either read failing raises
-    :class:`UnreadableWorkingOrdersError`: the count cannot be proven, so
-    the caller refuses the entry.
+    ``list_live_deployment_unfilled_entry_orders`` is the candidate set per
+    deployment (entry signals whose persisted fills leave quantity
+    outstanding - a pending LIMIT's unfilled remainder still rests);
+    ``adapter.working_order_ids()`` is what proves such an order is still
+    live at the broker rather than dead. Either read failing raises
+    :class:`UnreadableWorkingOrdersError`: the count cannot be proven, so the
+    caller refuses the entry.
+
+    Grouped per ORDER, not per ref: the ledger names one entry twice - its
+    signal id (the broker's canonical client order id) and the broker order
+    id persisted at placement - and both adapters list a working order under
+    both, so a flat ref intersection would charge two cap slots and two
+    risks to a single resting entry.
     """
-    refs: set[str] = set()
+    orders: list[LiveUnfilledEntryOrder] = []
     for deployment_id in deployment_ids:
         try:
-            refs |= await asyncio.to_thread(
-                list_live_deployment_unfilled_entry_order_refs, str(deployment_id)
+            orders.extend(
+                await asyncio.to_thread(
+                    list_live_deployment_unfilled_entry_orders, str(deployment_id)
+                )
             )
         except Exception as exc:  # except-kind: money-decision
             raise UnreadableWorkingOrdersError(
@@ -2546,8 +2555,8 @@ async def _working_unfilled_entry_refs(
                 f"could not be read from the ledger ({exc!r}); resting "
                 "pending entries cannot be told from dead ones."
             ) from exc
-    if not refs:
-        return set()
+    if not orders:
+        return []
     try:
         working = {
             str(order_id) for order_id in await adapter.working_order_ids()
@@ -2557,7 +2566,7 @@ async def _working_unfilled_entry_refs(
             f"The broker's working orders could not be read ({exc!r}); "
             "resting pending entries cannot be told from dead ones."
         ) from exc
-    return refs & working
+    return [order for order in orders if working.intersection(order.refs)]
 
 
 async def _account_pending_entry_count(
@@ -2586,8 +2595,7 @@ async def _account_pending_entry_count(
         ) from exc
     deployment_ids = {str(row.id) for row in siblings}
     deployment_ids.add(str(deployment.id))
-    refs = await _working_unfilled_entry_refs(adapter, deployment_ids)
-    return len(refs)
+    return len(await _working_unfilled_entry_orders(adapter, deployment_ids))
 
 
 async def _broker_exposure_estimate(
@@ -2612,7 +2620,9 @@ async def _broker_exposure_estimate(
     orders - resting pending entries are committed exposure no position row
     shows, so they occupy a ``max_positions`` slot and are charged
     ``max_risk_per_trade`` each in the exposure estimate, exactly like an
-    open position. An unprovable count raises
+    open position. Counted per ORDER (see
+    :func:`_working_unfilled_entry_orders`): one resting entry is one slot,
+    though the ledger names it under two refs. An unprovable count raises
     :class:`UnreadableWorkingOrdersError` and the entry is refused.
     """
     if not adapter_implements(adapter, BaseLiveAdapter.get_positions):
@@ -2777,11 +2787,11 @@ async def _deployment_open_positions_count(
     # #562 x #588: this deployment's own WORKING unfilled entry orders are
     # committed exposure the position attribution cannot see - a resting
     # pending entry is not a position yet. They are attributable exactly via
-    # the ledger (this deployment's own unfilled entry refs intersected with
-    # the broker's working orders) and are charged to the deployment cap the
+    # the ledger (this deployment's own unfilled entry orders filtered to the
+    # broker's working orders) and are charged to the deployment cap the
     # same fail-closed way ``unresolved`` positions are: an unprovable read
     # raises :class:`UnreadableWorkingOrdersError` and refuses the entry.
-    own_pending_entries = await _working_unfilled_entry_refs(
+    own_pending_entries = await _working_unfilled_entry_orders(
         adapter, [str(deployment.id)]
     )
     # Fail closed: ``unresolved`` is not "provably manual". It also collects

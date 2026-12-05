@@ -2085,10 +2085,19 @@ def _cap_pending_signal(deployment: LiveDeploymentConfig) -> LiveSignal:
 
 
 def _persist_pending_entry(
-    database: Any, deployment_id: str, *, symbol: str = "EURUSD"
+    database: Any,
+    deployment_id: str,
+    *,
+    symbol: str = "EURUSD",
+    broker_order_id: str = "",
 ) -> str:
     """Persist one unfilled pending entry signal; return its id (the broker's
-    client order id)."""
+    client order id).
+
+    ``broker_order_id`` is what both adapters persist when the placement is
+    accepted, so a row that models production carries it: the broker then
+    lists the order under that id AND under the client order id (the signal
+    id), which names one resting order twice."""
     signal = LiveSignal(
         deployment_id=deployment_id,
         symbol=symbol,
@@ -2104,6 +2113,8 @@ def _persist_pending_entry(
     )
     signal_id, created = database.save_live_signal(signal)
     assert created
+    if broker_order_id:
+        assert database.set_live_signal_broker_order_id(signal_id, broker_order_id)
     return signal_id
 
 
@@ -2161,6 +2172,63 @@ def test_working_pending_entries_count_across_deployments_on_one_account(isolate
         _persist_pending_entry(database, str(deployment.id)),
         _persist_pending_entry(database, str(sibling.id)),
     }
+    adapter = _PositionsAdapter(working=working)
+
+    with pytest.raises(PositionLimitError) as excinfo:
+        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count == 2
+    assert excinfo.value.limit == 2
+    assert adapter.submitted_signal is None
+
+
+def test_one_working_pending_entry_counts_one_slot_not_two(isolated_db):
+    """One resting pending is ONE committed slot, priced as ONE risk.
+
+    Production shape: the placement persists the broker order id, and both
+    adapters report a working order under its broker id AND its client order
+    id (the canonical signal id), so the ledger names one order twice. Counting
+    refs instead of orders charged two ``max_positions`` slots and twice the
+    ``max_total_exposure`` risk for a single resting entry, which refused a
+    legitimate entry while reporting a count no single order supports."""
+    from live_runner.daemon import _broker_exposure_estimate, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(
+        max_positions=2, max_risk_per_trade=0.01, max_total_exposure=0.05
+    )
+    _seed_account_deployments(database, deployment)
+    signal_id = _persist_pending_entry(
+        database, str(deployment.id), broker_order_id="broker-order-1"
+    )
+    adapter = _PositionsAdapter(working={"broker-order-1", signal_id})
+
+    count, exposure = asyncio.run(_broker_exposure_estimate(adapter, deployment))
+
+    assert count == 1
+    assert exposure == pytest.approx(0.01)
+    # One slot is taken, so the second entry still fits under ``max_positions: 2``.
+    asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert adapter.submitted_signal is not None
+
+
+def test_two_working_pending_entries_with_broker_ids_count_two(isolated_db):
+    """Two resting pendings in the production shape (broker order ids
+    persisted, both ids working) fill ``max_positions: 2`` exactly - the count
+    is per order, so it grows by one per resting entry, not per ref."""
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=2)
+    _seed_account_deployments(database, deployment)
+    working: set[str] = set()
+    for order_id in ("broker-order-1", "broker-order-2"):
+        signal_id = _persist_pending_entry(
+            database, str(deployment.id), broker_order_id=order_id
+        )
+        working |= {order_id, signal_id}
     adapter = _PositionsAdapter(working=working)
 
     with pytest.raises(PositionLimitError) as excinfo:

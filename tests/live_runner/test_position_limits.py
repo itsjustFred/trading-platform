@@ -206,15 +206,23 @@ def _entry_ids(monkeypatch: pytest.MonkeyPatch, ids: list[str]) -> None:
 
 
 def _unfilled_entry_refs(
-    monkeypatch: pytest.MonkeyPatch, refs_by_deployment: dict[str, set[str]]
+    monkeypatch: pytest.MonkeyPatch,
+    orders_by_deployment: dict[str, list[tuple[str, ...]]],
 ) -> None:
-    """The ledger's unfilled-entry refs per deployment id (#562 cap count)."""
+    """The ledger's unfilled entry ORDERS per deployment id (#562 cap count).
+
+    One entry per tuple, in the production shape: the signal id (the broker's
+    canonical client order id) plus the broker order id the placement
+    persisted - both of which the adapter lists for a working order."""
     monkeypatch.setattr(
         daemon,
-        "list_live_deployment_unfilled_entry_order_refs",
-        lambda deployment_id, symbol=None: set(
-            refs_by_deployment.get(str(deployment_id), ())
-        ),
+        "list_live_deployment_unfilled_entry_orders",
+        lambda deployment_id, symbol=None: [
+            daemon.LiveUnfilledEntryOrder(
+                signal_id=refs[0], symbol="AAPL", refs=tuple(refs)
+            )
+            for refs in orders_by_deployment.get(str(deployment_id), ())
+        ],
     )
 
 
@@ -504,6 +512,21 @@ def test_own_working_pending_entries_count_against_the_deployment_cap(
     )
     _siblings(monkeypatch, [deployment, sibling])
     _entry_ids(monkeypatch, ["entry-signal-1"])
+    _unfilled_entry_refs(
+        monkeypatch,
+        {
+            # Production shape: the ledger names one resting order twice - the
+            # signal id (the broker's client order id) and the broker order id
+            # the placement persisted - and the adapter lists both.
+            str(deployment.id): [
+                ("pend-own-1-signal", "pend-own-1-broker"),
+                ("pend-own-2-signal", "pend-own-2-broker"),
+            ],
+            str(sibling.id): [
+                ("pend-sibling-signal", "pend-sibling-broker"),
+            ],
+        },
+    )
     adapter = _Adapter(
         positions=_positions(1.0, 1.0, 1.0),
         account_type_value="hedged",
@@ -512,13 +535,13 @@ def test_own_working_pending_entries_count_against_the_deployment_cap(
             unresolved=(),
             foreign_position_ids=(100, 101, 102),
         ),
-        working={"pend-own-1", "pend-own-2", "pend-sibling"},
-    )
-    _unfilled_entry_refs(
-        monkeypatch,
-        {
-            str(deployment.id): {"pend-own-1", "pend-own-2"},
-            str(sibling.id): {"pend-sibling"},
+        working={
+            "pend-own-1-signal",
+            "pend-own-1-broker",
+            "pend-own-2-signal",
+            "pend-own-2-broker",
+            "pend-sibling-signal",
+            "pend-sibling-broker",
         },
     )
 
@@ -526,11 +549,47 @@ def test_own_working_pending_entries_count_against_the_deployment_cap(
         _prepare(adapter, deployment)
 
     assert excinfo.value.scope == "deployment"
-    # 0 owned + 0 unresolved + 2 own working pendings; the sibling's pending
-    # would have made this 3.
+    # 0 owned + 0 unresolved + 2 own working pendings - one slot PER ORDER,
+    # not per ref, though the ledger names each one twice.
     assert excinfo.value.count == 2
     assert excinfo.value.limit == 2
     assert adapter.submitted == []
+
+
+def test_one_own_working_pending_entry_charges_one_deployment_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sibling's resting pendings stay out of the deployment count on
+    the same ledger shape as above - so this is also what proves one own
+    pending charged ONE slot of ``max_deployment_positions: 2`` and the next
+    entry still fits (charging two would have refused it)."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=2)
+    sibling = make_live_deployment(
+        id=uuid4(), account_id=ACCOUNT, symbols=["MSFT"], timeframe="1h"
+    )
+    _siblings(monkeypatch, [deployment, sibling])
+    _entry_ids(monkeypatch, ["entry-signal-1"])
+    _unfilled_entry_refs(
+        monkeypatch,
+        {
+            str(deployment.id): [("pend-own-signal", "pend-own-broker")],
+            str(sibling.id): [("pend-sibling-signal", "pend-sibling-broker")],
+        },
+    )
+    adapter = _Adapter(
+        positions=_positions(1.0, 1.0, 1.0),
+        account_type_value="hedged",
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(),
+            unresolved=(),
+            foreign_position_ids=(100, 101, 102),
+        ),
+        working={"pend-own-signal", "pend-own-broker"},
+    )
+
+    _, qty = _prepare(adapter, deployment)
+
+    assert qty > 0
 
 
 @dataclass

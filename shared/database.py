@@ -5017,21 +5017,34 @@ def _unfilled_entry_row_metadata(
     return metadata_dict
 
 
-def list_live_deployment_unfilled_entry_order_refs(
-    deployment_id: str, symbol: str | None = None
-) -> set[str]:
-    """Order references of this deployment's entries that still have quantity outstanding (#360).
+@dataclass(frozen=True)
+class LiveUnfilledEntryOrder:
+    """One unfilled entry row with the order refs that name it (#562).
 
-    Returns every broker order id *and* signal id (the broker's client order
-    id is the canonical signal id) carried by entry signals whose persisted
-    fill quantity leaves quantity outstanding: at most
-    ``_EXIT_FILL_TOLERANCE`` for a plain entry, below the requested quantity
-    for a pending entry whose unfilled remainder still rests at the broker
-    (#527). Only the broker can say
-    whether such an order is still working or dead, so the caller asks for the
-    working-order list only when this set is non-empty. ``symbol`` narrows
-    the refs to one symbol's entries (#382: a strategy exit retires only that
-    symbol's still-working entries).
+    A resting pending entry is one order the ledger can name twice: its signal
+    id (the broker's canonical client order id) and the broker order id the
+    placement persisted - and the broker lists a working order under both.
+    Callers that COUNT orders need the grouping kept; the flat ref set
+    :func:`list_live_deployment_unfilled_entry_order_refs` returns is for
+    callers that MATCH refs, where a second name for the same order is free.
+    """
+
+    signal_id: str
+    symbol: str
+    refs: tuple[str, ...]
+
+
+def list_live_deployment_unfilled_entry_orders(
+    deployment_id: str, symbol: str | None = None
+) -> list[LiveUnfilledEntryOrder]:
+    """One :class:`LiveUnfilledEntryOrder` per unfilled entry of a deployment (#562).
+
+    Same row filter as :func:`list_live_deployment_unfilled_entry_order_refs`
+    (entry signals whose persisted fill quantity leaves quantity outstanding:
+    at most ``_EXIT_FILL_TOLERANCE`` for a plain entry, below the requested
+    quantity for a pending entry whose unfilled remainder still rests at the
+    broker, #527), kept grouped per entry so a caller counting committed
+    exposure charges one order once.
     """
     normalized_deployment_id = str(deployment_id or "").strip()
     if not normalized_deployment_id:
@@ -5041,18 +5054,47 @@ def list_live_deployment_unfilled_entry_order_refs(
         normalized_deployment_id, normalized_symbol
     )
 
-    refs: set[str] = set()
-    for signal_id, _symbol, broker_order_id, _action, source, metadata in signal_rows:
+    orders: list[LiveUnfilledEntryOrder] = []
+    for signal_id, row_symbol, broker_order_id, _action, source, metadata in signal_rows:
         if (
             _unfilled_entry_row_metadata(
-                signal_id, _symbol, source, metadata, filled_by_signal
+                signal_id, row_symbol, source, metadata, filled_by_signal
             )
             is None
         ):
             continue
-        refs.add(str(signal_id))
+        normalized_signal_id = str(signal_id)
+        refs = [normalized_signal_id]
         if broker_order_id:
-            refs.add(str(broker_order_id))
+            refs.append(str(broker_order_id))
+        orders.append(
+            LiveUnfilledEntryOrder(
+                signal_id=normalized_signal_id,
+                symbol=str(row_symbol or "").strip().upper(),
+                refs=tuple(refs),
+            )
+        )
+    return orders
+
+
+def list_live_deployment_unfilled_entry_order_refs(
+    deployment_id: str, symbol: str | None = None
+) -> set[str]:
+    """Order references of this deployment's entries that still have quantity outstanding (#360).
+
+    The flat ref set of :func:`list_live_deployment_unfilled_entry_orders`:
+    every broker order id *and* signal id (the broker's client order
+    id is the canonical signal id) carried by entry signals whose persisted
+    fill quantity leaves quantity outstanding. ``symbol`` narrows
+    the refs to one symbol's entries (#382: a strategy exit retires only that
+    symbol's still-working entries).
+
+    One order can appear under two refs, so ``len()`` of this set is NOT an
+    order count - #562's cap count uses the grouped form for that reason.
+    """
+    refs: set[str] = set()
+    for order in list_live_deployment_unfilled_entry_orders(deployment_id, symbol):
+        refs.update(order.refs)
     return refs
 
 

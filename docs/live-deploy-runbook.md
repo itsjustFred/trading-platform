@@ -1174,13 +1174,17 @@ Working pending entries count against BOTH caps (#562): a resting
 stop/limit entry is committed-but-unfilled exposure no position row shows,
 so before this rule every deployment on an account could stack pendings
 past `max_positions` and `max_total_exposure` while the backtest engine
-counted them. The ledger's unfilled entry refs
-(`shared/database.py::list_live_deployment_unfilled_entry_order_refs`) over
-every deployment on the account, intersected with the broker's
+counted them. The ledger's unfilled entry ORDERS
+(`shared/database.py::list_live_deployment_unfilled_entry_orders`) over every
+deployment on the account, filtered to the ones the broker still lists in
 `working_order_ids()`, are added to the account count — each also charged
 `max_risk_per_trade` in the risk-at-stake estimate — and this deployment's
 own working pendings are added to `deployment_count` on the attributed
 path (a sibling's pendings stay out of it, exactly like foreign positions).
+The count is per ORDER, not per ref: the ledger names one entry twice (its
+signal id, which is the broker's canonical client order id, plus the broker
+order id the placement persisted) and the broker lists a working order under
+both, so a single resting pending is one slot.
 An unreadable ledger or working-order read refuses the entry with
 `UnreadableWorkingOrdersError` and an ERROR alert
 (`alert=working_pending_entries_unreadable`), the same fail-closed rule as

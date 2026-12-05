@@ -101,11 +101,13 @@ the limit; the submission records it as `<scope>_position_cap`.
 Working pending entries count against both caps (#562): a resting
 stop/limit entry is committed-but-unfilled exposure no position row shows,
 matching the backtest engine, which counts pendings against its position
-cap. The account's unfilled entry refs intersected with the broker's
-working orders are added to the `max_positions` count and each is charged
+cap. The account's unfilled entry ORDERS that the broker still lists as
+working are added to the `max_positions` count and each is charged
 `max_risk_per_trade` in the `max_total_exposure` estimate; this
 deployment's own working pendings are added to the attributed
-`max_deployment_positions` count. An unreadable ledger or working-order
+`max_deployment_positions` count. One slot per ORDER, not per ref: the
+ledger names an entry under its signal id and its broker order id, and the
+broker reports a working order under both. An unreadable ledger or working-order
 read refuses the entry (`UnreadableWorkingOrdersError`), fail closed like
 the unreadable-quantity case.
 
