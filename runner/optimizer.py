@@ -2252,7 +2252,17 @@ def _configured_rules_from_base_result(
     configured = data.get("rules_config")
     if isinstance(configured, dict) and configured:
         return dict(configured)
-    published = data.get("rules")
+    return _configured_rules_from_legacy_meta(data.get("rules"))
+
+
+def _configured_rules_from_legacy_meta(published: object) -> dict[str, Any] | None:
+    """Re-read a pre-``rules_config`` artifact's resolved ``meta.data["rules"]``.
+
+    The per-symbol grids are RESOLVED values (``min_volume``/``volume_step``
+    already resolved from the instrument spec, provenance keys attached),
+    so a re-read can only approximate the configuration: it keeps each rule
+    model's own fields and refuses a block covering more than one symbol.
+    """
     if not isinstance(published, dict) or not published:
         return None
     rules: dict[str, Any] = {}
