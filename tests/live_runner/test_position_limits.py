@@ -618,6 +618,69 @@ def test_slow_attribution_refuses_rather_than_stretching_the_lock(
     assert "deployment_position_attribution_unreadable" in alerts
 
 
+def test_deployment_cap_above_the_account_cap_is_named_at_write_time(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A configured deployment cap the account cap already bounds is named.
+
+    The resolver cannot say so - it runs per entry, where a warning would be
+    noise - so the deployment-write validators do, and an operator who set
+    ``max_deployment_positions: 10`` beside ``max_positions: 5`` learns at
+    configuration time that they have one cap, not two."""
+    from risk.live import warn_when_deployment_cap_resolves_to_the_account_cap
+
+    with caplog.at_level(logging.WARNING):
+        warn_when_deployment_cap_resolves_to_the_account_cap(
+            {"max_positions": 5, "max_deployment_positions": 10}
+        )
+        warn_when_deployment_cap_resolves_to_the_account_cap({"max_positions": 5})
+        warn_when_deployment_cap_resolves_to_the_account_cap(
+            {"max_positions": 5, "max_deployment_positions": 2}
+        )
+
+    warnings = [
+        record
+        for record in caplog.records
+        if "resolves to the account cap" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "max_deployment_positions=10" in warnings[0].getMessage()
+
+
+def test_deployment_scope_refusal_needs_the_basis_that_measured_it() -> None:
+    """The narrowing: a count without its measuring rule cannot be worded.
+
+    ``basis`` is the only operator-facing statement of which rule produced the
+    number, so a caller that supplies a count which binds the deployment cap
+    but omits the rule is refused rather than worded by default - describing
+    an account count as "attributable to this deployment" would send the
+    operator hunting positions the deployment does not own."""
+    deployment = _deployment(max_positions=5, max_deployment_positions=2)
+    signal = _signal(deployment)
+
+    with pytest.raises(ValueError, match="deployment_positions_basis is required"):
+        daemon.size_live_signal_for_submission(
+            signal,
+            deployment,
+            account_balance=100_000.0,
+            current_positions=2,
+            deployment_positions=2,
+        )
+
+    # Supplying the rule words the refusal with it, and nothing else changes.
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        daemon.size_live_signal_for_submission(
+            signal,
+            deployment,
+            account_balance=100_000.0,
+            current_positions=2,
+            deployment_positions=2,
+            deployment_positions_basis=daemon.ACCOUNT_COUNT_BASIS,
+        )
+    assert excinfo.value.scope == "deployment"
+    assert "cannot be split per deployment" in str(excinfo.value)
+
+
 def test_attribution_accounts_for_every_open_position(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,

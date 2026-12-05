@@ -748,7 +748,7 @@ def _check_position_caps(
     *,
     current_positions: int | None,
     deployment_positions: int | None,
-    deployment_positions_basis: str,
+    deployment_positions_basis: str | None,
 ) -> None:
     """Refuse the entry when either open-position cap is full (#422).
 
@@ -822,6 +822,16 @@ def _check_position_caps(
     if trusted_deployment_positions is not None and (
         trusted_deployment_positions >= limits.deployment
     ):
+        if deployment_positions_basis is None:
+            # The count is supplied but the rule that measured it is not, so the
+            # refusal would be worded by default - and the wording is the only
+            # operator-facing statement of which rule applied.
+            raise ValueError(
+                "deployment_positions_basis is required when the deployment "
+                "cap binds: it is the only record of which rule measured the "
+                "count, and a refusal cannot describe positions that were "
+                "never counted as this deployment's"
+            )
         raise PositionLimitError(
             scope="deployment",
             count=trusted_deployment_positions,
@@ -842,7 +852,7 @@ def size_live_signal_for_submission(
     pip_value: float | None = None,
     current_positions: int | None = None,
     deployment_positions: int | None = None,
-    deployment_positions_basis: str = ATTRIBUTED_BASIS,
+    deployment_positions_basis: str | None = None,
     broker_max_leverage: float | None = None,
 ) -> LiveSignal:
     """Size a live entry with the deployment's risk config.
@@ -869,9 +879,13 @@ def size_live_signal_for_submission(
             count to check: the attributed one on a shared hedged book, and
             the account count everywhere else, so the cap still binds there.
         deployment_positions_basis: How that count was measured
-            (:data:`ATTRIBUTED_BASIS` or :data:`ACCOUNT_COUNT_BASIS`). It only
-            words the refusal, so a caller that omits it still gets the correct
-            count and the correct cap - just the attributed wording.
+            (:data:`ATTRIBUTED_BASIS` or :data:`ACCOUNT_COUNT_BASIS`). Required
+            whenever a deployment-scope refusal can be raised, because the
+            wording IS the operator-facing statement of which rule measured the
+            count: describing an account count as "attributable to this
+            deployment" sends the operator hunting positions it does not own.
+            A caller that omits it while supplying a count that binds the
+            deployment cap is refused rather than worded by default.
         broker_max_leverage: The broker's maximum leverage for the account and
             symbol (#240), already resolved by the caller (``None``/unusable
             fails closed to 1x). It bounds ``max_notional_per_trade`` above 1:

@@ -62,7 +62,11 @@ def validate_deployment(
     from live_runner.loss_breaker import deployment_loss_breaker_limits
     from live_runner.pre_submit_caps import validate_pre_submit_cap_settings
     from live_runner.stockkit_routing import validate_stockkit_deployment_route
-    from risk.live import deployment_position_limits, entry_gate_settings
+    from risk.live import (
+        deployment_position_limits,
+        entry_gate_settings,
+        warn_when_deployment_cap_resolves_to_the_account_cap,
+    )
     from shared.trailing import validate_live_deployment_trailing_mode
 
     # Entry-gate settings (#125), broker-reconciliation settings (#303),
@@ -72,6 +76,7 @@ def validate_deployment(
     # settings before the lookup.
     entry_gate_settings(deployment.settings)
     deployment_position_limits(deployment.settings)
+    warn_when_deployment_cap_resolves_to_the_account_cap(deployment.settings)
     validate_broker_reconciliation_settings(deployment.settings)
     validate_pre_submit_cap_settings(deployment.settings)
     # The account-scope breaker limits resolve against the same env view the

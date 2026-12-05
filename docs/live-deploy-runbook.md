@@ -985,13 +985,18 @@ place `RiskConfig.from_settings` has always read it):
   counts every open broker position on the account: this deployment's, its
   siblings', and unattributed/manual ones. The refusal is a
   `PositionLimitError` with `scope="account"`, naming the count and the cap.
+  Setting `max_deployment_positions` at or above `max_positions` is named with
+  a WARNING when the deployment is written: the deployment cap then resolves to
+  the account cap and cannot bind before it, so there is one cap to configure,
+  not two.
 - `max_deployment_positions` — the **per-deployment** cap (optional). It
   counts only positions attributable to this deployment. Unset (or `>=
   max_positions`) it resolves to the account cap, so a deployment that never
   sets it behaves exactly as before and the deployment cap can never bind
-  first. The refusal names the counting rule: on a book that cannot be split
-  per deployment it says the count is the account count, and only on a shared
-  hedged book does it say the positions are attributable to this deployment.
+  first. The refusal names the counting rule (`PositionLimitError.basis`): on a
+  book that cannot be split per deployment it says the count is the account
+  count, and only on a shared hedged book does it say the positions are
+  attributable to this deployment.
 
 What counts as "this deployment's" depends on the book:
 

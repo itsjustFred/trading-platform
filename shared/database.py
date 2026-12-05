@@ -6705,7 +6705,11 @@ def _validate_deployment_settings_rules(
     from live_runner.broker_reconciliation import validate_broker_reconciliation_settings
     from live_runner.loss_breaker import deployment_loss_breaker_limits
     from live_runner.pre_submit_caps import validate_pre_submit_cap_settings
-    from risk.live import deployment_position_limits, entry_gate_settings
+    from risk.live import (
+        deployment_position_limits,
+        entry_gate_settings,
+        warn_when_deployment_cap_resolves_to_the_account_cap,
+    )
 
     # Entry-gate settings (#125) are refused at creation, not first at
     # dispatch: a value such as max_entry_deviation_sl_fraction=25 would
@@ -6715,6 +6719,7 @@ def _validate_deployment_settings_rules(
     # max_deployment_positions must not sit in the database until the first
     # entry is refused by it.
     deployment_position_limits(deployment.settings)
+    warn_when_deployment_cap_resolves_to_the_account_cap(deployment.settings)
     # Same for the broker-reconciliation settings (#303): a typo'd boolean
     # or out-of-range interval is refused here, not silently defaulted later.
     validate_broker_reconciliation_settings(deployment.settings)

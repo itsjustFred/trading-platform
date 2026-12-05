@@ -31,8 +31,11 @@ from risk.signal_levels import (
     TP_METADATA_KEYS,
     resolve_signal_level,
 )
+from shared.logging import get_logger
 from shared.models import LiveSignal
 from shared.money import is_bool_value, parse_money, parse_optional
+
+logger = get_logger("risk")
 
 
 def resolve_live_levels(signal: LiveSignal) -> tuple[float, float | None, float | None]:
@@ -231,3 +234,36 @@ def deployment_position_limits(
     # invariant true by construction for every reader, instead of resting on
     # the caller checking the account cap first.
     return DeploymentPositionLimits(account=account, deployment=min(deployment, account))
+
+
+def warn_when_deployment_cap_resolves_to_the_account_cap(
+    settings: Mapping[str, Any] | None,
+) -> None:
+    """Name the resolution when a configured deployment cap cannot bind (#422).
+
+    ``max_deployment_positions`` at or above ``max_positions`` resolves to the
+    account cap, which is what every existing deployment gets by never setting
+    the key. An operator who sets ``max_deployment_positions: 10`` beside
+    ``max_positions: 5`` has written a cap that cannot bind, and the resolver
+    cannot say so - it runs per entry, where a warning would be noise. The
+    deployment-write validators call this instead, so the operator learns at
+    configuration time that they have one cap, not two.
+    """
+    limits = deployment_position_limits(settings)
+    configured = (settings or {}).get("max_deployment_positions")
+    if configured is not None and limits.deployment >= limits.account:
+        logger.warning(
+            "max_deployment_positions=%s is at or above max_positions=%d, so "
+            "the per-deployment position cap resolves to the account cap %d "
+            "and cannot bind before it",
+            configured,
+            limits.account,
+            limits.deployment,
+            extra={
+                "data": {
+                    "max_positions": limits.account,
+                    "max_deployment_positions": limits.deployment,
+                    "configured_max_deployment_positions": str(configured),
+                }
+            },
+        )
