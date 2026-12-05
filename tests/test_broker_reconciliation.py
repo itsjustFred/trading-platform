@@ -3051,6 +3051,121 @@ def test_lot_side_sign(action, expected) -> None:
     assert _lot_side_sign(None, action) is None
 
 
+def test_known_non_hedged_account_types_match_the_adapter_contract() -> None:
+    """The reconciler's account-type sets are pinned to the adapter's own map:
+    a broker variant mapped outside this set would silently stop the
+    per-position check on an account the pass should cover, and this test fails
+    then instead."""
+    from live_runner import broker_reconciliation
+    from live_runner.ctrader_adapter import _CTRADER_ACCOUNT_TYPES
+
+    adapter_values = set(_CTRADER_ACCOUNT_TYPES.values())
+    assert broker_reconciliation.HEDGED_ACCOUNT_TYPE in adapter_values
+    assert broker_reconciliation.KNOWN_NON_HEDGED_ACCOUNT_TYPES == (
+        adapter_values - {broker_reconciliation.HEDGED_ACCOUNT_TYPE}
+    )
+
+
+def test_confirmed_position_drift_filters_the_degraded_classes() -> None:
+    """The advertised drift-policy change has a filtered, tested entry point:
+    the ambiguity, budget and unreadable classes never count as drift, so a
+    healthy legacy book past the resolver cap - or a wedged read - cannot refuse
+    entries while the net floor is clean."""
+    from live_runner.broker_reconciliation import (
+        _confirmed_position_drift,
+        _net_drift,
+    )
+
+    drift = _finding("position_lot_missing", account_id="a", symbol="AAPL")
+    budget = _finding(
+        "position_attribution_unreadable",
+        account_id="a",
+        reason="resolver_budget_exhausted",
+    )
+    in_flight = _finding(
+        "position_attribution_unreadable",
+        account_id="a",
+        reason="read_in_flight",
+    )
+    ambiguous = _finding("position_attribution_ambiguous", account_id="a")
+
+    # Net drift alone still counts.
+    assert _net_drift([drift]) is True
+    assert _confirmed_position_drift([drift], []) is True
+    # Degraded per-position classes alone never do.
+    assert _net_drift([]) is False
+    assert _confirmed_position_drift([], [budget]) is False
+    assert _confirmed_position_drift([], [in_flight]) is False
+    assert _confirmed_position_drift([], [ambiguous]) is False
+    # A confirmed drift class does, and a mixed set confirms.
+    assert _confirmed_position_drift([], [drift]) is True
+    assert _confirmed_position_drift([], [budget, drift]) is True
+    assert _confirmed_position_drift([], [budget, ambiguous, in_flight]) is False
+
+
+def test_a_stalled_pass_reports_whether_the_book_was_verified(
+    isolated_db, tmp_path, caplog
+) -> None:
+    """A pass that could not verify the book says so in the shape line, and a
+    pass that did says that: the flag is read somewhere, not just written."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    with caplog.at_level("INFO"):
+        _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
+
+    assert manager._position_verified[ACCOUNT_ID] is True
+    shapes = [
+        record
+        for record in caplog.records
+        if record.getMessage()
+        == "Broker reconciliation per-position pass complete"
+    ]
+    assert shapes
+    assert shapes[-1].data["verified"] is True
+
+    # A wedged read: the flag flips and the reason is logged.
+    manager._position_pending_reads[ACCOUNT_ID] = set()
+
+    async def run_with_a_wedged_read() -> None:
+        still_running: set[asyncio.Task] = {
+            asyncio.ensure_future(asyncio.Event().wait())
+        }
+        manager._position_pending_reads[ACCOUNT_ID] = still_running
+        try:
+            adapter.positions = [_position_row(101, 10.0)]
+            await manager.reconcile_once([deployment], {ACCOUNT_ID: adapter})
+        finally:
+            for task in still_running:
+                task.cancel()
+
+    with caplog.at_level("INFO"):
+        caplog.clear()
+        asyncio.run(run_with_a_wedged_read())
+
+    assert manager._position_verified[ACCOUNT_ID] is False
+    stalled = [
+        record
+        for record in caplog.records
+        if record.getMessage()
+        == "Broker reconciliation per-position pass could not verify"
+    ]
+    assert stalled
+    assert stalled[-1].data["verified"] is False
+    assert stalled[-1].data["reason"] == "read_in_flight"
+
+
 def test_budget_only_position_findings_stay_out_of_the_streak(
     isolated_db, tmp_path
 ) -> None:

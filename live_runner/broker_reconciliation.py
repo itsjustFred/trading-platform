@@ -659,6 +659,33 @@ def _finding_signature(findings: list[ReconciliationFinding]) -> str:
     )
 
 
+def _confirmed_position_drift(
+    findings: list[ReconciliationFinding],
+    position_findings: list[ReconciliationFinding],
+) -> bool:
+    """The FILTERED entry point the advertised policy change must use.
+
+    ``_net_drift`` is the streak's only input and per-position findings are
+    report-only; when the maintainer decides that sustained per-position drift
+    should halt entries too, it is this predicate the streak reads - and the
+    ambiguity, budget and unreadable classes are dropped here on purpose: a
+    healthy legacy book past the resolver cap, or a wedged read, is a degraded
+    mode, not drift, and must never refuse entries while the net floor is clean.
+    An inline ``or`` at the call site would skip exactly that filter.
+    """
+    drift_classes = [
+        finding
+        for finding in position_findings
+        if finding.detail.get("reason") is None
+        and finding.kind
+        not in {
+            "position_attribution_ambiguous",
+            "position_attribution_unreadable",
+        }
+    ]
+    return bool(findings) or bool(drift_classes)
+
+
 def _net_drift(findings: list[ReconciliationFinding]) -> bool:
     """Whether this pass found NET-per-symbol drift - the streak's only input.
 
@@ -1392,6 +1419,16 @@ class BrokerReconciliationManager:
             # shared executor until the net path's own unbounded read queues.
             if any(not task.done() for task in pending):
                 self._position_verified[account_id] = False
+                logger.info(
+                    "Broker reconciliation per-position pass could not verify",
+                    extra={
+                        "data": {
+                            "account_id": account_id,
+                            "verified": False,
+                            "reason": "read_in_flight",
+                        }
+                    },
+                )
                 return [
                     _finding(
                         "position_attribution_unreadable",
@@ -1827,9 +1864,11 @@ class BrokerReconciliationManager:
                     "claims_via_persisted_id": claims_via_persisted,
                     "claims_via_opener_resolver": claims_via_resolver,
                     "position_findings": len(findings),
+                    "verified": True,
                 }
             },
         )
+        self._position_verified[account_id] = True
         return findings
 
     async def reconcile_account(
@@ -2161,12 +2200,16 @@ class BrokerReconciliationManager:
                     },
                 )
         else:
+            # A clean pass forgets the finding memory (so the same drift pages
+            # again) but NOT the verification flag: it records what the LAST
+            # pass did, and a clean pass that verified the book is exactly the
+            # state a reader wants to see. An account that leaves the
+            # reconciliation scope forgets it with the rest.
             self._position_finding_signatures.pop(account_id, None)
             self._position_finding_repeats.pop(account_id, None)
             self._position_finding_unchanged_since.pop(account_id, None)
             self._account_type_unreadable_paged_at.pop(account_id, None)
             self._position_mismatch_paged_at.pop(account_id, None)
-            self._position_verified.pop(account_id, None)
             if streak == 0 and account_id in self._reports:
                 logger.info(
                     "Broker reconciliation recovered",

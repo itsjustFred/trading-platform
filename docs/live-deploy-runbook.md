@@ -815,9 +815,13 @@ reports, per deployment and position id:
 These findings page the ops alert channel with
 `alert=broker_reconciliation_position_mismatch` when the account's finding set
 CHANGES - the alert carries a digest of the set's stable identity fields, so a
-second deployment's drift inside the sink's dedup window still pages, and a
 failing read whose message carries an elapsed time or timestamp does not read
-as a change every pass. A structurally oscillating set (the documented mid-pass
+as a change every pass. A second deployment's drift pages at the next page
+window edge (one page per account per
+`live_runner/broker_reconciliation.py::POSITION_MISMATCH_MIN_PAGE_SECONDS`) and is
+logged at INFO with `findings_changed: true` until then; a structurally
+oscillating set is bounded to that same one page per window per account instead
+of flooding the channel. A structurally oscillating set (the documented mid-pass
 fill race, a read that sometimes misses its deadline) presents a new digest
 every pass, so the page is bounded per account to one per
 `live_runner/broker_reconciliation.py::POSITION_MISMATCH_MIN_PAGE_SECONDS`: the
