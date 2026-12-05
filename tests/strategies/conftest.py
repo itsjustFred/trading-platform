@@ -315,8 +315,7 @@ def skip_when_required_data_or_dependency_missing(request: pytest.FixtureRequest
     module_name = str(getattr(module, "__name__", "") or "").lower()
 
     if "pynecore" in module_name and importlib.util.find_spec("pynecore") is None:
-        record_data_skip("pynecore is not installed in this environment")
-        pytest.skip("pynecore is not installed in this environment")
+        _data_gate_result("pynecore is not installed in this environment")
 
     symbol = getattr(module, "TEST_SYMBOL", None)
     timeframe = getattr(module, "TEST_TIMEFRAME", None)

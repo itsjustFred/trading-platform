@@ -533,6 +533,22 @@ PENDING_ENTRY_ORDERS_KEY = "pending_entry_orders"
 PENDING_ENTRY_FILL_BAR_FALLBACK_KEY = "pending_entry_fill_bar_fallback"
 PENDING_ENTRY_STAT_KEYS = ("filled", "expired", "cancelled", "skipped")
 
+#: ``TradeEngine`` publishes the number of entries the ``broker_volume``
+#: rule refused (#431, ``rules.broker_volume.mode == "refuse"``) on
+#: ``result.stats``; ``NativeAdapter`` sums it across symbols like the
+#: pending-entry counters. Present only when a ``broker_volume`` rule is
+#: configured, so rule-free runs keep byte-identical stats.
+BROKER_VOLUME_REFUSALS_KEY = "broker_volume_refusals"
+
+#: ``replay_shared_equity`` drops a proportional ruled trade whose
+#: re-scaled volume lands below the broker minimum (``refuse`` mode) or
+#: is non-positive; ``NativeAdapter`` publishes the count on
+#: ``result.stats`` for multi-symbol ruled runs so a truncated run is
+#: visible in ``stats.json``, not only in ``meta.data["shared_equity"]``.
+#: Single-symbol ruled runs do NOT publish it (the replay only runs for
+#: ``len(symbols) > 1``) — consumers must ``.get()`` it.
+BROKER_VOLUME_DROPPED_KEY = "broker_volume_dropped"
+
 
 # ─── Stats key set (F5) ─────────────────────────────────────────────────────
 

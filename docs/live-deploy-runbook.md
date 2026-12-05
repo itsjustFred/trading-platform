@@ -392,8 +392,12 @@ clean-up.
   immediately after the cancels, while an accepted cancel stays listed as `new` for ~0.5-1.0 s
   on paper - every bracket flatten was refused and a stop restored instead. That fails closed
   (the position keeps a stop), but a STOPPED deployment or a kill-switch FLATTEN could not
-  flatten Alpaca. Fixed by the bounded verify re-read (#569); the flatten still needs
-  re-verification on paper after that fix.
+  flatten Alpaca. Fixed by the bounded verify re-read (#569). Re-verified on paper on
+  2026-12-04 (#322): the cancels and the verify re-read cleared on both runs and the symbol was
+  flat with no orders 3 s later, but `close_all_positions()` still reported
+  `refused ['SPY']` because its post-close position read ran before the market close filled -
+  fixed by the same bounded re-read on the position listing (#591). One more paper run after
+  that fix closes #322.
 - `PATCH /v2/orders/{id}` on the `held` stop leg is accepted: the response is a new order id,
   `held`, with the new `stop_price`; the parent's `legs` then show the new stop and the unchanged
   take-profit leg. Through the adapter the stop moved 11.35 -> 11.52 with the take profit intact.
@@ -457,8 +461,16 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   a *targeted* exit whose position cannot be resolved, and only after the
   lot has stayed unresolved through an in-memory grace (at least 2
   consecutive refused bars spanning 60 s of wall time — the daemon
-  observes once per bar, so on any timeframe above M1 the observations
-  are minutes apart and that gap does not restart the count): a broker
+  observes once per bar of the deployment's signal timeframe, so on any
+  timeframe above M1 the observations are minutes apart and that gap does
+  not restart the count; only a gap far beyond the deployment's own bar
+  spacing does — one bar plus a week of market-closure margin
+  (`live_runner/daemon.py::_lot_unresolved_gap_bound_seconds`), so a
+  refusal gone stale across a long broker read outage starts a fresh
+  episode instead of flagging together with a new one; a signal
+  timeframe label outside the execution vocabulary has no known bar
+  spacing, so the gap reset is disabled for that deployment rather than
+  narrowed below it — logged as a warning): a broker
   SL/TP close already
   booked nowhere yet resolves inside that window, and because neither this
   flag nor `lot_position_map_mismatch` carries a `deal_id` the booked-close
@@ -504,10 +516,14 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   in-memory per process): the guard runs every 15 s tick, and a broker
   SL/TP close that left `get_positions` but is not booked yet would
   otherwise flag a mismatch that the booking itself resolves seconds
-  later. Because the guard observes every tick, a gap beyond a few ticks
-  (no open lots, a stalled pass) restarts the episode, while a pass whose
-  broker read fails neither advances nor resets it — entries stay blocked
-  either way.
+  later. The gap bound is deliberately generous
+  (`live_runner/internal_strategy_runner.py::_LOT_MAP_GRACE_MAX_GAP_SECONDS`,
+  300 s) so slow runner passes cannot starve the flag; only an
+  unobserved stretch beyond it (no open lots, a stalled pass, or a
+  broker read outage longer than the bound) restarts
+  the episode - logged as a warning - while a pass whose broker read
+  fails neither advances nor resets it — entries stay blocked either
+  way.
   **Account-shape refusals (cap > 1):** the cap above 1 is refused —
   entries disabled, exits still evaluated — on Alpaca accounts until
   #350 lands (a netted book cannot prove a per-lot exit against
@@ -523,6 +539,25 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   order reads are cached inside the account lock only while the
   position's broker volume is unchanged — a cached read may never be the
   stale proof that pins a lot to a shared position.
+  **Persisted position id and order label (#422 step 3):** every cTrader
+  fill now records `deal.positionId` on `live_executions.broker_position_id`
+  (nullable, additive migration; both the stream fill path and the
+  reconcile path write it, and a cumulative-quantity amendment backfills a
+  row stored before the column existed — only when the amendment grows the
+  fill; an unchanged redelivery returns before any column is touched). On a
+  proven-hedging account the exit resolver prefers that persisted id —
+  provided it still names a currently open position — and resolves with no
+  order-list read at all; a recorded id that is no longer open pins nothing
+  (the `lot_position_unresolved` refusal above), several distinct ids on one
+  entry fail closed, and every other case — rows predating the column, a
+  netted or unreadable account type — keeps the order-list opener check,
+  which remains the only exclusivity proof on a netted book where several
+  entries share one position. Each entry order also carries
+  `request.label`: the shortest deployment-id prefix of at least 8
+  characters that is unique among the account's deployments (longer on
+  collision) plus the strategy name, restricted to `[A-Za-z0-9._-]` and
+  capped at the broker's 100-byte label limit — visibility and recovery
+  only; attribution stays on `clientOrderId` and `positionId`.
   **Entry-order retirement:** a strategy exit also cancels this
   deployment's still-working *entry* orders for the symbol (by broker
   order id or client order id, inside the per-account order-placement
@@ -742,11 +777,58 @@ snapshot. For every account with an ACTIVE or PAUSED deployment it compares:
 
 Note the Alpaca aged-order policy: any GTC order - including the protective
 legs and restored stops the adapter submits `GTC` - is cancelled by Alpaca
-~90 days after creation, and nothing re-places a protective order lost that
-way yet. A position left without a working protective stop surfaces as the
-reconciler's `position_without_protective_stop` finding (entry halt after
-the consecutive-mismatch threshold), which is the safety net until aged-order
-re-placement is implemented.
+~90 days after creation. The adapter's protective-stop maintenance pass
+(`AlpacaLiveAdapter.maintain_protective_stops`, driven at connect by the
+exit re-protection recovery and by the daemon's
+`protective-stop-maintenance` loop under the broker mutation gate) re-places
+such orders before they age out (5 calendar days of lead, measured from
+`expires_at` or `created_at` + 90 days) and heals ones already lost - an
+`expired` leg, or a `canceled` order provably killed by the policy
+(`canceled_at` landing at the computed expiry; an operator or own cancel is
+alerted, never healed). The periodic loop's eligibility is its own helper -
+every connected adapter regardless of money mode, because this pass only
+restores or replaces protection an entry already carries; the platform's
+real-money hard block is the daemon's refusal to construct a non-paper
+adapter, not this filter.
+
+When the expiring stop is one leg of a bracket/OCO protection group, the
+cancel takes the whole group with it at the broker, so the heal waits for
+EVERY group member to leave the book and re-places the pair as ONE `oco`
+order through the same builder the exit re-protection uses - a lone stop
+would silently drop the take-profit. Two different resting take-profit
+prices in the group is ambiguous: alert, touch nothing. A recorded stop
+already through the market closes the position at market instead of
+re-placing a stop that would fill instantly; that close decision is
+quote-gated, and so is the proactive replacement of a still-working stop -
+with five days of lead there is no urgency, so an unusable or stale quote,
+a through-market level or a closed session defers the replace to a later
+pass rather than canceling working protection on a guess. On crypto that
+deferral is permanent, not transient: `get_quote` is stock-only, so the
+proactive replace never gets a usable quote - it logs WARNING once per
+order (`live_runner/alpaca_adapter.py::_replace_expiring_stop`) and the
+stop is replaced only after Alpaca's aged cancel, through the lost-stop
+heal, leaving up to one maintenance interval with no working stop. For a
+LOST stop the place-anyway rule still holds: an unusable quote places the
+protective stop at its recorded price (a through-market placement is
+rejected or triggers like the resting order would have - and on crypto,
+where Alpaca takes `stop_limit` rather than plain `stop`, a triggered
+stop-limit becomes a resting limit order that may stay unfilled after a
+gap, so the guarantee is a working limit, not a closed position), and the
+quote feed being stock-only means a lost crypto stop always lands on that
+place-anyway path with a warning, never a naked position. A close submit
+whose response was lost is resolved by a unique-per-attempt
+`client_order_id` lookup before anything else - the answer is adopted only
+when it is the market close that was submitted, and the success alert and
+audit row list every order the cancel-all canceled - and no failure path
+ever re-places a stop at a through-market price. Every heal event alerts
+once per lost leg and writes a
+`alpaca_expired_entry_stop_heal` audit row; heals only run when the ledger
+proves the position is a single deployment's open lot matching the broker
+quantity, no exit is in flight, and no `exit_reprotection` marker is
+pending. A position left without a working protective stop for any other
+reason still surfaces as the reconciler's
+`position_without_protective_stop` finding (entry halt after the
+consecutive-mismatch threshold).
 
 Unreadable broker state is a mismatch (fail closed), but it must not flap: a
 deployment's entries are halted only after
@@ -774,10 +856,10 @@ count as orders the ledger still expects to be working: both live order paths
 expire fast (cTrader `IMMEDIATE_OR_CANCEL`, and Alpaca entries are market
 orders - they fill at the open or are rejected, never rest unfilled; the
 adapter submits them `GTC` since 2026-11-25 only so the bracket/OTO SL/TP
-legs survive the session close; Alpaca's aged-order policy cancels any GTC
-order ~90 days after creation and nothing re-places a protective order lost
-that way yet - the reconciler's `position_without_protective_stop` finding
-is what catches it), so an older
+legs survive the session close, and Alpaca's aged-order policy cancels any
+GTC order after 90 days regardless - protective orders inside the lead
+window are re-placed and alerted, and legs or top-level stops already
+canceled by that policy are healed like expired ones), so an older
 unfilled row is a cancelled/expired/rejected historical order, not a working
 one. The expected quantity is the one the broker was actually asked for:
 adapters persist the normalized submitted qty in the signal metadata (the
@@ -1209,7 +1291,14 @@ to start the daemon instead (#310).
 
 **One daemon per database.** Before the first migration or broker connect, the daemon takes an
 exclusive OS lock in a file next to the live database (`DATA_DIR/backtests.db.lock`, or the
-`DATABASE_URL` file's sibling when one is set). A second start is refused with a clear error and
+`DATABASE_URL` file's sibling when one is set; the lock path is the realpath-resolved
+sibling, so a symlinked `DATA_DIR` or database file still selects one lock). A `DATABASE_URL`
+that names no SQLite file - an in-memory database, a bare `sqlite://`, or another dialect -
+makes the daemon refuse to start (a `Refusing to start: ...` ERROR, exit 5 -
+`live_runner/daemon_cli.py::EXIT_START_REFUSED`) rather than take a lock beside a database it is
+not trading. The live daemon is therefore SQLite-only: its single-instance lock is a file beside
+the SQLite database, and there is no separate lock-file setting for another backend.
+A second start is refused with a clear error and
 exit code 3, and the running daemon keeps its lock. The lock is owned by the OS, so a daemon that
 was killed (even `kill -9`) releases it on death and never blocks the next start. The data
 directory must be local: `flock` semantics vary on NFS/SMB mounts, so do not put `DATA_DIR` - or
@@ -1217,14 +1306,21 @@ the directory of a SQLite `DATABASE_URL` file - on a network filesystem. On an i
 disconnects its broker adapters and then waits - bounded, `WORKER_JOIN_TIMEOUT_SECONDS` = 30s - for
 its in-flight database work, so the lock is never handed on while its own writes are still
 running; if a worker thread is still stuck after the budget the daemon logs CRITICAL and exits 4
-with the lock held until the process dies. `systemctl stop` sends SIGTERM, which this build does
+with the lock held until the process dies. The daemon requires CPython's `asyncio` loop: the
+worker join reads CPython's private `_default_executor`, and a foreign loop policy (e.g.
+`uvloop`, already in `requirements.txt` for other components) has no executor the join can
+verify, so the daemon refuses to start at all - `WorkerJoinUnsupportedError`, exit 5, before
+the lock is taken. Do not install a loop policy for the live daemon. `systemctl stop` sends SIGTERM, which this build does
 not handle: the daemon dies immediately with no drain (graceful SIGTERM shutdown is a separate
 change). Deploy this build as stop, deploy, start - the first rollout is **not** protected against
 a daemon already running an older, lockless build: stop the old daemon before starting this one.
 A systemd unit with `Restart=always` (see `scripts/setup_services.sh`)
-therefore retries a refused start every `RestartSec` and logs the refusal each time: that is the
-signal to find and stop the other daemon, not to delete the lock file - the file is a handle, the
-lock is the kernel's.
+therefore retries a second-instance refusal (exit 3) every `RestartSec` and logs it each time:
+that is the signal to find and stop the other daemon, not to delete the lock file - the file is a
+handle, the lock is the kernel's. A start refused for an unresolvable `DATABASE_URL` or an unverifiable worker join (exit 5,
+`live_runner/daemon_cli.py::EXIT_START_REFUSED`) is different: the unit sets
+`RestartPreventExitStatus=5`, so systemd does not retry a configuration that cannot succeed - fix
+the `DATABASE_URL` or the loop policy and `systemctl start` again.
 
 **A newer build runs data migrations.** Starting a build whose schema or one-time data migrations
 the running build does not have yet applies them on startup (see "Commission sign migration
@@ -1238,13 +1334,13 @@ Keep the daemon running long enough to verify broker connection, paper order sub
 
 1. No new broker work is accepted. An order submission, a trailing-stop amendment, a STOPPED enforcement sweep or a kill-switch sweep that starts now is refused (a signal is logged and dropped before the broker request; a stop amendment leaves the previous broker-side stop in force and the bars unprocessed; a STOPPED sweep leaves the deployment unenforced and is retried; a kill-switch sweep leaves the halt due and is retried on the next start). A STOPPED enforcement that is already running is one unit: its order cancel, its flatten and the sweep of the protections the flatten detached are drained together, because dropping the later steps would leave the account flat with detached stops still resting. A kill-switch sweep is one unit the same way.
 2. Broker work already in flight is allowed to finish - all four kinds above - before anything is cancelled (default 30 s for the whole drain). None of them is cancelled out from under the broker request *within that 30 s*, so the daemon always knows the outcome of what it sent while the drain held. When the drain times out instead, whatever is still in flight is abandoned and its broker outcome is unknown - that is exactly what the `1` says, and a broker request already handed to a worker thread is not something a cancel can reach.
-3. The daemon then stops itself: its loops, its listeners, the scheduler, its broker connections and the Twisted reactor's thread pool (default 20 s per phase, six phases - loop cancel, listener cancel, scheduler stop, adapter disconnect, signal-archive close, reactor release).
-4. Exit code `0` on a clean shutdown, `1` if the drain or a cleanup phase timed out or failed. After `1`, the outcome of the broker work that did not finish is unknown: an order submission keeps its lease (reconcile the account before sending new signals), a stop amendment leaves the broker's own state in force, and a STOPPED sweep is retried. A daemon that crashed also exits 1, with its traceback in the log: every exit path, crash included, leaves the process immediately instead of running the interpreter's teardown.
+3. The daemon then stops itself: its loops, its listeners, the scheduler, its broker connections and the Twisted reactor's thread pool (`DEFAULT_CLEANUP_TIMEOUT_SECONDS` = 20 s per phase, six phases - loop cancel, listener cancel, scheduler stop, adapter disconnect, signal-archive close, reactor release; the archive close hands `SignalArchive.close` a deliberately tighter 5 s inner deadline - `live_runner/daemon_supervisor.py::CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS` - because the writer is a daemon thread and any leftover records die with the process).
+4. Exit code `0` on a clean shutdown, `1` if the drain or a cleanup phase timed out or failed. After `1`, check the journal for which phase failed: broker work that did not finish has an unknown outcome - an order submission keeps its lease (reconcile the account before sending new signals), a stop amendment leaves the broker's own state in force, and a STOPPED sweep is retried. A daemon that crashed also exits 1, with its traceback in the log: every exit path, crash included, leaves the process immediately instead of running the interpreter's teardown.
 5. A second signal forces an immediate exit (code `130`) and skips all cleanup. A Ctrl-C that lands before the handlers are installed - during startup - exits `130` too, the same code the interpreter would have reported.
 
 Shutdown itself never cancels or closes open orders or positions at the broker; they are left exactly as they were.
 
-Worst case the bounded shutdown takes 30 s (drain) plus 20 s for each of the 6 cleanup phases, then the daemon's own tail inside `run_daemon`: a bounded join of its worker threads - at most 30 s (`WORKER_JOIN_TIMEOUT_SECONDS`), because a worker still writing keeps the single-instance lock - and a bounded flush of the alert sink - at most 2 s (`SHUTDOWN_FLUSH_SECONDS`). That is 182 s in total before the daemon has even reported (`live_runner.shutdown.WORST_CASE_SHUTDOWN_SECONDS`; `tests/test_shutdown_budget_contract.py` pins that constant, this figure and the generated unit file together). The tail after the daemon has reported is bounded too: `main` closes the loop itself rather than letting `asyncio.run` do it, and waits at most 2 s (`EXIT_PATH_TIMEOUT_SECONDS`) for the tasks it cancelled to unwind. Closing the loop is not the end of it - a task that awaited a broker request in a worker thread honours its cancel and still leaves that thread running, and no deadline can reach it - so `main` then flushes the Sentry queue - at most 2 s (`SENTRY_FLUSH_TIMEOUT_SECONDS`) - and leaves the process with `os._exit`, which skips the interpreter's own teardown: that teardown would join every thread the bounded shutdown could not account for, with no deadline, and the join is what turns a shutdown that already reported its verdict into one the service manager SIGKILLs. So the whole window is 186 s, exit path included. On systemd the stop timeout has to stay above that so the unit is not SIGKILLed mid-shutdown: `scripts/setup_services.sh` generates `trading-daemon.service` with `TimeoutStopSec=240`. A hand-written unit needs the same, because a daemon that is killed before it finishes never reports its exit code - and a `1` is the operator's only signal that a broker outcome needs reconciliation.
+Worst case the bounded shutdown takes 30 s (drain) - `DEFAULT_DRAIN_TIMEOUT_SECONDS` - plus 20 s for each of the 6 cleanup phases - `DEFAULT_CLEANUP_TIMEOUT_SECONDS` - then the daemon's own tail inside `run_daemon`: a bounded join of its worker threads - at most 30 s (`WORKER_JOIN_TIMEOUT_SECONDS`), because a worker still writing keeps the single-instance lock - and a bounded flush of the alert sink - at most 2 s (`SHUTDOWN_FLUSH_SECONDS`). That is 182 s in total before the daemon has even reported (`live_runner.shutdown.WORST_CASE_SHUTDOWN_SECONDS`; `tests/test_shutdown_budget_contract.py` pins that constant, this figure and the generated unit file together). The tail after the daemon has reported is bounded too: `main` closes the loop itself rather than letting `asyncio.run` do it, and waits at most 2 s (`EXIT_PATH_TIMEOUT_SECONDS`) for the tasks it cancelled to unwind. Closing the loop is not the end of it - a task that awaited a broker request in a worker thread honours its cancel and still leaves that thread running, and no deadline can reach it - so `main` then flushes the Sentry queue - at most 2 s (`SENTRY_FLUSH_TIMEOUT_SECONDS`) - and leaves the process with `os._exit`, which skips the interpreter's own teardown: that teardown would join every thread the bounded shutdown could not account for, with no deadline, and the join is what turns a shutdown that already reported its verdict into one the service manager SIGKILLs. So the whole window is 186 s, exit path included. On systemd the stop timeout has to stay above that so the unit is not SIGKILLed mid-shutdown: `scripts/setup_services.sh` generates `trading-daemon.service` with `TimeoutStopSec=240`. A hand-written unit needs the same `TimeoutStopSec` **and `RestartPreventExitStatus=5`** - without the latter an exit-5 configuration refusal is retried every `RestartSec` forever - because a daemon that is killed before it finishes never reports its exit code - and a `1` is the operator's only signal that a broker outcome needs reconciliation.
 
 On Windows only Ctrl-C/Ctrl-Break (`SIGINT`) can be delivered; `SIGTERM` cannot, so stop the process with Ctrl-C.
 
@@ -1465,13 +1561,14 @@ or repointing is what you see again. The daemon does not block or stop: the oper
 
 For `internal` rows the daemon's alert reason comes from the runner itself
 (`live_runner.internal_strategy_runner.internal_runner_untradeable_reason`), so it names the actual
-blocker — the missing opt-in or the unresolvable strategy — instead of claiming no runner exists. The
-preflights keep the source-level answer (`live_runner.deployment_policy.untradeable_signal_source_reason`)
-and still warn on every ACTIVE `internal` row, opted in or not: they cannot see the per-deployment opt-in,
-so read their warning as "check the opt-in and the strategy name", not proof the row is dead.
+blocker — the missing opt-in or the unresolvable strategy — instead of claiming no runner exists.
+Both preflights apply the same refinement (#429): the YAML preflight sees the deployment's
+`settings` directly, and the `--check-db` preflight reads the stored `settings` column, so an opted-in
+`internal` row with a resolvable strategy is not warned as never-traded. What they cannot see is a
+strategy that fails to *load* (a runtime import error) — the runner's check resolves the target, it
+does not import it — so a clean preflight is still not proof the row trades.
 
-Both preflights warn for these rows using the same definition
-(`live_runner.deployment_policy.untradeable_signal_source_reason`), so a clean preflight no longer hides
+Both preflights warn for these rows, so a clean preflight no longer hides
 them, but they see different things:
 
 - **yaml preflight** (`live_runner/preflight.py`): warns for every ACTIVE deployment in the
@@ -1768,6 +1865,58 @@ so a trimming that hides an older conflict cannot happen there.
    repeat steps 3-5.
 
 `live_executions.commission` is a positive cost for every broker; a broker rebate cannot be stored as a negative cost, so the cTrader adapter stores it as `NULL` (fee unknown) and logs an ERROR — the fill is kept and net PnL stays flagged incomplete (#285). The first `init_db` of a build with this change converts existing cTrader rows once (`abs` of the stored value, recorded in `schema_data_migrations`). Stop the daemon (and any process on the same SQLite file) before starting the new build: an old build that still writes cTrader fills after the marker is recorded stores a raw negative charge that violates the positive-cost convention and is never converted (the marker is already recorded, and new-convention rebates are stored as NULL, so the stray negative is at least distinguishable). Roll out as stop, deploy, start; do not run old and new builds side by side.
+
+## Fills for signals this account does not own (#429)
+
+A fill is booked only against a signal that **exists and belongs to a
+deployment on the adapter's own account**. Both stream paths check this
+before inserting: Alpaca resolves the UUID `client_order_id` through
+`shared.database.get_live_signal_account_id`, and cTrader does the same for
+a parsed `clientOrderId` (the broker-order-id attribution path is already
+account-scoped). A second process trading the same broker account — or a
+client order id persisted under another account's deployment — produces
+fills that name a signal this daemon must never book: the
+`live_executions` foreign key only ever stopped the *unknown* case, and
+nothing stopped the *other account's* case.
+
+Such a fill is not inserted. The adapter logs one `ERROR` per dedupe id —
+`"fill for a signal not owned by this account (foreign or unattributed order),
+not booked"` with `alert: "foreign_order_fill_not_booked"` and a stable
+`alert_key: "foreign-fill:<account>:<dedupe-id>"` in the log `data` — and flags
+the account `ledger_reconciliation_required` (`cause`
+`alpaca_foreign_order_fill` / `ctrader_foreign_order_fill`), because the
+broker position the fill created still has no ledger explanation. The stored
+reconciliation cause for unknown-UUID Alpaca fills changed from
+`alpaca_unattributed_order_fill` to `alpaca_foreign_order_fill` in #521;
+reconciliation rows stored before this change keep the old cause, which is
+why `alpaca_unattributed_order_fill` remains a recognised
+`LedgerReconciliationCause`. Alpaca
+dedupes and keys per broker order id; cTrader dedupes and keys per deal when
+the event carries one (`deal:<id>`), otherwise per order/client id. The ERROR
+is deliberate: the stream cannot tell a foreign fill apart from an own fill
+whose registration was lost (#350 S1). Repeated deliveries of the same deal or
+order alert once per process. Investigate the other process or the mis-pointed
+client order id.
+
+The flag does **not** clear automatically: a foreign fill is never booked, so
+nothing writes `ledger_reconciliation_resolved`. After reconciling the broker
+position by hand, resolve it with
+`uv run python -m scripts.live_loss_breaker resolve-ledger-flag --account
+<account> --symbol <SYMBOL> --note "reconciled vs statement"`
+(`scripts/live_loss_breaker.py::_cmd_resolve_ledger_flag`). Until it is
+resolved, `live_runner/loss_breaker.py::account_deployment_trading_pnls`
+treats the account's deployment P&L as unmeasurable and the loss breaker fails
+closed for the account (`loss_breaker_pnl_unmeasurable`).
+
+Two own-fill cases can look unattributable here. A deployment re-pointed with
+`shared/database.py::update_live_deployment_account` while the old account
+still has an open position or resting protective legs keeps that exposure on
+the old account, but the signal row now names the new account; the old
+account's later fills are refused and flagged rather than booked into a
+deployment that lives elsewhere. Also, `live_runner/test_signal_trigger.py::_run`
+builds `AlpacaLiveAdapter` with `account_id=deployment_id`; it only submits
+today, but that is not the broker account id, so do not use it to exercise
+stream attribution.
 
 ## cTrader close fills attributed by broker order id
 

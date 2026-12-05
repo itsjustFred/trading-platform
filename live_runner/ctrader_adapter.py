@@ -9,7 +9,7 @@ import re
 import tempfile
 import time
 from collections import deque
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -59,6 +59,7 @@ from live_runner.brokers.ctrader import (
 )
 from live_runner.exit_signals import ExitBelowStepError
 from live_runner.ledger import writer as ledger_writer
+from live_runner.ledger.writer import LedgerReconciliationCause
 from live_runner.reconciliation.ctrader_scan import (
     BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
     CTraderBrokerCloseScan,
@@ -74,7 +75,9 @@ from shared.constants import DATA_DIR
 from shared.database import (
     find_live_signal_id_by_broker_order_id,
     find_live_signal_ids_by_broker_order_id,
+    flag_live_ledger_reconciliation,
     get_live_adapter_state,  # noqa: F401 - read by reconciliation.ctrader_scan via this module
+    get_live_deployment,
     get_live_signal_account_id,
     get_live_signal_broker_order_id,
     get_live_signal_metadata,
@@ -82,6 +85,8 @@ from shared.database import (
     get_live_signal_timestamp,
     is_exit_only_signal_metadata,
     list_live_account_open_position_lots,
+    list_live_deployments_for_account,
+    list_live_execution_broker_position_ids,
     list_live_signal_ids_for_reconciliation,
     save_live_execution,
     save_live_execution_up_to_cumulative,
@@ -1029,6 +1034,18 @@ def _deal_id_or_none(deal: Any | None) -> int | None:
     return deal_id if deal_id > 0 else None
 
 
+def _deal_position_id_or_none(deal: Any | None) -> int | None:
+    """The position a deal belongs to, or ``None`` when the broker sent none.
+
+    Same contract as :func:`_deal_id_or_none`: ``0`` is the protobuf default for
+    an unset ``positionId`` and must never be stored as a real id (#422).
+    """
+    if deal is None:
+        return None
+    position_id = int(getattr(deal, "positionId", 0) or 0)
+    return position_id if position_id > 0 else None
+
+
 def _lot_timestamp_ms(lot: Mapping[str, Any]) -> int | None:
     """An open-lot timestamp as unix ms, tolerant of DB datetime or epoch values."""
     timestamp = lot.get("timestamp")
@@ -1200,6 +1217,64 @@ _CTRADER_ACCOUNT_TYPES = {0: "hedged", 1: "netted", 2: "spread_betting"}
 #: asks again; without the window an unreachable broker would cost a full
 #: request timeout on every pass while the refusal already fails closed.
 _ACCOUNT_TYPE_RETRY_SECONDS = 60.0
+
+#: ``ProtoOANewOrderReq.label`` MaxLength per the cTrader Open API docs (not
+#: enforced by the installed protos).
+CTRADER_ORDER_LABEL_MAX_LENGTH = 100
+
+#: The only characters an order label may carry (#422). The label is built
+#: from the user-chosen strategy name, and nothing proves the broker accepts
+#: arbitrary text - a reject would block the entry the label only decorates,
+#: so anything outside this set is replaced, never sent.
+_ORDER_LABEL_SAFE_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+)
+
+
+def _sanitize_order_label(label: str) -> str:
+    """``label`` reduced to ``[A-Za-z0-9._-]``, capped at
+    ``CTRADER_ORDER_LABEL_MAX_LENGTH`` *bytes*.
+
+    The safe set is pure ASCII, so after sanitising the byte cap and the
+    character cap coincide; the encode/decode keeps the limit honest in bytes
+    whatever a future safe-set change does.
+    """
+    cleaned = "".join(
+        char if char in _ORDER_LABEL_SAFE_CHARS else "_" for char in str(label)
+    )
+    return cleaned.encode("utf-8")[:CTRADER_ORDER_LABEL_MAX_LENGTH].decode(
+        "utf-8", errors="ignore"
+    )
+
+#: Shortest deployment-id prefix the order label may use (#422): the
+#: maintainer's format is "first 8 characters of the deployment id plus the
+#: strategy name", lengthened only until it is unique among the account's
+#: deployments.
+_ORDER_LABEL_PREFIX_MIN_LENGTH = 8
+
+
+def _unique_order_label_prefix(deployment_id: str, sibling_ids: Iterable[str]) -> str:
+    """The shortest ``deployment_id`` prefix (>= 8 chars) no sibling shares (#422).
+
+    Two ids that agree on their first ``k`` characters need a ``k + 1`` prefix
+    to be told apart, so the length grows only until it clears every sibling -
+    symmetric on both sides, so two deployments can never compute the same
+    label prefix.
+    """
+    dep = str(deployment_id)
+    length = _ORDER_LABEL_PREFIX_MIN_LENGTH
+    for other in sibling_ids:
+        other = str(other)
+        if other == dep:
+            continue
+        common = 0
+        for left, right in zip(dep, other, strict=False):
+            if left != right:
+                break
+            common += 1
+        if common >= length:
+            length = common + 1
+    return dep[:length]
 
 
 def _reason_to_text(reason: Any) -> str:
@@ -1612,6 +1687,10 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         # ``_on_message``; only SpotEvent is rate-limited this way (a steady
         # drip cannot flood), every other dropped payload is logged each time.
         self._dropped_foreign_account_payload_types: set[int] = set()
+        # Order/deal ids of foreign-or-unattributed fills already alerted this
+        # process (#429): a second process trading the same account redelivers
+        # its fills, and one ERROR per deal is enough.
+        self._foreign_fill_alerted_ids: set[str] = set()
         # Monotonic per-adapter suffix plus a per-adapter random token for the
         # ``clientMsgId`` ``_send_request`` puts on the wire, so a NO RESPONSE
         # log line identifies the request and two adapters can never mint the
@@ -2808,7 +2887,23 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
     async def resolve_exit_position_target(
         self, symbol: str, entry_signal_id: str
     ) -> int | None:
-        """The open position ``entry_signal_id``'s order opened (#382).
+        """The open position ``entry_signal_id``'s order opened (#382, #422).
+
+        On a proven-hedging account the entry fill's ``deal.positionId`` is
+        persisted on ``live_executions`` (#422 step 3), and that record is the
+        cheapest exact answer: it resolves with no order-list read at all.
+        The persisted id still has to name a CURRENTLY open position - a
+        recorded id that is gone pins nothing (``None``, the step-2 refusal
+        path) rather than falling back to a guess - and several distinct
+        persisted ids for one entry are a ledger/broker disagreement that
+        fails closed.
+
+        The persisted path is hedging-only on purpose: on a netted book
+        several entries merge into one position, so ``positionId`` cannot
+        prove which entry a close belongs to - the order-list opener check
+        below is the only exclusivity proof there and stays the fallback for
+        every row that predates the column (and for an unreadable account
+        type, which counts as not-hedged).
 
         Each candidate position's orders are read and the opening order's
         ``clientOrderId`` (the persisted signal id, account-validated by
@@ -2825,6 +2920,20 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         wanted = str(entry_signal_id or "").strip()
         if not wanted:
             return None
+        if await self.account_type() == "hedged":
+            persisted = await asyncio.to_thread(
+                list_live_execution_broker_position_ids, wanted
+            )
+            if persisted:
+                if len(persisted) > 1:
+                    raise ValueError(
+                        f"cTrader entry {wanted} recorded several distinct "
+                        f"broker position ids {persisted}; refusing to guess "
+                        "the exit target."
+                    )
+                if persisted[0] in position_ids:
+                    return persisted[0]
+                return None
         matches = await self._entry_matching_position_ids(position_ids, wanted, upper)
         if len(matches) > 1:
             raise ValueError(
@@ -4195,6 +4304,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             # The deal id is positive here - this path returns early when `deal_id <= 0` - so the
             # stored value is the broker's real id, not a sentinel.
             broker_fill_id=_deal_id_or_none(deal),
+            # The position this fill belongs to (#422): on a hedging book it is
+            # the entry->position record the exit resolver prefers.
+            broker_position_id=_deal_position_id_or_none(deal),
         )
 
     async def _persist_recovered_deals(
@@ -4543,8 +4655,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     volume=order_volume,
                 )
             else:
+                order_label = await asyncio.to_thread(self._build_order_label, signal)
                 request = self._build_new_order_request(
-                    signal, symbol_id=symbol_id, volume=order_volume
+                    signal, symbol_id=symbol_id, volume=order_volume, label=order_label
                 )
 
             canonical_signal_id, created = await asyncio.to_thread(
@@ -4727,8 +4840,54 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         request.volume = broker_volume
         return request
 
+    def _build_order_label(self, signal: LiveSignal) -> str:
+        """The ``request.label`` deployment tag for one entry signal (#422).
+
+        Maintainer's format: the shortest deployment-id prefix of at least 8
+        characters that is unique among this account's deployments, plus the
+        deployment's strategy name, sanitised to ``[A-Za-z0-9._-]`` and capped
+        at the broker's 100-byte label limit. The label is for broker-side
+        visibility and recovery only -
+        attribution stays on ``clientOrderId = signal.id`` and ``positionId``.
+
+        Synchronous and DB-backed; ``submit_order`` calls it through
+        ``asyncio.to_thread``. A lookup failure degrades to the bare id
+        prefix: the label is advisory and must never block an entry.
+        """
+        deployment_id = str(getattr(signal, "deployment_id", "") or "").strip()
+        if not deployment_id:
+            return ""
+        strategy_name = ""
+        sibling_ids: list[str] = []
+        try:
+            deployment = get_live_deployment(deployment_id)
+            if deployment is not None:
+                strategy_name = str(deployment.strategy_name or "").strip()
+            sibling_ids = [
+                str(other.id)
+                for other in list_live_deployments_for_account(self.account_config_id)
+            ]
+        except Exception:  # except-kind: money-decision
+            logger.warning(
+                "cTrader order-label lookup failed; using the deployment-id prefix only",
+                extra={"data": {"deployment_id": deployment_id}},
+                exc_info=True,
+            )
+        if not strategy_name:
+            strategy_name = str(
+                (signal.metadata or {}).get("internal_strategy") or ""
+            ).strip()
+        prefix = _unique_order_label_prefix(deployment_id, sibling_ids)
+        label = f"{prefix}-{strategy_name}" if strategy_name else prefix
+        return _sanitize_order_label(label)
+
     def _build_new_order_request(
-        self, signal: LiveSignal, *, symbol_id: int, volume: int
+        self,
+        signal: LiveSignal,
+        *,
+        symbol_id: int,
+        volume: int,
+        label: str | None = None,
     ) -> Any:
         """Build the entry request for an already-resolved broker *volume*.
 
@@ -4764,6 +4923,12 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         )
         request.timeInForce = self._ProtoOATimeInForce.IMMEDIATE_OR_CANCEL
         request.clientOrderId = str(signal.id)
+        # #422: the deployment tag for broker-side visibility and recovery.
+        # Sanitised and truncated here, at the wire boundary, so no caller can
+        # send an oversized or broker-rejected label whatever it resolved.
+        order_label = _sanitize_order_label(str(label or "").strip())
+        if order_label:
+            request.label = order_label
         # One allowlist and one resolver for both levels (G19). Money parsing
         # is the only mode (maintainer decision 2026-11-29): a boolean level
         # refuses here instead of reaching the broker as the price 1.0, and a
@@ -7343,6 +7508,26 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     signal_id,
                     position_id=position_id,
                 )
+        if signal_id is not None:
+            # #429: the clientOrderId is only a claim. Book the fill solely
+            # when the signal it names exists AND belongs to a deployment on
+            # this account - a UUID persisted under another account's
+            # deployment would otherwise receive the fill (the foreign-key
+            # violation only ever covered the unknown case). Anything else is
+            # foreign or unattributed: alerted, flagged, never inserted.
+            signal_account_id = await asyncio.to_thread(
+                get_live_signal_account_id, str(signal_id)
+            )
+            if signal_account_id is None or str(signal_account_id) != str(
+                self.account_config_id
+            ):
+                self._alert_foreign_order_fill(
+                    order=order,
+                    deal=deal,
+                    order_id=order_id,
+                    client_order_id=client_order_id,
+                )
+                return
         if signal_id is None:
             # A ClosePositionReq has no clientOrderId of ours: the fill's id
             # is SDK-assigned, so the broker order id the submit persisted is
@@ -7430,6 +7615,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             # `_deal_id_or_none` keeps the protobuf `0` sentinel out of the column, so "the broker
             # told us nothing" stays distinguishable from "the broker said zero".
             broker_fill_id=_deal_id_or_none(deal),
+            # Same for the position the deal belongs to (#422).
+            broker_position_id=_deal_position_id_or_none(deal),
             order_type=self._order_type_name(order),
             requested_qty=self._requested_order_qty(order, fill_symbol),
         )
@@ -7531,6 +7718,65 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 },
             )
             return None
+
+    def _alert_foreign_order_fill(
+        self,
+        *,
+        order: Any | None,
+        deal: Any | None,
+        order_id: int | None,
+        client_order_id: str,
+    ) -> None:
+        """#429: a fill whose clientOrderId names no signal on THIS account.
+
+        A second process trading the same cTrader account - or a client order
+        id persisted under another account's deployment - produces fills this
+        daemon must never book. The stream cannot tell that apart from an own
+        fill whose registration was lost, so this keeps the unattributed ERROR
+        severity (#350 S1): the fill is not inserted, the account is flagged
+        for reconciliation (the broker position no ledger explains), and one
+        ERROR per deal - or per order when the event carries no deal - per
+        process carries a stable alert key.
+        """
+        dedupe_id = str(order_id or "") or str(client_order_id or "")
+        deal_id = _deal_id_or_none(deal)
+        if deal_id is not None:
+            dedupe_id = f"deal:{deal_id}"
+        if dedupe_id and dedupe_id in self._foreign_fill_alerted_ids:
+            return
+        symbol = (
+            self._fill_symbol_name(order_id=order_id, order=order, deal=deal) or ""
+        )
+        ledger_writer.flag_reconciliation(
+            account_id=self.account_config_id,
+            symbol=symbol,
+            cause=LedgerReconciliationCause.CTRADER_FOREIGN_ORDER_FILL,
+            detail={
+                "client_order_id": str(client_order_id or ""),
+                "order_id": str(order_id or ""),
+                "deal_id": deal_id,
+            },
+            flag_live_ledger_reconciliation=flag_live_ledger_reconciliation,
+        )
+        if dedupe_id:
+            self._foreign_fill_alerted_ids.add(dedupe_id)
+        logger.error(
+            "fill for a signal not owned by this account (foreign or "
+            "unattributed order), not booked",
+            extra={
+                "data": {
+                    "account_id": self.account_config_id,
+                    "symbol": symbol,
+                    "order_id": str(order_id or ""),
+                    "deal_id": deal_id,
+                    "client_order_id": str(client_order_id or ""),
+                    "alert": "foreign_order_fill_not_booked",
+                    "alert_key": (
+                        f"foreign-fill:{self.account_config_id}:{dedupe_id}"
+                    ),
+                }
+            },
+        )
 
     async def _exit_signal_uuid_for_order_id(
         self, order_id: int | None, *, position_id: int | None

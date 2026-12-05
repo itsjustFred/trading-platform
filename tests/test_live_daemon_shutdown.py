@@ -40,6 +40,7 @@ from typing import Any, NamedTuple
 import pytest
 
 import live_runner.daemon as daemon
+import live_runner.daemon_supervisor as supervisor
 import live_runner.shutdown as shutdown_module
 from live_runner.base_adapter import ControlOutcome
 from live_runner.daemon_cli import EXIT_WORKER_JOIN_TIMEOUT
@@ -923,7 +924,7 @@ def test_the_drain_runs_before_the_listener_tasks_are_cancelled(
         # The stop flag lands while the listener's order is half-way to the broker.
         coordinator.request("SIGTERM")
         cleanup = asyncio.create_task(
-            daemon._shutdown_cleanup(
+            supervisor.shutdown_cleanup(
                 loop_tasks=(),
                 active_listener_tasks={ACCOUNT_ID: listener},
                 active_adapters={ACCOUNT_ID: adapter},
@@ -1010,7 +1011,7 @@ def test_a_kill_switch_sweep_in_flight_is_drained_not_cancelled(
         # The stop flag lands while the flatten is half-way to the broker.
         coordinator.request("SIGTERM")
         cleanup = asyncio.create_task(
-            daemon._shutdown_cleanup(
+            supervisor.shutdown_cleanup(
                 loop_tasks=(),
                 active_listener_tasks={},
                 active_adapters={ACCOUNT_ID: adapter},
@@ -1204,7 +1205,7 @@ def test_one_hung_adapter_disconnect_does_not_leave_the_others_connected() -> No
     async def _probe() -> tuple[bool, dict[str, Any]]:
         coordinator.bind(asyncio.get_running_loop())
         active: dict[str, Any] = {"acc-hung": hung, "acc-ok": healthy}
-        ok = await daemon._shutdown_cleanup(
+        ok = await supervisor.shutdown_cleanup(
             loop_tasks=(),
             active_listener_tasks={},
             active_adapters=active,
@@ -1229,7 +1230,7 @@ def test_a_failed_adapter_disconnect_is_a_failed_phase() -> None:
 
     async def _probe() -> bool:
         coordinator.bind(asyncio.get_running_loop())
-        return await daemon._shutdown_cleanup(
+        return await supervisor.shutdown_cleanup(
             loop_tasks=(),
             active_listener_tasks={},
             active_adapters={"acc-1": adapter},
@@ -1265,7 +1266,7 @@ def test_cleanup_closes_connections_and_never_touches_broker_orders(
         listener = asyncio.create_task(_listener())
         await asyncio.sleep(0)
         active_adapters: dict[str, Any] = {ACCOUNT_ID: adapter}
-        ok = await daemon._shutdown_cleanup(
+        ok = await supervisor.shutdown_cleanup(
             loop_tasks=(),
             active_listener_tasks={ACCOUNT_ID: listener},
             active_adapters=active_adapters,
@@ -1294,7 +1295,7 @@ def test_a_failed_cleanup_phase_logs_its_traceback(
         raise RuntimeError("scheduler exploded")
 
     async def _probe() -> bool:
-        return await daemon._bounded(_boom(), timeout=1.0, phase="stop_scheduler")
+        return await supervisor.bounded_phase(_boom(), timeout=1.0, phase="stop_scheduler")
 
     with caplog.at_level("ERROR"):
         assert asyncio.run(_probe()) is False
@@ -1314,7 +1315,7 @@ def test_a_timed_out_cleanup_phase_is_reported_false_and_cancelled() -> None:
             raise
 
     async def _probe() -> bool:
-        return await daemon._bounded(_hang(), timeout=0.05, phase="stop_scheduler")
+        return await supervisor.bounded_phase(_hang(), timeout=0.05, phase="stop_scheduler")
 
     assert asyncio.run(_probe()) is False
     assert cancelled == [True]
@@ -1330,7 +1331,7 @@ def test_cleanup_reports_a_phase_that_fails_but_still_runs_the_rest() -> None:
 
     async def _probe() -> bool:
         coordinator.bind(asyncio.get_running_loop())
-        return await daemon._shutdown_cleanup(
+        return await supervisor.shutdown_cleanup(
             loop_tasks=(),
             active_listener_tasks={},
             active_adapters={ACCOUNT_ID: adapter},
@@ -2123,7 +2124,7 @@ def test_a_loop_task_that_ignores_its_cancel_cannot_hold_the_shutdown(
         loop_task = asyncio.create_task(_wedged_loop(), name="wedged-loop")
         await asyncio.sleep(0)
         started = time.monotonic()
-        ok = await daemon._shutdown_cleanup(
+        ok = await supervisor.shutdown_cleanup(
             loop_tasks=(loop_task,),
             active_listener_tasks={},
             active_adapters={},
@@ -2176,7 +2177,7 @@ def test_a_cleanup_phase_that_ignores_its_cancel_cannot_hold_the_shutdown(
 
     async def _probe() -> tuple[bool, float]:
         started = time.monotonic()
-        ok = await daemon._bounded(_wedged(), timeout=0.05, phase="stop_scheduler")
+        ok = await supervisor.bounded_phase(_wedged(), timeout=0.05, phase="stop_scheduler")
         return ok, time.monotonic() - started
 
     with caplog.at_level("ERROR"):
@@ -2206,8 +2207,8 @@ def test_a_listener_that_crashes_while_being_cancelled_fails_the_phase() -> None
     async def _probe() -> bool:
         task = asyncio.create_task(_crashing_listener())
         await asyncio.sleep(0)
-        return await daemon._bounded(
-            daemon._cancel_and_wait([task], timeout=5.0),
+        return await supervisor.bounded_phase(
+            supervisor.cancel_and_wait([task], timeout=5.0),
             timeout=5.0,
             phase="cancel_listeners",
         )
@@ -2247,7 +2248,7 @@ def test_a_reactor_release_that_never_returns_cannot_hold_the_shutdown(
     async def _probe() -> tuple[bool, float]:
         coordinator.bind(asyncio.get_running_loop())
         started = time.monotonic()
-        ok = await daemon._shutdown_cleanup(
+        ok = await supervisor.shutdown_cleanup(
             loop_tasks=(),
             active_listener_tasks={},
             active_adapters={},
