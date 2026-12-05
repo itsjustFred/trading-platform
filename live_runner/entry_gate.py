@@ -307,11 +307,30 @@ class EntryGate:
         # actually bind. An unreadable broker position quantity fails closed
         # (#263): the entry is refused rather than sized as if flat.
         try:
+            # #562: the account's working pending entries are read ONCE,
+            # before any position read, and shared with the deployment count
+            # below - one ``working_order_ids()`` round-trip per entry, and
+            # the read order that keeps a broker-side fill landing between
+            # the reads from ever counting zero. Skipped entirely when the
+            # adapter cannot report positions: the estimate then returns
+            # ``(None, 0.0)`` without touching the pending read, exactly as
+            # before.
+            pending_entries = (
+                await daemon._account_working_pending_entries(
+                    self.adapter, self.deployment
+                )
+                if daemon.adapter_implements(
+                    self.adapter, daemon.BaseLiveAdapter.get_positions
+                )
+                else None
+            )
             (
                 self._open_positions_count,
                 self._broker_exposure,
             ) = await daemon._broker_exposure_estimate(
-                self.adapter, self.deployment
+                self.adapter,
+                self.deployment,
+                pending_entries=pending_entries,
             )
         except daemon.UnreadableBrokerPositionQtyError as exc:
             daemon.logger.error(
@@ -370,6 +389,11 @@ class EntryGate:
                         self.adapter,
                         self.deployment,
                         account_positions_count=self._open_positions_count,
+                        own_pending_entries=(
+                            None
+                            if pending_entries is None
+                            else pending_entries.get(str(self.deployment.id))
+                        ),
                     ),
                     timeout=daemon.ATTRIBUTION_FETCH_TIMEOUT_SECONDS,
                 )

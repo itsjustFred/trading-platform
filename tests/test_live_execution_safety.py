@@ -2317,6 +2317,140 @@ def test_unreadable_working_orders_refuses_the_entry(isolated_db):
     assert adapter.submitted_signal is None
 
 
+def test_pending_filling_between_the_cap_reads_still_counts(isolated_db):
+    """#562 fix round: the working pending-entry read runs BEFORE the
+    position read, so a pending whose stop triggers in between can never
+    count zero times - the unsafe direction for the caps.
+
+    The double's ``get_positions`` returns the pre-fill snapshot and THEN
+    lands the fill (a position appears, the working ids clear): read in the
+    old order the position snapshot missed the fill AND the working read no
+    longer saw the order, so the caps counted 0 while a real position sat
+    at the broker. Read pending-first, the order is still working when the
+    pending read runs, so it counts once."""
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=1)
+    _seed_account_deployments(database, deployment)
+    signal_id = _persist_pending_entry(
+        database, str(deployment.id), broker_order_id="broker-order-1"
+    )
+
+    class _FillBetweenReadsAdapter(_PositionsAdapter):
+        async def get_positions(self) -> list[dict[str, Any]]:
+            snapshot = list(self.positions)
+            # The pending's stop triggers now: the fill lands and the order
+            # leaves the working book - AFTER this snapshot was taken.
+            self.positions.append(
+                {"symbol": "EURUSD", "qty": 1.0, "position_id": 7}
+            )
+            self.working = set()
+            return snapshot
+
+    adapter = _FillBetweenReadsAdapter(working={"broker-order-1", signal_id})
+
+    with pytest.raises(PositionLimitError) as excinfo:
+        asyncio.run(
+            submit_order_with_risk(adapter, deployment, _live_signal(deployment))
+        )
+
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count >= 1
+    assert adapter.submitted_signal is None
+
+
+def test_stopped_siblings_working_pending_still_counts(isolated_db):
+    """#562: ``list_live_deployments_for_account`` has no status filter on
+    purpose - a STOPPED deployment's uncancelled pending can still fill, so
+    it keeps counting against the account caps. A status filter added later
+    would silently drop it."""
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=1)
+    sibling = _deployment()
+    _seed_account_deployments(database, deployment, sibling)
+    database.update_live_deployment_status(str(sibling.id), "STOPPED")
+    working = {_persist_pending_entry(database, str(sibling.id))}
+    adapter = _PositionsAdapter(working=working)
+
+    with pytest.raises(PositionLimitError) as excinfo:
+        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count == 1
+    assert excinfo.value.limit == 1
+    assert adapter.submitted_signal is None
+
+
+def test_unreadable_sibling_listing_refuses_the_entry(
+    isolated_db, monkeypatch, live_runner_logs
+):
+    """#562 fail-closed pin: the account pending count needs EVERY deployment
+    sharing the account; when the sibling listing cannot be read the count is
+    unprovable, so the entry is refused - never silently counted as zero."""
+    from live_runner import daemon
+    from live_runner.daemon import UnreadableWorkingOrdersError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=2)
+    sibling = _deployment()
+    _seed_account_deployments(database, deployment, sibling)
+    _persist_pending_entry(database, str(sibling.id))
+
+    def _listing_down(_account_id: str):
+        raise RuntimeError("deployments endpoint down")
+
+    monkeypatch.setattr(
+        daemon, "list_live_deployments_for_account", _listing_down
+    )
+    adapter = _PositionsAdapter()
+
+    with pytest.raises(UnreadableWorkingOrdersError):
+        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert adapter.submitted_signal is None
+    assert any(
+        getattr(record, "data", {}).get("alert")
+        == "working_pending_entries_unreadable"
+        for record in live_runner_logs.records
+    )
+
+
+def test_unreadable_unfilled_entry_ledger_refuses_the_entry(
+    isolated_db, monkeypatch, live_runner_logs
+):
+    """#562 fail-closed pin: the ledger's unfilled-entry read feeds the same
+    count; when it fails for a deployment the pending count is unprovable,
+    so the entry is refused - never silently counted as zero."""
+    from live_runner import daemon
+    from live_runner.daemon import UnreadableWorkingOrdersError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=2)
+    _seed_account_deployments(database, deployment)
+    _persist_pending_entry(database, str(deployment.id))
+
+    def _ledger_down(*_args: Any, **_kwargs: Any):
+        raise RuntimeError("ledger read failed")
+
+    monkeypatch.setattr(
+        daemon, "list_live_deployment_unfilled_entry_orders", _ledger_down
+    )
+    adapter = _PositionsAdapter()
+
+    with pytest.raises(UnreadableWorkingOrdersError):
+        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert adapter.submitted_signal is None
+    assert any(
+        getattr(record, "data", {}).get("alert")
+        == "working_pending_entries_unreadable"
+        for record in live_runner_logs.records
+    )
+
+
 @pytest.fixture
 def live_runner_logs(caplog):
     """Capture ``live-runner`` records: that logger does not propagate (#263 alert)."""

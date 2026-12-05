@@ -592,6 +592,88 @@ def test_one_own_working_pending_entry_charges_one_deployment_slot(
     assert qty > 0
 
 
+def test_own_pending_filling_during_attribution_still_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#562 fix round: on the attributed path this deployment's own working
+    pendings are read BEFORE ``resolve_owned_positions`` reads the position
+    book - the same fill-between-reads rule as the account count. A pending
+    whose stop triggers inside that read must count: read position-first,
+    the snapshot predates the fill and the working read no longer sees the
+    order, so the deployment cap counted 0 while a real position existed."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=1)
+    sibling = make_live_deployment(
+        id=uuid4(), account_id=ACCOUNT, symbols=["MSFT"], timeframe="1h"
+    )
+    _siblings(monkeypatch, [deployment, sibling])
+    _entry_ids(monkeypatch, ["entry-signal-1"])
+    _unfilled_entry_refs(
+        monkeypatch,
+        {
+            str(deployment.id): [("pend-own-signal", "pend-own-broker")],
+            str(sibling.id): [],
+        },
+    )
+
+    class _FillDuringResolveAdapter(_Adapter):
+        async def resolve_owned_positions(self, owned_entry_signal_ids):
+            self.resolve_calls.append(
+                {str(signal_id) for signal_id in owned_entry_signal_ids}
+            )
+            resolution = self.resolution
+            # The pending's stop triggers while the position book is being
+            # read: the resolution was built from the pre-fill snapshot, but
+            # by the time the working-order read runs the order is gone and
+            # the position exists.
+            self.positions = _positions(1.0)
+            self.working = set()
+            return resolution
+
+    adapter = _FillDuringResolveAdapter(
+        positions=_positions(1.0, 1.0, 1.0),
+        account_type_value="hedged",
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(),
+            unresolved=(),
+            foreign_position_ids=(100, 101, 102),
+        ),
+        working={"pend-own-signal", "pend-own-broker"},
+    )
+
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _prepare(adapter, deployment)
+
+    assert excinfo.value.scope == "deployment"
+    assert excinfo.value.count >= 1
+    assert adapter.submitted == []
+
+
+def test_a_partially_filled_pending_occupies_two_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#562 pin: a pending entry that PARTIALLY filled occupies two slots
+    until the remainder resolves - the filled part is a broker position AND
+    the unfilled remainder is still a working order. Count == 2 is the
+    documented, fail-closed over-count; a later "fix" must not swing it to
+    0."""
+    deployment = _deployment(max_positions=10)
+    _siblings(monkeypatch, [deployment])
+    _unfilled_entry_refs(
+        monkeypatch,
+        {str(deployment.id): [("pend-part-signal", "pend-part-broker")]},
+    )
+    adapter = _Adapter(
+        positions=_positions(1.0),
+        working={"pend-part-signal", "pend-part-broker"},
+    )
+
+    count, _exposure = asyncio.run(
+        daemon._broker_exposure_estimate(adapter, deployment)
+    )
+
+    assert count == 2
+
+
 @dataclass
 class _LockProbeAdapter(_Adapter):
     """Records whether the account order-placement lock was held."""
