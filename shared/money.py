@@ -49,12 +49,16 @@ def is_bool_value(value: Any) -> bool:
     dtype = getattr(value, "dtype", None)
     if dtype is None:
         return False
-    # Exact spellings plus the ``bool[...]`` bracket form: ``bool``,
-    # pandas' nullable ``boolean`` and pyarrow-backed ``bool[pyarrow]`` are
-    # all boolean dtypes, and a cell lifted out of an arrow-backed frame
-    # can carry the last spelling (pre-mortem on #601). A bare prefix
-    # match is deliberately NOT used — a future dtype merely *named* like
-    # ``boolish`` must not be swept into the money-path refusal set.
+    # The dtype *kind* is the authority: ``"b"`` is boolean by definition,
+    # so numpy ``bool``, pandas' nullable ``boolean`` and pyarrow-backed
+    # ``bool[pyarrow]`` are all covered — including spellings a future
+    # pandas/numpy extension adds — while a dtype merely *named* like
+    # ``boolish`` (kind ``"O"``) is not swept into the refusal set
+    # (pre-mortem on #601). Dtypes without a ``kind`` fall back to the
+    # exact spellings plus the ``bool[...]`` bracket form.
+    kind = getattr(dtype, "kind", None)
+    if kind is not None:
+        return kind == "b"
     name = getattr(dtype, "name", None)
     if name is None:
         return False

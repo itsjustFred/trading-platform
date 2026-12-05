@@ -52,6 +52,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -214,7 +215,10 @@ class _Trail:
     stop_qty_oversized: bool = False
     #: Open times of unusable-close bars already reported, so a bad bar that
     #: stays the newest closed bar does not warn on every pass (#601).
-    reported_unusable_bars: set[datetime] = field(default_factory=set)
+    #: Bounded: a stuck trail must not grow it without limit.
+    reported_unusable_bars: deque[datetime] = field(
+        default_factory=lambda: deque(maxlen=256)
+    )
 
     @property
     def consecutive_failures(self) -> int:
@@ -743,7 +747,7 @@ class LiveTrailingStopManager:
         for bar_open_time, raw_close in closed.unusable:
             if bar_open_time in trail.reported_unusable_bars:
                 continue
-            trail.reported_unusable_bars.add(bar_open_time)
+            trail.reported_unusable_bars.append(bar_open_time)
             logger.warning(
                 "Live trailing stop skipping a bar with an unusable close; "
                 "the trail continues on the remaining bars",

@@ -770,6 +770,46 @@ def test_unusable_bar_close_never_becomes_an_entry_price(
     assert sent == []
 
 
+def test_unusable_bar_close_is_reevaluated_once_the_close_is_usable(
+    tmp_path: Path,
+) -> None:
+    """The skipped bar must NOT be consumed: the cursor holds at the last
+    processed bar, so a later pass with a usable close emits the bar's
+    signals instead of losing its exit intent for good (pre-mortem on
+    #601)."""
+
+    def strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        indicators = _indicators(tp_price=[110.0] * 30, direction=["LONG"] * 30)
+        return entries, exits, indicators, []
+
+    frame = _bars(count=30, last_open=BASE)
+    frame["close"] = frame["close"].astype(object)
+    frame.loc[frame.index[-1], "close"] = True
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(strategy))
+    adapter = FakeAdapter(frame)
+    deployment = _deployment()
+
+    asyncio.run(
+        runner.run_once([deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70))
+    )
+    assert sent == []
+
+    # The feed corrects itself: the same bar now carries a usable close and
+    # must be evaluated — the cursor never advanced past it.
+    frame.loc[frame.index[-1], "close"] = 103.4
+    asyncio.run(
+        runner.run_once(
+            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=90)
+        )
+    )
+    assert len(sent) == 1
+
+
 def test_entry_without_stop_or_tp_exits_on_strategy_signals(tmp_path: Path) -> None:
     """Maintainer decision (b): no TP is allowed — the position exits on the
     strategy's exits signal under the unbounded-TP policy, and the fallback
@@ -1809,6 +1849,24 @@ def test_broker_held_symbols_keeps_the_brokers_crypto_spelling(
     held = asyncio.run(runner._broker_held_symbols(adapter, deployment))
 
     assert held == {"BTCUSD"}
+
+
+def test_position_row_without_qty_counts_as_held(
+    tmp_path: Path,
+) -> None:
+    """A broker position row that states no ``qty`` is unreadable, not flat:
+    it counts as held like the boolean/unparseable branches so the entry
+    gate cannot read the book one position short (pre-mortem on #601)."""
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    adapter = FakeAdapter()
+    adapter.positions = [{"symbol": "AAPL"}]
+    deployment = _deployment()
+
+    held = asyncio.run(runner._broker_held_symbols(adapter, deployment))
+
+    assert held == {"AAPL"}
 
 
 def test_non_dict_position_row_disables_entries(

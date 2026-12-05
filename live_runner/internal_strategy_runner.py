@@ -1011,7 +1011,19 @@ class InternalStrategyRunner:
                 elif qty is not None:
                     qty_value = abs(float(qty))
                 else:
-                    qty_value = 0.0
+                    # A position row that states no quantity is unreadable,
+                    # not flat — same fail-safe as the boolean/unparseable
+                    # branches (pre-mortem on #601).
+                    self._report_once(
+                        deployment_id,
+                        f"broker_position_qty:{symbol}",
+                        "Broker position row states no qty; counting the "
+                        "position as held so no duplicate entry fires",
+                        level="warning",
+                        deployment_id=deployment_id,
+                        symbol=symbol,
+                    )
+                    qty_value = float("inf")
             except (TypeError, ValueError):
                 qty_value = float("inf")
             # An unparseable or non-finite qty, or the adapter's explicit
@@ -1447,6 +1459,16 @@ class InternalStrategyRunner:
             return
 
         intents: list[tuple[int, TradeSignal]] = []
+        # (#601) A bar skipped for an unusable close must NOT be consumed:
+        # its entry/exit intents were never emitted, so the cursor holds at
+        # the last consumed bar and the next pass re-evaluates it (bars that
+        # were evaluated re-emit identical idempotency keys — the persisted
+        # key dedups them). ``hold_open`` stays ``None`` only when the
+        # skipped bar is the first-ever candidate, in which case the cursor
+        # is left unset so the newest bar is retried next pass.
+        saw_unusable_skip = False
+        hold_open: pd.Timestamp | None = None
+        prev_candidate_open = last_processed
         # A signal is actionable only while the next bar is still forming:
         # grace for feed/tick jitter plus a small feed-lag allowance — never
         # a full extra bar, which would let a signal trade an hour late.
@@ -1457,6 +1479,8 @@ class InternalStrategyRunner:
         max_age = pd.Timedelta(seconds=SUBMIT_GRACE_SECONDS + feed_lag)
         for position in candidate_positions:
             bar_open_ts = pd.Timestamp(eval_frame.iloc[position]["timestamp"])
+            candidate_prev_open = prev_candidate_open
+            prev_candidate_open = bar_open_ts
             if session_bound:
                 effective = _effective_bar_close(calendar, bar_open_ts, bar_seconds)
                 if effective is None:
@@ -1520,6 +1544,9 @@ class InternalStrategyRunner:
                     close_raw=repr(raw_close),
                     level="warning",
                 )
+                saw_unusable_skip = True
+                if hold_open is None:
+                    hold_open = candidate_prev_open
                 continue
             open_time = pd.Timestamp(eval_frame.iloc[position]["timestamp"])
             common_metadata: dict[str, Any] = {
@@ -1784,8 +1811,15 @@ class InternalStrategyRunner:
 
         # Advance the cursor before submitting: a crash mid-submit must not
         # re-emit this bar's intents on restart (the persisted idempotency key
-        # is the second layer for the intents that did reach the broker).
-        self._last_bar[state_key] = latest_open
+        # is the second layer for the intents that did reach the broker). A
+        # bar skipped for an unusable close holds the cursor at the last
+        # consumed bar instead, so its signals are re-evaluated while they
+        # are still fresh rather than lost for good (pre-mortem on #601).
+        if saw_unusable_skip:
+            if hold_open is not None:
+                self._last_bar[state_key] = hold_open
+        else:
+            self._last_bar[state_key] = latest_open
 
         if any(
             str((signal.metadata or {}).get("signal_intent") or "")

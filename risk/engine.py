@@ -231,7 +231,10 @@ class RiskEngine:
         """Caller ceiling as a fraction of balance; ``math.inf`` = uncapped.
 
         ``inf`` is not JSON-safe, so decision metadata records it as
-        ``"uncapped"``.
+        ``"uncapped"``. This deliberately does NOT delegate to
+        ``_finite_number``: ``+inf`` is the documented "uncapped" value here
+        while it is refused for prices — the two helpers disagree on ``inf``
+        on purpose (#601).
         """
         if is_bool_value(value):
             raise ValueError(f"{field_name} must be numeric")
