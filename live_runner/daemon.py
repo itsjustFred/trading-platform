@@ -24,10 +24,10 @@ from typing import Any, Literal
 
 if __name__ == "__main__":
     # `python -m live_runner.daemon` runs THIS module, imports first: everything below (pandas, the
-    # broker SDKs, shared.database, the logger factory, Sentry) loads before any statement in this
-    # file. Answering the CLI here, before those imports, is what makes `--help` side-effect free:
-    # an agent - or an operator typo in a script - exits with usage instead of opening the live
-    # database, running the migrations and starting a second daemon (#310).
+    # broker SDKs, the database stores, the logger factory, Sentry) loads before any statement in
+    # this file. Answering the CLI here, before those imports, is what makes `--help` side-effect
+    # free: an agent - or an operator typo in a script - exits with usage instead of opening the
+    # live database, running the migrations and starting a second daemon (#310).
     #
     # Nested inside this guard, above the heavy imports: this path loads only
     # `live_runner.daemon_cli`, which imports the standard library alone.
@@ -56,6 +56,11 @@ from live_runner.accounts_env import (
 from live_runner.accounts_env import (
     resolve_path as resolve_accounts_env_path,
 )
+from live_runner.accounts_store import (
+    get_live_account,
+    list_live_accounts,
+    save_live_balance,
+)
 from live_runner.base_adapter import (
     EXIT_ONLY_RISK_SIZING_MODE,
     EXIT_REPROTECTION_METADATA_KEY,
@@ -81,6 +86,12 @@ from live_runner.base_adapter import (
 from live_runner.broker_reconciliation import run_broker_reconciliation_loop
 from live_runner.brokers import find_broker_spec
 from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_credentials_impl
+from live_runner.control_state import (
+    clear_live_deployment_stopped_enforced,
+    list_live_loss_breaker_states,
+    list_stopped_enforced_deployment_ids,
+    mark_live_deployment_stopped_enforced,
+)
 from live_runner.ctrader_adapter import CTraderAuthTerminalError
 from live_runner.daemon_supervisor import (
     ShutdownBudgetError,
@@ -103,6 +114,16 @@ from live_runner.deployment_policy import (
     untradeable_signal_source_reason,
 )
 from live_runner.deployment_validation import validate_deployment
+from live_runner.deployments_store import (
+    LIVE_DISPATCH_ENTRY_STATUSES,
+    LIVE_DISPATCH_EXIT_STATUSES,
+    LIVE_SUBMISSION_CLAIM_TTL_SECONDS,
+    claim_live_deployment_submission,
+    list_live_deployments,
+    list_live_deployments_for_account,
+    release_live_deployment_submission,
+    renew_live_deployment_submission,
+)
 from live_runner.exit_signals import (
     DEFAULT_QTY_TOLERANCE,
     EXIT_POSITION_SIDE_KEY,
@@ -140,6 +161,20 @@ from live_runner.kill_switch import (
     read_kill_switch_state,
     refuse_entry_while_halted,  # noqa: F401 - entry gate delegates via daemon attrs
     sweep_pending_entry_cancels,
+)
+from live_runner.ledger.store import (
+    LiveUnfilledEntryOrder,
+    flag_live_ledger_reconciliation,
+    get_account_net_filled_qty_by_deployment,
+    get_live_signal_metadata,
+    list_account_unfilled_exit_orders,
+    list_live_deployment_entry_signal_ids,
+    list_live_deployment_open_position_lots,
+    list_live_deployment_order_refs_by_symbol,
+    list_live_deployment_pending_entry_orders,
+    list_live_deployment_unfilled_entry_orders,
+    list_live_deployment_unfilled_exit_orders,
+    save_live_signal_rejection,
 )
 from live_runner.ledger.writer import LedgerReconciliationCause, flag_reconciliation
 from live_runner.loss_breaker import (
@@ -222,37 +257,6 @@ from risk.signal_levels import (
 from scheduler.scheduler import ServiceScheduler
 from shared.alerts import SHUTDOWN_FLUSH_SECONDS, close_alert_sink, install_alert_sink
 from shared.constants import normalize_timeframe
-from shared.database import (
-    LIVE_DISPATCH_ENTRY_STATUSES,
-    LIVE_DISPATCH_EXIT_STATUSES,
-    LIVE_SUBMISSION_CLAIM_TTL_SECONDS,
-    LiveUnfilledEntryOrder,
-    claim_live_deployment_submission,
-    clear_live_deployment_stopped_enforced,
-    flag_live_ledger_reconciliation,
-    get_account_net_filled_qty_by_deployment,
-    get_live_account,
-    get_live_signal_metadata,
-    list_account_unfilled_exit_orders,
-    list_live_accounts,
-    list_live_deployment_entry_signal_ids,
-    list_live_deployment_open_position_lots,
-    list_live_deployment_order_refs_by_symbol,
-    list_live_deployment_pending_entry_orders,
-    list_live_deployment_unfilled_entry_orders,
-    list_live_deployment_unfilled_exit_orders,
-    list_live_deployments,
-    list_live_deployments_for_account,
-    list_live_loss_breaker_states,
-    list_services,
-    list_stopped_enforced_deployment_ids,
-    mark_live_deployment_stopped_enforced,
-    release_live_deployment_submission,
-    renew_live_deployment_submission,
-    save_live_balance,
-    save_live_signal_rejection,
-    update_service_status,
-)
 from shared.db.core import DatabaseFileUnresolvableError
 from shared.fill_keys import canonical_utc_timestamp
 from shared.logging import ensure_log_dir, get_logger
@@ -268,6 +272,10 @@ from shared.models import (
 )
 from shared.money import is_bool_value
 from shared.sentry import capture_exception, flush_sentry, initialize_sentry
+from shared.services_store import (
+    list_services,
+    update_service_status,
+)
 from shared.single_instance import (
     SingleInstanceError,
     SingleInstanceLock,
@@ -3301,7 +3309,7 @@ def trade_signal_to_live_signal(
 #: Statuses a deployment may open a new position from. Only ACTIVE: a pause or a stop
 #: blocks entries in every wording of the rule.
 #:
-#: Derived from the shared tuple in ``shared/database.py`` so this gate, the atomic
+#: Derived from the shared tuple in ``deployments_store`` so this gate, the atomic
 #: submission claim's SQL and the conflict halt's exempt set always widen together.
 ENTRY_DISPATCH_STATUSES = frozenset(LIVE_DISPATCH_ENTRY_STATUSES)
 

@@ -32,6 +32,7 @@ from live_runner.base_adapter import (
     LiveQuote,
     is_order_not_submitted,
 )
+from live_runner.control_state import list_live_control_audit
 from live_runner.pre_submit_caps import (
     PreSubmitCapViolation,
     enforce_pre_submit_caps,
@@ -39,7 +40,6 @@ from live_runner.pre_submit_caps import (
     validate_pre_submit_cap_settings,
 )
 from risk.config import RiskConfig
-from shared.database import list_live_control_audit
 from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig, LiveSignal
 from tests.builders import make_live_deployment, make_live_signal
@@ -1179,7 +1179,7 @@ def test_create_live_deployment_rejects_invalid_cap_settings(
     """``create_live_deployment`` must refuse malformed cap settings.
 
     Pins the ``validate_pre_submit_cap_settings(deployment.settings)`` call in
-    ``shared/database.py``: a mutant that drops it would store a cap the first
+    the ledger store: a mutant that drops it would store a cap the first
     order is only refused by at submit time.
     """
     database, _, _ = isolated_db_sandbox

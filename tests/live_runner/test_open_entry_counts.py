@@ -215,7 +215,7 @@ def test_short_entries_count_and_reduce(isolated_db) -> None:
 def test_exit_fill_tolerance_boundary(isolated_db) -> None:
     """A residual at or below ``_EXIT_FILL_TOLERANCE`` does not count; one
     share above it does."""
-    from shared.database import _EXIT_FILL_TOLERANCE
+    from live_runner.ledger.store import _EXIT_FILL_TOLERANCE
     from tests.conftest import seed_live_deployments
 
     database, _engine, _data_dir = isolated_db
@@ -718,7 +718,10 @@ def test_pending_entry_exactly_at_fill_tolerance_is_not_listed(isolated_db) -> N
     ``requested - _EXIT_FILL_TOLERANCE`` has no quantity outstanding — the
     ``<`` comparison must drop it, a ``<=`` would keep a dead row listed
     forever."""
-    from shared.database import _EXIT_FILL_TOLERANCE, list_live_deployment_pending_entry_orders
+    from live_runner.ledger.store import (
+        _EXIT_FILL_TOLERANCE,
+        list_live_deployment_pending_entry_orders,
+    )
     from tests.conftest import seed_live_deployments
 
     database, _engine, _dir = isolated_db
@@ -739,7 +742,7 @@ def test_plain_entry_is_not_listed_as_a_pending(isolated_db) -> None:
     must keep its ``pending_entry_order_type`` filter — a plain unfilled
     market entry is not a resting pending and must not feed the expiry or
     supersede sweeps."""
-    from shared.database import list_live_deployment_pending_entry_orders
+    from live_runner.ledger.store import list_live_deployment_pending_entry_orders
     from tests.conftest import seed_live_deployments
 
     database, _engine, _dir = isolated_db

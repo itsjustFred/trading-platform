@@ -255,7 +255,7 @@ on it.
 
 Both limits come per deployment from `settings`, never from signal metadata, and are
 validated by `risk.live.entry_gate_settings()`: when the deployment is created
-(`shared.database.create_live_deployment` and the API endpoint, 400) and again on dispatch
+(`live_runner.deployments_store.create_live_deployment` and the API endpoint, 400) and again on dispatch
 (fail-closed, before the quote fetch):
 
 | Setting | Default | Valid |

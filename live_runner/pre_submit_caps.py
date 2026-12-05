@@ -334,7 +334,7 @@ async def _record_cap_audit(
 ) -> None:
     """Append a cap decision to the live audit trail; never masks it."""
     try:
-        from shared.database import record_live_control_audit
+        from live_runner.control_state import record_live_control_audit
 
         await asyncio.to_thread(
             record_live_control_audit,

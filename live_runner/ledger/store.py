@@ -1,28 +1,23 @@
-"""Live-trading ledger and control-state storage.
+"""Live signal/execution ledger storage.
 
-Backtest/portfolio/grid storage lives in ``shared.backtest_store``, task and
-verification-evidence storage in ``shared.tasks_store``, and engine/session/
-migrations in ``shared.db.core``. This module keeps the live signal/execution
-ledger, deployments, accounts, services, kill switch and loss-breaker state.
+Split out of ``shared/database.py`` by owner (S01): everything that records
+or reads what the live deployments actually did - signals, executions,
+broker-side closes, reconciliation flags, positions and replay payloads.
+Engine/session/migrations stay in ``shared.db.core``; table models stay in
+``shared.db.live_models``.
 """
-
 from __future__ import annotations
 
 import hashlib
 import math
-import threading
 from collections.abc import (
-    Callable,
     Collection,
     Iterable,
     Mapping,
 )
-from dataclasses import (
-    dataclass,
-)
+from dataclasses import dataclass
 from datetime import (
     datetime,
-    timedelta,
     timezone,
 )
 from typing import (
@@ -31,56 +26,51 @@ from typing import (
 from uuid import (
     NAMESPACE_URL,
     UUID,
-    uuid4,
     uuid5,
 )
 
 from sqlalchemy import (
-    JSON,
-    Boolean,
-    Column,
-    String,
-    Text,
-    UniqueConstraint,
     and_,
     case,
-    delete,
     func,
     or_,
-    text,
-    update,
 )
 from sqlalchemy.exc import (
     IntegrityError,
 )
 from sqlmodel import (
-    Field,
     Session,
-    SQLModel,
     select,
 )
 from sqlmodel.sql.expression import (
     SelectOfScalar,
 )
 
+from live_runner.control_state import (
+    _pause_live_deployment_for_conflict,
+    record_live_control_audit,
+)
 from shared.alpaca_symbols import (
     crypto_pair_key,
 )
-from shared.constants import (
-    normalize_symbols,
-)
 from shared.db.core import (
-    _SQLITE_BEGIN_IMMEDIATE,
-    _lift_optional_datetime,
-    _lift_optional_float,
-    _lift_optional_text,
-    _normalize_optional_id,
-    _utcnow_naive,
+    _SQLITE_BEGIN_IMMEDIATE,  # noqa: PLC2701
+    _lift_optional_datetime,  # noqa: PLC2701
+    _lift_optional_float,  # noqa: PLC2701
+    _naive_utc,  # noqa: PLC2701
+    _normalize_optional_id,  # noqa: PLC2701
     get_session,
     init_db,
 )
-from shared.deployment_source import (
-    resolve_signal_source_columns,
+from shared.db.live_models import (
+    BROKER_ORDER_CONFLICTS_KEY,
+    LiveBalanceModel,
+    LiveControlAuditModel,
+    LiveDeploymentModel,
+    LiveExecutionModel,
+    LiveSignalModel,
+    LiveSignalRejectionModel,
+    _live_signal_quote_snapshot_fields,  # noqa: PLC2701
 )
 from shared.fill_keys import (
     canonical_utc_timestamp,
@@ -89,923 +79,13 @@ from shared.logging import get_logger
 from shared.models import (
     PRICE_DERIVED,
     PRICE_DERIVED_UNAVAILABLE,
-    STORED_ROW_CONTEXT,
-    LiveAccountConfig,
     LiveBalanceRecord,
-    LiveDeploymentConfig,
     LiveExecution,
-    LiveLossBreakerRecord,
     LiveSignal,
-    Service,
-    ServiceStatus,
-    ServiceType,
     execution_price_is_usable,
-    validate_commission_cost,
-)
-from shared.trailing import (
-    validate_live_deployment_trailing_mode,
 )
 
 logger = get_logger("database")
-
-
-
-
-def _deployment_trailing_timeframe(deployment: Any) -> str:
-    """The timeframe a deployment signals on (signal_config override, else its own)."""
-    return deployment.signal_timeframe
-
-
-
-#: Metadata keys projected into the ``live_signals`` quote-snapshot columns
-#: (#134). The #125 entry-deviation gate writes all of them on accepted
-#: entries; exits and pre-gate refusals leave them absent, which the columns
-#: record as NULL.
-_LIVE_SIGNAL_QUOTE_FLOAT_METADATA_KEYS = (
-    "entry_quote_bid",
-    "entry_quote_ask",
-    "entry_quote_price",
-)
-
-_LIVE_SIGNAL_QUOTE_TEXT_METADATA_KEYS = (
-    "entry_quote_side",
-    "entry_quote_source",
-    "entry_quote_time_source",
-)
-
-
-#: Metadata keys projected into the ``live_signals`` timing columns (#134).
-#: ``received_at`` is the producer-stated time (Discord message ``created_at``);
-#: ``signal_timestamp`` is the fallback producer stamp internal/replay signals
-#: carry. ``received_at_local`` is stamped by the Discord source when this
-#: process handled the message. ``timestamp`` is deliberately NOT a fallback:
-#: it is ambiguous producer-vs-processing time.
-_LIVE_SIGNAL_PRODUCER_AT_METADATA_KEYS = ("received_at", "signal_timestamp")
-
-_LIVE_SIGNAL_TIMING_METADATA_KEYS = {
-    "producer_at": _LIVE_SIGNAL_PRODUCER_AT_METADATA_KEYS,
-    "message_received_at": ("received_at_local",),
-}
-
-
-
-def _live_signal_quote_snapshot_fields(metadata: Mapping[str, Any]) -> dict[str, Any]:
-    """Column values for the #134 quote snapshot, lifted from signal metadata.
-
-    Analytics only: this projection runs inside the order path, so it must
-    never raise - a malformed producer value degrades the whole snapshot to
-    NULLs with a warning rather than vetoing the trade.
-    """
-    field_names = (
-        list(_LIVE_SIGNAL_QUOTE_FLOAT_METADATA_KEYS)
-        + list(_LIVE_SIGNAL_QUOTE_TEXT_METADATA_KEYS)
-        + ["entry_quote_time"]
-        + list(_LIVE_SIGNAL_TIMING_METADATA_KEYS)
-    )
-    fields: dict[str, Any] = {name: None for name in field_names}
-    try:
-        for key in _LIVE_SIGNAL_QUOTE_FLOAT_METADATA_KEYS:
-            fields[key] = _lift_optional_float(metadata.get(key))
-        for key in _LIVE_SIGNAL_QUOTE_TEXT_METADATA_KEYS:
-            fields[key] = _lift_optional_text(metadata.get(key))
-        fields["entry_quote_time"] = _lift_optional_datetime(
-            metadata.get("entry_quote_time")
-        )
-        for column, keys in _LIVE_SIGNAL_TIMING_METADATA_KEYS.items():
-            value = None
-            for key in keys:
-                value = _lift_optional_datetime(metadata.get(key))
-                if value is not None:
-                    break
-            fields[column] = value
-    except Exception:
-        logger.warning(
-            "Live signal quote snapshot projection failed; storing NULLs",
-            extra={"data": {"error": "projection_failed"}},
-            exc_info=True,
-        )
-        return {name: None for name in field_names}
-    return fields
-
-
-
-class LiveSignalModel(SQLModel, table=True):
-    __tablename__ = "live_signals"
-
-    id: str = Field(primary_key=True, default_factory=lambda: str(uuid4()))
-    # Declared here, not only by `_migrate_schema`. A schema built by `create_all` used to have no
-    # foreign key on this column at all, so whether an orphan signal was even possible depended on
-    # which path created the database - and two test fixtures were relying on the difference. The
-    # migration still exists because SQLite cannot add a foreign key to an existing table; it now
-    # only has work to do on databases that predate this declaration.
-    deployment_id: str = Field(foreign_key="live_deployments.id", index=True)
-    symbol: str = Field(index=True)
-    action: str = Field(index=True)
-    theoretical_price: float = Field(default=0.0)
-    timestamp: datetime = Field(index=True)
-    # Production stores DEFAULT 'internal' on this column; the model declared only the Python-side
-    # default, so a fresh install produced a NOT NULL column with no database default. `index` moves
-    # onto the Column because SQLAlchemy rejects it on Field when `sa_column` is given.
-    source: str = Field(
-        default="internal",
-        sa_column=Column("source", String, nullable=False, index=True,
-                         server_default=text("'internal'")),
-    )
-    broker_order_id: str = Field(
-        default="",
-        sa_column=Column("broker_order_id", String, nullable=False, index=True,
-                         server_default=text("''")),
-    )
-    discord_message_id: str | None = Field(
-        default=None,
-        sa_column=Column("discord_message_id", String, nullable=True, index=True),
-    )
-    # C1: idempotency key for non-Discord signals (internal/replay). Discord
-    # redeliveries dedup on (deployment_id, discord_message_id); everything
-    # else carries a producer-stable key here so a redelivery returns the
-    # canonical row instead of opening a second broker order.
-    idempotency_key: str | None = Field(
-        default=None,
-        sa_column=Column("idempotency_key", String, nullable=True, index=True),
-    )
-    # ── Quote snapshot and timing (#134) ──────────────────────────────────────
-    #
-    # The #125 entry-deviation gate already writes the broker quote it judged
-    # into signal metadata (`entry_quote_*`). These columns project the same
-    # values so the slippage decomposition can join on them without parsing
-    # JSON, and so a fill whose signal carries no snapshot is visibly flagged
-    # rather than silently zero. All nullable: exits never see the gate, and
-    # rows written before this change have no snapshot - "no snapshot" must
-    # stay distinguishable from "snapshot at zero".
-    entry_quote_bid: float | None = Field(default=None, nullable=True)
-    entry_quote_ask: float | None = Field(default=None, nullable=True)
-    entry_quote_side: str | None = Field(default=None, nullable=True)
-    entry_quote_price: float | None = Field(default=None, nullable=True)
-    entry_quote_time: datetime | None = Field(default=None, nullable=True)
-    entry_quote_source: str | None = Field(default=None, nullable=True)
-    entry_quote_time_source: str | None = Field(default=None, nullable=True)
-    # Timing chain for one order: when the producer stamped the signal
-    # (Discord message ``created_at``), when this process received it, when the
-    # order request was sent to the broker and when the broker answered. The
-    # last two are written by ``set_live_signal_broker_order_id`` after the
-    # submit call returns; a signal whose order outcome is unknown keeps them
-    # NULL, which is exactly the flag a later audit needs.
-    producer_at: datetime | None = Field(default=None, nullable=True)
-    message_received_at: datetime | None = Field(default=None, nullable=True)
-    order_submitted_at: datetime | None = Field(default=None, nullable=True)
-    broker_ack_at: datetime | None = Field(default=None, nullable=True)
-    metadata_json: dict[str, Any] = Field(
-        default_factory=dict, sa_column=Column("metadata", JSON, nullable=False)
-    )
-
-    @classmethod
-    def from_live_signal(cls, signal: LiveSignal) -> "LiveSignalModel":
-        discord_msg_id = _normalize_optional_id(signal.metadata.get("discord_message_id"))
-        broker_order_id = _normalize_optional_id(signal.metadata.get("broker_order_id")) or ""
-        idempotency_key = _normalize_optional_id(signal.metadata.get("idempotency_key"))
-        metadata = dict(signal.metadata)
-        if BROKER_ORDER_CONFLICTS_KEY in metadata:
-            # The conflict ledger is the only writer of this key; a producer must not be able
-            # to pre-seed or forge the list of untracked broker orders.
-            logger.warning(
-                "Dropping producer-supplied %s from live signal metadata (signal_id=%s)",
-                BROKER_ORDER_CONFLICTS_KEY,
-                signal.id,
-            )
-            del metadata[BROKER_ORDER_CONFLICTS_KEY]
-
-        return cls(
-            id=str(signal.id),
-            deployment_id=signal.deployment_id,
-            symbol=signal.symbol,
-            action=signal.action,
-            theoretical_price=signal.theoretical_price,
-            timestamp=(
-                signal.timestamp.replace(tzinfo=timezone.utc)
-                if signal.timestamp.tzinfo is None
-                else signal.timestamp.astimezone(timezone.utc)
-            ),
-            source=str(signal.metadata.get("source", "internal")),
-            broker_order_id=broker_order_id or "",
-            discord_message_id=discord_msg_id,
-            idempotency_key=idempotency_key,
-            **_live_signal_quote_snapshot_fields(signal.metadata),
-            metadata_json=metadata,
-        )
-
-    def to_live_signal(self) -> LiveSignal:
-        return LiveSignal(
-            id=self.id,
-            deployment_id=self.deployment_id,
-            symbol=self.symbol,
-            action=self.action,
-            theoretical_price=self.theoretical_price,
-            timestamp=self.timestamp,
-            metadata={
-                **(self.metadata_json or {}),
-                "source": self.source or "internal",
-                **(
-                    {"discord_message_id": self.discord_message_id}
-                    if self.discord_message_id
-                    else {}
-                ),
-            },
-        )
-
-
-
-class LiveExecutionModel(SQLModel, table=True):
-    __tablename__ = "live_executions"
-
-    id: str = Field(primary_key=True)
-    signal_id: str = Field(foreign_key="live_signals.id", index=True)
-    actual_price: float = Field(default=0.0)
-    filled_qty: float = Field(default=0.0)
-    # NULL is "fee not known yet" and 0.0 a known zero (#124). Nullable with no default, for the
-    # same reason as `actual_price_observed`: a default would fabricate a fee nobody stated.
-    # `_make_live_executions_commission_nullable` relaxes the NOT NULL a legacy table carries.
-    commission: float | None = Field(default=None, nullable=True)
-    timestamp: datetime = Field(index=True)
-    broker_order_id: str = Field(index=True)
-    dedupe_key: str | None = Field(
-        default=None,
-        sa_column=Column("dedupe_key", String, nullable=True, unique=True, index=True),
-    )
-    # The broker's own per-fill id. Nullable and unindexed on purpose: it is *evidence*, not a
-    # uniqueness constraint - `dedupe_key` is what enforces uniqueness, and indexing this would
-    # invite reading it as one. Adapters with no such id leave it NULL.
-    broker_fill_id: int | None = Field(default=None, nullable=True)
-    # The broker's per-position id the fill belongs to (cTrader `deal.positionId`, #422).
-    # Same contract as `broker_fill_id`: evidence, not a constraint - nullable, unindexed,
-    # and NULL both for adapters with no such id and for rows written before the column.
-    broker_position_id: int | None = Field(default=None, nullable=True)
-    # Whether `actual_price` is a price the broker stated: `observed`, `sent_bad`,
-    # `absent`, or - for a reconcile remainder - `derived` / `derived_unavailable`.
-    # Nullable and with no database default: a row written before this column existed has no
-    # verdict, and "no verdict" must not be fabricated into "observed".
-    actual_price_observed: str | None = Field(default=None, nullable=True)
-    # Order context for the slippage decomposition (#134): the broker's own
-    # order-type label and the quantity the order requested, in the same qty
-    # units as `filled_qty`. Both stay NULL when the broker payload does not
-    # state them - never an invented value.
-    order_type: str | None = Field(default=None, nullable=True)
-    requested_qty: float | None = Field(default=None, nullable=True)
-
-    @classmethod
-    def from_live_execution(cls, execution: LiveExecution) -> "LiveExecutionModel":
-        return cls(
-            id=str(execution.id),
-            signal_id=str(execution.signal_id),
-            actual_price=execution.actual_price,
-            filled_qty=execution.filled_qty,
-            # The write guard again at the persistence boundary (#285): `LiveExecution`
-            # already validates, but `model_construct` or a future caller could bypass
-            # it, and a wrong-sign commission silently flips `gross - commission` PnL.
-            # SQLModel table models do not run pydantic validators, so the check is
-            # explicit here - the funnel every save path (plain and cumulative) uses.
-            commission=validate_commission_cost(execution.commission),
-            timestamp=execution.timestamp,
-            broker_order_id=execution.broker_order_id,
-            dedupe_key=(str(execution.dedupe_key).strip() or None)
-            if execution.dedupe_key is not None
-            else None,
-            broker_fill_id=execution.broker_fill_id,
-            broker_position_id=execution.broker_position_id,
-            actual_price_observed=execution.actual_price_observed,
-            order_type=_lift_optional_text(execution.order_type),
-            requested_qty=(
-                _lift_optional_float(execution.requested_qty)
-                if execution.requested_qty is not None
-                else None
-            ),
-        )
-
-    def to_live_execution(self) -> LiveExecution:
-        """Rehydrate the domain model — the ``commission`` guard runs again on read.
-
-        ``LiveExecution`` validates ``commission`` (#285), so a row stored before the
-        guard existed (or written around it, e.g. via ``session.add``) with a negative
-        cost raises ``ValidationError`` here instead of silently flipping
-        ``gross - commission`` net PnL. ``init_db``'s one-time
-        ``_migrate_ctrader_commission_to_cost`` ``abs``-converted legacy negatives on
-        resolved cTrader accounts — orphan rows whose broker cannot be determined are
-        skipped — so this fires on corrupt data or such orphans.
-        """
-        return LiveExecution(
-            id=self.id,
-            signal_id=self.signal_id,
-            actual_price=self.actual_price,
-            filled_qty=self.filled_qty,
-            commission=self.commission,
-            timestamp=self.timestamp,
-            broker_order_id=self.broker_order_id,
-            dedupe_key=self.dedupe_key,
-            broker_fill_id=self.broker_fill_id,
-            broker_position_id=self.broker_position_id,
-            actual_price_observed=self.actual_price_observed,
-            order_type=self.order_type,
-            requested_qty=self.requested_qty,
-        )
-
-
-
-class LiveSignalRejectionModel(SQLModel, table=True):
-    """A live signal refused before its order reached the broker (#134).
-
-    Rejections are part of the cost picture a later slippage model needs: a
-    signal the entry-deviation gate refused still carries the quote it was
-    judged against, and a signal refused earlier still carries its provenance
-    and timing. These rows deliberately live OUTSIDE ``live_signals``: a
-    ``live_signals`` row asserts "an order may exist for this signal", which
-    dedupe, reconciliation and recovery all rely on. A rejection has no order,
-    so it gets its own table rather than a status column that every one of
-    those readers would have to learn to ignore.
-
-    The quote/timing columns mirror the ``live_signals`` #134 projection so a
-    rejection and an accepted signal answer the same questions. All nullable:
-    a refusal before the gate ran has no quote, and "no quote" must stay
-    distinguishable from "quote at zero".
-    """
-
-    __tablename__ = "live_signal_rejections"
-
-    id: str = Field(primary_key=True, default_factory=lambda: str(uuid4()))
-    deployment_id: str = Field(foreign_key="live_deployments.id", index=True)
-    # The in-memory ``LiveSignal.id`` that was refused. Not a foreign key:
-    # refused signals never get a ``live_signals`` row.
-    signal_id: str = Field(index=True)
-    symbol: str = Field(index=True)
-    action: str
-    theoretical_price: float = Field(default=0.0)
-    # When the daemon evaluated the signal (``LiveSignal.timestamp``).
-    timestamp: datetime = Field(index=True)
-    # Where the refusal happened (e.g. ``prepare``, ``prepare_exit``) and why
-    # (``str(exc)``). ``gate_rejection_rule`` carries the entry-deviation
-    # gate's rule name when the refusal came from it.
-    stage: str
-    reason: str = Field(sa_column=Column("reason", Text, nullable=False))
-    gate_rejection_rule: str | None = Field(default=None, nullable=True)
-    source: str = Field(default="internal")
-    discord_message_id: str | None = Field(default=None, nullable=True)
-    idempotency_key: str | None = Field(default=None, nullable=True)
-    producer_at: datetime | None = Field(default=None, nullable=True)
-    message_received_at: datetime | None = Field(default=None, nullable=True)
-    entry_quote_bid: float | None = Field(default=None, nullable=True)
-    entry_quote_ask: float | None = Field(default=None, nullable=True)
-    entry_quote_side: str | None = Field(default=None, nullable=True)
-    entry_quote_price: float | None = Field(default=None, nullable=True)
-    entry_quote_time: datetime | None = Field(default=None, nullable=True)
-    entry_quote_source: str | None = Field(default=None, nullable=True)
-    entry_quote_time_source: str | None = Field(default=None, nullable=True)
-    # Content hash making a redelivery of the same refused signal a no-op
-    # instead of a second row (same contract as ``live_signals`` dedupe).
-    dedupe_key: str | None = Field(
-        default=None,
-        sa_column=Column("dedupe_key", String, nullable=True, unique=True, index=True),
-    )
-    metadata_json: dict[str, Any] = Field(
-        default_factory=dict, sa_column=Column("metadata", JSON, nullable=False)
-    )
-
-
-
-class LiveBalanceModel(SQLModel, table=True):
-    __tablename__ = "live_balances"
-
-    id: str = Field(primary_key=True)
-    account_id: str = Field(index=True)
-    timestamp: datetime = Field(index=True)
-    balance: float = Field(default=0.0)
-    equity: float = Field(default=0.0)
-
-    @classmethod
-    def from_live_balance(cls, record: LiveBalanceRecord) -> "LiveBalanceModel":
-        return cls(
-            id=str(record.id),
-            account_id=record.account_id,
-            timestamp=record.timestamp,
-            balance=record.balance,
-            equity=record.equity,
-        )
-
-    def to_live_balance(self) -> LiveBalanceRecord:
-        return LiveBalanceRecord(
-            id=self.id,
-            account_id=self.account_id,
-            timestamp=self.timestamp,
-            balance=self.balance,
-            equity=self.equity,
-        )
-
-
-
-class LiveLossBreakerStateModel(SQLModel, table=True):
-    """One loss circuit-breaker row per scope (#301); see LiveLossBreakerRecord."""
-
-    __tablename__ = "live_loss_breaker_state"
-
-    scope: str = Field(primary_key=True)
-    account_id: str = Field(index=True)
-    utc_day: str
-    day_start_equity: float
-    peak_equity: float
-    daily_breached: bool = Field(default=False)
-    drawdown_breached: bool = Field(default=False)
-    last_equity: float | None = Field(default=None)
-    last_observed_at: datetime | None = Field(default=None)
-    # Deployment scopes only: the anchored base the synthetic equity is
-    # measured from (``equity = equity_anchor + own trading P&L``). NULL on
-    # account scopes and on deployment rows not yet anchored; the first
-    # anchored observation fills it and it is never rewritten by ``observe``.
-    equity_anchor: float | None = Field(default=None)
-    breach_detail_json: dict[str, Any] | None = Field(
-        default=None, sa_column=Column(JSON, nullable=True)
-    )
-    updated_at: datetime = Field(default_factory=_utcnow_naive)
-
-    @classmethod
-    def from_record(cls, record: LiveLossBreakerRecord) -> "LiveLossBreakerStateModel":
-        return cls(
-            scope=record.scope,
-            account_id=record.account_id,
-            utc_day=record.utc_day,
-            day_start_equity=record.day_start_equity,
-            peak_equity=record.peak_equity,
-            daily_breached=record.daily_breached,
-            drawdown_breached=record.drawdown_breached,
-            last_equity=record.last_equity,
-            last_observed_at=record.last_observed_at,
-            equity_anchor=record.equity_anchor,
-            breach_detail_json=record.breach_detail,
-        )
-
-    def to_record(self) -> LiveLossBreakerRecord:
-        return LiveLossBreakerRecord(
-            scope=self.scope,
-            account_id=self.account_id,
-            utc_day=self.utc_day,
-            day_start_equity=self.day_start_equity,
-            peak_equity=self.peak_equity,
-            daily_breached=bool(self.daily_breached),
-            drawdown_breached=bool(self.drawdown_breached),
-            last_equity=self.last_equity,
-            last_observed_at=self.last_observed_at,
-            equity_anchor=self.equity_anchor,
-            breach_detail=self.breach_detail_json,
-        )
-
-
-
-class LiveAccountModel(SQLModel, table=True):
-    __tablename__ = "live_accounts"
-
-    id: str = Field(primary_key=True)
-    broker: str = Field(index=True)
-    name: str = Field(default="", index=True)
-    ctid: str | None = Field(default=None, index=True)
-    broker_login: str | None = Field(default=None, index=True)
-    is_demo: bool = Field(
-        default=False,
-        sa_column=Column("is_demo", Boolean, nullable=False, index=True, server_default=text("0")),
-    )
-
-    @classmethod
-    def from_live_account(cls, account: LiveAccountConfig) -> "LiveAccountModel":
-        return cls(
-            id=account.id,
-            broker=account.broker,
-            name=account.name,
-            ctid=account.ctid,
-            broker_login=account.broker_login,
-        )
-
-    def to_live_account(self) -> LiveAccountConfig:
-        return LiveAccountConfig(
-            id=self.id,
-            broker=self.broker,
-            name=self.name,
-            ctid=self.ctid or "",
-            broker_login=self.broker_login or "",
-        )
-
-
-
-class LiveAdapterStateModel(SQLModel, table=True):
-    """Small persisted key/value store for adapter runtime state.
-
-    Adapters need a durable place for pass-to-pass bookkeeping that is not a
-    signal, an execution or an account attribute - e.g. the Alpaca
-    re-protect reconciliation watermark (#350 review). ``id`` is
-    ``"{account_id}|{key}"`` so one account can hold several keys; neither
-    part may contain ``|`` (rejected by the accessors), which keeps the
-    concatenation unambiguous - ``("a|b", "c")`` and ``("a", "b|c")`` can
-    never alias one row. ``account_id`` is the same id the account
-    order-placement lock uses (``order_placement_account_id`` /
-    ``live_accounts.id`` for Alpaca), so two spellings of one account cannot
-    split its state across rows. #415 (cTrader) adopts this definition
-    verbatim: keep the id format and the account-id convention stable once
-    rows exist - there is no migration framework, the table comes from
-    ``create_all``.
-    """
-
-    __tablename__ = "live_adapter_state"
-
-    id: str = Field(primary_key=True)
-    account_id: str = Field(index=True)
-    key: str = Field(index=True)
-    value_json: dict[str, Any] = Field(
-        default_factory=dict,
-        sa_column=Column("value", JSON, nullable=False),
-    )
-    updated_at: datetime = Field(default_factory=_utcnow_naive)
-
-
-
-def _adapter_state_part(value: Any, field_name: str) -> str:
-    """One ``live_adapter_state`` key part, or a refusal.
-
-    ``|`` is the id separator, so a part containing it would make
-    ``("a|b", "c")`` and ``("a", "b|c")`` the same row; empty parts can
-    never name a row either.
-    """
-    normalized = str(value or "").strip()
-    if not normalized:
-        raise ValueError(f"adapter state {field_name} is required")
-    if "|" in normalized:
-        raise ValueError(
-            f"adapter state {field_name} must not contain '|': it is the "
-            "row-id separator"
-        )
-    return normalized
-
-
-
-def _adapter_state_id(account_id: str, key: str) -> str:
-    return f"{account_id}|{key}"
-
-
-
-def get_live_adapter_state(account_id: str, key: str) -> dict[str, Any] | None:
-    """The persisted value for ``(account_id, key)``, or ``None`` when unset.
-
-    ``account_id`` is the id the account order-placement lock uses
-    (``order_placement_account_id``); ``key`` is a free-form namespaced key
-    under the broker prefix convention (``alpaca_…``, ``ctrader_…``).
-    """
-    normalized_account_id = str(account_id or "").strip()
-    normalized_key = str(key or "").strip()
-    if not normalized_account_id or not normalized_key:
-        return None
-    _adapter_state_part(normalized_account_id, "account_id")
-    _adapter_state_part(normalized_key, "key")
-    init_db()
-    state_id = _adapter_state_id(normalized_account_id, normalized_key)
-    with get_session() as session:
-        record = session.get(LiveAdapterStateModel, state_id)
-    if record is None or not isinstance(record.value_json, dict):
-        return None
-    return dict(record.value_json)
-
-
-
-def set_live_adapter_state(
-    account_id: str, key: str, value: Mapping[str, Any]
-) -> None:
-    """Persist ``value`` for ``(account_id, key)``, replacing any earlier one."""
-    normalized_account_id = _adapter_state_part(account_id, "account_id")
-    normalized_key = _adapter_state_part(key, "key")
-    init_db()
-    state_id = _adapter_state_id(normalized_account_id, normalized_key)
-    with get_session() as session:
-        session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
-        record = session.get(LiveAdapterStateModel, state_id)
-        if record is None:
-            record = LiveAdapterStateModel(
-                id=state_id,
-                account_id=normalized_account_id,
-                key=normalized_key,
-            )
-            session.add(record)
-        record.value_json = dict(value)
-        record.updated_at = _utcnow_naive()
-        session.add(record)
-        session.commit()
-
-
-
-class LiveControlAuditModel(SQLModel, table=True):
-    """Durable record of every state-changing live control.
-
-    Arming, stopping, re-pointing and deleting a live deployment are the
-    operations with real consequences, and until now nothing recorded that they
-    happened. The request log is a debug line: it is not queryable, it does not
-    survive a log rotation, and it cannot answer "what changed, and when".
-
-    ``actor`` is attribution by claim, not authentication - this platform has no
-    auth, so the value comes from an operator-supplied header and is only as
-    trustworthy as the operator. It is recorded rather than inferred because an
-    unattributed change is worse than a self-declared one.
-    """
-
-    __tablename__ = "live_control_audit"
-
-    id: str = Field(primary_key=True)
-    created_at: datetime = Field(default_factory=_utcnow_naive, index=True)
-    actor: str = Field(default="unknown", index=True)
-    action: str = Field(index=True)
-    target_type: str = Field(index=True)
-    target_id: str = Field(index=True)
-    succeeded: bool = Field(default=True, index=True)
-    detail_json: dict[str, Any] = Field(
-        default_factory=dict,
-        sa_column=Column("detail", JSON, nullable=False),
-    )
-
-
-
-#: Reserved ``scope`` of the halt that covers every account. Refused as an account
-#: id on both sides: the account row cannot be created with it (see
-#: :func:`_assert_not_reserved_kill_switch_scope`), and a halt scope spelled that
-#: way is the platform-wide halt rather than one account's. An account literally
-#: named ``global`` would otherwise be indistinguishable from the halt that covers
-#: everything, and halting it would halt the world.
-KILL_SWITCH_GLOBAL_SCOPE = "global"
-
-
-#: The halt modes, least restrictive first.
-#:
-#: ``entries``  refuse new entries. Working orders and open positions are left
-#:              alone, so an operator can stop adding risk without liquidating.
-#: ``orders``   also cancel every working order.
-#: ``flatten``  also close every open position and sweep the protections the
-#:              flatten orphaned.
-#:
-#: The order is load-bearing: it is the strictness ranking
-#: ``live_runner.kill_switch.strictest_kill_switch_mode`` uses to combine a
-#: global halt with a per-account one. Defined here, not there, because this is
-#: the layer that stores a mode and has to refuse one it cannot interpret.
-KILL_SWITCH_MODES: tuple[str, ...] = ("entries", "orders", "flatten")
-
-
-
-@dataclass(frozen=True)
-class LiveKillSwitchState:
-    """One halt scope as stored, with the history of its latest episode."""
-
-    scope: str
-    mode: str
-    halted_at: datetime | None = None
-    halted_by: str = "unknown"
-    reason: str = ""
-    cleared_at: datetime | None = None
-    cleared_by: str | None = None
-
-    @property
-    def active(self) -> bool:
-        """Whether this scope is halted right now.
-
-        A cleared row is kept rather than deleted, so "who halted this account,
-        when, and who lifted it" stays answerable after the fact.
-        """
-        return self.cleared_at is None
-
-
-
-class LiveKillSwitchModel(SQLModel, table=True):
-    """Durable operator halt (kill switch), one row per scope.
-
-    ``scope`` is either :data:`KILL_SWITCH_GLOBAL_SCOPE` or a live account id.
-    The daemon reads it before every entry and on every tick, so it has to
-    survive a restart: an in-process flag would leave a halted account trading
-    again the moment the daemon was redeployed, which is exactly the window an
-    operator uses the halt for.
-
-    Clearing writes ``cleared_at`` instead of deleting the row, so the audit
-    question "was this account halted during the incident, and by whom" is
-    still answerable. Only rows with ``cleared_at IS NULL`` are read as active.
-    """
-
-    __tablename__ = "live_kill_switch"
-
-    scope: str = Field(primary_key=True)
-    mode: str = Field(default="")
-    halted_at: datetime | None = Field(default=None)
-    halted_by: str = Field(default="unknown")
-    reason: str = Field(default="")
-    cleared_at: datetime | None = Field(default=None)
-    cleared_by: str | None = Field(default=None)
-
-    def to_state(self) -> LiveKillSwitchState:
-        return LiveKillSwitchState(
-            scope=self.scope,
-            mode=self.mode,
-            halted_at=self.halted_at,
-            halted_by=self.halted_by,
-            reason=self.reason,
-            cleared_at=self.cleared_at,
-            cleared_by=self.cleared_by,
-        )
-
-
-
-class ServiceModel(SQLModel, table=True):
-    __tablename__ = "services"
-    __table_args__ = (UniqueConstraint("name", "type", name="uq_services_name_type"),)
-
-    id: str = Field(primary_key=True)
-    name: str = Field(index=True)
-    type: str = Field(index=True)
-    status: str = Field(default=ServiceStatus.STOPPED.value, index=True)
-    config_json: dict[str, Any] = Field(
-        default_factory=dict,
-        sa_column=Column("config", JSON, nullable=False),
-    )
-    last_activity: datetime | None = Field(default=None, index=True)
-    # When the service was last *tried*, successfully or not. `last_activity`
-    # only advances on a successful read, so a service failing for days keeps
-    # showing the last time it worked and reads as idle when it is retrying.
-    last_attempt_at: datetime | None = Field(default=None, index=True)
-    created_at: datetime = Field(default_factory=_utcnow_naive, index=True)
-    updated_at: datetime = Field(default_factory=_utcnow_naive, index=True)
-
-    @classmethod
-    def from_service(cls, service: Service) -> "ServiceModel":
-        now = _utcnow_naive()
-        return cls(
-            id=str(service.id),
-            name=str(service.name or "").strip(),
-            type=str(service.type.value if isinstance(service.type, ServiceType) else service.type),
-            status=str(
-                service.status.value
-                if isinstance(service.status, ServiceStatus)
-                else service.status
-            ),
-            config_json=dict(service.config or {}),
-            last_activity=service.last_activity,
-            last_attempt_at=service.last_attempt_at,
-            created_at=service.created_at,
-            updated_at=now,
-        )
-
-    def to_service(self) -> Service:
-        service_type = str(self.type or "").strip().lower()
-        service_status = str(self.status or "").strip().lower()
-        try:
-            parsed_type = ServiceType(service_type)
-        except ValueError:
-            parsed_type = ServiceType.SCHEDULED_JOB
-        try:
-            parsed_status = ServiceStatus(service_status)
-        except ValueError:
-            parsed_status = ServiceStatus.STOPPED
-        return Service(
-            id=self.id,
-            name=self.name,
-            type=parsed_type,
-            status=parsed_status,
-            config=dict(self.config_json or {}),
-            last_activity=self.last_activity,
-            last_attempt_at=self.last_attempt_at,
-            created_at=self.created_at,
-        )
-
-
-
-class LiveDeploymentModel(SQLModel, table=True):
-    __tablename__ = "live_deployments"
-
-    id: str = Field(primary_key=True)
-    strategy_name: str = Field(index=True)
-    account_id: str = Field(foreign_key="live_accounts.id", index=True)
-    symbols_json: list[str] = Field(
-        default_factory=list,
-        sa_column=Column("symbols", JSON, nullable=False),
-    )
-    timeframe: str = Field(index=True)
-    status: str = Field(default="ACTIVE", index=True)
-    stopped_enforced_at: datetime | None = Field(default=None, index=True)
-    signal_source: str = Field(
-        default="internal",
-        sa_column=Column(
-            "signal_source", String, nullable=False, index=True, server_default=text("'internal'")
-        ),
-    )
-    signal_source_type: str = Field(
-        default="internal",
-        sa_column=Column(
-            "signal_source_type",
-            String,
-            nullable=False,
-            index=True,
-            server_default=text("'internal'"),
-        ),
-    )
-    signal_source_id: str = Field(
-        default="",
-        sa_column=Column(
-            "signal_source_id", String, nullable=False, index=True, server_default=text("''")
-        ),
-    )
-    symbol_filter_json: list[str] = Field(
-        default_factory=list,
-        sa_column=Column("symbol_filter", JSON, nullable=False, server_default=text("'[]'")),
-    )
-    signal_config_json: dict[str, Any] = Field(
-        default_factory=dict,
-        sa_column=Column("signal_config", JSON, nullable=False, server_default=text("'{}'")),
-    )
-    settings_json: dict[str, Any] = Field(
-        default_factory=dict,
-        sa_column=Column("settings", JSON, nullable=False, server_default=text("'{}'")),
-    )
-    created_at: datetime = Field(default_factory=_utcnow_naive, index=True)
-    updated_at: datetime = Field(default_factory=_utcnow_naive, index=True)
-
-    @classmethod
-    def from_live_deployment(cls, deployment: LiveDeploymentConfig) -> "LiveDeploymentModel":
-        now = _utcnow_naive()
-        source_type, source_name = resolve_signal_source_columns(
-            deployment.signal_source, deployment.signal_source_type
-        )
-        source_id = str(deployment.signal_source_id or "").strip()
-        symbol_filter = normalize_symbols(deployment.symbol_filter)
-        return cls(
-            id=str(deployment.id),
-            strategy_name=deployment.strategy_name,
-            account_id=deployment.account_id,
-            symbols_json=deployment.symbols,
-            timeframe=deployment.timeframe,
-            status=deployment.status,
-            # Preserved across a status write so stamping enforcement does not
-            # reset it. A transition out of STOPPED clears it explicitly in
-            # `update_live_deployment_status`.
-            stopped_enforced_at=deployment.stopped_enforced_at,
-            signal_source=source_name,
-            signal_source_type=source_type,
-            signal_source_id=source_id,
-            symbol_filter_json=symbol_filter,
-            signal_config_json=deployment.signal_config or {},
-            settings_json=deployment.settings or {},
-            created_at=now,
-            updated_at=now,
-        )
-
-    def to_live_deployment(self) -> LiveDeploymentConfig:
-        # The same reconciliation the write path applies, so a stored row reads
-        # back exactly as a rewrite of it would persist (G05: one normaliser).
-        source_type, source_name = resolve_signal_source_columns(
-            self.signal_source, self.signal_source_type
-        )
-        # Rehydrating a stored row must not raise on the write-path trailing
-        # check: one bad row would otherwise break every deployment listing.
-        # See STORED_ROW_CONTEXT in shared/models.py.
-        return LiveDeploymentConfig.model_validate(
-            {
-                "id": self.id,
-                "strategy_name": self.strategy_name,
-                "account_id": self.account_id,
-                "symbols": self.symbols_json or [],
-                "timeframe": self.timeframe,
-                "status": self.status,
-                "stopped_enforced_at": self.stopped_enforced_at,
-                "signal_source_type": source_type,
-                "signal_source_id": str(self.signal_source_id or "").strip() or None,
-                "symbol_filter": normalize_symbols(self.symbol_filter_json),
-                "signal_source": source_name,
-                "signal_config": self.signal_config_json or {},
-                "settings": self.settings_json or {},
-            },
-            context={STORED_ROW_CONTEXT: True},
-        )
-
-
-
-class LiveDeploymentSubmissionClaimModel(SQLModel, table=True):
-    """One in-flight submission lease per deployment.
-
-    The claim turns "still ACTIVE" from a snapshot taken earlier in the dispatch
-    into a single atomic database fact read immediately before the broker call.
-    A PAUSE either wins the race (the claim fails and nothing is sent) or is
-    already in effect while the claimed order finishes.
-
-    ``UNIQUE(deployment_id)`` is the point: with a non-unique index a second
-    dispatcher could claim the same ACTIVE deployment and both submit. Expired
-    leases are reaped by :func:`claim_live_deployment_submission`, and a live
-    submission renews its lease, so a slow broker call cannot silently lose it.
-    """
-
-    __tablename__ = "live_deployment_submission_claims"
-    __table_args__ = (
-        UniqueConstraint(
-            "deployment_id", name="uq_live_deployment_submission_claims_deployment"
-        ),
-    )
-
-    token: str = Field(primary_key=True)
-    deployment_id: str = Field(index=True)
-    claimed_at: datetime = Field(default_factory=_utcnow_naive, index=True)
-    expires_at: datetime = Field(index=True)
-
 
 
 def _find_existing_live_signal(
@@ -1020,7 +100,6 @@ def _find_existing_live_signal(
     ).first()
 
 
-
 def _find_existing_live_signal_by_idempotency_key(
     session: Session, deployment_id: str, idempotency_key: str
 ) -> LiveSignalModel | None:
@@ -1031,13 +110,6 @@ def _find_existing_live_signal_by_idempotency_key(
         .where(LiveSignalModel.idempotency_key == idempotency_key)
         .limit(1)
     ).first()
-
-
-
-# metadata_json key holding broker order ids that conflicted with a signal's tracked id.
-# Reserved for the conflict ledger: producer-supplied values under this key are dropped.
-BROKER_ORDER_CONFLICTS_KEY = "conflicting_broker_order_ids"
-
 
 
 def _conflicting_broker_order_ids(metadata: Mapping[str, Any]) -> list[str]:
@@ -1055,130 +127,11 @@ def _conflicting_broker_order_ids(metadata: Mapping[str, Any]) -> list[str]:
     return [str(item).strip() for item in raw if str(item).strip()]
 
 
-
 def _log_duplicate_live_signal_skipped(record: LiveSignalModel) -> None:
     """Log the one duplicate shape that needs no ledger change (shared by both skip paths)."""
     logger.info(
         "Skipping duplicate live signal (discord_message_id=%s)", record.discord_message_id
     )
-
-
-
-#: What :func:`_pause_live_deployment_for_conflict` reports about the halt.
-#: "PAUSED": this call wrote the pause. "already-halted": the deployment was already
-#: PAUSED or STOPPED, so no new halt was needed (a redelivered conflict).
-CONFLICT_HALT_PAUSED = "PAUSED"
-
-CONFLICT_HALT_ALREADY_HALTED = "already-halted"
-
-
-#: The status a deployment may open a new position from (#126 decision: a pause or a stop
-#: blocks entries in every wording of the rule).
-LIVE_DISPATCH_ENTRY_STATUSES: tuple[str, ...] = ("ACTIVE",)
-
-
-#: The statuses a deployment may close a position from. PAUSED is included on purpose
-#: (#126 decision): "stop opening new positions" must not also stop a deployment closing
-#: what it already holds, or a pause forced by a broker-order-id conflict would leave the
-#: known position open until its stop. STOPPED keeps its own cancel-and-flatten
-#: enforcement and is absent.
-#:
-#: One definition for every gate that has to answer it, here and not next to any one of
-#: them, because the three callers live in three modules and widening the exit rule in one
-#: of them only is how a close silently stops reaching the broker: the daemon's dispatch
-#: statuses (:data:`live_runner.daemon.EXIT_DISPATCH_STATUSES`), the atomic submission
-#: claim's SQL filter (:func:`claim_live_deployment_submission`) and the halt's
-#: "already halted" set (:func:`pause_live_deployment_for_order_conflict`) all derive from
-#: this tuple. The values are module constants written here, never caller text, so no
-#: request payload can widen them.
-LIVE_DISPATCH_EXIT_STATUSES: tuple[str, ...] = ("ACTIVE", "PAUSED")
-
-
-#: The statuses a conflict halt never touches: they are a stronger operator intent (or a
-#: row that is already halted), so a re-pause must leave them exactly as they are.
-CONFLICT_HALT_EXEMPT_STATUSES: tuple[str, ...] = ("PAUSED", "STOPPED")
-
-
-
-def _pause_live_deployment_for_conflict(session: Session, deployment_id: object) -> str:
-    """Halt the deployment named by a conflicted signal, in the caller's transaction.
-
-    The pause is *narrow* on purpose: only this deployment stops. Other deployments on
-    the same broker account keep trading, and their positions are untouched.
-
-    Writes through the caller's ``session`` rather than :func:`update_live_deployment_status`
-    so the halt and the conflict record that justifies it commit together; a second
-    session would take its own write lock inside the open transaction and deadlock. The
-    row write itself is the shared one (:func:`_apply_live_deployment_status_row`), so
-    the stamp and timestamp rules cannot drift between the two writers.
-
-    Refuses (:data:`CONFLICT_HALT_ALREADY_HALTED`) when the row is already PAUSED - a
-    redelivered conflict re-halts nothing - and when it is STOPPED, which is a stronger
-    operator intent with its own cancel-and-flatten enforcement that this must never
-    downgrade. A deleted deployment is left deleted: the conflict record on the signal is
-    the evidence that survives.
-    """
-    normalized = str(deployment_id or "").strip()
-    if not normalized:
-        return CONFLICT_HALT_ALREADY_HALTED
-    row = session.get(LiveDeploymentModel, normalized)
-    if row is None:
-        logger.warning(
-            "Broker order id conflict on a signal whose deployment no longer exists "
-            "(deployment_id=%s); the conflict stays recorded on the signal",
-            normalized,
-        )
-        return CONFLICT_HALT_ALREADY_HALTED
-    current_status = str(row.status or "").strip().upper()
-    if current_status in {"PAUSED", "STOPPED"}:
-        return CONFLICT_HALT_ALREADY_HALTED
-    # The same row write `update_live_deployment_status` performs, in this transaction
-    # rather than through a second session: a conflict halt that took its own write lock
-    # inside this one would deadlock, and one that committed separately would leave a
-    # crash between the two commits with a persisted conflict on a still-ACTIVE row.
-    _apply_live_deployment_status_row(row, "PAUSED")
-    session.add(row)
-    return CONFLICT_HALT_PAUSED
-
-
-
-def pause_live_deployment_for_order_conflict(deployment_id: str) -> str:
-    """Pause one deployment for an unresolved broker order id conflict, atomically.
-
-    The periodic half of the halt (the detection half is
-    :func:`_reconcile_existing_live_signal`, which writes inside its own transaction).
-    Same rule, one conditional statement: the ``WHERE`` re-tests the row status, so a
-    deployment that became ``STOPPED`` between a caller's decision and this call cannot
-    be turned into ``PAUSED`` - a weaker state, whose write clears
-    ``stopped_enforced_at`` and would report a stop that never got proved.
-
-    Returns:
-
-    * :data:`CONFLICT_HALT_PAUSED` - this call wrote the pause;
-    * :data:`CONFLICT_HALT_ALREADY_HALTED` - nothing to do (already PAUSED or STOPPED,
-      already deleted, or no such deployment).
-    """
-    normalized = str(deployment_id or "").strip()
-    if not normalized:
-        return CONFLICT_HALT_ALREADY_HALTED
-    now = _utcnow_naive()
-    init_db()
-    # The same shared tuple the daemon's halt set and the claim filter read, so the three
-    # copies of "which statuses stop a conflict re-pause" cannot widen apart.
-    halt_exempt_list = ", ".join(f"'{status}'" for status in CONFLICT_HALT_EXEMPT_STATUSES)
-    with get_session() as session:
-        result = session.execute(
-            text(
-                "UPDATE live_deployments "
-                "SET status = 'PAUSED', stopped_enforced_at = NULL, updated_at = :now "
-                "WHERE id = :deployment_id "
-                f"AND UPPER(status) NOT IN ({halt_exempt_list})"
-            ),
-            {"now": now, "deployment_id": normalized},
-        )
-        session.commit()
-    return CONFLICT_HALT_PAUSED if int(result.rowcount or 0) == 1 else CONFLICT_HALT_ALREADY_HALTED
-
 
 
 def _reconcile_existing_live_signal(
@@ -1268,7 +221,6 @@ def _reconcile_existing_live_signal(
     )
 
 
-
 def save_live_signal(signal: LiveSignal) -> tuple[str, bool]:
     """Persist a signal and return ``(canonical_signal_id, created)``.
 
@@ -1348,7 +300,6 @@ def save_live_signal(signal: LiveSignal) -> tuple[str, bool]:
     return record_id, True
 
 
-
 def _live_signal_rejection_dedupe_key(
     signal: LiveSignal,
     *,
@@ -1390,7 +341,6 @@ def _live_signal_rejection_dedupe_key(
         ]
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
-
 
 
 def save_live_signal_rejection(
@@ -1476,7 +426,6 @@ def save_live_signal_rejection(
     return True
 
 
-
 def _auto_execution_dedupe_key(execution: LiveExecution) -> str:
     """Deterministic dedupe key for a fill whose caller supplied none (C1, #127).
 
@@ -1507,7 +456,6 @@ def _auto_execution_dedupe_key(execution: LiveExecution) -> str:
     )
 
 
-
 def _log_dedupe_key_owned_by_other_signal(
     existing: LiveExecutionModel, incoming_signal_id: str, dedupe_key: str | None
 ) -> None:
@@ -1524,7 +472,6 @@ def _log_dedupe_key_owned_by_other_signal(
         existing.signal_id,
         incoming_signal_id,
     )
-
 
 
 def _insert_live_execution_locked(session: Session, record: LiveExecutionModel) -> bool:
@@ -1574,7 +521,6 @@ def _insert_live_execution_locked(session: Session, record: LiveExecutionModel) 
     return True
 
 
-
 def save_live_execution(execution: LiveExecution) -> bool:
     """Persist a fill. Returns False when a duplicate (same dedupe_key) was skipped."""
     init_db()
@@ -1587,10 +533,9 @@ def save_live_execution(execution: LiveExecution) -> bool:
                 # via NULL — derive it deterministically from the fill.
                 record.dedupe_key = _auto_execution_dedupe_key(execution)
             return _insert_live_execution_locked(session, record)
-        except Exception:
+        except Exception:  # except-kind: propagate - rollback then re-raise; nothing is swallowed
             session.rollback()
             raise
-
 
 
 def save_live_execution_up_to_cumulative(
@@ -1769,10 +714,9 @@ def save_live_execution_up_to_cumulative(
                 session.rollback()
                 return 0.0
             return persisted_qty
-        except Exception:
+        except Exception:  # except-kind: propagate - rollback then re-raise; nothing is swallowed
             session.rollback()
             raise
-
 
 
 #: A derived remainder price must lie within this fraction of the order's own ``filled_avg_price``
@@ -1784,7 +728,6 @@ def save_live_execution_up_to_cumulative(
 #: the market moved - and the cost of a false rejection is bounded: the quantity is still recorded
 #: (`derived_unavailable`), only PnL is reported incomplete.
 REMAINDER_PRICE_MAX_REL_DEVIATION = 0.10
-
 
 
 def _derive_remainder_price(
@@ -1860,15 +803,6 @@ def _derive_remainder_price(
     return None
 
 
-
-def _naive_utc(value: datetime) -> datetime:
-    """``value`` as the naive UTC wall time SQLite stores, so bounds compare like with like."""
-    if value.tzinfo is None:
-        return value
-    return value.astimezone(timezone.utc).replace(tzinfo=None)
-
-
-
 def _account_execution_rows_query(account_id: str) -> SelectOfScalar:
     return (
         select(LiveExecutionModel, LiveSignalModel)
@@ -1876,7 +810,6 @@ def _account_execution_rows_query(account_id: str) -> SelectOfScalar:
         .join(LiveDeploymentModel, LiveDeploymentModel.id == LiveSignalModel.deployment_id)
         .where(LiveDeploymentModel.account_id == account_id)
     )
-
 
 
 def _commission_backfill_row(execution: LiveExecutionModel, signal: LiveSignalModel) -> dict:
@@ -1895,7 +828,6 @@ def _commission_backfill_row(execution: LiveExecutionModel, signal: LiveSignalMo
         "timestamp": timestamp,
         "broker_order_id": str(execution.broker_order_id or ""),
     }
-
 
 
 def list_live_executions_missing_commission(
@@ -1921,7 +853,6 @@ def list_live_executions_missing_commission(
     return [_commission_backfill_row(execution, signal) for execution, signal in rows]
 
 
-
 def list_live_executions_for_broker_orders(
     account_id: str, broker_order_ids: list[str]
 ) -> list[dict[str, Any]]:
@@ -1943,7 +874,6 @@ def list_live_executions_for_broker_orders(
             .order_by(LiveExecutionModel.timestamp.asc(), LiveExecutionModel.id.asc())
         ).all()
     return [_commission_backfill_row(execution, signal) for execution, signal in rows]
-
 
 
 def apply_live_execution_commissions(account_id: str, commissions: Mapping[str, float]) -> int:
@@ -1991,11 +921,10 @@ def apply_live_execution_commissions(account_id: str, commissions: Mapping[str, 
                 execution.commission = updates[str(execution.id)]
                 session.add(execution)
             session.commit()
-        except Exception:
+        except Exception:  # except-kind: propagate - rollback then re-raise; nothing is swallowed
             session.rollback()
             raise
     return len(updates)
-
 
 
 def get_live_signal_filled_qty(signal_id: str) -> float:
@@ -2013,7 +942,6 @@ def get_live_signal_filled_qty(signal_id: str) -> float:
     return float(filled_qty or 0.0)
 
 
-
 # ─── broker-side closes (#144) ────────────────────────────────────────────────────────────────────
 
 #: Metadata key marking a signal this platform created to carry a broker-side close (#144): a
@@ -2022,8 +950,10 @@ def get_live_signal_filled_qty(signal_id: str) -> float:
 #: is neither an entry nor an exit order of ours - nothing dispatches it to a broker.
 BROKER_SIDE_CLOSE_KEY = "broker_side_close"
 
+
 #: Metadata key: which kind of broker-side close the signal carries (see the callers).
 BROKER_CLOSE_REASON_KEY = "broker_close_reason"
+
 
 #: Metadata key: the signal whose position the close reduced.
 BROKER_CLOSE_PARENT_SIGNAL_KEY = "parent_signal_id"
@@ -2042,20 +972,23 @@ _BROKER_CLOSE_NAMESPACE = uuid5(NAMESPACE_URL, "trading-platform/live/broker-sid
 #: Close reasons an adapter passes to :func:`record_live_broker_side_close_fill`.
 BROKER_CLOSE_REASON_ALPACA_STOP_LEG = "alpaca_bracket_stop"
 
+
 BROKER_CLOSE_REASON_ALPACA_TARGET_LEG = "alpaca_bracket_target"
 
+
 BROKER_CLOSE_REASON_ALPACA_LEG = "alpaca_bracket_leg"
+
 
 #: The protective-stop heal's market close (#435): a ``-reprotect`` order that
 #: is not a bracket leg at all, so it must not book as ``alpaca_bracket_leg``.
 BROKER_CLOSE_REASON_ALPACA_REPROTECT_CLOSE = "alpaca_reprotect_close"
+
 
 #: A cTrader position close the platform did not submit (SL/TP, flatten, manual).
 #: cTrader does not say WHICH of those fired, so one reason covers them all; the
 #: deal -> position -> opening-order -> clientOrderId chain is what makes the
 #: attribution exact rather than guessed.
 BROKER_CLOSE_REASON_CTRADER_POSITION_CLOSE = "ctrader_position_close"
-
 
 
 def broker_close_signal_id(parent_signal_id: str) -> str:
@@ -2067,7 +1000,6 @@ def broker_close_signal_id(parent_signal_id: str) -> str:
     an audit field in the signal's metadata.
     """
     return str(uuid5(_BROKER_CLOSE_NAMESPACE, str(parent_signal_id or "")))
-
 
 
 def get_live_signal_account_id(signal_id: str) -> str | None:
@@ -2094,7 +1026,6 @@ def get_live_signal_account_id(signal_id: str) -> str | None:
     return str(account_id) if account_id is not None else None
 
 
-
 def live_execution_dedupe_key_exists(dedupe_key: str) -> bool:
     """Whether an execution row already carries this dedupe key (#144).
 
@@ -2115,7 +1046,6 @@ def live_execution_dedupe_key_exists(dedupe_key: str) -> bool:
             .limit(1)
         ).first()
     return row is not None
-
 
 
 def list_live_execution_broker_position_ids(signal_id: str) -> list[int]:
@@ -2142,7 +1072,6 @@ def list_live_execution_broker_position_ids(signal_id: str) -> list[int]:
     )
 
 
-
 def live_execution_dedupe_keys_present(dedupe_keys: Iterable[str]) -> set[str]:
     """The subset of ``dedupe_keys`` an execution row already carries.
 
@@ -2165,7 +1094,6 @@ def live_execution_dedupe_keys_present(dedupe_keys: Iterable[str]) -> set[str]:
     return {str(row) for row in rows}
 
 
-
 def get_live_signal_filled_qty_for_broker_order(signal_id: str, broker_order_id: str) -> float:
     """The quantity already recorded for one signal and one broker order (a leg's own id).
 
@@ -2186,7 +1114,6 @@ def get_live_signal_filled_qty_for_broker_order(signal_id: str, broker_order_id:
             .where(LiveExecutionModel.broker_order_id == normalized_order_id)
         ).one()
     return float(filled_qty or 0.0)
-
 
 
 def record_live_broker_side_close_fill(
@@ -2493,11 +1420,10 @@ def record_live_broker_side_close_fill(
                 session.rollback()
                 return 0.0
             session.commit()
-        except Exception:
+        except Exception:  # except-kind: propagate - rollback then re-raise; nothing is swallowed
             session.rollback()
             raise
     return quantity
-
 
 
 #: ``live_control_audit.action`` written when a close the ledgers never saw could
@@ -2506,7 +1432,6 @@ def record_live_broker_side_close_fill(
 #: ledger-vs-broker mismatch it computes itself, and this record is what tells an
 #: operator the gap was already detected rather than discovered at the next exit.
 LEDGER_RECONCILIATION_AUDIT_ACTION = "ledger_reconciliation_required"
-
 
 
 def flag_live_ledger_reconciliation(
@@ -2538,7 +1463,6 @@ def flag_live_ledger_reconciliation(
             **dict(detail or {}),
         },
     )
-
 
 
 def list_live_ledger_reconciliation_deal_ids(account_id: str) -> set[int]:
@@ -2577,7 +1501,6 @@ def list_live_ledger_reconciliation_deal_ids(account_id: str) -> set[int]:
     return deal_ids
 
 
-
 def list_live_ledger_reconciliation_flag_entries(
     account_id: str,
 ) -> list[dict[str, Any]]:
@@ -2614,7 +1537,6 @@ def list_live_ledger_reconciliation_flag_entries(
     ]
 
 
-
 def list_live_ledger_reconciliation_flag_details(account_id: str) -> list[dict[str, Any]]:
     """The ``detail`` payloads of every ledger-reconciliation flag on an account.
 
@@ -2628,7 +1550,6 @@ def list_live_ledger_reconciliation_flag_details(account_id: str) -> list[dict[s
         entry["detail"]
         for entry in list_live_ledger_reconciliation_flag_entries(account_id)
     ]
-
 
 
 def get_live_deployment_net_filled_qty(deployment_id: str, symbol: str) -> float:
@@ -2990,7 +1911,6 @@ def list_live_deployment_order_refs_by_symbol(
     return refs_by_symbol, unattributed_refs
 
 
-
 def list_live_deployment_entry_signal_ids(deployment_id: str) -> set[str]:
     """Every entry signal id the deployment ever persisted (#422).
 
@@ -3023,7 +1943,6 @@ def list_live_deployment_entry_signal_ids(deployment_id: str) -> set[str]:
             continue
         ids.add(str(signal_id))
     return ids
-
 
 
 def list_live_deployment_open_entry_counts_by_symbol(
@@ -3158,7 +2077,6 @@ def list_live_deployment_open_entry_counts_by_symbol(
     return counts
 
 
-
 def _reduction_target_signal_id(metadata: Mapping[str, Any]) -> str:
     """The entry signal a reducing fill names, or ``""`` when it names none.
 
@@ -3173,7 +2091,6 @@ def _reduction_target_signal_id(metadata: Mapping[str, Any]) -> str:
         if target:
             return target
     return ""
-
 
 
 def _position_lot_entries(
@@ -3241,7 +2158,6 @@ def _position_lot_entries(
         remaining_reduction -= closed
         entry["residual_qty"] = residual - closed
     return entries
-
 
 
 def list_live_deployment_open_position_lots(
@@ -3313,7 +2229,6 @@ def list_live_deployment_open_position_lots(
                 }
             )
     return lots
-
 
 
 def list_live_account_open_position_lots(account_id: str) -> list[dict[str, Any]]:
@@ -3407,7 +2322,6 @@ def list_live_account_open_position_lots(account_id: str) -> list[dict[str, Any]
     return lots
 
 
-
 def get_account_net_filled_qty_by_deployment(account_id: str, symbol: str) -> dict[str, float]:
     """Every deployment's signed net filled quantity for ``symbol`` on one account.
 
@@ -3455,7 +2369,6 @@ def get_account_net_filled_qty_by_deployment(account_id: str, symbol: str) -> di
     return ledgers
 
 
-
 def list_live_account_filled_symbols(account_id: str) -> list[str]:
     """Symbols with at least one persisted fill on one account.
 
@@ -3474,7 +2387,6 @@ def list_live_account_filled_symbols(account_id: str) -> list[str]:
             .where(LiveDeploymentModel.account_id == normalized_account_id)
         ).all()
     return sorted({str(symbol).strip().upper() for symbol in rows if str(symbol or "").strip()})
-
 
 
 def list_live_account_order_expectations(account_id: str) -> list[dict[str, Any]]:
@@ -3542,10 +2454,8 @@ def list_live_account_order_expectations(account_id: str) -> list[dict[str, Any]
     ]
 
 
-
 #: A filled quantity this close to the requested one counts as fully filled.
 _EXIT_FILL_TOLERANCE = 1e-9
-
 
 
 def list_live_deployment_unfilled_exit_orders(
@@ -3573,7 +2483,6 @@ def list_live_deployment_unfilled_exit_orders(
     )
 
 
-
 def list_account_unfilled_exit_orders(
     account_id: str, symbol: str, *, exclude_deployment_id: str | None = None
 ) -> list[dict[str, Any]]:
@@ -3594,7 +2503,6 @@ def list_account_unfilled_exit_orders(
         account_id=normalized_account_id,
         exclude_deployment_id=str(exclude_deployment_id or "").strip() or None,
     )
-
 
 
 def _list_unfilled_exit_orders(
@@ -3678,7 +2586,6 @@ def _list_unfilled_exit_orders(
     return pending
 
 
-
 def _exit_reprotection_qualifying_statement(
     account_id: str,
     *,
@@ -3736,7 +2643,6 @@ def _exit_reprotection_qualifying_statement(
     if exclude_signal_id is not None:
         statement = statement.where(LiveSignalModel.id != exclude_signal_id)
     return statement
-
 
 
 def list_pending_exit_reprotections(
@@ -3813,7 +2719,6 @@ def list_pending_exit_reprotections(
     return pending
 
 
-
 def clear_superseded_exit_reprotection_markers(
     account_id: str, symbol: str, *, keep_signal_id: str
 ) -> int:
@@ -3846,7 +2751,6 @@ def clear_superseded_exit_reprotection_markers(
         if clear_live_signal_metadata_key(signal_id, EXIT_REPROTECTION_METADATA_KEY):
             cleared += 1
     return cleared
-
 
 
 def earliest_live_signal_timestamp(
@@ -3885,7 +2789,6 @@ def earliest_live_signal_timestamp(
     if earliest is not None and earliest.tzinfo is None:
         earliest = earliest.replace(tzinfo=timezone.utc)
     return earliest
-
 
 
 def _open_lot_earliest_entry_for_deployment(
@@ -3954,7 +2857,6 @@ def _open_lot_earliest_entry_for_deployment(
     return earliest
 
 
-
 def earliest_live_open_lot_entry_timestamp(
     account_id: str, symbols: set[str] | list[str] | tuple[str, ...]
 ) -> datetime | None:
@@ -3998,7 +2900,6 @@ def earliest_live_open_lot_entry_timestamp(
     return earliest
 
 
-
 def clear_live_signal_metadata_key(signal_id: str, key: str) -> bool:
     """Remove one key from a signal's persisted metadata (best-effort cleanup)."""
     normalized_signal_id = str(signal_id or "").strip()
@@ -4019,7 +2920,6 @@ def clear_live_signal_metadata_key(signal_id: str, key: str) -> bool:
         session.add(record)
         session.commit()
     return True
-
 
 
 def set_live_signal_broker_order_id(
@@ -4069,7 +2969,6 @@ def set_live_signal_broker_order_id(
     return True
 
 
-
 def get_live_signal_broker_order_id(signal_id: str) -> str | None:
     """Return the persisted broker order id for a signal, if any (crash recovery)."""
     normalized_signal_id = str(signal_id or "").strip()
@@ -4082,7 +2981,6 @@ def get_live_signal_broker_order_id(signal_id: str) -> str | None:
             return None
         broker_order_id = str(record.broker_order_id or "").strip()
     return broker_order_id or None
-
 
 
 def get_live_signal_metadata(signal_id: str) -> dict[str, Any] | None:
@@ -4098,12 +2996,10 @@ def get_live_signal_metadata(signal_id: str) -> dict[str, Any] | None:
     return metadata
 
 
-
 #: Page size for the newest-first scan in
 #: :func:`find_latest_filled_live_entry_signals`. The entry signal of an open
 #: position is normally the newest or second-newest filled signal of its symbol.
 _ENTRY_SIGNAL_SCAN_PAGE_SIZE = 25
-
 
 
 def is_exit_only_signal_metadata(metadata: Mapping[str, Any]) -> bool:
@@ -4132,7 +3028,6 @@ def is_exit_only_signal_metadata(metadata: Mapping[str, Any]) -> bool:
         str(metadata.get("risk_sizing_mode") or "").strip().lower()
         == EXIT_ONLY_RISK_SIZING_MODE
     )
-
 
 
 def find_latest_filled_live_entry_signals(
@@ -4172,7 +3067,6 @@ def find_latest_filled_live_entry_signals(
             if entry is not None:
                 found[symbol] = entry
     return found
-
 
 
 def _newest_filled_entry_signal(
@@ -4223,7 +3117,6 @@ def _newest_filled_entry_signal(
         offset += len(rows)
 
 
-
 def list_live_signal_broker_order_conflicts(limit: int | None = 200) -> list[dict[str, Any]]:
     """Signals whose duplicate delivery carried a different broker order id.
 
@@ -4268,7 +3161,6 @@ def list_live_signal_broker_order_conflicts(limit: int | None = 200) -> list[dic
             }
         )
     return conflicts
-
 
 
 def resolve_live_signal_broker_order_conflicts(signal_id: str) -> list[str]:
@@ -4320,7 +3212,6 @@ def resolve_live_signal_broker_order_conflicts(signal_id: str) -> list[str]:
     return removed
 
 
-
 def deployments_with_broker_order_conflicts(
     limit: int | None = 200,
 ) -> dict[str, list[dict[str, Any]]]:
@@ -4346,7 +3237,6 @@ def deployments_with_broker_order_conflicts(
     return grouped
 
 
-
 def get_live_signal_timestamp(signal_id: str) -> datetime | None:
     """Return the persisted signal timestamp used for bounded broker recovery."""
     normalized_signal_id = str(signal_id or "").strip()
@@ -4363,7 +3253,6 @@ def get_live_signal_timestamp(signal_id: str) -> datetime | None:
     if timestamp.tzinfo is None:
         return timestamp.replace(tzinfo=timezone.utc)
     return timestamp.astimezone(timezone.utc)
-
 
 
 def find_live_signal_ids_by_broker_order_id(
@@ -4398,7 +3287,6 @@ def find_live_signal_ids_by_broker_order_id(
     return [str(row.id) for row in rows]
 
 
-
 def find_live_signal_id_by_broker_order_id(
     account_id: str, broker_order_id: str
 ) -> str | None:
@@ -4413,7 +3301,6 @@ def find_live_signal_id_by_broker_order_id(
     return owner_ids[0] if len(owner_ids) == 1 else None
 
 
-
 def get_live_signal_reconciliation_cursor(signal_id: str) -> tuple[datetime, str] | None:
     normalized_signal_id = str(signal_id or "").strip()
     if not normalized_signal_id:
@@ -4424,7 +3311,6 @@ def get_live_signal_reconciliation_cursor(signal_id: str) -> tuple[datetime, str
     if row is None:
         return None
     return row.timestamp, str(row.id)
-
 
 
 def list_live_signal_ids_for_reconciliation(
@@ -4482,7 +3368,6 @@ def list_live_signal_ids_for_reconciliation(
     return [str(row.id) for row in rows]
 
 
-
 def list_live_signal_ids_missing_executions(limit: int = 200) -> list[str]:
     """Signals persisted before broker submit that never received a fill record.
 
@@ -4502,2202 +3387,6 @@ def list_live_signal_ids_missing_executions(limit: int = 200) -> list[str]:
             .limit(bounded_limit)
         ).all()
     return [str(row.id) for row in rows]
-
-
-
-def save_live_balance(record: LiveBalanceRecord) -> None:
-    init_db()
-    with get_session() as session:
-        session.add(LiveBalanceModel.from_live_balance(record))
-        session.commit()
-
-
-
-def list_live_accounts() -> list[LiveAccountConfig]:
-    init_db()
-    with get_session() as session:
-        rows = session.exec(select(LiveAccountModel).order_by(LiveAccountModel.id.asc())).all()
-    return [row.to_live_account() for row in rows]
-
-
-
-def get_live_account(account_id: str) -> LiveAccountConfig | None:
-    init_db()
-    with get_session() as session:
-        row = session.get(LiveAccountModel, account_id)
-        if row is None:
-            return None
-    return row.to_live_account()
-
-
-
-def _optional_trimmed(value: str | None) -> str | None:
-    """Return a stripped non-empty string, else ``None``."""
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-    return None
-
-
-
-def _create_live_account_record(
-    session: Session,
-    account_id: str,
-    broker: str,
-    *,
-    name: str,
-    ctid: str | None,
-    broker_login: str | None,
-    is_demo: bool | None = None,
-) -> LiveAccountConfig:
-    """Insert a brand-new live account row."""
-    _assert_not_reserved_kill_switch_scope(account_id)
-    account = LiveAccountModel(
-        id=account_id,
-        broker=broker,
-        name=name or account_id,
-        ctid=_optional_trimmed(ctid),
-        broker_login=_optional_trimmed(broker_login),
-        is_demo=bool(is_demo),
-    )
-    session.add(account)
-    session.commit()
-    session.refresh(account)
-    return account.to_live_account()
-
-
-
-def _apply_live_account_updates(
-    session: Session,
-    current: LiveAccountModel,
-    *,
-    broker: str,
-    name: str,
-    ctid: str | None,
-    broker_login: str | None,
-    is_demo: bool | None = None,
-) -> bool:
-    """Overwrite non-empty fields on an existing live account row."""
-    changed = False
-    if broker and current.broker != broker:
-        current.broker = broker
-        changed = True
-    if name and current.name != name:
-        current.name = name
-        changed = True
-    normalized_ctid = _optional_trimmed(ctid)
-    if ctid is not None and current.ctid != normalized_ctid:
-        current.ctid = normalized_ctid
-        changed = True
-    normalized_broker_login = _optional_trimmed(broker_login)
-    if broker_login is not None and current.broker_login != normalized_broker_login:
-        current.broker_login = normalized_broker_login
-        changed = True
-    if is_demo is not None and bool(current.is_demo) != bool(is_demo):
-        current.is_demo = bool(is_demo)
-        changed = True
-    if changed:
-        session.add(current)
-        session.commit()
-        session.refresh(current)
-    return changed
-
-
-
-def ensure_live_account(
-    account_id: str,
-    broker: str,
-    *,
-    name: str = "",
-    ctid: str | None = None,
-    broker_login: str | None = None,
-    is_demo: bool | None = None,
-) -> LiveAccountConfig:
-    init_db()
-    with get_session() as session:
-        current = session.get(LiveAccountModel, account_id)
-        if current is None:
-            return _create_live_account_record(
-                session,
-                account_id,
-                broker,
-                name=name,
-                ctid=ctid,
-                broker_login=broker_login,
-                is_demo=is_demo,
-            )
-
-        _apply_live_account_updates(
-            session,
-            current,
-            broker=broker,
-            name=name,
-            ctid=ctid,
-            broker_login=broker_login,
-            is_demo=is_demo,
-        )
-        return current.to_live_account()
-
-
-
-def register_live_account_if_absent(
-    account_id: str,
-    broker: str,
-    *,
-    name: str = "",
-    ctid: str | None = None,
-    broker_login: str | None = None,
-    is_demo: bool | None = None,
-) -> bool:
-    """Insert the account row only when it does not exist, and never modify an existing one.
-
-    The existence check and the insert share one session, so there is no gap in which another
-    writer can be overwritten: if a row appears before the insert, the insert fails on the primary
-    key and the error propagates, leaving that row exactly as it was. Returns ``True`` when this
-    call created the row.
-    """
-    init_db()
-    with get_session() as session:
-        if session.get(LiveAccountModel, account_id) is not None:
-            return False
-        _create_live_account_record(
-            session,
-            account_id,
-            broker,
-            name=name,
-            ctid=ctid,
-            broker_login=broker_login,
-            is_demo=is_demo,
-        )
-    return True
-
-
-
-def upsert_live_accounts(accounts: list[LiveAccountConfig]) -> None:
-    """Persist what discovery reported, without erasing what it did not.
-
-    Discovery only sees what the broker answered. A missing ``broker_login`` or
-    ``ctid`` therefore means "not observed this time", not "forget it": those two
-    fields are the identity a deployment is armed against, so writing ``None``
-    over them would silently unarm an account that is still trading.
-    """
-    init_db()
-    with get_session() as session:
-        for account in accounts:
-            try:
-                _assert_not_reserved_kill_switch_scope(account.id)
-            except ValueError as exc:
-                # Discovery data, not an operator request: refusing the whole
-                # batch would stop every other account from being persisted, and
-                # one unusable row is not worth that.
-                logger.error(
-                    "Refusing to store a live account whose id collides with the "
-                    "reserved kill switch scope: %r",
-                    account.id,
-                    extra={"data": {"account_id": str(account.id), "error": str(exc)}},
-                )
-                continue
-            current = session.get(LiveAccountModel, account.id)
-            if current is None:
-                session.add(LiveAccountModel.from_live_account(account))
-                continue
-            current.broker = account.broker
-            current.name = account.name
-            if account.ctid is not None:
-                current.ctid = account.ctid
-            if account.broker_login is not None:
-                current.broker_login = account.broker_login
-            session.add(current)
-        session.commit()
-
-
-
-def _normalize_service_type(value: ServiceType | str) -> str:
-    normalized = (
-        str(value.value if isinstance(value, ServiceType) else value or "").strip().lower()
-    )
-    if normalized not in {ServiceType.DISCORD_BOT.value, ServiceType.SCHEDULED_JOB.value}:
-        raise ValueError(f"Invalid service type '{value}'")
-    return normalized
-
-
-
-def _normalize_service_status(value: ServiceStatus | str) -> str:
-    normalized = (
-        str(value.value if isinstance(value, ServiceStatus) else value or "").strip().lower()
-    )
-    if normalized not in {
-        ServiceStatus.RUNNING.value,
-        ServiceStatus.PAUSED.value,
-        ServiceStatus.FAILED.value,
-        ServiceStatus.STOPPED.value,
-    }:
-        raise ValueError(f"Invalid service status '{value}'")
-    return normalized
-
-
-
-def create_service(service: Service) -> Service:
-    init_db()
-    normalized_name = str(service.name or "").strip()
-    if not normalized_name:
-        raise ValueError("Service name is required")
-    normalized_type = _normalize_service_type(service.type)
-    normalized_status = _normalize_service_status(service.status)
-    with get_session() as session:
-        duplicate = session.exec(
-            select(ServiceModel)
-            .where(ServiceModel.name == normalized_name)
-            .where(ServiceModel.type == normalized_type)
-            .limit(1)
-        ).first()
-        if duplicate is not None:
-            raise ValueError(
-                f"Service '{normalized_name}' with type '{normalized_type}' already exists"
-            )
-        record = ServiceModel.from_service(service)
-        record.name = normalized_name
-        record.type = normalized_type
-        record.status = normalized_status
-        record.config_json = dict(service.config or {})
-        if service.last_activity is not None:
-            record.last_activity = service.last_activity
-        session.add(record)
-        session.commit()
-        session.refresh(record)
-    return record.to_service()
-
-
-
-def get_service(service_id: str) -> Service | None:
-    normalized_id = str(service_id or "").strip()
-    if not normalized_id:
-        return None
-    init_db()
-    with get_session() as session:
-        row = session.get(ServiceModel, normalized_id)
-        if row is None:
-            return None
-    return row.to_service()
-
-
-
-def list_services(*, service_type: ServiceType | str | None = None) -> list[Service]:
-    init_db()
-    with get_session() as session:
-        statement = select(ServiceModel)
-        if service_type is not None:
-            statement = statement.where(ServiceModel.type == _normalize_service_type(service_type))
-        rows = session.exec(
-            statement.order_by(ServiceModel.created_at.desc(), ServiceModel.id.desc())
-        ).all()
-    return [row.to_service() for row in rows]
-
-
-
-#: Statuses only an operator sets. Automated writers (`respect_operator_intent=True`) never
-#: move a service out of one of them.
-_OPERATOR_INTENT_SERVICE_STATUSES = (
-    ServiceStatus.PAUSED.value,
-    ServiceStatus.STOPPED.value,
-)
-
-
-
-def update_service_status(
-    service_id: str,
-    status: ServiceStatus | str,
-    *,
-    last_activity: datetime | None = None,
-    respect_operator_intent: bool = True,
-) -> Service | None:
-    """Write a service's status, with PAUSED and STOPPED as an atomic floor.
-
-    By default (`respect_operator_intent=True`) PAUSED and STOPPED are a floor: a
-    service in either state is never moved to a *different* status by this
-    function, whatever the target - including an automated STOPPED landing on
-    PAUSED and vice versa. Writing the status the row already has is a harmless
-    no-op. The pause or stop was set by a person, and nothing the process
-    observes afterwards (a message arriving, a connector failing, a reconnect
-    completing, a scheduler tick) outranks that.
-
-    The default is fail-safe: a caller that forgets the flag cannot overwrite
-    operator intent. Pass `False` only when *establishing* operator intent - the
-    viewer status API that sets and clears a pause or stop. Making the floor
-    apply there would swallow the very request that resumes a paused service:
-    the endpoint would answer 200 while the row stayed PAUSED.
-
-    The check is a conditional ``UPDATE`` rather than read-check-write. The
-    previous shape read the row, compared in Python, and wrote it back, so a
-    FAILED write that committed between the read and the write silently
-    overwrote PAUSED; `_recover_failed_services` then read FAILED and restarted
-    the bot the operator had paused. SQLite serialises writers, so a single
-    statement whose ``WHERE`` re-tests the status cannot lose that race.
-    """
-    normalized_id = str(service_id or "").strip()
-    if not normalized_id:
-        return None
-    normalized_status = _normalize_service_status(status)
-    init_db()
-    values: dict[str, Any] = {
-        "status": normalized_status,
-        "updated_at": _utcnow_naive(),
-        # Any status write is an attempt, successful or not. Without this the
-        # only record that anything tried is `updated_at`, which is a
-        # row-modification timestamp rather than a statement about the service.
-        "last_attempt_at": _utcnow_naive(),
-    }
-    if last_activity is not None:
-        values["last_activity"] = last_activity
-    with get_session() as session:
-        statement = (
-            update(ServiceModel)
-            .where(ServiceModel.id == normalized_id)
-            .values(**values)
-        )
-        if respect_operator_intent:
-            # Re-tested in the same statement as the write, so a concurrent
-            # PAUSE/STOP cannot be overwritten by a FAILED/RUNNING (or the other
-            # operator state) landing after it. Same-status writes still apply.
-            statement = statement.where(
-                or_(
-                    ServiceModel.status.not_in(_OPERATOR_INTENT_SERVICE_STATUSES),
-                    ServiceModel.status == normalized_status,
-                )
-            )
-        applied = session.execute(statement)
-        if not applied.rowcount:
-            # A refusal by the PAUSED floor matches no rows, so the
-            # `last_attempt_at` carried by that statement is rolled back with it -
-            # and the refused attempt is exactly the one worth seeing ("something
-            # kept trying to un-pause a service an operator paused"). Record it on
-            # its own, in the same transaction. The status stays untouched: this is
-            # observation, not enforcement.
-            session.execute(
-                update(ServiceModel)
-                .where(ServiceModel.id == normalized_id)
-                .values(last_attempt_at=_utcnow_naive())
-            )
-        session.commit()
-        record = session.get(ServiceModel, normalized_id)
-        if record is None:
-            return None
-        session.refresh(record)
-        return record.to_service()
-
-
-
-def delete_service(service_id: str) -> bool:
-    normalized_id = str(service_id or "").strip()
-    if not normalized_id:
-        return False
-    init_db()
-    with get_session() as session:
-        record = session.get(ServiceModel, normalized_id)
-        if record is None:
-            return False
-        session.delete(record)
-        session.commit()
-    return True
-
-
-
-def list_live_deployments() -> list[LiveDeploymentConfig]:
-    init_db()
-    with get_session() as session:
-        rows = session.exec(
-            select(LiveDeploymentModel).order_by(
-                LiveDeploymentModel.created_at.desc(),
-                LiveDeploymentModel.id.desc(),
-            )
-        ).all()
-    return [row.to_live_deployment() for row in rows]
-
-
-
-def get_live_deployment(deployment_id: str) -> LiveDeploymentConfig | None:
-    init_db()
-    with get_session() as session:
-        row = session.get(LiveDeploymentModel, deployment_id)
-        if row is None:
-            return None
-    return row.to_live_deployment()
-
-
-
-def _resolve_deployment_signal_source(deployment: LiveDeploymentConfig) -> tuple[str, str]:
-    """Validate and normalize the deployment signal source type and source.
-
-    The reconciliation itself is ``shared.deployment_source``'s one normaliser
-    (G05); this wrapper only names the deployment for the error path.
-    """
-    return resolve_signal_source_columns(
-        deployment.signal_source, deployment.signal_source_type
-    )
-
-
-
-def _stockkit_route_env() -> dict[str, str]:
-    """Accounts-env values for StockKit route validation, best effort.
-
-    Routing validation still runs (and fails closed for a route it can no
-    longer resolve), but an unreadable accounts env must not be silent: it
-    changes which account number a route resolves to.
-    """
-    try:
-        from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV
-        from live_runner.accounts_env import load as load_accounts_env_values
-
-        return load_accounts_env_values(DEFAULT_ACCOUNTS_ENV)
-    except Exception as exc:
-        logger.warning(
-            "Could not load the accounts env for StockKit route validation; "
-            "falling back to the static route table: %s",
-            exc,
-        )
-        return {}
-
-
-
-def _validate_deployment_settings_rules(
-    deployment: LiveDeploymentConfig,
-    *,
-    account_id: str | None = None,
-    env_values: Mapping[str, str] | None = None,
-) -> None:
-    """The deployment-validity rules that need no account row.
-
-    G05: create and account re-point run these before the account lookup,
-    exactly where create has always run them - a malformed settings value is
-    refused before an unknown account is even looked up.
-
-    ``account_id`` overrides which account's env-scoped limits apply: on a
-    re-point the deployment still carries its source ``account_id`` until the
-    write lands, but the breaker limits that will govern it are the target's.
-    ``env_values`` is the caller's accounts-env view so the loss-breaker
-    lookup does not re-read the file the route check already loaded.
-    """
-    from live_runner.broker_reconciliation import validate_broker_reconciliation_settings
-    from live_runner.loss_breaker import deployment_loss_breaker_limits
-    from live_runner.pre_submit_caps import validate_pre_submit_cap_settings
-    from risk.live import (
-        deployment_position_limits,
-        entry_gate_settings,
-        warn_when_deployment_cap_resolves_to_the_account_cap,
-    )
-
-    # Entry-gate settings (#125) are refused at creation, not first at
-    # dispatch: a value such as max_entry_deviation_sl_fraction=25 would
-    # otherwise sit in the database until the first signal is rejected.
-    entry_gate_settings(deployment.settings)
-    # Same for the position caps (#422): a malformed max_positions or
-    # max_deployment_positions must not sit in the database until the first
-    # entry is refused by it.
-    deployment_position_limits(deployment.settings)
-    warn_when_deployment_cap_resolves_to_the_account_cap(deployment.settings)
-    # Same for the broker-reconciliation settings (#303): a typo'd boolean
-    # or out-of-range interval is refused here, not silently defaulted later.
-    validate_broker_reconciliation_settings(deployment.settings)
-    # Same for the pre-submit hard caps (#302): a malformed cap must not sit
-    # in the database until the first order is refused by it.
-    validate_pre_submit_cap_settings(deployment.settings)
-    # Loss breaker settings (#301) get the same treatment: a malformed
-    # threshold would otherwise refuse every entry at dispatch.
-    deployment_loss_breaker_limits(
-        deployment, env_values=env_values, account_id=account_id
-    )
-
-
-
-def _validate_deployment_write_rules(
-    deployment: LiveDeploymentConfig,
-    account: LiveAccountModel,
-    route_env: Mapping[str, str],
-) -> None:
-    """The deployment-validity rules that need the account row.
-
-    G05: create and account re-point run this after
-    :func:`_validate_deployment_settings_rules`, in the same order, so a
-    deployment that one write path accepts the other cannot refuse for.
-    ``live_runner.deployment_validation.validate_deployment`` composes the
-    same rule functions for the non-DB entry points (YAML load, daemon load,
-    the viewer endpoints); this layer cannot import it (``shared`` must not
-    depend on ``live_runner``), so the rule *functions* are the shared
-    vocabulary and these two helpers are their DB-write composition.
-    """
-    from live_runner.stockkit_routing import validate_stockkit_deployment_route
-
-    # Validate routing against the account's broker-reported identity, not
-    # the local account id, which is a different identifier space. The
-    # accounts-env is supplied so route resolution follows the configured
-    # account labels rather than a hardcoded table.
-    validate_stockkit_deployment_route(
-        deployment,
-        account_broker_login=account.broker_login or account.ctid or "",
-        accounts_env_values=route_env,
-    )
-    # #150/#167 fail closed: live trailing support is per broker, and this
-    # is where the deployment's broker is first known. Both the mode the
-    # deployment sets explicitly and the one its signal processor emits by
-    # default are checked (the bot's own config is where #150's defect came
-    # from), so a deployment that could never run its trail is refused here
-    # instead of signal by signal.
-    validate_live_deployment_trailing_mode(
-        deployment,
-        context=f"live deployment '{deployment.strategy_name}'",
-        broker=account.broker,
-        timeframe=_deployment_trailing_timeframe(deployment),
-    )
-    # Defensive only: ``LiveDeploymentConfig.status`` is a ``Literal`` the
-    # model already enforces, so this cannot fire for a model-validated row.
-    # It stays as the single copy at the write boundary - the last check
-    # before a status is persisted (G05 review N1).
-    deployment_status = str(deployment.status or "ACTIVE").upper()
-    if deployment_status not in {"ACTIVE", "PAUSED", "STOPPED"}:
-        raise ValueError(f"Invalid deployment status '{deployment.status}'")
-    if not normalize_symbols(deployment.symbols):
-        raise ValueError(
-            f"Live deployment '{deployment.strategy_name}' has no symbols configured"
-        )
-    if not str(deployment.timeframe or "").strip():
-        raise ValueError(
-            f"Live deployment '{deployment.strategy_name}' has no timeframe configured"
-        )
-
-
-
-def create_live_deployment(deployment: LiveDeploymentConfig) -> LiveDeploymentConfig:
-    # One accounts-env read feeds both rule layers: the loss-breaker env
-    # lookup and the StockKit route resolution see the same values.
-    route_env = _stockkit_route_env()
-    _validate_deployment_settings_rules(deployment, env_values=route_env)
-    init_db()
-    with get_session() as session:
-        account = session.get(LiveAccountModel, deployment.account_id)
-        if account is None:
-            raise ValueError(f"Unknown live account '{deployment.account_id}'")
-        _validate_deployment_write_rules(deployment, account, route_env)
-        deployment_status = str(deployment.status or "ACTIVE").upper()
-        signal_source_type, signal_source = _resolve_deployment_signal_source(deployment)
-        signal_source_id = str(deployment.signal_source_id or "").strip()
-        symbol_filter = normalize_symbols(deployment.symbol_filter)
-        record = LiveDeploymentModel.from_live_deployment(deployment)
-        record.status = deployment_status
-        record.signal_source = signal_source
-        record.signal_source_type = signal_source_type
-        record.signal_source_id = signal_source_id
-        record.symbol_filter_json = symbol_filter
-        session.add(record)
-        session.commit()
-        session.refresh(record)
-    return record.to_live_deployment()
-
-
-
-#: ``settings`` key the broker reconciler uses for its entry-only halt (#303).
-#: The value is a small marker dict; only a marker written by the reconciler
-#: itself is cleared automatically (see :func:`resume_live_deployment_entries_halt`).
-ENTRIES_HALT_SETTINGS_KEY = "broker_reconciliation_entries_halted"
-
-ENTRIES_HALT_ACTOR = "broker_reconciliation"
-
-
-
-def entries_halt_marker_is_halted(value: object) -> bool:
-    """Whether a settings value counts as an entries halt.
-
-    This mirrors the atomic claim predicate in
-    :func:`claim_live_deployment_submission`: missing/null/false/0/"" are not
-    halted, while every other JSON value - including an empty object or array -
-    fails closed as halted.
-    """
-    if value is None or value is False:
-        return False
-    if isinstance(value, str):
-        return value != ""
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        # Truthiness, not a float compare: 0/0.0 clear, NaN and every other
-        # number halt (fail closed), matching SQLite's ``IN (0, '')``.
-        return bool(value)
-    return True
-
-
-
-def set_live_deployment_entries_halt(
-    deployment_id: str, detail: Mapping[str, Any] | None
-) -> bool:
-    """Set (``detail``) or clear (``None``) the entry-only halt flag.
-
-    Persisted in ``settings`` so the halt survives a daemon restart without a
-    schema change. Returns ``False`` when the deployment does not exist.
-    """
-    normalized = str(deployment_id or "").strip()
-    if not normalized:
-        return False
-    init_db()
-    with get_session() as session:
-        record = session.get(LiveDeploymentModel, normalized)
-        if record is None:
-            return False
-        settings = dict(record.settings_json or {})
-        if detail is None:
-            settings.pop(ENTRIES_HALT_SETTINGS_KEY, None)
-        else:
-            settings[ENTRIES_HALT_SETTINGS_KEY] = dict(detail)
-        record.settings_json = settings
-        record.updated_at = _utcnow_naive()
-        session.add(record)
-        session.commit()
-    return True
-
-
-
-def live_deployment_entries_halted(deployment_id: str) -> bool:
-    """Fresh read of the entry-halt flag; a read failure counts as halted.
-
-    Entries are the dangerous direction, so an unreadable deployment row must
-    fail closed here - the caller blocks the entry rather than trading on a
-    stale answer. A missing row reads as *not* halted: the ACTIVE-status gate
-    upstream already refuses dispatch for a deployment that is gone, and this
-    flag can only exist on a row that does.
-    """
-    try:
-        deployment = get_live_deployment(str(deployment_id or "").strip())
-    except Exception:
-        return True
-    if deployment is None:
-        return False
-    return entries_halt_marker_is_halted(
-        (deployment.settings or {}).get(ENTRIES_HALT_SETTINGS_KEY)
-    )
-
-
-
-def live_deployment_entries_halt_marker(deployment_id: str) -> Mapping[str, Any] | None:
-    """The persisted entries-halt marker dict, or ``None`` when absent/unreadable.
-
-    Unlike :func:`live_deployment_entries_halted` this distinguishes *who* set
-    the halt, which the reconciler needs to write and audit only on the
-    transition into a halt it owns.
-    """
-    try:
-        deployment = get_live_deployment(str(deployment_id or "").strip())
-    except Exception:
-        return None
-    if deployment is None:
-        return None
-    marker = (deployment.settings or {}).get(ENTRIES_HALT_SETTINGS_KEY)
-    return dict(marker) if isinstance(marker, dict) else None
-
-
-
-def resume_live_deployment_entries_halt(deployment_id: str) -> bool:
-    """Clear the halt only when the broker reconciler set it.
-
-    Returns ``True`` when a reconciler-owned halt was actually removed, so the
-    caller can audit the resume. An operator-set or unmarked value is left
-    alone.
-    """
-    normalized = str(deployment_id or "").strip()
-    if not normalized:
-        return False
-    init_db()
-    with get_session() as session:
-        record = session.get(LiveDeploymentModel, normalized)
-        if record is None:
-            return False
-        settings = dict(record.settings_json or {})
-        halt = settings.get(ENTRIES_HALT_SETTINGS_KEY)
-        if not isinstance(halt, dict) or halt.get("by") != ENTRIES_HALT_ACTOR:
-            return False
-        settings.pop(ENTRIES_HALT_SETTINGS_KEY, None)
-        record.settings_json = settings
-        record.updated_at = _utcnow_naive()
-        session.add(record)
-        session.commit()
-    return True
-
-
-
-def _apply_live_deployment_status_row(row: LiveDeploymentModel, status: str) -> None:
-    """Write a deployment's status (and the fields that go with it) on a loaded row.
-
-    One definition for every writer of `live_deployments.status`, in-session and
-    session-of-its-own alike, so the two rules that travel with a status change cannot
-    drift apart between them. Those rules are what makes a status readable afterwards:
-    an unchanged `updated_at` hides the write, and a `stopped_enforced_at` left on a
-    non-STOPPED row makes the next skip of the stop enforcement look proven (see the
-    STOPPED -> PAUSED -> STOPPED cycle below).
-    """
-    row.status = status
-    if status != "STOPPED":
-        # Clear the enforcement stamp in the *same* transaction as the status change.
-        # Without this a STOPPED -> PAUSED -> STOPPED cycle keeps the old stamp, and the
-        # second stop is skipped as "already enforced" while its positions are still
-        # open. Doing it in one commit matters: a crash between the two writes must not
-        # leave a non-STOPPED deployment carrying a stamp that disables the next
-        # enforcement.
-        row.stopped_enforced_at = None
-    row.updated_at = _utcnow_naive()
-
-
-
-def update_live_deployment_status(
-    deployment_id: str, status: str, *, release_entries_halt: bool = True
-) -> LiveDeploymentConfig | None:
-    next_status = str(status or "").upper()
-    if next_status not in {"ACTIVE", "PAUSED", "STOPPED"}:
-        raise ValueError(f"Invalid live deployment status '{status}'")
-    init_db()
-    with get_session() as session:
-        record = session.get(LiveDeploymentModel, deployment_id)
-        if record is None:
-            return None
-        if next_status == "ACTIVE" and release_entries_halt:
-            # Resuming is the operator's explicit "trade again": it also
-            # releases a broker-reconciliation entry halt. A still-mismatched
-            # account is re-halted on the next pass, so this cannot hide a
-            # live divergence - it only ends the halt early by decision.
-            # ``release_entries_halt=False`` is for internal status writes
-            # that merely restore a previous state (the delete endpoint's
-            # rollback): they are not an operator resume and must not clear
-            # a halt the operator never lifted.
-            settings = dict(record.settings_json or {})
-            if ENTRIES_HALT_SETTINGS_KEY in settings:
-                settings.pop(ENTRIES_HALT_SETTINGS_KEY, None)
-                record.settings_json = settings
-        _apply_live_deployment_status_row(record, next_status)
-        session.add(record)
-        session.commit()
-        session.refresh(record)
-    return record.to_live_deployment()
-
-
-
-#: How long one submission lease is valid. Short enough that a crashed
-#: dispatcher does not wedge a deployment for long, long enough that a normal
-#: broker call finishes well inside it. A slow call renews its lease (see
-#: :func:`renew_live_deployment_submission`), so this is not a hard cap on
-#: submission duration.
-LIVE_SUBMISSION_CLAIM_TTL_SECONDS = 30.0
-
-
-#: How long an operator's PAUSE/DELETE may wait for in-flight submissions to
-#: drain. Derived from the claim TTL rather than written independently: a drain
-#: budget shorter than one lease would report a merely slow submission as "still
-#: in flight". Two TTLs cover a full remaining lease plus one more lease window.
-LIVE_SUBMISSION_DRAIN_BUDGET_SECONDS = LIVE_SUBMISSION_CLAIM_TTL_SECONDS * 2.0
-
-
-
-def mark_live_deployment_stopped_enforced(deployment_id: str) -> bool:
-    """Record that STOPPED enforcement completed for this deployment.
-
-    Only called when the adapter's cancel/flatten sweeps were *complete*; a
-    partial sweep must stay unmarked so the next tick retries it.
-
-    The stamp is written by a single conditional ``UPDATE`` and refused (returns
-    ``False``, nothing written) unless, at that instant,
-
-    * the deployment is still ``STOPPED`` - a resume between the sweep and the
-      write must not leave a stamp on a live deployment, because the stamp is
-      what disables the next enforcement; and
-    * no submission lease exists for it, live *or* expired-but-unreleased. A
-      lease means a submit may still be in flight at the broker and can fill
-      after the flatten, and an expired lease means an outcome was never
-      observed. Persisting the stamp then would stop the daemon retrying the
-      flatten for exactly the fill it has not seen yet. New leases cannot be
-      taken once the deployment is ``STOPPED`` (the claim is status-gated), so
-      checking here, atomically with the write, is sufficient.
-    """
-    normalized = str(deployment_id or "").strip()
-    if not normalized:
-        return False
-    init_db()
-    now = _utcnow_naive()
-    with get_session() as session:
-        result = session.execute(
-            text(
-                "UPDATE live_deployments "
-                "SET stopped_enforced_at = :now, updated_at = :now "
-                "WHERE id = :deployment_id AND UPPER(status) = 'STOPPED' "
-                "AND NOT EXISTS ("
-                "  SELECT 1 FROM live_deployment_submission_claims "
-                "  WHERE deployment_id = :deployment_id)"
-            ),
-            {"now": now, "deployment_id": normalized},
-        )
-        session.commit()
-        return int(result.rowcount or 0) == 1
-
-
-
-def clear_live_deployment_stopped_enforced(deployment_id: str) -> bool:
-    """Forget the enforcement stamp so a later STOPPED transition re-enforces.
-
-    The status transition clears it transactionally; this helper exists for the
-    daemon's cleanup path, which may observe a deployment that left STOPPED
-    without a status write it performed itself.
-    """
-    normalized = str(deployment_id or "").strip()
-    if not normalized:
-        return False
-    init_db()
-    with get_session() as session:
-        record = session.get(LiveDeploymentModel, normalized)
-        if record is None:
-            return False
-        record.stopped_enforced_at = None
-        record.updated_at = _utcnow_naive()
-        session.add(record)
-        session.commit()
-    return True
-
-
-
-def _normalize_kill_switch_scope(scope: object) -> str:
-    """Normalize and validate one halt scope, or refuse it.
-
-    The reserved global scope is only accepted in its exact spelling: a padded
-    or differently-cased ``Global`` would be read back as an *account* scope, so
-    the halt would silently cover one account named "Global" instead of every
-    account.
-    """
-    normalized = str(scope or "").strip()
-    if not normalized:
-        raise ValueError("kill switch scope must not be empty")
-    if normalized.upper() == KILL_SWITCH_GLOBAL_SCOPE.upper():
-        if normalized != KILL_SWITCH_GLOBAL_SCOPE:
-            raise ValueError(
-                f"'{normalized}' looks like the reserved global halt scope; "
-                f"write it exactly as '{KILL_SWITCH_GLOBAL_SCOPE}'"
-            )
-        return KILL_SWITCH_GLOBAL_SCOPE
-    return normalized
-
-
-
-def _assert_not_reserved_kill_switch_scope(account_id: object) -> None:
-    """Refuse an account id that would collide with the reserved halt scope.
-
-    The kill switch's global scope and an account scope are one column, so an
-    account literally named ``global`` could not be halted as an account: writing
-    a halt for it would halt every account instead of that one. Refused at
-    creation rather than at halt time, so the ambiguity never exists to be
-    resolved under pressure.
-    """
-    normalized = str(account_id or "").strip()
-    if normalized.upper() == KILL_SWITCH_GLOBAL_SCOPE.upper():
-        raise ValueError(
-            f"'{account_id}' is the reserved kill switch scope and cannot be a "
-            f"live account id; halting that account would halt every account"
-        )
-
-
-
-def _kill_switch_scope_is_unknown_account(scope: str) -> bool:
-    """Whether ``live_accounts`` *proves* this scope names no account.
-
-    ``True`` only for a lookup that answered. A lookup that failed cannot prove
-    the scope is a typo, and refusing the halt on that basis would make a broken
-    read the reason trading kept running - the opposite of what a kill switch is
-    for.
-    """
-    try:
-        known = {str(account.id) for account in list_live_accounts()}
-    except Exception as exc:
-        logger.warning(
-            "Could not verify the kill switch account scope %s; writing the halt anyway",
-            scope,
-            extra={"data": {"scope": scope, "error": repr(exc)}},
-        )
-        return False
-    return scope not in known
-
-
-
-def set_live_kill_switch(
-    scope: object,
-    mode: object,
-    *,
-    actor: str = "unknown",
-    reason: str = "",
-) -> LiveKillSwitchState:
-    """Halt ``scope`` in ``mode``, and return the stored state.
-
-    ``mode`` must be one of the modes ``live_runner.kill_switch`` defines. It is
-    normalized (case, padding) here so every reader sees the same spelling, and
-    an unrecognized mode is refused rather than stored for a later reader to
-    interpret - a misspelling that reached the table would either halt nothing
-    while reporting a halt, or be read as the strictest mode.
-
-    Re-setting an already halted scope escalates in place: the mode is replaced
-    but ``halted_at``, ``halted_by`` and ``reason`` are not, because the account
-    has been halted continuously since the first write and that instant - and
-    whoever set it - is what an incident review asks for. The escalation itself is
-    attributed in ``live_control_audit``, which records the actor of every write.
-    Escalating never needs a restart to take effect either - the daemon keys its
-    re-sweep on the mode, so a change re-sweeps immediately.
-
-    A *weaker* mode on a standing halt is refused. The halt is an operator
-    emergency control, and a step-down from ``flatten`` to ``entries`` would stop
-    the sweeps while the row still reads as halted - silently weakening the one
-    control that must not weaken by accident (a stale tab, a mistyped mode, a
-    half-finished script). Lifting is ``clear_live_kill_switch``, which states
-    what it did and attributes it; weakening is not a quiet edit.
-
-    Re-arming a *cleared* scope is a new episode, not an escalation: one row per
-    scope has nowhere else to keep the earlier episode's instant, and reporting
-    that one would claim the account had been halted continuously since then -
-    which is precisely what the clear denied.
-
-    An account scope that matches no live account is refused: a typo'd id writes
-    a halt that covers nothing while the operator reads it as armed. The check
-    is skipped only when the accounts cannot be read at all (see
-    :func:`_kill_switch_scope_is_unknown_account`).
-    """
-    normalized_scope = _normalize_kill_switch_scope(scope)
-    normalized_mode = str(mode or "").strip().lower()
-    if normalized_mode not in KILL_SWITCH_MODES:
-        raise ValueError(
-            f"Unknown kill switch mode {mode!r}; expected one of "
-            f"{', '.join(sorted(KILL_SWITCH_MODES))}"
-        )
-    if (
-        normalized_scope != KILL_SWITCH_GLOBAL_SCOPE
-        and _kill_switch_scope_is_unknown_account(normalized_scope)
-    ):
-        raise ValueError(
-            f"Refusing to write a kill switch halt for unknown live account "
-            f"'{normalized_scope}'; a typo'd scope would halt nothing while "
-            f"reporting a halt"
-        )
-    actor_name = str(actor or "unknown").strip() or "unknown"
-    init_db()
-    with get_session() as session:
-        # Take the write lock before the weaken check, not after it: the check
-        # and the write must be one atomic fact, or two concurrent halts (a CLI
-        # 'flatten' and a viewer 'orders', say) both pass on the same snapshot
-        # and the last commit silently steps the halt down. BEGIN IMMEDIATE
-        # serialises the check against every other writer, the same way the
-        # submission-claim and re-point paths do.
-        session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
-        try:
-            record = session.get(LiveKillSwitchModel, normalized_scope)
-            now = _utcnow_naive()
-            if (
-                record is not None
-                and record.cleared_at is None
-                and str(record.mode) in KILL_SWITCH_MODES
-                and KILL_SWITCH_MODES.index(normalized_mode)
-                < KILL_SWITCH_MODES.index(str(record.mode))
-            ):
-                raise ValueError(
-                    f"Refusing to weaken a standing kill switch halt on "
-                    f"'{normalized_scope}' from '{record.mode}' to '{normalized_mode}'; "
-                    "lift the halt instead (clear_live_kill_switch)"
-                )
-            if record is None:
-                record = LiveKillSwitchModel(
-                    scope=normalized_scope,
-                    mode=normalized_mode,
-                    halted_at=now,
-                    halted_by=actor_name,
-                    reason=str(reason or ""),
-                )
-                session.add(record)
-            else:
-                record.mode = normalized_mode
-                if record.cleared_at is not None or record.halted_at is None:
-                    # A new episode (the row was cleared) or a row that never carried
-                    # an instant gets one now, and it is attributed to whoever armed
-                    # it. An escalation of a standing halt keeps the original actor,
-                    # reason and instant, because the account has been halted since
-                    # then and by them.
-                    record.halted_at = now
-                    record.halted_by = actor_name
-                    record.reason = str(reason or "")
-                # A row that was cleared is un-cleared by this write: the halt is
-                # live again, and a stale cleared_at would read it back as lifted.
-                record.cleared_at = None
-                record.cleared_by = None
-            session.commit()
-            session.refresh(record)
-        except Exception:
-            session.rollback()
-            raise
-        return record.to_state()
-
-
-
-def clear_live_kill_switch(
-    scope: object,
-    *,
-    actor: str = "unknown",
-) -> bool:
-    """Lift the halt on ``scope``. ``False`` when it was not halted.
-
-    The row is kept and stamped rather than deleted, so the history above stays
-    readable. Clearing a scope that is already clear is reported as a no-op
-    instead of rewriting a second clear over the first one's attribution.
-    """
-    normalized_scope = _normalize_kill_switch_scope(scope)
-    actor_name = str(actor or "unknown").strip() or "unknown"
-    init_db()
-    with get_session() as session:
-        # Same write lock as set_live_kill_switch: a resume racing a halt must
-        # serialise, not interleave a stale read into a lost update.
-        session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
-        try:
-            record = session.get(LiveKillSwitchModel, normalized_scope)
-            if record is None or record.cleared_at is not None:
-                return False
-            record.cleared_at = _utcnow_naive()
-            record.cleared_by = actor_name
-            session.add(record)
-            session.commit()
-        except Exception:
-            session.rollback()
-            raise
-    return True
-
-
-
-def get_live_kill_switch_state(scope: object) -> LiveKillSwitchState | None:
-    """One scope's stored state, cleared or active, or ``None`` if never halted."""
-    normalized_scope = _normalize_kill_switch_scope(scope)
-    init_db()
-    with get_session() as session:
-        record = session.get(LiveKillSwitchModel, normalized_scope)
-        return None if record is None else record.to_state()
-
-
-
-def read_live_kill_switch_scopes() -> dict[str, str]:
-    """``{scope: mode}`` for every scope halted right now.
-
-    One query, and it is the only read the daemon's hot paths make: the entry
-    gate runs it before every entry and the tick enforcement once per tick. A
-    scope cleared (or never halted) is simply absent.
-
-    Raises on a database failure rather than returning ``{}``: an empty result
-    is indistinguishable from "nothing is halted", which is the one answer that
-    must never be produced by an unreadable database.
-    """
-    init_db()
-    with get_session() as session:
-        rows = session.exec(
-            select(LiveKillSwitchModel.scope, LiveKillSwitchModel.mode).where(
-                LiveKillSwitchModel.cleared_at.is_(None)
-            )
-        ).all()
-    return {str(scope): str(mode) for scope, mode in rows}
-
-
-
-def list_stopped_enforced_deployment_ids() -> set[str]:
-    """Deployment ids whose STOPPED enforcement already completed.
-
-    Read once at daemon startup to rebuild the in-memory ledger, so a restart
-    does not repeat cancel/flatten work that is already done.
-    """
-    init_db()
-    with get_session() as session:
-        rows = session.exec(
-            select(LiveDeploymentModel.id).where(
-                LiveDeploymentModel.stopped_enforced_at.is_not(None)
-            )
-        ).all()
-    return {str(row) for row in rows}
-
-
-
-def claim_live_deployment_submission(
-    deployment_id: str,
-    token: str,
-    *,
-    ttl_seconds: float = LIVE_SUBMISSION_CLAIM_TTL_SECONDS,
-    allow_paused: bool = False,
-    refuse_entries_halt: bool = False,
-) -> bool:
-    """Take the single submission lease for one deployment, or refuse.
-
-    Three independent facts have to hold, and the first two are decided by the database
-    rather than by a status snapshot taken earlier in the dispatch:
-
-    * the deployment is in a dispatchable status (the ``INSERT ... SELECT`` reads
-      the live row, so a PAUSE that committed first wins the race) - ``ACTIVE``
-      always, and ``PAUSED`` only when ``allow_paused`` is set;
-    * no other process holds a lease for it (``UNIQUE(deployment_id)``).
-
-    ``allow_paused`` is for exits only (the #126 decision): a PAUSED deployment closes
-    what it holds but opens nothing. The caller is the daemon's claim site, which knows
-    the signal kind; leaving it at the default keeps a plain status gate for entries.
-
-    ``refuse_entries_halt`` adds a third fact for *entry* submissions only:
-    the broker-reconciliation entries halt is checked inside the same
-    statement, so a halt committed while the dispatcher was sizing the order
-    still wins the race. Exits pass ``False`` - the halt is entry-only and
-    must never freeze them.
-
-    An expired lease is deleted first, in its own committed transaction, so a
-    claimer that died mid-submission cannot wedge the deployment forever. The
-    cleanup is committed separately on purpose: it must survive a refused
-    claim, otherwise a permanently-busy deployment would also stop reaping its
-    own dead leases.
-    """
-    normalized_id = str(deployment_id or "").strip()
-    normalized_token = str(token or "").strip()
-    if not normalized_id or not normalized_token:
-        return False
-    init_db()
-    now = _utcnow_naive()
-    expires_at = now + timedelta(seconds=max(float(ttl_seconds), 0.01))
-    halt_predicate = ""
-    if refuse_entries_halt:
-        # json_extract mirrors live_deployment_entries_halted's truthiness for
-        # every JSON type: missing/null/false/0/"" read as not halted, anything
-        # else (the reconciler always stores a non-empty marker dict) blocks.
-        halt_predicate = (
-            "AND COALESCE(json_extract(settings, "
-            f"'$.{ENTRIES_HALT_SETTINGS_KEY}'), 0) IN (0, '')"
-        )
-    # Built from the shared status tuple, never from caller text, so the set cannot be
-    # widened by anything but this flag - and so the daemon's dispatch statuses and this
-    # filter cannot drift apart.
-    allowed = LIVE_DISPATCH_EXIT_STATUSES if allow_paused else LIVE_DISPATCH_ENTRY_STATUSES
-    status_list = ", ".join(f"'{status}'" for status in allowed)
-    status_filter = f"UPPER(status) IN ({status_list})"
-    with get_session() as session:
-        session.exec(
-            delete(LiveDeploymentSubmissionClaimModel).where(
-                (LiveDeploymentSubmissionClaimModel.deployment_id == normalized_id)
-                & (LiveDeploymentSubmissionClaimModel.expires_at <= now)
-            )
-        )
-        session.commit()
-    with get_session() as session:
-        try:
-            result = session.execute(
-                text(
-                    "INSERT INTO live_deployment_submission_claims "
-                    "(token, deployment_id, claimed_at, expires_at) "
-                    "SELECT :token, id, :claimed_at, :expires_at FROM live_deployments "
-                    f"WHERE id = :deployment_id AND {status_filter} "
-                    f"{halt_predicate}"
-                ),
-                {
-                    "token": normalized_token,
-                    "claimed_at": now,
-                    "expires_at": expires_at,
-                    "deployment_id": normalized_id,
-                },
-            )
-            session.commit()
-            return int(result.rowcount or 0) == 1
-        except IntegrityError:
-            # The UNIQUE(deployment_id) lease is held: another dispatcher is
-            # already submitting for this deployment. Refusing is the point.
-            session.rollback()
-            logger.warning(
-                "Live deployment submission already claimed by another "
-                "dispatcher; refusing the second claim",
-                extra={"data": {"deployment_id": normalized_id, "token": normalized_token}},
-            )
-            return False
-        except Exception:
-            session.rollback()
-            raise
-
-
-
-def renew_live_deployment_submission(
-    token: str,
-    *,
-    ttl_seconds: float = LIVE_SUBMISSION_CLAIM_TTL_SECONDS,
-) -> bool:
-    """Extend a held lease so a slow broker call does not lose it.
-
-    The claim has a TTL, and a submission that outlives it used to become
-    reclaimable while it was still at the broker: a second dispatcher would then
-    take the lease and submit a duplicate order. Renewal is only valid for the
-    token that still owns the row, so a lease that was already reaped or taken
-    over cannot be revived.
-    """
-    normalized_token = str(token or "").strip()
-    if not normalized_token:
-        return False
-    init_db()
-    now = _utcnow_naive()
-    expires_at = now + timedelta(seconds=max(float(ttl_seconds), 0.01))
-    with get_session() as session:
-        result = session.execute(
-            text(
-                "UPDATE live_deployment_submission_claims "
-                "SET expires_at = :expires_at WHERE token = :token"
-            ),
-            {"expires_at": expires_at, "token": normalized_token},
-        )
-        session.commit()
-        return int(result.rowcount or 0) == 1
-
-
-
-def release_live_deployment_submission(token: str) -> bool:
-    """Release a lease whose submission outcome is known.
-
-    Never called when the outcome is unknown: a broker may have accepted an
-    order whose response was lost, and releasing the lease would let the next
-    signal submit a duplicate before anyone reconciled.
-    """
-    normalized_token = str(token or "").strip()
-    if not normalized_token:
-        return False
-    init_db()
-    with get_session() as session:
-        result = session.exec(
-            delete(LiveDeploymentSubmissionClaimModel).where(
-                LiveDeploymentSubmissionClaimModel.token == normalized_token
-            )
-        )
-        session.commit()
-        return int(result.rowcount or 0) > 0
-
-
-
-@dataclass(frozen=True)
-class LiveDeploymentSubmissionClaim:
-    """One observed submission lease, and whether it is still within its TTL."""
-
-    token: str
-    expires_at: datetime
-    expired: bool
-
-
-
-def list_live_deployment_submission_claims(
-    deployment_id: str,
-) -> list[LiveDeploymentSubmissionClaim]:
-    """Read-only inventory of the submission leases held for ``deployment_id``.
-
-    This never deletes anything. An expired-but-never-released claim is
-    *evidence that an outcome was never observed*, and must not read as "nothing
-    was in flight".
-    """
-    normalized_id = str(deployment_id or "").strip()
-    if not normalized_id:
-        return []
-    init_db()
-    now = _utcnow_naive()
-    with get_session() as session:
-        rows = session.exec(
-            select(
-                LiveDeploymentSubmissionClaimModel.token,
-                LiveDeploymentSubmissionClaimModel.expires_at,
-            ).where(LiveDeploymentSubmissionClaimModel.deployment_id == normalized_id)
-        ).all()
-    return [
-        LiveDeploymentSubmissionClaim(
-            token=str(row[0]),
-            expires_at=row[1],
-            expired=row[1] <= now,
-        )
-        for row in rows
-    ]
-
-
-
-class LiveDeploymentInUseError(RuntimeError):
-    """Raised when a deployment cannot be deleted because records still reference it.
-
-    A typed error instead of the driver's ``IntegrityError`` escaping through the ORM: the caller
-    has to make a decision - refuse, archive, or delete the history deliberately first - and a
-    ``sqlite3.IntegrityError`` cannot carry that. Nothing is deleted when this is raised, and the
-    check happens before the delete rather than relying on the foreign key, so the behaviour is the
-    same on a database whose ``live_signals.deployment_id`` key was never migrated in.
-    """
-
-    def __init__(
-        self,
-        deployment_id: str,
-        *,
-        signal_count: int | None = None,
-        execution_count: int | None = None,
-    ) -> None:
-        detail = ""
-        if signal_count is not None and execution_count is not None:
-            detail = f" ({signal_count} signal(s), {execution_count} execution(s))"
-        super().__init__(
-            f"Deployment {deployment_id} still has records referencing it{detail}; nothing was "
-            f"deleted. Resolve or remove those records explicitly if the history is expendable."
-        )
-        self.deployment_id = deployment_id
-        self.signal_count = signal_count
-        self.execution_count = execution_count
-
-
-
-def update_live_deployment_account(
-    deployment_id: str,
-    account_id: str,
-    *,
-    acknowledge_unreconciled: bool = False,
-) -> LiveDeploymentConfig | None:
-    """Re-point a deployment at a different broker account.
-
-    This is a safety-critical operation, so it is deliberately narrow:
-
-    * the target account must exist;
-    * an ACTIVE deployment is never re-pointed, because the running listener and
-      its adapter still hold the old account until the next sync - the caller has
-      to pause it first;
-    * a live submission lease blocks the write, since the order would land on the
-      *old* account after the re-point;
-    * a lease that expired without being released blocks it too: the broker
-      outcome was never observed, so whether that order reached the old account is
-      unknown. The operator can verify the old account and retry with
-      ``acknowledge_unreconciled=True``; the acknowledgement is audited by the
-      caller.
-
-    Returns None when the deployment does not exist.
-
-    The target account is re-verified against the broker by the viewer endpoint
-    immediately before this call, the same check arming performs. The stronger
-    daemon-side ``demo_verified_at`` fingerprint is not part of this slice.
-    """
-    normalized_deployment = str(deployment_id or "").strip()
-    normalized_account = str(account_id or "").strip()
-    if not normalized_deployment or not normalized_account:
-        raise ValueError("deployment_id and account_id are required")
-    init_db()
-    with get_session() as session:
-        # Take the write lock before the in-flight check, not after it. A deferred
-        # transaction only reads here, so a dispatcher could insert a claim between
-        # the count and the commit: the re-point would then succeed with a
-        # submission already on its way to the *old* account, which is the exact
-        # thing the check exists to prevent. BEGIN IMMEDIATE serialises the check
-        # against claim insertion, the same way save_live_execution does.
-        session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
-        try:
-            record = session.get(LiveDeploymentModel, normalized_deployment)
-            if record is None:
-                session.rollback()
-                return None
-
-            account = session.get(LiveAccountModel, normalized_account)
-            if account is None:
-                raise ValueError(
-                    f"Refusing to re-point at unknown account '{account_id}'"
-                )
-
-            # G05: a re-point is a deployment write like any other, so it runs
-            # the same rule set create does — the StockKit route check, the
-            # settings validators, the intrinsic field checks and the per-broker
-            # trailing mode (#150/#167: the new account's broker may not be able
-            # to execute the mode, whether it comes from the deployment's own
-            # override or the bot config its processor runs with). Before G05
-            # only the trailing check ran here, so a deployment that create
-            # would refuse could still be moved onto another account.
-            re_pointed = record.to_live_deployment()
-            route_env = _stockkit_route_env()
-            # ``re_pointed.account_id`` is still the source account until the
-            # write below lands, so the account-scoped env limits are resolved
-            # against the target explicitly.
-            _validate_deployment_settings_rules(
-                re_pointed, account_id=normalized_account, env_values=route_env
-            )
-            _validate_deployment_write_rules(re_pointed, account, route_env)
-
-            current_status = str(record.status or "").strip().upper()
-            if current_status == "ACTIVE":
-                raise ValueError(
-                    "Refusing to re-point an ACTIVE deployment; pause it first so "
-                    "the running listener cannot keep trading the old account"
-                )
-
-            # A live lease means a submission may be on its way to the old
-            # account. A lease whose TTL elapsed without a release is worse, not
-            # better: the outcome was never observed, so whether the order
-            # reached the broker is unknown. Neither may be dropped silently by
-            # a re-point.
-            now = _utcnow_naive()
-            leases = session.exec(
-                select(LiveDeploymentSubmissionClaimModel.expires_at).where(
-                    LiveDeploymentSubmissionClaimModel.deployment_id
-                    == normalized_deployment
-                )
-            ).all()
-            in_flight = sum(1 for expires_at in leases if expires_at > now)
-            expired = len(leases) - in_flight
-            if in_flight > 0:
-                raise ValueError(
-                    "Refusing to re-point a deployment with in-flight submissions; "
-                    "drain them first"
-                )
-            if expired > 0 and not acknowledge_unreconciled:
-                raise ValueError(
-                    f"Refusing to re-point: {expired} submission lease(s) expired "
-                    "without being released, so whether those orders reached the "
-                    "old account is unknown. Verify the old account, then retry "
-                    "with acknowledge_unreconciled=true"
-                )
-            if expired > 0:
-                # The operator confirmed the old account was checked, so the
-                # stale lease has served its purpose as evidence. Keeping it
-                # would make every later control read the outcome as unknown.
-                session.exec(
-                    delete(LiveDeploymentSubmissionClaimModel).where(
-                        (
-                            LiveDeploymentSubmissionClaimModel.deployment_id
-                            == normalized_deployment
-                        )
-                        & (LiveDeploymentSubmissionClaimModel.expires_at <= now)
-                    )
-                )
-
-            record.account_id = normalized_account
-            record.updated_at = _utcnow_naive()
-            session.add(record)
-            session.commit()
-            session.refresh(record)
-        except Exception:
-            session.rollback()
-            raise
-    return record.to_live_deployment()
-
-
-
-def record_live_control_audit(
-    *,
-    action: str,
-    target_type: str,
-    target_id: str,
-    actor: str = "unknown",
-    succeeded: bool = True,
-    detail: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Append one state-changing live control to the audit trail.
-
-    Written on the failure path as well as the success path, and deliberately
-    never raises: an audit write that could abort the operation it is recording
-    would be a worse failure than the missing record, so a failure here is logged
-    and the caller carries on.
-    """
-    payload = {
-        "id": str(uuid4()),
-        "actor": str(actor or "unknown").strip() or "unknown",
-        "action": str(action or "").strip(),
-        "target_type": str(target_type or "").strip(),
-        "target_id": str(target_id or "").strip(),
-        "succeeded": bool(succeeded),
-        "detail": dict(detail or {}),
-    }
-    try:
-        init_db()
-        with get_session() as session:
-            session.add(
-                LiveControlAuditModel(
-                    id=payload["id"],
-                    actor=payload["actor"],
-                    action=payload["action"],
-                    target_type=payload["target_type"],
-                    target_id=payload["target_id"],
-                    succeeded=payload["succeeded"],
-                    detail_json=payload["detail"],
-                )
-            )
-            session.commit()
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.error(
-            "Could not write the live control audit record; the change itself stands",
-            extra={"data": {"action": payload["action"], "error": repr(exc)}},
-        )
-    return payload
-
-
-
-def list_live_control_audit(
-    *,
-    limit: int = 100,
-    target_id: str | None = None,
-    action: str | None = None,
-    created_after: datetime | None = None,
-    offset: int = 0,
-) -> list[dict[str, Any]]:
-    """Most recent first. Read-only; there is no delete path on purpose.
-
-    ``limit`` is capped at 1000 rows per page; callers needing a complete
-    window must bound it with ``created_after`` and page with ``offset`` -
-    the cap silently drops the oldest rows otherwise.
-    """
-    bounded = max(1, min(int(limit or 100), 1000))
-    bounded_offset = max(0, int(offset or 0))
-    init_db()
-    with get_session() as session:
-        statement = select(LiveControlAuditModel)
-        if target_id:
-            statement = statement.where(
-                LiveControlAuditModel.target_id == str(target_id).strip()
-            )
-        if action is not None:
-            statement = statement.where(
-                LiveControlAuditModel.action == str(action).strip()
-            )
-        if created_after is not None:
-            # ``created_at`` is stored naive UTC (``_utcnow_naive``).
-            if created_after.tzinfo is not None:
-                created_after = created_after.astimezone(timezone.utc).replace(
-                    tzinfo=None
-                )
-            statement = statement.where(
-                LiveControlAuditModel.created_at >= created_after
-            )
-        rows = session.exec(
-            statement.order_by(
-                LiveControlAuditModel.created_at.desc(),
-                LiveControlAuditModel.id.desc(),
-            )
-            .offset(bounded_offset)
-            .limit(bounded)
-        ).all()
-    return [
-        {
-            "id": row.id,
-            "created_at": row.created_at.isoformat(),
-            "actor": row.actor,
-            "action": row.action,
-            "target_type": row.target_type,
-            "target_id": row.target_id,
-            "succeeded": row.succeeded,
-            "detail": row.detail_json or {},
-        }
-        for row in rows
-    ]
-
-
-
-def delete_live_deployment(deployment_id: str) -> bool:
-    """Delete a deployment, refusing while signals or executions still reference it.
-
-    It used to attempt the delete unconditionally, so any deployment with history raised a raw
-    ``sqlite3.IntegrityError`` out of the ORM - the viewer turned that into a 500 after having
-    already set the deployment PAUSED, leaving it stuck there. Deleting the signals as a cascade
-    would have "worked", but it silently destroys the execution record of real trades, which is the
-    one thing this database exists to keep.
-
-    So the refusal is explicit and typed, the counts come with it, and the caller decides. Returns
-    True when the row was deleted and False when it was already absent.
-    """
-    normalized_id = str(deployment_id or "").strip()
-    if not normalized_id:
-        return False
-    init_db()
-    with get_session() as session:
-        session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
-        try:
-            record = session.get(LiveDeploymentModel, normalized_id)
-            if record is None:
-                session.rollback()
-                return False
-            signal_count = int(
-                session.exec(
-                    select(func.count(LiveSignalModel.id)).where(
-                        LiveSignalModel.deployment_id == normalized_id
-                    )
-                ).one()
-                or 0
-            )
-            execution_count = int(
-                session.exec(
-                    select(func.count(LiveExecutionModel.id))
-                    .join(
-                        LiveSignalModel,
-                        LiveExecutionModel.signal_id == LiveSignalModel.id,
-                    )
-                    .where(LiveSignalModel.deployment_id == normalized_id)
-                ).one()
-                or 0
-            )
-            if signal_count or execution_count:
-                session.rollback()
-                raise LiveDeploymentInUseError(
-                    normalized_id,
-                    signal_count=signal_count,
-                    execution_count=execution_count,
-                )
-            session.delete(record)
-            session.commit()
-        except LiveDeploymentInUseError:
-            raise
-        except IntegrityError as exc:
-            # A signal inserted between the count and the delete. The foreign key caught it, and the
-            # caller gets the same typed refusal rather than a driver exception.
-            session.rollback()
-            raise LiveDeploymentInUseError(normalized_id) from exc
-        except Exception:
-            session.rollback()
-            raise
-    return True
-
-
-
-def list_live_deployments_for_account(account_id: str) -> list[LiveDeploymentConfig]:
-    init_db()
-    with get_session() as session:
-        rows = session.exec(
-            select(LiveDeploymentModel)
-            .where(LiveDeploymentModel.account_id == account_id)
-            .order_by(LiveDeploymentModel.created_at.desc(), LiveDeploymentModel.id.desc())
-        ).all()
-    return [row.to_live_deployment() for row in rows]
-
-
-
-def list_live_balances(account_id: str) -> list[LiveBalanceRecord]:
-    init_db()
-    with get_session() as session:
-        rows = session.exec(
-            select(LiveBalanceModel)
-            .where(LiveBalanceModel.account_id == account_id)
-            .order_by(LiveBalanceModel.timestamp.asc(), LiveBalanceModel.id.asc())
-        ).all()
-    return [row.to_live_balance() for row in rows]
-
-
-
-def get_latest_live_balance(account_id: str) -> LiveBalanceRecord | None:
-    normalized_account_id = str(account_id or "").strip()
-    if not normalized_account_id:
-        return None
-
-    init_db()
-    with get_session() as session:
-        row = session.exec(
-            select(LiveBalanceModel)
-            .where(LiveBalanceModel.account_id == normalized_account_id)
-            .order_by(LiveBalanceModel.timestamp.desc(), LiveBalanceModel.id.desc())
-            .limit(1)
-        ).first()
-    if row is None:
-        return None
-    return row.to_live_balance()
-
-
-
-_LATEST_BALANCES_ROW_BUDGET = 50
-
-
-
-def get_latest_live_balances(account_ids: list[str]) -> dict[str, LiveBalanceRecord]:
-    """Latest balance per account in one query (avoids N+1 polling access).
-
-    Reads only the newest window of balance rows (`max(account_ids) *
-    _LATEST_BALANCES_ROW_BUDGET`) instead of every historical row for the
-    account, then keeps the first (newest) record per account. An account with
-    no row inside the window still falls back to the per-account query path.
-    """
-    normalized_ids = sorted(
-        {str(item or "").strip() for item in account_ids if str(item or "").strip()}
-    )
-    if not normalized_ids:
-        return {}
-
-    init_db()
-    latest: dict[str, LiveBalanceRecord] = {}
-    with get_session() as session:
-        row_budget = max(len(normalized_ids) * _LATEST_BALANCES_ROW_BUDGET, 1)
-        rows = session.exec(
-            select(LiveBalanceModel)
-            .where(LiveBalanceModel.account_id.in_(normalized_ids))
-            .order_by(LiveBalanceModel.timestamp.desc(), LiveBalanceModel.id.desc())
-            .limit(row_budget)
-        ).all()
-
-    for row in rows:
-        record = row.to_live_balance()
-        latest.setdefault(record.account_id, record)
-
-    missing_ids = [account_id for account_id in normalized_ids if account_id not in latest]
-    for account_id in missing_ids:
-        record = get_latest_live_balance(account_id)
-        if record is not None:
-            latest[account_id] = record
-    return latest
-
-
-
-# ─── Loss circuit breaker (#301) ─────────────────────────────────────────────
-#
-# One row per scope in ``live_loss_breaker_state``. The observe/latch/reset
-# helpers are deliberately dumb storage: threshold evaluation lives in
-# ``live_runner.loss_breaker`` so this layer never decides whether trading is
-# allowed. ``observe`` is the only writer of the equity series; its
-# read-modify-write runs under a per-scope ``threading.Lock`` so the balance
-# poll and an entry check observing the same scope from different worker
-# threads cannot lose each other's update (a lost ``peak_equity`` update would
-# understate drawdown; two first observations at once would raise
-# ``IntegrityError`` on the primary key).
-
-_OBSERVE_LOCKS_GUARD = threading.Lock()
-
-_OBSERVE_LOCKS: dict[str, threading.Lock] = {}
-
-
-
-def _loss_breaker_observe_lock(scope: str) -> threading.Lock:
-    with _OBSERVE_LOCKS_GUARD:
-        lock = _OBSERVE_LOCKS.get(scope)
-        if lock is None:
-            lock = threading.Lock()
-            _OBSERVE_LOCKS[scope] = lock
-        return lock
-
-
-
-def _loss_breaker_utc_day(observed_at: datetime) -> str:
-    """The UTC calendar day ``observed_at`` falls on, as ``YYYY-MM-DD``."""
-    if observed_at.tzinfo is None:
-        aware = observed_at.replace(tzinfo=timezone.utc)
-    else:
-        aware = observed_at
-    return aware.astimezone(timezone.utc).date().isoformat()
-
-
-
-def get_live_loss_breaker_state(scope: str) -> LiveLossBreakerRecord | None:
-    normalized_scope = str(scope or "").strip()
-    if not normalized_scope:
-        return None
-    init_db()
-    with get_session() as session:
-        row = session.get(LiveLossBreakerStateModel, normalized_scope)
-    return row.to_record() if row is not None else None
-
-
-
-def list_live_loss_breaker_states(
-    account_id: str | None = None,
-) -> list[LiveLossBreakerRecord]:
-    init_db()
-    with get_session() as session:
-        statement = select(LiveLossBreakerStateModel).order_by(
-            LiveLossBreakerStateModel.scope.asc()
-        )
-        if account_id is not None:
-            statement = statement.where(
-                LiveLossBreakerStateModel.account_id == str(account_id)
-            )
-        rows = session.exec(statement).all()
-    return [row.to_record() for row in rows]
-
-
-
-def _apply_loss_breaker_observation(
-    row: LiveLossBreakerStateModel,
-    *,
-    equity_value: float,
-    utc_day: str,
-    observed_naive: datetime,
-    anchor_value: float | None,
-) -> None:
-    """Apply one equity observation to an existing breaker ``row``.
-
-    UTC day boundary: the daily breaker resets automatically. The new day's
-    baseline is the equity last seen before the boundary, not this
-    observation - a gap across midnight is a loss of the new day, not its
-    starting capital. ``equity_anchor`` is write-once: it is filled only
-    while the row's anchor is NULL, so the scope's equity series moves only
-    with the deployment's own P&L afterwards.
-    """
-    if row.utc_day != utc_day:
-        row.utc_day = utc_day
-        row.day_start_equity = (
-            float(row.last_equity) if row.last_equity is not None else equity_value
-        )
-        row.daily_breached = False
-    if row.equity_anchor is None and anchor_value is not None:
-        row.equity_anchor = anchor_value
-    row.peak_equity = max(float(row.peak_equity), equity_value)
-    row.last_equity = equity_value
-    row.last_observed_at = observed_naive
-    row.updated_at = observed_naive
-
-
-
-def _validate_loss_breaker_series(
-    normalized_scope: str,
-    equity_value: float,
-    anchor_value: float | None,
-    *,
-    equity_raw: object,
-    anchor_raw: object,
-) -> None:
-    """Refuse a non-finite equity/anchor or an anchor on an account scope."""
-    if not math.isfinite(equity_value):
-        raise ValueError(f"loss breaker equity must be finite, got {equity_raw!r}")
-    if anchor_value is not None and not math.isfinite(anchor_value):
-        raise ValueError(
-            f"loss breaker equity anchor must be finite, got {anchor_raw!r}"
-        )
-    if anchor_value is not None and normalized_scope.startswith("account:"):
-        raise ValueError(
-            "account scopes never carry an equity anchor; "
-            f"got one for {normalized_scope!r}"
-        )
-
-
-
-def _observe_live_loss_breaker_row(
-    normalized_scope: str,
-    normalized_account: str,
-    observed_at: datetime,
-    resolve_series: Callable[
-        [LiveLossBreakerRecord | None], tuple[float, float | None]
-    ],
-) -> LiveLossBreakerRecord:
-    """One atomic equity-series write for ``normalized_scope``.
-
-    ``resolve_series`` is invoked INSIDE the write transaction with the
-    scope's current record (``None`` when it has no row yet) and returns
-    ``(equity, equity_anchor_to_persist)``. Because the row read, the series
-    computation and the write share one ``BEGIN IMMEDIATE`` transaction, a
-    concurrent writer (the ``re-anchor`` CLI in another process) cannot land
-    between the anchor read and the series write - the deployment scope's
-    equity is always computed from the anchor that is actually stored.
-    """
-    observed_naive = _naive_utc(observed_at)
-    utc_day = _loss_breaker_utc_day(observed_at)
-
-    init_db()
-    with _loss_breaker_observe_lock(normalized_scope), get_session() as session:
-        session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
-        try:
-            row = session.get(LiveLossBreakerStateModel, normalized_scope)
-            prior = row.to_record() if row is not None else None
-            equity_raw, anchor_raw = resolve_series(prior)
-            equity_value = float(equity_raw)
-            anchor_value = (
-                float(anchor_raw) if anchor_raw is not None else None
-            )
-            _validate_loss_breaker_series(
-                normalized_scope,
-                equity_value,
-                anchor_value,
-                equity_raw=equity_raw,
-                anchor_raw=anchor_raw,
-            )
-            if row is None:
-                row = LiveLossBreakerStateModel(
-                    scope=normalized_scope,
-                    account_id=normalized_account,
-                    utc_day=utc_day,
-                    day_start_equity=equity_value,
-                    peak_equity=equity_value,
-                    daily_breached=False,
-                    drawdown_breached=False,
-                    last_equity=equity_value,
-                    last_observed_at=observed_naive,
-                    equity_anchor=anchor_value,
-                    breach_detail_json=None,
-                    updated_at=observed_naive,
-                )
-                session.add(row)
-            else:
-                if (
-                    normalized_scope.startswith("deployment:")
-                    and row.account_id != normalized_account
-                ):
-                    # The deployment was re-pointed at another account: the
-                    # row follows it, so the old account's scope list (and
-                    # its re-anchor P&L total) stops counting a deployment
-                    # that no longer trades there.
-                    row.account_id = normalized_account
-                _apply_loss_breaker_observation(
-                    row,
-                    equity_value=equity_value,
-                    utc_day=utc_day,
-                    observed_naive=observed_naive,
-                    anchor_value=anchor_value,
-                )
-            session.add(row)
-            session.commit()
-            session.refresh(row)
-            return row.to_record()
-        except Exception:
-            session.rollback()
-            raise
-
-
-
-def observe_live_loss_breaker_series(
-    scope: str,
-    account_id: str,
-    observed_at: datetime,
-    resolve_series: Callable[
-        [LiveLossBreakerRecord | None], tuple[float, float | None]
-    ],
-) -> LiveLossBreakerRecord:
-    """Observe ``scope`` with its equity computed inside the write transaction.
-
-    ``resolve_series`` receives the scope's current record (``None`` when it
-    has no row yet) and returns ``(equity, equity_anchor_to_persist)``; it
-    runs after ``BEGIN IMMEDIATE``, so the anchor it reads and the series it
-    writes are one atomic step. Deployment scopes use this: their equity is
-    ``equity_anchor + own P&L``, and computing it from a separately-read
-    anchor would let a concurrent ``re-anchor`` overwrite the series with a
-    stale-anchor value.
-    """
-    normalized_scope = str(scope or "").strip()
-    normalized_account = str(account_id or "").strip()
-    if not normalized_scope or not normalized_account:
-        raise ValueError(
-            "observe_live_loss_breaker_series requires a scope and an account_id"
-        )
-    return _observe_live_loss_breaker_row(
-        normalized_scope, normalized_account, observed_at, resolve_series
-    )
-
-
-
-def observe_live_loss_breaker(
-    scope: str,
-    account_id: str,
-    equity: float,
-    observed_at: datetime,
-    *,
-    equity_anchor: float | None = None,
-) -> LiveLossBreakerRecord:
-    """Record one equity observation for ``scope`` and return the new state.
-
-    First observation of a UTC day re-bases ``day_start_equity`` to the last
-    equity observed before the boundary (the closest available estimate of
-    start-of-day equity - it also captures an overnight gap a fresh baseline
-    would hide) and clears the daily latch; with no earlier observation the
-    current equity is the baseline. ``peak_equity`` only ever rises here - it
-    is re-based solely by ``reset_live_loss_breaker_drawdown``. Breach flags
-    are not evaluated here; ``latch_live_loss_breaker_breach`` owns them.
-
-    A scope's first-ever observation always seeds ``day_start_equity`` and
-    ``peak_equity`` from THAT observation - never from another scope's
-    baseline. A deployment scope observes a synthetic equity on a different
-    basis than the account scope, so inheriting the account row's baseline
-    would trip a brand-new deployment instantly (or hide its first-day
-    losses).
-
-    ``equity_anchor`` is the deployment scope's anchored base (the scope's
-    equity with its own P&L removed; see ``LiveLossBreakerRecord``). It is
-    written only while the row's anchor is NULL - the first anchored
-    observation fixes it and ``observe`` never rewrites it, so the scope's
-    equity series moves only with the deployment's own P&L afterwards.
-    ``reset_live_loss_breaker_drawdown`` is the only other writer.
-
-    Scopes whose equity must be computed from the stored row (deployment
-    scopes: ``anchor + own P&L``) must use
-    :func:`observe_live_loss_breaker_series` instead, so the anchor read and
-    the series write stay inside one transaction.
-    """
-    normalized_scope = str(scope or "").strip()
-    normalized_account = str(account_id or "").strip()
-    if not normalized_scope or not normalized_account:
-        raise ValueError("observe_live_loss_breaker requires a scope and an account_id")
-    equity_value = float(equity)
-    if not math.isfinite(equity_value):
-        raise ValueError(f"loss breaker equity must be finite, got {equity!r}")
-    anchor_value = (
-        float(equity_anchor) if equity_anchor is not None else None
-    )
-    if anchor_value is not None and not math.isfinite(anchor_value):
-        raise ValueError(
-            f"loss breaker equity anchor must be finite, got {equity_anchor!r}"
-        )
-    if anchor_value is not None and normalized_scope.startswith("account:"):
-        raise ValueError(
-            "account scopes never carry an equity anchor; "
-            f"got one for {normalized_scope!r}"
-        )
-    return _observe_live_loss_breaker_row(
-        normalized_scope,
-        normalized_account,
-        observed_at,
-        lambda _record: (equity_value, anchor_value),
-    )
-
-
-
-def latch_live_loss_breaker_breach(
-    scope: str,
-    kind: str,
-    detail: dict[str, Any],
-    latched_at: datetime,
-) -> bool:
-    """Set the ``daily``/``drawdown`` latch on ``scope``; True when it transitions.
-
-    The return value is what the caller alerts on: a scope already latched for
-    that kind reports False so a standing breach alerts once per episode, not
-    once per observation.
-    """
-    normalized_scope = str(scope or "").strip()
-    if not normalized_scope:
-        raise ValueError("latch_live_loss_breaker_breach requires a scope")
-    if kind not in {"daily", "drawdown"}:
-        raise ValueError(f"unknown loss breaker breach kind {kind!r}")
-    latched_naive = _naive_utc(latched_at)
-
-    init_db()
-    with get_session() as session:
-        row = session.get(LiveLossBreakerStateModel, normalized_scope)
-        if row is None:
-            raise KeyError(f"no loss breaker state for scope {normalized_scope!r}")
-        flag = "daily_breached" if kind == "daily" else "drawdown_breached"
-        already = bool(getattr(row, flag))
-        setattr(row, flag, True)
-        row.breach_detail_json = dict(detail)
-        row.updated_at = latched_naive
-        session.add(row)
-        session.commit()
-        return not already
-
-
-
-def reset_live_loss_breaker_drawdown(
-    scope: str,
-    equity: float,
-    reset_at: datetime,
-) -> LiveLossBreakerRecord | None:
-    """Operator reset of the drawdown breaker: clear the latch, re-base the peak.
-
-    ``peak_equity`` is set to the current equity, not kept: the drawdown
-    breaker measures from the peak, so a reset that kept the old high-water
-    mark would re-trip on the very next observation. Returns ``None`` when the
-    scope has no state row.
-
-    A deployment scope's ``equity_anchor`` shifts by the same delta so the
-    synthetic equity series (``equity_anchor + own P&L``) continues from the
-    re-based equity instead of jumping back to the pre-reset anchor. Account
-    scopes never carry an anchor, so this is a no-op for them.
-    """
-    normalized_scope = str(scope or "").strip()
-    if not normalized_scope:
-        raise ValueError("reset_live_loss_breaker_drawdown requires a scope")
-    equity_value = float(equity)
-    if not math.isfinite(equity_value):
-        raise ValueError(f"loss breaker equity must be finite, got {equity!r}")
-    reset_naive = _naive_utc(reset_at)
-
-    init_db()
-    with get_session() as session:
-        row = session.get(LiveLossBreakerStateModel, normalized_scope)
-        if row is None:
-            return None
-        previous_equity = (
-            float(row.last_equity) if row.last_equity is not None else None
-        )
-        row.drawdown_breached = False
-        row.peak_equity = equity_value
-        row.last_equity = equity_value
-        if row.equity_anchor is not None and previous_equity is not None:
-            row.equity_anchor = float(row.equity_anchor) + (
-                equity_value - previous_equity
-            )
-        row.last_observed_at = reset_naive
-        row.updated_at = reset_naive
-        session.add(row)
-        session.commit()
-        session.refresh(row)
-        return row.to_record()
-
-
-
-def reanchor_live_loss_breaker_deployment(
-    scope: str,
-    *,
-    equity_anchor: float,
-    reanchored_at: datetime,
-    account_id: str,
-) -> LiveLossBreakerRecord | None:
-    """Operator re-anchor of a deployment scope's ``equity_anchor``.
-
-    Sets ``equity_anchor`` to ``equity_anchor`` (the CURRENT residual -
-    account equity minus the sum of all deployment P&L on the account) and
-    moves ``last_equity`` to ``equity_anchor + own P&L``, where own P&L is
-    ``last_equity - old equity_anchor`` read from the SAME row inside the
-    write transaction when the row is already on ``account_id`` (a re-pointed
-    row that has not been observed on the new account contributes 0 - its
-    stored P&L belongs to the old account's residual basis), shifting
-    ``day_start_equity`` and ``peak_equity`` by the same delta so no breaker
-    fraction jumps. Existing breach latches are kept: re-anchoring fixes the
-    measurement basis (after e.g. a large
-    deposit/withdrawal or an account repoint); it does not clear a trip.
-    ``account_id`` is the deployment's CURRENT account: the row's
-    ``account_id`` is rewritten to it, so a re-pointed deployment's scope
-    list and re-anchor P&L total follow the account it actually trades on.
-
-    Deployment scopes only - account scopes never carry an anchor, so they
-    are refused. ``last_observed_at`` is left alone: a re-anchor is not a
-    market observation. Returns ``None`` when the scope has no state row.
-    """
-    normalized_scope = str(scope or "").strip()
-    if not normalized_scope:
-        raise ValueError("reanchor_live_loss_breaker_deployment requires a scope")
-    kind, _, _ = normalized_scope.partition(":")
-    if kind != "deployment":
-        raise ValueError(
-            "re-anchor applies to deployment scopes only, got "
-            f"{normalized_scope!r}"
-        )
-    normalized_account = str(account_id or "").strip()
-    if not normalized_account:
-        raise ValueError(
-            "reanchor_live_loss_breaker_deployment requires the deployment's "
-            "current account_id"
-        )
-    anchor_value = float(equity_anchor)
-    if not math.isfinite(anchor_value):
-        raise ValueError(
-            f"loss breaker equity anchor must be finite, got {equity_anchor!r}"
-        )
-    reanchored_naive = _naive_utc(reanchored_at)
-
-    init_db()
-    with _loss_breaker_observe_lock(normalized_scope), get_session() as session:
-        session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
-        try:
-            row = session.get(LiveLossBreakerStateModel, normalized_scope)
-            if row is None:
-                return None
-            if row.last_equity is None:
-                raise ValueError(
-                    f"loss breaker scope {normalized_scope!r} has no last "
-                    "observed equity; there is no series to re-anchor"
-                )
-            own_pnl = (
-                float(row.last_equity) - float(row.equity_anchor)
-                if (
-                    row.account_id == normalized_account
-                    and row.equity_anchor is not None
-                )
-                else 0.0
-            )
-            equity_value = anchor_value + own_pnl
-            if not math.isfinite(equity_value):
-                raise ValueError(
-                    "loss breaker scope equity must be finite, got "
-                    f"{equity_value!r}"
-                )
-            delta = equity_value - float(row.last_equity)
-            row.equity_anchor = anchor_value
-            row.account_id = normalized_account
-            row.day_start_equity = float(row.day_start_equity) + delta
-            row.peak_equity = float(row.peak_equity) + delta
-            row.last_equity = equity_value
-            row.updated_at = reanchored_naive
-            session.add(row)
-            session.commit()
-            session.refresh(row)
-            return row.to_record()
-        except Exception:
-            session.rollback()
-            raise
-
 
 
 # ─── Deployment trading flows (loss breaker, #301) ────────────────────────────
@@ -6724,7 +3413,6 @@ def reanchor_live_loss_breaker_deployment(
 #: the column existed; its ``actual_price`` was still recorded, so it counts
 #: when positive.
 _TRUSTED_FILL_PRICE_OBSERVED = ("observed", "derived")
-
 
 
 def get_account_deployment_trading_flows(
@@ -6813,15 +3501,6 @@ def get_account_deployment_trading_flows(
     return flows
 
 
-
-#: ``live_control_audit.action`` written when a broker-side close could not be
-#: attributed to one deployment's ledger (#144; the writer lands with #277).
-#: The loss breaker treats any such row on the account as "the fill ledger may
-#: be incomplete" and fails deployment scopes closed - a stale ledger P&L
-#: would otherwise move every OTHER deployment's synthetic equity.
-LEDGER_RECONCILIATION_AUDIT_ACTION = "ledger_reconciliation_required"
-
-
 #: ``live_control_audit.action`` written by the operator resolution path
 #: (``scripts.live_loss_breaker resolve-ledger-flag``): an operator has
 #: reconciled the flagged ``account:symbol`` by hand. A flag counts as
@@ -6829,7 +3508,6 @@ LEDGER_RECONCILIATION_AUDIT_ACTION = "ledger_reconciliation_required"
 #: ``account:symbol`` - audit rows are append-only, so "resolved" can never
 #: delete the flag, only supersede it.
 LEDGER_RECONCILIATION_RESOLVED_AUDIT_ACTION = "ledger_reconciliation_resolved"
-
 
 
 def _ledger_flag_account_like(account_id: str) -> str:
@@ -6843,7 +3521,6 @@ def _ledger_flag_account_like(account_id: str) -> str:
         .replace("_", "\\_")
     )
     return f"{escaped_account}:%"
-
 
 
 def _latest_audit_timestamps_by_target(
@@ -6860,7 +3537,6 @@ def _latest_audit_timestamps_by_target(
         .group_by(LiveControlAuditModel.target_id)
     ).all()
     return {str(target_id): created_at for target_id, created_at in rows}
-
 
 
 def list_unresolved_ledger_reconciliation_flags(account_id: str) -> list[str]:
@@ -6898,7 +3574,6 @@ def list_unresolved_ledger_reconciliation_flags(account_id: str) -> list[str]:
     )
 
 
-
 def account_has_ledger_reconciliation_flags(account_id: str) -> bool:
     """Whether ``account_id`` has any UNRESOLVED ledger-reconciliation flag.
 
@@ -6907,7 +3582,6 @@ def account_has_ledger_reconciliation_flags(account_id: str) -> bool:
     it is not trustworthy.
     """
     return bool(list_unresolved_ledger_reconciliation_flags(account_id))
-
 
 
 def list_outstanding_ledger_flag_details(
@@ -6946,7 +3620,6 @@ def list_outstanding_ledger_flag_details(
     return [dict(detail) for detail in rows if isinstance(detail, dict)]
 
 
-
 def resolve_ledger_reconciliation_flag(
     *,
     account_id: str,
@@ -6978,7 +3651,6 @@ def resolve_ledger_reconciliation_flag(
             "note": str(note or ""),
         },
     )
-
 
 
 def list_untrusted_fill_references(
@@ -7039,7 +3711,6 @@ def list_untrusted_fill_references(
     ]
 
 
-
 def list_live_signal_executions_for_deployments(
     deployment_ids: list[str],
 ) -> list[dict[str, Any]]:
@@ -7059,7 +3730,6 @@ def list_live_signal_executions_for_deployments(
     return _serialize_live_signal_execution_rows(rows)
 
 
-
 def _bounded_query_limit(
     raw_limit: Any, *, default: int, maximum: int
 ) -> int:
@@ -7067,7 +3737,6 @@ def _bounded_query_limit(
         return max(1, min(int(raw_limit), maximum))
     except (TypeError, ValueError):
         return default
-
 
 
 def _latest_executions_by_signal(
@@ -7079,7 +3748,6 @@ def _latest_executions_by_signal(
         if signal_id not in latest_execution_by_signal:
             latest_execution_by_signal[signal_id] = execution
     return latest_execution_by_signal
-
 
 
 def _live_signal_deployment_base_fields(
@@ -7095,7 +3763,6 @@ def _live_signal_deployment_base_fields(
         "signal_timestamp": signal.timestamp,
         "signal_metadata": signal.metadata_json or {},
     }
-
 
 
 def _live_signal_deployment_execution_fields(
@@ -7121,7 +3788,6 @@ def _live_signal_deployment_execution_fields(
     }
 
 
-
 def _live_signal_deployment_payload(
     signal_rows: list[LiveSignalModel],
     latest_execution_by_signal: dict[str, LiveExecutionModel],
@@ -7133,7 +3799,6 @@ def _live_signal_deployment_payload(
         entry.update(_live_signal_deployment_execution_fields(execution))
         payload.append(entry)
     return payload
-
 
 
 def list_live_signals_for_deployments(
@@ -7169,14 +3834,12 @@ def list_live_signals_for_deployments(
     return _live_signal_deployment_payload(signal_rows, latest_execution_by_signal)
 
 
-
 def _normalized_replay_deployment_ids(
     deployment_ids: list[str] | None,
 ) -> list[str]:
     return sorted(
         {str(item).strip() for item in (deployment_ids or []) if str(item).strip()}
     )
-
 
 
 def _validate_replay_source(source: str | None) -> str:
@@ -7186,7 +3849,6 @@ def _validate_replay_source(source: str | None) -> str:
     ):
         raise ValueError(f"Invalid signal source '{source}'")
     return normalized_source
-
 
 
 def _replay_signal_statement(
@@ -7219,7 +3881,6 @@ def _replay_signal_statement(
     return statement
 
 
-
 def _replay_signal_payload(rows: list[LiveSignalModel]) -> list[dict[str, Any]]:
     payload: list[dict[str, Any]] = []
     for row in rows:
@@ -7240,7 +3901,6 @@ def _replay_signal_payload(rows: list[LiveSignalModel]) -> list[dict[str, Any]]:
             }
         )
     return payload
-
 
 
 def list_live_signals_for_replay(
@@ -7265,7 +3925,6 @@ def list_live_signals_for_replay(
     return _replay_signal_payload(rows)
 
 
-
 def _optional_execution_price(execution: LiveExecutionModel | None) -> float | None:
     """A row's price, or None when it is not a price (see `execution_price_is_usable`)."""
     if execution is None or not execution_price_is_usable(
@@ -7275,13 +3934,11 @@ def _optional_execution_price(execution: LiveExecutionModel | None) -> float | N
     return float(execution.actual_price)
 
 
-
 def _optional_commission(execution: LiveExecutionModel | None) -> float | None:
     """A row's commission, keeping NULL ("not known yet", #124) distinct from a known 0.0."""
     if execution is None or execution.commission is None:
         return None
     return float(execution.commission)
-
 
 
 def _usable_quote_price(value: Any) -> float | None:
@@ -7298,7 +3955,6 @@ def _usable_quote_price(value: Any) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) and number > 0.0 else None
-
 
 
 def _live_slippage_decomposition(
@@ -7380,7 +4036,6 @@ def _live_slippage_decomposition(
     return result
 
 
-
 def _serialize_live_signal_execution_rows(rows: list[Any]) -> list[dict[str, Any]]:
     payload: list[dict[str, Any]] = []
     for signal, execution in rows:
@@ -7438,7 +4093,6 @@ def _serialize_live_signal_execution_rows(rows: list[Any]) -> list[dict[str, Any
     return payload
 
 
-
 def load_live_account_stats_inputs(
     account_id: str,
 ) -> tuple[list[LiveBalanceRecord], list[dict[str, Any]]]:
@@ -7480,3 +4134,5 @@ def load_live_account_stats_inputs(
         [row.to_live_balance() for row in balance_rows],
         _serialize_live_signal_execution_rows(execution_rows),
     )
+
+

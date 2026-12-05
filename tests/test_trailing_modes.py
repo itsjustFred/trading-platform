@@ -563,7 +563,7 @@ STORED_ID = "6f1f0c52-2f0e-4e0e-9a55-3f6f2c3a1b7d"
 
 
 def _stored_row(signal_config: dict):
-    from shared.database import LiveDeploymentModel
+    from shared.db.live_models import LiveDeploymentModel
 
     return LiveDeploymentModel(
         id=STORED_ID,

@@ -70,17 +70,6 @@ ALLOWED_UPWARD_EDGES: frozenset[tuple[str, str]] = frozenset(
         # shared/venue_calendar.py resolves Dukascopy symbol shapes through a
         # lazy, failure-tolerant import of the downloader's SYMBOL_CONFIG.
         ("shared.venue_calendar", "data_tools.dukascopy.native"),
-        # shared/database.py lazy-imports live-runner helpers inside functions
-        # to avoid import cycles at module load time.
-        ("shared.database", "live_runner.accounts_env"),
-        ("shared.database", "live_runner.base_adapter"),
-        ("shared.database", "live_runner.broker_reconciliation"),
-        ("shared.database", "live_runner.exit_signals"),
-        ("shared.database", "live_runner.loss_breaker"),
-        ("shared.database", "live_runner.pending_entries"),
-        ("shared.database", "live_runner.pre_submit_caps"),
-        ("shared.database", "live_runner.stockkit_routing"),
-        ("shared.database", "risk.live"),
         # shared/strategy_registry.py lazy-imports the approval gate so listing
         # strategies never executes the gate.
         ("shared.strategy_registry", "runner.approval_gate"),

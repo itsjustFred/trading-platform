@@ -10,7 +10,7 @@ Name resolution after the move falls into three groups:
 
 * scan-owned constants (the ``BROKER_CLOSE_*`` / ``POSITION_ORDERS_*`` /
   ``_LEDGER_FLAG_*`` block) are defined in this module;
-* names with their own home - ``shared.database`` functions,
+* names with their own home - the ledger store functions,
   ``live_runner.ledger.writer``, stdlib - are imported directly;
 * names owned by ``ctrader_adapter`` itself (module helpers, exception
   classes, ``CTraderLiveAdapter``) and the handful of database functions
@@ -21,13 +21,13 @@ Name resolution after the move falls into three groups:
   at call time, and it keeps ``monkeypatch`` targets on the adapter module
   working unchanged.
 
-Caveat: a few ``shared.database`` names are imported directly by BOTH this
+Caveat: a few ledger-store names are imported directly by BOTH this
 module and ``ctrader_adapter`` - ``get_live_signal_account_id``,
 ``is_exit_only_signal_metadata`` and ``list_live_account_open_position_lots``.
 Each module binds its own reference, so ``monkeypatch.setattr`` on
 ``live_runner.ctrader_adapter.<name>`` does NOT reach the scan code; patch
 ``live_runner.reconciliation.ctrader_scan.<name>`` (or the
-``shared.database`` attribute) instead. The payload readers (#539) live in
+ledger-store attribute) instead. The payload readers (#539) live in
 the leaf module ``live_runner.ctrader_payload``, which neither side
 re-exports: the scan calls ``self._resolve_*`` like it always did and
 ``CTraderLiveAdapter``'s staticmethods delegate through the module object,
@@ -46,8 +46,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from live_runner.ledger import writer as ledger_writer
-from live_runner.ledger.writer import LedgerReconciliationCause, cause_value
-from shared.database import (
+from live_runner.ledger.store import (
     BROKER_CLOSE_REASON_CTRADER_POSITION_CLOSE,
     broker_close_signal_id,
     flag_live_ledger_reconciliation,
@@ -62,6 +61,7 @@ from shared.database import (
     record_live_broker_side_close_fill,
     resolve_ledger_reconciliation_flag,
 )
+from live_runner.ledger.writer import LedgerReconciliationCause, cause_value
 from shared.logging import get_logger
 
 # The moved code logs through the adapter's logger so record metadata

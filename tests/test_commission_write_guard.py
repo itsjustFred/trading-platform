@@ -16,7 +16,7 @@ from uuid import UUID, uuid4
 import pytest
 from pydantic import ValidationError
 
-from shared.database import LiveExecutionModel
+from shared.db.live_models import LiveExecutionModel
 from shared.models import LiveExecution, validate_commission_cost
 from tests.builders import make_live_signal
 from tests.conftest import seed_live_deployments

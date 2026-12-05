@@ -3992,7 +3992,7 @@ def _pending_order(
     metadata: dict[str, Any] | None = None,
     filled_qty: float = 0.0,
 ):
-    from shared.database import LivePendingEntryOrder
+    from live_runner.ledger.store import LivePendingEntryOrder
 
     return LivePendingEntryOrder(
         signal_id=signal_id,
@@ -4697,7 +4697,7 @@ def test_REVIEW_filled_but_unbooked_pending_still_counts_against_cap(isolated_db
     """Review repro (opus 562b): a pending that filled at the broker but whose
     fill is not yet booked (no longer working, broker holds the symbol) must
     still count as open — the #360 filled-but-unbooked fail-closed rule."""
-    from shared.database import list_live_deployment_open_entry_counts_by_symbol
+    from live_runner.ledger.store import list_live_deployment_open_entry_counts_by_symbol
 
     database, _engine, _dir = isolated_db
     deployment = _deployment()

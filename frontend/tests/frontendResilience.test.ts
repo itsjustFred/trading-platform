@@ -116,14 +116,14 @@ test("batch maintenance pages use item-aware result notices", async () => {
     read("../src/pages/PortfoliosPage.tsx"),
   ]);
   const backtestHandlers = [
-    ["const handleBulkDelete", "const handleCompare"],
-    ["const handleDeduplicate", "const emptyBacktestsCount"],
-    ["const handleRemoveEmpty", "const filterPanelContent"],
+    ["const handleBulkDelete", "const deduplicateFlow"],
+    ["const deduplicateFlow", "const removeEmptyFlow"],
+    ["const removeEmptyFlow", "const filterPanelContent"],
   ];
   const portfolioHandlers = [
     ["const handleBulkDelete", "const handleShowDuplicates"],
-    ["const handleDeduplicate", "const handleRemoveEmpty"],
-    ["const handleRemoveEmpty", "const inputStyle"],
+    ["const deduplicateFlow", "const removeEmptyFlow"],
+    ["const removeEmptyFlow", "const inputStyle"],
   ];
 
   for (const [source, handlers] of [
@@ -148,37 +148,39 @@ test("batch maintenance pages use item-aware result notices", async () => {
 
 test("bulk maintenance deletes are two-phase: dry run first, delete only confirmed ids", async () => {
   // Issue #156: the server selects the items, so the user must see the exact
-  // list before anything is deleted. The first handler may only ask for a dry
-  // run; the delete call lives in the confirm handler and sends the ids of
-  // the list that was shown.
-  const [backtestsPage, portfoliosPage] = await Promise.all([
+  // list before anything is deleted. The sequencing itself lives in the
+  // shared useDryRunConfirm hook; each page only wires its API pair into it.
+  const [backtestsPage, portfoliosPage, dryRunHook] = await Promise.all([
     read("../src/pages/BacktestsPage.tsx"),
     read("../src/pages/PortfoliosPage.tsx"),
+    read("../src/hooks/useDryRunConfirm.ts"),
   ]);
   const cases = [
-    [backtestsPage, "handleDeduplicate", "deduplicateBacktests"],
-    [backtestsPage, "handleRemoveEmpty", "removeEmptyBacktests"],
-    [portfoliosPage, "handleDeduplicate", "deduplicatePortfolios"],
-    [portfoliosPage, "handleRemoveEmpty", "removeEmptyPortfolios"],
+    [backtestsPage, "deduplicateFlow", "deduplicateBacktests"],
+    [backtestsPage, "removeEmptyFlow", "removeEmptyBacktests"],
+    [portfoliosPage, "deduplicateFlow", "deduplicatePortfolios"],
+    [portfoliosPage, "removeEmptyFlow", "removeEmptyPortfolios"],
   ] as const;
-  for (const [source, handler, apiCall] of cases) {
-    const start = source.indexOf(`const ${handler} = `);
-    const confirmStart = source.indexOf(`const ${handler}Confirm = `);
-    const cancelStart = source.indexOf(`const ${handler}Cancel = `);
-    assert.ok(
-      start >= 0 && confirmStart > start && cancelStart > confirmStart,
-      `${handler}, ${handler}Confirm and ${handler}Cancel must exist in this order`,
-    );
-    const preview = source.slice(start, confirmStart);
-    const confirm = source.slice(confirmStart, cancelStart);
-    assert.match(preview, new RegExp(`${apiCall}\\(\\{ dry_run: true \\}\\)`));
-    assert.doesNotMatch(preview, /dry_run: false/, `${handler} must not delete`);
+  for (const [source, flow, apiCall] of cases) {
+    const start = source.indexOf(`const ${flow} = useDryRunConfirm`);
+    assert.ok(start >= 0, `${flow} must be wired through useDryRunConfirm`);
+    const flowSource = source.slice(start, start + 6000);
     assert.match(
-      confirm,
-      new RegExp(`${apiCall}\\(\\{ dry_run: false, ids: candidateIds \\}\\)`),
+      flowSource,
+      new RegExp(`runDryRun: \\(\\) => ${apiCall}\\(\\{ dry_run: true \\}\\)`),
+      `${flow} phase 1 must be a dry run`,
     );
-    assert.match(confirm, /candidate_ids/, `${handler}Confirm must send the shown list`);
+    assert.match(
+      flowSource,
+      new RegExp(`runConfirm: \\(ids\\) => ${apiCall}\\(\\{ dry_run: false, ids \\}\\)`),
+      `${flow} phase 2 must confirm with the echoed ids`,
+    );
   }
+  // The hook is the single place the ordering is enforced: the confirm call
+  // may only run inside confirm(), with the candidate_ids the dry run showed.
+  assert.match(dryRunHook, /const ids = candidates\.candidate_ids/);
+  assert.match(dryRunHook, /await runConfirm\(ids\)/);
+  assert.match(dryRunHook, /dryRun\.candidate_ids\.length === 0/);
 });
 
 test("a skipped bulk-delete item is reported, not counted as a failure", async () => {

@@ -30,8 +30,14 @@ from typing import Any
 
 import pytest
 
-import shared.database as database
+from live_runner.ledger.store import save_live_execution
 from shared.db import core as _db_core
+from shared.db.live_models import (
+    LiveAccountModel,
+    LiveDeploymentModel,
+    LiveExecutionModel,
+    LiveSignalModel,
+)
 from shared.models import LiveExecution
 
 
@@ -43,9 +49,9 @@ def _seed_deployment(deployment_id: str) -> None:
     are testing different things.
     """
     with _db_core.get_session() as session:
-        session.add(database.LiveAccountModel(id="acc-1", broker="ctrader", name="acc-1"))
+        session.add(LiveAccountModel(id="acc-1", broker="ctrader", name="acc-1"))
         session.add(
-            database.LiveDeploymentModel(
+            LiveDeploymentModel(
                 id=deployment_id,
                 strategy_name="fill-id-probe",
                 account_id="acc-1",
@@ -61,7 +67,7 @@ def _seed_signal(dep: Any) -> str:
     signal_id = str(uuid.uuid4())
     with _db_core.get_session() as session:
         session.add(
-            database.LiveSignalModel(
+            LiveSignalModel(
                 id=signal_id,
                 deployment_id=dep,
                 symbol="AAPL",
@@ -145,14 +151,14 @@ def test_a_broker_fill_id_survives_the_round_trip(signal_id: str) -> None:
     """
     from sqlmodel import select
 
-    assert database.save_live_execution(
+    assert save_live_execution(
         _fill(signal_id, fill_id=26533115, dedupe_key="ctrader:deal:26533115")
     )
     rows = _rows()
     assert rows == [("ctrader:deal:26533115", 26533115)], rows
 
     with _db_core.get_session() as session:
-        record = session.exec(select(database.LiveExecutionModel)).one()
+        record = session.exec(select(LiveExecutionModel)).one()
     assert record.to_live_execution().broker_fill_id == 26533115, (
         "the column is populated but the model drops the value on read, so no caller can use it"
     )
@@ -165,10 +171,10 @@ def test_two_equal_fills_on_one_order_are_now_distinguishable(signal_id: str) ->
     identifier. Before the change a reader had only the dedupe key, which is our own string; now the
     raw id is there to compare.
     """
-    assert database.save_live_execution(
+    assert save_live_execution(
         _fill(signal_id, fill_id=26533115, dedupe_key="ctrader:deal:26533115")
     )
-    assert database.save_live_execution(
+    assert save_live_execution(
         _fill(signal_id, fill_id=26533116, dedupe_key="ctrader:deal:26533116")
     )
     stored = [row[1] for row in _rows()]
@@ -186,7 +192,7 @@ def test_an_absent_broker_id_is_stored_as_null_not_zero(signal_id: str) -> None:
     adapter tests for (`if deal_id <= 0`). Storing a fabricated `0` would make "the broker told us
     nothing" look like "the broker said zero".
     """
-    assert database.save_live_execution(_fill(signal_id, fill_id=None, dedupe_key="ctrader:x:1"))
+    assert save_live_execution(_fill(signal_id, fill_id=None, dedupe_key="ctrader:x:1"))
     rows = _rows()
     assert rows[-1][1] is None, rows
     assert 0 not in [row[1] for row in rows], rows
@@ -199,11 +205,11 @@ def test_dedupe_behaviour_is_unchanged(signal_id: str) -> None:
     must still be refused, and a genuinely distinct deal must still be accepted.
     """
     first = _fill(signal_id, fill_id=26533115, dedupe_key="ctrader:deal:26533115")
-    assert database.save_live_execution(first) is True
-    assert database.save_live_execution(
+    assert save_live_execution(first) is True
+    assert save_live_execution(
         _fill(signal_id, fill_id=26533115, dedupe_key="ctrader:deal:26533115")
     ) is False, "the duplicate was accepted; dedupe behaviour changed"
-    assert database.save_live_execution(
+    assert save_live_execution(
         _fill(signal_id, fill_id=26533116, dedupe_key="ctrader:deal:26533116")
     ) is True
     assert len(_rows()) == 2, _rows()
@@ -335,7 +341,7 @@ def test_an_actual_price_verdict_survives_the_round_trip(signal_id: str) -> None
     for verdict, dedupe_key, fill_id in records:
         execution = _fill(signal_id, fill_id=fill_id, dedupe_key=dedupe_key)
         execution.actual_price_observed = verdict
-        assert database.save_live_execution(execution), dedupe_key
+        assert save_live_execution(execution), dedupe_key
 
     # The value actually reached the column.
     with _db_core.get_engine().connect() as conn:
@@ -355,7 +361,7 @@ def test_an_actual_price_verdict_survives_the_round_trip(signal_id: str) -> None
     with _db_core.get_session() as session:
         by_key = {
             record.dedupe_key: record.to_live_execution()
-            for record in session.exec(select(database.LiveExecutionModel))
+            for record in session.exec(select(LiveExecutionModel))
         }
     assert by_key["ctrader:deal:7101"].actual_price_observed == PRICE_OBSERVED
     assert by_key["ctrader:deal:7102"].actual_price_observed == PRICE_SENT_BAD
@@ -379,7 +385,7 @@ def test_no_verdict_stays_no_verdict_through_the_mapping() -> None:
     )
     assert execution.actual_price_observed is None
 
-    record = database.LiveExecutionModel.from_live_execution(execution)
+    record = LiveExecutionModel.from_live_execution(execution)
     assert record.actual_price_observed is None, (
         "an unclassified execution gained a verdict on the way into the model"
     )

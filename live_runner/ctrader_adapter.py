@@ -31,6 +31,10 @@ from live_runner.accounts_env import (
 from live_runner.accounts_env import (
     resolve_path as resolve_accounts_env_path,
 )
+from live_runner.accounts_store import (
+    get_live_adapter_state,  # noqa: F401 - read by reconciliation.ctrader_scan via this module
+    set_live_adapter_state,  # noqa: F401 - read by reconciliation.ctrader_scan via this module
+)
 from live_runner.base_adapter import (
     EXIT_ONLY_RISK_SIZING_MODE,
     ORDER_STATE_FILLED,
@@ -59,8 +63,30 @@ from live_runner.brokers.ctrader import (
     DEMO_ENV,
     REFRESH_TOKEN_ENV,
 )
+from live_runner.deployments_store import (
+    get_live_deployment,
+    list_live_deployments_for_account,
+)
 from live_runner.exit_signals import ExitBelowStepError
 from live_runner.ledger import writer as ledger_writer
+from live_runner.ledger.store import (
+    find_live_signal_id_by_broker_order_id,
+    find_live_signal_ids_by_broker_order_id,
+    flag_live_ledger_reconciliation,
+    get_live_signal_account_id,
+    get_live_signal_broker_order_id,
+    get_live_signal_metadata,
+    get_live_signal_reconciliation_cursor,
+    get_live_signal_timestamp,
+    is_exit_only_signal_metadata,
+    list_live_account_open_position_lots,
+    list_live_execution_broker_position_ids,
+    list_live_signal_ids_for_reconciliation,
+    save_live_execution,
+    save_live_execution_up_to_cumulative,
+    save_live_signal,
+    set_live_signal_broker_order_id,
+)
 from live_runner.ledger.writer import LedgerReconciliationCause
 from live_runner.pending_entries import PendingEntrySpec, pending_entry_spec
 from live_runner.reconciliation.ctrader_scan import (
@@ -74,28 +100,6 @@ from risk.signal_levels import (
 )
 from shared import venue_calendar
 from shared.constants import DATA_DIR
-from shared.database import (
-    find_live_signal_id_by_broker_order_id,
-    find_live_signal_ids_by_broker_order_id,
-    flag_live_ledger_reconciliation,
-    get_live_adapter_state,  # noqa: F401 - read by reconciliation.ctrader_scan via this module
-    get_live_deployment,
-    get_live_signal_account_id,
-    get_live_signal_broker_order_id,
-    get_live_signal_metadata,
-    get_live_signal_reconciliation_cursor,
-    get_live_signal_timestamp,
-    is_exit_only_signal_metadata,
-    list_live_account_open_position_lots,
-    list_live_deployments_for_account,
-    list_live_execution_broker_position_ids,
-    list_live_signal_ids_for_reconciliation,
-    save_live_execution,
-    save_live_execution_up_to_cumulative,
-    save_live_signal,
-    set_live_adapter_state,  # noqa: F401 - read by reconciliation.ctrader_scan via this module
-    set_live_signal_broker_order_id,
-)
 from shared.logging import get_logger
 from shared.lot_grid import STEP_NOISE, floor_qty_to_step
 from shared.models import LiveExecution, LiveSignal
@@ -4922,6 +4926,21 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             # ``bar_open + (expiry_bars + 1)`` bars, so it rides the broker's
             # own GOOD_TILL_DATE too. Only a pending with NO expiry bound at
             # all stays a GTC order retired by the runner's sweeps.
+            now = datetime.now(timezone.utc)
+            if pending.expiry_time <= now:
+                # The order already died on the runner's clock before the
+                # request was built (a delayed submission, a clock skew, a
+                # restart that replayed a stale signal): the broker can only
+                # reject an already-expired GOOD_TILL_DATE with a generic
+                # error, so refuse HERE, where the reason is nameable and the
+                # refusal is a pre-wire ValueError like every other malformed
+                # spec on this path.
+                raise ValueError(
+                    f"cTrader pending entry for {signal.symbol} expired at "
+                    f"{pending.expiry_time.isoformat()} - at or before the "
+                    "order was built; refusing instead of resting an "
+                    "already-expired order."
+                )
             request.timeInForce = self._ProtoOATimeInForce.GOOD_TILL_DATE
             request.expirationTimestamp = int(
                 pending.expiry_time.timestamp() * 1000

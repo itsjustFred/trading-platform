@@ -346,6 +346,10 @@ BOOLEAN_VOCABULARY_SITES: dict[str, str] = {
         "env kill switch with the opposite polarity - enabled unless "
         "explicitly disabled; not a money-path gate"
     ),
+    "store.is_exit_only_signal_metadata": (
+        "signal METADATA predicate moved here from shared.database with the "
+        "ledger split; not an env var"
+    ),
 }
 
 # A vocabulary of boolean tokens is at least three of them: ``{"0", "1"}`` also

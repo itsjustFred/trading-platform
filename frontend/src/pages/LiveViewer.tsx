@@ -23,6 +23,8 @@ import type {
 import { getLiveAccounts, getLiveDeployments, getLiveTrades } from "../api/client";
 import { useLivePositions, useLiveQuotes, useLiveSignalLog } from "../api/queries";
 import { toChartTime as toChartTimeUnix } from "../lib/liveChartTime";
+import { describeError } from "../lib/errorMessage";
+import { formatSignedPercent, formatSignedUsd, formatUsd } from "../lib/statFormat";
 import { stringifyUnknownValue } from "../lib/unknownValue";
 import {
   useLiveExecutionsStream,
@@ -186,7 +188,7 @@ export function LiveViewerPage() {
       } catch (error_: unknown) {
         if (ignore) return;
         const message =
-          error_ instanceof Error ? error_.message : "Failed to load live viewer context";
+          describeError(error_, "Failed to load live viewer context");
         setHeaderError(message);
       } finally {
         if (!ignore) {
@@ -241,9 +243,7 @@ export function LiveViewerPage() {
           return;
         }
         setFillsError(
-          error instanceof Error
-            ? error.message
-            : "Failed to refresh live trades.",
+          describeError(error, "Failed to refresh live trades."),
         );
       }
     };
@@ -452,7 +452,7 @@ export function LiveViewerPage() {
           <HeaderStatCard label="Equity" value={formatUsd(headerStats.equity)} />
           <HeaderStatCard
             label="Daily P&L"
-            value={`${formatSignedUsd(headerStats.dailyPnl)} (${formatSignedPct(headerStats.dailyPnlPct)})`}
+            value={`${formatSignedUsd(headerStats.dailyPnl)} (${formatSignedPercent(headerStats.dailyPnlPct)})`}
             tone={headerStats.dailyPnl >= 0 ? "positive" : "negative"}
           />
           <HeaderStatCard
@@ -524,7 +524,7 @@ export function LiveViewerPage() {
           />
           {quoteError && (
             <div style={{ marginTop: "8px", color: "#fca5a5", fontSize: "0.76rem" }}>
-              {(quoteError as Error).message || "No live quote bars available"}
+              {describeError(quoteError, "No live quote bars available")}
             </div>
           )}
           {!quoteError && quoteFetching && (
@@ -573,7 +573,7 @@ export function LiveViewerPage() {
                     />
                     <MiniMetric
                       label="P&L%"
-                      value={formatSignedPct(calcPnlPercent(position))}
+                      value={formatSignedPercent(calcPnlPercent(position))}
                       tone={position.unrealized_pnl >= 0 ? "positive" : "negative"}
                     />
                   </div>
@@ -1215,31 +1215,11 @@ function asFinite(value: unknown, fallback: number): number {
   return fallback;
 }
 
-function formatUsd(value: number): string {
-  return `$${asFinite(value, 0).toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
-}
-
-function formatSignedUsd(value: number): string {
-  const numeric = asFinite(value, 0);
-  return `${numeric >= 0 ? "+" : "-"}$${Math.abs(numeric).toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
-}
-
 function formatPrice(value: number): string {
   return asFinite(value, 0).toLocaleString("en-US", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 5,
   });
-}
-
-function formatSignedPct(value: number): string {
-  const numeric = asFinite(value, 0);
-  return `${numeric >= 0 ? "+" : ""}${numeric.toFixed(2)}%`;
 }
 
 function formatQty(value: number): string {

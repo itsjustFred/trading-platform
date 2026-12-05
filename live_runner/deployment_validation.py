@@ -1,7 +1,7 @@
 """G05: the single deployment-validity entry point.
 
 Whether a deployment is valid used to be checked by the pydantic model, by
-``shared.database``, by the viewer and by the daemon — each enforcing a
+the deployment/ledger stores, by the viewer and by the daemon — each enforcing a
 different subset, so a deployment create refused could still be re-pointed,
 loaded from YAML or picked up by the daemon (e.g. the StockKit route check ran
 on create but not on account re-point).
@@ -10,7 +10,7 @@ on create but not on account re-point).
 env-dependent rules. The four entry points call only it:
 
 * create — ``viewer.main``'s deployment endpoints (the DB write path repeats
-  the same rule functions inside ``shared.database`` because ``shared`` must
+  the same rule functions inside the store modules because ``shared`` must
   not import ``live_runner``);
 * account re-point — the viewer endpoint and ``update_live_deployment_account``;
 * YAML/config load — ``live_runner.config_parser.parse_live_deployments_config``;
@@ -54,7 +54,7 @@ def validate_deployment(
     static route table still applies). ``context`` overrides the label the
     trailing-mode check reports under (the re-point path keeps its own).
 
-    Rule order mirrors the ``shared.database`` write-path helpers
+    Rule order mirrors the store write-path helpers
     (``_validate_deployment_settings_rules`` then ``_validate_deployment_write_rules``)
     so the same invalid deployment is refused for the same reason everywhere.
     """
@@ -120,7 +120,7 @@ def validate_deployment(
     # (YAML parse, API payloads), so a bad status fails at model rehydration
     # - ``LiveDeploymentModel.to_live_deployment()`` for stored rows - before
     # it can reach this function. The write boundary,
-    # ``shared.database._validate_deployment_write_rules``, keeps one
+    # ``live_runner.deployments_store._validate_deployment_write_rules``, keeps one
     # defensive copy for rows assembled without the model.
     if not normalize_symbols(deployment.symbols):
         raise ValueError(

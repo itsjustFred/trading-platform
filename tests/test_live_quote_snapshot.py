@@ -35,10 +35,19 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
+from sqlmodel import select
 
 import live_runner.daemon as daemon
 from live_runner.base_adapter import LiveQuote
+from live_runner.ledger.store import list_live_signal_executions_for_deployments
 from shared.db import core as _db_core
+from shared.db.live_models import (
+    LiveAccountModel,
+    LiveDeploymentModel,
+    LiveExecutionModel,
+    LiveSignalModel,
+    LiveSignalRejectionModel,
+)
 from shared.models import (
     LiveDeploymentConfig,
     LiveExecution,
@@ -69,10 +78,10 @@ def db(isolated_db):
     database, _engine, _data_dir = isolated_db
     _db_core.init_db()
     with _db_core.get_session() as session:
-        session.add(database.LiveAccountModel(id=ACCOUNT, broker="fixture", name=ACCOUNT))
+        session.add(LiveAccountModel(id=ACCOUNT, broker="fixture", name=ACCOUNT))
         session.flush()
         session.add(
-            database.LiveDeploymentModel(
+            LiveDeploymentModel(
                 id=DEPLOYMENT,
                 strategy_name="quote-snapshot",
                 account_id=ACCOUNT,
@@ -126,22 +135,22 @@ def _execution(
 
 def _signal_row(database, signal: LiveSignal):
     with _db_core.get_session() as session:
-        return session.get(database.LiveSignalModel, str(signal.id))
+        return session.get(LiveSignalModel, str(signal.id))
 
 
 def _execution_rows(database, signal: LiveSignal):
     with _db_core.get_session() as session:
         return list(
             session.exec(
-                database.select(database.LiveExecutionModel).where(
-                    database.LiveExecutionModel.signal_id == str(signal.id)
+                select(LiveExecutionModel).where(
+                    LiveExecutionModel.signal_id == str(signal.id)
                 )
             ).all()
         )
 
 
 def _serialized(database, signal: LiveSignal) -> dict[str, Any]:
-    rows = database.list_live_signal_executions_for_deployments([DEPLOYMENT])
+    rows = list_live_signal_executions_for_deployments([DEPLOYMENT])
     return next(row for row in rows if row["signal_id"] == str(signal.id))
 
 
@@ -355,7 +364,7 @@ def test_migration_adds_quote_snapshot_columns_to_legacy_signals(isolated_db_no_
 
 def _rejection_rows(database) -> list[Any]:
     with _db_core.get_session() as session:
-        return list(session.exec(database.select(database.LiveSignalRejectionModel)).all())
+        return list(session.exec(select(LiveSignalRejectionModel)).all())
 
 
 def test_gate_rejection_is_persisted_with_its_quote_snapshot(db) -> None:
@@ -830,13 +839,13 @@ def test_alpaca_reconciled_fill_records_order_context(db) -> None:
 
 
 def test_ctrader_stream_fill_records_order_context(isolated_db, monkeypatch) -> None:
-    database = isolated_db[0]
+    _database = isolated_db[0]
     _db_core.init_db()
     with _db_core.get_session() as session:
-        session.add(database.LiveAccountModel(id="acc-1", broker="ctrader", name="acc-1"))
+        session.add(LiveAccountModel(id="acc-1", broker="ctrader", name="acc-1"))
         session.flush()
         session.add(
-            database.LiveDeploymentModel(
+            LiveDeploymentModel(
                 id="acc-1",
                 strategy_name="quote-snapshot",
                 account_id="acc-1",
@@ -850,7 +859,7 @@ def test_ctrader_stream_fill_records_order_context(isolated_db, monkeypatch) -> 
     broker_order_id = _ctrader_entry_order(broker, signal_id)
     with _db_core.get_session() as session:
         session.add(
-            database.LiveSignalModel(
+            LiveSignalModel(
                 id=signal_id,
                 deployment_id="acc-1",
                 symbol="EURUSD",
@@ -882,8 +891,8 @@ def test_ctrader_stream_fill_records_order_context(isolated_db, monkeypatch) -> 
 
     with _db_core.get_session() as session:
         row = session.exec(
-            database.select(database.LiveExecutionModel).where(
-                database.LiveExecutionModel.signal_id == signal_id
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.signal_id == signal_id
             )
         ).one()
     assert row.order_type == "MARKET"
@@ -892,13 +901,13 @@ def test_ctrader_stream_fill_records_order_context(isolated_db, monkeypatch) -> 
 
 
 def test_ctrader_reconciled_fill_records_order_context(isolated_db, monkeypatch) -> None:
-    database = isolated_db[0]
+    _database = isolated_db[0]
     _db_core.init_db()
     with _db_core.get_session() as session:
-        session.add(database.LiveAccountModel(id="acc-1", broker="ctrader", name="acc-1"))
+        session.add(LiveAccountModel(id="acc-1", broker="ctrader", name="acc-1"))
         session.flush()
         session.add(
-            database.LiveDeploymentModel(
+            LiveDeploymentModel(
                 id="acc-1",
                 strategy_name="quote-snapshot",
                 account_id="acc-1",
@@ -912,7 +921,7 @@ def test_ctrader_reconciled_fill_records_order_context(isolated_db, monkeypatch)
     broker_order_id = _ctrader_entry_order(broker, signal_id)
     with _db_core.get_session() as session:
         session.add(
-            database.LiveSignalModel(
+            LiveSignalModel(
                 id=signal_id,
                 deployment_id="acc-1",
                 symbol="EURUSD",
@@ -957,8 +966,8 @@ def test_ctrader_reconciled_fill_records_order_context(isolated_db, monkeypatch)
     assert recovered == 1
     with _db_core.get_session() as session:
         row = session.exec(
-            database.select(database.LiveExecutionModel).where(
-                database.LiveExecutionModel.signal_id == signal_id
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.signal_id == signal_id
             )
         ).one()
     assert row.order_type == "MARKET"
@@ -1149,7 +1158,7 @@ def test_conversion_overwrites_payload_received_at_local() -> None:
 
 
 def db_live_signal_quote_snapshot_fields_for_test(signal):
-    from shared.database import _live_signal_quote_snapshot_fields
+    from shared.db.live_models import _live_signal_quote_snapshot_fields
 
     return _live_signal_quote_snapshot_fields(signal.metadata)
 
@@ -1160,12 +1169,13 @@ def test_projection_exception_stores_nulls_and_warns(db, monkeypatch) -> None:
     ``projection_failed`` marker."""
     import logging
 
-    import shared.database as database_module
 
     def _boom(*_args, **_kwargs):
         raise RuntimeError("projection exploded")
 
-    monkeypatch.setattr(database_module, "_lift_optional_float", _boom)
+    import shared.db.live_models as _live_models
+
+    monkeypatch.setattr(_live_models, "_lift_optional_float", _boom)
 
     records: list[logging.LogRecord] = []
 
