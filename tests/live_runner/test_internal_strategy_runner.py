@@ -2723,6 +2723,40 @@ def test_successful_entry_cancel_emits_no_uncancelled_error(
     ]
 
 
+def _entry_cancel_gate_harness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[str],
+    gate: Any,
+) -> tuple[InternalStrategyRunner, LiveDeploymentConfig, FakeAdapter]:
+    """Shared wiring for the entry-order-cancel mutation-gate tests: one
+    still-working entry ref, a runner on ``_exit_only_strategy`` built with
+    ``mutation_gate``, and an adapter recording ``cancel_orders`` calls."""
+    import live_runner.internal_strategy_runner as runner_mod
+    from live_runner.base_adapter import ControlOutcome
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_order_refs",
+        lambda deployment_id, symbol=None: {"sig-open"},
+    )
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(
+        submit,
+        path=path,
+        module=_module_with(_exit_only_strategy),
+        mutation_gate=gate,
+    )
+
+    class _RecordingCancelAdapter(FakeAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            events.append("cancel_orders")
+            return ControlOutcome(completed=1)
+
+    return runner, _deployment(), _RecordingCancelAdapter()
+
+
 @pytest.mark.parametrize("admit", [True, False], ids=["admitted", "refused"])
 def test_entry_order_cancel_runs_inside_the_mutation_gate(
     tmp_path: Path,
@@ -2744,9 +2778,6 @@ def test_entry_order_cancel_runs_inside_the_mutation_gate(
     import contextlib
     import logging
 
-    import live_runner.internal_strategy_runner as runner_mod
-    from live_runner.base_adapter import ControlOutcome
-
     events: list[str] = []
 
     @contextlib.asynccontextmanager
@@ -2755,31 +2786,11 @@ def test_entry_order_cancel_runs_inside_the_mutation_gate(
         yield admit
         events.append("gate-exit")
 
-    class _RecordingCancelAdapter(FakeAdapter):
-        async def cancel_orders(self, order_refs, *, symbol):
-            events.append("cancel_orders")
-            return ControlOutcome(completed=1)
+    runner, deployment, adapter = _entry_cancel_gate_harness(
+        tmp_path, monkeypatch, events, _gate
+    )
 
-    monkeypatch.setattr(
-        runner_mod,
-        "list_live_deployment_unfilled_entry_order_refs",
-        lambda deployment_id, symbol=None: {"sig-open"},
-    )
-    path = _strategy_file(tmp_path, META)
-    _sent, submit = _collect()
-    runner = _runner(
-        submit,
-        path=path,
-        module=_module_with(_exit_only_strategy),
-        mutation_gate=_gate,
-    )
-    deployment = _deployment()
-
-    asyncio.run(
-        runner._cancel_working_entry_orders(
-            _RecordingCancelAdapter(), deployment, "AAPL"
-        )
-    )
+    asyncio.run(runner._cancel_working_entry_orders(adapter, deployment, "AAPL"))
 
     expected = (
         ["gate-enter", "cancel_orders", "gate-exit"]
@@ -3093,9 +3104,7 @@ def test_entry_cancel_gate_verdict_is_read_after_the_account_lock(
     import contextlib
     import logging
 
-    import live_runner.internal_strategy_runner as runner_mod
     from live_runner.account_order_lock import account_order_placement
-    from live_runner.base_adapter import ControlOutcome
 
     events: list[str] = []
     admitted = True
@@ -3106,26 +3115,9 @@ def test_entry_cancel_gate_verdict_is_read_after_the_account_lock(
         yield admitted
         events.append("gate-exit")
 
-    class _RecordingCancelAdapter(FakeAdapter):
-        async def cancel_orders(self, order_refs, *, symbol):
-            events.append("cancel_orders")
-            return ControlOutcome(completed=1)
-
-    monkeypatch.setattr(
-        runner_mod,
-        "list_live_deployment_unfilled_entry_order_refs",
-        lambda deployment_id, symbol=None: {"sig-open"},
+    runner, deployment, adapter = _entry_cancel_gate_harness(
+        tmp_path, monkeypatch, events, _gate
     )
-    path = _strategy_file(tmp_path, META)
-    _sent, submit = _collect()
-    runner = _runner(
-        submit,
-        path=path,
-        module=_module_with(_exit_only_strategy),
-        mutation_gate=_gate,
-    )
-    deployment = _deployment()
-    adapter = _RecordingCancelAdapter()
 
     async def scenario() -> None:
         nonlocal admitted
