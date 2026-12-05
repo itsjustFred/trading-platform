@@ -1254,3 +1254,202 @@ def test_flatten_symbols_reports_an_order_that_arrives_during_the_sweep() -> Non
         """
     ).format(repo=str(repo))
     _run_adapter_script(code, repo)
+
+
+def test_flatten_symbols_reports_every_wanted_symbol_when_the_post_close_order_read_fails() -> (
+    None
+):
+    """An unreadable post-close order book fails every wanted symbol closed.
+
+    ``_still_working_wanted_orders`` re-reads the order book after the
+    closes; when that read raises, "could not read" is not evidence the
+    book is clear, so every wanted symbol is reported
+    ``post-close-orders-unreadable`` rather than let the sweep stamp over
+    an order nobody verified - the failure the re-read exists for. Same
+    subprocess constraint as the other adapter scenarios.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    code = textwrap.dedent(
+        """
+        import asyncio
+        import sys
+
+        sys.path.insert(0, {repo!r})
+        from tests.fakes.ctrader import (
+            FakeCTraderBroker,
+            FakeCTraderSymbol,
+            fake_ctrader_transport,
+        )
+        from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+        broker = FakeCTraderBroker(
+            account_id=46736452,
+            symbols=[
+                FakeCTraderSymbol.fx("EURUSD", 1),
+                FakeCTraderSymbol.fx("GBPUSD", 2),
+            ],
+            mark_prices={{"EURUSD": 1.1, "GBPUSD": 1.3}},
+            positions=[
+                {{
+                    "symbol": "EURUSD",
+                    "position_id": 500001,
+                    "side": 1,
+                    "volume": 50_000,
+                    "entry_price": 1.1,
+                }},
+                {{
+                    "symbol": "GBPUSD",
+                    "position_id": 500002,
+                    "side": 1,
+                    "volume": 60_000,
+                    "entry_price": 1.3,
+                }},
+            ],
+        )
+        with fake_ctrader_transport(broker) as (b, client):
+            adapter = CTraderLiveAdapter(
+                app_id="app",
+                app_secret="secret",
+                access_token="token",
+                account_id="46736452",
+                demo=True,
+                connect_max_attempts=1,
+                connect_timeout_seconds=10,
+            )
+
+            async def main():
+                await adapter.connect()
+                # Fail only the order-book read inside the post-close
+                # verify: the cancel snapshot and the close reads still
+                # answer, so the closes themselves land.
+                post_close = []
+                real_reconcile = adapter._reconcile_state
+
+                async def _reconcile():
+                    if post_close:
+                        raise RuntimeError(
+                            "post-close order book unreadable"
+                        )
+                    return await real_reconcile()
+
+                adapter._reconcile_state = _reconcile
+
+                real_still = adapter._still_working_wanted_orders
+
+                async def _still(wanted):
+                    post_close.append(True)
+                    try:
+                        return await real_still(wanted)
+                    finally:
+                        post_close.clear()
+
+                adapter._still_working_wanted_orders = _still
+
+                outcome = await adapter.flatten_symbols(
+                    ["EURUSD", "GBPUSD"]
+                )
+                assert not outcome.complete, outcome.describe()
+                unreadable = sorted(
+                    item.split(":", 1)[0]
+                    for item in outcome.failed
+                    if ":post-close-orders-unreadable:" in item
+                )
+                assert unreadable == ["EURUSD", "GBPUSD"], outcome.failed
+                broker.advance(1.0)
+                assert await adapter.get_positions() == []
+                await adapter.disconnect()
+
+            asyncio.run(main())
+        print("ok")
+        """
+    ).format(repo=str(repo))
+    _run_adapter_script(code, repo)
+
+
+def test_flatten_symbols_reports_a_post_close_order_whose_symbol_cannot_be_resolved() -> (
+    None
+):
+    """A post-close order with an unresolvable symbol keeps the stamp closed.
+
+    ``_still_working_wanted_orders`` cannot prove an order whose symbol id
+    maps to nothing is foreign to the wanted symbols, so it is reported -
+    ``order:<id>:unidentified`` in ``failed`` - rather than skipped as
+    "already clear". The order arrives while the sweep is closing, so no
+    earlier snapshot saw it. Same subprocess constraint as the other
+    adapter scenarios.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    code = textwrap.dedent(
+        """
+        import asyncio
+        import sys
+        from types import SimpleNamespace
+
+        sys.path.insert(0, {repo!r})
+        from tests.fakes.ctrader import (
+            FakeCTraderBroker,
+            FakeCTraderSymbol,
+            fake_ctrader_transport,
+            _ORDER_TYPE_LIMIT,
+        )
+        from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+        class UnresolvableSymbolOrderBroker(FakeCTraderBroker):
+            \"\"\"An operator order on a symbolId the adapter cannot name.\"\"\"
+
+            def _req_ClosePositionReq(self, request):
+                res = super()._req_ClosePositionReq(request)
+                spec = FakeCTraderSymbol.fx("ZZZ", 999)
+                req = SimpleNamespace(
+                    symbolId=spec.symbol_id,
+                    volume=10_000,
+                    orderType=_ORDER_TYPE_LIMIT,
+                    limitPrice=1.05,
+                    tradeSide=1,
+                )
+                self._accept_order(req, spec)
+                return res
+
+        broker = UnresolvableSymbolOrderBroker(
+            account_id=46736452,
+            symbols=[FakeCTraderSymbol.fx("EURUSD", 1)],
+            mark_prices={{"EURUSD": 1.1, "ZZZ": 2.0}},
+            positions=[
+                {{
+                    "symbol": "EURUSD",
+                    "position_id": 500001,
+                    "side": 1,
+                    "volume": 50_000,
+                    "entry_price": 1.1,
+                }}
+            ],
+        )
+        with fake_ctrader_transport(broker) as (b, client):
+            adapter = CTraderLiveAdapter(
+                app_id="app",
+                app_secret="secret",
+                access_token="token",
+                account_id="46736452",
+                demo=True,
+                connect_max_attempts=1,
+                connect_timeout_seconds=10,
+            )
+
+            async def main():
+                await adapter.connect()
+                outcome = await adapter.flatten_symbols(["EURUSD"])
+                assert not outcome.complete, outcome.describe()
+                assert any(
+                    item.startswith("order:")
+                    and item.endswith(":unidentified")
+                    for item in outcome.failed
+                ), outcome.failed
+                broker.advance(1.0)
+                assert await adapter.get_positions() == []
+                await adapter.disconnect()
+
+            asyncio.run(main())
+        print("ok")
+        """
+    ).format(repo=str(repo))
+    _run_adapter_script(code, repo)
