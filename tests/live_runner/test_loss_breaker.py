@@ -3007,3 +3007,131 @@ def test_daemon_accounts_env_loader_delegates_to_accounts_env(
 
     assert daemon._load_accounts_env_values(Path("x")) is sentinel  # noqa: SLF001
     assert seen == [Path("x")]
+
+
+# ── #527 review (decision b): tripped breakers retire resting pendings ────────
+
+
+def _persist_resting_pending(database, deployment: LiveDeploymentConfig) -> str:
+    """A persisted, broker-acknowledged resting pending entry row."""
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    return persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id=deployment.account_id,
+        action="buy",
+        timestamp=DAY1 - timedelta(minutes=5),
+        broker_order_id="bo-pending",
+    )
+
+
+def test_tripped_loss_breaker_cancels_resting_pending_entries(
+    isolated_db_sandbox,
+) -> None:
+    """Entries are refused while a scope is breached, but a pending entry
+    resting from BEFORE the breach would keep live exposure — the balance
+    poll cancels it by name."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    account_id = "acc-breaker-pending"
+    deployment = _deployment(account_id=account_id)
+    signal_id = _persist_resting_pending(database, deployment)
+
+    # A breached ACCOUNT scope covers every deployment on the account.
+    observe_live_loss_breaker(
+        account_loss_breaker_scope(account_id), account_id, 90_000.0, DAY1
+    )
+    from live_runner.control_state import latch_live_loss_breaker_breach
+
+    latch_live_loss_breaker_breach(
+        account_loss_breaker_scope(account_id),
+        "daily",
+        {"reason": "test"},
+        DAY1,
+    )
+
+    adapter = PendingCancelRecordingAdapter(
+        {signal_id, "bo-pending", "other-working"}
+    )
+    asyncio.run(
+        daemon._cancel_pending_entries_for_tripped_loss_breakers(
+            account_id, adapter, [deployment]
+        )
+    )
+
+    assert adapter.cancelled == [{signal_id, "bo-pending"}]
+    assert "other-working" in adapter.working
+
+
+def test_untripped_loss_breaker_leaves_pending_entries(
+    isolated_db_sandbox,
+) -> None:
+    """No breached scope, no cancel: a healthy account's resting pendings
+    are untouched."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    account_id = "acc-breaker-healthy"
+    deployment = _deployment(account_id=account_id)
+    signal_id = _persist_resting_pending(database, deployment)
+    observe_live_loss_breaker(
+        account_loss_breaker_scope(account_id), account_id, 100_000.0, DAY1
+    )
+
+    adapter = PendingCancelRecordingAdapter({signal_id, "bo-pending"})
+    asyncio.run(
+        daemon._cancel_pending_entries_for_tripped_loss_breakers(
+            account_id, adapter, [deployment]
+        )
+    )
+
+    assert adapter.cancelled == []
+
+
+def test_unclean_pending_cancel_is_not_reported_as_cancelled(
+    isolated_db_sandbox, caplog
+) -> None:
+    """#562 pre-mortem: a symbol group whose cancel left refs outstanding
+    must not let the poll's summary claim every resting pending was
+    cancelled — the WARNING would tell the operator the exposure is gone
+    while a pending still rests."""
+    from live_runner.base_adapter import ControlOutcome
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    account_id = "acc-breaker-unclean"
+    deployment = _deployment(account_id=account_id)
+    signal_id = _persist_resting_pending(database, deployment)
+    observe_live_loss_breaker(
+        account_loss_breaker_scope(account_id), account_id, 90_000.0, DAY1
+    )
+    from live_runner.control_state import latch_live_loss_breaker_breach
+
+    latch_live_loss_breaker_breach(
+        account_loss_breaker_scope(account_id),
+        "daily",
+        {"reason": "test"},
+        DAY1,
+    )
+
+    class _UncleanCancelAdapter(PendingCancelRecordingAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            refs = {str(ref) for ref in order_refs}
+            self.cancelled.append(refs)
+            return ControlOutcome(failed=tuple(sorted(refs)))
+
+    adapter = _UncleanCancelAdapter({signal_id, "bo-pending"})
+    with caplog.at_level("WARNING"):
+        asyncio.run(
+            daemon._cancel_pending_entries_for_tripped_loss_breakers(
+                account_id, adapter, [deployment]
+            )
+        )
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert not any(
+        "resting pending entries cancelled" in message for message in messages
+    )
+    assert any("incomplete" in message for message in messages)

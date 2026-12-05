@@ -98,6 +98,41 @@ against the account cap alone. Unreadable attribution refuses the entry
 `PositionLimitError` naming the scope (`account`/`deployment`), the count and
 the limit; the submission records it as `<scope>_position_cap`.
 
+Working pending entries count against both caps (#562): a resting
+stop/limit entry is committed-but-unfilled exposure no position row shows,
+matching the backtest engine, which counts pendings against its position
+cap. The account's unfilled entry ORDERS that the broker still lists as
+working are added to the `max_positions` count and each is charged
+`max_risk_per_trade` in the `max_total_exposure` estimate; this
+deployment's own working pendings are added to the attributed
+`max_deployment_positions` count. One slot per ORDER, not per ref: the
+ledger names an entry under its signal id and its broker order id, and the
+broker reports a working order under both. The pending-entry read runs
+BEFORE the position read on both cap paths: a broker-side fill landing
+between the reads then counts once — as the still-working order when the
+fill preceded the working-order read, as the new position when it
+followed — and the only double-count is a fill inside the window itself,
+which over-counts (fail closed). A partially filled pending deliberately
+occupies two slots until its remainder resolves: the filled part is a
+broker position AND the unfilled remainder is still a working order.
+Only LEDGER-tracked pendings count: a working entry order placed manually
+at the broker is not in the ledger and consumes no cap slot, while manual
+positions do count through the position read. An unreadable ledger or
+working-order read refuses the entry (`UnreadableWorkingOrdersError`),
+fail closed like the unreadable-quantity case.
+
+**Divergence from engine parity, on purpose:** the internal runner's
+per-symbol cap (`internal_max_open_per_symbol`) SUBTRACTS the resting
+pendings the incoming signal supersedes, exactly as the engine does. The
+account `max_positions` and the attributed `max_deployment_positions`
+counts do NOT subtract them — the gate has no supersede information, only
+the account's resting book. So a same-side re-signal that the engine would
+replace can be refused by the account or deployment cap, which leaves the
+old pending resting (it is nothing but conservative: the exposure it
+committed to stays counted, and the next pass cancels it when the re-signal
+is retried). The per-symbol cap remains the binding one for that signal's
+own cancel/replace.
+
 Risk policy comes exclusively from deployment/runtime config (`RiskConfig`), state
 (`current_positions`, `current_exposure`) from the portfolio/broker source of truth. The
 former `qty`/`explicit_qty` bypass around the whole risk engine is removed;

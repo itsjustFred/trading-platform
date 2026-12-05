@@ -946,7 +946,11 @@ class BaseLiveAdapter(ABC):
     #
     # Status semantics built on top of these:
     #   PAUSED  -> stop opening new positions; orders and positions are left untouched, and the
-    #              deployment can be resumed.
+    #              deployment can be resumed. The one exception is resting pending entries
+    #              (#527/#562): the internal strategy runner cancels them on PAUSED, on
+    #              opt-out, and on every skip branch (unusable config, unloadable strategy,
+    #              adapter without bars) because nothing would manage a later fill — each
+    #              cancelled pending is logged at WARNING with its reason.
     #   STOPPED -> stop opening new positions, cancel every open order, then flatten every open
     #              position. Deliberately not implicit in PAUSED, so pausing never liquidates.
     #
@@ -962,6 +966,40 @@ class BaseLiveAdapter(ABC):
     def supports_flatten(self) -> bool:
         """Whether :meth:`close_all_positions` is implemented for this broker."""
         return False
+
+    @property
+    def pending_entry_order_types(self) -> frozenset[str]:
+        """Resting entry order types this adapter can submit with protection (#527).
+
+        The values are the ``pending_entry_order_type`` spellings
+        (``"stop"``, ``"limit"``). An adapter declares a type only when the
+        resting order can carry the same protective SL/TP a market entry
+        gets — cTrader attaches relative SL/TP to STOP/LIMIT orders
+        directly; Alpaca can only do so for ``"limit"`` parents (its
+        bracket/OTO classes reject stop parents, so a stop entry would open
+        unprotected — the #241 split is the tracked follow-up). The empty
+        default refuses every pending entry loudly.
+        """
+        return frozenset()
+
+    def round_pending_entry_level(
+        self,
+        *,
+        symbol: str,
+        order_type: str,
+        action: str,
+        level: float,
+    ) -> float:
+        """Round a pending-entry trigger price onto the instrument's tick (#527).
+
+        Non-aggressive, so rounding can never make the order fill earlier or
+        on better terms than the strategy asked: a buy stop rounds UP (it
+        triggers later, never sooner), a buy limit rounds DOWN (it never
+        pays more than the level), a sell stop rounds DOWN and a sell limit
+        rounds UP. The identity default leaves the level untouched — an
+        adapter that cannot prove the instrument's tick must not guess one.
+        """
+        return float(level)
 
     async def cancel_open_orders(self) -> ControlOutcome:
         """Cancel every working order for this account.

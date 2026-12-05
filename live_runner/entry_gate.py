@@ -48,11 +48,16 @@ import asyncio
 import inspect
 import math
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from live_runner import daemon
 from live_runner.deployment_validation import DeploymentValidationError
+from live_runner.pending_entries import (
+    PENDING_ENTRY_LEVEL_KEY,
+    PENDING_ENTRY_METADATA_KEYS,
+    PendingEntrySpec,
+)
 
 if TYPE_CHECKING:
     from live_runner.base_adapter import BaseLiveAdapter
@@ -128,6 +133,7 @@ class EntryGate:
         "_step_broker_max_leverage",
         "_step_sizing",
         "_step_levels",
+        "_step_pending_entry",
         "_step_stop_loss_take_profit_guard",
         "_step_entry_deviation",
         "_step_assemble_order",
@@ -150,6 +156,13 @@ class EntryGate:
         self.account_balance = account_balance
         self.pip_value = pip_value
         self._metadata: dict[str, Any] = dict(signal.metadata or {})
+        self._pending_market_substitution: dict[str, Any] | None = None
+        self._quote_metadata: dict[str, Any] = {}
+        # #527: ``_step_pending_entry`` parses the spec once and remembers
+        # it with the tick-rounded resting level settled in; the deviation
+        # step reuses it so the quote record persists the level actually
+        # sent — one source of truth, no stale unrounded copy.
+        self._pending_spec: PendingEntrySpec | None = None
         self._open_positions_count: int | None = None
         self._deployment_positions_count: int | None = None
         self._deployment_positions_basis: str | None = None
@@ -294,11 +307,30 @@ class EntryGate:
         # actually bind. An unreadable broker position quantity fails closed
         # (#263): the entry is refused rather than sized as if flat.
         try:
+            # #562: the account's working pending entries are read ONCE,
+            # before any position read, and shared with the deployment count
+            # below - one ``working_order_ids()`` round-trip per entry, and
+            # the read order that keeps a broker-side fill landing between
+            # the reads from ever counting zero. Skipped entirely when the
+            # adapter cannot report positions: the estimate then returns
+            # ``(None, 0.0)`` without touching the pending read, exactly as
+            # before.
+            pending_entries = (
+                await daemon._account_working_pending_entries(
+                    self.adapter, self.deployment
+                )
+                if daemon.adapter_implements(
+                    self.adapter, daemon.BaseLiveAdapter.get_positions
+                )
+                else None
+            )
             (
                 self._open_positions_count,
                 self._broker_exposure,
             ) = await daemon._broker_exposure_estimate(
-                self.adapter, self.deployment
+                self.adapter,
+                self.deployment,
+                pending_entries=pending_entries,
             )
         except daemon.UnreadableBrokerPositionQtyError as exc:
             daemon.logger.error(
@@ -312,6 +344,25 @@ class EntryGate:
                         "signal_symbol": self.signal.symbol,
                         "reason": str(exc),
                         **exc.log_data(),
+                    }
+                },
+            )
+            raise
+        except daemon.UnreadableWorkingOrdersError as exc:
+            # #562: the working pending-entry count feeds the same caps; an
+            # unprovable read refuses the entry exactly like an unreadable
+            # position quantity.
+            daemon.logger.error(
+                "ALERT: working pending-entry orders are unreadable; refusing "
+                "the entry signal because resting pendings cannot be told "
+                "from dead ones",
+                extra={
+                    "data": {
+                        "alert": "working_pending_entries_unreadable",
+                        "account_id": self.deployment.account_id,
+                        "deployment_id": str(self.deployment.id),
+                        "signal_symbol": self.signal.symbol,
+                        "reason": str(exc),
                     }
                 },
             )
@@ -338,6 +389,11 @@ class EntryGate:
                         self.adapter,
                         self.deployment,
                         account_positions_count=self._open_positions_count,
+                        own_pending_entries=(
+                            None
+                            if pending_entries is None
+                            else pending_entries.get(str(self.deployment.id))
+                        ),
                     ),
                     timeout=daemon.ATTRIBUTION_FETCH_TIMEOUT_SECONDS,
                 )
@@ -363,6 +419,25 @@ class EntryGate:
                 extra={
                     "data": {
                         "alert": "deployment_position_attribution_unreadable",
+                        "account_id": self.deployment.account_id,
+                        "deployment_id": str(self.deployment.id),
+                        "signal_symbol": self.signal.symbol,
+                        "reason": str(exc),
+                    }
+                },
+            )
+            raise
+        except daemon.UnreadableWorkingOrdersError as exc:
+            # #562 x #588: this deployment's own working pendings feed the
+            # deployment cap on the attributed path; an unprovable read
+            # refuses the entry like an unclassifiable position does.
+            daemon.logger.error(
+                "ALERT: working pending-entry orders are unreadable; "
+                "refusing the entry signal because this deployment's share "
+                "of the open-position cap cannot be trusted",
+                extra={
+                    "data": {
+                        "alert": "working_pending_entries_unreadable",
                         "account_id": self.deployment.account_id,
                         "deployment_id": str(self.deployment.id),
                         "signal_symbol": self.signal.symbol,
@@ -572,6 +647,74 @@ class EntryGate:
                 "the size was not computed for."
             )
 
+    def _step_pending_entry(self) -> None:
+        # #527: validate the resting-order contract and the adapter's
+        # declared capability. Runs after ``_step_levels`` so the resolved
+        # entry is known: a pending level that disagrees with it means the
+        # metadata was altered between sizing and assembly. An adapter that
+        # cannot carry protective SL/TP on the order type is refused loudly
+        # here — the same refusal the runner and the adapter apply.
+        spec = daemon.pending_entry_spec(self._metadata)
+        if spec is None:
+            return
+        # The level and the resolved entry are the SAME price on two sides of
+        # the gate, so the comparison is absolute: a price's scale spans
+        # 1e-5 (FX) to 1e5 (index) and a relative tolerance would either miss
+        # a real edit on the small side or excuse one on the large.
+        if not math.isclose(
+            spec.level, float(self._entry_price), rel_tol=0.0, abs_tol=1e-9
+        ):
+            raise ValueError(
+                f"Pending entry level {spec.level!r} disagrees with the "
+                f"resolved entry {self._entry_price!r} "
+                f"(deployment_id={self.deployment.id}, "
+                f"symbol={self.signal.symbol}); refusing to submit."
+            )
+        if spec.order_type not in self.adapter.pending_entry_order_types:
+            raise ValueError(
+                f"Adapter {type(self.adapter).__name__} cannot carry "
+                f"protective SL/TP on a {spec.order_type} pending entry "
+                f"(deployment_id={self.deployment.id}, "
+                f"symbol={self.signal.symbol}); refusing to submit."
+            )
+        # #527 review: the resting trigger is rounded onto the instrument's
+        # tick, non-aggressively (buy stop up, buy limit down, sell stop
+        # down, sell limit up — see BaseLiveAdapter.round_pending_entry_level).
+        # The rounded level is what persists and what the adapter submits;
+        # ``entry_price``/``theoretical_price`` keep the strategy's resolved
+        # level as the sizing reference.
+        rounded_level = self.adapter.round_pending_entry_level(
+            symbol=self.signal.symbol,
+            order_type=spec.order_type,
+            action=self.signal.action,
+            level=spec.level,
+        )
+        # #562 code-review: a non-finite rounded trigger slips past a ``<= 0``
+        # comparison (``nan <= 0`` is False), so finiteness is checked on its
+        # own — an order that can never fire honestly is refused before it
+        # persists.
+        if not math.isfinite(rounded_level):
+            raise ValueError(
+                f"Refusing to rest {spec.order_type} pending at non-finite "
+                f"rounded level {rounded_level} "
+                f"(deployment_id={self.deployment.id}, "
+                f"symbol={self.signal.symbol}); the trigger must be finite."
+            )
+        if rounded_level <= 0:
+            # #562 review: a resting trigger at or below zero can never
+            # fire (and brokers reject it) — refuse before it persists.
+            raise ValueError(
+                f"Refusing to rest {spec.order_type} pending at "
+                f"non-positive rounded level {rounded_level} "
+                f"(deployment_id={self.deployment.id}, "
+                f"symbol={self.signal.symbol}); the trigger must be > 0."
+            )
+        if rounded_level != spec.level:
+            self._metadata[PENDING_ENTRY_LEVEL_KEY] = rounded_level
+        # The stored spec carries the rounded level: it is the single
+        # source of truth for the resting trigger downstream.
+        self._pending_spec = replace(spec, level=rounded_level)
+
     def _step_stop_loss_take_profit_guard(self) -> None:
         # Fail closed: sizing divides the risk budget by the stop distance,
         # so an order without SL/TP would be sized on an invented distance.
@@ -590,6 +733,39 @@ class EntryGate:
                 f"symbol={self.signal.symbol}); opening an unbounded position is "
                 "not allowed."
             )
+        pending = self._pending_spec
+        if pending is not None:
+            # #562 pre-mortem: for a resting entry the fill price IS the
+            # tick-rounded level, so the bracket must sit on the correct
+            # side of it — a buy needs SL below / TP above the level (sell
+            # mirrored). A wrong-side bracket would rest and fill into an
+            # immediate stop-out/target the size never priced. Market
+            # entries get the same guarantee from the deviation gate's
+            # side check; pendings skip that gate, so it is enforced here.
+            level = pending.level
+            buy = str(self.signal.action or "").strip().lower() == "buy"
+            stop_loss = self._stop_loss
+            if stop_loss is not None and (
+                (buy and stop_loss >= level) or (not buy and stop_loss <= level)
+            ):
+                raise ValueError(
+                    f"Refusing to rest {self.signal.action} pending at "
+                    f"{level} with stop loss {stop_loss} on the wrong side "
+                    f"of the level (deployment_id={self.deployment.id}, "
+                    f"symbol={self.signal.symbol}); the bracket must sit on "
+                    "the correct side of the resting price."
+                )
+            if self._take_profit is not None and (
+                (buy and self._take_profit <= level)
+                or (not buy and self._take_profit >= level)
+            ):
+                raise ValueError(
+                    f"Refusing to rest {self.signal.action} pending at "
+                    f"{level} with take profit {self._take_profit} on the "
+                    f"wrong side of the level (deployment_id={self.deployment.id}, "
+                    f"symbol={self.signal.symbol}); the bracket must sit on "
+                    "the correct side of the resting price."
+                )
 
     async def _step_entry_deviation(self) -> None:
         # Entry-deviation gate (#125) against the live broker quote. Runs
@@ -597,6 +773,28 @@ class EntryGate:
         # quote request.
         stop_loss = self._stop_loss
         assert stop_loss is not None  # the SL/TP guard refused without it
+        pending = self._pending_spec
+        if pending is not None:
+            # #527: the deviation-vs-entry rule is meaningless for a
+            # resting level — the trigger is meant to sit away from the
+            # market. The freshness-checked quote still proves the feed
+            # the order will fill against is live. The quote record carries
+            # the TICK-ROUNDED level ``_step_pending_entry`` settled on —
+            # the one the adapter submits — not the strategy's raw level.
+            level = pending.level
+            self._quote_metadata = await daemon._check_pending_entry_quote(
+                self.adapter,
+                self.deployment,
+                self.signal,
+                pending_level=level,
+            )
+            self._maybe_mark_pending_market_substitution(pending, level)
+            if self._pending_market_substitution is None:
+                return
+            # A crossed stop becomes a MARKET entry (decision d): it must
+            # face the same deviation gate every market entry does — the
+            # freshness check above already proved the quote is live, and
+            # ``_check_entry_deviation`` reuses it.
         self._quote_metadata = await daemon._check_entry_deviation(
             self.adapter,
             self.deployment,
@@ -604,6 +802,53 @@ class EntryGate:
             entry_price=self._entry_price,
             stop_loss=stop_loss,
             take_profit=self._take_profit,
+        )
+
+    def _maybe_mark_pending_market_substitution(
+        self, pending: PendingEntrySpec, level: float
+    ) -> None:
+        """#527 review (decision d): a stop already crossed at placement.
+
+        A buy stop at or below the current ask — or a sell stop at or above
+        the current bid — would trigger immediately: the resting order is
+        really a market entry. The signal is submitted as the market order
+        it became (pending keys stripped at assembly) and the substitution
+        is recorded, matching how the engine treats an already-crossed
+        level. A marketable LIMIT is left alone — it simply fills.
+        """
+        if pending.order_type != "stop":
+            return
+        bid = self._quote_metadata.get("entry_quote_bid")
+        ask = self._quote_metadata.get("entry_quote_ask")
+        if bid is None or ask is None:
+            return
+        try:
+            bid_f = float(bid)
+            ask_f = float(ask)
+        except (TypeError, ValueError):
+            return
+        buy = str(self.signal.action or "").strip().lower() == "buy"
+        crossed = level <= ask_f if buy else level >= bid_f
+        if not crossed:
+            return
+        self._pending_market_substitution = {
+            "pending_entry_substitution": "stop_level_already_crossed",
+            "pending_entry_substituted_order_type": pending.order_type,
+            "pending_entry_substituted_level": level,
+        }
+        daemon.logger.warning(
+            "Pending stop entry level already crossed at placement; "
+            "submitting as a market entry",
+            extra={
+                "data": {
+                    "deployment_id": str(self.deployment.id),
+                    "symbol": self.signal.symbol,
+                    "action": self.signal.action,
+                    "pending_level": level,
+                    "entry_quote_bid": bid_f,
+                    "entry_quote_ask": ask_f,
+                }
+            },
         )
 
     def _step_assemble_order(self) -> None:
@@ -681,6 +926,15 @@ class EntryGate:
         # only on exits (#145): a payload value on an entry must never reach
         # persistence (#350 review).
         final_metadata.pop(daemon.EXIT_REPROTECTION_METADATA_KEY, None)
+        substitution = self._pending_market_substitution
+        if substitution is not None:
+            # The order goes out as the market entry it already is: strip
+            # every pending-contract key (including the quote record's
+            # ``pending_entry_level``) so the persisted row and the adapter
+            # both see a plain entry, and record why it was substituted.
+            for key in PENDING_ENTRY_METADATA_KEYS:
+                final_metadata.pop(key, None)
+            final_metadata.update(substitution)
         # theoretical_price carries the resolved entry so an adapter that
         # places SL/TP as distances from it (cTrader) uses the distance that
         # was sized.

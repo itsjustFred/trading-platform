@@ -11,6 +11,7 @@ import sys
 import uuid
 from collections.abc import (
     AsyncIterator,
+    Awaitable,
     Callable,
     Collection,
     Iterable,
@@ -87,6 +88,7 @@ from live_runner.brokers import find_broker_spec
 from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_credentials_impl
 from live_runner.control_state import (
     clear_live_deployment_stopped_enforced,
+    list_live_loss_breaker_states,
     list_stopped_enforced_deployment_ids,
     mark_live_deployment_stopped_enforced,
 )
@@ -158,8 +160,10 @@ from live_runner.kill_switch import (
     enforce_live_kill_switch,
     read_kill_switch_state,
     refuse_entry_while_halted,  # noqa: F401 - entry gate delegates via daemon attrs
+    sweep_pending_entry_cancels,
 )
 from live_runner.ledger.store import (
+    LiveUnfilledEntryOrder,
     flag_live_ledger_reconciliation,
     get_account_net_filled_qty_by_deployment,
     get_live_signal_metadata,
@@ -167,6 +171,8 @@ from live_runner.ledger.store import (
     list_live_deployment_entry_signal_ids,
     list_live_deployment_open_position_lots,
     list_live_deployment_order_refs_by_symbol,
+    list_live_deployment_pending_entry_orders,
+    list_live_deployment_unfilled_entry_orders,
     list_live_deployment_unfilled_exit_orders,
     save_live_signal_rejection,
 )
@@ -177,9 +183,15 @@ from live_runner.loss_breaker import (
     account_loss_breaker_limits,  # noqa: F401 - entry gate delegates via daemon attrs
     account_loss_breaker_scope,  # noqa: F401 - entry gate delegates via daemon attrs
     deployment_loss_breaker_limits,  # noqa: F401 - entry gate delegates via daemon attrs
+    deployment_loss_breaker_scope,
     observe_account_loss_breaker_equity,
     refuse_entry_if_loss_breaker_tripped,  # noqa: F401 - entry gate delegates via daemon attrs
     set_accounts_env_file,
+)
+from live_runner.pending_entries import (
+    is_pending_entry_signal,
+    pending_cancel_targets_by_symbol,
+    pending_entry_spec,  # noqa: F401 - entry gate delegates via daemon attrs
 )
 from live_runner.pre_submit_caps import (
     PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS,  # noqa: F401 - entry gate delegates via daemon attrs
@@ -1143,6 +1155,44 @@ def _validated_quote_prices(quote: object, *, symbol: str) -> tuple[float, float
 ENTRY_QUOTE_FETCH_TIMEOUT_SECONDS = 20.0
 
 
+def _entry_quote_record(
+    adapter: BaseLiveAdapter,
+    signal: LiveSignal,
+    quote: LiveQuote,
+    *,
+    bid: float,
+    ask: float,
+    max_age: float,
+    extra: dict[str, object],
+) -> tuple[dict[str, object], str | None, float | None]:
+    """Persisted quote figures shared by the entry gates (#125, #527).
+
+    Returns ``(record, freshness_rule, quote_age)``; ``extra`` carries the
+    gate-specific keys (deviation figures, pending level) merged before
+    ``entry_gate_rejection_rule``.
+    """
+    side = "ask" if signal.action == "buy" else "bid"
+    quote_price = ask if signal.action == "buy" else bid
+    quote_time = quote.timestamp if isinstance(quote, LiveQuote) else None
+    time_rule, quote_age = _quote_time_rule(
+        quote_time, now=_utc_now(), max_age_seconds=max_age
+    )
+    record: dict[str, object] = {
+        "entry_quote_bid": bid,
+        "entry_quote_ask": ask,
+        "entry_quote_side": side,
+        "entry_quote_price": quote_price,
+        "entry_quote_time": quote_time.isoformat() if isinstance(quote_time, datetime) else None,
+        "entry_quote_source": str(quote.source or type(adapter).__name__),
+        "entry_quote_time_source": str(quote.timestamp_source or ""),
+        "entry_quote_age_seconds": quote_age,
+        "max_entry_quote_age_seconds": max_age,
+        **extra,
+        "entry_gate_rejection_rule": None,
+    }
+    return record, time_rule, quote_age
+
+
 async def _check_entry_deviation(
     adapter: BaseLiveAdapter,
     deployment: LiveDeploymentConfig,
@@ -1213,7 +1263,6 @@ async def _check_entry_deviation(
             extra={"data": {**log_data, "error": str(exc)}},
         )
         raise
-    side = "ask" if signal.action == "buy" else "bid"
     quote_price = ask if signal.action == "buy" else bid
     deviation = entry_deviation_sl_fraction(
         signal.action,
@@ -1221,32 +1270,27 @@ async def _check_entry_deviation(
         stop_loss=stop_loss,
         quote_price=quote_price,
     )
-    quote_time = quote.timestamp if isinstance(quote, LiveQuote) else None
-    time_rule, quote_age = _quote_time_rule(
-        quote_time, now=_utc_now(), max_age_seconds=max_age
+    record, time_rule, quote_age = _entry_quote_record(
+        adapter,
+        signal,
+        quote,
+        bid=bid,
+        ask=ask,
+        max_age=max_age,
+        extra={
+            # Signed: positive = toward the stop, negative = away from it.
+            "entry_deviation_sl_fraction": deviation,
+            "entry_deviation_direction": (
+                "toward_stop_loss"
+                if deviation > 0
+                else "away_from_stop_loss"
+                if deviation < 0
+                else "none"
+            ),
+            "max_entry_deviation_sl_fraction": max_fraction,
+        },
     )
-    record: dict[str, object] = {
-        "entry_quote_bid": bid,
-        "entry_quote_ask": ask,
-        "entry_quote_side": side,
-        "entry_quote_price": quote_price,
-        "entry_quote_time": quote_time.isoformat() if isinstance(quote_time, datetime) else None,
-        "entry_quote_source": str(quote.source or type(adapter).__name__),
-        "entry_quote_time_source": str(quote.timestamp_source or ""),
-        "entry_quote_age_seconds": quote_age,
-        "max_entry_quote_age_seconds": max_age,
-        # Signed: positive = toward the stop, negative = away from it.
-        "entry_deviation_sl_fraction": deviation,
-        "entry_deviation_direction": (
-            "toward_stop_loss"
-            if deviation > 0
-            else "away_from_stop_loss"
-            if deviation < 0
-            else "none"
-        ),
-        "max_entry_deviation_sl_fraction": max_fraction,
-        "entry_gate_rejection_rule": None,
-    }
+    side = "ask" if signal.action == "buy" else "bid"
     rule = time_rule or _entry_gate_rejection_rule(
         signal.action,
         quote_price=quote_price,
@@ -1272,6 +1316,78 @@ async def _check_entry_deviation(
         # #134: the refusal is persisted with this record, so the quote the
         # signal was judged against survives the rejection instead of living
         # only in this log line.
+        setattr(error, _ENTRY_GATE_RECORD_ATTR, record)
+        raise error
+    return record
+
+
+async def _check_pending_entry_quote(
+    adapter: BaseLiveAdapter,
+    deployment: LiveDeploymentConfig,
+    signal: LiveSignal,
+    *,
+    pending_level: float,
+) -> dict[str, object]:
+    """Quote check for a resting stop/limit entry (#527).
+
+    The market-entry deviation gate is meaningless for a pending order —
+    the level IS the trigger and is meant to sit away from the market —
+    so this keeps only what still matters: the broker quote must be
+    reachable, well-formed and fresh (the same freshness rule as
+    :func:`_check_entry_deviation`), proving the feed the resting order
+    will fill against is live. Returns the quote figures to persist.
+    """
+    gate_settings = entry_gate_settings(deployment.settings)
+    max_age = gate_settings.max_quote_age_seconds
+    log_data: dict[str, object] = {
+        "deployment_id": str(deployment.id),
+        "account_id": deployment.account_id,
+        "symbol": signal.symbol,
+        "action": signal.action,
+        "pending_level": pending_level,
+        "max_entry_quote_age_seconds": max_age,
+    }
+    try:
+        quote = await asyncio.wait_for(
+            adapter.get_quote(signal.symbol), timeout=ENTRY_QUOTE_FETCH_TIMEOUT_SECONDS
+        )
+    except Exception as exc:  # except-kind: money-decision
+        logger.warning(
+            "Live quote unavailable; refusing the pending entry (fails closed)",
+            extra={"data": {**log_data, "error": str(exc)}},
+        )
+        raise ValueError(
+            f"Refusing pending live entry for {signal.symbol}: no live broker "
+            f"quote for the freshness check ({type(exc).__name__}: {exc})."
+        ) from exc
+    try:
+        bid, ask = _validated_quote_prices(quote, symbol=signal.symbol)
+    except ValueError as exc:
+        logger.warning(
+            "Live quote unusable; refusing the pending entry (fails closed)",
+            extra={"data": {**log_data, "error": str(exc)}},
+        )
+        raise
+    record, time_rule, quote_age = _entry_quote_record(
+        adapter,
+        signal,
+        quote,
+        bid=bid,
+        ask=ask,
+        max_age=max_age,
+        extra={"pending_entry_level": pending_level},
+    )
+    if time_rule is not None:
+        record["entry_gate_rejection_rule"] = time_rule
+        logger.warning(
+            "Pending entry quote freshness gate rejected the signal",
+            extra={"data": {**log_data, **record}},
+        )
+        error = ValueError(
+            f"Refusing pending live entry for {signal.symbol}: quote freshness "
+            f"gate rejected ({time_rule}): quote time {record['entry_quote_time']!r}, "
+            f"age {quote_age!r}s, limit {max_age}s."
+        )
         setattr(error, _ENTRY_GATE_RECORD_ATTR, record)
         raise error
     return record
@@ -2421,9 +2537,144 @@ def _count_open_broker_positions(positions: Iterable[Mapping[str, object]]) -> i
     return open_positions_count
 
 
+class UnreadableWorkingOrdersError(RuntimeError):
+    """The working pending-entry count could not be proven (#562).
+
+    A resting pending entry is committed exposure no broker position row
+    shows, so the entry caps count the account's unfilled entry orders that
+    the broker still works. When the ledger or the broker's working-order
+    read fails, a persisted unfilled entry cannot be told from a dead one -
+    the entry is refused rather than sized on a guess, the same fail-closed
+    rule as :class:`UnreadableBrokerPositionQtyError`.
+    """
+
+
+async def _ledger_unfilled_entry_orders(
+    deployment_ids: Iterable[str],
+) -> dict[str, list[LiveUnfilledEntryOrder]]:
+    """The ledger's unfilled entry candidates, grouped by deployment id.
+
+    Read-only half of :func:`_working_unfilled_entry_orders`: one
+    ``list_live_deployment_unfilled_entry_orders`` call per deployment id.
+    A failed read raises :class:`UnreadableWorkingOrdersError` - the count
+    cannot be proven, so the caller refuses the entry.
+    """
+    orders_by_deployment: dict[str, list[LiveUnfilledEntryOrder]] = {}
+    for deployment_id in deployment_ids:
+        normalized_id = str(deployment_id)
+        try:
+            orders_by_deployment[normalized_id] = list(
+                await asyncio.to_thread(
+                    list_live_deployment_unfilled_entry_orders, normalized_id
+                )
+            )
+        except Exception as exc:  # except-kind: money-decision
+            raise UnreadableWorkingOrdersError(
+                f"Unfilled entry orders for deployment '{normalized_id}' "
+                f"could not be read from the ledger ({exc!r}); resting "
+                "pending entries cannot be told from dead ones."
+            ) from exc
+    return orders_by_deployment
+
+
+async def _keep_working_orders(
+    adapter: BaseLiveAdapter,
+    orders_by_deployment: Mapping[str, list[LiveUnfilledEntryOrder]],
+) -> dict[str, list[LiveUnfilledEntryOrder]]:
+    """The subset of ledger candidates the broker still works, per deployment.
+
+    ``adapter.working_order_ids()`` is what proves an unfilled entry is still
+    live at the broker rather than dead; it is read ONCE for every
+    deployment's candidates. A failed read raises
+    :class:`UnreadableWorkingOrdersError`. When no deployment has candidates
+    the broker read is skipped entirely, exactly like before.
+    """
+    if not any(orders_by_deployment.values()):
+        return {deployment_id: [] for deployment_id in orders_by_deployment}
+    try:
+        working = {
+            str(order_id) for order_id in await adapter.working_order_ids()
+        }
+    except Exception as exc:  # except-kind: money-decision
+        raise UnreadableWorkingOrdersError(
+            f"The broker's working orders could not be read ({exc!r}); "
+            "resting pending entries cannot be told from dead ones."
+        ) from exc
+    return {
+        deployment_id: [
+            order for order in orders if working.intersection(order.refs)
+        ]
+        for deployment_id, orders in orders_by_deployment.items()
+    }
+
+
+async def _working_unfilled_entry_orders(
+    adapter: BaseLiveAdapter,
+    deployment_ids: Iterable[str],
+) -> list[LiveUnfilledEntryOrder]:
+    """Unfilled entry orders the ledger shows AND the broker still works (#562).
+
+    ``list_live_deployment_unfilled_entry_orders`` is the candidate set per
+    deployment (entry signals whose persisted fills leave quantity
+    outstanding - a pending LIMIT's unfilled remainder still rests);
+    ``adapter.working_order_ids()`` is what proves such an order is still
+    live at the broker rather than dead. Either read failing raises
+    :class:`UnreadableWorkingOrdersError`: the count cannot be proven, so the
+    caller refuses the entry.
+
+    Grouped per ORDER, not per ref: the ledger names one entry twice - its
+    signal id (the broker's canonical client order id) and the broker order
+    id persisted at placement - and both adapters list a working order under
+    both, so a flat ref intersection would charge two cap slots and two
+    risks to a single resting entry.
+    """
+    by_deployment = await _ledger_unfilled_entry_orders(deployment_ids)
+    working = await _keep_working_orders(adapter, by_deployment)
+    return [order for orders in working.values() for order in orders]
+
+
+async def _account_working_pending_entries(
+    adapter: BaseLiveAdapter,
+    deployment: LiveDeploymentConfig,
+) -> dict[str, list[LiveUnfilledEntryOrder]]:
+    """Working unfilled entry orders per deployment on this account (#562).
+
+    #562: a resting pending entry is committed-but-unfilled exposure no
+    position row shows, so ``max_positions`` and ``max_total_exposure`` count
+    it exactly like an open position - per deployment the runner's own caps
+    cannot see a sibling's pendings, which is how every deployment on a
+    shared account could stack past both caps. Deployments come from the
+    ledger (``list_live_deployments_for_account``, deliberately unfiltered
+    by status: a STOPPED deployment's uncancelled pending can still fill);
+    the current deployment is unioned in so a row the listing somehow
+    misses is still counted. The result is grouped by deployment id so the
+    account count and this deployment's own share come from ONE ledger +
+    working-order read - and, critically, that read runs BEFORE any
+    position read (see :func:`_broker_exposure_estimate`): a broker-side
+    fill landing between the reads then counts once as a pending or once
+    as a position, never zero.
+    """
+    try:
+        siblings = await asyncio.to_thread(
+            list_live_deployments_for_account, deployment.account_id
+        )
+    except Exception as exc:  # except-kind: money-decision
+        raise UnreadableWorkingOrdersError(
+            f"The deployments sharing account '{deployment.account_id}' "
+            f"could not be listed ({exc!r}); resting pending entries cannot "
+            "be counted against the account caps."
+        ) from exc
+    deployment_ids = {str(row.id) for row in siblings}
+    deployment_ids.add(str(deployment.id))
+    by_deployment = await _ledger_unfilled_entry_orders(deployment_ids)
+    return await _keep_working_orders(adapter, by_deployment)
+
+
 async def _broker_exposure_estimate(
     adapter: BaseLiveAdapter,
     deployment: LiveDeploymentConfig,
+    *,
+    pending_entries: Mapping[str, Sequence[LiveUnfilledEntryOrder]] | None = None,
 ) -> tuple[int | None, float]:
     """Estimate the open risk already at stake on the broker.
 
@@ -2438,11 +2689,39 @@ async def _broker_exposure_estimate(
     Raises :class:`UnreadableBrokerPositionQtyError` when a position row
     states no readable quantity (#263): an unknown row must not be read as
     flat, so the caller cannot size an entry against it.
+
+    #562: the count also includes the account's WORKING unfilled entry
+    orders - resting pending entries are committed exposure no position row
+    shows, so they occupy a ``max_positions`` slot and are charged
+    ``max_risk_per_trade`` each in the exposure estimate, exactly like an
+    open position. Counted per ORDER (see
+    :func:`_working_unfilled_entry_orders`): one resting entry is one slot,
+    though the ledger names it under two refs. An unprovable count raises
+    :class:`UnreadableWorkingOrdersError` and the entry is refused.
+
+    Read order matters: the pending-entry read runs BEFORE
+    ``get_positions``. A broker-side fill landing between the two reads
+    must count once, never zero - the unsafe direction for the caps. Read
+    pending-first, a fill before the working-order read still shows the
+    order as working (counted as a pending), and a fill after it shows in
+    the position snapshot (counted as a position); the only double-count is
+    a fill landing between the working read and the position read, which
+    over-counts - fail closed. ``pending_entries`` lets the caller pass the
+    result of :func:`_account_working_pending_entries` it already read for
+    the deployment count, so the attributed path pays one
+    ``working_order_ids()`` round-trip, not two.
     """
     if not adapter_implements(adapter, BaseLiveAdapter.get_positions):
         return None, 0.0
+    if pending_entries is None:
+        pending_entries = await _account_working_pending_entries(
+            adapter, deployment
+        )
     positions = await adapter.get_positions()
     open_positions_count = _count_open_broker_positions(positions)
+    open_positions_count += sum(
+        len(orders) for orders in pending_entries.values()
+    )
     # Conservative estimate: each open position was sized at max_risk_per_trade.
     risk_config = _risk_config_for_deployment(deployment)
     broker_exposure = min(
@@ -2457,6 +2736,7 @@ async def _deployment_open_positions_count(
     deployment: LiveDeploymentConfig,
     *,
     account_positions_count: int | None,
+    own_pending_entries: Sequence[LiveUnfilledEntryOrder] | None = None,
 ) -> tuple[int | None, str]:
     """This deployment's open-position count and how it was measured (#422).
 
@@ -2578,6 +2858,24 @@ async def _deployment_open_positions_count(
             "rewriting the adapter's position maps outside the serialized "
             "section."
         )
+    # #562 x #588: this deployment's own WORKING unfilled entry orders are
+    # committed exposure the position attribution cannot see - a resting
+    # pending entry is not a position yet. They are attributable exactly via
+    # the ledger (this deployment's own unfilled entry orders filtered to the
+    # broker's working orders) and are charged to the deployment cap the
+    # same fail-closed way ``unresolved`` positions are: an unprovable read
+    # raises :class:`UnreadableWorkingOrdersError` and refuses the entry.
+    # The read runs BEFORE ``resolve_owned_positions`` reads the position
+    # book - the same fill-between-reads rule as ``_broker_exposure_estimate``:
+    # a fill landing between the two reads counts once (still a working
+    # order) or twice (pending AND position), never zero. The gate passes
+    # the account-wide read's own-deployment slice down so the entry pays
+    # one ``working_order_ids()`` round-trip, not two; ``None`` means "not
+    # provided" and reads it here, still ahead of the position read.
+    if own_pending_entries is None:
+        own_pending_entries = await _working_unfilled_entry_orders(
+            adapter, [str(deployment.id)]
+        )
     try:
         owned_signal_ids = await asyncio.to_thread(
             list_live_deployment_entry_signal_ids, str(deployment.id)
@@ -2608,7 +2906,9 @@ async def _deployment_open_positions_count(
     # below. Only ``foreign_position_ids`` - positions whose openers ALL
     # resolve outside this deployment's entry signals - stay out of the
     # deployment count.
-    deployment_count = owned_count + len(resolution.unresolved)
+    deployment_count = (
+        owned_count + len(resolution.unresolved) + len(own_pending_entries)
+    )
     if owned_count > account_positions_count:
         # Say so, so the cap is never measured on a number no single read
         # supports without anyone knowing.
@@ -2642,12 +2942,14 @@ async def _deployment_open_positions_count(
     )
     attribution_log(
         "Per-deployment position attribution for deployment %s: %d owned, "
-        "%d unresolved, %d foreign, %d charged to this deployment, against "
-        "the account cap %d and this deployment's cap %d",
+        "%d unresolved, %d foreign, %d working pending entries, %d charged "
+        "to this deployment, against the account cap %d and this "
+        "deployment's cap %d",
         str(deployment.id),
         owned_count,
         len(resolution.unresolved),
         len(resolution.foreign_position_ids),
+        len(own_pending_entries),
         deployment_count,
         limits.account,
         limits.deployment,
@@ -2658,6 +2960,7 @@ async def _deployment_open_positions_count(
                 "owned_positions": owned_count,
                 "unresolved_positions": len(resolution.unresolved),
                 "foreign_positions": len(resolution.foreign_position_ids),
+                "working_pending_entries": len(own_pending_entries),
                 "deployment_positions": deployment_count,
                 "account_positions": account_positions_count,
                 "account_cap": limits.account,
@@ -2803,6 +3106,16 @@ async def submit_order_with_risk(
     alternative is sending an order through connections that are being torn down,
     outside the drain that would have waited for it.
     """
+    # #562 review: a pending (resting stop/limit) entry is only safe on the
+    # leased path, whose ``pre_submit`` hook runs the supersede cancel after
+    # every upstream check. This direct chokepoint has no hook, so a pending
+    # signal routed here would submit while the pending it supersedes keeps
+    # resting — refuse loudly instead of silently sending it.
+    if is_pending_entry_signal(signal.metadata):
+        raise ValueError(
+            "pending-entry signals require the leased submission path "
+            "(pre-submit supersede); submit_order_with_risk refuses them"
+        )
     # Runtime init stays OFF this path (see ``prepare_order_with_risk``).
     async with _broker_mutation() as admitted:
         if not admitted:
@@ -3112,6 +3425,7 @@ async def _submit_internal_strategy_signal(
     adapter: BaseLiveAdapter,
     deployment: LiveDeploymentConfig,
     trade_signal: TradeSignal,
+    pre_submit: Callable[[], Awaitable[bool]] | None = None,
 ) -> str:
     """Route one internally generated strategy signal through the shared chokepoint.
 
@@ -3178,10 +3492,12 @@ async def _submit_internal_strategy_signal(
     if is_exit:
         async with _exit_lock(account_id, live_signal.symbol):
             return await _prepare_claim_and_submit_signal(
-                account_id, adapter, deployment, trade_signal, live_signal, is_exit=True
+                account_id, adapter, deployment, trade_signal, live_signal,
+                is_exit=True, pre_submit=pre_submit,
             )
     return await _prepare_claim_and_submit_signal(
-        account_id, adapter, deployment, trade_signal, live_signal, is_exit=False
+        account_id, adapter, deployment, trade_signal, live_signal,
+        is_exit=False, pre_submit=pre_submit,
     )
 
 
@@ -3289,6 +3605,7 @@ async def _prepare_claim_and_submit_signal(
     *,
     is_exit: bool,
     decision: SignalDecisionRecorder | None = None,
+    pre_submit: Callable[[], Awaitable[bool]] | None = None,
 ) -> str:
     """Prepare, claim and submit one signal; report the outcome.
 
@@ -3358,6 +3675,7 @@ async def _prepare_claim_and_submit_signal(
                 is_exit=is_exit,
                 decision=decision,
                 source_label=source_label,
+                pre_submit=pre_submit,
             )
     except AccountOrderLockTimeoutError as exc:
         return await _refuse_account_order_lock_timeout(
@@ -3494,6 +3812,7 @@ async def _prepare_claim_and_submit_signal_locked(
     is_exit: bool,
     decision: SignalDecisionRecorder | None,
     source_label: str,
+    pre_submit: Callable[[], Awaitable[bool]] | None = None,
 ) -> str:
     """The claim-and-submit body, run under the account order-placement lock.
 
@@ -3808,6 +4127,7 @@ async def _prepare_claim_and_submit_signal_locked(
             is_exit=is_exit,
             decision=decision,
             source_label=source_label,
+            pre_submit=pre_submit,
         )
     finally:
         _end_submission()
@@ -3868,6 +4188,7 @@ async def _claim_and_submit_prepared_signal(
     is_exit: bool,
     decision: SignalDecisionRecorder | None,
     source_label: str,
+    pre_submit: Callable[[], Awaitable[bool]] | None = None,
 ) -> str:
     """Claim the submission lease and submit the prepared order.
 
@@ -3989,6 +4310,19 @@ async def _claim_and_submit_prepared_signal(
                         # anything else is a bug - the generic submit-failure
                         # path below records it like any other refusal.
                         raise halt_exc
+                # #527 review (decision c): the caller's last-chance hook —
+                # the internal runner's pending-entry supersede — runs here,
+                # inside the order-placement lock and inside
+                # ``order_not_submitted``, after every validation and halt
+                # re-check and immediately before the broker sees the order.
+                # ``False`` refuses: the lease is released below and nothing
+                # was sent, so a refused signal leaves the resting pending
+                # it would have superseded untouched.
+                if pre_submit is not None and not await pre_submit():
+                    raise ValueError(
+                        "Pre-submit hook refused the order; nothing was sent "
+                        "to the broker."
+                    )
             broker_order_id = await adapter.submit_order(
                 prepared_signal, qty=prepared_qty
             )
@@ -4304,6 +4638,9 @@ async def _poll_adapter_balance(
                 deployments=deployments,
                 deployment_pnls=deployment_pnls,
             )
+            await _cancel_pending_entries_for_tripped_loss_breakers(
+                account_id, adapter, deployments
+            )
         logger.debug(
             "Saved live balance snapshot",
             extra={
@@ -4342,6 +4679,138 @@ async def _poll_adapter_balance(
                     "account_id": account_id,
                     "adapter": type(adapter).__name__,
                     "error": str(exc),
+                }
+            },
+        )
+
+
+async def _breached_loss_breaker_scopes(account_id: str) -> set[str] | None:
+    """Scopes of ``account_id`` with a latched daily or drawdown breach.
+
+    ``None`` when the state cannot be read — callers must not guess.
+    """
+    try:
+        states = await asyncio.to_thread(list_live_loss_breaker_states, account_id)
+    except Exception as exc:  # except-kind: money-decision
+        logger.warning(
+            "Loss breaker states are unreadable; pending entries of a "
+            "possibly tripped scope cannot be retired this poll",
+            extra={"data": {"account_id": account_id, "error": str(exc)}},
+        )
+        return None
+    return {
+        str(record.scope)
+        for record in states
+        if record.daily_breached or record.drawdown_breached
+    }
+
+
+def _loss_breaker_tripped_deployments(
+    deployments: Iterable[LiveDeploymentConfig],
+    account_id: str,
+    breached: set[str],
+) -> list[LiveDeploymentConfig]:
+    """Deployments on ``account_id`` whose account or deployment scope breached."""
+    account_scope = account_loss_breaker_scope(account_id)
+    return [
+        deployment
+        for deployment in deployments
+        if str(getattr(deployment, "account_id", "") or "") == account_id
+        and (
+            account_scope in breached
+            or deployment_loss_breaker_scope(str(deployment.id)) in breached
+        )
+    ]
+
+
+async def _cancel_pending_entries_for_one_deployment(
+    account_id: str,
+    adapter: BaseLiveAdapter,
+    deployment_id: str,
+    working: set[str] | None,
+) -> tuple[bool, bool]:
+    """Cancel one tripped deployment's resting pendings.
+
+    Returns ``(attempted, clean)`` like ``sweep_pending_entry_cancels``: the
+    caller's summary must not claim a retirement a failed group left due.
+    """
+    try:
+        orders = await asyncio.to_thread(
+            list_live_deployment_pending_entry_orders, deployment_id
+        )
+    except Exception as exc:  # except-kind: money-decision
+        logger.warning(
+            "Pending entries of a loss-breaker-tripped deployment cannot "
+            "be listed; they may still rest at the broker",
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "deployment_id": deployment_id,
+                    "error": str(exc),
+                }
+            },
+        )
+        return False, False
+    by_symbol = pending_cancel_targets_by_symbol(orders, working)
+    return await sweep_pending_entry_cancels(
+        account_id, adapter, by_symbol, deployment_id=deployment_id
+    )
+
+
+async def _cancel_pending_entries_for_tripped_loss_breakers(
+    account_id: str,
+    adapter: BaseLiveAdapter,
+    deployments: Iterable[LiveDeploymentConfig],
+) -> None:
+    """Cancel resting pending entries of deployments whose breaker tripped (#527).
+
+    Review decision (b): entries are already refused while a loss-breaker
+    scope is breached, but a pending entry resting from *before* the breach
+    would keep live exposure the breaker exists to stop. The account scope
+    covers every deployment on the account; a deployment scope covers only
+    its own. Best-effort like the runner's expiry sweep: an unreadable
+    ledger or a failed cancel is logged and retried on the next poll.
+    """
+    breached = await _breached_loss_breaker_scopes(account_id)
+    if not breached:
+        return
+    affected = _loss_breaker_tripped_deployments(deployments, account_id, breached)
+    if not affected:
+        return
+    try:
+        working = {
+            str(order_id) for order_id in await adapter.working_order_ids()
+        }
+    except Exception:  # except-kind: money-decision
+        working = None
+    cancelled_any = False
+    all_clean = True
+    for deployment in affected:
+        attempted, clean = await _cancel_pending_entries_for_one_deployment(
+            account_id, adapter, str(deployment.id), working
+        )
+        cancelled_any |= attempted
+        all_clean &= clean
+    if cancelled_any and all_clean:
+        logger.warning(
+            "Loss breaker tripped: resting pending entries cancelled",
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "breached_scopes": sorted(breached),
+                    "deployments": [str(d.id) for d in affected],
+                }
+            },
+        )
+    elif cancelled_any:
+        logger.warning(
+            "Loss breaker tripped: pending-entry cancellation incomplete; "
+            "the sweep retries on the next poll",
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "breached_scopes": sorted(breached),
+                    "deployments": [str(d.id) for d in affected],
                 }
             },
         )
@@ -6405,6 +6874,9 @@ async def sync_deployments_loop(
                 # once the stop flag is set.
                 mutation_gate=_broker_mutation,
                 unavailable_account_reasons=unavailable_account_reasons,
+                # #527 review (decision b): an entries-only halt still
+                # retires resting pending entries — they are new exposure.
+                deployments=deployments,
             )
             if kill_switch_report.modes:
                 logger.warning(

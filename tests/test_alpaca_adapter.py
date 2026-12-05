@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +18,7 @@ from uuid import uuid4
 
 import pytest
 
+import live_runner.daemon as daemon
 from live_runner import alpaca_adapter as alpaca_module
 from live_runner.alpaca_adapter import (
     _ALPACA_HELD_LEG_LOOKUP_LIMIT,
@@ -28,6 +29,8 @@ from live_runner.alpaca_adapter import (
     _order_legs,
 )
 from live_runner.base_adapter import ProtectiveStop, is_order_not_submitted
+from live_runner.runtime import current_runtime
+from live_runner.shutdown import ShutdownCoordinator
 from shared.models import LiveSignal
 from shared.money import MoneyParseError
 
@@ -85,6 +88,20 @@ def _type_text(order_data: object) -> str:
     return str(getattr(raw, "value", raw) or "").strip().lower()
 
 
+def _legless(order: _FakeOrder) -> _FakeOrder:
+    """``order`` as a non-nested listing returns it: no legs attached."""
+    if not getattr(order, "legs", None):
+        return order
+    if isinstance(order, _FakeOrder):
+        return replace(order, legs=[])
+    try:
+        clone = SimpleNamespace(**vars(order))
+    except TypeError:
+        return order
+    clone.legs = []
+    return clone
+
+
 class _FakeTradingClient:
     """A broker double that enforces Alpaca's quantity-reservation rule.
 
@@ -103,10 +120,17 @@ class _FakeTradingClient:
         close_error: Exception | None = None,
         submit_error: Exception | None = None,
         cancel_settles: bool = True,
+        faithful_leg_nesting: bool = False,
     ) -> None:
         # Alpaca keeps an accepted cancel in the book as ``pending_cancel`` until
         # it settles; ``cancel_settles=False`` reproduces that window.
         self.cancel_settles = cancel_settles
+        # ``faithful_leg_nesting=True`` reproduces the real broker's nesting
+        # rules: legs come back only on a ``nested=True`` request (or the
+        # ``status=all`` listing), never on a flat ``status=open`` listing or
+        # a flat ``get_order_by_id``. The default keeps the legacy shape the
+        # rest of the suite was written against.
+        self.faithful_leg_nesting = faithful_leg_nesting
         self.orders = list(orders or [])
         # Filled bracket parents: listed only by ``status=all``, with their legs
         # nested, and never by ``status=open`` (#245).
@@ -133,6 +157,7 @@ class _FakeTradingClient:
         self.order_filters.append(filter)
         status = str(getattr(getattr(filter, "status", None), "value", "") or "").lower()
         symbols = getattr(filter, "symbols", None)
+        nested = bool(getattr(filter, "nested", False))
         if status == "all":
             # ``status=all``: filled parents come back with their legs nested.
             result = list(self.orders) + list(self.parents)
@@ -143,6 +168,8 @@ class _FakeTradingClient:
                 for order in self.orders
                 if _status_text(order) not in _TERMINAL_ORDER_STATUSES
             ]
+            if self.faithful_leg_nesting and not nested:
+                result = [_legless(order) for order in result]
         if symbols:
             wanted = {str(symbol).strip().upper() for symbol in symbols}
             result = [
@@ -168,10 +195,17 @@ class _FakeTradingClient:
             ]
         return result[:limit]
 
-    def get_order_by_id(self, order_id: str):
+    def get_order_by_id(self, order_id: str, request: object = None):
+        # ``GetOrderByIdRequest(nested=True)`` is the only shape that returns
+        # a parent's legs; the flat fetch carries the order without them.
+        nested = not self.faithful_leg_nesting or bool(
+            getattr(request, "nested", False)
+        )
         for order in (*self.orders, *self.parents, *self.history.values()):
             if getattr(order, "id", None) == order_id:
-                return order
+                if nested or not _order_legs(order):
+                    return order
+                return _legless(order)
         for order in (*self.orders, *self.parents, *self.history.values()):
             for leg in _order_legs(order):
                 if getattr(leg, "id", None) == order_id:
@@ -183,7 +217,10 @@ class _FakeTradingClient:
 
     def _mark_cancelled(self, order: _FakeOrder) -> None:
         if self.cancel_settles:
+            order.status = "canceled"
             self.orders = [item for item in self.orders if item is not order]
+            # A terminal order stays readable by id, as on the real broker.
+            self.history[order.id] = order
             return
         order.status = "pending_cancel"
 
@@ -228,6 +265,11 @@ class _FakeTradingClient:
         for order in self.orders:
             if order.id == order_id:
                 self._mark_cancelled(order)
+                # Alpaca cascades a parent cancel onto its legs; the double
+                # settles them the same way so a re-protection that waits
+                # for terminal legs sees the real broker's shape.
+                for leg in _order_legs(order):
+                    self._settle_or_pending(leg)
                 return
         if self._cancel_nested(order_id):
             return
@@ -5575,6 +5617,662 @@ def test_cancel_orders_matched_order_without_id_is_unidentified() -> None:
     assert outcome.unidentified == ("order:'sig-x'",)
 
 
+def _pending_bracket_parent(
+    *,
+    filled: float,
+    qty: float = 135.0,
+    client_order_id: str | None = None,
+    side: str = "buy",
+    stop_price: float = 144.89,
+    stop_order_type: str = "stop",
+    stop_limit_price: float | None = None,
+    take_profit_price: float = 160.0,
+) -> _FakeOrder:
+    """A working pending LIMIT entry bracket as the open listing returns it."""
+    leg_side = "sell" if side == "buy" else "buy"
+    stop = _FakeOrder(
+        f"sl-{uuid4().hex[:8]}",
+        "",
+        leg_side,
+        order_type=stop_order_type,
+        order_class="bracket",
+        qty=qty,
+        stop_price=stop_price,
+        limit_price=stop_limit_price,
+        status="held",
+    )
+    take_profit = _FakeOrder(
+        f"tp-{uuid4().hex[:8]}",
+        "",
+        leg_side,
+        order_type="limit",
+        order_class="bracket",
+        qty=qty,
+        limit_price=take_profit_price,
+        status="held",
+    )
+    return _FakeOrder(
+        f"pend-{uuid4().hex[:8]}",
+        "NVDA",
+        side,
+        order_type="limit",
+        order_class="bracket",
+        qty=qty,
+        limit_price=150.0,
+        status="new",
+        legs=[take_profit, stop],
+        filled_qty=filled,
+        client_order_id=client_order_id or str(uuid4()),
+    )
+
+
+def test_cancel_orders_reprotects_partial_fill_as_oco() -> None:
+    """A partially filled pending bracket parent cancelled by name leaves its
+    filled shares naked: Alpaca cascades the parent cancel onto the legs, so
+    the adapter re-places the same SL/TP as one ``oco`` for exactly the filled
+    quantity, attributed to the entry signal like the legs were (#562)."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _FakeTradingClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+
+    outcome = asyncio.run(_adapter(client).cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert outcome.completed == 1
+    assert len(client.submitted) == 1
+    request = client.submitted[0]
+    assert _class_text(request) == "oco"
+    assert _type_text(request) == "limit"
+    assert request.qty == pytest.approx(40.0)
+    assert _side_text(request) == "sell"
+    assert str(request.symbol) == "NVDA"
+    assert request.take_profit.limit_price == pytest.approx(160.0)
+    assert request.stop_loss.stop_price == pytest.approx(144.89)
+    assert request.client_order_id == f"{entry_id}-reprotect"
+
+
+def test_cancel_orders_partial_fill_reprotect_failure_alerts(
+    monkeypatch, caplog
+) -> None:
+    """A failed re-protection is loud, never silent: the position is left for
+    the flatten/kill-switch path and the cancel itself still completes."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _FakeTradingClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        submit_error=RuntimeError("broker refused the oco"),
+        faithful_leg_nesting=True,
+    )
+
+    with caplog.at_level("CRITICAL"):
+        outcome = asyncio.run(
+            _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+        )
+
+    assert outcome.completed == 1
+    assert any(
+        record.levelname == "CRITICAL" and "UNPROTECTED" in record.message
+        for record in caplog.records
+    )
+
+
+def test_cancel_orders_unfilled_pending_cancel_places_nothing() -> None:
+    """A pending entry that never filled protects no shares: its cancel must
+    not place an order."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=0.0, client_order_id=entry_id)
+    client = _FakeTradingClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+
+    outcome = asyncio.run(_adapter(client).cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert outcome.completed == 1
+    assert client.submitted == []
+
+
+def test_cancel_orders_partial_fill_without_position_places_nothing() -> None:
+    """filled_qty > 0 but the broker reports no position (the fill was already
+    closed out): there is nothing to protect, so nothing is placed."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _FakeTradingClient(
+        orders=[parent], positions=[], faithful_leg_nesting=True
+    )
+
+    outcome = asyncio.run(_adapter(client).cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert outcome.completed == 1
+    assert client.submitted == []
+
+
+# ─── #562 review round 4: cancel-settle sizing and mutation pins ──────────
+
+
+class _FillsDuringCancelClient(_FakeTradingClient):
+    """The remainder partly fills while the cancel request is in flight.
+
+    Alpaca's cancel is asynchronous (``pending_cancel``) and the re-protection
+    plan is read from the ``status=open`` listing BEFORE the cancel, so fills
+    can land in between; the OCO must be sized from the parent's FINAL
+    ``filled_qty`` once the cancel settles (#562 review).
+    """
+
+    def __init__(self, *, extra_fill: float, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.extra_fill = extra_fill
+
+    def cancel_order_by_id(self, order_id: str) -> None:
+        for order in self.orders:
+            if order.id == order_id:
+                order.filled_qty = float(order.filled_qty) + self.extra_fill
+                for position in self.positions:
+                    if position.symbol == order.symbol:
+                        position.qty = float(position.qty) + self.extra_fill
+        super().cancel_order_by_id(order_id)
+
+
+def test_reprotect_covers_fills_that_land_during_the_cancel(caplog) -> None:
+    """A partial fill that GROWS while the cancel is in flight must not leave
+    the extra shares unprotected: the listing snapshot said 40, the settled
+    parent says 100, and the OCO covers all 100."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _FillsDuringCancelClient(
+        extra_fill=60.0,
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+
+    with caplog.at_level("WARNING"):
+        outcome = asyncio.run(
+            _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+        )
+
+    assert outcome.completed == 1
+    assert len(client.submitted) == 1
+    assert client.submitted[0].qty == pytest.approx(100.0)
+
+
+def test_refused_cancel_places_no_reprotection() -> None:
+    """A cancel the broker refuses never reached a settled state, so no
+    re-protection is sized from it; the bracket legs stay live instead."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+
+    class _RefusingClient(_FakeTradingClient):
+        def cancel_order_by_id(self, order_id: str) -> None:
+            raise RuntimeError("422 order is already filled")
+
+    client = _RefusingClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+    outcome = asyncio.run(
+        _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+    )
+    assert outcome.completed == 0
+    assert client.submitted == []
+
+
+def test_reprotect_unreadable_final_fill_alerts_and_places_nothing(
+    monkeypatch, caplog
+) -> None:
+    """The cancel settled but the parent's FINAL ``filled_qty`` cannot be
+    read: sizing would be a guess, so nothing is placed and the gap is a
+    CRITICAL alert (#562 review)."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+
+    class _UnreadableFillClient(_FakeTradingClient):
+        def get_order_by_id(self, order_id: str, request: object = None):
+            if order_id == parent.id and not getattr(request, "nested", False):
+                return SimpleNamespace(
+                    id=parent.id,
+                    symbol="NVDA",
+                    side="buy",
+                    status="canceled",
+                    filled_qty="not-a-number",
+                )
+            return super().get_order_by_id(order_id, request)
+
+    client = _UnreadableFillClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+
+    with caplog.at_level("CRITICAL"):
+        outcome = asyncio.run(
+            _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+        )
+
+    assert outcome.completed == 1
+    assert client.submitted == []
+    assert any(
+        record.levelname == "CRITICAL" and "filled_qty" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_reprotect_cancel_that_never_settles_alerts_and_places_nothing(
+    monkeypatch, caplog
+) -> None:
+    """A cancel still ``pending_cancel`` after the settle budget proves
+    nothing about the final fill: CRITICAL, no guessed size."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _FakeTradingClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        cancel_settles=False,
+        faithful_leg_nesting=True,
+    )
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+
+    with caplog.at_level("CRITICAL"):
+        outcome = asyncio.run(
+            _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+        )
+
+    assert outcome.completed == 1
+    assert client.submitted == []
+    assert any(
+        record.levelname == "CRITICAL" and "unprotected" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_reprotect_waits_for_bracket_legs_to_read_terminal(
+    monkeypatch, caplog
+) -> None:
+    """The parent reading ``canceled`` is not enough: its bracket legs cancel
+    asynchronously too, and a leg still able to work could still fill. The
+    re-protection OCO is placed only once every leg reads terminal; legs
+    that never settle inside the budget are a CRITICAL alert and nothing is
+    placed (#562 review)."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+
+    class _ParentOnlyCancelClient(_FakeTradingClient):
+        """The parent settles ``canceled`` but its legs never do."""
+
+        def cancel_order_by_id(self, order_id: str) -> None:
+            for order in self.orders:
+                if order.id == order_id:
+                    order.status = "canceled"
+                    self.orders.remove(order)
+                    self.history[order.id] = order
+                    return
+            super().cancel_order_by_id(order_id)
+
+    client = _ParentOnlyCancelClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+
+    with caplog.at_level("CRITICAL"):
+        outcome = asyncio.run(
+            _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+        )
+
+    assert outcome.completed == 1
+    assert client.submitted == []
+    assert any(
+        record.levelname == "CRITICAL" and "bracket legs" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_reprotect_flat_only_leg_reads_place_no_oco(monkeypatch, caplog) -> None:
+    """#562 pin: when the settled parent's nested re-reads come back FLAT -
+    no legs at all, e.g. a client or broker that cannot serve the nested
+    shape - the leg check cannot prove the bracket legs are dead, so it
+    fails closed exactly like legs that never read terminal: CRITICAL and
+    NO OCO is placed on top of protection that may still be live."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+
+    class _FlatOnlyLegsClient(_FakeTradingClient):
+        """``get_order_by_id`` never nests: every re-read is leg-less."""
+
+        def get_order_by_id(self, order_id: str, request: object = None):
+            return _legless(super().get_order_by_id(order_id, request))
+
+    client = _FlatOnlyLegsClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+
+    with caplog.at_level("CRITICAL"):
+        outcome = asyncio.run(
+            _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+        )
+
+    assert outcome.completed == 1
+    assert client.submitted == []
+    assert any(
+        record.levelname == "CRITICAL"
+        and "never read terminal" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_reprotect_oco_rejected_on_submit_is_critical(caplog) -> None:
+    """``submit_order`` answering a terminal ``rejected`` is a failed
+    placement, not protection: the filled shares are UNPROTECTED and the
+    alert is CRITICAL - for every caller of ``_place_exit_protection``,
+    not only this path (#562 review)."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+
+    class _RejectingSubmitClient(_FakeTradingClient):
+        def submit_order(self, order_data):
+            self.submitted.append(order_data)
+            return SimpleNamespace(
+                id=str(uuid4()), symbol=str(order_data.symbol), status="rejected"
+            )
+
+    client = _RejectingSubmitClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+
+    with caplog.at_level("CRITICAL"):
+        outcome = asyncio.run(
+            _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+        )
+
+    assert outcome.completed == 1
+    assert any(
+        record.levelname == "CRITICAL" and "UNPROTECTED" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize(
+    ("parent_side", "position_qty"),
+    [("buy", -40.0), ("sell", 40.0)],
+    ids=["short_position", "long_position_sell_parent"],
+)
+def test_reprotect_skips_when_position_side_mismatches(
+    parent_side: str, position_qty: float
+) -> None:
+    """The OCO is sized for the reducing side of the position the broker
+    reports NOW: a flipped (short) or opposite-side position gets nothing -
+    an OCO on the wrong side would open exposure, not protect it (#562)."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(
+        filled=40.0, client_order_id=entry_id, side=parent_side
+    )
+    client = _FakeTradingClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", position_qty)],
+        faithful_leg_nesting=True,
+    )
+
+    outcome = asyncio.run(
+        _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+    )
+
+    assert outcome.completed == 1
+    assert client.submitted == []
+
+
+def test_reprotect_ignores_filled_non_entry_orders() -> None:
+    """Only entry parents (``bracket``/``oto``/``mleg``) re-protect: a
+    partially filled plain order's cancel must not sprout an OCO (#562)."""
+    entry_id = str(uuid4())
+    stop = _FakeOrder(
+        f"sl-{uuid4().hex[:8]}",
+        "",
+        "sell",
+        order_type="stop",
+        order_class="simple",
+        qty=135.0,
+        stop_price=144.89,
+        status="held",
+    )
+    take_profit = _FakeOrder(
+        f"tp-{uuid4().hex[:8]}",
+        "",
+        "sell",
+        order_type="limit",
+        order_class="simple",
+        qty=135.0,
+        limit_price=160.0,
+        status="held",
+    )
+    parent = _FakeOrder(
+        f"pend-{uuid4().hex[:8]}",
+        "NVDA",
+        "buy",
+        order_type="limit",
+        order_class="simple",
+        qty=135.0,
+        limit_price=150.0,
+        status="new",
+        legs=[take_profit, stop],
+        filled_qty=40.0,
+        client_order_id=entry_id,
+    )
+    client = _FakeTradingClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+
+    outcome = asyncio.run(
+        _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+    )
+
+    assert outcome.completed == 1
+    assert client.submitted == []
+
+
+def test_reprotect_sub_share_fill_alerts_and_places_nothing(caplog) -> None:
+    """A fill below one whole share cannot size an OCO/GTC leg: CRITICAL,
+    nothing placed - the position may be unprotected and that is said."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=0.5, client_order_id=entry_id)
+    client = _FakeTradingClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 0.5)],
+        faithful_leg_nesting=True,
+    )
+
+    with caplog.at_level("CRITICAL"):
+        outcome = asyncio.run(
+            _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+        )
+
+    assert outcome.completed == 1
+    assert client.submitted == []
+    assert any(
+        record.levelname == "CRITICAL"
+        and "the cancel's re-protection cannot be sized" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_reprotect_ocho_is_capped_at_the_live_position() -> None:
+    """The settled fill can exceed the position the broker reports now
+    (shares closed while the cancel settled): the OCO is capped at the
+    actual position quantity, never sized past it (#562 review)."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+
+    class _FillOutrunsPositionClient(_FakeTradingClient):
+        def cancel_order_by_id(self, order_id: str) -> None:
+            for order in self.orders:
+                if order.id == order_id:
+                    order.filled_qty = 100.0
+            super().cancel_order_by_id(order_id)
+
+    client = _FillOutrunsPositionClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+
+    outcome = asyncio.run(
+        _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+    )
+
+    assert outcome.completed == 1
+    assert len(client.submitted) == 1
+    assert client.submitted[0].qty == pytest.approx(40.0)
+
+
+def test_reprotect_carries_a_stop_limit_leg() -> None:
+    """A stop-LIMIT bracket leg re-protects as a stop-limit, not a plain
+    stop: dropping the limit price would widen the trigger into a market
+    order the original protection never was (#562 review)."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(
+        filled=40.0,
+        client_order_id=entry_id,
+        stop_order_type="stop_limit",
+        stop_limit_price=145.5,
+    )
+    client = _FakeTradingClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+
+    outcome = asyncio.run(
+        _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+    )
+
+    assert outcome.completed == 1
+    assert len(client.submitted) == 1
+    request = client.submitted[0]
+    assert request.stop_loss.stop_price == pytest.approx(144.89)
+    assert request.stop_loss.limit_price == pytest.approx(145.5)
+
+
+def test_reprotect_position_read_failure_is_critical_alert(caplog) -> None:
+    """The broker position cannot be re-read after the cancel: the filled
+    shares may be unprotected, so the alert is CRITICAL and nothing is
+    placed on a guessed size (#562 review)."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+
+    class _PositionsDownClient(_FakeTradingClient):
+        def get_all_positions(self):
+            raise RuntimeError("positions endpoint down")
+
+    client = _PositionsDownClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+
+    with caplog.at_level("CRITICAL"):
+        outcome = asyncio.run(
+            _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+        )
+
+    assert outcome.completed == 1
+    assert client.submitted == []
+    assert any(
+        record.levelname == "CRITICAL"
+        and record.getMessage().startswith("ALERT:")
+        and "could not re-read the position" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_expired_parent_with_unreadable_filled_qty_still_heals(
+    monkeypatch,
+) -> None:
+    """``_terminal_parent_has_fills`` fails CLOSED on an unreadable
+    ``filled_qty``: a parent that cannot prove it filled nothing still
+    counts as filled, so the expired leg heals rather than staying lost
+    silently (#562 review)."""
+    entry_id = str(uuid4())
+    leg = _FakeOrder(
+        f"sl-{uuid4().hex[:8]}",
+        "",
+        "sell",
+        order_type="stop",
+        order_class="bracket",
+        qty=40.0,
+        stop_price=144.89,
+        status="expired",
+    )
+    parent = _FakeOrder(
+        f"parent-{uuid4().hex[:8]}",
+        "NVDA",
+        "buy",
+        order_type="limit",
+        order_class="bracket",
+        qty=40.0,
+        limit_price=150.0,
+        status="expired",
+        legs=[leg],
+        filled_qty="unreadable",
+        client_order_id=entry_id,
+    )
+    client = _naked_position_client(parents=[parent], qty=40.0)
+    _audits, adapter = _patch_heal_ledger(
+        monkeypatch, ledger_qty=40.0, entry_signal_id=entry_id
+    )
+    adapter._trading_client = client
+
+    _run_heal(adapter)
+
+    assert len(client.submitted) == 1
+    assert client.submitted[0].qty == pytest.approx(40.0)
+
+
+def test_expired_partially_filled_pending_parent_heals_filled_qty(
+    monkeypatch, caplog
+):
+    """An EXPIRED partially filled pending parent reaches the heal: its
+    expired stop leg is ``lost`` and the replacement stop is sized at the
+    filled quantity the ledger proves (#562 review)."""
+    entry_id = str(uuid4())
+    leg = _FakeOrder(
+        f"sl-{uuid4().hex[:8]}", "", "sell", order_type="stop",
+        order_class="bracket", qty=135.0, stop_price=144.89, status="expired",
+    )
+    parent = _FakeOrder(
+        f"parent-{uuid4().hex[:8]}", "NVDA", "buy", order_type="limit",
+        order_class="bracket", qty=135.0, limit_price=150.0, status="expired",
+        legs=[leg], filled_qty=40.0, client_order_id=entry_id,
+    )
+    client = _naked_position_client(parents=[parent], qty=40.0)
+    _audits, adapter = _patch_heal_ledger(
+        monkeypatch, ledger_qty=40.0, entry_signal_id=entry_id
+    )
+    adapter._trading_client = client
+
+    with caplog.at_level("ERROR"):
+        _run_heal(adapter)
+
+    assert len(client.submitted) == 1
+    request = client.submitted[0]
+    assert request.qty == pytest.approx(40.0)
+    assert request.stop_price == pytest.approx(144.89)
+    assert _side_text(request) == "sell"
+
+
 # ─── #350 review round 4: recovery task, coverage union, flatten fills ────
 
 
@@ -7294,6 +7992,41 @@ def test_restored_stop_is_gtc() -> None:
     assert _tif_text(restored[0]) == "gtc"
 
 
+# ── #527 review: pending-entry trigger rounding ──────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("order_type", "action", "level", "expected"),
+    [
+        # Buy limit rounds DOWN: never pays more than the strategy asked.
+        ("limit", "buy", 100.005, 100.00),
+        ("limit", "buy", 100.999, 100.99),
+        # Sell limit rounds UP.
+        ("limit", "sell", 100.001, 100.01),
+        # Buy stop rounds UP: never triggers earlier than asked.
+        ("stop", "buy", 100.001, 100.01),
+        # Sell stop rounds DOWN.
+        ("stop", "sell", 100.009, 100.00),
+        # Sub-dollar grid is $0.0001 (the same tick the bracket legs use).
+        ("limit", "buy", 0.123456, 0.1234),
+        ("stop", "buy", 0.123456, 0.1235),
+        # Already on the tick: unchanged.
+        ("limit", "buy", 100.50, 100.50),
+    ],
+)
+def test_round_pending_entry_level_is_non_aggressive(
+    order_type: str, action: str, level: float, expected: float
+) -> None:
+    adapter = AlpacaLiveAdapter(api_key="key", secret_key="secret", paper=True)
+
+    rounded = adapter.round_pending_entry_level(
+        symbol="AAPL", order_type=order_type, action=action, level=level
+    )
+
+    assert rounded == pytest.approx(expected)
+
+
+
 def _expired_entry_parent(
     *,
     symbol: str = "NVDA",
@@ -7512,6 +8245,76 @@ def test_expired_entry_stop_leg_is_replaced_with_gtc_stop(monkeypatch, caplog) -
     # A second pass finds the working GTC stop - our own - and places nothing.
     _run_heal(adapter)
     assert len(client.submitted) == 1
+
+
+def _partial_pending_parent_with_canceled_leg(
+    *, parent_status: str, filled: float
+) -> tuple[_FakeOrder, _FakeOrder]:
+    """A pending LIMIT bracket parent whose remainder was cancelled.
+
+    Alpaca's documented bracket rule ("if any one of the orders is canceled,
+    any remaining open order in the group is canceled") takes the stop leg
+    with the parent, so the ``filled`` shares are left without a stop. The
+    market-entry analogue is a ``filled`` parent whose leg was canceled.
+    """
+    leg = _FakeOrder(
+        f"sl-{uuid4().hex[:8]}",
+        "",
+        "sell",
+        order_type="stop",
+        order_class="bracket",
+        qty=135.0,
+        stop_price=144.89,
+        status="canceled",
+    )
+    parent = _FakeOrder(
+        f"parent-{uuid4().hex[:8]}",
+        "NVDA",
+        "buy",
+        order_type="limit" if parent_status == "canceled" else "market",
+        order_class="bracket",
+        qty=135.0,
+        limit_price=150.0 if parent_status == "canceled" else None,
+        status=parent_status,
+        legs=[leg],
+        filled_qty=filled,
+        client_order_id=str(uuid4()),
+    )
+    return parent, leg
+
+
+@pytest.mark.parametrize(
+    ("parent_status", "filled"),
+    [
+        ("filled", 135.0),  # market entry analogue: alerted today
+        ("canceled", 40.0),  # pending LIMIT partially filled, remainder canceled
+    ],
+    ids=["market_filled_parent", "pending_partial_then_canceled_parent"],
+)
+def test_partially_filled_pending_parent_canceled_leg_alerts(
+    monkeypatch, caplog, parent_status, filled
+) -> None:
+    """A canceled stop leg on a position the ledger proves is open is never
+    silent - whether the parent filled fully (market entry) or only in part
+    before its remainder was cancelled (pending LIMIT entry, #562)."""
+    parent, leg = _partial_pending_parent_with_canceled_leg(
+        parent_status=parent_status, filled=filled
+    )
+    client = _naked_position_client(parents=[parent], qty=filled)
+    _audits, adapter = _patch_heal_ledger(monkeypatch, ledger_qty=filled)
+    adapter._trading_client = client
+
+    with caplog.at_level("ERROR"):
+        _run_heal(adapter)
+
+    assert any(
+        leg.id in str(record.__dict__.get("data", {}))
+        for record in caplog.records
+        if record.levelname in {"ERROR", "CRITICAL"}
+    ), (
+        "a filled position whose bracket stop leg was canceled is "
+        f"silently ignored (parent status={parent_status})"
+    )
 
 
 def test_expired_stop_heal_ignores_non_expired_and_canceled_legs(monkeypatch) -> None:
@@ -10653,6 +11456,8 @@ def test_heal_close_overlong_entry_id_cancels_and_submits_nothing(
     )
     assert row["detail"].get("leg_order_ids")
     assert row["detail"].get("entry_signal_id") == overlong_entry
+
+
 # ─── #362: position reads are reconciled against the working book ──────────
 
 
@@ -11208,3 +12013,157 @@ def test_clear_check_rejects_a_side_flip_and_an_unknown_side() -> None:
     assert asyncio.run(
         adapter._exit_marker_clear_is_safe(flipped, hold_plan)
     ) is False
+
+
+# #562 re-check k: the cancel loses the race to a FULL fill; the parent settles
+# ``filled`` and its bracket legs stay live, so nothing more may be placed.
+class _FullyFillsDuringCancelClient(_FakeTradingClient):
+    def cancel_order_by_id(self, order_id: str) -> None:
+        self.cancelled.append(order_id)
+        for order in self.orders:
+            if order.id == order_id:
+                # The cancel was accepted, then the remainder filled first.
+                order.filled_qty = float(order.qty)
+                order.status = "filled"
+                for leg in order.legs:
+                    leg.status = "new" if leg.order_type == "limit" else "held"
+                for position in self.positions:
+                    if position.symbol == order.symbol:
+                        position.qty = float(order.qty)
+                return
+        raise RuntimeError(f"order {order_id} not found")
+
+
+def test_cancel_that_loses_to_a_full_fill_places_no_second_protection(
+    caplog: Any,
+) -> None:
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _FullyFillsDuringCancelClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(_adapter(client).cancel_orders({entry_id}, symbol="NVDA"))
+
+    # The bracket legs (135 shares) are live and cover the whole position.
+    assert client.submitted == [], (
+        f"placed a second reducing OCO for {client.submitted[0].qty} shares "
+        "on top of the live bracket legs"
+    )
+    # The legs protect the position, so a CRITICAL "may be unprotected" page
+    # would push the operator into flattening a protected trade.
+    assert not [r for r in caplog.records if r.levelname == "CRITICAL"]
+
+
+class _ReplacedDuringCancelClient(_FakeTradingClient):
+    """After our cancel the parent settles neither canceled, expired nor
+    filled (here ``replaced``), with a partial fill."""
+
+    def cancel_order_by_id(self, order_id: str) -> None:
+        self.cancelled.append(order_id)
+        for order in self.orders:
+            if order.id == order_id:
+                order.status = "replaced"
+                return
+        raise RuntimeError(f"order {order_id} not found")
+
+
+def test_settled_parent_with_an_unexpected_status_alerts_and_places_nothing(
+    caplog: Any,
+) -> None:
+    """#562 re-check k: any terminal status other than canceled, expired or
+    filled leaves the legs' state unknown: no guessed re-protection, and a
+    CRITICAL alert."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _ReplacedDuringCancelClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(_adapter(client).cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert client.submitted == []
+    assert any(
+        record.levelname == "CRITICAL" and "settled replaced" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+class _ExpiresDuringCancelClient(_FakeTradingClient):
+    """After our cancel the parent settles ``expired``, which cascades the
+    bracket legs like ``canceled``."""
+
+    def cancel_order_by_id(self, order_id: str) -> None:
+        self.cancelled.append(order_id)
+        for order in self.orders:
+            if order.id == order_id:
+                order.status = "expired"
+                for leg in order.legs:
+                    leg.status = "canceled"
+                return
+        raise RuntimeError(f"order {order_id} not found")
+
+
+def test_cancel_that_settles_expired_still_reprotects_the_fill() -> None:
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _ExpiresDuringCancelClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+
+    asyncio.run(_adapter(client).cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert [float(o.qty) for o in client.submitted] == [40.0]
+
+
+
+class _SigtermDuringCancelClient(_FakeTradingClient):
+    """SIGTERM lands while the parent cancel is at the broker."""
+
+    coordinator: ShutdownCoordinator
+
+    def cancel_order_by_id(self, order_id: str) -> None:
+        self.coordinator.request("SIGTERM")
+        super().cancel_order_by_id(order_id)
+
+
+def test_shutdown_requested_mid_cancel_still_reprotects_the_fill(
+    caplog: Any,
+) -> None:
+    """#562 re-check m: the kill-switch, STOPPED and supersede sweeps call
+    ``cancel_orders`` inside an admitted ``_broker_mutation`` the drain waits
+    for. Once the cancel has cascaded the bracket legs away, a shutdown
+    requested meanwhile must not leave the filled shares without the OCO
+    that replaces them (a protective submit is never refused)."""
+    coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
+    current_runtime().active_shutdown = coordinator
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _SigtermDuringCancelClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+    client.coordinator = coordinator
+    adapter = _adapter(client)
+
+    async def _sweep() -> None:
+        coordinator.bind(asyncio.get_running_loop())
+        async with daemon._broker_mutation() as admitted:
+            assert admitted
+            await adapter.cancel_orders({entry_id}, symbol="NVDA")
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(_sweep())
+
+    assert client.cancelled, "the parent cancel went out"
+    assert [float(o.qty) for o in client.submitted] == [40.0]
+    assert not [r for r in caplog.records if r.levelname == "CRITICAL"]

@@ -1,0 +1,201 @@
+"""Unit tests for the live pending-entry contract parser (#527/#562).
+
+``live_runner.pending_entries.pending_entry_spec`` is the second line of
+defense behind the runner's own pre-checks: a malformed persisted or
+hand-written spec must raise ``ValueError`` naming the key, never parse
+into a resting order with an impossible contract.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from live_runner.pending_entries import (
+    PENDING_ENTRY_BAR_OPEN_KEY,
+    PENDING_ENTRY_EXPIRY_BARS_KEY,
+    PENDING_ENTRY_EXPIRY_TIME_KEY,
+    PENDING_ENTRY_LEVEL_KEY,
+    PENDING_ENTRY_ORDER_TYPE_KEY,
+    PENDING_ENTRY_ORDER_TYPES,
+    pending_entry_spec,
+)
+
+_BAR_OPEN = "2026-01-05T15:00:00+00:00"
+
+
+def _meta(**overrides: object) -> dict[str, object]:
+    meta: dict[str, object] = {
+        PENDING_ENTRY_ORDER_TYPE_KEY: "stop",
+        PENDING_ENTRY_LEVEL_KEY: 105.0,
+    }
+    meta.update(overrides)
+    return meta
+
+
+def test_market_signal_has_no_pending_spec() -> None:
+    assert pending_entry_spec({}) is None
+    assert pending_entry_spec(None) is None
+
+
+def test_valid_spec_parses() -> None:
+    spec = pending_entry_spec(
+        _meta(
+            **{
+                PENDING_ENTRY_EXPIRY_BARS_KEY: 2,
+                PENDING_ENTRY_BAR_OPEN_KEY: _BAR_OPEN,
+                PENDING_ENTRY_EXPIRY_TIME_KEY: "2026-01-05T16:00:00+00:00",
+            }
+        )
+    )
+    assert spec is not None
+    assert spec.order_type == "stop"
+    assert spec.level == pytest.approx(105.0)
+    assert spec.expiry_bars == 2
+    assert spec.bar_open == datetime(2026, 1, 5, 15, 0, tzinfo=timezone.utc)
+    assert spec.expiry_time == datetime(2026, 1, 5, 16, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("level", [0.0, -1.0, "0", float("nan"), float("inf"), True])
+def test_zero_negative_and_non_finite_levels_are_rejected(level: object) -> None:
+    """A resting trigger at or below zero (or non-finite) is not a price:
+    sizing would divide by it or the broker would reject it after the
+    fact — the parser refuses first."""
+    with pytest.raises(ValueError, match=PENDING_ENTRY_LEVEL_KEY):
+        pending_entry_spec(_meta(**{PENDING_ENTRY_LEVEL_KEY: level}))
+
+
+def test_missing_level_is_rejected() -> None:
+    meta = _meta()
+    meta.pop(PENDING_ENTRY_LEVEL_KEY)
+    with pytest.raises(ValueError, match=PENDING_ENTRY_LEVEL_KEY):
+        pending_entry_spec(meta)
+
+
+@pytest.mark.parametrize("bars", [0, 0.0, -1, 1.5, "two", True])
+def test_expiry_bars_must_be_a_whole_number_at_least_one(bars: object) -> None:
+    """``expiry_bars=0`` would expire the order on its own signal bar —
+    the contract is >= 1, and the parser refuses rather than leaving it to
+    the runner's position check."""
+    with pytest.raises(ValueError, match=PENDING_ENTRY_EXPIRY_BARS_KEY):
+        pending_entry_spec(
+            _meta(
+                **{
+                    PENDING_ENTRY_EXPIRY_BARS_KEY: bars,
+                    PENDING_ENTRY_BAR_OPEN_KEY: _BAR_OPEN,
+                }
+            )
+        )
+
+
+def test_expiry_bars_requires_bar_open() -> None:
+    """Without ``pending_entry_bar_open`` the bar-count expiry cannot be
+    computed at all — the order would rest with no bar-count bound."""
+    with pytest.raises(ValueError, match=PENDING_ENTRY_BAR_OPEN_KEY):
+        pending_entry_spec(_meta(**{PENDING_ENTRY_EXPIRY_BARS_KEY: 2}))
+
+
+def test_expiry_time_alone_is_valid() -> None:
+    spec = pending_entry_spec(
+        _meta(**{PENDING_ENTRY_EXPIRY_TIME_KEY: "2026-01-05T16:00:00+00:00"})
+    )
+    assert spec is not None
+    assert spec.expiry_bars is None
+    assert spec.expiry_time == datetime(2026, 1, 5, 16, 0, tzinfo=timezone.utc)
+
+
+def test_expiry_bars_one_is_accepted() -> None:
+    """Mutation guard: ``expiry_bars < 1`` must stay strict — one bar is a
+    valid expiry, zero is not."""
+    spec = pending_entry_spec(
+        {
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_bars": 1,
+            "pending_entry_bar_open": "2026-01-05T14:00:00+00:00",
+        }
+    )
+    assert spec is not None
+    assert spec.expiry_bars == 1
+
+
+def test_unknown_order_type_rejected_at_parser() -> None:
+    """Mutation guard: the parser's order-type allowlist is the first line
+    of defense — the gate's capability check is the second."""
+    with pytest.raises(ValueError, match="pending_entry_order_type"):
+        pending_entry_spec(
+            {
+                "pending_entry_order_type": "stop_limit",
+                "pending_entry_level": 105.0,
+            }
+        )
+
+
+def test_naive_timestamp_is_pinned_to_utc() -> None:
+    """Mutation guard: a naive ISO timestamp must be read as UTC — expiry
+    arithmetic downstream compares against tz-aware instants."""
+    spec = pending_entry_spec(
+        {
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_time": "2026-01-05T15:00:00",
+        }
+    )
+    assert spec is not None
+    assert spec.expiry_time is not None
+    assert spec.expiry_time.tzinfo is not None
+    assert spec.expiry_time.utcoffset() == timedelta(0)
+
+
+def test_non_finite_timestamp_is_rejected_as_non_finite() -> None:
+    """A ``float('nan')``/``inf`` expiry value must fail with a finite-ness
+    error, not be misattributed to the ISO-8601 shape check — the refusal is
+    the same either way, but the message names the real defect."""
+    for key in (PENDING_ENTRY_EXPIRY_TIME_KEY, PENDING_ENTRY_BAR_OPEN_KEY):
+        with pytest.raises(ValueError, match="finite"):
+            pending_entry_spec(_meta(**{key: float("nan")}))
+        with pytest.raises(ValueError, match="finite"):
+            pending_entry_spec(_meta(**{key: float("inf")}))
+
+
+#: One past the largest integer a float carries exactly (``2**53``): a
+#: ``float()`` round-trip rounds it to ``2**53``, which would quietly
+#: shorten a bar-count expiry expressed as a huge whole number.
+BEYOND_FLOAT_EXACT_INTEGER = 9007199254740993
+
+
+def test_expiry_bars_large_integer_is_parsed_exactly() -> None:
+    """Code-review should-fix: ``float()`` silently truncates whole numbers
+    above 2**53 — the parser must keep the exact integer so a huge
+    bar-count expiry is not quietly shortened."""
+    spec = pending_entry_spec(
+        {
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_bars": BEYOND_FLOAT_EXACT_INTEGER,
+            "pending_entry_bar_open": "2026-01-05T14:00:00+00:00",
+        }
+    )
+    assert spec is not None
+    assert spec.expiry_bars == BEYOND_FLOAT_EXACT_INTEGER
+
+
+def test_every_adapter_pending_entry_type_is_in_the_gate_vocabulary() -> None:
+    """``adapter.pending_entry_order_types`` must spell types exactly the way
+    ``PENDING_ENTRY_ORDER_TYPES`` does: the gate checks the adapter's set
+    first, then ``pending_entry_spec`` parses the same string - a divergent
+    spelling (``"stop_limit"``) would pass the adapter check and die inside
+    the parser. The subset pin keeps the two literal sets from drifting
+    apart silently (#562 review)."""
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+    from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+    adapters = [
+        AlpacaLiveAdapter(api_key="key", secret_key="secret", paper=True),
+        CTraderLiveAdapter(
+            app_id="app", app_secret="secret", access_token="token", account_id="1"
+        ),
+    ]
+    for adapter in adapters:
+        assert adapter.pending_entry_order_types <= PENDING_ENTRY_ORDER_TYPES

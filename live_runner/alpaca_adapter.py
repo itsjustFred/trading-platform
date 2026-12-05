@@ -105,6 +105,7 @@ from live_runner.ledger.store import (
     set_live_signal_broker_order_id,
 )
 from live_runner.ledger.writer import LedgerReconciliationCause
+from live_runner.pending_entries import pending_entry_spec
 from live_runner.symbol_class import (
     UnclassifiableSymbolError,
     canonical_crypto_symbol,
@@ -542,6 +543,28 @@ def _single_level(levels: list[float | None]) -> float | None:
     """The one level shared by ``levels``, or ``None`` when absent or ambiguous."""
     distinct = _distinct_levels(levels)
     return distinct[0] if len(distinct) == 1 else None
+
+
+def _terminal_parent_has_fills(order: Any) -> bool:
+    """A canceled/expired entry parent that filled in part protects a real position."""
+    if _order_status(order) not in {"canceled", "expired"}:
+        return False
+    try:
+        filled = parse_optional(_order_attr(order, "filled_qty", None))
+    except MoneyParseError:
+        return True
+    return filled is not None and filled > 0
+
+
+def _nested_order_by_id_filter() -> Any:
+    """``GetOrderByIdRequest(nested=True)`` when alpaca-py has it, else ``None``."""
+    try:
+        from alpaca.trading.requests import GetOrderByIdRequest
+    except ImportError:
+        # ``ImportError``, not ``ModuleNotFoundError``: a missing NAME inside
+        # an importable module raises the former, and the fallback must fire.
+        return None
+    return GetOrderByIdRequest(nested=True)
 
 
 def _exit_protection_kind(candidate: Mapping[str, Any]) -> str | None:
@@ -3234,6 +3257,63 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         entry_time_in_force = (
             time_in_force.DAY if exit_only else time_in_force.GTC
         )
+        # #527: a pending entry rests at its level instead of filling now.
+        # Alpaca's bracket/OTO classes accept only market or limit parents,
+        # so a "stop" pending is refused loudly rather than submitted
+        # unprotected; a "limit" parent keeps the same BRACKET/OTO legs. The
+        # us-equity check repeats _normalize_bracket_entry's #241 boundary so
+        # a direct builder call cannot slip a crypto parent through.
+        pending = pending_entry_spec(signal.metadata)
+        if pending is not None:
+            if exit_only:
+                raise ValueError(
+                    "Alpaca pending-entry metadata on an exit-only order "
+                    f"(signal_id={signal.id}, symbol={signal.symbol}); "
+                    "refusing to submit."
+                )
+            if pending.order_type != "limit":
+                raise ValueError(
+                    f"Alpaca cannot carry protective SL/TP on a "
+                    f"{pending.order_type} pending entry "
+                    f"(signal_id={signal.id}, symbol={signal.symbol}); "
+                    "only 'limit' parents are accepted by the bracket/OTO "
+                    "order classes. Refusing to submit."
+                )
+            if classify_alpaca_symbol(signal.symbol) != "us_equity":
+                raise ValueError(
+                    f"Alpaca pending entries require a US-equity symbol "
+                    f"({signal.symbol}); refusing to submit "
+                    f"(signal_id={signal.id})."
+                )
+            # #562 pre-mortem: a bracket/OTO parent rides GTC and carries no
+            # broker-side wall-clock expiry (unlike cTrader's GOOD_TILL_DATE,
+            # which the request builder refuses already-expired), so an
+            # absolute expiry the runner's clock already passed would rest
+            # here until the next pass's sweep and could fill on a level
+            # nobody re-validated. Refuse at the wire, same as cTrader.
+            if pending.expiry_time is not None and pending.expiry_time <= (
+                datetime.now(timezone.utc)
+            ):
+                raise ValueError(
+                    f"Alpaca pending entry for {signal.symbol} expired at "
+                    f"{pending.expiry_time.isoformat()} - at or before the "
+                    "order was built; refusing instead of resting an "
+                    "already-expired order."
+                )
+            from alpaca.trading.requests import LimitOrderRequest
+
+            return LimitOrderRequest(
+                time_in_force=entry_time_in_force,
+                extended_hours=False,
+                order_class=order_class,
+                take_profit=take_profit_leg,
+                stop_loss=StopLossRequest(stop_price=stop_loss_price),
+                symbol=signal.symbol,
+                qty=qty,
+                side=side,
+                limit_price=pending.level,
+                client_order_id=client_order_id,
+            )
         return market_request_cls(
             time_in_force=entry_time_in_force,
             extended_hours=False,
@@ -3912,6 +3992,44 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                             "symbol": plan["symbol"],
                             "qty": qty,
                             "error": repr(exc),
+                        }
+                    },
+                )
+            return False
+        # The broker can accept the HTTP call and still answer with a terminal
+        # order (rejected/canceled on arrival): that is a failed placement,
+        # not protection - verify the submitted order is actually working.
+        status = _order_status(order)
+        if status in {"rejected", "canceled", "expired", "done_for_day", "replaced"}:
+            if plan.get("stop_price") is not None:
+                logger.critical(
+                    "Alpaca exit re-protection for %s was %s on submission; "
+                    "the remaining position is UNPROTECTED (%s)",
+                    plan["symbol"],
+                    status,
+                    reason,
+                    extra={
+                        "data": {
+                            "symbol": plan["symbol"],
+                            "qty": qty,
+                            "stop_price": plan.get("stop_price"),
+                            "take_profit_price": plan.get("take_profit_price"),
+                            "order_status": status,
+                        }
+                    },
+                )
+            else:
+                logger.error(
+                    "Alpaca exit re-protection for %s was %s on submission; "
+                    "the remaining position keeps no take-profit leg (%s)",
+                    plan["symbol"],
+                    status,
+                    reason,
+                    extra={
+                        "data": {
+                            "symbol": plan["symbol"],
+                            "qty": qty,
+                            "order_status": status,
                         }
                     },
                 )
@@ -5768,6 +5886,39 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
     def supports_flatten(self) -> bool:
         return True
 
+    @property
+    def pending_entry_order_types(self) -> frozenset[str]:
+        # Alpaca's bracket/OTO classes reject stop parents, so only a LIMIT
+        # parent can carry the protective SL/TP legs a pending entry needs —
+        # and only for US equities (crypto stays on the #241 refusal).
+        return frozenset({"limit"})
+
+    def round_pending_entry_level(
+        self,
+        *,
+        symbol: str,
+        order_type: str,
+        action: str,
+        level: float,
+    ) -> float:
+        """Round a pending level onto Alpaca's tick, non-aggressively (#527).
+
+        Same tick grid the bracket legs use: $0.01 at or above $1, $0.0001
+        below. A buy limit rounds DOWN and a sell limit UP (the only pending
+        type this adapter accepts); the stop directions are included for
+        completeness — buy stop UP, sell stop DOWN.
+        """
+        value = Decimal(repr(float(level)))
+        tick = _ALPACA_TICK_AT_OR_ABOVE_ONE if value >= 1 else _ALPACA_TICK_BELOW_ONE
+        buy = str(action).strip().lower() == "buy"
+        is_stop = str(order_type).strip().lower() == "stop"
+        # Non-aggressive: limits never pay/receive better than asked, stops
+        # never trigger earlier than asked.
+        rounding = (
+            ROUND_CEILING if buy == is_stop else ROUND_FLOOR
+        )
+        return float(value.quantize(tick, rounding=rounding))
+
     async def _require_trading_client(self) -> Any:
         if not self._connected or self._trading_client is None:
             await self.connect()
@@ -6204,6 +6355,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                         f"order:{client_order_id or _order_attr(order, 'id', None)!r}"
                     )
                     continue
+                reprotect_plan = await self._pending_partial_fill_plan(
+                    client, order, wanted_symbol
+                )
                 try:
                     await self._cancel_one(client, order_id)
                 except Exception as exc:  # except-kind: money-decision
@@ -6215,10 +6369,418 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     )
                     continue
                 completed += 1
+                if reprotect_plan is not None:
+                    settled_plan = await self._settled_pending_fill_plan(
+                        client, order, reprotect_plan, wanted_symbol
+                    )
+                    if settled_plan is not None:
+                        await self._place_pending_fill_protection(
+                            client, settled_plan
+                        )
         return ControlOutcome(
             completed=completed,
             unidentified=tuple(unidentified),
             failed=tuple(failed),
+        )
+
+    @staticmethod
+    def _partial_entry_filled_qty(order: Any, symbol: str) -> float | None:
+        """The whole-share quantity a partial entry fill protects, or ``None``.
+
+        ``None`` covers every "nothing to re-protect" case: not a readable
+        positive ``filled_qty``, or a fill below one whole share (OCO/GTC
+        legs reject fractional quantities). An unreadable ``filled_qty`` only
+        warns - the protective-stop scan still alerts on the canceled leg.
+        """
+        raw_filled = _order_attr(order, "filled_qty", None)
+        try:
+            filled = parse_optional(raw_filled)
+        except MoneyParseError:
+            logger.warning(
+                "Alpaca named-order cancel: filled_qty of order %s is "
+                "unreadable; re-protection for its partial fill cannot be "
+                "sized",
+                _control_order_id(_order_attr(order, "id")),
+                extra={"data": {"symbol": symbol, "filled_qty": raw_filled}},
+            )
+            return None
+        if filled is None or filled <= 0:
+            return None
+        qty = _floor_to_whole_shares(filled)
+        if qty < 1.0:
+            logger.critical(
+                "ALERT: Alpaca pending entry on %s filled %s shares - below "
+                "one whole share, so the cancel's re-protection cannot be "
+                "sized; the position may be unprotected",
+                symbol,
+                filled,
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "order_id": _control_order_id(_order_attr(order, "id")),
+                        "filled_qty": filled,
+                    }
+                },
+            )
+            return None
+        return qty
+
+    @staticmethod
+    def _entry_signal_id_from_client_order_id(client_order_id: str | None) -> str | None:
+        """The client order id when it is a signal UUID, else ``None``."""
+        if client_order_id is None:
+            return None
+        try:
+            UUID(client_order_id)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return client_order_id
+
+    async def _pending_partial_fill_plan(
+        self, client: Any, order: Any, symbol: str
+    ) -> dict[str, Any] | None:
+        """The re-protection plan for a partially filled entry parent, or ``None``.
+
+        Alpaca cascades a bracket/OTO parent cancel onto its legs, so a
+        pending LIMIT entry cancelled after a partial fill leaves the filled
+        shares with no stop or take-profit (#562). The plan carries exactly
+        the filled quantity and the leg levels recorded on the parent, and is
+        built BEFORE the cancel so the nested leg fetch still sees the order.
+        ``None`` for every order that is not a partially filled entry parent:
+        an unfilled pending protects no shares and must place nothing.
+        """
+        if _order_class_text(order) not in _ENTRY_ORDER_CLASSES:
+            return None
+        qty = self._partial_entry_filled_qty(order, symbol)
+        if qty is None:
+            return None
+        parent_side = _order_side(order)
+        if parent_side not in {"buy", "sell"}:
+            return None
+        detail = await self._order_with_nested_legs(client, order)
+        stop_levels: list[float | None] = []
+        stop_limit_levels: list[float | None] = []
+        take_profit_levels: list[float | None] = []
+        for leg in _order_legs(detail):
+            leg_type = _order_type(leg)
+            if "stop" in leg_type:
+                stop_levels.append(
+                    _positive_finite(_order_attr(leg, "stop_price", None))
+                )
+                if "limit" in leg_type:
+                    stop_limit_levels.append(
+                        _positive_finite(_order_attr(leg, "limit_price", None))
+                    )
+            elif leg_type == "limit":
+                take_profit_levels.append(
+                    _positive_finite(_order_attr(leg, "limit_price", None))
+                )
+        plan: dict[str, Any] = {
+            "symbol": symbol,
+            "side": "sell" if parent_side == "buy" else "buy",
+            "qty": qty,
+            "stop_price": _single_level(stop_levels),
+            "stop_limit_price": _single_level(stop_limit_levels),
+            "take_profit_price": _single_level(take_profit_levels),
+            "entry_signal_id": self._entry_signal_id_from_client_order_id(
+                _control_order_id(_order_attr(order, "client_order_id"))
+            ),
+        }
+        if plan["stop_price"] is None:
+            logger.critical(
+                "ALERT: Alpaca pending entry on %s cannot be re-protected - "
+                "no readable stop level on its bracket legs; the filled "
+                "shares may be left without a stop",
+                symbol,
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "order_id": _control_order_id(_order_attr(order, "id")),
+                        "filled_qty": _order_attr(order, "filled_qty", None),
+                    }
+                },
+            )
+        return plan
+
+    async def _settled_parent_order(self, client: Any, order_id: Any) -> Any | None:
+        """The cancelled parent re-read by id once it reads terminal.
+
+        Up to ``_CANCEL_VERIFY_ATTEMPTS`` reads
+        ``_CANCEL_VERIFY_INTERVAL_SECONDS`` apart - the same settle budget
+        the working-book re-read uses (#569). ``None`` when the id or the
+        client read is unavailable, every read fails, or no read ever
+        reaches a terminal status.
+        """
+        get_by_id = getattr(client, "get_order_by_id", None)
+        if order_id is None or not callable(get_by_id):
+            return None
+        for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
+            try:
+                fresh = await asyncio.to_thread(get_by_id, order_id)
+            except Exception as exc:  # except-kind: money-decision
+                logger.info(
+                    "Alpaca pending-entry re-protection: order %s re-read "
+                    "failed while waiting for its cancel to settle: %r",
+                    order_id,
+                    exc,
+                )
+            else:
+                if _order_status(fresh) in _TERMINAL_ORDER_STATUSES:
+                    return fresh
+            if attempt + 1 < _CANCEL_VERIFY_ATTEMPTS:
+                await asyncio.sleep(_CANCEL_VERIFY_INTERVAL_SECONDS)
+        return None
+
+    async def _settled_pending_fill_plan(
+        self,
+        client: Any,
+        order: Any,
+        plan: dict[str, Any],
+        symbol: str,
+    ) -> dict[str, Any] | None:
+        """``plan`` resized to the cancelled parent's FINAL filled quantity.
+
+        The plan's quantity was read from the ``status=open`` listing BEFORE
+        the cancel, and Alpaca's cancel is asynchronous: a resting LIMIT that
+        is already partially filling can fill further while ``pending_cancel``
+        is in flight. The parent is re-read by id until it reads terminal -
+        up to ``_CANCEL_VERIFY_ATTEMPTS`` reads
+        ``_CANCEL_VERIFY_INTERVAL_SECONDS`` apart, the same settle budget the
+        working-book re-read uses (#569) - and the OCO is sized from the final
+        ``filled_qty``. A parent that never reads terminal, or whose final
+        fill cannot be read, is a CRITICAL alert and NO order is placed:
+        guessing a size would leave the difference silently naked (#562
+        review). ``None`` also covers a settled parent that reports no fills.
+        """
+        order_id = _control_order_id(_order_attr(order, "id"))
+        fresh = await self._settled_parent_order(client, order_id)
+        if fresh is None:
+            logger.critical(
+                "ALERT: Alpaca pending entry on %s was cancelled but its "
+                "final fill could not be confirmed - the cancel never "
+                "settled to a terminal status; the filled shares may be "
+                "unprotected",
+                symbol,
+                extra={"data": {"symbol": symbol, "order_id": order_id}},
+            )
+            return None
+        settled_status = _order_status(fresh)
+        if settled_status == "filled":
+            # The cancel lost the race to a full fill: a parent that settles
+            # ``filled`` keeps its bracket legs, which activate and protect the
+            # whole position. Re-protecting on top would place a second
+            # full-size reducing OCO (#562 review).
+            logger.info(
+                "Alpaca pending-entry re-protection skipped for %s: the parent "
+                "settled filled, so its bracket legs stay in force",
+                symbol,
+                extra={"data": {"symbol": symbol, "order_id": order_id}},
+            )
+            return None
+        if settled_status not in {"canceled", "expired"}:
+            # Any other terminal status after our cancel is unexpected; the
+            # legs' state is unknown, so neither guess a re-protection nor
+            # stay quiet.
+            logger.critical(
+                "ALERT: Alpaca pending entry on %s settled %s after its cancel; "
+                "the bracket legs' state is unknown and the filled shares may "
+                "be unprotected",
+                symbol,
+                settled_status,
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "order_id": order_id,
+                        "status": settled_status,
+                    }
+                },
+            )
+            return None
+        try:
+            filled = parse_optional(_order_attr(fresh, "filled_qty", None))
+        except MoneyParseError:
+            filled = None
+        if filled is None:
+            logger.critical(
+                "ALERT: Alpaca pending entry on %s was cancelled but its "
+                "final filled_qty could not be read; the filled shares may "
+                "be unprotected",
+                symbol,
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "order_id": order_id,
+                        "filled_qty": _order_attr(fresh, "filled_qty", None),
+                    }
+                },
+            )
+            return None
+        if filled <= 0:
+            logger.info(
+                "Alpaca pending-entry re-protection skipped for %s: the "
+                "settled parent reports no fills",
+                symbol,
+                extra={"data": {"symbol": symbol, "order_id": order_id}},
+            )
+            return None
+        qty = _floor_to_whole_shares(filled)
+        if qty < 1.0:
+            logger.critical(
+                "ALERT: Alpaca pending entry on %s settled with a final fill "
+                "of %s shares - below one whole share, so no re-protection "
+                "can be sized; the position may be unprotected",
+                symbol,
+                filled,
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "order_id": order_id,
+                        "filled_qty": filled,
+                    }
+                },
+            )
+            return None
+        if not await self._settled_pending_legs(client, fresh, order_id, symbol):
+            return None
+        return {**plan, "qty": qty}
+
+    async def _settled_pending_legs(
+        self, client: Any, parent: Any, order_id: Any, symbol: str
+    ) -> bool:
+        """Whether every bracket leg of the settled parent reads terminal.
+
+        The parent's cancel cascades onto its legs asynchronously, so a
+        parent that already reads ``canceled`` can still list ``held`` or
+        ``pending_cancel`` legs - and a leg that can still work can still
+        fill, which would overlap the re-protection OCO. The parent is
+        re-read nested, up to the same ``_CANCEL_VERIFY_ATTEMPTS`` /
+        ``_CANCEL_VERIFY_INTERVAL_SECONDS`` settle budget
+        ``_settled_parent_order`` uses. ``False`` - after a CRITICAL alert -
+        when the legs never all read terminal or cannot be read at all: the
+        caller then places nothing rather than guess at protection that may
+        still be live (#562 review).
+        """
+        for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
+            detail = await self._order_with_nested_legs(client, parent)
+            legs = _order_legs(detail)
+            if legs and all(
+                _order_status(leg) in _TERMINAL_ORDER_STATUSES for leg in legs
+            ):
+                return True
+            if attempt + 1 < _CANCEL_VERIFY_ATTEMPTS:
+                await asyncio.sleep(_CANCEL_VERIFY_INTERVAL_SECONDS)
+        logger.critical(
+            "ALERT: Alpaca pending entry on %s was cancelled but its bracket "
+            "legs never read terminal; the filled shares may be unprotected",
+            symbol,
+            extra={"data": {"symbol": symbol, "order_id": order_id}},
+        )
+        return False
+
+    async def _order_with_nested_legs(self, client: Any, order: Any) -> Any:
+        """``order`` re-read with its legs nested, or ``order`` itself.
+
+        The open-orders listing ``cancel_orders`` matches against does not
+        carry a working parent's legs, so the SL/TP levels are re-read by id
+        with ``GetOrderByIdRequest(nested=True)`` - the same fetch shape
+        ``_fetch_parent_order_with_legs`` uses. Any failure degrades to the
+        listed order: its own attributes still carry what the listing saw.
+        """
+        order_id = _control_order_id(_order_attr(order, "id"))
+        get_by_id = getattr(client, "get_order_by_id", None)
+        if order_id is None or not callable(get_by_id):
+            return order
+        nested_filter = _nested_order_by_id_filter()
+        if nested_filter is not None:
+            try:
+                return await asyncio.to_thread(
+                    client.get_order_by_id,
+                    order_id,
+                    nested_filter,
+                )
+            except TypeError:
+                # A client double (or older alpaca-py) without the filter:
+                # the flat fetch below still answers.
+                pass
+            except Exception as exc:  # except-kind: money-decision
+                logger.warning(
+                    "Alpaca nested order re-read failed for %s; re-protection "
+                    "levels fall back to the listed order: %r",
+                    order_id,
+                    exc,
+                )
+                return order
+        try:
+            return await asyncio.to_thread(client.get_order_by_id, order_id)
+        except Exception as exc:  # except-kind: money-decision
+            logger.warning(
+                "Alpaca order re-read failed for %s; re-protection levels "
+                "fall back to the listed order: %r",
+                order_id,
+                exc,
+            )
+            return order
+
+    async def _place_pending_fill_protection(
+        self, client: Any, plan: Mapping[str, Any]
+    ) -> None:
+        """Place the recorded SL/TP for a cancelled pending entry's fills.
+
+        Runs after the parent cancel has been accepted: the filled quantity
+        becomes one ``oco`` order at the bracket's own levels through the
+        same ``_place_exit_protection`` path a partial exit uses, so the
+        ``-reprotect`` client order id attributes its fills to the entry
+        signal exactly like the bracket legs did. The broker position is
+        re-read first - a fill already closed out protects nothing. A
+        failure is a CRITICAL alert inside ``_place_exit_protection``; the
+        position is left for the flatten/kill-switch path, never silently
+        unprotected.
+        """
+        symbol = str(plan["symbol"])
+        side = str(plan["side"])
+        try:
+            position_qty = await self._symbol_position_qty(symbol)
+        except Exception as exc:  # except-kind: money-decision
+            logger.critical(
+                "ALERT: Alpaca pending-entry re-protection for %s could not "
+                "re-read the position; the filled shares may be unprotected",
+                symbol,
+                extra={"data": {"symbol": symbol, "error": repr(exc)}},
+            )
+            return
+        if position_qty is None or (position_qty > 0) != (side == "sell"):
+            logger.info(
+                "Alpaca pending-entry re-protection skipped for %s: the "
+                "broker reports no matching open position",
+                symbol,
+                extra={"data": {"symbol": symbol, "position_qty": position_qty}},
+            )
+            return
+        # The settled fill can exceed the position the broker reports now
+        # (a partial close landed while the cancel settled): never size the
+        # OCO past what is actually open, or it would sell into a short.
+        qty = _floor_to_whole_shares(min(float(plan["qty"]), abs(position_qty)))
+        if qty < 1.0:
+            logger.critical(
+                "ALERT: Alpaca pending-entry re-protection for %s cannot be "
+                "sized - the open position is below one whole share; the "
+                "filled shares may be unprotected",
+                symbol,
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "position_qty": position_qty,
+                        "filled_qty": plan["qty"],
+                    }
+                },
+            )
+            return
+        await self._place_exit_protection(
+            client,
+            plan,
+            qty=qty,
+            signal_id=None,
+            reason="pending entry partial-fill cancel",
         )
 
     @staticmethod
@@ -7039,6 +7601,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             parent_filled = (
                 _order_status(order) == "filled"
                 or _order_class_text(order) == "oco"
+                or _terminal_parent_has_fills(order)
             )
             for leg in _order_legs(order):
                 self._classify_protective_item(
