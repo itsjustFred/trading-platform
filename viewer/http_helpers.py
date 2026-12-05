@@ -632,7 +632,7 @@ def _optional_float(value: object) -> float | None:
     undefined metric becomes the *worst* attainable value (psr 0.0, p_value 1.0)
     and so reads as a measured result rather than a missing one. runner/stats.py
     already names what it could not compute in ``stats["undefined_metrics"]``, and
-    shared/database.py now lets that None through; this keeps it intact on the
+    shared/backtest_store.py now lets that None through; this keeps it intact on the
     way to the client, where the UI already renders "N/A" for it.
     """
     if value is None:

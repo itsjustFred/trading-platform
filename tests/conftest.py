@@ -1565,6 +1565,27 @@ def _is_missing_browser_error(message: str) -> bool:
     )
 
 
+class _LiveDatabaseNamespace(ModuleType):
+    """Read-only aggregate of the modules ``shared.database`` was split into.
+
+    ``monkeypatch.setattr`` on this namespace would succeed but reach no
+    production code, so writes raise instead of passing vacuously - patch the
+    owning module directly.
+    """
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AssertionError(
+            "the shared.database namespace is read-only; "
+            "monkeypatch the owning module instead"
+        )
+
+    def __delattr__(self, name: str) -> None:
+        raise AssertionError(
+            "the shared.database namespace is read-only; "
+            "monkeypatch the owning module instead"
+        )
+
+
 def _live_database_namespace() -> ModuleType:
     """Aggregate view of the modules the old ``shared.database`` was split into.
 
@@ -1581,7 +1602,7 @@ def _live_database_namespace() -> ModuleType:
     import shared.db.live_models as live_models
     import shared.services_store as services_store
 
-    module = ModuleType("shared.database")
+    module = _LiveDatabaseNamespace("shared.database")
     owners = (
         db_core,
         live_models,
@@ -1602,7 +1623,7 @@ def _live_database_namespace() -> ModuleType:
             f"module {module.__name__!r} has no attribute {name!r}"
         )
 
-    module.__getattr__ = _getattr  # type: ignore[attr-defined]
+    ModuleType.__setattr__(module, "__getattr__", _getattr)
     return module
 
 
