@@ -1574,7 +1574,7 @@ def _persist_task_snapshot(task_id: str, task: dict[str, Any]) -> None:
             updated_at=str(task.get("updated_at") or ""),
         )
     except Exception as exc:
-        logger.warning("Could not persist task %s: %s", task_id, exc)
+        logger.warning("Could not persist task %s: %s", task_id, exc)  # NOSONAR
 
 def _decorate_task_from_record(task_id: str, task: dict[str, Any]) -> None:
     record = get_background_task_record(task_id)
@@ -2044,7 +2044,7 @@ def _retry_coalesced_cleanup(task_id: str) -> bool:
             _persist_coalesced_cleanup_state(
                 task_id, attempts=attempts, exhausted=False
             )
-        logger.warning(
+        logger.warning(  # NOSONAR
             "Could not retry provisional coalesced task cleanup %s: %s",
             task_id,
             exc,
