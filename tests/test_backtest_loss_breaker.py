@@ -569,6 +569,23 @@ def test_resolved_rule_and_stats_reach_result_meta():
     assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 0
 
 
+def test_published_limits_equal_the_configured_rule():
+    # The resolver reads the rule's fields directly, so the limits meta
+    # reports must equal what the config asked for — a resolver that
+    # silently fell back to live's defaults (a renamed field, a
+    # duck-typed rule) would gate entries at thresholds the operator
+    # never set, and meta is the only place that shows up.
+    configured = {
+        "enabled": True,
+        "daily_loss_fraction": 0.03,
+        "max_drawdown_fraction": 0.11,
+        "flatten_on_trip": False,
+    }
+    result = _run_decline({0}, rules={"loss_breaker": configured})
+    entry = result.meta.data["rules"]["loss_breaker"]["EURUSD"]
+    assert entry == configured
+
+
 def test_stats_published_even_when_rule_never_trips():
     result = _run_decline({0}, rules={"loss_breaker": {}})
     assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 0
@@ -715,6 +732,36 @@ def test_flatten_books_its_exit_costs_into_the_trip_bar_equity_point():
     assert all(t.exits[-1].reason == "loss_breaker" for t in result.trades)
     # The curve's terminal point is the post-flatten equity: the initial
     # capital plus the closed trades' net P&L, exit fees included.
+    assert result.equity_curve[-1].equity == pytest.approx(
+        100_000.0 + sum(t.net_pnl for t in result.trades), abs=0.01
+    )
+
+
+def test_flatten_on_the_pre_entry_observation_leaves_the_curve_correct():
+    # The other half of the curve contract: when the latch fires on the
+    # bar's PRE-entry observation (the four market entries below breach at
+    # bar 39's close, before any fill), the flatten runs before
+    # ``_update_equity`` appends the point, the refresh no-ops (its last
+    # point is bar 38's) and the appended point is the post-flatten equity
+    # all the same — so the curve agrees with the trades' net P&L.
+    closes = [100.0] * 39 + [80.0]
+
+    result = _engine(
+        rules={
+            "loss_breaker": {
+                "daily_loss_fraction": 0.05,
+                "flatten_on_trip": True,
+            }
+        },
+        parameters={
+            "fees": "zero",
+            "fee_flat_per_trade": 5.0,
+            "slippage": "none",
+        },
+    ).run(_frame(closes), _strategy({0, 1, 2, 3}))
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 2
+    assert len(result.trades) == 4
+    assert all(t.exits[-1].reason == "loss_breaker" for t in result.trades)
     assert result.equity_curve[-1].equity == pytest.approx(
         100_000.0 + sum(t.net_pnl for t in result.trades), abs=0.01
     )

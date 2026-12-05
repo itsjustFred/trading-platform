@@ -66,8 +66,6 @@ from runner.engines.rules import (
 from runner.fees import resolve_fee_model
 from runner.slippage import EXTERNAL_SPREAD_PARAMS, resolve_slippage_model
 from shared.loss_breaker import (
-    DEFAULT_DAILY_LOSS_FRACTION,
-    DEFAULT_MAX_DRAWDOWN_FRACTION,
     LossBreakerLimits,
     LossBreakerSeries,
     loss_breaker_baseline_usable,
@@ -486,6 +484,12 @@ class TradeEngine:
         way live's env/config path does. ``None`` (no rule configured)
         leaves every path untouched; ``enabled=False`` still resolves —
         the series is observed but never evaluated.
+
+        The rule's fields are read DIRECTLY, not through ``getattr`` with a
+        default: the frozen pydantic model guarantees every field exists,
+        so a future rename is a loud ``AttributeError`` here instead of a
+        breaker silently running at live's default thresholds (the
+        optimistic direction for a prop-firm limit).
         """
         rules = getattr(self.config, "rules", None)
         rule = getattr(rules, "loss_breaker", None)
@@ -493,24 +497,20 @@ class TradeEngine:
             return None
         limits = LossBreakerLimits(
             enabled=strict_bool(
-                getattr(rule, "enabled", True),
+                rule.enabled,
                 field_name="rules.loss_breaker.enabled",
             ),
             daily_loss_fraction=strict_fraction(
-                getattr(
-                    rule, "daily_loss_fraction", DEFAULT_DAILY_LOSS_FRACTION
-                ),
+                rule.daily_loss_fraction,
                 field_name="rules.loss_breaker.daily_loss_fraction",
             ),
             max_drawdown_fraction=strict_fraction(
-                getattr(
-                    rule, "max_drawdown_fraction", DEFAULT_MAX_DRAWDOWN_FRACTION
-                ),
+                rule.max_drawdown_fraction,
                 field_name="rules.loss_breaker.max_drawdown_fraction",
             ),
         )
         flatten = strict_bool(
-            getattr(rule, "flatten_on_trip", False),
+            rule.flatten_on_trip,
             field_name="rules.loss_breaker.flatten_on_trip",
         )
         logger.info(
@@ -4295,12 +4295,30 @@ class TradeEngine:
 
         A no-op when the last curve point is not this bar's — the flatten
         ran on the bar's pre-entry observation, so ``_update_equity``
-        still appends the post-flatten point itself.
+        still appends the post-flatten point itself. The no-op is checked
+        LOUDLY: it rests on one curve point per bar with unique bar
+        timestamps, and a silent miss would leave the curve (and on the
+        run's last bar the terminal equity and every curve-derived stat)
+        reporting the pre-flatten mark.
         """
         if not self.equity_curve:
+            logger.error(
+                "Loss breaker flatten on %s has no equity point to refresh"
+                " at %s — the curve keeps the pre-flatten mark",
+                self.symbol,
+                self._to_iso(row["timestamp"]),
+            )
             return
         point = self.equity_curve[-1]
         if point.time != self._to_iso(row["timestamp"]):
+            logger.error(
+                "Loss breaker flatten on %s at %s cannot refresh curve point "
+                "%s — expected one point per bar with a unique bar "
+                "timestamp; the curve keeps the pre-flatten mark",
+                self.symbol,
+                self._to_iso(row["timestamp"]),
+                point.time,
+            )
             return
         self.equity = self._mark_to_market_equity(row)
         point.equity = round(float(self.equity), 2)
@@ -4350,6 +4368,11 @@ class TradeEngine:
         if self.positions:
             self._close_position(row, i, reason="loss_breaker")
         if self.pending_orders:
+            # ``_cancel_working_pending_entries`` has already run on the
+            # latch that got us here, so every RESTING entry order is gone
+            # and this sum counts zero today; it stays so the count cannot
+            # silently double if a future caller flattens without the
+            # preceding cancel.
             self._pending_entry_stats["cancelled"] += sum(
                 1 for order in self.pending_orders if is_pending_entry(order)
             )
