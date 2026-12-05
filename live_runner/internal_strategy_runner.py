@@ -991,6 +991,11 @@ class InternalStrategyRunner:
             if not symbol:
                 continue
             qty = row.get("qty")
+            # Reports re-fire on a 15-minute bucket so a chronic malformed
+            # row stays visible without growing ``_reported`` per pass.
+            qty_report_bucket = int(
+                datetime.now(timezone.utc).timestamp() // 900
+            )
             try:
                 # (#601) a boolean is not a quantity — ``float(False)`` is
                 # ``0.0``, which would read a malformed row as flat and let a
@@ -999,7 +1004,7 @@ class InternalStrategyRunner:
                 if is_bool_value(qty):
                     self._report_once(
                         deployment_id,
-                        f"broker_position_qty:{symbol}:{int(datetime.now(timezone.utc).timestamp() // 900)}",
+                        f"broker_position_qty:{symbol}:{qty_report_bucket}",
                         "Broker position qty is a boolean; counting the "
                         "position as held so no duplicate entry fires",
                         level="warning",
@@ -1016,7 +1021,7 @@ class InternalStrategyRunner:
                     # branches (pre-mortem on #601).
                     self._report_once(
                         deployment_id,
-                        f"broker_position_qty:{symbol}:{int(datetime.now(timezone.utc).timestamp() // 900)}",
+                        f"broker_position_qty:{symbol}:{qty_report_bucket}",
                         "Broker position row states no qty; counting the "
                         "position as held so no duplicate entry fires",
                         level="warning",
