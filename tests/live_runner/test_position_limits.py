@@ -110,6 +110,9 @@ class _Adapter(BaseLiveAdapter):
     resolve_error: Exception | None = None
     submitted: list[tuple[LiveSignal, float | None]] = field(default_factory=list)
     resolve_calls: list[set[str]] = field(default_factory=list)
+    # The broker's working-order ids: #562 counts a persisted unfilled entry
+    # against the caps only while the broker still works it.
+    working: set[str] = field(default_factory=set)
 
     async def connect(self) -> None:
         return None
@@ -155,6 +158,9 @@ class _Adapter(BaseLiveAdapter):
     async def account_type(self) -> str | None:
         return self.account_type_value
 
+    async def working_order_ids(self) -> set[str]:
+        return set(self.working)
+
     async def resolve_owned_positions(
         self, owned_entry_signal_ids: Any
     ) -> OwnedPositionsResolution:
@@ -196,6 +202,19 @@ def _siblings(monkeypatch: pytest.MonkeyPatch, deployments: list[LiveDeploymentC
 def _entry_ids(monkeypatch: pytest.MonkeyPatch, ids: list[str]) -> None:
     monkeypatch.setattr(
         daemon, "list_live_deployment_entry_signal_ids", lambda _d: list(ids)
+    )
+
+
+def _unfilled_entry_refs(
+    monkeypatch: pytest.MonkeyPatch, refs_by_deployment: dict[str, set[str]]
+) -> None:
+    """The ledger's unfilled-entry refs per deployment id (#562 cap count)."""
+    monkeypatch.setattr(
+        daemon,
+        "list_live_deployment_unfilled_entry_order_refs",
+        lambda deployment_id, symbol=None: set(
+            refs_by_deployment.get(str(deployment_id), ())
+        ),
     )
 
 
@@ -470,6 +489,48 @@ def test_unresolved_attribution_is_logged_not_silently_dropped(
     assert getattr(attribution_logs[0], "data", {})[
         "unresolved_positions"
     ] == 1
+
+
+def test_own_working_pending_entries_count_against_the_deployment_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#562 x #588: on a shared hedged book the deployment cap counts this
+    deployment's OWN working pending entries - attributable exactly via the
+    ledger - while a sibling's resting pendings stay out of the deployment
+    count (they still count against the account cap)."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=2)
+    sibling = make_live_deployment(
+        id=uuid4(), account_id=ACCOUNT, symbols=["MSFT"], timeframe="1h"
+    )
+    _siblings(monkeypatch, [deployment, sibling])
+    _entry_ids(monkeypatch, ["entry-signal-1"])
+    adapter = _Adapter(
+        positions=_positions(1.0, 1.0, 1.0),
+        account_type_value="hedged",
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(),
+            unresolved=(),
+            foreign_position_ids=(100, 101, 102),
+        ),
+        working={"pend-own-1", "pend-own-2", "pend-sibling"},
+    )
+    _unfilled_entry_refs(
+        monkeypatch,
+        {
+            str(deployment.id): {"pend-own-1", "pend-own-2"},
+            str(sibling.id): {"pend-sibling"},
+        },
+    )
+
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _prepare(adapter, deployment)
+
+    assert excinfo.value.scope == "deployment"
+    # 0 owned + 0 unresolved + 2 own working pendings; the sibling's pending
+    # would have made this 3.
+    assert excinfo.value.count == 2
+    assert excinfo.value.limit == 2
+    assert adapter.submitted == []
 
 
 @dataclass

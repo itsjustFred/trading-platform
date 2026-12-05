@@ -239,6 +239,7 @@ from shared.database import (
     list_live_deployment_open_position_lots,
     list_live_deployment_order_refs_by_symbol,
     list_live_deployment_pending_entry_orders,
+    list_live_deployment_unfilled_entry_order_refs,
     list_live_deployment_unfilled_exit_orders,
     list_live_deployments,
     list_live_deployments_for_account,
@@ -2507,6 +2508,88 @@ def _count_open_broker_positions(positions: Iterable[Mapping[str, object]]) -> i
     return open_positions_count
 
 
+class UnreadableWorkingOrdersError(RuntimeError):
+    """The working pending-entry count could not be proven (#562).
+
+    A resting pending entry is committed exposure no broker position row
+    shows, so the entry caps count the account's unfilled entry orders that
+    the broker still works. When the ledger or the broker's working-order
+    read fails, a persisted unfilled entry cannot be told from a dead one -
+    the entry is refused rather than sized on a guess, the same fail-closed
+    rule as :class:`UnreadableBrokerPositionQtyError`.
+    """
+
+
+async def _working_unfilled_entry_refs(
+    adapter: BaseLiveAdapter,
+    deployment_ids: Iterable[str],
+) -> set[str]:
+    """Order refs the ledger shows unfilled AND the broker still works (#562).
+
+    The ledger's ``list_live_deployment_unfilled_entry_order_refs`` is the
+    candidate set per deployment (entry signals whose persisted fills leave
+    quantity outstanding - a pending LIMIT's unfilled remainder still
+    rests); ``adapter.working_order_ids()`` is what proves such an order is
+    still live at the broker rather than dead. Either read failing raises
+    :class:`UnreadableWorkingOrdersError`: the count cannot be proven, so
+    the caller refuses the entry.
+    """
+    refs: set[str] = set()
+    for deployment_id in deployment_ids:
+        try:
+            refs |= await asyncio.to_thread(
+                list_live_deployment_unfilled_entry_order_refs, str(deployment_id)
+            )
+        except Exception as exc:  # except-kind: money-decision
+            raise UnreadableWorkingOrdersError(
+                f"Unfilled entry orders for deployment '{deployment_id}' "
+                f"could not be read from the ledger ({exc!r}); resting "
+                "pending entries cannot be told from dead ones."
+            ) from exc
+    if not refs:
+        return set()
+    try:
+        working = {
+            str(order_id) for order_id in await adapter.working_order_ids()
+        }
+    except Exception as exc:  # except-kind: money-decision
+        raise UnreadableWorkingOrdersError(
+            f"The broker's working orders could not be read ({exc!r}); "
+            "resting pending entries cannot be told from dead ones."
+        ) from exc
+    return refs & working
+
+
+async def _account_pending_entry_count(
+    adapter: BaseLiveAdapter,
+    deployment: LiveDeploymentConfig,
+) -> int:
+    """Working unfilled entry orders across EVERY deployment on the account.
+
+    #562: a resting pending entry is committed-but-unfilled exposure no
+    position row shows, so ``max_positions`` and ``max_total_exposure`` count
+    it exactly like an open position - per deployment the runner's own caps
+    cannot see a sibling's pendings, which is how every deployment on a
+    shared account could stack past both caps. Deployments come from the
+    ledger (``list_live_deployments_for_account``); the current deployment
+    is unioned in so a row the listing somehow misses is still counted.
+    """
+    try:
+        siblings = await asyncio.to_thread(
+            list_live_deployments_for_account, deployment.account_id
+        )
+    except Exception as exc:  # except-kind: money-decision
+        raise UnreadableWorkingOrdersError(
+            f"The deployments sharing account '{deployment.account_id}' "
+            f"could not be listed ({exc!r}); resting pending entries cannot "
+            "be counted against the account caps."
+        ) from exc
+    deployment_ids = {str(row.id) for row in siblings}
+    deployment_ids.add(str(deployment.id))
+    refs = await _working_unfilled_entry_refs(adapter, deployment_ids)
+    return len(refs)
+
+
 async def _broker_exposure_estimate(
     adapter: BaseLiveAdapter,
     deployment: LiveDeploymentConfig,
@@ -2524,11 +2607,19 @@ async def _broker_exposure_estimate(
     Raises :class:`UnreadableBrokerPositionQtyError` when a position row
     states no readable quantity (#263): an unknown row must not be read as
     flat, so the caller cannot size an entry against it.
+
+    #562: the count also includes the account's WORKING unfilled entry
+    orders - resting pending entries are committed exposure no position row
+    shows, so they occupy a ``max_positions`` slot and are charged
+    ``max_risk_per_trade`` each in the exposure estimate, exactly like an
+    open position. An unprovable count raises
+    :class:`UnreadableWorkingOrdersError` and the entry is refused.
     """
     if not adapter_implements(adapter, BaseLiveAdapter.get_positions):
         return None, 0.0
     positions = await adapter.get_positions()
     open_positions_count = _count_open_broker_positions(positions)
+    open_positions_count += await _account_pending_entry_count(adapter, deployment)
     # Conservative estimate: each open position was sized at max_risk_per_trade.
     risk_config = _risk_config_for_deployment(deployment)
     broker_exposure = min(
@@ -2683,6 +2774,16 @@ async def _deployment_open_positions_count(
     # fail-closed direction, while clamping could let a fill that landed
     # between the reads slip an entry past a configured cap.
     owned_count = len(resolution.owned_position_ids)
+    # #562 x #588: this deployment's own WORKING unfilled entry orders are
+    # committed exposure the position attribution cannot see - a resting
+    # pending entry is not a position yet. They are attributable exactly via
+    # the ledger (this deployment's own unfilled entry refs intersected with
+    # the broker's working orders) and are charged to the deployment cap the
+    # same fail-closed way ``unresolved`` positions are: an unprovable read
+    # raises :class:`UnreadableWorkingOrdersError` and refuses the entry.
+    own_pending_entries = await _working_unfilled_entry_refs(
+        adapter, [str(deployment.id)]
+    )
     # Fail closed: ``unresolved`` is not "provably manual". It also collects
     # per-position broker read failures, openers outside the order window and
     # openers this deployment shares with anything else - any of which may be
@@ -2694,7 +2795,9 @@ async def _deployment_open_positions_count(
     # below. Only ``foreign_position_ids`` - positions whose openers ALL
     # resolve outside this deployment's entry signals - stay out of the
     # deployment count.
-    deployment_count = owned_count + len(resolution.unresolved)
+    deployment_count = (
+        owned_count + len(resolution.unresolved) + len(own_pending_entries)
+    )
     if owned_count > account_positions_count:
         # Say so, so the cap is never measured on a number no single read
         # supports without anyone knowing.
@@ -2728,12 +2831,14 @@ async def _deployment_open_positions_count(
     )
     attribution_log(
         "Per-deployment position attribution for deployment %s: %d owned, "
-        "%d unresolved, %d foreign, %d charged to this deployment, against "
-        "the account cap %d and this deployment's cap %d",
+        "%d unresolved, %d foreign, %d working pending entries, %d charged "
+        "to this deployment, against the account cap %d and this "
+        "deployment's cap %d",
         str(deployment.id),
         owned_count,
         len(resolution.unresolved),
         len(resolution.foreign_position_ids),
+        len(own_pending_entries),
         deployment_count,
         limits.account,
         limits.deployment,
@@ -2744,6 +2849,7 @@ async def _deployment_open_positions_count(
                 "owned_positions": owned_count,
                 "unresolved_positions": len(resolution.unresolved),
                 "foreign_positions": len(resolution.foreign_position_ids),
+                "working_pending_entries": len(own_pending_entries),
                 "deployment_positions": deployment_count,
                 "account_positions": account_positions_count,
                 "account_cap": limits.account,

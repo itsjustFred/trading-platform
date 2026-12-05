@@ -329,6 +329,25 @@ class EntryGate:
                 },
             )
             raise
+        except daemon.UnreadableWorkingOrdersError as exc:
+            # #562: the working pending-entry count feeds the same caps; an
+            # unprovable read refuses the entry exactly like an unreadable
+            # position quantity.
+            daemon.logger.error(
+                "ALERT: working pending-entry orders are unreadable; refusing "
+                "the entry signal because resting pendings cannot be told "
+                "from dead ones",
+                extra={
+                    "data": {
+                        "alert": "working_pending_entries_unreadable",
+                        "account_id": self.deployment.account_id,
+                        "deployment_id": str(self.deployment.id),
+                        "signal_symbol": self.signal.symbol,
+                        "reason": str(exc),
+                    }
+                },
+            )
+            raise
         # #422: the per-deployment share of the open book, for
         # ``max_deployment_positions`` - see
         # ``daemon._deployment_open_positions_count`` for the attribution
@@ -376,6 +395,25 @@ class EntryGate:
                 extra={
                     "data": {
                         "alert": "deployment_position_attribution_unreadable",
+                        "account_id": self.deployment.account_id,
+                        "deployment_id": str(self.deployment.id),
+                        "signal_symbol": self.signal.symbol,
+                        "reason": str(exc),
+                    }
+                },
+            )
+            raise
+        except daemon.UnreadableWorkingOrdersError as exc:
+            # #562 x #588: this deployment's own working pendings feed the
+            # deployment cap on the attributed path; an unprovable read
+            # refuses the entry like an unclassifiable position does.
+            daemon.logger.error(
+                "ALERT: working pending-entry orders are unreadable; "
+                "refusing the entry signal because this deployment's share "
+                "of the open-position cap cannot be trusted",
+                extra={
+                    "data": {
+                        "alert": "working_pending_entries_unreadable",
                         "account_id": self.deployment.account_id,
                         "deployment_id": str(self.deployment.id),
                         "signal_symbol": self.signal.symbol,

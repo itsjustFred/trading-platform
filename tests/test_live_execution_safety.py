@@ -173,6 +173,10 @@ class _PositionsAdapter(BaseLiveAdapter):
     positions: list[dict[str, Any]] = field(default_factory=list)
     submitted_signal: LiveSignal | None = None
     submitted_qty: float | None = None
+    # The broker's working-order id set (broker ids and client order ids):
+    # #562 counts a persisted unfilled entry against the caps only while the
+    # broker still works it.
+    working: set[str] = field(default_factory=set)
     # A double has to prove it is a demo account (`_adapter_is_demo`); without
     # the flag it is real money and the promotion gate (#165) refuses entries.
     demo: bool = True
@@ -193,6 +197,9 @@ class _PositionsAdapter(BaseLiveAdapter):
 
     async def get_positions(self) -> list[dict[str, Any]]:
         return list(self.positions)
+
+    async def working_order_ids(self) -> set[str]:
+        return set(self.working)
 
     async def get_used_margin(self) -> float | None:
         return 0.0
@@ -2044,6 +2051,179 @@ def test_submit_order_with_risk_rejects_zero_size_when_budget_exhausted():
     )
 
     with pytest.raises(ValueError, match="zero-size"):
+        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert adapter.submitted_signal is None
+
+
+# ── #562: working pending entries count against the account caps ──────────────
+#
+# A resting pending entry is committed-but-unfilled exposure: no position row
+# shows it, so before this change ``max_positions`` and ``max_total_exposure``
+# could not see it and every deployment on the account could stack pendings
+# past both caps. The ledger's unfilled entry refs, intersected with the
+# broker's working orders, are the count; an unreadable working read refuses
+# the entry (fail closed).
+
+
+def _cap_pending_signal(deployment: LiveDeploymentConfig) -> LiveSignal:
+    return LiveSignal(
+        deployment_id=str(deployment.id),
+        symbol="EURUSD",
+        action="buy",
+        theoretical_price=100.0,
+        timestamp=datetime.now(timezone.utc),
+        metadata={
+            "stop_loss": 95.0,
+            "take_profit": 110.0,
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 94.0,
+            "qty": 1.0,
+            "explicit_qty": 1.0,
+        },
+    )
+
+
+def _persist_pending_entry(
+    database: Any, deployment_id: str, *, symbol: str = "EURUSD"
+) -> str:
+    """Persist one unfilled pending entry signal; return its id (the broker's
+    client order id)."""
+    signal = LiveSignal(
+        deployment_id=deployment_id,
+        symbol=symbol,
+        action="buy",
+        theoretical_price=100.0,
+        timestamp=datetime.now(timezone.utc),
+        metadata={
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 94.0,
+            "qty": 1.0,
+            "explicit_qty": 1.0,
+        },
+    )
+    signal_id, created = database.save_live_signal(signal)
+    assert created
+    return signal_id
+
+
+def _seed_account_deployments(database: Any, *deployments: LiveDeploymentConfig) -> None:
+    seed_live_deployments(
+        database, [str(deployment.id) for deployment in deployments],
+        account_id="acc-1",
+    )
+
+
+def test_working_pending_entries_count_against_max_positions(isolated_db):
+    """``max_positions: 2`` with two resting pendings refuses BOTH a third
+    pending and a market entry: each working pending is one committed slot."""
+    from live_runner.daemon import PositionLimitError, prepare_order_with_risk
+    from live_runner.daemon import submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=2)
+    _seed_account_deployments(database, deployment)
+    working = {
+        _persist_pending_entry(database, str(deployment.id)) for _ in range(2)
+    }
+    adapter = _PositionsAdapter(working=working)
+
+    with pytest.raises(PositionLimitError) as pending_exc:
+        asyncio.run(
+            prepare_order_with_risk(
+                adapter, deployment, _cap_pending_signal(deployment)
+            )
+        )
+    assert pending_exc.value.scope == "account"
+    assert pending_exc.value.count == 2
+    assert pending_exc.value.limit == 2
+
+    with pytest.raises(PositionLimitError) as market_exc:
+        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+    assert market_exc.value.scope == "account"
+    assert market_exc.value.count == 2
+    assert adapter.submitted_signal is None
+
+
+def test_working_pending_entries_count_across_deployments_on_one_account(isolated_db):
+    """The account cap is account-wide: one pending resting under EACH of two
+    deployments fills ``max_positions: 2`` for both."""
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=2)
+    sibling = _deployment()
+    _seed_account_deployments(database, deployment, sibling)
+    working = {
+        _persist_pending_entry(database, str(deployment.id)),
+        _persist_pending_entry(database, str(sibling.id)),
+    }
+    adapter = _PositionsAdapter(working=working)
+
+    with pytest.raises(PositionLimitError) as excinfo:
+        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count == 2
+    assert excinfo.value.limit == 2
+    assert adapter.submitted_signal is None
+
+
+def test_broker_exposure_estimate_charges_each_working_pending_entry(isolated_db):
+    """``max_total_exposure`` sees pendings in the same risk-at-stake units:
+    two working pendings contribute ``2 * max_risk_per_trade``."""
+    from live_runner.daemon import _broker_exposure_estimate
+
+    database = isolated_db
+    deployment = _deployment(max_risk_per_trade=0.01, max_total_exposure=0.05)
+    _seed_account_deployments(database, deployment)
+    working = {
+        _persist_pending_entry(database, str(deployment.id)) for _ in range(2)
+    }
+    adapter = _PositionsAdapter(working=working)
+
+    count, exposure = asyncio.run(_broker_exposure_estimate(adapter, deployment))
+
+    assert count == 2
+    assert exposure == pytest.approx(0.02)
+
+
+def test_pending_entries_the_broker_no_longer_works_do_not_count(isolated_db):
+    """The ledger's unfilled refs are candidates only: a persisted entry the
+    broker no longer lists as working (cancelled, filled, expired) commits
+    nothing and must not consume a cap slot."""
+    from live_runner.daemon import submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=2)
+    _seed_account_deployments(database, deployment)
+    for _ in range(2):
+        _persist_pending_entry(database, str(deployment.id))
+    adapter = _PositionsAdapter(working=set())
+
+    asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert adapter.submitted_signal is not None
+
+
+def test_unreadable_working_orders_refuses_the_entry(isolated_db):
+    """Fail closed: when the broker's working-order read fails, a persisted
+    unfilled entry cannot be told from a dead one, so the entry is refused
+    rather than sized on a guess."""
+    from live_runner import daemon
+    from live_runner.daemon import submit_order_with_risk
+
+    class _WorkingOrdersDownAdapter(_PositionsAdapter):
+        async def working_order_ids(self) -> set[str]:
+            raise RuntimeError("working orders endpoint down")
+
+    database = isolated_db
+    deployment = _deployment(max_positions=2)
+    _seed_account_deployments(database, deployment)
+    _persist_pending_entry(database, str(deployment.id))
+    adapter = _WorkingOrdersDownAdapter()
+
+    with pytest.raises(daemon.UnreadableWorkingOrdersError):
         asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
 
     assert adapter.submitted_signal is None
