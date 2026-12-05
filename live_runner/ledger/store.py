@@ -42,6 +42,7 @@ from sqlmodel import (
     select,
 )
 from sqlmodel.sql.expression import (
+    Select,
     SelectOfScalar,
 )
 
@@ -802,7 +803,9 @@ def _derive_remainder_price(
     return None
 
 
-def _account_execution_rows_query(account_id: str) -> SelectOfScalar:
+def _account_execution_rows_query(
+    account_id: str,
+) -> Select[tuple[LiveExecutionModel, LiveSignalModel]]:
     return (
         select(LiveExecutionModel, LiveSignalModel)
         .join(LiveSignalModel, LiveSignalModel.id == LiveExecutionModel.signal_id)
@@ -3809,7 +3812,7 @@ def _live_slippage_decomposition(
         "quote_time": signal.entry_quote_time,
         "quote_source": signal.entry_quote_source,
     }
-    if not has_snapshot:
+    if bid is None or ask is None or quote_price is None:
         return result
     if ask < bid:
         # A crossed book is not a snapshot a model can decompose against; the
@@ -3921,12 +3924,22 @@ def load_live_account_stats_inputs(
 
         execution_rows: list[Any] = []
         if deployment_ids:
-            execution_rows = session.exec(
-                select(LiveSignalModel, LiveExecutionModel)
-                .join(LiveExecutionModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
-                .where(LiveSignalModel.deployment_id.in_(sorted(deployment_ids)))
-                .order_by(LiveExecutionModel.timestamp.asc(), LiveExecutionModel.id.asc())
-            ).all()
+            execution_rows = list(
+                session.exec(
+                    select(LiveSignalModel, LiveExecutionModel)
+                    .join(
+                        LiveExecutionModel,
+                        LiveExecutionModel.signal_id == LiveSignalModel.id,
+                    )
+                    .where(
+                        LiveSignalModel.deployment_id.in_(sorted(deployment_ids))
+                    )
+                    .order_by(
+                        LiveExecutionModel.timestamp.asc(),
+                        LiveExecutionModel.id.asc(),
+                    )
+                ).all()
+            )
 
     return (
         [row.to_live_balance() for row in balance_rows],
