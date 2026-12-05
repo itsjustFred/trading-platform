@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
 import path from "node:path";
 import test, { after, beforeEach } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { build, type Plugin } from "esbuild";
 import { act, createElement, type ComponentType } from "react";
 
 import type { LiveAccount, LiveKillSwitchState } from "../src/api/types";
+import { bundleComponent, frontendRoot } from "./componentBundle.ts";
 import { installJsdom, killSwitchState } from "./killSwitchTestEnv.ts";
 
 // Behavioural tests for the kill-switch panel: the real component is bundled
@@ -17,9 +15,6 @@ import { installJsdom, killSwitchState } from "./killSwitchTestEnv.ts";
 // defects this file pins - which buttons a halted row offers, what an
 // unreadable or stale state renders, or whether a confirmation actually sends
 // the echoed scope - because none of that is visible in the source alone.
-
-const here = path.dirname(fileURLToPath(import.meta.url));
-const frontendRoot = path.resolve(here, "..");
 
 declare global {
   var __ksApiCalls: Array<Record<string, unknown>>;
@@ -60,43 +55,21 @@ export async function resumeLiveKillSwitch(scope, confirmedScope) {
 }
 `;
 
-const shimPlugin: Plugin = {
-  name: "kill-switch-test-shims",
-  setup(build) {
-    build.onResolve({ filter: /toastContext$/ }, () => ({
-      path: "toast-shim",
-      namespace: "ks-shim",
-    }));
-    build.onResolve({ filter: /api\/client$/ }, () => ({
-      path: "api-shim",
-      namespace: "ks-shim",
-    }));
-    build.onLoad({ filter: /.*/, namespace: "ks-shim" }, (args) => ({
-      contents: args.path === "toast-shim" ? TOAST_SHIM : API_SHIM,
-      loader: "js",
-    }));
+const { LiveKillSwitchPanel } = (await bundleComponent(
+  "ks-panel-test",
+  {
+    entryPoint: path.join(
+      frontendRoot,
+      "src",
+      "components",
+      "LiveKillSwitchPanel.tsx",
+    ),
   },
-};
-
-const outDir = path.join(frontendRoot, "node_modules", ".cache", "ks-panel-test");
-mkdirSync(outDir, { recursive: true });
-const outfile = path.join(outDir, "panel.mjs");
-await build({
-  entryPoints: [path.join(frontendRoot, "src", "components", "LiveKillSwitchPanel.tsx")],
-  bundle: true,
-  format: "esm",
-  platform: "node",
-  jsx: "automatic",
-  // Prefer ESM builds: the default node resolution picks lucide-react's CJS
-  // bundle, whose `require` calls an ESM outfile cannot satisfy.
-  mainFields: ["module", "main"],
-  outfile,
-  plugins: [shimPlugin],
-  external: ["react", "react/jsx-runtime"],
-  logLevel: "silent",
-});
-
-const { LiveKillSwitchPanel } = (await import(pathToFileURL(outfile).href)) as {
+  [
+    { match: /toastContext$/, contents: TOAST_SHIM },
+    { match: /api\/client$/, contents: API_SHIM },
+  ],
+)) as {
   LiveKillSwitchPanel: ComponentType<Record<string, unknown>>;
 };
 

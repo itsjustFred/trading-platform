@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
 import path from "node:path";
 import test, { after, beforeEach } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { build, type Plugin } from "esbuild";
 import { act, createElement, type ComponentType } from "react";
 
 import type { LiveAccount } from "../src/api/types";
+import { bundleComponent, frontendRoot } from "./componentBundle.ts";
 import { installJsdom } from "./killSwitchTestEnv.ts";
 
 // Behavioural tests for the shared SignalReplayModal: the real component is
@@ -17,9 +15,6 @@ import { installJsdom } from "./killSwitchTestEnv.ts";
 // (with a warning toast on failure), validation toasts fire before any API
 // call, a successful submit echoes the form payload and reports the task id,
 // and an API failure surfaces through describeError.
-
-const here = path.dirname(fileURLToPath(import.meta.url));
-const frontendRoot = path.resolve(here, "..");
 
 declare global {
   var __srpApiCalls: Array<Record<string, unknown>>;
@@ -61,48 +56,21 @@ export async function runBacktestSignals(payload) {
 }
 `;
 
-const shimPlugin: Plugin = {
-  name: "signal-replay-test-shims",
-  setup(build) {
-    build.onResolve({ filter: /toastContext$/ }, () => ({
-      path: "toast-shim",
-      namespace: "srp-shim",
-    }));
-    build.onResolve({ filter: /api\/client$/ }, () => ({
-      path: "api-shim",
-      namespace: "srp-shim",
-    }));
-    build.onLoad({ filter: /.*/, namespace: "srp-shim" }, (args) => ({
-      contents: args.path === "toast-shim" ? TOAST_SHIM : API_SHIM,
-      loader: "js",
-    }));
-  },
-};
-
-const outDir = path.join(
-  frontendRoot,
-  "node_modules",
-  ".cache",
+const { SignalReplayModal } = (await bundleComponent(
   "signal-replay-modal-test",
-);
-mkdirSync(outDir, { recursive: true });
-const outfile = path.join(outDir, "modal.mjs");
-await build({
-  entryPoints: [
-    path.join(frontendRoot, "src", "components", "SignalReplayModal.tsx"),
+  {
+    entryPoint: path.join(
+      frontendRoot,
+      "src",
+      "components",
+      "SignalReplayModal.tsx",
+    ),
+  },
+  [
+    { match: /toastContext$/, contents: TOAST_SHIM },
+    { match: /api\/client$/, contents: API_SHIM },
   ],
-  bundle: true,
-  format: "esm",
-  platform: "node",
-  jsx: "automatic",
-  mainFields: ["module", "main"],
-  outfile,
-  plugins: [shimPlugin],
-  external: ["react", "react/jsx-runtime"],
-  logLevel: "silent",
-});
-
-const { SignalReplayModal } = (await import(pathToFileURL(outfile).href)) as {
+)) as {
   SignalReplayModal: ComponentType<Record<string, unknown>>;
 };
 

@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
 import path from "node:path";
 import test, { after, beforeEach } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { build, type Plugin } from "esbuild";
 import { act, createElement, type ComponentType } from "react";
 
+import { bundleComponent, frontendRoot } from "./componentBundle.ts";
 import { installJsdom } from "./killSwitchTestEnv.ts";
 
 // Behavioural tests for PortfoliosPage's destructive flows: the real page is
@@ -23,9 +21,6 @@ declare global {
   var __pfNavCalls: unknown[];
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
 }
-
-const here = path.dirname(fileURLToPath(import.meta.url));
-const frontendRoot = path.resolve(here, "..");
 
 // showToast and the navigate stub must be referentially stable: the page
 // lists them in useCallback/useEffect deps, and a fresh function per render
@@ -85,50 +80,22 @@ ${API_FUNCTIONS.map(
 ).join("\n")}
 `;
 
-const shimPlugin: Plugin = {
-  name: "portfolios-page-test-shims",
-  setup(build) {
-    build.onResolve({ filter: /toastContext$/ }, () => ({
-      path: "toast-shim",
-      namespace: "pf-shim",
-    }));
-    build.onResolve({ filter: /api\/client$/ }, () => ({
-      path: "api-shim",
-      namespace: "pf-shim",
-    }));
-    build.onResolve({ filter: /react-router-dom$/ }, () => ({
-      path: "router-shim",
-      namespace: "pf-shim",
-    }));
-    build.onLoad({ filter: /.*/, namespace: "pf-shim" }, (args) => ({
-      contents:
-        args.path === "toast-shim"
-          ? TOAST_SHIM
-          : args.path === "api-shim"
-            ? API_SHIM
-            : ROUTER_SHIM,
-      loader: "js",
-    }));
+const { PortfoliosPage } = (await bundleComponent(
+  "portfolios-page-test",
+  {
+    entryPoint: path.join(
+      frontendRoot,
+      "src",
+      "pages",
+      "PortfoliosPage.tsx",
+    ),
   },
-};
-
-const outDir = path.join(frontendRoot, "node_modules", ".cache", "portfolios-page-test");
-mkdirSync(outDir, { recursive: true });
-const outfile = path.join(outDir, "page.mjs");
-await build({
-  entryPoints: [path.join(frontendRoot, "src", "pages", "PortfoliosPage.tsx")],
-  bundle: true,
-  format: "esm",
-  platform: "node",
-  jsx: "automatic",
-  mainFields: ["module", "main"],
-  outfile,
-  plugins: [shimPlugin],
-  external: ["react", "react/jsx-runtime"],
-  logLevel: "silent",
-});
-
-const { PortfoliosPage } = (await import(pathToFileURL(outfile).href)) as {
+  [
+    { match: /toastContext$/, contents: TOAST_SHIM },
+    { match: /api\/client$/, contents: API_SHIM },
+    { match: /react-router-dom$/, contents: ROUTER_SHIM },
+  ],
+)) as {
   PortfoliosPage: ComponentType<Record<string, unknown>>;
 };
 

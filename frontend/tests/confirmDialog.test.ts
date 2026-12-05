@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
 import path from "node:path";
 import test, { after, beforeEach } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { build } from "esbuild";
 import { act, createElement, type ComponentType } from "react";
 
+import { bundleComponent, frontendRoot } from "./componentBundle.ts";
 import { installJsdom } from "./killSwitchTestEnv.ts";
 
 // Behavioural tests for the shared ConfirmDialog: the real component (and the
@@ -14,29 +12,21 @@ import { installJsdom } from "./killSwitchTestEnv.ts";
 // the confirm/cancel/Escape contract is exercised the way a click exercises
 // it - a source-text assertion cannot tell a wired onConfirm from a dead one.
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const frontendRoot = path.resolve(here, "..");
-
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
 }
 
-const outDir = path.join(frontendRoot, "node_modules", ".cache", "confirm-dialog-test");
-mkdirSync(outDir, { recursive: true });
-const outfile = path.join(outDir, "dialog.mjs");
-await build({
-  entryPoints: [path.join(frontendRoot, "src", "components", "ConfirmDialog.tsx")],
-  bundle: true,
-  format: "esm",
-  platform: "node",
-  jsx: "automatic",
-  mainFields: ["module", "main"],
-  outfile,
-  external: ["react", "react/jsx-runtime"],
-  logLevel: "silent",
-});
-
-const { ConfirmDialog } = (await import(pathToFileURL(outfile).href)) as {
+const { ConfirmDialog } = (await bundleComponent(
+  "confirm-dialog-test",
+  {
+    entryPoint: path.join(
+      frontendRoot,
+      "src",
+      "components",
+      "ConfirmDialog.tsx",
+    ),
+  },
+)) as {
   ConfirmDialog: ComponentType<Record<string, unknown>>;
 };
 

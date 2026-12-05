@@ -1,12 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
-import path from "node:path";
 import test, { after, beforeEach } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { build, type Plugin } from "esbuild";
 import { act, createElement, type ComponentType } from "react";
 
+import { bundleComponent } from "./componentBundle.ts";
 import { installJsdom } from "./killSwitchTestEnv.ts";
 
 // Behavioural tests for useDryRunConfirm: a probe component bundled with
@@ -20,9 +17,6 @@ declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
 }
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const frontendRoot = path.resolve(here, "..");
-
 const TOAST_SHIM = `
 const showToast = (message, tone) => {
   (globalThis.__drToasts ??= []).push({ message, tone });
@@ -31,20 +25,6 @@ export function useToast() {
   return { showToast };
 }
 `;
-
-const shimPlugin: Plugin = {
-  name: "dry-run-confirm-test-shims",
-  setup(build) {
-    build.onResolve({ filter: /toastContext$/ }, () => ({
-      path: "toast-shim",
-      namespace: "dr-shim",
-    }));
-    build.onLoad({ filter: /.*/, namespace: "dr-shim" }, () => ({
-      contents: TOAST_SHIM,
-      loader: "js",
-    }));
-  },
-};
 
 const PROBE = `
 import { createElement } from "react";
@@ -71,28 +51,11 @@ export function Probe({ options }) {
 }
 `;
 
-const outDir = path.join(frontendRoot, "node_modules", ".cache", "dry-run-confirm-test");
-mkdirSync(outDir, { recursive: true });
-const outfile = path.join(outDir, "probe.mjs");
-await build({
-  stdin: {
-    contents: PROBE,
-    resolveDir: frontendRoot,
-    loader: "tsx",
-    sourcefile: "dryRunProbe.tsx",
-  },
-  bundle: true,
-  format: "esm",
-  platform: "node",
-  jsx: "automatic",
-  mainFields: ["module", "main"],
-  outfile,
-  plugins: [shimPlugin],
-  external: ["react", "react/jsx-runtime"],
-  logLevel: "silent",
-});
-
-const { Probe } = (await import(pathToFileURL(outfile).href)) as {
+const { Probe } = (await bundleComponent(
+  "dry-run-confirm-test",
+  { stdin: { contents: PROBE, sourcefile: "dryRunProbe.tsx" } },
+  [{ match: /toastContext$/, contents: TOAST_SHIM }],
+)) as {
   Probe: ComponentType<{ options: Record<string, unknown> }>;
 };
 
