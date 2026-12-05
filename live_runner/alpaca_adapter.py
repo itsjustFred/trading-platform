@@ -3285,6 +3285,21 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     f"({signal.symbol}); refusing to submit "
                     f"(signal_id={signal.id})."
                 )
+            # #562 pre-mortem: a bracket/OTO parent rides GTC and carries no
+            # broker-side wall-clock expiry (unlike cTrader's GOOD_TILL_DATE,
+            # which the request builder refuses already-expired), so an
+            # absolute expiry the runner's clock already passed would rest
+            # here until the next pass's sweep and could fill on a level
+            # nobody re-validated. Refuse at the wire, same as cTrader.
+            if pending.expiry_time is not None and pending.expiry_time <= (
+                datetime.now(timezone.utc)
+            ):
+                raise ValueError(
+                    f"Alpaca pending entry for {signal.symbol} expired at "
+                    f"{pending.expiry_time.isoformat()} - at or before the "
+                    "order was built; refusing instead of resting an "
+                    "already-expired order."
+                )
             from alpaca.trading.requests import LimitOrderRequest
 
             return LimitOrderRequest(

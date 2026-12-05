@@ -6269,6 +6269,28 @@ def test_alpaca_pending_entry_refuses_non_equity_symbol():
         adapter._build_order_request(signal, **kwargs)
 
 
+def test_alpaca_pending_expiry_that_already_passed_refuses():
+    """#562 pre-mortem (moderate): Alpaca's GTC parent carries no broker-side
+    wall-clock expiry, so a pending whose absolute expiry the runner's clock
+    already passed (a delayed submission, a clock skew, a replayed stale
+    signal) must be refused at the wire instead of resting until the next
+    pass's sweep. The cTrader builder already refuses this case; the two
+    adapters must not disagree."""
+    from live_runner import alpaca_adapter as module
+
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    signal = _alpaca_pending_signal(
+        {
+            "pending_entry_order_type": "limit",
+            "pending_entry_level": 99.0,
+            "pending_entry_expiry_time": "2020-01-01T00:00:00+00:00",
+        }
+    )
+
+    with pytest.raises(ValueError, match="expired at"):
+        adapter._build_order_request(signal, **_alpaca_request_kwargs())
+
+
 def test_alpaca_pending_order_types_declares_limit_only():
     from live_runner import alpaca_adapter as module
 

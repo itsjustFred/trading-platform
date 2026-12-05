@@ -3898,6 +3898,63 @@ def test_pending_limit_entry_uses_entry_price_level(tmp_path: Path) -> None:
     assert signal.metadata["pending_entry_level"] == pytest.approx(99.0)
 
 
+def test_exit_and_pending_entry_on_one_bar_re_arms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    """#562 pre-mortem (moderate): a bar carrying BOTH an exits signal and a
+    new pending entry must still re-arm.
+
+    The exit's #382 sweep retires this deployment's still-working entry
+    orders for the symbol before the intents go out. That is THIS pass's own
+    cancel, so the new entry's supersede hook must not read the vanished
+    pendings as a phantom fill and refuse the entry with "it may have
+    filled": the exit+re-entry pattern would then never re-arm."""
+    import logging
+
+    def exit_then_pending_strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        exits.iloc[-1] = True
+        indicators = _indicators(
+            sl_price=[95.0] * 30,
+            tp_price=[110.0] * 30,
+            direction=["LONG"] * 30,
+            entry_stop=[105.0] * 30,
+        )
+        return entries, exits, indicators, []
+
+    resting = _pending_order()
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(
+        submit, path=path, module=_module_with(exit_then_pending_strategy)
+    )
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            runner.run_once(
+                [_deployment()],
+                {"acct-1": adapter},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    # The exit retired the resting pending...
+    assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
+    # ...and the new entry on the same bar still went out.
+    intents = [(getattr(s, "metadata", None) or {}).get("signal_intent") for s in sent]
+    assert "exit" in intents
+    assert len(sent) == 2
+    assert not [
+        record
+        for record in caplog.records
+        if "no longer working" in record.getMessage()
+    ]
+
+
 def test_pending_entry_the_adapter_cannot_carry_is_skipped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
@@ -4994,6 +5051,56 @@ def test_pending_filled_between_count_and_hook_is_not_superseded_over_cap(
         f"new entry submitted while the superseded pending had filled "
         f"(calls={_FillsBeforeHook.calls}, cancelled={adapter.cancelled})"
     )
+
+
+def _exit_and_pending_strategy(df: pd.DataFrame, params: dict[str, Any]):
+    """One bar carrying BOTH an exits signal and a new pending entry.
+
+    Same-bar entries are appended after the exit, so the exit's #382 sweep
+    runs first — this pass's own cancel is what the new entry's supersede
+    hook must not mistake for a phantom fill."""
+    entries = pd.Series(False, index=df.index)
+    exits = pd.Series(False, index=df.index)
+    entries.iloc[-1] = True
+    exits.iloc[-1] = True
+    indicators = _indicators(
+        sl_price=[95.0] * 30,
+        tp_price=[110.0] * 30,
+        direction=["LONG"] * 30,
+        entry_stop=[105.0] * 30,
+    )
+    return entries, exits, indicators, []
+
+
+def test_exit_and_pending_entry_on_one_bar_re_arms(isolated_db, tmp_path) -> None:
+    """#562 pre-mortem (moderate): the exit's #382 sweep retires this
+    deployment's still-working entry orders for the symbol BEFORE the
+    same-bar entry submits, so that entry's supersede hook sees its own
+    pass's cancellation. Reading those rows as "no longer working" refuses
+    the re-entry with "it may have filled" and the exit+re-entry pattern
+    never re-arms — a silent failure with a misattributed alert."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = PendingCancelRecordingAdapter(
+        {old_id, "old-bo"},
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _exit_and_pending_strategy, isolated_db
+    )
+
+    # The exit retired the resting pending...
+    assert adapter.cancelled == [{old_id, "old-bo"}]
+    # ...and the same-bar entry still went out instead of being refused for a
+    # fill this pass itself caused.
+    assert len(sent) == 2
+    assert sent[0].metadata["signal_intent"] == "exit"
+    assert sent[1].metadata["pending_entry_order_type"] == "stop"
 
 
 def test_global_cap_not_over_subtracted_by_uncounted_pending(

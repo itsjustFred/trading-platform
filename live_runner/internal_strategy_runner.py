@@ -879,7 +879,7 @@ class InternalStrategyRunner:
         adapter: BaseLiveAdapter,
         deployment: LiveDeploymentConfig,
         symbol: str,
-    ) -> None:
+    ) -> set[str]:
         """Retire this deployment's still-working entry orders for ``symbol``.
 
         A strategy exit closes every filled lot; an entry still working at
@@ -896,6 +896,11 @@ class InternalStrategyRunner:
         one is logged - the ops sink already dedupes identical alerts, and
         a ``_report_once`` marker would silence every later incident on the
         same deployment+symbol for the daemon's lifetime.
+
+        Returns the refs this pass TARGETED, so a caller can tell its own
+        retirement from a vanishing working list: the same-bar re-entry's
+        supersede hook excludes them exactly as it excludes the expiry
+        sweep's refs (#562 pre-mortem).
         """
         deployment_id = str(deployment.id)
         try:
@@ -916,9 +921,9 @@ class InternalStrategyRunner:
                     }
                 },
             )
-            return
+            return set()
         if not refs:
-            return
+            return set()
         try:
             async with account_order_placement(str(deployment.account_id)):
                 outcome = await adapter.cancel_orders(refs, symbol=symbol)
@@ -935,7 +940,7 @@ class InternalStrategyRunner:
                     }
                 },
             )
-            return
+            return set()
         # ``ControlOutcome.complete`` deliberately tolerates
         # ``pending_cancel`` (an accepted-but-unsettled cancel can still
         # fill), so this alert keys on ``outstanding`` - every bucket a ref
@@ -954,6 +959,10 @@ class InternalStrategyRunner:
                     }
                 },
             )
+        # The refs were TARGETED whether or not the broker settled the cancel:
+        # a row that left the working list this pass is explained by this
+        # sweep, not by a fill.
+        return {str(ref) for ref in refs}
 
     # ── pending (resting stop/limit) entries — #527 ──────────────────────
 
@@ -2592,11 +2601,19 @@ class InternalStrategyRunner:
             == SIGNAL_INTENT_EXIT
             for _position, signal in intents
         )
+        # #562 pre-mortem: every ref THIS pass's own sweeps retire is
+        # accumulated, so the same-bar re-entry's supersede hook can tell its
+        # pass's cancellation from a vanishing working list (a phantom fill).
+        # The expiry sweep's refs arrive as ``expired_cancelled``; the #382
+        # exit sweep's arrive here.
+        pass_retired_refs: set[str] = set()
         if has_exit_intent:
             # #382 maintainer default: a strategy exit retires this
             # deployment's still-working entry orders for the symbol first,
             # so a late fill cannot open a lot the exit already closed past.
-            await self._cancel_working_entry_orders(adapter, deployment, symbol)
+            pass_retired_refs |= await self._cancel_working_entry_orders(
+                adapter, deployment, symbol
+            )
 
         exit_cancel_bars: set[str] = set()
         # Set once a pending entry is submitted (or may have reached the
@@ -2627,7 +2644,7 @@ class InternalStrategyRunner:
                     and exit_bar not in exit_cancel_bars
                 ):
                     exit_cancel_bars.add(exit_bar)
-                    await self._cancel_working_entry_orders(
+                    pass_retired_refs |= await self._cancel_working_entry_orders(
                         adapter, deployment, symbol
                     )
             else:
@@ -2651,7 +2668,8 @@ class InternalStrategyRunner:
                         order
                         for order in resting_pendings
                         if not (
-                            self._pending_order_refs(order) & expired_cancelled
+                            self._pending_order_refs(order)
+                            & (expired_cancelled | pass_retired_refs)
                         )
                     ],
                 )

@@ -121,6 +121,18 @@ positions do count through the position read. An unreadable ledger or
 working-order read refuses the entry (`UnreadableWorkingOrdersError`),
 fail closed like the unreadable-quantity case.
 
+**Divergence from engine parity, on purpose:** the internal runner's
+per-symbol cap (`internal_max_open_per_symbol`) SUBTRACTS the resting
+pendings the incoming signal supersedes, exactly as the engine does. The
+account `max_positions` and the attributed `max_deployment_positions`
+counts do NOT subtract them — the gate has no supersede information, only
+the account's resting book. So a same-side re-signal that the engine would
+replace can be refused by the account or deployment cap, which leaves the
+old pending resting (it is nothing but conservative: the exposure it
+committed to stays counted, and the next pass cancels it when the re-signal
+is retried). The per-symbol cap remains the binding one for that signal's
+own cancel/replace.
+
 Risk policy comes exclusively from deployment/runtime config (`RiskConfig`), state
 (`current_positions`, `current_exposure`) from the portfolio/broker source of truth. The
 former `qty`/`explicit_qty` bypass around the whole risk engine is removed;
