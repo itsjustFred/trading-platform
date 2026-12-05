@@ -304,6 +304,170 @@ def test_viewer_job_spec_expressible_request(store):
     assert spec.is_single_job
 
 
+def test_spec_payload_reflects_every_request_field(store):
+    """#556: every ``ViewerJobSpecRequest`` field must reach the emitted
+    ``JobSpec`` (directly or through the gate). The two dispatch
+    projections — spec payload and legacy ``runner.cli`` flags — are
+    hand-maintained; a field wired into only one silently splits the
+    paths, so this pins the spec side field-by-field and fails on any
+    dataclass field the mapping below does not name."""
+    from runner.job_viewer import ViewerJobSpecRequest, viewer_job_spec
+
+    data_root, _sha = store
+    request = _request(
+        capital=12345.0,
+        risk_per_trade_pct=0.01,
+        max_position_pct=0.7,
+        max_leverage=3.0,
+        modeling_resolution="1-lower",
+        parameters={"fast_length": 7, "slow_length": 33, "extra": "x"},
+    )
+    spec = viewer_job_spec(request, data_dir=data_root)
+    assert spec is not None
+
+    checks = {
+        # strategy_path resolves to the registry slug, not a path.
+        "strategy_path": spec.strategy == STRATEGY_SLUG,
+        # engine is a gate input; the spec engine is always "platform".
+        "engine": spec.engine == "platform",
+        "symbols": spec.symbols == ["PARITY"],
+        "timeframe": spec.timeframes == ["1h"],
+        "start": spec.range.start.isoformat() == "2024-01-01",
+        "end": spec.range.end.isoformat() == "2024-03-01",
+        "capital": spec.initial_capital == 12345.0,
+        "risk_per_trade_pct": spec.risk_per_trade_pct == 0.01,
+        "max_position_pct": spec.max_position_exposure_pct == 0.7,
+        "max_leverage": spec.max_leverage == 3.0,
+        "modeling_resolution": spec.modeling_resolution == "1-lower",
+        "parameters": spec.params
+        == {"fast_length": 7, "slow_length": 33, "extra": "x"},
+    }
+    fields = set(ViewerJobSpecRequest.__dataclass_fields__)
+    assert set(checks) == fields, (
+        "ViewerJobSpecRequest fields missing from the spec-payload parity "
+        f"map: {sorted(fields - set(checks))}"
+    )
+    dropped = [name for name, ok in checks.items() if not ok]
+    assert not dropped, f"spec payload dropped or misrouted fields: {dropped}"
+
+
+def test_gate_pin_matches_native_engine_dataset_selection(store, monkeypatch):
+    """#556: the spec's pinned ``data.source`` must be the dataset the
+    native engine's own unfiltered ``find_dataset`` selection picks —
+    with TWO sources in the store, not just the single-source fixture
+    every other test uses."""
+    import runner.engines.native_adapter as native_adapter
+    from runner.job_viewer import viewer_job_spec
+
+    data_root, _sha = store
+    ohlcv_store.write_frame(
+        data_root,
+        "othersrc",
+        "PARITY",
+        "1h",
+        two_sided_ohlcv_frame(deterministic_ohlcv_frame(periods=1500)),
+        asset_class="equities",
+    )
+
+    selection_calls: list[str] = []
+    real_find = ohlcv_store.find_dataset
+
+    def spy(root, symbol, timeframe, **kwargs):
+        selection_calls.append(str(kwargs.get("data_source", "")))
+        return real_find(root, symbol, timeframe, **kwargs)
+
+    monkeypatch.setattr(ohlcv_store, "find_dataset", spy)
+
+    # What the legacy path's engine resolves for the same coordinates.
+    native_adapter.load_ohlcv(
+        Path(data_root), "PARITY", "1h", "2024-01-01", "2024-03-01"
+    )
+    assert selection_calls == [""], (
+        "native adapter no longer selects via unfiltered find_dataset; "
+        "the gate's pin mirror in _pinned_source must be revisited"
+    )
+
+    spec = viewer_job_spec(_request(), data_dir=data_root)
+    assert spec is not None
+    engine_pick = real_find(data_root, "PARITY", "1h")
+    assert engine_pick is not None
+    assert spec.data.source == engine_pick.source
+
+
+def test_window_probe_entry_drops_segments_outside_the_window(store):
+    """The two-sidedness probe must not read segments that cannot hold
+    in-window rows; metadata gaps keep the segment (fail toward the full
+    read ``run_job``'s own probe performs)."""
+    from dataclasses import replace
+
+    from runner.job_viewer import _window_probe_entry
+
+    data_root, _sha = store
+    entry = ohlcv_store.find_dataset(data_root, "PARITY", "1h")
+    assert entry is not None
+    fake = replace(
+        entry,
+        segments=(
+            Path("/d/old.parquet"),
+            Path("/d/mid.parquet"),
+            Path("/d/new.parquet"),
+        ),
+        file_stats={
+            "old.parquet": (10, "2020-01-01T00:00:00+00:00", "2020-02-01T00:00:00+00:00"),
+            "mid.parquet": (10, "2024-01-05T00:00:00+00:00", "2024-01-15T00:00:00+00:00"),
+            "new.parquet": (10, "2025-01-01T00:00:00+00:00", "2025-02-01T00:00:00+00:00"),
+        },
+    )
+    probe = _window_probe_entry(fake, "2024-01-01", "2024-01-31")
+    assert probe.segments == (Path("/d/mid.parquet"),)
+
+    # A segment with no declared stats is always kept.
+    gapped = replace(fake, file_stats={"mid.parquet": fake.file_stats["mid.parquet"]})
+    probe = _window_probe_entry(gapped, "2024-01-01", "2024-01-31")
+    assert set(probe.segments) == {
+        Path("/d/old.parquet"),
+        Path("/d/mid.parquet"),
+        Path("/d/new.parquet"),
+    }
+
+
+def test_manifest_rules_out_ask_side(store):
+    """Declared schema alone can prove a dataset single-price; anything
+    undeclared falls through to the real frame read."""
+    from dataclasses import replace
+
+    from runner.job_viewer import _manifest_rules_out_ask_side
+
+    data_root, _sha = store
+    entry = ohlcv_store.find_dataset(data_root, "PARITY", "1h")
+    assert entry is not None
+    segments = (Path("/d/x.parquet"),)
+
+    single = replace(
+        entry,
+        segments=segments,
+        file_columns={"x.parquet": ("open", "high", "low", "close", "volume")},
+    )
+    assert _manifest_rules_out_ask_side(single) is True
+
+    two_sided = replace(
+        entry,
+        segments=segments,
+        file_columns={"x.parquet": ("bid_open", "ask_open", "ask_close")},
+    )
+    assert _manifest_rules_out_ask_side(two_sided) is False
+
+    unknown = replace(entry, segments=segments, file_columns={})
+    assert _manifest_rules_out_ask_side(unknown) is False
+
+    partial = replace(
+        entry,
+        segments=(Path("/d/x.parquet"), Path("/d/y.parquet")),
+        file_columns={"x.parquet": ("open", "close")},
+    )
+    assert _manifest_rules_out_ask_side(partial) is False
+
+
 @pytest.mark.parametrize(
     "overrides",
     [

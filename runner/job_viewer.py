@@ -34,13 +34,15 @@ import argparse
 import shutil
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
+
 from runner import job as _job
-from runner.engines._shared import frame_has_ask_side
+from runner.engines._shared import ASK_COLUMNS, frame_has_ask_side
 from runner.job import (
     JobSpec,
     JobSpecError,
@@ -134,10 +136,83 @@ def _pinned_source(
     return source, sha, entry
 
 
+def _stat_timestamp(value: Any) -> pd.Timestamp:
+    stamp = pd.Timestamp(str(value))
+    if stamp.tzinfo is None:
+        stamp = stamp.tz_localize("UTC")
+    return stamp.tz_convert("UTC")
+
+
+def _window_probe_entry(entry: Any, start: str, end: str) -> Any:
+    """``entry`` narrowed to manifest-declared segments overlapping the window.
+
+    ``read_frame`` concatenates EVERY declared segment before the date
+    filter runs, so the unfiltered probe loads the dataset's full history
+    into the viewer process on each dispatch. ``file_stats`` carries
+    per-file ``(rows, first, last)`` coverage, so segments that cannot
+    hold an in-window row are dropped before the read. Any metadata gap
+    keeps the segment — the probe fails toward today's full read, never
+    toward a narrower answer than ``run_job``'s own probe would give.
+    """
+    segments = tuple(getattr(entry, "segments", ()) or ())
+    stats = getattr(entry, "file_stats", None) or {}
+    if not segments or not stats:
+        return entry
+    try:
+        low = ohlcv_store.parse_date_bound(start, is_end=False)
+        high = ohlcv_store.parse_date_bound(end, is_end=True)
+    except Exception:  # except-kind: best-effort - unparseable bounds keep the full probe
+        return entry
+    keep: list[Any] = []
+    for segment in segments:
+        declared = stats.get(Path(segment).name)
+        if declared is None:
+            keep.append(segment)
+            continue
+        _rows, first, last = declared
+        try:
+            first_ts = _stat_timestamp(first)
+            last_ts = _stat_timestamp(last)
+        except (TypeError, ValueError):
+            keep.append(segment)
+            continue
+        if last_ts < low or first_ts > high:
+            continue
+        keep.append(segment)
+    if not keep or len(keep) == len(segments):
+        return entry
+    return replace(entry, segments=tuple(keep))
+
+
+def _manifest_rules_out_ask_side(entry: Any) -> bool:
+    """True when every segment's declared columns lack the ``ask_*`` quotes.
+
+    Writers record each file's schema in the manifest at publish time, so
+    a dataset whose files declare no ``ASK_COLUMNS`` cannot produce the
+    non-NaN ask side ``frame_has_ask_side`` requires — the frame read is
+    skipped entirely. Any segment without declared columns makes the
+    answer unknown and the probe falls through to the real read.
+    """
+    columns_map = getattr(entry, "file_columns", None) or {}
+    segments = tuple(getattr(entry, "segments", ()) or ())
+    if not segments or not columns_map:
+        return False
+    for segment in segments:
+        declared = columns_map.get(Path(segment).name)
+        if declared is None:
+            return False
+        if any(str(column).lower() in ASK_COLUMNS for column in declared):
+            return False
+    return True
+
+
 def _frame_is_two_sided(entry: Any, start: str, end: str) -> bool:
     """Mirror ``run_job``'s ``fills: bid_ask`` probe on the same window."""
+    probe = _window_probe_entry(entry, start, end)
+    if _manifest_rules_out_ask_side(probe):
+        return False
     try:
-        frame = ohlcv_store.read_frame(entry, start=start, end=end)
+        frame = ohlcv_store.read_frame(probe, start=start, end=end)
     except Exception:  # except-kind: best-effort - unreadable frame declines spec path
         return False
     return bool(frame.empty) or frame_has_ask_side(frame)
@@ -223,17 +298,24 @@ def viewer_job_spec(
     ``None`` means "not spec-expressible": the caller keeps the legacy
     ``runner.cli run`` subprocess. Every check here fails CLOSED toward the
     legacy path — the spec is only emitted when the job path is provably the
-    same run the flags would have produced.
+    same run the flags would have produced. Each decline is logged so a gate
+    that starts refusing everything is visible instead of silently falling
+    back forever.
     """
+
+    def _decline(reason: str) -> JobSpec | None:
+        logger.info("job-spec gate declined spec dispatch: %s", reason)
+        return None
+
     # engine: only the platform's native engine maps onto spec engine
     # "platform"; lean/pynecore are frozen and stay on the legacy command.
     if str(request.engine or "").strip().casefold() != "native":
-        return None
+        return _decline(f"engine {request.engine!r} is not native")
     # data_source: ``runner.cli run`` has no --data-source flag (the viewer's
     # flag is a pre-existing dead end), so a filtered request can never be
     # expressed — keep today's behaviour, error surface included.
     if str(data_source or "").strip():
-        return None
+        return _decline(f"data_source {data_source!r} has no spec equivalent")
     # Single symbol only: a spec expands symbols into SEPARATE single-symbol
     # jobs, each with its own capital — not the shared-capital multi-symbol
     # run the viewer's --symbols list means.
@@ -242,21 +324,24 @@ def viewer_job_spec(
     # auto-detection, which the spec cannot express.
     dates = _iso_date_range(request.start, request.end)
     if symbol is None or dates is None:
-        return None
+        return _decline(
+            f"symbols {request.symbols!r} / range {request.start!r}..{request.end!r} "
+            "are not a single symbol with ISO dates"
+        )
     start_text, end_text = dates
 
     registry = _registry_strategy(Path(request.strategy_path), Path(strategies_dir))
     if registry is None:
-        return None
+        return _decline(f"strategy {request.strategy_path} is not registry-resolvable")
     slug, _resolved = registry
 
     data_root = Path(data_dir) if str(data_dir or "").strip() else DATA_DIR
     pinned = _pinned_source(data_root, symbol, request.timeframe)
     if pinned is None:
-        return None
+        return _decline(f"no pinnable two-sided dataset for {symbol}/{request.timeframe}")
     source, sha, entry = pinned
     if not _frame_is_two_sided(entry, start_text, end_text):
-        return None
+        return _decline(f"{symbol}/{request.timeframe} window is not two-sided")
 
     try:
         return JobSpec.model_validate(
@@ -270,7 +355,8 @@ def viewer_job_spec(
                 sha=sha,
             )
         )
-    except Exception:  # except-kind: best-effort - spec validation failure keeps legacy dispatch
+    except Exception as exc:  # except-kind: best-effort - invalid spec keeps legacy dispatch
+        logger.info("job-spec gate spec validation failed: %s", exc)
         return None
 
 
@@ -375,14 +461,19 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.command == "run":
-        run_spec_backtest(
-            args.spec,
-            name=args.name,
-            data_dir=args.data_dir,
-            backtests_dir=args.backtests_dir,
-            strategies_dir=args.strategies_dir,
-            progress_stdout=bool(args.progress_stdout),
-        )
+        try:
+            run_spec_backtest(
+                args.spec,
+                name=args.name,
+                data_dir=args.data_dir,
+                backtests_dir=args.backtests_dir,
+                strategies_dir=args.strategies_dir,
+                progress_stdout=bool(args.progress_stdout),
+            )
+        finally:
+            # The viewer hands us a delete=False temp spec; once loaded it is
+            # ours to remove so a killed parent cannot leak /tmp files.
+            Path(args.spec).unlink(missing_ok=True)
         return 0
     return 2
 

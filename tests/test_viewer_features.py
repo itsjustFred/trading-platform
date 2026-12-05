@@ -4242,6 +4242,107 @@ def test_backtest_run_keeps_cli_fallback_for_multi_symbol_request(
     assert captured_cmd[:4] == [sys.executable, "-u", "-m", "runner.cli"]
 
 
+def _cmd_flag_value(cmd: list[str], flag: str) -> str:
+    return cmd[cmd.index(flag) + 1]
+
+
+def test_legacy_command_covers_every_gate_request_field(
+    viewer_client, monkeypatch, tmp_path
+):
+    """#556: the legacy ``runner.cli run`` flag list is the second
+    projection of the same request the spec payload projects. Every
+    ``ViewerJobSpecRequest`` field must land on a CLI flag, or the two
+    dispatch paths silently diverge for that knob. The gate is patched
+    to decline so the REAL ``_build_command`` argv is captured."""
+    import runner.job_viewer as job_viewer_module
+    from runner.job_viewer import ViewerJobSpecRequest
+
+    viewer_app_module, captured_cmd = _viewer_backtest_dispatch_setup(
+        monkeypatch, tmp_path, symbols=["PARITY"]
+    )
+    monkeypatch.setattr(job_viewer_module, "viewer_job_spec", lambda *a, **k: None)
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": ["PARITY"],
+            "timeframe": "1h",
+            "data_source": "duka",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+            "capital": 250000,
+            "risk_per_trade_pct": 0.01,
+            "max_position_pct": 0.7,
+            "max_leverage": 3.0,
+            "modeling_resolution": "1-lower",
+            "parameters": {"fast_length": 7, "slow_length": 33},
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
+    assert task["status"] == "completed", task.get("error")
+    assert captured_cmd[:4] == [sys.executable, "-u", "-m", "runner.cli"]
+
+    expected_flags = {
+        "strategy_path": "--strategy",
+        "engine": "--engine",
+        "symbols": "--symbols",
+        "timeframe": "--timeframe",
+        "start": "--start",
+        "end": "--end",
+        "capital": "--capital",
+        "risk_per_trade_pct": "--risk-pct",
+        "max_position_pct": "--max-position-pct",
+        "max_leverage": "--max-leverage",
+        "modeling_resolution": "--intrabar-resolution",
+        "parameters": "--params",
+    }
+    fields = set(ViewerJobSpecRequest.__dataclass_fields__)
+    assert set(expected_flags) == fields, (
+        "ViewerJobSpecRequest fields missing from the legacy-flag parity "
+        f"map: {sorted(fields - set(expected_flags))}"
+    )
+    for flag in expected_flags.values():
+        assert flag in captured_cmd, f"legacy command dropped {flag}: {captured_cmd}"
+
+    assert _cmd_flag_value(captured_cmd, "--engine") == "native"
+    assert _cmd_flag_value(captured_cmd, "--timeframe") == "1h"
+    assert _cmd_flag_value(captured_cmd, "--data-source") == "duka"
+    assert _cmd_flag_value(captured_cmd, "--start") == "2024-01-01"
+    assert _cmd_flag_value(captured_cmd, "--end") == "2024-01-20"
+    assert float(_cmd_flag_value(captured_cmd, "--capital")) == 250000
+    assert float(_cmd_flag_value(captured_cmd, "--risk-pct")) == 0.01
+    assert float(_cmd_flag_value(captured_cmd, "--max-position-pct")) == 0.7
+    assert float(_cmd_flag_value(captured_cmd, "--max-leverage")) == 3.0
+    assert _cmd_flag_value(captured_cmd, "--intrabar-resolution") == "1-lower"
+    assert "PARITY" in captured_cmd[captured_cmd.index("--symbols") + 1 :]
+    assert json.loads(_cmd_flag_value(captured_cmd, "--params")) == {
+        "fast_length": 7,
+        "slow_length": 33,
+    }
+
+
+def test_emit_progress_stdout_round_trips_through_runner_stage_parser(capsys):
+    """#556: ``runner.job.emit_progress_stdout`` writes the wire format and
+    ``viewer.main._backtest_runner_stage`` parses it — pin the round trip
+    so the two sides cannot drift apart silently."""
+    import viewer.main as viewer_app_module
+    from runner.job import emit_progress_stdout
+
+    emit_progress_stdout(42.5, "Loading markets")
+    raw = capsys.readouterr().out.strip().splitlines()[-1]
+    assert raw == "PROGRESS:42.50:Loading markets"
+    parsed = viewer_app_module._backtest_runner_log_message(raw)
+    stage = viewer_app_module._backtest_runner_stage(parsed)
+    assert stage is not None
+    percent, _message = stage
+    assert percent == pytest.approx(45.0 + 42.5 * 0.55)
+
+
 def test_job_spec_request_covers_every_backtest_run_request_field():
     """#556: ``ViewerJobSpecRequest`` is a hand-copied projection of
     ``BacktestRunRequest`` — a new payload field must be forwarded to the
