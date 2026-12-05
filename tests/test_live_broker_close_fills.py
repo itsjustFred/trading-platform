@@ -37,6 +37,7 @@ from tests.builders import make_live_deployment, make_live_signal
 from tests.conftest import seed_live_deployments
 from tests.fakes.alpaca import (
     FakeAlpacaOrder,
+    FakeAlpacaPositionRow,
     FakeAlpacaTradeUpdate,
     FakeAlpacaTradingClient,
 )
@@ -520,16 +521,15 @@ def test_a_submitted_bracket_teaches_the_adapter_its_legs(database, monkeypatch)
         alpaca_module, "set_live_signal_broker_order_id", lambda *_a, **_k: True
     )
     client = FakeAlpacaTradingClient()
-    client.submit_order = lambda order_data=None: _parent_order(
-        legs=[_leg(), _leg(order_id="99999999-8888-4777-8666-555555555555", order_type="limit")]
-    )
     adapter = _alpaca_adapter(client=client)
 
-    assert asyncio.run(adapter.submit_order(_entry_signal(), qty=1.0)) == PARENT_ORDER_ID
+    order_id = asyncio.run(adapter.submit_order(_entry_signal(), qty=1.0))
 
+    parent = client.submissions[0]
+    assert order_id == parent.id
+    assert len(parent.legs) == 2
     assert adapter._bracket_leg_order_id_to_signal_id == {
-        STOP_LEG_ID: canonical_signal_id,
-        "99999999-8888-4777-8666-555555555555": canonical_signal_id,
+        leg.id: canonical_signal_id for leg in parent.legs
     }
 
 
@@ -1488,14 +1488,15 @@ def test_placing_reprotect_protection_registers_its_legs(database) -> None:
     parent = _persist_entry(database)
     exit_id = _persist_exit_signal(database)
     adapter = _alpaca_adapter()
-    oco = _reprotect_order(
-        client_order_id=f"{parent}-reprotect-{exit_id}",
-        legs=[
-            _reprotect_leg(order_id=REPROTECT_SL_LEG_ID),
+    # Re-protection sells against the remainder's position: the fake refuses
+    # a sell the book cannot cover, so seed the position it protects.
+    client = FakeAlpacaTradingClient(
+        positions=[
+            FakeAlpacaPositionRow(symbol="AAPL", qty=10.0, avg_entry_price=95.0)
         ],
+        # Between the stop (190) and the take profit (210): both legs rest.
+        mark_prices={"AAPL": 200.0},
     )
-    client = FakeAlpacaTradingClient()
-    client.submit_order = lambda order_data=None: oco
     plan = {
         "symbol": "AAPL",
         "side": "sell",
@@ -1512,9 +1513,11 @@ def test_placing_reprotect_protection_registers_its_legs(database) -> None:
     )
 
     assert placed is True
+    oco = client.submissions[0]
+    assert len(oco.legs) == 1, "an OCO nests only its stop leg; the parent IS the TP"
     assert adapter._bracket_leg_order_id_to_signal_id == {
-        REPROTECT_PARENT_ID: parent,
-        REPROTECT_SL_LEG_ID: parent,
+        oco.id: parent,
+        oco.legs[0].id: parent,
     }
 
 
@@ -1524,13 +1527,13 @@ def test_placing_a_lone_reprotect_stop_registers_the_order_id(database) -> None:
     parent = _persist_entry(database)
     exit_id = _persist_exit_signal(database)
     adapter = _alpaca_adapter()
-    lone = _reprotect_order(
-        client_order_id=f"{parent}-reprotect-{exit_id}",
-        order_id=REPROTECT_LONE_ID,
-        legs=None,
+    client = FakeAlpacaTradingClient(
+        positions=[
+            FakeAlpacaPositionRow(symbol="AAPL", qty=10.0, avg_entry_price=95.0)
+        ],
+        # Between the stop (190) and the take profit (210): both legs rest.
+        mark_prices={"AAPL": 200.0},
     )
-    client = FakeAlpacaTradingClient()
-    client.submit_order = lambda order_data=None: lone
     plan = {
         "symbol": "AAPL",
         "side": "sell",
@@ -1547,7 +1550,7 @@ def test_placing_a_lone_reprotect_stop_registers_the_order_id(database) -> None:
     )
 
     assert adapter._bracket_leg_order_id_to_signal_id == {
-        REPROTECT_LONE_ID: parent
+        client.submissions[0].id: parent
     }
 
 
@@ -1623,7 +1626,7 @@ def test_a_registered_reprotect_leg_fill_with_a_uuid_client_order_id_is_booked(
     adapter = _alpaca_adapter()
     asyncio.run(
         adapter._register_reprotect_attribution(
-            SimpleNamespace(),
+            FakeAlpacaTradingClient(),
             {"entry_signal_id": parent},
             _reprotect_order(
                 client_order_id=f"{parent}-reprotect-{exit_id}",

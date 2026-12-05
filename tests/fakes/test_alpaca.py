@@ -8,9 +8,11 @@ so a fake that silently stopped modelling Alpaca breaks here first.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from alpaca.common.exceptions import APIError
@@ -20,12 +22,15 @@ from alpaca.trading.requests import (
     LimitOrderRequest,
     MarketOrderRequest,
     ReplaceOrderRequest,
+    StopLimitOrderRequest,
     StopLossRequest,
+    StopOrderRequest,
     TakeProfitRequest,
 )
 
 from tests.fakes.alpaca import (
     ALPACA_DEFAULT_PAGE_SIZE,
+    FakeAlpacaPositionRow,
     FakeAlpacaTradingClient,
     FakeTradingStream,
     _float,
@@ -264,6 +269,216 @@ def test_a_marketable_limit_order_fills_at_the_mark_not_the_limit() -> None:
     assert order.filled_avg_price == pytest.approx(100.0)
 
 
+def _sell(symbol: str = AAPL, qty: float = 10.0, **kwargs) -> Any:
+    """The sell-side mirror of ``_buy``: market by default, limit on request."""
+    client_order_id = kwargs.pop("client_order_id", f"signal-{symbol}")
+    limit_price = kwargs.pop("limit_price", None)
+    base = dict(
+        symbol=symbol,
+        qty=qty,
+        side=OrderSide.SELL,
+        time_in_force=kwargs.pop("time_in_force", TimeInForce.GTC),
+        client_order_id=client_order_id,
+    )
+    if limit_price is None:
+        return MarketOrderRequest(**base, **kwargs)
+    return LimitOrderRequest(limit_price=limit_price, **base, **kwargs)
+
+
+def test_a_sell_limit_order_rests_until_the_mark_reaches_it() -> None:
+    """A sell limit executes once the market is at or above it."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0}, allow_shorting=True)
+    order = client.submit_order(_sell(limit_price=105.0))
+
+    client.advance(60.0)
+    assert order.filled_qty == 0.0, "a limit above the mark does not fill a sell"
+
+    client.set_mark_price(AAPL, 105.0)
+    client.advance(1.0)
+    assert order.filled_qty == 10.0
+    assert order.filled_avg_price == pytest.approx(105.0)
+
+
+def test_a_buy_stop_order_fills_once_the_mark_reaches_the_stop() -> None:
+    """A plain buy stop rests below the mark and fills when the mark rises to it."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    order = client.submit_order(
+        StopOrderRequest(
+            symbol=AAPL,
+            qty=10.0,
+            side=OrderSide.BUY,
+            stop_price=105.0,
+            time_in_force=TimeInForce.GTC,
+            client_order_id="signal-stop-buy",
+        )
+    )
+
+    client.advance(60.0)
+    assert order.filled_qty == 0.0
+
+    client.set_mark_price(AAPL, 105.0)
+    client.advance(1.0)
+    assert order.filled_qty == 10.0
+
+
+def test_a_sell_stop_order_fills_once_the_mark_reaches_the_stop() -> None:
+    """A plain sell stop rests above the mark and fills when the mark falls to it."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0}, allow_shorting=True)
+    order = client.submit_order(
+        StopOrderRequest(
+            symbol=AAPL,
+            qty=10.0,
+            side=OrderSide.SELL,
+            stop_price=95.0,
+            time_in_force=TimeInForce.GTC,
+            client_order_id="signal-stop-sell",
+        )
+    )
+
+    client.advance(60.0)
+    assert order.filled_qty == 0.0
+
+    client.set_mark_price(AAPL, 95.0)
+    client.advance(1.0)
+    assert order.filled_qty == 10.0
+
+
+def test_a_buy_stop_limit_waits_for_the_stop_then_works_as_a_limit() -> None:
+    """A buy stop-limit rests until the mark reaches the stop, then fills at
+    the limit or better - and the trigger persists if the mark retreats."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    order = client.submit_order(
+        StopLimitOrderRequest(
+            symbol=AAPL,
+            qty=10.0,
+            side=OrderSide.BUY,
+            stop_price=105.0,
+            limit_price=103.0,
+            time_in_force=TimeInForce.GTC,
+            client_order_id="signal-stop-limit-buy",
+        )
+    )
+
+    client.advance(60.0)
+    assert order.filled_qty == 0.0, "below the stop the order cannot fill"
+
+    # The stop triggers at 106 but the limit (103) is not yet marketable.
+    client.set_mark_price(AAPL, 106.0)
+    client.advance(1.0)
+    assert order.filled_qty == 0.0, "triggered, but the limit has not been reached"
+
+    # The mark retreats below the stop: the trigger must persist, and the
+    # limit is now marketable (101 <= 103), so the order fills at the mark.
+    client.set_mark_price(AAPL, 101.0)
+    client.advance(1.0)
+    assert order.filled_qty == 10.0
+    assert order.filled_avg_price == pytest.approx(101.0)
+
+
+def test_a_sell_stop_limit_waits_for_the_stop_then_works_as_a_limit() -> None:
+    """A sell stop-limit rests until the mark falls to the stop, then fills at
+    the limit or better - and the trigger persists if the mark recovers."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0}, allow_shorting=True)
+    order = client.submit_order(
+        StopLimitOrderRequest(
+            symbol=AAPL,
+            qty=10.0,
+            side=OrderSide.SELL,
+            stop_price=95.0,
+            limit_price=97.0,
+            time_in_force=TimeInForce.GTC,
+            client_order_id="signal-stop-limit-sell",
+        )
+    )
+
+    client.advance(60.0)
+    assert order.filled_qty == 0.0, "above the stop the order cannot fill"
+
+    # The stop triggers at 94 but the limit (97) is not yet marketable.
+    client.set_mark_price(AAPL, 94.0)
+    client.advance(1.0)
+    assert order.filled_qty == 0.0, "triggered, but the limit has not been reached"
+
+    # The mark recovers above the stop: the trigger must persist, and the
+    # limit is now marketable (99 >= 97), so the order fills at the mark.
+    client.set_mark_price(AAPL, 99.0)
+    client.advance(1.0)
+    assert order.filled_qty == 10.0
+    assert order.filled_avg_price == pytest.approx(99.0)
+
+
+def test_a_stop_limit_bracket_leg_waits_for_its_stop() -> None:
+    """A bracket stop-loss carrying a limit price is a stop-limit leg: it must
+    not fill the moment the parent fills - the stop has to trigger first."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    order = client.submit_order(
+        MarketOrderRequest(
+            symbol=AAPL,
+            qty=10.0,
+            side=OrderSide.BUY,
+            time_in_force=TimeInForce.GTC,
+            order_class=OrderClass.BRACKET,
+            stop_loss=StopLossRequest(stop_price=95.0, limit_price=94.0),
+            take_profit=TakeProfitRequest(limit_price=110.0),
+            client_order_id="signal-bracket-stop-limit",
+        )
+    )
+    client.advance(30.0)
+    assert order.filled_qty == 10.0
+    stop = order.legs[0]
+    assert stop.stop_price == 95.0 and stop.limit_price == 94.0
+
+    client.advance(60.0)
+    assert str(stop.status.value) != "filled", (
+        "the stop-limit leg filled without its stop ever triggering"
+    )
+
+    client.set_mark_price(AAPL, 95.0)
+    client.advance(1.0)
+    assert str(stop.status.value) == "filled"
+    assert stop.filled_avg_price == pytest.approx(95.0)
+
+
+def test_an_oco_exit_order_is_the_take_profit_with_a_working_stop_leg() -> None:
+    """Alpaca's OCO parent IS the take-profit: the limit price arrives on
+    ``take_profit.limit_price``, only the stop-loss nests as a child, and the
+    child works from the start on the SAME side as the parent."""
+    client = FakeAlpacaTradingClient(
+        mark_prices={AAPL: 100.0},
+        positions=[
+            FakeAlpacaPositionRow(symbol=AAPL, qty=10.0, avg_entry_price=100.0)
+        ],
+    )
+
+    oco = client.submit_order(
+        LimitOrderRequest(
+            symbol=AAPL,
+            qty=6.0,
+            side=OrderSide.SELL,
+            time_in_force=TimeInForce.GTC,
+            order_class=OrderClass.OCO,
+            take_profit=TakeProfitRequest(limit_price=210.0),
+            stop_loss=StopLossRequest(stop_price=190.0),
+            client_order_id="oco-exit",
+        )
+    )
+
+    assert oco.limit_price == pytest.approx(210.0), "the parent carries the TP price"
+    (leg,) = oco.legs
+    assert leg.side == OrderSide.SELL, "an OCO leg is the parent's side, not opposing"
+    assert leg.stop_price == pytest.approx(190.0)
+    assert str(leg.status.value) == "new", "the stop protects now, not after a parent fill"
+    assert client.reserved_qty(AAPL) == pytest.approx(6.0), (
+        "the pair reserves the shared quantity once, not twice"
+    )
+
+    client.set_mark_price(AAPL, 190.0)
+    client.advance(5.0)
+
+    assert str(leg.status.value) == "filled"
+    assert str(oco.status.value) == "canceled", "the take-profit leg is removed"
+
+
 # ── the listing ──────────────────────────────────────────────────────────────
 
 
@@ -378,6 +593,18 @@ def test_get_order_by_client_id_never_returns_bracket_legs() -> None:
 
     assert fetched.id == parent.id
     assert fetched.legs == []
+
+
+def test_the_order_lookups_take_the_same_parameter_names_as_alpaca_py() -> None:
+    """The adapter may call these by keyword (``filter=``), so a fake whose
+    parameter names drift from ``TradingClient`` would raise ``TypeError`` on
+    a path the adapter then silently retries flat."""
+    from alpaca.trading.client import TradingClient
+
+    for name in ("get_order_by_id", "get_order_by_client_id"):
+        real = list(inspect.signature(getattr(TradingClient, name)).parameters)
+        fake = list(inspect.signature(getattr(FakeAlpacaTradingClient, name)).parameters)
+        assert fake == real, f"{name}: fake takes {fake}, alpaca-py takes {real}"
 
 
 # ── the position book ────────────────────────────────────────────────────────

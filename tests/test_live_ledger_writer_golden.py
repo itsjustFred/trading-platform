@@ -649,7 +649,10 @@ def _ctrader_adapter(
                 "EURUSD",
                 CTRADER_SYMBOL_ID,
                 digits=5,
-                lot_size=100_000.0,  # volume_per_qty = lotSize / 100 = 1000.0
+                # lotSize only feeds ProtoOASymbol detail rows the fake
+                # replays verbatim; no conversion reads it back, so it need
+                # not agree with the adapter's volume_per_qty below.
+                lot_size=100_000.0,
                 min_volume=1,
                 step_volume=1,
             )
@@ -1561,7 +1564,7 @@ def _ctrader_fill_event_with_order_cumulative(
 
     Hand-rolled rather than a ``ProtoOAExecutionEvent`` because the cases
     under test (NaN, zero, negative cumulative) cannot all be expressed in
-    the proto's int32 field - the adapter's guard exists for broker data it
+    the proto's int64 field - the adapter's guard exists for broker data it
     does not understand, so the double may carry values the wire cannot.
     """
     _m, mm = _ctrader_messages()
@@ -1622,7 +1625,7 @@ def test_ctrader_recovered_deal_with_unusable_cumulative_stores_nothing(
     deal.utcLastUpdateTimestamp = 0
     deal.commission = 0
     deal.moneyDigits = 2
-    # NaN cannot be expressed in the proto's int32 executedVolume; the order
+    # NaN cannot be expressed in the proto's int64 executedVolume; the order
     # stays a plain double because this test feeds the adapter values the
     # wire cannot carry.
     order = SimpleNamespace(

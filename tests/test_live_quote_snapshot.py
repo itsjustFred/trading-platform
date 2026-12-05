@@ -1028,7 +1028,7 @@ def test_ctrader_submit_puts_the_order_label_on_the_wire(db, monkeypatch) -> Non
             app_id="app", app_secret="secret", access_token="token", account_id="46736452"
         )
 
-        async def _run() -> None:
+        async def _run() -> str:
             adapter._loop = asyncio.get_running_loop()
             from live_runner.account_discovery import _without_installed_reactor
 
@@ -1047,10 +1047,11 @@ def test_ctrader_submit_puts_the_order_label_on_the_wire(db, monkeypatch) -> Non
                 timestamp=NOW,
                 metadata={"stop_loss": 1.23, "take_profit": 1.24},
             )
-            await adapter.submit_order(signal, qty=1.0)
+            return await adapter.submit_order(signal, qty=1.0)
 
-        asyncio.run(_run())
+        result = asyncio.run(_run())
 
+    assert result == str(next(iter(broker.orders)))
     # DEPLOYMENT's seeded strategy is "quote-snapshot" on account
     # 'acct-quote-snapshot'; the adapter's account has no sibling deployments,
     # so the prefix stays at the 8-char minimum.

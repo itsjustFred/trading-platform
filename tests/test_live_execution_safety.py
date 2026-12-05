@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -171,6 +172,10 @@ def _brokered_ctrader_adapter(
 
     adapter._send_request_with_refresh_retry = _send  # type: ignore[assignment]
     adapter._fake_broker = broker
+    # reconcile_executions and the order paths gate on a live client and an
+    # authenticated session; without these the fake wire is never reached.
+    adapter._client = object()
+    adapter._authenticated = True
     return module, adapter, broker
 
 
@@ -870,6 +875,101 @@ def test_alpaca_discord_redelivery_submits_once_with_canonical_signal_id(monkeyp
     assert isinstance(persisted_stamps[0][1], datetime), (
         "submit/ack stamps must be real datetimes, not swallowed kwargs"
     )
+
+
+def _discord_redelivery_signals(canonical_signal_id: str) -> tuple[LiveSignal, LiveSignal]:
+    first = LiveSignal(
+        id=UUID(canonical_signal_id),
+        deployment_id="dep-1",
+        symbol="AAPL",
+        action="buy",
+        theoretical_price=100.0,
+        timestamp=datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc),
+        metadata={
+            "qty": 1.0,
+            "discord_message_id": "discord-123",
+            "stop_loss": 95.0,
+            "take_profit": 110.0,
+        },
+    )
+    redelivery = LiveSignal(
+        id=uuid4(),
+        deployment_id="dep-1",
+        symbol="AAPL",
+        action="buy",
+        theoretical_price=100.0,
+        timestamp=datetime(2026, 7, 15, 10, 1, tzinfo=timezone.utc),
+        metadata={
+            "qty": 1.0, "discord_message_id": "discord-123",
+            "stop_loss": 95.0,
+            "take_profit": 110.0,
+        },
+    )
+    return first, redelivery
+
+
+def _discord_redelivery_adapter(monkeypatch, canonical_signal_id: str):
+    """Adapter + fake client wired so the first submit books and every
+    redelivery resolves to the same canonical signal id."""
+    from live_runner import alpaca_adapter as module
+
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    adapter._connected = True
+    client = FakeAlpacaTradingClient()
+    adapter._trading_client = client
+    save_results = iter(
+        [(canonical_signal_id, True), (canonical_signal_id, False)]
+    )
+    monkeypatch.setattr(module, "save_live_signal", lambda _signal: next(save_results))
+    monkeypatch.setattr(
+        module,
+        "set_live_signal_broker_order_id",
+        lambda sid, oid, **_kwargs: True,
+    )
+    return adapter, client
+
+
+def test_alpaca_redelivery_fails_closed_when_broker_recovery_fails(monkeypatch):
+    """Canonical signal exists but the broker lookup itself fails: the adapter
+    must refuse rather than risk a duplicate live order."""
+    canonical_signal_id = str(uuid4())
+    adapter, client = _discord_redelivery_adapter(monkeypatch, canonical_signal_id)
+    first, redelivery = _discord_redelivery_signals(canonical_signal_id)
+
+    assert asyncio.run(adapter.submit_order(first, qty=1.0))
+    # The redelivery asks a client whose book never saw the order: the
+    # client-id lookup misses and recovery must fail closed.
+    empty_client = FakeAlpacaTradingClient()
+    adapter._trading_client = empty_client
+
+    with pytest.raises(RuntimeError, match="broker recovery failed"):
+        asyncio.run(adapter.submit_order(redelivery, qty=1.0))
+
+    assert len(client.submissions) == 1
+    assert client.submissions[0].client_order_id == canonical_signal_id
+    assert empty_client.submissions == []
+    assert empty_client.order_by_client_id_calls == [canonical_signal_id]
+
+
+def test_alpaca_redelivery_fails_closed_when_recovered_order_has_no_id(monkeypatch):
+    """A broker answer without a usable order id pins the 'without a
+    recoverable broker order id' refusal branch."""
+    canonical_signal_id = str(uuid4())
+    adapter, _client = _discord_redelivery_adapter(monkeypatch, canonical_signal_id)
+    first, redelivery = _discord_redelivery_signals(canonical_signal_id)
+
+    assert asyncio.run(adapter.submit_order(first, qty=1.0))
+    adapter._trading_client = FakeAlpacaTradingClient()
+    monkeypatch.setattr(
+        adapter._trading_client,
+        "get_order_by_client_id",
+        lambda _cid: SimpleNamespace(id=None),
+    )
+
+    with pytest.raises(RuntimeError, match="without a recoverable broker order id"):
+        asyncio.run(adapter.submit_order(redelivery, qty=1.0))
+
+    assert adapter._trading_client.submissions == []
 
 
 def test_alpaca_redelivery_recovers_accepted_order_without_resubmitting(monkeypatch):
@@ -4446,6 +4546,12 @@ def test_ctrader_reconcile_recovers_accepted_order_before_local_id_persistence(m
     assert saved[0].signal_id == UUID(signal_id)
     assert saved[0].broker_order_id == "45678"
     assert saved[0].dedupe_key == "ctrader:deal:999"
+    # The old _send double refused any unexpected request type; keep that
+    # guarantee explicit now that the fake answers every real request.
+    assert not any(
+        isinstance(request, (_m.ProtoOANewOrderReq, _m.ProtoOAClosePositionReq))
+        for request in requests
+    ), "reconcile must never submit or close orders"
 
 
 def test_ctrader_discord_redelivery_uses_canonical_signal_without_resubmitting(monkeypatch):
@@ -4898,15 +5004,18 @@ def test_ctrader_order_recovery_refuses_two_non_closing_matches():
 
 def test_ctrader_reconcile_skips_signals_without_broker_order_id(monkeypatch):
     """cTrader reconcile must skip signals that have no broker_order_id persisted."""
-    module, adapter, _broker = _brokered_ctrader_adapter()
+    module, adapter, broker = _brokered_ctrader_adapter()
     signal_id = str(uuid4())
+    looked_up: list[str] = []
 
     monkeypatch.setattr(
         module, "list_live_signal_ids_for_reconciliation", lambda _account_id, _limit: [signal_id]
     )
     # Return empty string for broker_order_id -> signal never reached broker
     monkeypatch.setattr(
-        module, "get_live_signal_broker_order_id", lambda _sid: ""
+        module,
+        "get_live_signal_broker_order_id",
+        lambda sid: looked_up.append(sid) or "",
     )
     monkeypatch.setattr(module, "get_live_signal_timestamp", lambda _sid: None)
     saved: list[LiveExecution] = []
@@ -4916,12 +5025,20 @@ def test_ctrader_reconcile_skips_signals_without_broker_order_id(monkeypatch):
 
     assert recovered == 0
     assert saved == []
+    assert looked_up == [signal_id], (
+        "reconcile returned before the per-signal pass; the skip was never exercised"
+    )
+    _m, _mm = _ctrader_messages()
+    assert not any(
+        isinstance(request, _m.ProtoOAOrderDetailsReq) for request in broker.requests
+    ), "a signal with no broker_order_id must not reach the order-details fetch"
 
 
 def test_ctrader_reconcile_skips_non_numeric_broker_order_ids(monkeypatch):
     """cTrader reconcile must skip Alpaca-style UUID broker_order_ids (non-numeric)."""
-    module, adapter, _broker = _brokered_ctrader_adapter()
+    module, adapter, broker = _brokered_ctrader_adapter()
     signal_id = str(uuid4())
+    looked_up: list[str] = []
 
     monkeypatch.setattr(
         module, "list_live_signal_ids_for_reconciliation", lambda _account_id, _limit: [signal_id]
@@ -4930,7 +5047,7 @@ def test_ctrader_reconcile_skips_non_numeric_broker_order_ids(monkeypatch):
     monkeypatch.setattr(
         module,
         "get_live_signal_broker_order_id",
-        lambda _sid: "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+        lambda sid: looked_up.append(sid) or "f47ac10b-58cc-4372-a567-0e02b2c3d479",
     )
     saved: list[LiveExecution] = []
     monkeypatch.setattr(module, "save_live_execution", lambda e: saved.append(e) or True)
@@ -4939,6 +5056,13 @@ def test_ctrader_reconcile_skips_non_numeric_broker_order_ids(monkeypatch):
 
     assert recovered == 0
     assert saved == []
+    assert looked_up == [signal_id], (
+        "reconcile returned before the per-signal pass; the skip was never exercised"
+    )
+    _m, _mm = _ctrader_messages()
+    assert not any(
+        isinstance(request, _m.ProtoOAOrderDetailsReq) for request in broker.requests
+    ), "a non-numeric broker_order_id must not reach the order-details fetch"
 
 
 # ── Service restart semantics ──────────────────────────────────────────────────
