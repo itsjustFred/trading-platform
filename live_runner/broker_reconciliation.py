@@ -640,12 +640,13 @@ def _resolver_budget_cause(*, seconds_left: float, reads_pending: bool) -> str:
     """WHICH resolver bound tripped, for a budget-exhausted finding's detail.
 
     The three bounds have different lifetimes and an operator must be able to
-    tell them apart: an earlier read of THIS pass's own phase still running (a
-    wedged read keeps tripping it until the read lands), the phase deadline, or
-    the lookup cap. Deciding it here - not inside the caller's
-    ``budget_cause=`` expression - keeps the reported cause and the check that
-    tripped ordered the same way. Called only once the caller has established
-    that at least one bound did, so the lookup cap is the fallback.
+    tell them apart, so the precedence is fixed here rather than inside the
+    caller's ``budget_cause=`` expression: a read of THIS pass's own phase
+    still running first (a wedged read keeps tripping the budget until it
+    lands, so it is the bound with a lifetime an operator can act on), then the
+    phase deadline, and the lookup cap last. Called only once the caller has
+    established that at least one bound did, so the lookup cap is the
+    fallback.
     """
     if reads_pending:
         return "read_in_flight"

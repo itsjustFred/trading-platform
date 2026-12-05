@@ -1990,6 +1990,10 @@ def test_position_resolver_reads_are_bounded_and_fail_closed(isolated_db, tmp_pa
     assert len(adapter.resolve_calls) == MAX_POSITION_RESOLVER_LOOKUPS
     assert len(unreadable) == legacy_lots - MAX_POSITION_RESOLVER_LOOKUPS
     assert "resolver budget exhausted" in unreadable[0].detail["error"]
+    # The wiring from the pass's own counters into the reported cause: every
+    # lot here ran out of lookups, so the emitted cause names the cap (and not
+    # a deadline or a pending read the pass never hit).
+    assert {f.detail["budget_cause"] for f in unreadable} == {"lookup_cap"}
     # Report-only, as every position finding: the net-per-symbol floor stays
     # clean, so the streak and the entry halt are untouched.
     assert report.ok is False
@@ -3469,16 +3473,21 @@ def test_lot_side_sign(action, expected) -> None:
 
 def test_resolver_budget_cause_names_the_bound_that_tripped() -> None:
     """The three resolver bounds have different lifetimes and an operator must
-    be able to tell them apart from a budget-exhausted finding: a read of this
-    pass's own phase still running (a wedged read keeps tripping it until the
-    read lands), the phase deadline, and the lookup cap. Which one trips first
-    is decided here, in one place, so the caller cannot order them differently
-    from the check that reports them."""
+    be able to tell them apart from a budget-exhausted finding, so the
+    reported cause is decided in one place: a read of this pass's own phase
+    still running first (a wedged read keeps tripping the budget until it
+    lands, so it is the one with a lifetime an operator can act on), then the
+    phase deadline, and the lookup cap last."""
     from live_runner.broker_reconciliation import _resolver_budget_cause
 
-    # A wedged read of this pass owns the answer, whatever the clock says.
+    # A wedged read of this pass owns the answer: reported first, so it is
+    # named even when the deadline also ran out while the read was pending.
     assert (
         _resolver_budget_cause(seconds_left=59.0, reads_pending=True)
+        == "read_in_flight"
+    )
+    assert (
+        _resolver_budget_cause(seconds_left=0.0, reads_pending=True)
         == "read_in_flight"
     )
     # The deadline outranks the cap: an empty budget reports the deadline even
