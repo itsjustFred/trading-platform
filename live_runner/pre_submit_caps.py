@@ -420,6 +420,10 @@ def _adapter_qty_step(adapter: BaseLiveAdapter, symbol: str) -> float | None:
     if not adapter_implements(adapter, BaseLiveAdapter.exit_qty_step):
         return None
     step_raw = adapter.exit_qty_step(symbol)
+    # F02: a boolean is not a step — ``float(True)`` is ``1.0``. ``None`` is
+    # safe HERE (unlike the exit-side floor in ``daemon``): the adapter's own
+    # submit-time conversion stays authoritative for entries, so an
+    # unreadable step degrades to "no pre-floor", never to a guessed 1.0.
     if is_bool_value(step_raw):
         return None
     try:

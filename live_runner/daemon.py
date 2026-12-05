@@ -1218,7 +1218,10 @@ def _round_exit_qty_to_adapter_step(
         return float(qty)
     step_raw = adapter.exit_qty_step(symbol)
     # F02: ``float(True)`` is ``1.0`` — a boolean step would floor every exit
-    # to whole units.
+    # to whole units. Deliberately stricter than the entry-side reader
+    # (``pre_submit_caps._adapter_qty_step`` returns ``None`` there): an exit
+    # cannot degrade to "adapter names no step" because this floor IS the
+    # step application — refuse, never guess.
     if is_bool_value(step_raw):
         raise ValueError(
             f"exit quantity step for {symbol} must be a number, got {step_raw!r}"

@@ -2095,7 +2095,14 @@ class TradeEngine:
         return False
 
     def _create_order(self, row: pd.Series, i: int, direction: str) -> None:
-        entry_price = float(row["close"])
+        # F02: ``float(True)`` is ``1.0`` — a boolean bar close used to price
+        # the order at 1.0 (it survives every downstream finite/>0 check as a
+        # perfectly valid price). Refuse like the level parsers do; NaN and
+        # non-finite still refuse inside ``TradeSignal``.
+        raw_close = row["close"]
+        if is_bool_value(raw_close):
+            raise ValueError(f"close must be a price, got boolean {raw_close!r}")
+        entry_price = float(raw_close)
         order_type, pending_level, expires_index, expires_time = (
             self._entry_order_spec(row, i)
         )

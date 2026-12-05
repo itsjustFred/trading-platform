@@ -30,6 +30,7 @@ from risk.engine import RiskEngine
 from risk.models import TradeSignal
 from runner.engines.contract import usable_exit_price
 from runner.engines.signal_replay_adapter import ReplaySignal
+from shared.money import is_bool_value
 
 NAN = float("nan")
 INF = float("inf")
@@ -40,6 +41,17 @@ NINF = float("-inf")
 #: cases below pick the right list per field.
 BAD_ANY = [NAN, INF, NINF, True, np.bool_(True), "abc"]
 BAD_POSITIVE = [NAN, INF, NINF, True, np.bool_(True), "abc", 0.0, -1.0]
+
+
+def test_is_bool_value_covers_arrow_backed_dtype() -> None:
+    """``bool[pyarrow]`` is a boolean dtype too: the name-prefix check must
+    catch it, not just the exact ``bool``/``boolean`` spellings (pre-mortem
+    finding on the single money-path boolean gate)."""
+    arrow_bool = pd.array([True, False], dtype="bool[pyarrow]")
+    assert is_bool_value(arrow_bool)
+    assert is_bool_value(pd.Series(arrow_bool))
+    assert not is_bool_value(1.0)
+    assert not is_bool_value("true")
 
 
 def _trade_signal(**metadata) -> TradeSignal:
@@ -245,6 +257,15 @@ def test_native_engine_nan_sizing_stop_hint_is_absent() -> None:
     engine = _native_engine()
     engine._create_order(_signal_row(sizing_sl_price=NAN), 0, "LONG")
     assert len(engine.pending_orders) == 1
+
+
+@pytest.mark.parametrize("bad", [True, np.bool_(True)])
+def test_native_engine_boolean_bar_close_is_refused(bad: object) -> None:
+    """``entry_price = float(row["close"])`` used to turn ``True`` into a
+    1.0-priced order — a valid positive float to every downstream check."""
+    engine = _native_engine()
+    with pytest.raises(ValueError, match="close"):
+        engine._create_order(_signal_row(close=bad), 0, "LONG")
 
 
 @pytest.mark.parametrize("bad", [True, np.bool_(True), "abc"])

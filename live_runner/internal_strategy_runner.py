@@ -1480,17 +1480,34 @@ class InternalStrategyRunner:
             raw_close = merged_row["close"]
             try:
                 close_price = float(raw_close)
+                usable_close = (
+                    not is_bool_value(raw_close)
+                    and pd.notna(close_price)
+                    and math.isfinite(close_price)
+                    and close_price > 0
+                )
             except (TypeError, ValueError):
-                continue
-            # F02: ``float(True)`` is ``1.0`` and ``inf`` passed the ``<= 0``
-            # check — a malformed broker bar must skip the signal like an
-            # unparseable close, never size an order on it.
-            if (
-                is_bool_value(raw_close)
-                or not pd.notna(close_price)
-                or not math.isfinite(close_price)
-                or close_price <= 0
-            ):
+                usable_close = False
+            if not usable_close:
+                # F02: ``float(True)`` is ``1.0`` and ``inf`` passed the
+                # ``<= 0`` check — a malformed broker bar must never size an
+                # order. The whole bar is skipped (entry AND exit): an exit's
+                # TradeSignal still needs a positive finite ``entry_price``,
+                # so neither intent can be emitted honestly — the same skip
+                # NaN/unparseable closes always had, now reported once per
+                # bar instead of silently (pre-mortem finding). The position's
+                # broker-side protective stop still guards it.
+                self._report_once(
+                    state_key[0],
+                    f"unusable_close:{_iso(close_time)}",
+                    "Internal strategy bar has an unusable close; the bar's "
+                    "entry and exit signals are skipped",
+                    deployment_id=state_key[0],
+                    symbol=symbol,
+                    bar_open=_iso(bar_open_ts),
+                    close_raw=repr(raw_close),
+                    level="warning",
+                )
                 continue
             open_time = pd.Timestamp(eval_frame.iloc[position]["timestamp"])
             common_metadata: dict[str, Any] = {

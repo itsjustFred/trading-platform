@@ -40,14 +40,20 @@ def is_bool_value(value: Any) -> bool:
     level, quantity or distance that arrives as any of them must be refused,
     not parsed. The dtype check covers ``np.bool_``, bool ndarrays, masked
     arrays and pandas' nullable ``boolean`` dtype — every form a value lifted
-    out of a pandas cell or a ``to_numpy()`` result can arrive as. A
-    pyarrow-backed ``bool[pyarrow]`` dtype is NOT covered (its dtype name is
-    ``bool[pyarrow]``); no signal or settings path produces one today.
+    out of a pandas cell or a ``to_numpy()`` result can arrive as, including
+    pyarrow-backed ``bool[pyarrow]`` (matched by the ``bool`` name prefix).
     """
     if isinstance(value, (bool, np.bool_)):
         return True
     dtype = getattr(value, "dtype", None)
-    return dtype is not None and getattr(dtype, "name", None) in ("bool", "boolean")
+    if dtype is None:
+        return False
+    # ``name`` startswith, not equality: ``bool``, pandas' nullable
+    # ``boolean`` and pyarrow-backed ``bool[pyarrow]`` are all boolean
+    # dtypes, and a cell lifted out of an arrow-backed frame can carry the
+    # last spelling (F02 pre-mortem).
+    name = getattr(dtype, "name", None)
+    return name is not None and str(name).startswith("bool")
 
 
 def parse_money(value: Any) -> float:
