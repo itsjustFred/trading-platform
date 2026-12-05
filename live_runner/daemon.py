@@ -2488,25 +2488,23 @@ async def _deployment_open_positions_count(
             f"'{deployment.id}' on hedged account '{deployment.account_id}': "
             f"{exc!r}; the per-deployment position cap cannot be measured."
         ) from exc
-    # The account count is the bounded set: ``_count_open_broker_positions``
-    # skips a row that states no usable quantity, while
-    # ``resolve_owned_positions`` classifies every OPEN row, so the attributed
-    # count can come out higher. Enforcing the documented "attributed <=
-    # account" invariant here rather than only asserting it in a comment keeps
-    # both caps measured on the account cap's own rule.
-    raw_owned_count = len(resolution.owned_position_ids)
-    owned_count = min(raw_owned_count, account_positions_count)
-    if raw_owned_count > account_positions_count:
-        # The clamp is normally the zero-quantity rule, but a broker fill that
-        # lands between the account count's read and attribution's fresh read
-        # lands here too. Say so, so the cap is never measured on a number no
-        # single read supports without anyone knowing.
+    # ``resolve_owned_positions`` classifies every OPEN row while the account
+    # count skips a row that states no usable quantity, so the attributed
+    # count can come out higher - and a broker fill landing between the two
+    # reads can do the same. The deployment side deliberately does NOT clamp
+    # to the account count: an over-count only ever over-refuses, which is the
+    # fail-closed direction, while clamping could let a fill that landed
+    # between the reads slip an entry past a configured cap.
+    owned_count = len(resolution.owned_position_ids)
+    if owned_count > account_positions_count:
+        # Say so, so the cap is never measured on a number no single read
+        # supports without anyone knowing.
         logger.warning(
             "Per-deployment position attribution reports more owned positions "
             "than the account count: %d attributed against %d open "
-            "(deployment %s, account %s); the count is clamped to the account "
-            "count",
-            raw_owned_count,
+            "(deployment %s, account %s); the deployment count is NOT clamped "
+            "and may over-count, which only over-refuses",
+            owned_count,
             account_positions_count,
             str(deployment.id),
             deployment.account_id,
@@ -2514,7 +2512,7 @@ async def _deployment_open_positions_count(
                 "data": {
                     "deployment_id": str(deployment.id),
                     "account_id": deployment.account_id,
-                    "attributed_positions": raw_owned_count,
+                    "attributed_positions": owned_count,
                     "account_positions": account_positions_count,
                 }
             },

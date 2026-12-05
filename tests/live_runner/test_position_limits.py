@@ -870,17 +870,20 @@ def test_attributed_deployment_cap_refusal_names_the_counting_rule(
     assert "attributable to this deployment" in str(excinfo.value)
 
 
-def test_zero_quantity_position_never_inflates_the_deployment_count(
+def test_zero_quantity_row_may_overcount_the_deployment_cap_safely(
+    caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Both caps are measured on the account cap's own rule.
+    """The deployment count is the RAW attributed count, never clamped to the
+    account count.
 
     ``resolve_owned_positions`` classifies every OPEN row while
     ``_count_open_broker_positions`` skips a row that states no usable
-    quantity, so the attributed count can come out higher. The "attributed <=
-    account" invariant is enforced here, not just asserted in a comment: a
-    closed-but-still-OPEN row cannot consume deployment budget the account
-    count does not give it."""
+    quantity, so a closed-but-still-OPEN row can be counted as this
+    deployment's even though the account count gives it no budget - and a
+    broker fill landing between the two reads can do the same. That
+    over-count only ever over-refuses, which is the fail-closed direction,
+    and the split is WARNING-logged so the number is never silent."""
     deployment = _deployment(max_positions=10, max_deployment_positions=1)
     adapter = _shared_hedged(monkeypatch, deployment, owned=(100, 101))
     adapter.positions = [
@@ -888,12 +891,17 @@ def test_zero_quantity_position_never_inflates_the_deployment_count(
         {"symbol": "SYM1", "qty": 1.0, "position_id": 101},
     ]
 
-    with pytest.raises(daemon.PositionLimitError) as excinfo:
-        _prepare(adapter, deployment)
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(daemon.PositionLimitError) as excinfo:
+            _prepare(adapter, deployment)
 
     assert excinfo.value.scope == "deployment"
-    assert excinfo.value.count == 1
+    assert excinfo.value.count == 2
     assert excinfo.value.limit == 1
+    assert any(
+        "more owned positions" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 # ── attribution that cannot be read refuses the entry ────────────────────────
