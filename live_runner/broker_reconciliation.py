@@ -1140,7 +1140,10 @@ class BrokerReconciliationManager:
         # marker bypasses the alert sink's level floor, so every marker-bearing
         # warning on a per-pass schedule needs its own gate: one page per
         # window per account, or a per-pass marker is a flood.
-        self._alert_paged_at: dict[str, float] = {}
+        # marker -> account -> the monotonic instant that account last paged on
+        # it, so any of them can be pruned per account whatever else the
+        # account did.
+        self._alert_paged_at: dict[str, dict[str, float]] = {}
         # Consecutive passes this account's per-position phase was skipped for a
         # read still in flight; see POSITION_READ_IN_FLIGHT_MAX_PASSES.
         self._position_in_flight_passes: dict[str, int] = {}
@@ -1698,6 +1701,10 @@ class BrokerReconciliationManager:
         resolver_lookups = 0
         claims_via_persisted = 0
         claims_via_resolver = 0
+        # Lots the budget could not verify, with the signed quantity the pass
+        # would have compared: their broker positions must not read as phantom
+        # orphans an operator would close.
+        budget_skipped_lots: list[dict[str, Any]] = []
         ordered_lots = sorted(
             lots,
             key=lambda lot: (
@@ -1780,6 +1787,13 @@ class BrokerReconciliationManager:
                                 )
                             ),
                         )
+                    )
+                    budget_skipped_lots.append(
+                        {
+                            "symbol": symbol,
+                            "expected_signed_qty": _lot_side_sign(lot_qty, action),
+                            "signal_id": signal_id,
+                        }
                     )
                     continue
                 resolver_lookups += 1
@@ -1960,16 +1974,40 @@ class BrokerReconciliationManager:
             if position_id in claimed_ids:
                 continue
             position_row = positions_by_id[position_id]
+            position_symbol = str(position_row.get("symbol") or "").strip().upper()
+            broker_qty = self._position_row_qty(position_row)
+            # A lot the resolver budget never verified could be this position's
+            # owner: reporting it as an unclaimed orphan unattributed to any
+            # deployment is how an operator closes a position the platform
+            # still tracks, so the budget candidates name the possibility.
+            skipped_owners = [
+                skipped["signal_id"]
+                for skipped in budget_skipped_lots
+                if skipped["symbol"] == position_symbol
+                and skipped["expected_signed_qty"] is not None
+                and broker_qty is not None
+                # Tolerance-free equals: a dust difference means the position
+                # is NOT the skipped lot's (or a partial fill moved it), and a
+                # plain orphan finding is the honest answer.
+                and skipped["expected_signed_qty"] == broker_qty
+            ]
+            detail: dict[str, Any] = {}
+            if skipped_owners:
+                detail = {
+                    "reason": "resolver_budget_exhausted",
+                    "possible_owner_signal_ids": skipped_owners,
+                }
             findings.append(
                 _finding(
                     "position_without_ledger_lot",
                     account_id=account_id,
-                    symbol=str(position_row.get("symbol") or "").strip().upper(),
+                    symbol=position_symbol,
                     broker_position_id=position_id,
-                    broker_qty=self._position_row_qty(position_row),
+                    broker_qty=broker_qty,
                     attributed_deployment_ids=sorted(
                         deployments_by_position.get(position_id, ())
                     ),
+                    **detail,
                 )
             )
         findings.extend(
@@ -2382,11 +2420,13 @@ class BrokerReconciliationManager:
             # state a reader wants to see. An account that leaves the
             # reconciliation scope forgets it with the rest. The page gate also
             # stays: clearing it here would make every per-pass marker warning
-            # page on every pass, which is the flood the gate exists to stop.
+            # page on every pass, and a book that flaps (drift, clean, drift)
+            # during active trading would page at every interval - exactly the
+            # flood the gate stops. The signature pop already makes a
+            # re-appearing set read as CHANGED.
             self._position_finding_signatures.pop(account_id, None)
             self._position_finding_repeats.pop(account_id, None)
             self._position_finding_unchanged_since.pop(account_id, None)
-            self._position_mismatch_paged_at.pop(account_id, None)
             self._position_in_flight_passes.pop(account_id, None)
             if streak == 0 and account_id in self._reports:
                 logger.info(
@@ -2442,11 +2482,8 @@ class BrokerReconciliationManager:
                 self._position_finding_signatures.pop(account_id, None)
                 self._position_finding_repeats.pop(account_id, None)
                 self._position_finding_unchanged_since.pop(account_id, None)
-                self._alert_paged_at = {
-                    key: value
-                    for key, value in self._alert_paged_at.items()
-                    if not key.endswith(f"|{account_id}")
-                }
+                for seen in self._alert_paged_at.values():
+                    seen.pop(account_id, None)
                 self._position_mismatch_paged_at.pop(account_id, None)
                 self._position_in_flight_passes.pop(account_id, None)
                 for reads in (self._pending_reads, self._position_pending_reads):
@@ -2491,11 +2528,12 @@ class BrokerReconciliationManager:
             self._position_finding_signatures.pop(account_id, None)
             self._position_finding_repeats.pop(account_id, None)
             self._position_finding_unchanged_since.pop(account_id, None)
-            self._alert_paged_at = {
-                key: value
-                for key, value in self._alert_paged_at.items()
-                if not key.endswith(f"|{account_id}")
-            }
+            # Whatever the account's last event was - a drift page, a skip
+            # warning, nothing at all - its page-gate entries leave with it, so
+            # a recreated deployment on the same id cannot inherit a muted
+            # first warning, and the gate cannot grow with account churn.
+            for seen in self._alert_paged_at.values():
+                seen.pop(account_id, None)
             self._position_mismatch_paged_at.pop(account_id, None)
             self._position_in_flight_passes.pop(account_id, None)
         self.write_report()
@@ -2511,12 +2549,12 @@ class BrokerReconciliationManager:
         caller gates it: this records the page and answers whether the marker's
         minimum gap (the negative-cache window it reports) has passed.
         """
-        key = f"{marker}|{account_id}"
+        by_account = self._alert_paged_at.setdefault(marker, {})
         now = asyncio.get_running_loop().time()
-        last = self._alert_paged_at.get(key)
+        last = by_account.get(account_id)
         if last is not None and now - last < min_gap_seconds:
             return False
-        self._alert_paged_at[key] = now
+        by_account[account_id] = now
         return True
 
     def next_interval_seconds(self, deployments: Iterable[LiveDeploymentConfig]) -> int:

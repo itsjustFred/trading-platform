@@ -2121,9 +2121,10 @@ def test_reconcile_once_forgets_an_account_that_left(
     # The page gate is keyed (marker, account), so it must be pruned by that
     # key, not by the bare account id: a recreated deployment on the same
     # account would inherit a stale timestamp and mute its first skip page.
-    manager._alert_paged_at["a-marker|gone-alerts"] = 0.0
-    manager._alert_paged_at["b-marker|gone-alerts"] = 0.0
-    manager._alert_paged_at["b-marker|kept"] = 0.0
+    manager._alert_paged_at = {
+        "a-marker": {"gone-alerts": 0.0, "kept": 0.0},
+        "b-marker": {"gone-alerts": 0.0, "kept": 0.0},
+    }
 
     _reconcile(manager, [], {})
 
@@ -2133,7 +2134,11 @@ def test_reconcile_once_forgets_an_account_that_left(
     # must not inherit a remembered finding set, or its first drifted pass
     # would read as "unchanged" and never raise the ERROR alert.
     assert manager._position_finding_signatures == {}
-    assert manager._alert_paged_at == {"b-marker|kept": 0.0}
+    # Whoever the account's last event was, its gate entries go with it.
+    assert manager._alert_paged_at == {
+        "a-marker": {"kept": 0.0},
+        "b-marker": {"kept": 0.0},
+    }
 
     async def prune_with_a_read_still_running() -> None:
         still_running: set[asyncio.Task] = {
@@ -2208,15 +2213,27 @@ def test_position_findings_alert_on_change_not_every_pass(
         assert second.position_findings == first.position_findings
         assert second.ok is False
 
-        # A clean pass clears the remembered set, so the same drift alerting
-        # again is a change.
+        # A clean pass clears the remembered signature, so the same drift
+        # re-appearing reads as CHANGED - and it is carried in the
+        # "changed within the alert page window" INFO line, because the page
+        # gate survives a clean pass: a book that flaps during active trading
+        # must not page at every interval.
         adapter.positions = [_position_row(999, 10.0)]
         _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
         caplog.clear()
         adapter.positions = [_position_row(101, 10.0)]
         third = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
         assert third.position_findings
-        assert alerts()[-1].levelname == "ERROR"
+        windowed = [
+            record
+            for record in caplog.records
+            if record.getMessage().startswith(
+                "Broker reconciliation per-position findings changed within"
+            )
+        ]
+        assert windowed
+        assert windowed[-1].data["findings_changed"] is True
+        assert alerts() == []
 
 
 def test_a_changed_set_inside_the_page_window_logs_info(
@@ -2301,6 +2318,63 @@ def test_a_changed_set_inside_the_page_window_logs_info(
         )
         assert len(alerts()) == 1
         assert alerts()[-1].levelname == "ERROR"
+
+
+def test_a_budget_skipped_lot_names_its_orphan_candidate(
+    isolated_db, tmp_path
+) -> None:
+    """A lot the resolver budget never verified may own the open position the
+    same pass reports as unclaimed: the finding names the candidate owner
+    instead of reading as a phantom orphan an operator would close."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    legacy_lots = MAX_POSITION_RESOLVER_LOOKUPS + 2
+    legacy_signals = [
+        _entry_signal(
+            DEPLOYMENT_ID,
+            qty=10.0,
+            broker_order_id=f"ord-{index}",
+            position_id=None,
+        )
+        for index in range(legacy_lots)
+    ]
+
+    deployment = _deployment()
+    # The pass spends its budget in its own (symbol, deployment, signal id)
+    # order, so the resolvable set is built in that order.
+    ordered_signals = sorted(legacy_signals)
+    adapter = FakeHedgedAdapter(
+        positions=[
+            _position_row(100 + index, 10.0) for index in range(legacy_lots)
+        ],
+        orders=[],
+        stops_supported=False,
+        position_targets={
+            signal_id: 100 + index
+            for index, signal_id in enumerate(ordered_signals)
+            if index < MAX_POSITION_RESOLVER_LOOKUPS
+        },
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    orphan = [
+        f
+        for f in report.position_findings
+        if f.kind == "position_without_ledger_lot"
+    ]
+    # Exactly the two lots past the resolver cap are left with unclaimed
+    # positions, and each names the lot(s) that may own it.
+    tail = ordered_signals[MAX_POSITION_RESOLVER_LOOKUPS:]
+    assert len(orphan) == len(tail)
+    assert {f.detail["broker_position_id"] for f in orphan} == {
+        100 + MAX_POSITION_RESOLVER_LOOKUPS + offset
+        for offset in range(len(tail))
+    }
+    for finding in orphan:
+        assert finding.detail["reason"] == "resolver_budget_exhausted"
+        assert set(finding.detail["possible_owner_signal_ids"]) <= set(tail)
 
 
 def test_budget_noise_alerts_once_per_account_not_every_pass(

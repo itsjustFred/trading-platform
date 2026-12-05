@@ -872,7 +872,9 @@ calls - one call can read several positions' order lists of that symbol, each
 bounded by its own broker timeout and the phase's shared deadline. Lots the budget cannot reach are reported as
 `position_attribution_unreadable` - named by symbol and signal id - rather
 than silently passing, and the report returns to clean once the legacy lots
-close. The pass's INFO line records how many claims were answered by a
+close. An open position that may belong to a budget-skipped lot is reported with
+`reason=resolver_budget_exhausted` and `possible_owner_signal_ids`, so it cannot
+be read as a phantom orphan an operator would close. The pass's INFO line records how many claims were answered by a
 persisted `broker_position_id` versus by the opener resolver, so a green book
 that is not opener-proven stays visible. The order is deterministic (lexicographic by symbol, then deployment id, then signal id), so the same earliest
 lots are re-tried every pass and the tail lots beyond the cap stay unverified -
