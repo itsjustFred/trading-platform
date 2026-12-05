@@ -516,6 +516,7 @@ def _dashboard_fixture(monkeypatch, viewer_main_module, deployment) -> None:
     account = LiveAccountConfig(id=str(deployment.account_id), broker="alpaca", name="acct")
     monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
     monkeypatch.setattr(viewer_main_module, "list_live_accounts", lambda: [account])
+    monkeypatch.setattr(viewer_main_module._vh, "list_live_accounts", viewer_main_module.list_live_accounts)
     monkeypatch.setattr(viewer.http_helpers, "list_live_deployments", lambda: [deployment])
     monkeypatch.setattr(
         viewer.live_stats,

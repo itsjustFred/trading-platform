@@ -76,6 +76,7 @@ from shared.logging import ensure_log_dir, redact_text, redact_value
 from shared.sentry import initialize_sentry
 from viewer import core as legacy_viewer
 from viewer import http_helpers as _vh
+from viewer import state as _viewer_state
 from viewer.http_helpers import logger
 from viewer.routers import (
     backtests,
@@ -153,26 +154,26 @@ def _run_background_job(job):
     reconcile.
     """
     return asyncio.get_running_loop().run_in_executor(
-        _vh._viewer_state._BACKGROUND_PREWARM_EXECUTOR, job
+        _viewer_state._BACKGROUND_PREWARM_EXECUTOR, job
     )
 async def _run_background_job_async(job):
     return await _run_background_job(job)
 def _run_json_to_sqlite_migration() -> None:
-    with _vh._viewer_state._JSON_MIGRATION_STATUS_LOCK:
-        if _vh._viewer_state._JSON_MIGRATION_STATUS in {"running", "completed"}:
+    with _viewer_state._JSON_MIGRATION_STATUS_LOCK:
+        if _viewer_state._JSON_MIGRATION_STATUS in {"running", "completed"}:
             return
-        _vh._viewer_state._JSON_MIGRATION_STATUS = "running"
+        _viewer_state._JSON_MIGRATION_STATUS = "running"
     try:
         summary = migrate_json_to_sqlite()
         logger.info(
             "Startup JSON→SQLite migration finished",
             extra={"data": {"summary": summary}},
         )
-        with _vh._viewer_state._JSON_MIGRATION_STATUS_LOCK:
-            _vh._viewer_state._JSON_MIGRATION_STATUS = "completed"
+        with _viewer_state._JSON_MIGRATION_STATUS_LOCK:
+            _viewer_state._JSON_MIGRATION_STATUS = "completed"
     except Exception as exc:
-        with _vh._viewer_state._JSON_MIGRATION_STATUS_LOCK:
-            _vh._viewer_state._JSON_MIGRATION_STATUS = "failed"
+        with _viewer_state._JSON_MIGRATION_STATUS_LOCK:
+            _viewer_state._JSON_MIGRATION_STATUS = "failed"
         logger.warning("Startup JSON→SQLite migration failed: %s", exc)
 async def _prewarm_data_views_background() -> None:
     try:
@@ -284,7 +285,7 @@ async def lifespan(app: FastAPI):
             with suppress(asyncio.CancelledError):
                 await task
         with suppress(Exception):
-            await _vh._viewer_state._LIVE_STREAM_BROKER.shutdown()
+            await _viewer_state._LIVE_STREAM_BROKER.shutdown()
         with suppress(Exception):
             await _vh._live_market_data_service.stop()
 app = FastAPI(title="trading-platform viewer", lifespan=lifespan)
@@ -541,7 +542,7 @@ def install_legacy_task_hooks() -> None:
     ``_resume_interrupted_tasks`` enforces this with a RuntimeError; the other
     helpers rely on the lifespan calling this first.
     """
-    if _vh._viewer_state._LEGACY_HOOKS_INSTALLED:
+    if _viewer_state._LEGACY_HOOKS_INSTALLED:
         return
     _vh.legacy_viewer._create_task_record = _vh._create_task_record
     _vh.legacy_viewer._get_task = _vh._get_task
@@ -551,15 +552,15 @@ def install_legacy_task_hooks() -> None:
     _vh.legacy_viewer._update_task_progress = _vh._update_task_progress
     _vh.legacy_viewer._mark_task_finished = _vh._mark_task_finished
     _vh.legacy_viewer._serialize_task = _vh._serialize_task
-    _vh._viewer_state._LEGACY_HOOKS_INSTALLED = True
+    _viewer_state._LEGACY_HOOKS_INSTALLED = True
 def _seed_default_live_accounts() -> None:
     return
 def _auto_download_source(symbol: str, timeframe: str) -> str:
     """Vendor plan source; the routing rules live in data_tools.auto_download."""
     return _vh._auto_download_config.auto_download_source(symbol, timeframe)
 def _prewarm_data_views_once() -> None:
-    with _vh._viewer_state._DATA_VIEWS_CACHE_LOCK:
-        if _vh._viewer_state._DATA_VIEWS_PREWARM_DONE:
+    with _viewer_state._DATA_VIEWS_CACHE_LOCK:
+        if _viewer_state._DATA_VIEWS_PREWARM_DONE:
             return
 
     try:
@@ -568,8 +569,8 @@ def _prewarm_data_views_once() -> None:
         logger.warning("Data views prewarm failed: %s", exc)
         return
 
-    with _vh._viewer_state._DATA_VIEWS_CACHE_LOCK:
-        _vh._viewer_state._DATA_VIEWS_PREWARM_DONE = True
+    with _viewer_state._DATA_VIEWS_CACHE_LOCK:
+        _viewer_state._DATA_VIEWS_PREWARM_DONE = True
 def _needs_data_views_cache(path: str) -> bool:
     if path == "/api/data/overview":
         return True
@@ -583,7 +584,7 @@ async def data_views_prewarm_middleware(request: Request, call_next):
         if isinstance(prewarm_task, asyncio.Task) and not prewarm_task.done():
             with suppress(asyncio.CancelledError):
                 await asyncio.shield(prewarm_task)
-        elif not _vh._viewer_state._DATA_VIEWS_PREWARM_DONE:
+        elif not _viewer_state._DATA_VIEWS_PREWARM_DONE:
             await asyncio.to_thread(_prewarm_data_views_once)
     return await call_next(request)
 def _merge_timeframe_entry_dates(current: str | None, candidate: Any, *, latest: bool) -> str | None:

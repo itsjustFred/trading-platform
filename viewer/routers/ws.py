@@ -21,6 +21,7 @@ from fastapi import (
 
 from shared.database import get_latest_live_balances
 from viewer import http_helpers as _vh
+from viewer import state as _viewer_state
 
 router = APIRouter()
 
@@ -109,7 +110,7 @@ async def _stream_live_payload(
         )
     )
 
-    queue = await _vh._viewer_state._LIVE_STREAM_BROKER.subscribe(
+    queue = await _viewer_state._LIVE_STREAM_BROKER.subscribe(
         topic=topic,
         fetch_payload=fetch_payload,
         poll_seconds=poll_seconds,
@@ -138,7 +139,7 @@ async def _stream_live_payload(
             with suppress(asyncio.CancelledError):
                 await consumer_task
         if queue is not None:
-            await _vh._viewer_state._LIVE_STREAM_BROKER.unsubscribe(topic, queue)
+            await _viewer_state._LIVE_STREAM_BROKER.unsubscribe(topic, queue)
 
 def _live_accounts_stream_payload() -> dict[str, Any]:
     accounts = _vh._cached_live_accounts_payload(force_refresh=True)

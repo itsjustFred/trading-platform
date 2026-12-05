@@ -33,6 +33,7 @@ from shared.database import (
 )
 from shared.models import Portfolio as PortfolioModel
 from viewer import http_helpers as _vh
+from viewer import state as _viewer_state
 from viewer.http_helpers import logger
 
 router = APIRouter()
@@ -145,31 +146,31 @@ def _portfolio_sort_key(item: dict[str, Any], sort_field: str) -> Any:
     return str(item.get(sort_field) or "")
 
 def _ensure_portfolio_meta_cache() -> None:
-    with _vh._viewer_state._PORTFOLIO_META_CACHE_LOCK:
-        if _vh._viewer_state._PORTFOLIO_META_CACHE_WARMED:
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        if _viewer_state._PORTFOLIO_META_CACHE_WARMED:
             return
     _vh._refresh_portfolio_meta_cache()
 
 def _snapshot_portfolio_meta_cache() -> list[dict[str, Any]]:
     _ensure_portfolio_meta_cache()
-    with _vh._viewer_state._PORTFOLIO_META_CACHE_LOCK:
-        return [dict(item) for item in _vh._viewer_state._PORTFOLIO_META_CACHE.values()]
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        return [dict(item) for item in _viewer_state._PORTFOLIO_META_CACHE.values()]
 
 def _upsert_portfolio_meta_cache_from_payload(payload: dict[str, Any]) -> None:
     portfolio_id = str(payload.get("id") or "").strip()
     if not portfolio_id:
         return
     summary = _vh._portfolio_summary_from_payload(payload)
-    with _vh._viewer_state._PORTFOLIO_META_CACHE_LOCK:
-        _vh._viewer_state._PORTFOLIO_META_CACHE[portfolio_id] = summary
-        _vh._viewer_state._PORTFOLIO_META_CACHE_WARMED = True
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        _viewer_state._PORTFOLIO_META_CACHE[portfolio_id] = summary
+        _viewer_state._PORTFOLIO_META_CACHE_WARMED = True
 
 def _remove_portfolio_meta_cache(portfolio_id: str) -> None:
     normalized_id = str(portfolio_id or "").strip()
     if not normalized_id:
         return
-    with _vh._viewer_state._PORTFOLIO_META_CACHE_LOCK:
-        _vh._viewer_state._PORTFOLIO_META_CACHE.pop(normalized_id, None)
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        _viewer_state._PORTFOLIO_META_CACHE.pop(normalized_id, None)
 
 def _filter_portfolios_by_name(items: list[dict[str, Any]], name: str) -> list[dict[str, Any]]:
     needle = str(name or "").strip().lower()

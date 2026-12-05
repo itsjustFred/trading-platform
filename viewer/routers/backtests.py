@@ -56,6 +56,7 @@ from shared.database import (
     list_live_signals_for_replay,
 )
 from viewer import http_helpers as _vh
+from viewer import state as _viewer_state
 from viewer.http_helpers import logger
 
 router = APIRouter()
@@ -353,22 +354,22 @@ def _remove_backtest_meta_cache(backtest_id: str) -> None:
     normalized_id = str(backtest_id or "").strip()
     if not normalized_id:
         return
-    with _vh._viewer_state._BACKTEST_META_CACHE_LOCK:
-        _vh._viewer_state._BACKTEST_META_CACHE.pop(normalized_id, None)
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
+        _viewer_state._BACKTEST_META_CACHE.pop(normalized_id, None)
     _remove_backtest_equity_preview_cache(normalized_id)
 
 def _remove_backtest_equity_preview_cache(backtest_id: str) -> None:
     normalized_id = str(backtest_id or "").strip()
     if not normalized_id:
         return
-    with _vh._viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
         stale_keys = [
             key
-            for key in _vh._viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE
+            for key in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE
             if key[0] == normalized_id
         ]
         for key in stale_keys:
-            _vh._viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.pop(key, None)
+            _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.pop(key, None)
 
 def _cached_backtest_equity_preview(backtest_id: str, *, limit: int = 80) -> list[float]:
     normalized_id = str(backtest_id or "").strip()
@@ -382,8 +383,8 @@ def _cached_backtest_equity_preview(backtest_id: str, *, limit: int = 80) -> lis
     normalized_limit = max(1, min(normalized_limit, 200))
 
     cache_key = (normalized_id, normalized_limit)
-    with _vh._viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        cached = _vh._viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.get(cache_key)
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        cached = _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.get(cache_key)
         if cached is not None:
             return list(cached)
 
@@ -395,8 +396,8 @@ def _cached_backtest_equity_preview(backtest_id: str, *, limit: int = 80) -> lis
         except (TypeError, ValueError):
             continue
 
-    with _vh._viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        _vh._viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE[cache_key] = list(values)
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE[cache_key] = list(values)
     return values
 
 def _backtest_summary_from_meta(meta: dict[str, Any]) -> dict[str, Any]:
@@ -1829,8 +1830,8 @@ async def get_backtest_equity_preview(
         raise HTTPException(status_code=400, detail="Backtest id is required")
 
     _vh._ensure_backtest_meta_cache()
-    with _vh._viewer_state._BACKTEST_META_CACHE_LOCK:
-        exists = normalized_id in _vh._viewer_state._BACKTEST_META_CACHE
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
+        exists = normalized_id in _viewer_state._BACKTEST_META_CACHE
     if not exists:
         raise HTTPException(status_code=404, detail=f"Backtest '{normalized_id}' not found")
     return _cached_backtest_equity_preview(normalized_id, limit=limit)
@@ -1853,11 +1854,11 @@ async def get_backtest_equity_preview_batch(
     requested_ids = requested_ids[:100]
 
     _vh._ensure_backtest_meta_cache()
-    with _vh._viewer_state._BACKTEST_META_CACHE_LOCK:
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
         existing_ids = [
             backtest_id
             for backtest_id in requested_ids
-            if backtest_id in _vh._viewer_state._BACKTEST_META_CACHE
+            if backtest_id in _viewer_state._BACKTEST_META_CACHE
         ]
     if not existing_ids:
         return {}
