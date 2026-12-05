@@ -245,8 +245,8 @@ export function formatPercent(
 }
 
 /**
- * Signed percentage (`+12.30%`, `-4.50%`, `+0.00%` at zero). Unavailable
- * values render as the shared em-dash marker.
+ * Signed percentage (`+12.30%`, `-4.50%`, `0.00%` at zero - no sign, matching
+ * `signedUsdPrefix`). Unavailable values render as the shared em-dash marker.
  */
 export function formatSignedPercent(
   value: number | null | undefined,
@@ -259,7 +259,7 @@ export function formatSignedPercent(
   if (!Number.isFinite(numVal)) {
     return UNAVAILABLE_STAT_TEXT;
   }
-  return `${numVal >= 0 ? "+" : ""}${numVal.toFixed(digits)}%`;
+  return `${numVal > 0 ? "+" : ""}${numVal.toFixed(digits)}%`;
 }
 
 /** Fixed-decimal number (`1.234`), or the shared em-dash when unmeasured. */

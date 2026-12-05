@@ -653,7 +653,7 @@ export function StrategyDetailPage() {
                         padding: "3px 8px",
                         fontSize: "0.7rem",
                         fontFamily: '"SFMono-Regular", "Cascadia Code", ui-monospace, monospace',
-                        color: psrTone(Number(backtest.psr)),
+                        color: psrTone(Number(backtest.psr)) ?? "var(--color-text-muted)",
                       }}
                     >
                       PSR {(Number(backtest.psr) * 100).toFixed(0)}%

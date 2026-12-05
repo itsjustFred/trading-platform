@@ -195,10 +195,12 @@ test("formatPercent renders a fixed-decimal percent and em-dash when unmeasured"
   assert.equal(formatPercent(Number.POSITIVE_INFINITY), "—");
 });
 
-test("formatSignedPercent always shows the sign, including a genuine zero", () => {
+test("formatSignedPercent always shows the sign, with no sign at a genuine zero", () => {
   assert.equal(formatSignedPercent(1.5), "+1.50%");
   assert.equal(formatSignedPercent(-2), "-2.00%");
-  assert.equal(formatSignedPercent(0), "+0.00%");
+  // Zero carries no sign, matching signedUsdPrefix/formatSignedUsd - the two
+  // signed helpers must not disagree about what zero looks like.
+  assert.equal(formatSignedPercent(0), "0.00%");
   assert.equal(formatSignedPercent(null), "—");
   assert.equal(formatSignedPercent(Number.NaN), "—");
 });

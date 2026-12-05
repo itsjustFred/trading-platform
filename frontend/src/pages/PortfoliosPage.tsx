@@ -237,7 +237,7 @@ const PortfolioCard = memo(function PortfolioCard({
           {portfolio.psr != null && (
             <span>
               PSR (higher = better){" "}
-              <b style={{ color: psrTone(Number(portfolio.psr)) }}>
+              <b style={{ color: psrTone(Number(portfolio.psr)) ?? "var(--color-text-muted)" }}>
                 {(Number(portfolio.psr) * 100).toFixed(0)}%
               </b>
             </span>
