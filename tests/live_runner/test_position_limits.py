@@ -413,8 +413,11 @@ def test_unresolved_position_counts_against_the_deployment_cap(
     # own, so it consumes the whole budget and the entry is refused even
     # though nothing is provably owned.
     tight = _deployment(max_positions=10, max_deployment_positions=1)
+    # The adapter is built outside pytest.raises so the guarded block holds only
+    # the invocation that must raise (S5778).
+    tight_adapter = _shared_hedged(monkeypatch, tight, **shared_book)
     with pytest.raises(daemon.PositionLimitError) as excinfo:
-        _prepare(_shared_hedged(monkeypatch, tight, **shared_book), tight)
+        _prepare(tight_adapter, tight)
 
     assert excinfo.value.scope == "deployment"
     assert excinfo.value.count == 1

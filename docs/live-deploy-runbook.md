@@ -990,13 +990,16 @@ place `RiskConfig.from_settings` has always read it):
   the account cap and cannot bind before it, so there is one cap to configure,
   not two.
 - `max_deployment_positions` — the **per-deployment** cap (optional). It
-  counts only positions attributable to this deployment. Unset (or `>=
-  max_positions`) it resolves to the account cap, so a deployment that never
-  sets it behaves exactly as before and the deployment cap can never bind
-  first. The refusal names the counting rule (`PositionLimitError.basis`): on a
-  book that cannot be split per deployment it says the count is the account
-  count, and only on a shared hedged book does it say the positions are
-  attributable to this deployment.
+  counts this deployment's positions: on a book that cannot be split per
+  deployment that is the account count, and on a shared hedged book it is the
+  attributed count plus every position attribution cannot classify (fail
+  closed). Unset (or >= `max_positions`) it resolves to the account cap, so a
+  deployment that never sets it behaves exactly as before and the deployment
+  cap can never bind first. The refusal names the counting rule
+  (`PositionLimitError.basis`): on a book that cannot be split per deployment
+  it says the count is the account count, and only on a shared hedged book
+  does it say the positions are attributable to this deployment, plus any
+  that could not be classified as foreign to it.
 
 What counts as "this deployment's" depends on the book:
 

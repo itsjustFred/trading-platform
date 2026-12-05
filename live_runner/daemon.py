@@ -2376,10 +2376,10 @@ async def _deployment_open_positions_count(
     ``resolve_owned_positions`` ran. Otherwise:
 
     * ``max_deployment_positions`` unset or >= ``max_positions``: the
-      deployment cap can never bind before the account cap (the attributed
-      count is always <= the account count), so the account count is a safe
-      answer and no attribution machinery runs - bit-for-bit the old
-      behaviour for every deployment that never sets the new key.
+      deployment cap resolves to the account cap, so it can never bind before
+      it and the account count is a safe answer - no attribution machinery
+      runs, which is the old behaviour bit-for-bit for every deployment that
+      never sets the new key.
     * Netted or unproven account type: positions cannot be split per
       deployment, so the account count IS the deployment's count.
     * Proven-hedged account with a single deployment: same - the account

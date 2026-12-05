@@ -89,11 +89,11 @@ account-wide cap — every open broker position counts, whoever opened it. The
 optional `max_deployment_positions` is the per-deployment cap: on netted or
 single-deployment accounts the account count is the deployment count; on a
 proven-hedged account shared by several deployments positions whose
-openers resolve exclusively to this deployment's entry signals count, and
-so does every position attribution leaves unresolved (it may be this
+openers resolve exclusively to this deployment's entry signals count, and so
+does every position attribution cannot classify (it may be this
 deployment's own — fail closed); only positions provably foreign count
-against the account cap alone. Unreadable
-attribution refuses the entry (`DeploymentAttributionError`), like
+against the account cap alone. Unreadable attribution refuses the entry
+(`DeploymentAttributionError`), like
 `UnreadableBrokerPositionQtyError`. A cap refusal raises
 `PositionLimitError` naming the scope (`account`/`deployment`), the count and
 the limit; the submission records it as `<scope>_position_cap`.
