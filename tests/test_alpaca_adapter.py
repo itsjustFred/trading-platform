@@ -4866,6 +4866,22 @@ def test_the_resting_boundary_is_the_adapters_terminal_set() -> None:
     assert frozenset(_TERMINAL_ORDER_STATUSES) == alpaca_module._TERMINAL_ORDER_STATUSES
 
 
+def test_the_resting_boundary_names_every_alpaca_status() -> None:
+    """The two sides of the boundary account for all of alpaca-py's statuses.
+
+    A status named on neither side is unclassified, and an unclassified leg
+    status is whatever the current predicate happens to do with it - the sweep
+    boundary would move without anyone editing it. The union also makes moving
+    a status across the boundary a visible edit: it has to be removed from one
+    of the two lists here, not just added to the adapter's set.
+    """
+    from alpaca.trading.enums import OrderStatus
+
+    assert frozenset(_TERMINAL_ORDER_STATUSES) | frozenset(
+        _NON_TERMINAL_LEG_STATUSES
+    ) == {status.value for status in OrderStatus}
+
+
 def test_reconcile_reprotect_orders_uses_and_advances_the_watermark(
     monkeypatch,
 ) -> None:
