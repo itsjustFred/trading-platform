@@ -542,6 +542,25 @@ def _persist_halted_pending(database, deployment, account: str) -> str:
     )
 
 
+def persist_unacked_pending(database, deployment, account: str) -> str:
+    """A persisted resting pending the placement never got a broker ack for.
+
+    Its broker order id is empty, so a sweep narrowed to broker-acknowledged
+    rows cannot name it - the blind spot the "Working-order list unreadable"
+    warning has to list."""
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    return persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id=account,
+        action="buy",
+        timestamp=datetime.now(timezone.utc) - timedelta(minutes=5),
+        broker_order_id="",
+        acknowledge=False,
+    )
+
+
 def test_entries_mode_cancels_resting_pending_entries(
     isolated_db_sandbox, account
 ) -> None:
@@ -609,6 +628,55 @@ def test_entries_mode_unreadable_working_list_stays_unmet(
     # ...but the halt is not claimed clean while the working list is down.
     assert report.swept == ()
     assert report.unmet == (account,)
+
+
+def test_entries_mode_unreadable_working_list_names_the_unacked_rows(
+    isolated_db_sandbox, account, caplog
+) -> None:
+    """The narrowed sweep's blind spot is named, not just reported.
+
+    A pending whose broker ack was lost is exactly the row the narrowed sweep
+    cannot target, and it can still fill while the halt looks met on the
+    acknowledged ones — so the warning carries the ids instead of leaving an
+    operator to re-read the ledger during a live incident."""
+    import logging
+
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    deployment = _deployment(account)
+    signal_id = _persist_halted_pending(database, deployment, account)
+    # A second resting pending the placement never got an ack for: the
+    # broker-side id is empty, so the narrowed sweep cannot name it.
+    unacked_id = persist_unacked_pending(database, deployment, account)
+
+    class _NoWorkingList(PendingCancelRecordingAdapter):
+        async def working_order_ids(self) -> set[str]:
+            raise RuntimeError("working orders endpoint unavailable")
+
+    adapter = _NoWorkingList({signal_id, "bo-pending", unacked_id})
+
+    set_live_kill_switch(account, "entries", actor="operator")
+
+    with caplog.at_level(logging.WARNING):
+        report = asyncio.run(
+            enforce_live_kill_switch(
+                {account: adapter},
+                [account],
+                state=read_kill_switch_state(),
+                deployments=[deployment],
+            )
+        )
+
+    assert report.unmet == (account,)
+    named = [
+        (getattr(record, "data", None) or {}).get(
+            "unacknowledged_pending_entries"
+        )
+        for record in caplog.records
+        if "Working-order list unreadable" in record.getMessage()
+    ]
+    assert named == [[{"symbol": "AAPL", "signal_id": unacked_id, "broker_order_id": ""}]]
 
 
 def test_entries_mode_without_deployments_sweeps_nothing(

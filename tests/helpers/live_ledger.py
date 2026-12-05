@@ -31,9 +31,15 @@ def persist_pending_entry(
     requested_qty: float | None = None,
     filled_qty: float = 0.0,
     expiry_time: str | None = None,
+    acknowledge: bool = True,
 ) -> str:
     """Persist a pending entry signal, ack its broker order id, and record
     ``filled_qty`` of a fill against it when non-zero. Returns the signal id.
+
+    ``acknowledge=False`` writes the row WITHOUT the broker-side ack, the
+    shape a placement whose response was lost leaves behind: the broker id
+    never reached the ledger, so only the broker's working list can say
+    whether the order still rests.
     """
     from tests.builders import make_live_signal
     from tests.conftest import seed_live_deployments
@@ -61,7 +67,8 @@ def persist_pending_entry(
     )
     signal_id, created = database.save_live_signal(signal)
     assert created
-    assert database.set_live_signal_broker_order_id(signal_id, broker_order_id)
+    if acknowledge:
+        assert database.set_live_signal_broker_order_id(signal_id, broker_order_id)
     if filled_qty:
         database.save_live_execution(
             LiveExecution(

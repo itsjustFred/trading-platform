@@ -603,6 +603,9 @@ async def _verify_broker_facts(
     # Price deviation: the resolved entry against the side the order fills
     # against, as a fraction of the live quote. Absolute — a quote that ran
     # away in either direction means the sized levels no longer describe it.
+    # Recorded for EVERY submission (the audit figure names what the caps saw)
+    # but only GATED for a market entry: a resting level is meant to sit away
+    # from the market, so the comparison below skips it for pendings.
     deviation = abs(entry_price - quote_price) / quote_price
     figures: dict[str, Any] = {
         **base_figures,

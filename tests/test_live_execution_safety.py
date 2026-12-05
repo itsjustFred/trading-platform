@@ -5770,13 +5770,16 @@ def test_ctrader_pending_limit_request_uses_limit_price():
 def test_ctrader_pending_expiry_time_maps_to_good_till_date():
     """A wall-clock ``entry_expiry_time`` rides the broker's own
     GOOD_TILL_DATE + expirationTimestamp so the order dies on time even if
-    the runner is down."""
+    the runner is down. The instant is in the future: an expiry the runner's
+    clock already passed is refused before the wire (see
+    ``test_ctrader_pending_expiry_that_already_passed_refuses_before_the_wire``)."""
     adapter = _pending_ctrader_request_builder()
+    expiry = datetime.now(timezone.utc) + timedelta(hours=1)
     signal = _pending_live_signal(
         {
             "pending_entry_order_type": "stop",
             "pending_entry_level": 105.0,
-            "pending_entry_expiry_time": "2026-01-05T18:00:00+00:00",
+            "pending_entry_expiry_time": expiry.isoformat(),
         }
     )
 
@@ -5785,9 +5788,25 @@ def test_ctrader_pending_expiry_time_maps_to_good_till_date():
     )
 
     assert request.timeInForce == 1  # GOOD_TILL_DATE
-    assert request.expirationTimestamp == int(
-        datetime(2026, 1, 5, 18, 0, tzinfo=timezone.utc).timestamp() * 1000
+    assert request.expirationTimestamp == int(expiry.timestamp() * 1000)
+
+
+def test_ctrader_pending_expiry_that_already_passed_refuses_before_the_wire():
+    """An absolute expiry at or before the moment the request is built died on
+    the runner's clock already (a delayed submission, a clock skew, a replayed
+    stale signal). The broker can only reject an already-expired
+    GOOD_TILL_DATE with a generic error, so the wire is refused here instead."""
+    adapter = _pending_ctrader_request_builder()
+    signal = _pending_live_signal(
+        {
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_time": "2020-01-01T00:00:00+00:00",
+        }
     )
+
+    with pytest.raises(ValueError, match="expired at"):
+        adapter._build_new_order_request(signal, symbol_id=7, volume=1000)
 
 
 def test_ctrader_pending_entry_request_carries_the_deployment_label() -> None:

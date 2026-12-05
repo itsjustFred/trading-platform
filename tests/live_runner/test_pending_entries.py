@@ -159,6 +159,12 @@ def test_non_finite_timestamp_is_rejected_as_non_finite() -> None:
             pending_entry_spec(_meta(**{key: float("inf")}))
 
 
+#: One past the largest integer a float carries exactly (``2**53``): a
+#: ``float()`` round-trip rounds it to ``2**53``, which would quietly
+#: shorten a bar-count expiry expressed as a huge whole number.
+BEYOND_FLOAT_EXACT_INTEGER = 9007199254740993
+
+
 def test_expiry_bars_large_integer_is_parsed_exactly() -> None:
     """Code-review should-fix: ``float()`` silently truncates whole numbers
     above 2**53 — the parser must keep the exact integer so a huge
@@ -167,12 +173,12 @@ def test_expiry_bars_large_integer_is_parsed_exactly() -> None:
         {
             "pending_entry_order_type": "stop",
             "pending_entry_level": 105.0,
-            "pending_entry_expiry_bars": 9007199254740993,
+            "pending_entry_expiry_bars": BEYOND_FLOAT_EXACT_INTEGER,
             "pending_entry_bar_open": "2026-01-05T14:00:00+00:00",
         }
     )
     assert spec is not None
-    assert spec.expiry_bars == 9007199254740993
+    assert spec.expiry_bars == BEYOND_FLOAT_EXACT_INTEGER
 
 
 def test_every_adapter_pending_entry_type_is_in_the_gate_vocabulary() -> None:

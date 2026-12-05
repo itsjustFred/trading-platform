@@ -187,7 +187,10 @@ def is_pending_entry_signal(metadata: Mapping[str, Any] | None) -> bool:
     """Whether the signal asks for a resting order (cheap marker check).
 
     Unlike :func:`pending_entry_spec` this never raises: a malformed spec is
-    still "pending" for routing purposes — the gate refuses it loudly.
+    still "pending" for routing purposes — the gate refuses it loudly. A
+    missing key is the only ``False``; any other value, ``""`` included, is
+    "pending" so the signal is routed to the parser that names the problem
+    rather than silently traded as a market entry.
     """
     return (metadata or {}).get(PENDING_ENTRY_ORDER_TYPE_KEY) is not None
 

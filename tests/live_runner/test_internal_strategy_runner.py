@@ -5546,6 +5546,13 @@ def test_bar_count_expiry_on_session_bound_symbol_warns_once(
         )
 
     assert len(sent) == 1
+    # The absolute stamp is the NOMINAL-grid conversion - bar_open +
+    # (expiry_bars + 1) bars - which is the documented approximation of a
+    # session-gapped window, so a reader can see the divergence rather than
+    # infer it.
+    assert sent[0].metadata["pending_entry_expiry_time"] == (
+        BASE + timedelta(minutes=3)
+    ).isoformat()
     warnings = [
         record
         for record in caplog.records
