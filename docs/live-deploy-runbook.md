@@ -1105,6 +1105,75 @@ on top of a cap that is already full.
   the quantity is real, and pause the deployment if the broker keeps reporting
   a row without a usable quantity.
 
+## The Two Position Caps (#422)
+
+Every entry is checked against two open-position caps, both configured in the
+deployment's `settings` (there is no per-account settings store, so the
+account-wide cap lives beside the deployment's other risk limits — the same
+place `RiskConfig.from_settings` has always read it):
+
+- `max_positions` — the **account-wide** cap, unchanged from before #422. It
+  counts every open broker position on the account: this deployment's, its
+  siblings', and unattributed/manual ones. The refusal is a
+  `PositionLimitError` with `scope="account"`, naming the count and the cap.
+  Setting `max_deployment_positions` at or above `max_positions` is named with
+  a WARNING when the deployment is written: the deployment cap then resolves to
+  the account cap and cannot bind before it, so there is one cap to configure,
+  not two.
+- `max_deployment_positions` — the **per-deployment** cap (optional). It
+  counts this deployment's positions: on a book that cannot be split per
+  deployment that is the account count, and on a shared hedged book it is the
+  attributed count plus every position attribution cannot classify (fail
+  closed). Unset (or >= `max_positions`) it resolves to the account cap, so a
+  deployment that never sets it behaves exactly as before and the deployment
+  cap can never bind first. The refusal names the counting rule
+  (`PositionLimitError.basis`): on a book that cannot be split per deployment
+  it says the count is the account count, and only on a shared hedged book
+  does it say the positions are attributable to this deployment, plus any
+  that could not be classified as foreign to it.
+
+What counts as "this deployment's" depends on the book:
+
+- Netted books, unproven account types, and accounts with a single
+  deployment: positions cannot be split per deployment, so the account count
+  IS the deployment count.
+- A proven-hedged account shared by several deployments: positions whose
+  opening orders resolve exclusively to this deployment's entry signals
+  count (`resolve_owned_positions`, the same exclusive-opener rule the
+  scoped STOPPED sweep uses), and so does every position the resolution
+  leaves `unresolved` — one that cannot be proven foreign may be this
+  deployment's own (a per-position broker read failure, an opener outside
+  the order window, or an opener shared with anything else all land there),
+  so charging it to the account cap only would let a configured
+  `max_deployment_positions` be exceeded on a degraded broker read. Only
+  positions provably foreign count against the account cap alone. The
+  owned/unresolved/foreign split and the count charged to the deployment
+  cap are logged on every entry that pays for attribution, at WARNING when
+  any position could not be classified — a genuinely manual position on the
+  shared book over-refuses this deployment's entries, which is the safe
+  direction and is named so the operator can see it.
+- Attribution that cannot be read — the adapter lacks
+  `resolve_owned_positions`, the read fails, or it outruns the 30 s bound the
+  other broker reads use — refuses the entry with `DeploymentAttributionError`
+  and an ERROR alert
+  (`alert=deployment_position_attribution_unreadable`), the same fail-closed
+  rule as the unreadable-quantity case above. The bound matters because
+  attribution costs one broker round-trip per open position and runs inside the
+  account's order-placement section: a very large book refuses this
+  deployment's entries rather than stretching the section long enough to
+  refuse the account's exits too. A caller that supplies the account count
+  without the per-deployment one is refused outright rather than having the
+  cap skipped or the account count substituted for it. The 30 s bound is
+  `live_runner/daemon.py::ATTRIBUTION_FETCH_TIMEOUT_SECONDS` (today the same
+  value as `live_runner/pre_submit_caps.py::PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS`,
+  which the pre-submit caps and the leverage read also use); the account's
+  own order-placement section has its own, longer, 120 s wait bound
+  (`live_runner/account_order_lock.py::ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`).
+
+Both caps are validated when the deployment is written
+(`risk/live.py::deployment_position_limits`), so a malformed value is
+refused at creation rather than at the first entry.
+
 ## Provisioning and Rotation
 
 Provision the deployment file from `live_deployments.example.yaml` into the

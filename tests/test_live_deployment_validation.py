@@ -251,6 +251,10 @@ CASES: dict[str, dict[str, Any]] = {
         ),
         "refusal": "max_entry_deviation_sl_fraction",
     },
+    "position_caps": {
+        "spec": _deployment_spec(settings={"max_deployment_positions": "many"}),
+        "refusal": "max_deployment_positions",
+    },
     "pre_submit_cap": {
         "spec": _deployment_spec(
             settings={"pre_submit_max_notional_equity_fraction": -1}
