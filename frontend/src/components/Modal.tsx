@@ -41,11 +41,16 @@ export function Modal({
         }}
         onClick={onClose}
       />
-      <div
-        role="dialog"
-        aria-modal="true"
+      {/* Native <dialog> (open, non-modal): the UA dialog role replaces the
+          role="dialog" div SonarCloud S6819 flags, and the inline resets keep
+          the UA dialog styles (margin/padding/color) from leaking in. */}
+      <dialog
+        open
         style={{
           position: "relative",
+          margin: 0,
+          padding: 0,
+          color: "inherit",
           background: "var(--color-surface)",
           border: "1px solid var(--color-border)",
           borderRadius: "10px",
@@ -81,7 +86,7 @@ export function Modal({
           </button>
         </div>
         <div style={{ padding: "20px" }}>{children}</div>
-      </div>
+      </dialog>
     </div>
   );
 }
