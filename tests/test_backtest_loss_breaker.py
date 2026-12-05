@@ -335,6 +335,85 @@ def test_resting_pending_entry_is_cancelled_on_the_trip():
     assert all(t.exits[-1].reason == "end_of_data" for t in result.trades)
 
 
+def test_the_pre_entry_observation_includes_realized_pnl():
+    # ``_mark_to_market_equity`` is the equity-curve basis the gate reads
+    # BEFORE entry processing, so a loss already BANKED must count: exits
+    # are never blocked, but the equity the next entry is gated on has to
+    # carry the realized loss or the gate clears an entry live refuses.
+    # Here four positions gap through their stops on bar 6: the loss is
+    # realized at bar 6's open, and bar 6's own entry must be refused on
+    # the pre-entry observation — the previous bar's close saw no loss.
+    closes = [100.0] * 6 + [92.0] + [92.0] * 33
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        out = pd.DataFrame(index=df.index)
+        out["entries"] = False
+        out["exits"] = False
+        out["direction"] = "LONG"
+        for i in (0, 1, 2, 3):
+            out.loc[i, "entries"] = True
+            out.loc[i, "stop_loss"] = 97.0
+        out.loc[6, "entries"] = True
+        out["stop_loss"] = pd.to_numeric(out["stop_loss"], errors="coerce")
+        return out
+
+    result = _engine(
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}}
+    ).run(_frame(closes), strategy_fn)
+    # 4 x 8 x 333.33 = 10667 realized on bar 6: equity 89333 is ~10.7 %
+    # under the day-start, so the daily breaker latches inside bar 6.
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 1
+    # The bar-6 entry is refused on the pre-entry observation; the four
+    # stop-outs themselves are exits and are never blocked.
+    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 1
+    assert len(result.trades) == 4
+    assert all(t.exits[-1].reason == "stop_loss" for t in result.trades)
+
+
+def test_a_pending_entry_that_would_fill_on_the_trip_bar_is_cancelled():
+    # The latch is observed BEFORE the bar's fills are processed, so an
+    # order resting into the trip bar cannot take a fill the trip would
+    # have cancelled: live cancels the deployment's working pending
+    # entries when the breaker trips (#562). The short sell-stop below
+    # rests from bar 4 and bar 8's low reaches its 96.9 level — the same
+    # bar the daily breaker first latches — so the order must be dropped
+    # by the latch, not filled by it.
+    closes = list(_DECLINE)
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        out = pd.DataFrame(index=df.index)
+        out["entries"] = False
+        out["exits"] = False
+        out["direction"] = "LONG"
+        for i in (0, 1, 2, 3):
+            out.loc[i, "entries"] = True
+        out.loc[4, "entries"] = True
+        out.loc[4, "direction"] = "SHORT"
+        out.loc[4, "entry_order_type"] = "stop"
+        out.loc[4, "entry_price"] = 96.9
+        out["entry_order_type"] = out["entry_order_type"].astype(object)
+        out["entry_price"] = pd.to_numeric(out["entry_price"], errors="coerce")
+        return out
+
+    result = _engine(
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}}
+    ).run(_frame(closes), strategy_fn)
+    # The four market entries are ~6 % down at bar 8's close (97), so the
+    # latch trips on bar 8's pre-entry observation and drops the resting
+    # sell-stop before bar 8's fills run.
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 1
+    assert result.stats["pending_entry_orders"]["cancelled"] == 1
+    assert result.stats["pending_entry_orders"]["filled"] == 0
+    assert not [
+        t
+        for t in result.trades
+        if (t.meta.get("entry_fill") or {}).get("order_type") == "stop"
+    ]
+    # Only the four market entries traded; the sell-stop never filled.
+    assert len(result.trades) == 4
+    assert all(t.direction == "LONG" for t in result.trades)
+
+
 def test_unreadable_equity_fails_closed():
     # Equity at or below zero is not a usable breaker observation — live
     # refuses entries (state_unreadable); the run must refuse too.
@@ -589,6 +668,31 @@ def test_multi_symbol_loss_breaker_rule_is_refused():
         initial_capital=100_000.0,
         risk_per_trade_pct=0.01,
         rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    adapter = NativeAdapter()
+    with pytest.raises(ValueError, match=r"loss_breaker.*single-symbol"):
+        adapter.run(config, "unused_strategy.py")
+
+
+def test_multi_symbol_run_with_a_disabled_loss_breaker_is_still_refused():
+    # The refusal is about the CONFIGURED rule, not about it being armed:
+    # a ``loss_breaker: {enabled: false}`` block still observes one
+    # per-symbol series and would still report per-symbol trip counters
+    # on a portfolio — the misleading account-level aggregate the refusal
+    # exists to prevent. ``NativeAdapter`` therefore refuses any ruled
+    # multi-symbol run, enabled or not, before any data is loaded.
+    from runner.engines.native_adapter import NativeAdapter
+    from tests.builders import make_backtest_config
+
+    config = make_backtest_config(
+        strategy_name="two_symbol_decline",
+        symbols=["AAA", "BBB"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-03",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        rules={"loss_breaker": {"enabled": False}},
     )
     adapter = NativeAdapter()
     with pytest.raises(ValueError, match=r"loss_breaker.*single-symbol"):
