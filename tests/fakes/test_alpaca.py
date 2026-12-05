@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import math
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from alpaca.common.exceptions import APIError
@@ -25,6 +26,8 @@ from alpaca.trading.requests import (
 
 from tests.fakes.alpaca import (
     ALPACA_DEFAULT_PAGE_SIZE,
+    FakeAlpacaOrder,
+    FakeAlpacaPositionRow,
     FakeAlpacaTradingClient,
     FakeTradingStream,
     _float,
@@ -1158,3 +1161,110 @@ def test_flatten_symbols_matches_a_crypto_position_the_broker_spells_differently
     assert still_holding == ["BTC/USD"], (
         "the closing re-read must report it too, not silently skip the close"
     )
+
+
+def _crypto_book_client() -> FakeAlpacaTradingClient:
+    """A BTCUSD position with its orders spelled the way Alpaca spells them.
+
+    The broker reports the *position* ``BTCUSD`` but its *orders*
+    ``BTC/USD`` - the two spellings ``crypto_pair_key`` exists to reconcile.
+    The sell stop protects the position; the buy limit is a second resting
+    order the sweep must also cancel.
+    """
+    submitted = datetime(2026, 1, 1, 14, 0, tzinfo=timezone.utc)
+    return FakeAlpacaTradingClient(
+        positions=[
+            FakeAlpacaPositionRow(
+                symbol="BTCUSD", qty=0.5, avg_entry_price=100000.0
+            )
+        ],
+        orders=[
+            FakeAlpacaOrder(
+                id=str(uuid4()),
+                client_order_id="",
+                symbol="BTC/USD",
+                side=OrderSide.SELL,
+                qty=0.5,
+                order_type=OrderType.STOP,
+                stop_price=90000.0,
+                status=OrderStatus.ACCEPTED,
+                submitted_at=submitted,
+            ),
+            FakeAlpacaOrder(
+                id=str(uuid4()),
+                client_order_id="",
+                symbol="BTC/USD",
+                side=OrderSide.BUY,
+                qty=0.5,
+                order_type=OrderType.LIMIT,
+                limit_price=150000.0,
+                status=OrderStatus.ACCEPTED,
+                submitted_at=submitted,
+            ),
+        ],
+        mark_prices={"BTC/USD": 100000.0, "BTCUSD": 100000.0},
+        fill_seconds=0.0,
+    )
+
+
+def test_flatten_symbols_cancels_crypto_orders_spelled_with_a_slash(
+    monkeypatch, isolated_db_sandbox
+) -> None:
+    """``flatten_symbols`` matches crypto orders on the pair key, not the raw name.
+
+    The netted shared-account STOPPED sweep names symbols in pair-key form.
+    Alpaca spells crypto *orders* ``BTC/USD`` while the position is
+    ``BTCUSD``, so a comparison on the raw spelling reads an empty book: the
+    protective stop is never cancelled - the close is then refused for the
+    quantity it still reserves - and a resting order on the symbol survives a
+    sweep that reports complete, leaving a stamp over a working order.
+    """
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    client = _crypto_book_client()
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+
+    async def run() -> None:
+        outcome = await adapter.flatten_symbols(["BTC/USD"])
+        assert outcome.failed == ()
+        client.advance(30.0)
+
+    asyncio.run(run())
+
+    assert client.close_calls == ["BTCUSD"]
+    assert client.position("BTCUSD") == 0.0
+    assert client.working_orders() == [], (
+        "both BTC/USD orders must be cancelled: the protective stop and the "
+        "resting order the sweep names"
+    )
+
+
+def test_the_orphan_sweep_leaves_a_crypto_orders_live_position_alone(
+    monkeypatch, isolated_db_sandbox
+) -> None:
+    """``cancel_orphaned_protections`` compares order and position on the pair key.
+
+    The sweep cancels orders whose symbol has no open position. Alpaca spells
+    the crypto order ``BTC/USD`` and the position ``BTCUSD``: comparing the
+    raw names reads the order as orphaned and cancels the stop protecting a
+    live position - the one thing the sweep promises never to do.
+    """
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    client = _crypto_book_client()
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+
+    outcome = asyncio.run(adapter.cancel_orphaned_protections())
+
+    assert outcome.failed == ()
+    assert client.cancels == []
+    assert len(client.working_orders()) == 2
+    assert client.position("BTCUSD") == 0.5

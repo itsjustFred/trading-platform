@@ -72,7 +72,11 @@ from risk.signal_levels import (
     resolve_signal_level,
 )
 from shared import venue_calendar
-from shared.alpaca_symbols import classify_alpaca_symbol, crypto_pair_key
+from shared.alpaca_symbols import (
+    classify_alpaca_symbol,
+    crypto_pair_key,
+    split_crypto_pair,
+)
 from shared.constants import DATA_DIR
 from shared.database import (
     BROKER_CLOSE_REASON_ALPACA_LEG,
@@ -383,6 +387,34 @@ def _order_symbol(order: Any) -> str:
 def _order_side(order: Any) -> str:
     """The order's side as ``buy``/``sell``, whether it arrives as an enum or a string."""
     return _enum_text(_order_attr(order, "side", ""))
+
+
+def _order_lookup_symbols(symbol: str) -> set[str]:
+    """Every spelling *symbol* can carry in an order listing or held-leg scan.
+
+    ``GetOrdersRequest(symbols=...)`` filters on the spelling the broker
+    uses, and the held-leg scan's signal bound reads the spelling the store
+    uses - crypto orders say ``BTC/USD`` while a position or a pair key says
+    ``BTCUSD`` - so the lookup asks for every form rather than whichever one
+    the caller happens to hold.
+    """
+    spellings = {str(symbol or "").strip().upper()}
+    pair = split_crypto_pair(symbol)
+    if pair is not None:
+        spellings.update({f"{pair[0]}/{pair[1]}", pair[0] + pair[1]})
+    spellings.discard("")
+    return spellings
+
+
+def _book_symbol_matches(order_symbol: str, wanted_key: str) -> bool:
+    """Whether an order's symbol is the wanted pair-key symbol.
+
+    The comparison runs on ``crypto_pair_key``: Alpaca spells crypto orders
+    ``BTC/USD`` while positions and the flatten's symbol set say ``BTCUSD``.
+    An empty symbol is a held leg placed through its parent - the readers
+    that call this treat it as the wanted symbol's order, never another's.
+    """
+    return not order_symbol or crypto_pair_key(order_symbol) == wanted_key
 
 
 def _order_type(order: Any) -> str:
@@ -5953,14 +5985,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         is sometimes only visible there. The book is already scoped to *symbol*
         by the caller, and a held leg placed on it through its parent carries no
         symbol of its own - so an empty top-level symbol is this symbol's order,
-        not another symbol's.
+        not another symbol's. The comparison runs on ``crypto_pair_key``: the
+        book spells a crypto order ``BTC/USD`` while *symbol* is the pair key
+        ``BTCUSD``, and a raw-name compare would skip the very stop this reads.
         """
+        wanted_key = crypto_pair_key(symbol)
         for order in orders:
-            if _order_symbol(order) not in {"", symbol}:
+            if not _book_symbol_matches(_order_symbol(order), wanted_key):
                 continue
             for candidate in (order, *_order_legs(order)):
                 candidate_symbol = _order_symbol(candidate)
-                if candidate_symbol not in {"", symbol}:
+                if not _book_symbol_matches(candidate_symbol, wanted_key):
                     continue
                 price = _usable_stop_price(candidate)
                 if price is not None and price > 0:
@@ -5992,15 +6027,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         itself is on the reducing side. The book is already scoped to *symbol*
         by the caller, and a held leg placed on it through its parent carries no
         symbol of its own - so an empty top-level symbol is this symbol's order,
-        not another symbol's.
+        not another symbol's. The comparison runs on ``crypto_pair_key``, the
+        same spelling reconciliation ``_working_book_on_symbol`` applies.
         """
         wanted = "buy" if str(side).strip().lower() == "buy" else "sell"
+        wanted_key = crypto_pair_key(symbol)
         for order in orders:
-            if _order_symbol(order) not in {"", symbol}:
+            if not _book_symbol_matches(_order_symbol(order), wanted_key):
                 continue
             for candidate in (order, *_order_legs(order)):
                 candidate_symbol = _order_symbol(candidate)
-                if candidate_symbol not in {"", symbol}:
+                if not _book_symbol_matches(candidate_symbol, wanted_key):
                     continue
                 order_type = str(_order_attr(candidate, "order_type", "") or "").lower()
                 if "stop" not in order_type:
@@ -6569,8 +6606,12 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         """
         client = await self._require_trading_client()
         open_orders = await self._list_open_orders(client)
-        open_symbols = {
-            str(position.get("symbol") or "").strip().upper()
+        # Both sides are read on ``crypto_pair_key``: the broker spells a
+        # crypto order ``BTC/USD`` while the position is ``BTCUSD``, so a
+        # raw-name compare would read the order as orphaned and cancel the
+        # stop protecting a live position.
+        open_symbol_keys = {
+            crypto_pair_key(str(position.get("symbol") or "").strip().upper())
             for position in await self.get_positions()
             if not _is_flat(_position_qty(position))
         }
@@ -6597,7 +6638,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 unidentified.append(f"order:{_order_attr(order, 'id', None)!r}")
                 continue
             symbol = _order_symbol(order) or leg_symbols.get(order_id, "")
-            if symbol in open_symbols:
+            if crypto_pair_key(symbol) in open_symbol_keys:
                 continue
             try:
                 await self._cancel_one(client, order_id)
@@ -6950,9 +6991,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         by id: the lookup above was scoped to this symbol's parents, so a leg it
         returns belongs here even when its id cannot be read - and dropping it
         would let the flatten close over a protection nobody verified.
+
+        Both comparisons run on ``crypto_pair_key``: the book spells a crypto
+        order ``BTC/USD`` while *symbol* is the pair key ``BTCUSD``, so a
+        raw-name compare reads an empty book - the protective stop is never
+        cancelled and the close is refused for the quantity it still reserves.
         """
+        wanted_key = crypto_pair_key(symbol)
         open_orders = await self._list_open_orders(client)
-        legs = await self._list_resting_legs(client, symbols={symbol})
+        legs = await self._list_resting_legs(
+            client, symbols=_order_lookup_symbols(symbol)
+        )
         orders = self._merge_held_legs(open_orders, legs)
         leg_symbols = {
             leg_id: _order_symbol(resting.leg) or _order_symbol(resting.parent)
@@ -6971,7 +7020,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 or leg_symbols_by_object.get(id(order))
                 or leg_symbols.get(order_id or "", "")
             )
-            if resolved == symbol:
+            if crypto_pair_key(resolved) == wanted_key:
                 on_symbol.append(order)
         return on_symbol
 
