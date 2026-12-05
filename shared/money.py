@@ -48,12 +48,17 @@ def is_bool_value(value: Any) -> bool:
     dtype = getattr(value, "dtype", None)
     if dtype is None:
         return False
-    # ``name`` startswith, not equality: ``bool``, pandas' nullable
-    # ``boolean`` and pyarrow-backed ``bool[pyarrow]`` are all boolean
-    # dtypes, and a cell lifted out of an arrow-backed frame can carry the
-    # last spelling (pre-mortem on #601).
+    # Exact spellings plus the ``bool[...]`` bracket form: ``bool``,
+    # pandas' nullable ``boolean`` and pyarrow-backed ``bool[pyarrow]`` are
+    # all boolean dtypes, and a cell lifted out of an arrow-backed frame
+    # can carry the last spelling (pre-mortem on #601). A bare prefix
+    # match is deliberately NOT used — a future dtype merely *named* like
+    # ``boolish`` must not be swept into the money-path refusal set.
     name = getattr(dtype, "name", None)
-    return name is not None and str(name).startswith("bool")
+    if name is None:
+        return False
+    text = str(name)
+    return text in ("bool", "boolean") or text.startswith("bool[")
 
 
 def parse_money(value: Any) -> float:

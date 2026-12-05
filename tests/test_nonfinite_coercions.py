@@ -76,16 +76,31 @@ class TestFallbackStopDistance:
     def engine(self) -> RiskEngine:
         return RiskEngine()
 
-    @pytest.mark.parametrize("bad", BAD_POSITIVE)
+    @pytest.mark.parametrize("bad", [INF, NINF, True, np.bool_(True), "abc"])
     def test_bad_stop_distance_is_refused_not_fallen_back(
         self, engine: RiskEngine, bad: object
     ) -> None:
-        """A present-but-unusable ``stop_distance`` must raise, never degrade
-        to the ATR/percent fallback — that fallback is a guessed stop."""
+        """A boolean, unparseable or infinite ``stop_distance`` must raise,
+        never degrade to the ATR/percent fallback — that fallback is a
+        guessed stop."""
         with pytest.raises(ValueError, match="stop_distance"):
             engine.fallback_stop(
                 action="buy", entry_price=100.0, stop_distance=bad
             )
+
+    @pytest.mark.parametrize("absent", [NAN, 0.0, -1.0])
+    def test_nonpositive_or_nan_stop_distance_is_absent(
+        self, engine: RiskEngine, absent: object
+    ) -> None:
+        """``<= 0`` and NaN keep the long-standing ``> 0``-gate "no distance"
+        idiom — shipped strategies emit ``0.0`` on zero-ATR bars, and the
+        ATR/percent fallback there is documented behaviour, not a guessed
+        stop (pre-mortem on #601)."""
+        assert engine.fallback_stop(
+            action="buy", entry_price=100.0, stop_distance=absent
+        ) == pytest.approx(
+            engine.fallback_stop(action="buy", entry_price=100.0)
+        )
 
     @pytest.mark.parametrize("bad", BAD_POSITIVE)
     def test_bad_atr_is_refused(
@@ -228,16 +243,26 @@ def _signal_row(**overrides) -> pd.Series:
     return pd.Series(row)
 
 
-@pytest.mark.parametrize(
-    "bad", [INF, NINF, 0.0, -1.0, "abc", True, np.bool_(True)]
-)
+@pytest.mark.parametrize("bad", [INF, NINF, "abc", True, np.bool_(True)])
 def test_native_engine_bad_stop_distance_is_refused(bad: object) -> None:
-    """inf/-inf/<=0 used to act as "absent" and ``float(True)`` became a 1.0
-    distance; every present-but-unusable distance now refuses the order."""
+    """inf/-inf used to act as a real distance and ``float(True)`` became a
+    1.0 distance; every unreadable or non-finite distance refuses the
+    order."""
     engine = _native_engine()
     row = _signal_row(stop_distance=bad)
     with pytest.raises(ValueError, match="stop_distance"):
         engine._create_order(row, 0, "LONG")
+
+
+@pytest.mark.parametrize("absent", [NAN, 0.0, -1.0])
+def test_native_engine_nonpositive_stop_distance_is_absent(absent: object) -> None:
+    """``<= 0`` is the documented "no distance" idiom (the same ``> 0`` gate
+    every sizing branch uses): shipped strategies emit ``0.0`` on
+    zero-ATR bars, so the order proceeds on the signal's own levels rather
+    than aborting the run (pre-mortem on #601)."""
+    engine = _native_engine()
+    engine._create_order(_signal_row(stop_distance=absent), 0, "LONG")
+    assert len(engine.pending_orders) == 1
 
 
 def test_native_engine_nan_stop_distance_is_absent() -> None:

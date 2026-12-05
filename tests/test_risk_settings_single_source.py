@@ -610,9 +610,11 @@ def test_sizing_on_an_explicit_stop_leaves_the_stop_alone() -> None:
         ("short", 250.5, {}, 250.5 + 250.5 * 0.02),
         ("LONG", 100.0, {"stop_distance": 7.5}, 92.5),
         ("SHORT", 100.0, {"stop_distance": 7.5}, 107.5),
-        # Only an absent distance (None) falls back to the percent rule; a
-        # present-but-unusable one (0.0, NaN, bool, ...) refuses — #601,
-        # pinned in tests/test_nonfinite_coercions.py.
+        # Only an absent distance falls back to the percent rule; a
+        # non-positive or NaN one is the documented "no distance" idiom
+        # (shipped strategies emit 0.0 on zero-ATR bars — #601), while a
+        # boolean, unparseable or infinite distance refuses.
+        ("LONG", 100.0, {"stop_distance": 0.0}, 98.0),
         ("LONG", 100.0, {"stop_distance": None}, 98.0),
         ("sell", 100.0, {"atr": 1.5}, 103.0),
         # An explicit distance wins over ATR.

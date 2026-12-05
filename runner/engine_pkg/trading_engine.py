@@ -1865,7 +1865,7 @@ class TradeEngine:
             raise ValueError(f"{key} must be a price, got boolean {value!r}")
         try:
             level = float(value)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"{key} must be a price, got {value!r}") from exc
         if not math.isfinite(level) or level <= 0:
             raise ValueError(f"{key} must be a finite price > 0, got {value!r}")
@@ -1877,9 +1877,11 @@ class TradeEngine:
 
         Same discipline as ``_entry_signal_price``: NaN means "no distance on
         this bar", a boolean is never a distance (``float(True)`` is ``1.0``),
-        and anything else unreadable, non-finite or non-positive fails loudly
-        — a present-but-unusable distance must never degrade to the guessed
-        ATR/percent fallback stop (#601).
+        and anything else unreadable or non-finite fails loudly. A
+        non-positive distance is the documented "no distance" idiom — the
+        same ``> 0`` gate every sizing branch uses — so ``0.0`` (which shipped
+        strategies legitimately emit on zero-ATR bars) means absent, not a
+        guessed stop and not a run abort (#601).
         """
         value = cls._entry_signal_raw(row, key)
         if value is None:
@@ -1890,10 +1892,10 @@ class TradeEngine:
             distance = float(value)
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"{key} must be a distance, got {value!r}") from exc
-        if not math.isfinite(distance) or distance <= 0:
-            raise ValueError(
-                f"{key} must be a finite distance > 0, got {value!r}"
-            )
+        if not math.isfinite(distance):
+            raise ValueError(f"{key} must be a finite distance, got {value!r}")
+        if distance <= 0:
+            return None
         return distance
 
     def _entry_order_spec(
