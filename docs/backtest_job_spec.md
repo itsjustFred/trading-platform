@@ -238,12 +238,12 @@ at the close), and applies live's two breakers:
 A breach refuses NEW entries only — exits are never blocked; on a NEW
 latch every working pending entry order is cancelled (the same thing
 live does once #562 lands — live cancels resting pending entries on a
-breaker trip and on PAUSED) while positions stay open, and resting
-orders already submitted still fill only if they were never cancelled —
-see the approximations below. Breach latches, refusals and the resolved
-limits are reported as `loss_breaker_trips` /
+breaker trip and on PAUSED) while positions stay open, so an order that
+was resting when the latch fired never fills afterwards. Breach latches,
+refusals and the resolved limits are reported as `loss_breaker_trips` /
 `loss_breaker_refused_entries` in `stats.json` / `result.stats`
-(`runner/engines/contract.py` keys) and
+(`runner/engines/contract.py` keys, published only when the rule is
+configured) and
 `result.meta.data["rules"]["loss_breaker"][symbol]`, published only when
 the rule is configured — including `enabled: false`, which observes the
 equity series but never refuses (live always observes its account scope

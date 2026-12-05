@@ -36,7 +36,14 @@ DEFAULT_MAX_DRAWDOWN_FRACTION = 0.20
 
 @dataclass(frozen=True)
 class LossBreakerLimits:
-    """Validated breaker thresholds of one scope; fractions of equity in (0, 1]."""
+    """Breaker thresholds of one scope; fractions of equity in (0, 1].
+
+    The values are validated where configuration enters — deployment
+    settings and env vars go through :func:`strict_bool` /
+    :func:`strict_fraction`, the backtest rule through its pydantic
+    field bounds — so the type itself stays a plain carrier and a
+    validated triple can be built by any of those boundaries.
+    """
 
     enabled: bool
     daily_loss_fraction: float
@@ -111,6 +118,13 @@ def observe_loss_breaker_series(
     baseline is the equity last seen before the boundary, not this
     observation — a gap across midnight is a loss of the new day, not its
     starting capital. ``peak_equity`` only ever rises here.
+
+    ``equity`` must be finite AND positive: the caller's precondition.
+    Both sides filter before they get here — live's balance poll skips a
+    non-positive or non-finite read (it logs and writes nothing, so a
+    zero-equity poll creates no baseline) and the backtest engine skips
+    the observation and fails its entry gate closed — so this function
+    never stores a non-positive baseline and does not re-check.
     """
     equity_value = float(equity)
     if not math.isfinite(equity_value):
@@ -156,6 +170,14 @@ def loss_breaker_breached_kinds(
     the explicit operator reset. A kind also breaches when the current
     equity is ``>=`` its fraction under the baseline (live's ``>=``: a
     breach AT the threshold counts).
+
+    Caller preconditions, enforced at every call site today:
+    ``loss_breaker_baseline_usable(state)`` (a non-positive baseline is
+    unreadable, never "all clear") and ``limits.enabled`` (a disabled
+    breaker observes but never breaches). The engine's entry gate and its
+    poll-side observation, and live's ``_evaluate_kinds`` (which raises
+    ``LossBreakerBreachError`` on an unusable stored row and is only
+    reached with ``limits.enabled``), each check them first.
     """
     current_equity = float(state.last_equity or 0.0)
     daily_loss = (
