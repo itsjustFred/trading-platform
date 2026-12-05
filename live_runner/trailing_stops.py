@@ -70,6 +70,7 @@ from risk import RiskEngine, TradeSignal
 from shared.database import find_latest_filled_live_entry_signals
 from shared.logging import get_logger
 from shared.models import LiveDeploymentConfig
+from shared.money import is_bool_value
 from shared.sentry import capture_exception, capture_message
 from shared.trailing import (
     REMOVED_TRAILING_MODES,
@@ -243,6 +244,12 @@ def _position_qty(position: Mapping[str, Any]) -> float:
     if position.get("qty_unparseable"):
         raise _TrailingFailure(
             f"broker position qty is unparseable ({position.get('qty_raw')!r})"
+        )
+    # F02: ``float(True)`` is ``1.0`` — a boolean broker quantity used to pass
+    # the finite check and size trailing decisions on a fabricated 1.0.
+    if is_bool_value(position.get("qty")):
+        raise _TrailingFailure(
+            f"broker position qty is a boolean ({position.get('qty')!r})"
         )
     try:
         qty = float(position.get("qty") or 0.0)
@@ -859,8 +866,17 @@ class LiveTrailingStopManager:
         only requires a positive one, so a broker row without it falls back to the first
         bar close rather than blocking the trail.
         """
+        raw_entry_price = position.get("entry_price")
         try:
-            entry_price = float(position.get("entry_price") or 0.0)
+            # F02: a boolean is not a price — ``float(True)`` is ``1.0``. It
+            # takes the same "no usable entry price" fallback as a missing
+            # one (the percent arithmetic never reads it; the model only
+            # requires a positive placeholder).
+            entry_price = (
+                0.0
+                if is_bool_value(raw_entry_price)
+                else float(raw_entry_price or 0.0)
+            )
         except (TypeError, ValueError):
             entry_price = 0.0
         if not math.isfinite(entry_price) or entry_price <= 0:
@@ -1000,7 +1016,18 @@ class LiveTrailingStopManager:
                 continue
             if after is not None and open_time <= after:
                 continue
-            close = float(raw_close)
+            # F02: ``float(True)`` is ``1.0`` and an unparseable close used to
+            # escape as a bare ValueError — both are the same unusable bar.
+            if is_bool_value(raw_close):
+                raise _TrailingFailure(
+                    f"bar {open_time.isoformat()} has an unusable close ({raw_close!r})"
+                )
+            try:
+                close = float(raw_close)
+            except (TypeError, ValueError) as exc:
+                raise _TrailingFailure(
+                    f"bar {open_time.isoformat()} has an unusable close ({raw_close!r})"
+                ) from exc
             if not math.isfinite(close) or close <= 0:
                 raise _TrailingFailure(
                     f"bar {open_time.isoformat()} has an unusable close ({raw_close!r})"

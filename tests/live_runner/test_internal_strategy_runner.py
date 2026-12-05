@@ -733,6 +733,38 @@ def test_entry_without_stop_loss_gets_fallback_broker_stop(tmp_path: Path) -> No
     assert signal.metadata["internal_stop_source"] == "fallback_pct"
 
 
+@pytest.mark.parametrize("bad_close", [True, float("inf"), float("-inf")])
+def test_unusable_bar_close_never_becomes_an_entry_price(
+    tmp_path: Path, bad_close: Any
+) -> None:
+    """F02: ``float(close)`` accepted ``True`` as price 1.0 and ``inf`` past
+    the ``<= 0`` check — a malformed broker bar must skip the signal, not
+    size an order on it (same skip as an unparseable close)."""
+
+    def strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        indicators = _indicators(tp_price=[110.0] * 30, direction=["LONG"] * 30)
+        return entries, exits, indicators, []
+
+    frame = _bars(count=30, last_open=BASE)
+    frame["close"] = frame["close"].astype(object)
+    frame.loc[frame.index[-1], "close"] = bad_close
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(strategy))
+    now = BASE + timedelta(seconds=70)
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": FakeAdapter(frame)}, now=now
+        )
+    )
+
+    assert sent == []
+
+
 def test_entry_without_stop_or_tp_exits_on_strategy_signals(tmp_path: Path) -> None:
     """Maintainer decision (b): no TP is allowed — the position exits on the
     strategy's exits signal under the unbounded-TP policy, and the fallback

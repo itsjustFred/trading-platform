@@ -126,6 +126,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -168,6 +169,7 @@ from shared.database import (
 )
 from shared.logging import get_logger
 from shared.models import VALID_TIMEFRAMES, LiveDeploymentConfig
+from shared.money import is_bool_value
 from shared.strategy_registry import load_strategy_module
 
 logger = get_logger("live-runner")
@@ -990,7 +992,14 @@ class InternalStrategyRunner:
                 continue
             qty = row.get("qty")
             try:
-                qty_value = abs(float(qty)) if qty is not None else 0.0
+                # F02: a boolean is not a quantity — ``float(False)`` is
+                # ``0.0``, which would read a malformed row as flat and let a
+                # duplicate entry through. Unreadable counts as held.
+                qty_value = (
+                    float("inf")
+                    if is_bool_value(qty)
+                    else (abs(float(qty)) if qty is not None else 0.0)
+                )
             except (TypeError, ValueError):
                 qty_value = float("inf")
             # An unparseable or non-finite qty, or the adapter's explicit
@@ -1468,11 +1477,20 @@ class InternalStrategyRunner:
                 else pd.Series(dtype=object)
             )
             merged_row = row.combine_first(signal_row)
+            raw_close = merged_row["close"]
             try:
-                close_price = float(merged_row["close"])
+                close_price = float(raw_close)
             except (TypeError, ValueError):
                 continue
-            if not pd.notna(close_price) or close_price <= 0:
+            # F02: ``float(True)`` is ``1.0`` and ``inf`` passed the ``<= 0``
+            # check — a malformed broker bar must skip the signal like an
+            # unparseable close, never size an order on it.
+            if (
+                is_bool_value(raw_close)
+                or not pd.notna(close_price)
+                or not math.isfinite(close_price)
+                or close_price <= 0
+            ):
                 continue
             open_time = pd.Timestamp(eval_frame.iloc[position]["timestamp"])
             common_metadata: dict[str, Any] = {

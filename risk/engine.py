@@ -7,6 +7,7 @@ from typing import Any
 
 from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE, RiskConfig
 from risk.models import RiskDecision, SizedOrder, TradeSignal
+from shared.money import is_bool_value
 from shared.trailing import (
     RISK_ENGINE_SUPPORTED_TRAILING_MODES,
     TRAILING_MODE_NONE,
@@ -48,11 +49,22 @@ class RiskEngine:
         under-scale on high-priced assets and produce drastically oversized
         positions.
         """
-        if stop_distance is not None and float(stop_distance) > 0:
-            return float(stop_distance)
+        if stop_distance is not None:
+            # F02: a present-but-unusable distance refuses — NaN used to
+            # degrade silently to the percent fallback and ``float(True)``
+            # used to become a 1.0 distance, both guessed stops.
+            distance = self._finite_number(stop_distance, "stop_distance")
+            if distance <= 0:
+                raise ValueError("stop_distance must be > 0")
+            return distance
         # C1: finite-guard ATR — NaN/negative/garbage values are rejected,
         # never silently healed (abs() + 0.02 fallback hid bad inputs).
         if atr is not None:
+            if is_bool_value(atr):
+                raise ValueError(
+                    f"ATR value {atr!r} is a boolean, not a number; refusing "
+                    "to size on an uninterpretable stop distance."
+                )
             try:
                 atr_value = float(atr)
             except (TypeError, ValueError) as exc:
@@ -209,7 +221,7 @@ class RiskEngine:
 
     @staticmethod
     def _finite_number(value: Any, field_name: str) -> float:
-        if isinstance(value, bool):
+        if is_bool_value(value):
             raise ValueError(f"{field_name} must be numeric")
         try:
             parsed = float(value)
@@ -226,7 +238,7 @@ class RiskEngine:
         ``inf`` is not JSON-safe, so decision metadata records it as
         ``"uncapped"``.
         """
-        if isinstance(value, bool):
+        if is_bool_value(value):
             raise ValueError(f"{field_name} must be numeric")
         try:
             parsed = float(value)
@@ -256,7 +268,7 @@ class RiskEngine:
         ``None``): protocols whose reference implementation applies no
         position cap pass it. Finite values must be positive integers.
         """
-        if isinstance(value, bool):
+        if is_bool_value(value):
             raise ValueError("max_positions must be an integer")
         try:
             numeric = float(value)
@@ -386,7 +398,7 @@ class RiskEngine:
         if exposure < 0:
             raise ValueError("current_exposure must be >= 0")
         raw_positions = signal.metadata.get("current_positions", 0) or 0
-        if isinstance(raw_positions, bool):
+        if is_bool_value(raw_positions):
             raise ValueError("current_positions must be an integer")
         try:
             numeric_positions = float(raw_positions)
@@ -641,7 +653,10 @@ class RiskEngine:
         *,
         market_price: float,
     ) -> float | None:
-        price = float(market_price)
+        # F02: ``float(market_price)`` let NaN through ``<= 0`` (NaN compares
+        # False) and ``float(True)`` became a 1.0 quote — validate before the
+        # arithmetic, on every trailing mode.
+        price = self._finite_number(market_price, "market_price")
         if price <= 0:
             raise ValueError("market_price must be > 0")
 

@@ -251,6 +251,7 @@ from shared.models import (
     ServiceStatus,
     ServiceType,
 )
+from shared.money import is_bool_value
 from shared.sentry import capture_exception, flush_sentry, initialize_sentry
 from shared.single_instance import (
     SingleInstanceError,
@@ -1215,7 +1216,14 @@ def _round_exit_qty_to_adapter_step(
     """
     if not adapter_implements(adapter, BaseLiveAdapter.exit_qty_step):
         return float(qty)
-    step = float(adapter.exit_qty_step(symbol))
+    step_raw = adapter.exit_qty_step(symbol)
+    # F02: ``float(True)`` is ``1.0`` — a boolean step would floor every exit
+    # to whole units.
+    if is_bool_value(step_raw):
+        raise ValueError(
+            f"exit quantity step for {symbol} must be a number, got {step_raw!r}"
+        )
+    step = float(step_raw)
     rounded = floor_qty_to_step(qty, step)
     if rounded <= 0.0:
         raise ExitBelowStepError(
@@ -1684,7 +1692,16 @@ async def prepare_exit_intent_order(
                 "closed.",
                 broker_qty=0.0,
             )
-        lot_qty = float(lot.get("qty") or 0.0)
+        # F02: ``float(True)`` is ``1.0`` — a boolean lot qty must refuse like
+        # any other unreadable ledger quantity, not become a 1.0 position.
+        lot_qty_raw = lot.get("qty")
+        if is_bool_value(lot_qty_raw):
+            raise ValueError(
+                f"Exit signal for {signal.symbol}: target entry "
+                f"{target_signal_id} has a boolean qty {lot_qty_raw!r}; "
+                "refusing to size the close on it."
+            )
+        lot_qty = float(lot_qty_raw or 0.0)
         lot_action = str(lot.get("action") or "").strip().lower()
         if lot_action == "buy":
             ledger_qty = lot_qty
@@ -2195,10 +2212,13 @@ async def _resolve_account_balance(
     adapter: BaseLiveAdapter,
     account_balance: float | None,
 ) -> float:
+    # F02: broker equity is sizing input — ``float(True)`` used to become a
+    # $1 balance and ``nan``/``inf`` used to reach the engine unvalidated on
+    # the override path (which returned the raw value untouched).
     if account_balance is None:
         _, equity = await adapter.get_balance()
-        return float(equity)
-    return account_balance
+        return coerce_setting_float(equity, field_name="account_balance")
+    return coerce_setting_float(account_balance, field_name="account_balance")
 
 
 #: Metadata keys an ENTRY order must never carry to the adapter: the raw

@@ -1795,6 +1795,10 @@ class TradeEngine:
         if key is None:
             return None
         value = row.get(key)
+        # A boolean is never a distance (F02): ``float(True)`` is ``1.0``,
+        # checked before ``pd.isna`` like every sibling level parser.
+        if is_bool_value(value):
+            raise ValueError("ATR value must be numeric")
         if pd.isna(value):
             return None
         try:
@@ -1866,6 +1870,31 @@ class TradeEngine:
         if not math.isfinite(level) or level <= 0:
             raise ValueError(f"{key} must be a finite price > 0, got {value!r}")
         return level
+
+    @classmethod
+    def _entry_signal_distance(cls, row: pd.Series, key: str) -> float | None:
+        """A usable ``stop_distance``-style distance, or ``None`` when absent.
+
+        Same discipline as ``_entry_signal_price``: NaN means "no distance on
+        this bar", a boolean is never a distance (``float(True)`` is ``1.0``),
+        and anything else unreadable, non-finite or non-positive fails loudly
+        — a present-but-unusable distance must never degrade to the guessed
+        ATR/percent fallback stop (F02).
+        """
+        value = cls._entry_signal_raw(row, key)
+        if value is None:
+            return None
+        if is_bool_value(value):
+            raise ValueError(f"{key} must be a distance, got boolean {value!r}")
+        try:
+            distance = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{key} must be a distance, got {value!r}") from exc
+        if not math.isfinite(distance) or distance <= 0:
+            raise ValueError(
+                f"{key} must be a finite distance > 0, got {value!r}"
+            )
+        return distance
 
     def _entry_order_spec(
         self, row: pd.Series, i: int
@@ -2076,44 +2105,20 @@ class TradeEngine:
         # intrabar stop — exit detection only honors real stop_loss/sl_price.
         sizing_only_stop: float | None = None
         for sizing_key in ("sizing_sl_price", "sizing_stop", "sizing_sl"):
-            try:
-                raw_sizing = row.get(sizing_key)
-            except (AttributeError, KeyError):
-                raw_sizing = None
-            if raw_sizing is None:
-                continue
             # A boolean is never a price (maintainer decision 2026-11-29):
             # refuse like a bool ``stop_loss`` does. Skipping to the next
             # alias would let a malformed first spelling silently size on a
             # lower-precedence one — the same rule ``_parse_present_level``
-            # applies to SL/TP aliases. The bool check runs BEFORE
-            # ``pd.notna``, which cannot take the truth value of an
-            # array-valued cell.
-            if is_bool_value(raw_sizing):
-                raise ValueError(
-                    f"{sizing_key} must be a price, got boolean {raw_sizing!r}"
-                )
-            if pd.notna(raw_sizing):
-                try:
-                    sizing_only_stop = float(raw_sizing)
-                except (TypeError, ValueError):
-                    sizing_only_stop = None
-                break
-        stop_distance_raw = row.get("stop_distance")
-        # Same refusal for the sizing distance: ``float(True)`` is ``1.0``,
-        # which would size the order against a stop 1.0 away from the entry.
-        if is_bool_value(stop_distance_raw):
-            raise ValueError(
-                f"stop_distance must be a number, got boolean {stop_distance_raw!r}"
-            )
-        stop_distance = (
-            float(stop_distance_raw) if pd.notna(stop_distance_raw) else None
-        )
-        if stop_distance is not None and math.isnan(stop_distance):
-            # A literal "nan" cell parses to NaN; every consumer guards on
-            # ``> 0`` so it already behaves as absent — normalise it away so
-            # it cannot leak into recorded sizing meta.
-            stop_distance = None
+            # applies to SL/TP aliases. ``_entry_signal_price`` applies the
+            # full discipline: absent/NaN cell -> try the next alias, any
+            # other unusable spelling raises instead of degrading to "no
+            # hint" and sizing on the fallback stop (F02).
+            candidate = self._entry_signal_price(row, sizing_key)
+            if candidate is None:
+                continue
+            sizing_only_stop = candidate
+            break
+        stop_distance = self._entry_signal_distance(row, "stop_distance")
         take_profit = float(tp_levels[0]["price"]) if tp_levels else None
         # #525: a pending order's creation-time size is only an estimate —
         # the fill re-sizes from the actual fill price — but the estimate

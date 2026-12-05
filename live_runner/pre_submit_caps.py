@@ -95,6 +95,7 @@ from live_runner.exit_signals import is_exit_order, round_exit_qty_down
 from risk.live import entry_gate_settings, resolve_live_levels
 from shared.logging import get_logger
 from shared.models import LiveDeploymentConfig, LiveSignal
+from shared.money import is_bool_value
 
 if TYPE_CHECKING:
     from risk.config import RiskConfig
@@ -153,7 +154,7 @@ class PreSubmitCapSettings:
 
 
 def _cap_number(raw: Any, *, key: str) -> float:
-    if raw is None or isinstance(raw, bool):
+    if raw is None or is_bool_value(raw):
         raise ValueError(f"{key} must be a number, got {raw!r}")
     try:
         value = float(raw)
@@ -365,7 +366,7 @@ async def safe_max_leverage(adapter: BaseLiveAdapter, symbol: str) -> float | No
             extra={"data": {"symbol": symbol, "error": repr(exc)}},
         )
         return None
-    if value is None:
+    if value is None or is_bool_value(value):
         return None
     try:
         leverage = float(value)
@@ -395,7 +396,7 @@ async def _safe_used_margin(adapter: BaseLiveAdapter) -> float | None:
             extra={"data": {"error": repr(exc)}},
         )
         return None
-    if value is None:
+    if value is None or is_bool_value(value):
         return None
     try:
         margin = float(value)
@@ -418,8 +419,11 @@ def _adapter_qty_step(adapter: BaseLiveAdapter, symbol: str) -> float | None:
     """
     if not adapter_implements(adapter, BaseLiveAdapter.exit_qty_step):
         return None
+    step_raw = adapter.exit_qty_step(symbol)
+    if is_bool_value(step_raw):
+        return None
     try:
-        step = float(adapter.exit_qty_step(symbol))
+        step = float(step_raw)
     except (TypeError, ValueError, OverflowError):
         return None
     return step if math.isfinite(step) and step > 0 else None
@@ -488,6 +492,16 @@ async def _verify_broker_facts(
         )
 
     try:
+        # F02: ``float(True)`` is ``1.0`` — a boolean pip value or equity used
+        # to pass the finite checks and compute caps on fabricated figures (a
+        # $1 pip_value understates notional ~1000x and lifts the leverage
+        # ceiling).
+        if is_bool_value(pip_value.value):
+            raise ValueError(
+                f"pip value must be a number, got {pip_value.value!r}"
+            )
+        if is_bool_value(equity):
+            raise ValueError(f"account equity must be a number, got {equity!r}")
         bid, ask = validate_live_quote_prices(quote, symbol=signal.symbol)
         quote_price = ask if signal.action == "buy" else bid
         pip = float(pip_value.value)

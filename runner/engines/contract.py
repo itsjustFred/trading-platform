@@ -30,6 +30,7 @@ from typing import Any, Mapping
 import pandas as pd
 
 from shared.models import VALID_TIMEFRAMES
+from shared.money import is_bool_value
 from shared.ohlcv_store import (
     apply_date_filter,
     normalize_ohlcv_frame,
@@ -183,9 +184,18 @@ def exit_order_type_is_present(value: Any) -> bool:
 
 
 def usable_exit_price(value: Any) -> float | None:
-    """A positive finite ``exit_price``, or ``None`` when unusable."""
+    """A positive finite ``exit_price``, or ``None`` when unusable.
+
+    A boolean is the one unusable reading that refuses instead of degrading
+    to the market fill: ``float(True)`` is ``1.0``, a level the row never
+    asked for — the same refusal ``risk.signal_levels`` applies to SL/TP
+    levels (F02). Every other unusable reading keeps the documented
+    market-fill fallback.
+    """
     if value is None:
         return None
+    if is_bool_value(value):
+        raise ValueError(f"exit_price must be a price, got boolean {value!r}")
     try:
         if bool(pd.isna(value)):
             return None

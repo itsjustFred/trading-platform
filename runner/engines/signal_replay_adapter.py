@@ -32,6 +32,7 @@ from shared.models import (
     Trade,
     TradeExit,
 )
+from shared.money import is_bool_value
 from shared.trailing import (
     REPLAY_SUPPORTED_TRAILING_MODES,
     TRAILING_SL_CONFIG_METADATA_KEY,
@@ -61,14 +62,22 @@ def _to_timestamp(value: Any) -> pd.Timestamp:
 
 
 def _to_optional_float(value: Any) -> float | None:
+    """An optional payload level: ``None`` only when the field is absent.
+
+    F02: a present-but-unusable level refuses — NaN used to map to "absent"
+    (a guessed fallback stop downstream), ``float(True)`` became ``1.0``,
+    and ``inf`` slipped past ``pd.isna``.
+    """
     if value is None:
         return None
+    if is_bool_value(value):
+        raise ValueError(f"Invalid numeric value: {value!r}")
     try:
         numeric = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"Invalid numeric value: {value!r}") from exc
-    if pd.isna(numeric):
-        return None
+    if not math.isfinite(numeric):
+        raise ValueError(f"Invalid numeric value: {value!r}")
     return numeric
 
 
@@ -110,7 +119,17 @@ class ReplaySignal:
 
         timestamp = _to_timestamp(payload.get("timestamp"))
         action = _coerce_action(payload.get("action"))
-        entry_price = float(payload.get("entry_price"))
+        raw_entry_price = payload.get("entry_price")
+        if is_bool_value(raw_entry_price):
+            raise ValueError(
+                f"entry_price must be finite and > 0, got {raw_entry_price!r}"
+            )
+        try:
+            entry_price = float(raw_entry_price)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                f"entry_price must be finite and > 0, got {raw_entry_price!r}"
+            ) from exc
         if not math.isfinite(entry_price) or entry_price <= 0:
             raise ValueError("entry_price must be finite and > 0")
 
