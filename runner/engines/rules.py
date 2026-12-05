@@ -107,29 +107,34 @@ class LossBreakerRule(BaseModel):
       clears it only via the operator ``reset-drawdown`` command, which a
       backtest has no equivalent of (live default 0.20).
     - A breach refuses NEW entries only — exits are never blocked. On a
-      NEW latch every working pending entry order is cancelled (live
-      does the same once #562 lands: resting pending entries are
-      cancelled on a breaker trip and on PAUSED) while positions stay
-      open. Entries are gated on the breaker state observed through the
-      CURRENT bar's pre-entry mark-to-market — the entry bar's own
-      close-marked equity is observed before its signal is processed,
-      matching live's freshest-equity read at bar close. What stays
-      approximate is intrabar: live polls inside the bar, so a loss
-      that develops and recovers within one bar is never seen — the
-      approximation can be lenient there.
+      NEW latch every working pending entry order still resting is
+      cancelled (live does the same once #562 lands: resting pending
+      entries are cancelled on a breaker trip and on PAUSED) while
+      positions stay open. The observation runs AFTER the bar's fills
+      and fill-bar stop check but BEFORE new entries are decided, so a
+      resting order that triggered on the trip bar keeps its fill —
+      live's fills likewise precede the poll that trips — and only what
+      is still resting is dropped. Entries are gated on the breaker
+      state observed through the CURRENT bar's post-fill mark-to-market
+      — the entry bar's own close-marked equity is observed before its
+      signal is processed, matching live's freshest-equity read at bar
+      close. What stays approximate is intrabar: live polls inside the
+      bar, so a loss that develops and recovers within one bar is never
+      seen — the approximation can be lenient there.
     - ``flatten_on_trip`` is the prop-firm extension live does not have:
       on a NEW breach latch every open position is closed at that bar's
       close (``exit_reason="loss_breaker"``) and resting entry orders are
       cancelled. Default ``False`` keeps live semantics exactly.
 
-    Single-symbol runs only, refused at every seam that can carry a rule:
-    the job spec (``runner.job.JobSpec``, so nothing expands into
+    Single-symbol runs only, refused at every seam that can carry a
+    rule: the job spec (``runner.job.JobSpec``, so nothing expands into
     one-symbol jobs first, and ``expand_jobs`` re-checks the copies it
     builds), ``NativeAdapter.validate_config`` (``run_job``'s pre-run
-    seam) and ``NativeAdapter.run`` for a run built directly. Each engine would otherwise measure the breaker on its own
-    equity curve against the full capital, which under-trips on a
-    portfolio (an account-level breaker on the shared-equity replay is
-    tracked as #603).
+    seam) and ``NativeAdapter.run`` for a run built directly. Each
+    engine would otherwise measure the breaker on its own equity curve
+    against the full capital, which under-trips on a portfolio (an
+    account-level breaker on the shared-equity replay is tracked as
+    #603).
 
     ``enabled: false`` observes but never refuses — the stats keys are
     still published so a ruled run always reports its counters.

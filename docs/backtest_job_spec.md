@@ -223,8 +223,9 @@ like the sizing path's pre-cap raise.
 (`live_runner/loss_breaker.py`, state machine in
 `shared/loss_breaker.py`) inside the run. The engine observes its
 mark-to-market equity — the same equity the equity curve reports —
-twice per bar on the bar-close mark (once before entry processing, once
-at the close), and applies live's two breakers:
+twice per bar on the bar-close mark (once after the bar's fills and
+fill-bar stop check, before new entries are decided, and once at the
+close), and applies live's two breakers:
 
 - `daily_loss_fraction` (default `0.05`): equity down this fraction of
   the start-of-day equity. "Start of day" is the last equity observed
@@ -236,10 +237,13 @@ at the close), and applies live's two breakers:
   which a backtest has no equivalent of.
 
 A breach refuses NEW entries only — exits are never blocked; on a NEW
-latch every working pending entry order is cancelled (the same thing
-live does once #562 lands — live cancels resting pending entries on a
-breaker trip and on PAUSED) while positions stay open, so an order that
-was resting when the latch fired never fills afterwards. Breach latches,
+latch every pending entry order still resting is cancelled (the same
+thing live does once #562 lands — live cancels resting pending entries
+on a breaker trip and on PAUSED) while positions stay open. Because the
+observation runs after the bar's fills, an order that triggered on the
+trip bar keeps its fill — live's fills likewise precede the poll that
+trips — and only what is still resting afterwards is dropped. Breach
+latches,
 refusals and the resolved limits are reported as `loss_breaker_trips` /
 `loss_breaker_refused_entries` in `stats.json` / `result.stats`
 (`runner/engines/contract.py` keys, published only when the rule is
@@ -270,14 +274,19 @@ run built directly.
 Documented approximations vs live:
 
 - **Bar granularity.** Live's entry gate observes the freshest broker
-  equity; the backtest observes the current bar's mark-to-market BEFORE
-  entry processing, so the gate sees equity through the entry bar's own
-  close — at least as strict as live at bar close for entries decided
-  on that bar. What remains approximate is INTRABAR: live polls balance
+  equity; the backtest observes the current bar's mark-to-market after
+  the bar's fills and fill-bar stop check but before new entries are
+  decided, so the gate sees equity through the entry bar's own close —
+  at least as strict as live at bar close for entries decided on that
+  bar. What remains approximate is INTRABAR: live polls balance
   continuously inside the bar, so a loss that develops and recovers
   within one bar — or a trough below the limit that the close does not
   show — is never observed, and this approximation can be **lenient**
-  there even though the bar-close gate itself is conservative.
+  there even though the bar-close gate itself is conservative. Each bar
+  is observed twice on the same timestamp (post-fill and end-of-bar);
+  on the first bar of a new UTC day the start-of-day re-base therefore
+  uses that bar's close mark rather than its open — a small,
+  acceptable approximation.
 - **Scope.** Live gates per account AND per deployment; the backtest
   has one equity series per symbol-engine and refuses multi-symbol
   ruled runs outright (above) rather than approximate the account
@@ -288,9 +297,10 @@ Documented approximations vs live:
   unusable, and a later usable bar clears it.
 
 `flatten_on_trip` (default `false`) is the prop-firm extension live does
-not have: on a NEW breach latch every open position is closed at that
-bar's close (`exit_reason="loss_breaker"`) and every working entry order
-— resting or same-bar MARKET — is dropped. `false` keeps live semantics
+not have: on a NEW breach latch every open position — including one a
+MARKET order opened at this bar's open, before the latch was observed —
+is closed at that bar's close (`exit_reason="loss_breaker"`) and every
+entry order still resting is dropped. `false` keeps live semantics
 exactly: entries blocked, everything else untouched.
 
 **Default is unchanged**: with no `rules` section the engine behaves

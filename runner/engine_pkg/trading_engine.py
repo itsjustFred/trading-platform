@@ -4174,14 +4174,19 @@ class TradeEngine:
         )
 
     def _observe_loss_breaker_mark(self, row: pd.Series, i: int) -> None:
-        """Pre-entry mark-to-market observation for ``rules.loss_breaker``.
+        """Post-fill, pre-entry mark-to-market observation for the breaker.
 
-        Live's entry gate reads the freshest broker equity; observing the
-        current bar's mark-to-market BEFORE entry processing makes the
-        gate at least as strict as live at bar close — an entry signal on
-        the bar where equity first breaches is refused, not just entries
-        from the next bar. ``self.equity`` is updated to the same mark so
-        the gate's fail-closed read sees the freshest equity like live's;
+        Runs after this bar's pending-order fills and the fill-bar stop
+        check but before new entries are decided: live's fills happen
+        before the poll that trips the breaker, so the close mark — and
+        any latch it fires — already includes this bar's fills, and a
+        resting order that triggered on the trip bar keeps its fill.
+        Live's entry gate reads the freshest broker equity; observing
+        the current bar's mark-to-market here makes the gate at least as
+        strict as live at bar close — an entry signal on the bar where
+        equity first breaches is refused, not just entries from the next
+        bar. ``self.equity`` is updated to the same mark so the gate's
+        fail-closed read sees the freshest equity like live's;
         ``_update_equity`` recomputes it (and appends the curve point) at
         end of bar as before.
         """
@@ -4195,7 +4200,7 @@ class TradeEngine:
 
         Live's entry gate observes the freshest equity then evaluates; the
         backtest evaluates the series observed through the current bar's
-        pre-entry mark-to-market — the entry bar's own close IS observed
+        post-fill mark-to-market — the entry bar's own close IS observed
         before its signal is processed. What stays approximate is
         intrabar: live polls inside the bar, so a loss that develops and
         recovers within one bar is never seen (the approximation can be
@@ -4302,10 +4307,10 @@ class TradeEngine:
         ``curve_point_appended`` says which observation ran: ``True`` for
         the end-of-bar one, where this bar's point is already in the curve
         and MUST be the last one (a miss is a broken invariant, so it is
-        an ERROR); ``False`` for the pre-entry one, where the point is
-        still to come and the last point is legitimately the previous
-        bar's (INFO — ``_update_equity`` appends the post-flatten point
-        itself).
+        an ERROR); ``False`` for the post-fill pre-entry one, where the
+        point is still to come and the last point is legitimately the
+        previous bar's (INFO — ``_update_equity`` appends the post-flatten
+        point itself).
         """
         bar_time = self._to_iso(row["timestamp"])
         if not self.equity_curve:
@@ -4343,9 +4348,13 @@ class TradeEngine:
         """Drop every resting pending entry order, counted as ``cancelled``.
 
         Called on a NEW breaker latch: live's trip handler cancels working
-        pending entries (#562), so orders resting — including ones created
-        on the latch bar itself — must not fill afterwards. MARKET orders
-        are not pending entries and stay: like live's already-filled
+        pending entries (#562), so orders still resting — including ones
+        created on the latch bar itself — must not fill afterwards. The
+        observation runs AFTER this bar's fills, so an order that already
+        triggered on the trip bar keeps its fill (live's fills likewise
+        precede the poll that trips); only what is still resting is
+        dropped. MARKET orders are
+        not pending entries and stay: like live's already-filled
         orders they become positions the latch does not close (only
         ``flatten_on_trip`` does). Live's submit path acks a MARKET order
         to the broker immediately, so a MARKET order resting across the
@@ -4703,11 +4712,6 @@ class TradeEngine:
             self._check_stops(row, i, next_time)
             # The parked signal exit (if any) was consumed at this bar's open.
             self._pending_signal_exit = False
-            # #431: observe the current bar's mark-to-market BEFORE entry
-            # processing — live's gate reads the freshest equity, so the
-            # breaker must see this bar's close-marked equity before
-            # resting fills and new entries are decided on it.
-            self._observe_loss_breaker_mark(row, i)
             self._fill_pending_orders(row, i, next_time)
             # A-H1: the fill bar itself can trade through the fresh stop/TP.
             # Positions opened above fill at this bar's open and were never
@@ -4719,6 +4723,15 @@ class TradeEngine:
             # + pricing, so fill-bar exits follow the same convention with no
             # special case here.
             self._check_stops(row, i, next_time, only_entry_index=i)
+            # #431: observe this bar's mark-to-market AFTER its fills and
+            # the fill-bar stop check but BEFORE new entries are decided —
+            # live's fills happen before the poll that trips the breaker,
+            # so a resting order that triggers on the trip bar FILLS (the
+            # just-filled positions are inside the close mark) and only
+            # orders still resting are cancelled. Observing before the
+            # fills was look-ahead: the bar's close vetoed a fill that
+            # happened earlier in the same bar.
+            self._observe_loss_breaker_mark(row, i)
 
             if self._eager_signal_rows:
                 entry_fired = bool(entries.iloc[i])

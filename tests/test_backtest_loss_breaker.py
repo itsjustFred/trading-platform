@@ -335,14 +335,15 @@ def test_resting_pending_entry_is_cancelled_on_the_trip():
     assert all(t.exits[-1].reason == "end_of_data" for t in result.trades)
 
 
-def test_the_pre_entry_observation_includes_realized_pnl():
+def test_the_post_fill_observation_includes_realized_pnl():
     # ``_mark_to_market_equity`` is the equity-curve basis the gate reads
-    # BEFORE entry processing, so a loss already BANKED must count: exits
-    # are never blocked, but the equity the next entry is gated on has to
-    # carry the realized loss or the gate clears an entry live refuses.
+    # AFTER the bar's fills but BEFORE entry processing, so a loss
+    # already BANKED must count: exits are never blocked, but the equity
+    # the next entry is gated on has to carry the realized loss or the
+    # gate clears an entry live refuses.
     # Here four positions gap through their stops on bar 6: the loss is
     # realized at bar 6's open, and bar 6's own entry must be refused on
-    # the pre-entry observation — the previous bar's close saw no loss.
+    # the post-fill observation — the previous bar's close saw no loss.
     closes = [100.0] * 6 + [92.0] + [92.0] * 33
 
     def strategy_fn(df: pd.DataFrame, params: dict):
@@ -363,7 +364,7 @@ def test_the_pre_entry_observation_includes_realized_pnl():
     # 4 x 8 x 333.33 = 10667 realized on bar 6: equity 89333 is ~10.7 %
     # under the day-start, so the daily breaker latches inside bar 6.
     assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 1
-    # The bar-6 entry is refused on the pre-entry observation; the four
+    # The bar-6 entry is refused on the post-fill observation; the four
     # stop-outs themselves are exits and are never blocked.
     assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 1
     assert len(result.trades) == 4
@@ -375,11 +376,11 @@ def test_a_market_entry_in_flight_when_the_latch_fires_still_opens():
     # MARKET order to the broker immediately and its trip handler only
     # cancels RESTING (limit/stop) entries (#562), so a market order in
     # flight when the latch fires still opens its position. The engine
-    # fills market orders at the next bar's open, so the bar-7 entry
-    # below is still unfilled when bar 8's pre-entry observation latches
-    # — it fills on the trip bar's open and the latch does not close it
-    # (only ``flatten_on_trip`` does). ``flatten_on_trip`` drops unfilled
-    # MARKET orders instead (``_flatten_for_loss_breaker``).
+    # fills market orders at the next bar's open — BEFORE that bar's
+    # close is observed — so the bar-7 entry below is already a position
+    # when bar 8's post-fill observation latches, and the latch does not
+    # close it (only ``flatten_on_trip`` does). ``flatten_on_trip``
+    # closes it at the trip bar's close like every other position.
     closes = list(_DECLINE)
 
     def strategy_fn(df: pd.DataFrame, params: dict):
@@ -389,8 +390,8 @@ def test_a_market_entry_in_flight_when_the_latch_fires_still_opens():
         out["direction"] = "LONG"
         for i in (0, 1, 2, 3):
             out.loc[i, "entries"] = True
-        # Bar 8's pre-entry observation is the first breach: the bar-7
-        # market order is already submitted and unfilled by then.
+        # Bar 8's post-fill observation is the first breach: the bar-7
+        # market order fills at bar 8's open before it is observed.
         out.loc[7, "entries"] = True
         return out
 
@@ -409,22 +410,24 @@ def test_a_market_entry_in_flight_when_the_latch_fires_still_opens():
     assert all(t.exits[-1].reason == "end_of_data" for t in result.trades)
 
 
-def test_a_pending_entry_that_would_fill_on_the_trip_bar_is_cancelled():
-    # The latch is observed BEFORE the bar's fills are processed, so an
-    # order resting into the trip bar cannot take a fill the trip would
-    # have cancelled: live cancels the deployment's working pending
-    # entries when the breaker trips (#562). The short sell-stop below
-    # rests from bar 4 and bar 8's low reaches its 96.9 level — the same
-    # bar the daily breaker first latches — so the order must be dropped
-    # by the latch, not filled by it.
-    closes = list(_DECLINE)
+def test_a_pending_entry_that_triggers_on_the_trip_bar_fills():
+    # Bar i's fills run BEFORE bar i's close is observed — live cannot
+    # know the close when an order fills, so a resting order that
+    # triggers on the trip bar FILLS; the latch is only seen afterwards
+    # and cancels what is still resting (pinned by
+    # ``test_resting_pending_entry_is_cancelled_on_the_trip`` — two
+    # resting entries on opposite sides cannot coexist, since a new
+    # opposite-direction signal retires the resting one). (The pre-fill
+    # observation this replaces was look-ahead: the trip bar's close
+    # vetoed a fill that happened earlier in the same bar.)
+    closes = [100.0] * 6 + [99.0, 98.0, 93.0] + [93.0] * 31
 
     def strategy_fn(df: pd.DataFrame, params: dict):
         out = pd.DataFrame(index=df.index)
         out["entries"] = False
         out["exits"] = False
         out["direction"] = "LONG"
-        for i in (0, 1, 2, 3):
+        for i in (0, 1):
             out.loc[i, "entries"] = True
         out.loc[4, "entries"] = True
         out.loc[4, "direction"] = "SHORT"
@@ -437,20 +440,67 @@ def test_a_pending_entry_that_would_fill_on_the_trip_bar_is_cancelled():
     result = _engine(
         rules={"loss_breaker": {"daily_loss_fraction": 0.05}}
     ).run(_frame(closes), strategy_fn)
-    # The four market entries are ~6 % down at bar 8's close (97), so the
-    # latch trips on bar 8's pre-entry observation and drops the resting
-    # sell-stop before bar 8's fills run.
+    # The two market entries are ~7 % down at bar 8's close (93), so the
+    # latch trips on bar 8's post-fill observation — AFTER the sell-stop
+    # already filled on the bar's low (92.8 <= 96.9).
     assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 1
-    assert result.stats["pending_entry_orders"]["cancelled"] == 1
-    assert result.stats["pending_entry_orders"]["filled"] == 0
-    assert not [
+    assert result.stats["pending_entry_orders"]["filled"] == 1
+    assert result.stats["pending_entry_orders"]["cancelled"] == 0
+    stop_trades = [
         t
         for t in result.trades
         if (t.meta.get("entry_fill") or {}).get("order_type") == "stop"
     ]
-    # Only the four market entries traded; the sell-stop never filled.
-    assert len(result.trades) == 4
-    assert all(t.direction == "LONG" for t in result.trades)
+    assert len(stop_trades) == 1
+    assert stop_trades[0].direction == "SHORT"
+    # Two market entries plus the filled sell-stop; the latch does not
+    # close it (no flatten).
+    assert len(result.trades) == 3
+    assert all(t.exits[-1].reason == "end_of_data" for t in result.trades)
+
+
+def test_a_market_order_from_the_previous_bar_fills_on_the_trip_bar():
+    # ``flatten_on_trip`` drops only orders still UNFILLED when the latch
+    # is observed: a MARKET entry created on bar i-1 fills at bar i's
+    # open before bar i's close is observed, so on the trip bar it is
+    # already a position and the flatten closes it at the close — the
+    # same thing live does, where the acked order is a position by the
+    # time the breaker trips. (Pre-fill observation dropped it as an
+    # unfilled order instead — the same look-ahead as the resting-order
+    # case.)
+    closes = list(_DECLINE)
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        out = pd.DataFrame(index=df.index)
+        out["entries"] = False
+        out["exits"] = False
+        out["direction"] = "LONG"
+        for i in (0, 1, 2, 3):
+            out.loc[i, "entries"] = True
+        # Bar 8's post-fill observation is the first breach; the bar-7
+        # market order fills at bar 8's open before it is observed.
+        out.loc[7, "entries"] = True
+        return out
+
+    result = _engine(
+        rules={
+            "loss_breaker": {
+                "daily_loss_fraction": 0.05,
+                "flatten_on_trip": True,
+            }
+        }
+    ).run(_frame(closes), strategy_fn)
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 1
+    assert len(result.trades) == 5
+    assert all(t.exits[-1].reason == "loss_breaker" for t in result.trades)
+    # The in-flight market order filled at the trip bar's open (97) and
+    # was flattened at the same bar's close — a real trade, not a drop.
+    in_flight = [
+        t for t in result.trades if t.entry_time == "2024-01-01T08:00:00+00:00"
+    ]
+    assert len(in_flight) == 1
+    assert in_flight[0].entry_price == pytest.approx(97.0)
+    assert in_flight[0].exits[-1].price == pytest.approx(97.0)
 
 
 def test_unreadable_equity_fails_closed():
@@ -689,20 +739,21 @@ def test_flatten_drops_resting_entry_orders():
 
 
 def test_flatten_books_its_exit_costs_into_the_trip_bar_equity_point():
-    # ``flatten_on_trip`` closes positions inside the end-of-bar
-    # observation, which runs AFTER ``_update_equity`` appended that bar's
-    # curve point — so the flatten's exit costs (here a 5.00 flat fee per
-    # exit) would be missing from the point, and on the LAST bar from the
-    # terminal equity and every curve-derived stat in ``stats.json``,
-    # silently. The point must report the post-flatten equity so the curve
-    # and the trades' net P&L agree.
+    # ``flatten_on_trip`` closes positions inside the post-fill
+    # observation, which runs BEFORE ``_update_equity`` appends that
+    # bar's curve point — so the flatten's exit costs (here a 5.00 flat
+    # fee per exit) must land in the point ``_update_equity`` appends,
+    # and on the LAST bar in the terminal equity and every
+    # curve-derived stat in ``stats.json``, silently if missed. The
+    # point must report the post-flatten equity so the curve and the
+    # trades' net P&L agree.
     closes = [100.0] * 39 + [98.0]
     highs = [c + 0.2 for c in closes]
     lows = [c - 0.2 for c in closes]
-    # Bar 39's spike fills the resting buy stop at 120, so the loss the
-    # daily breaker measures only exists at bar 39's END-of-bar
-    # observation: the pre-entry mark (bar 39's close, one position) stays
-    # inside the limit and the latch fires after the fill.
+    # Bar 39's spike fills the resting buy stop at 120 BEFORE the
+    # post-fill observation, so the loss the daily breaker measures
+    # already includes the just-filled position: the latch fires on
+    # that observation and the flatten closes both positions.
     highs[39] = 130.0
 
     def strategy_fn(df: pd.DataFrame, params: dict):
@@ -737,13 +788,14 @@ def test_flatten_books_its_exit_costs_into_the_trip_bar_equity_point():
     )
 
 
-def test_flatten_on_the_pre_entry_observation_leaves_the_curve_correct():
+def test_flatten_on_the_post_fill_observation_leaves_the_curve_correct():
     # The other half of the curve contract: when the latch fires on the
-    # bar's PRE-entry observation (the four market entries below breach at
-    # bar 39's close, before any fill), the flatten runs before
-    # ``_update_equity`` appends the point, the refresh no-ops (its last
-    # point is bar 38's) and the appended point is the post-flatten equity
-    # all the same — so the curve agrees with the trades' net P&L.
+    # bar's post-fill, pre-entry observation (the four market entries
+    # below breach at bar 39's close, and nothing fills on bar 39), the
+    # flatten runs before ``_update_equity`` appends the point, the
+    # refresh no-ops (its last point is bar 38's) and the appended point
+    # is the post-flatten equity all the same — so the curve agrees with
+    # the trades' net P&L.
     closes = [100.0] * 39 + [80.0]
 
     result = _engine(
