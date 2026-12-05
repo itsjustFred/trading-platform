@@ -2074,7 +2074,10 @@ def test_position_ledger_reads_start_before_the_slow_phases(
 ) -> None:
     """The per-position pass's two ledger reads are issued right after the
     broker snapshot, so a fill or close landing during compare / terminal-order
-    / halt work cannot be read as phantom drift against a stale ledger."""
+    / halt work cannot be read as phantom drift against a stale ledger. The
+    prefetch runs only once the account is KNOWN hedged - the first pass reads
+    inside the phase, after the account-type check - so the ordering is
+    asserted on the second pass."""
     import threading
 
     import live_runner.broker_reconciliation as broker_reconciliation_module
@@ -2082,6 +2085,16 @@ def test_position_ledger_reads_start_before_the_slow_phases(
     database, _engine, _data_dir = isolated_db
     _seed_db(database)
     _entry_signal(DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-1")
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)], orders=[], stops_supported=False
+    )
+    manager = _manager(tmp_path, [])
+
+    # First pass: the account type is not proven yet, so the ledger reads run
+    # inside the phase and nothing is prefetched.
+    _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
 
     events: list[str] = []
     ledger_reads_done = threading.Event()
@@ -2125,12 +2138,7 @@ def test_position_ledger_reads_start_before_the_slow_phases(
         broker_reconciliation_module, "compare_account_state", compare_spy
     )
 
-    manager = _manager(tmp_path, [])
-    adapter = FakeHedgedAdapter(
-        positions=[_position_row(101, 10.0)], orders=[], stops_supported=False
-    )
-
-    _reconcile(manager, [_deployment()], {ACCOUNT_ID: adapter})
+    _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
 
     assert events.index("compare") == 2
     assert {"lots", "attributions"} <= set(events[:2])
@@ -4133,6 +4141,147 @@ def test_a_timed_out_prefetched_read_blocks_the_next_pass(
     # read on the same executor pool and says the book is unverified instead.
     assert [f.kind for f in second_findings] == ["position_attribution_unreadable"]
     assert second_findings[0].detail["reason"] == "read_in_flight"
+
+
+def test_a_wedged_ledger_read_is_not_reissued_while_in_flight(
+    isolated_db, tmp_path, monkeypatch
+) -> None:
+    """The prefetch must not stack a fresh pair of ledger reads on every pass
+    while an earlier one is still wedged: the pass that finds a not-done read
+    in the phase's in-flight set issues nothing and lets the phase's own guard
+    report ``read_in_flight``. One hung read costs one worker thread, not one
+    per pass."""
+    import threading
+
+    from live_runner import broker_reconciliation as broker_reconciliation_module
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+
+    lots_calls = 0
+
+    def wedged(account_id: str):
+        nonlocal lots_calls
+        lots_calls += 1
+        threading.Event().wait(2)
+        return []
+
+    monkeypatch.setattr(
+        broker_reconciliation_module,
+        "list_live_account_open_position_lots",
+        wedged,
+    )
+    monkeypatch.setattr(
+        broker_reconciliation_module, "POSITION_DB_READ_TIMEOUT_SECONDS", 0.05
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    async def three_passes() -> list:
+        reports = [
+            await manager.reconcile_once([deployment], {ACCOUNT_ID: adapter})
+            for _ in range(3)
+        ]
+        return [
+            [
+                (finding.kind, finding.detail.get("reason"))
+                for finding in report[ACCOUNT_ID].position_findings
+            ]
+            for report in reports
+        ]
+
+    kinds = asyncio.run(three_passes())
+
+    # The first pass's read timed out and failed closed; passes two and three
+    # found it still in flight and issued NOTHING - before the prefetch was
+    # gated, every pass started a fresh wedged read behind the straggler.
+    assert lots_calls == 1
+    assert kinds[0] == [("position_attribution_unreadable", None)]
+    assert kinds[1] == [("position_attribution_unreadable", "read_in_flight")]
+    assert kinds[2] == [("position_attribution_unreadable", "read_in_flight")]
+
+
+def test_a_netted_account_never_reads_the_position_ledger(
+    isolated_db, tmp_path, monkeypatch
+) -> None:
+    """A proven-netted account is per-symbol only: the per-position phase
+    returns before the ledger reads, so they are never issued - not prefetched
+    ahead of the slow phases and not inside the phase - and a stale in-flight
+    read cannot make it serve a per-position finding."""
+    import threading
+
+    from live_runner import broker_reconciliation as broker_reconciliation_module
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=999
+    )
+
+    ledger_calls: list[str] = []
+
+    def wedged(name: str):
+        def read(account_id: str):
+            ledger_calls.append(name)
+            threading.Event().wait(2)
+            return []
+
+        return read
+
+    monkeypatch.setattr(
+        broker_reconciliation_module,
+        "list_live_account_open_position_lots",
+        wedged("lots"),
+    )
+    monkeypatch.setattr(
+        broker_reconciliation_module,
+        "list_live_broker_position_attributions",
+        wedged("attributions"),
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        account_type="netted",
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    async def passes() -> list:
+        reports = []
+        for _ in range(3):
+            reports.append(
+                (
+                    await manager.reconcile_once(
+                        [deployment], {ACCOUNT_ID: adapter}
+                    )
+                )[ACCOUNT_ID]
+            )
+            # A still-running read from an earlier pass (a wedged account-type
+            # or ledger read) sits in the phase's in-flight set; a netted
+            # account must not let it turn into a per-position finding.
+            manager._position_pending_reads.setdefault(ACCOUNT_ID, set()).add(
+                asyncio.ensure_future(asyncio.sleep(30))
+            )
+        return reports
+
+    reports = asyncio.run(asyncio.wait_for(passes(), timeout=15))
+
+    assert ledger_calls == []
+    for report in reports:
+        assert report.position_findings == ()
+        assert report.ok is True
+        assert report.position_check_verified is True
 
 
 def test_a_failed_first_ledger_read_leaves_no_unawaited_coroutine(

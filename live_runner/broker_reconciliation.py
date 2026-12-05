@@ -1228,6 +1228,12 @@ class BrokerReconciliationManager:
         # fails closed per lot) and is pruned with the other per-account
         # state.
         self._position_pending_reads: dict[str, set[asyncio.Task[Any]]] = {}
+        # The last account-type verdict the per-position phase proved, so
+        # ``reconcile_account`` knows whether the ledger-read prefetch is even
+        # worth issuing: only an account ALREADY proven hedged pays for it
+        # (the first pass, an unknown type and every non-hedged account read
+        # inside the phase instead, where the account-type check runs first).
+        self._position_account_hedged: dict[str, bool] = {}
 
     @property
     def report_path(self) -> Path:
@@ -1398,6 +1404,60 @@ class BrokerReconciliationManager:
             return None
         return position_id if position_id > 0 else None
 
+    def _stale_position_read_finding(
+        self,
+        *,
+        account_id: str,
+        pending: set[asyncio.Task[Any]],
+        prefetched: set[asyncio.Task[Any]],
+    ) -> ReconciliationFinding | None:
+        """The ``read_in_flight`` finding while a tracked phase read runs.
+
+        Returns ``None`` when the phase may issue reads: either nothing is in
+        flight, or the stall outlived ``POSITION_READ_IN_FLIGHT_MAX_PASSES``
+        consecutive skips and the stale tasks were dropped so the book is
+        re-verified from scratch (the reads are bounded, a permanently
+        unverified account is a silent failure, and a dropped task cannot
+        strand a NEW read).
+        """
+        if not any(not task.done() for task in pending if task not in prefetched):
+            return None
+        in_flight = self._position_in_flight_passes.get(account_id, 0) + 1
+        self._position_in_flight_passes[account_id] = in_flight
+        if in_flight > POSITION_READ_IN_FLIGHT_MAX_PASSES:
+            pending.clear()
+            self._position_in_flight_passes.pop(account_id, None)
+            logger.info(
+                "Broker reconciliation dropped a stalled per-position read",
+                extra={
+                    "data": {
+                        "account_id": account_id,
+                        "in_flight_passes": in_flight,
+                    }
+                },
+            )
+            return None
+        logger.info(
+            "Broker reconciliation per-position pass could not verify",
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "verified": False,
+                    "reason": "read_in_flight",
+                    "in_flight_passes": in_flight,
+                }
+            },
+        )
+        return _finding(
+            "position_attribution_unreadable",
+            account_id=account_id,
+            error=(
+                "a read of this account's per-position phase is still "
+                "in flight; the check is unverified"
+            ),
+            reason="read_in_flight",
+        )
+
     async def _position_findings(
         self,
         *,
@@ -1450,60 +1510,25 @@ class BrokerReconciliationManager:
         # of the slow phases, and are awaited (with their own bound) below.
         # Only a task this pass did NOT issue blocks the check.
         prefetched = set(ledger_reads or ())
-        if any(
-            not task.done() for task in pending if task not in prefetched
-        ):
-            # FIRST, ahead of every read this phase issues: a read that
-            # outlived its timeout leaves its task in ``pending``, and without a
-            # guard at the top one more read would be issued per pass, stacking
-            # threads on the shared executor until the read's own internal
-            # timeout lands and delaying every later account's net pass.
-            #
-            # A task whose thread never returns would brick the phase forever,
-            # so after POSITION_READ_IN_FLIGHT_MAX_PASSES consecutive skips the
-            # stale tasks are dropped and the book is re-verified from scratch:
-            # the reads are bounded, a permanently unverified account is a
-            # silent failure, and a dropped task cannot strand a NEW read.
-            in_flight = self._position_in_flight_passes.get(account_id, 0) + 1
-            self._position_in_flight_passes[account_id] = in_flight
-            if in_flight > POSITION_READ_IN_FLIGHT_MAX_PASSES:
-                pending.clear()
-                self._position_in_flight_passes.pop(account_id, None)
-                logger.info(
-                    "Broker reconciliation dropped a stalled per-position read",
-                    extra={
-                        "data": {
-                            "account_id": account_id,
-                            "in_flight_passes": in_flight,
-                        }
-                    },
-                )
-            else:
-                logger.info(
-                    "Broker reconciliation per-position pass could not verify",
-                    extra={
-                        "data": {
-                            "account_id": account_id,
-                            "verified": False,
-                            "reason": "read_in_flight",
-                            "in_flight_passes": in_flight,
-                        }
-                    },
-                )
-                return (
-                    [
-                        _finding(
-                            "position_attribution_unreadable",
-                            account_id=account_id,
-                            error=(
-                                "a read of this account's per-position phase is still "
-                                "in flight; the check is unverified"
-                            ),
-                            reason="read_in_flight",
-                        )
-                    ],
-                    False,
-                )
+        # FIRST, ahead of every read this phase issues: a read that outlived
+        # its timeout leaves its task in ``pending``, and without a guard at
+        # the top one more read would be issued per pass, stacking threads on
+        # the shared executor until the read's own internal timeout lands and
+        # delaying every later account's net pass.
+        #
+        # The guard is skipped for an account the cached verdict already calls
+        # non-hedged: its phase issues nothing past the account-type read, so
+        # a stale read there (its own account-type read, or a leftover from
+        # before a type change) must not turn into a per-position finding -
+        # the account-type read below re-decides the scope every pass, and
+        # the guard runs again before the ledger reads for an account that
+        # turns out hedged after all.
+        if self._position_account_hedged.get(account_id) is not False:
+            in_flight = self._stale_position_read_finding(
+                account_id=account_id, pending=pending, prefetched=prefetched
+            )
+            if in_flight is not None:
+                return [in_flight], False
 
         if not snapshot.readable:
             # The whole account is unreadable, so nothing was verified.
@@ -1552,6 +1577,14 @@ class BrokerReconciliationManager:
                     },
                 )
             return [], False
+        # The verdict ``reconcile_account`` gates the ledger-read prefetch on:
+        # only an account ALREADY proven hedged pays for the two reads ahead of
+        # the slow phases. An unreadable read (``None`` above, which returned
+        # early) leaves the previous verdict standing - the phase re-decides
+        # the scope every pass anyway.
+        self._position_account_hedged[account_id] = (
+            account_type == HEDGED_ACCOUNT_TYPE
+        )
         if account_type != HEDGED_ACCOUNT_TYPE:
             if (
                 account_type is not None
@@ -1623,6 +1656,15 @@ class BrokerReconciliationManager:
                 },
             )
             return [], False
+        # The in-flight guard runs again now that the account is proven
+        # hedged: an account the cached verdict called non-hedged skipped the
+        # guard at the top of the phase, and a stale read must still stop the
+        # ledger reads this pass is about to issue.
+        in_flight = self._stale_position_read_finding(
+            account_id=account_id, pending=pending, prefetched=prefetched
+        )
+        if in_flight is not None:
+            return [in_flight], False
         try:
             # Database reads, bounded like the broker ones: a blocked
             # query (lock contention, a scan on a grown ledger) must not hang
@@ -2245,12 +2287,24 @@ class BrokerReconciliationManager:
             # compare / terminal-order lookups / the halt machine: the phase
             # compares this snapshot against ledger state from the same
             # moment, so a fill or close landing during the slow phases can no
-            # longer read as phantom drift. Only adapters that can resolve a
-            # lot's position ever consume them; on every other account the
-            # tasks still run to completion, tracked like any phase read.
+            # longer read as phantom drift. The prefetch is issued only for
+            # an account the phase ALREADY proved hedged on an earlier pass -
+            # the first pass, an unknown type and every non-hedged account read
+            # inside the phase instead, where the account-type check runs
+            # first, so a netted account never pays for (or waits on) reads it
+            # cannot consume - and only while no earlier phase read is still in
+            # flight: a wedged read would otherwise get a fresh pair of threads
+            # stacked behind it on every pass. On every other account the
+            # tasks still run to completion inside the phase, tracked like any
+            # phase read.
             ledger_reads = None
-            if snapshot.readable and adapter_implements(
-                adapter, BaseLiveAdapter.resolve_exit_position_target
+            if (
+                snapshot.readable
+                and adapter_implements(
+                    adapter, BaseLiveAdapter.resolve_exit_position_target
+                )
+                and self._position_account_hedged.get(account_id) is True
+                and not any(not task.done() for task in position_pending)
             ):
                 ledger_reads = (
                     _track_read_task(
@@ -2697,6 +2751,7 @@ class BrokerReconciliationManager:
                 self._position_mismatch_paged_at.pop(account_id, None)
                 self._position_mismatch_page_owed.discard(account_id)
                 self._position_in_flight_passes.pop(account_id, None)
+                self._position_account_hedged.pop(account_id, None)
                 for reads in (self._pending_reads, self._position_pending_reads):
                     if all(task.done() for task in reads.get(account_id, ())):
                         reads.pop(account_id, None)
@@ -2748,6 +2803,7 @@ class BrokerReconciliationManager:
             self._position_mismatch_paged_at.pop(account_id, None)
             self._position_mismatch_page_owed.discard(account_id)
             self._position_in_flight_passes.pop(account_id, None)
+            self._position_account_hedged.pop(account_id, None)
         self.write_report()
         return reports
 
