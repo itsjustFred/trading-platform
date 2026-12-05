@@ -4290,11 +4290,14 @@ class TradeEngine:
         if self._loss_breaker_flatten:
             self._flatten_for_loss_breaker(row, i)
             # The flatten books exit costs (fees, a SHORT's ask spread)
-            # into realized P&L, and this observation runs AFTER the bar's
-            # curve point was appended — so refresh that point, or the
-            # curve (and on the run's last bar the terminal equity and
-            # every curve-derived stat in ``stats.json``) reports the
-            # pre-flatten mark instead of the post-flatten equity.
+            # into realized P&L. On the post-fill observation this bar's
+            # curve point is still to come, so ``_update_equity`` appends
+            # the post-flatten mark itself and the refresh below no-ops
+            # (its last point is the previous bar's). It matters for an
+            # end-of-bar latch, whose point is already appended and would
+            # otherwise keep the pre-flatten mark — and on the run's last
+            # bar the terminal equity and every curve-derived stat in
+            # ``stats.json`` with it.
             self._refresh_loss_breaker_curve_point(
                 row, curve_point_appended=curve_point_appended
             )
