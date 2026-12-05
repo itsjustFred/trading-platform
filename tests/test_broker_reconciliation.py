@@ -2306,33 +2306,39 @@ def test_position_findings_alert_on_change_not_every_pass(
         assert alerts() == []
 
 
-def test_a_changed_set_inside_the_page_window_logs_info(
+def test_changed_sets_inside_the_page_window_log_info(
     isolated_db, tmp_path, caplog, monkeypatch
 ) -> None:
-    """The page gate is keyed (account, digest): a genuinely DIFFERENT finding
-    set pages at once, and a repeating set is bounded to one page per account
-    per window - the bound that stops an oscillating set from flooding the ops
-    channel, with the repeated set carried in the INFO line and the served
-    report."""
+    """The page gate is per ACCOUNT: a changed finding set inside the window -
+    even several DISTINCT new sets, the oscillating-set case the bound exists
+    for - is logged at INFO and the page is owed to the next window edge, so
+    an oscillating book cannot page every pass."""
     import live_runner.broker_reconciliation as broker_reconciliation_module
 
     database, _engine, _data_dir = isolated_db
     _seed_db(database)
     deployment_b = _second_deployment(database)
+    deployment_c = _second_deployment(database)
     _entry_signal(
         DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=999
     )
     _entry_signal(
         deployment_b, qty=10.0, broker_order_id="ord-b", position_id=998
     )
+    _entry_signal(
+        deployment_c, qty=10.0, broker_order_id="ord-c", position_id=997
+    )
 
-    deployments = [_deployment(), _deployment(deployment_id=deployment_b)]
-    manager = _manager(tmp_path, [])
-    deploy_1 = [
-        _position_row(999, 10.0), _position_row(101, 10.0)
+    deployments = [
+        _deployment(),
+        _deployment(deployment_id=deployment_b),
+        _deployment(deployment_id=deployment_c),
     ]
-    deploy_2 = [
-        _position_row(998, 10.0), _position_row(101, 10.0)
+    manager = _manager(tmp_path, [])
+    sets = [
+        [_position_row(999, 10.0), _position_row(101, 10.0)],
+        [_position_row(998, 10.0), _position_row(101, 10.0)],
+        [_position_row(997, 10.0), _position_row(101, 10.0)],
     ]
 
     def alerts() -> list:
@@ -2343,50 +2349,44 @@ def test_a_changed_set_inside_the_page_window_logs_info(
             == "broker_reconciliation_position_mismatch"
         ]
 
+    def windowed() -> list:
+        return [
+            record
+            for record in caplog.records
+            if record.getMessage().startswith(
+                "Broker reconciliation per-position findings changed within"
+            )
+        ]
+
     with caplog.at_level("INFO"):
         _reconcile(
             manager,
             deployments,
             {ACCOUNT_ID: FakeHedgedAdapter(
-                positions=deploy_1, orders=[], stops_supported=False
+                positions=sets[0], orders=[], stops_supported=False
             )},
         )
         assert len(alerts()) == 1
 
-        # A genuinely different set inside the window pages at once: the gate
-        # is keyed (account, digest), so new drift is never delayed by an older
-        # set on the same account.
-        caplog.clear()
-        _reconcile(
-            manager,
-            deployments,
-            {ACCOUNT_ID: FakeHedgedAdapter(
-                positions=deploy_2, orders=[], stops_supported=False
-            )},
-        )
-        assert len(alerts()) == 1
-        assert alerts()[-1].levelname == "ERROR"
-
-        # The SAME set again inside the window is the bound: logged, not paged.
-        caplog.clear()
-        _reconcile(
-            manager,
-            deployments,
-            {ACCOUNT_ID: FakeHedgedAdapter(
-                positions=deploy_2, orders=[], stops_supported=False
-            )},
-        )
-        assert alerts() == []
-        windowed = [
-            record
-            for record in caplog.records
-            if record.getMessage() == (
-                "Broker reconciliation per-position findings unchanged"
+        # TWO distinct new sets inside the same window: neither pages - the
+        # bound is per account, not per digest, so a fresh signature every
+        # pass cannot flood the channel.
+        for position_set in sets[1:]:
+            caplog.clear()
+            _reconcile(
+                manager,
+                deployments,
+                {ACCOUNT_ID: FakeHedgedAdapter(
+                    positions=position_set, orders=[], stops_supported=False
+                )},
             )
-        ]
-        assert windowed
+            assert alerts() == []
+            muted = windowed()
+            assert muted
+            assert muted[-1].data["findings_changed"] is True
 
-        # Outside the window the same set pages again.
+        # At the next window edge the owed page fires, carrying the CURRENT
+        # set - the drift is never left un-paged, only deferred.
         monkeypatch.setattr(
             broker_reconciliation_module, "POSITION_MISMATCH_MIN_PAGE_SECONDS", 0.0
         )
@@ -2395,11 +2395,51 @@ def test_a_changed_set_inside_the_page_window_logs_info(
             manager,
             deployments,
             {ACCOUNT_ID: FakeHedgedAdapter(
-                positions=deploy_1, orders=[], stops_supported=False
+                positions=sets[2], orders=[], stops_supported=False
             )},
         )
         assert len(alerts()) == 1
         assert alerts()[-1].levelname == "ERROR"
+
+
+def test_the_page_gate_map_stays_bounded_and_digest_keyed(
+    isolated_db, tmp_path, monkeypatch
+) -> None:
+    """Every distinct finding set that ever paged must not accumulate: the
+    gate keeps only the 16-char digest of pages still inside the window, so a
+    long-running daemon's map cannot grow one multi-KB signature per drift."""
+    import live_runner.broker_reconciliation as broker_reconciliation_module
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    deployments = [_deployment()]
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=999
+    )
+
+    manager = _manager(tmp_path, [])
+    # A zero window pages every changed set, the worst case for the map.
+    monkeypatch.setattr(
+        broker_reconciliation_module, "POSITION_MISMATCH_MIN_PAGE_SECONDS", 0.0
+    )
+    for index in range(5):
+        _reconcile(
+            manager,
+            deployments,
+            {
+                ACCOUNT_ID: FakeHedgedAdapter(
+                    positions=[_position_row(900 + index, 10.0)],
+                    orders=[],
+                    stops_supported=False,
+                )
+            },
+        )
+
+    paged = manager._position_mismatch_paged_at[ACCOUNT_ID]
+    assert len(paged) == 1
+    digest = next(iter(paged))
+    assert len(digest) == 16
+    int(digest, 16)  # hex
 
 
 def test_a_budget_skipped_lot_names_its_orphan_candidate(

@@ -118,9 +118,10 @@ POSITION_FINDING_REPAGE_SECONDS = 3600.0
 #: independent of the finding-set digest. A CHANGED set inside this window - an
 #: oscillating set (the mid-pass fill race, a read that sometimes misses its
 #: deadline) that would otherwise present a fresh digest every pass and page at
-#: every interval - is logged at INFO with the findings attached instead: the
-#: report carries the set, the page is bounded, and at the 30 s minimum
-#: reconciliation interval a genuinely new drift still pages within a minute.
+#: every interval - is logged at INFO with the findings attached instead and
+#: its page is owed to the next window edge: the report carries the set, the
+#: page is bounded, and at the 30 s minimum reconciliation interval a
+#: genuinely new drift still pages within a minute.
 #: One page per hour while unchanged stays the cadence for a stable set.
 POSITION_MISMATCH_MIN_PAGE_SECONDS = 60.0
 #: Consecutive passes a per-position read may stay in flight before the stale
@@ -1204,9 +1205,20 @@ class BrokerReconciliationManager:
         # went out, and whether the last pass verified that account at all
         # (a wedged read makes it unverified, which is a distinct operator
         # story from drift).
-        # account -> digest -> the instant that set last paged, so a genuinely
-        # different finding set pages at once while a repeating one is bounded.
+        # account -> 16-char finding-set digest -> the instant that set last
+        # paged. The GATE is per account (one page per
+        # POSITION_MISMATCH_MIN_PAGE_SECONDS whatever the set does), so the
+        # map only needs the digests still inside the window: entries older
+        # than it can never rate-limit again and are pruned on every pass,
+        # which keeps the map bounded however many distinct sets a book
+        # produces - keyed by digest, not the full signature, so one entry
+        # is 16 chars rather than a multi-KB JSON blob.
         self._position_mismatch_paged_at: dict[str, dict[str, float]] = {}
+        # Accounts holding a deferred per-position page: a changed (or
+        # re-page) event inside the page window logs INFO and owes the page
+        # to the next window edge, so an oscillating set cannot page every
+        # pass but the drift is never left un-paged either.
+        self._position_mismatch_page_owed: set[str] = set()
         # The report-only per-position phase's in-flight reads, kept apart from
         # ``_pending_reads`` on purpose: a hung order-list read there must not
         # make the NET pass unreadable and count a streak that halts entries
@@ -2354,7 +2366,11 @@ class BrokerReconciliationManager:
             # Per-position drift on a hedged book (#422): reported like a
             # mismatch but deliberately outside the streak/halt path - the
             # net-per-symbol floor alone decides entry halts. The alerting
-            # cadence has three states: a CHANGED set pages; an unchanged set
+            # cadence has three states: a CHANGED set pages - bounded to one
+            # page per account per POSITION_MISMATCH_MIN_PAGE_SECONDS, so a
+            # changed set inside the window (an oscillating set, the mid-pass
+            # fill race) logs INFO and its page is owed to the next window
+            # edge; an unchanged set
             # logs a marker-less INFO (a marker would page every pass, the
             # fatigue this shape exists to avoid) on a bounded cadence - one
             # page per POSITION_FINDING_REPAGE_SECONDS of unchanged set - so a
@@ -2385,40 +2401,30 @@ class BrokerReconciliationManager:
             )
             if re_page:
                 self._position_finding_unchanged_since[account_id] = loop_now
-            if changed or re_page:
-                page_now = asyncio.get_running_loop().time()
-                last_page = self._position_mismatch_paged_at.setdefault(
-                    account_id, {}
-                ).get(signature)
-                rate_limited = (
-                    changed
-                    and last_page is not None
-                    and page_now - last_page < POSITION_MISMATCH_MIN_PAGE_SECONDS
-                )
-                if rate_limited:
-                    # A new set inside the page window (an oscillating set): the
-                    # report and this INFO line carry it, the page is bounded.
-                    logger.info(
-                        "Broker reconciliation per-position findings changed "
-                        "within the alert page window",
-                        extra={
-                            "data": {
-                                "account_id": account_id,
-                                "findings": [
-                                    finding.to_dict()
-                                    for finding in position_findings
-                                ],
-                                "findings_changed": True,
-                                "unchanged_passes": unchanged_passes,
-                            }
-                        },
-                    )
-                else:
-                    self._position_mismatch_paged_at.setdefault(
-                        account_id, {}
-                    )[signature] = page_now
-                    logger.error(
-                        "Broker reconciliation found per-position mismatches",
+            page_now = asyncio.get_running_loop().time()
+            paged = self._position_mismatch_paged_at.setdefault(account_id, {})
+            # Entries older than the window can never rate-limit again, so
+            # they are dropped on every pass: the map holds only the digests
+            # paged inside the window and stays bounded however many distinct
+            # sets the book produces.
+            for stale_digest in [
+                digest
+                for digest, paged_at in paged.items()
+                if page_now - paged_at >= POSITION_MISMATCH_MIN_PAGE_SECONDS
+            ]:
+                del paged[stale_digest]
+            last_page = max(paged.values(), default=None)
+            page_window_open = (
+                last_page is None
+                or page_now - last_page >= POSITION_MISMATCH_MIN_PAGE_SECONDS
+            )
+            page_owed = account_id in self._position_mismatch_page_owed
+            digest = hashlib.sha256(signature.encode("utf-8")).hexdigest()[:16]
+            if (changed or re_page or page_owed) and page_window_open:
+                self._position_mismatch_page_owed.discard(account_id)
+                paged[digest] = page_now
+                logger.error(
+                    "Broker reconciliation found per-position mismatches",
                     extra={
                         "data": {
                             "alert": "broker_reconciliation_position_mismatch",
@@ -2437,14 +2443,34 @@ class BrokerReconciliationManager:
                             # reads (the digest would stop folding into the dedup
                             # key and a second deployment's drift would be
                             # suppressed as a repeat of the first).
-                            shared_alerts.FINDINGS_DIGEST_KEY: hashlib.sha256(
-                                signature.encode("utf-8")
-                            ).hexdigest()[:16],
+                            shared_alerts.FINDINGS_DIGEST_KEY: digest,
                             "findings": [
                                 finding.to_dict() for finding in position_findings
                             ],
                             "findings_changed": changed,
                             "unchanged_passes": unchanged_passes,
+                        }
+                    },
+                )
+            elif changed or page_owed:
+                # A new set (or a still-owed page) inside the window: the
+                # report and this INFO line carry it, and the page is owed
+                # to the next window edge - the per-account bound that stops
+                # an oscillating set from paging every pass.
+                self._position_mismatch_page_owed.add(account_id)
+                logger.info(
+                    "Broker reconciliation per-position findings changed "
+                    "within the alert page window",
+                    extra={
+                        "data": {
+                            "account_id": account_id,
+                            "findings": [
+                                finding.to_dict()
+                                for finding in position_findings
+                            ],
+                            "findings_changed": changed,
+                            "unchanged_passes": unchanged_passes,
+                            "page_owed": True,
                         }
                     },
                 )
@@ -2478,11 +2504,14 @@ class BrokerReconciliationManager:
             # page on every pass, and a book that flaps (drift, clean, drift)
             # during active trading would page at every interval - exactly the
             # flood the gate stops. The signature pop already makes a
-            # re-appearing set read as CHANGED.
+            # re-appearing set read as CHANGED. A page owed for a set that
+            # resolved before the window edge is dropped with it: there is
+            # nothing left to page, and a returning set re-owes on its own.
             self._position_finding_signatures.pop(account_id, None)
             self._position_finding_repeats.pop(account_id, None)
             self._position_finding_unchanged_since.pop(account_id, None)
             self._position_in_flight_passes.pop(account_id, None)
+            self._position_mismatch_page_owed.discard(account_id)
             if streak == 0 and account_id in self._reports:
                 logger.info(
                     "Broker reconciliation recovered",
@@ -2547,6 +2576,7 @@ class BrokerReconciliationManager:
                 for seen in self._alert_paged_at.values():
                     seen.pop(account_id, None)
                 self._position_mismatch_paged_at.pop(account_id, None)
+                self._position_mismatch_page_owed.discard(account_id)
                 self._position_in_flight_passes.pop(account_id, None)
                 for reads in (self._pending_reads, self._position_pending_reads):
                     if all(task.done() for task in reads.get(account_id, ())):
@@ -2597,6 +2627,7 @@ class BrokerReconciliationManager:
             for seen in self._alert_paged_at.values():
                 seen.pop(account_id, None)
             self._position_mismatch_paged_at.pop(account_id, None)
+            self._position_mismatch_page_owed.discard(account_id)
             self._position_in_flight_passes.pop(account_id, None)
         self.write_report()
         return reports
