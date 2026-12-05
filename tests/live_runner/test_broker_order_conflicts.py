@@ -448,3 +448,172 @@ def test_the_pause_by_conflict_survives_a_daemon_restart(conflict, caplog) -> No
 
     assert get_live_deployment(DEPLOYMENT_ID).status == "PAUSED"
     assert check_broker_order_conflicts()["status"] == "error"
+
+
+def _cancel_sleep_after(ticks: int):
+    """An ``asyncio.sleep`` stand-in that ends the loop after ``ticks`` iterations."""
+    calls = 0
+
+    async def _sleep(_seconds: float) -> None:
+        nonlocal calls
+        calls += 1
+        if calls >= ticks:
+            raise asyncio.CancelledError
+
+    return _sleep
+
+
+def test_a_hung_conflict_enforcement_is_bounded_and_the_tick_continues(
+    monkeypatch, caplog
+) -> None:
+    """The enforcement runs on a ``to_thread`` worker; unbounded, a wedged
+    database call pins that thread until the shutdown join - fail-closed but
+    late. The tick must wrap it in the named timeout, alert with the same key
+    and still sync the services."""
+    import threading
+
+    import live_runner.daemon_supervisor as supervisor
+
+    release = threading.Event()
+    started = threading.Event()
+
+    def _hang() -> list[dict]:
+        started.set()
+        release.wait(30)
+        return []
+
+    monkeypatch.setattr(
+        supervisor, "enforce_broker_order_conflict_halts", _hang
+    )
+    monkeypatch.setattr(supervisor, "CONFLICT_ENFORCE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(supervisor, "list_services", lambda **_kwargs: [])
+    synced: list[object] = []
+
+    class _Scheduler:
+        async def sync_services(self, services) -> None:
+            synced.append(services)
+
+    # Release the abandoned worker well after the timeout fired, so the loop
+    # close's executor join does not wait out the hang.
+    threading.Timer(0.3, release.set).start()
+    monkeypatch.setattr(supervisor.asyncio, "sleep", _cancel_sleep_after(1))
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
+        )
+
+    assert started.is_set()
+    assert synced == [[]], "a timed-out enforcement must not freeze the tick"
+    alerts = [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+        and getattr(record, "data", {}).get("alert")
+        == "live_broker_order_id_conflict_enforce_failed"
+    ]
+    assert alerts, "a timed-out enforcement must alert like any other failure"
+    assert "timed out" in str(alerts[0].data.get("error", ""))
+
+
+def test_persistent_enforcement_failures_escalate_once_then_back_off(
+    monkeypatch, caplog
+) -> None:
+    """A persistent outage (disk full, corruption) must not page identically
+    every 60 s tick forever: the first ``CONFLICT_ENFORCE_ALERT_THRESHOLD``
+    failures each get the ERROR, the next one escalates once, and the ticks
+    after that stay quiet until the state changes."""
+    import live_runner.daemon_supervisor as supervisor
+
+    def _always_fails() -> list[dict]:
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(
+        supervisor, "enforce_broker_order_conflict_halts", _always_fails
+    )
+    monkeypatch.setattr(supervisor, "list_services", lambda **_kwargs: [])
+
+    class _Scheduler:
+        async def sync_services(self, _services) -> None:
+            return None
+
+    threshold = supervisor.CONFLICT_ENFORCE_ALERT_THRESHOLD
+    monkeypatch.setattr(
+        supervisor.asyncio, "sleep", _cancel_sleep_after(threshold + 3)
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
+        )
+
+    records = [
+        record
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert")
+        == "live_broker_order_id_conflict_enforce_failed"
+    ]
+    errors = [r for r in records if r.levelno == logging.ERROR]
+    escalations = [r for r in records if r.levelno >= logging.CRITICAL]
+    assert len(errors) == threshold, (
+        f"expected {threshold} per-tick ERROR alerts, got {len(errors)}"
+    )
+    assert len(escalations) == 1, (
+        "the failure past the threshold must escalate exactly once"
+    )
+    assert len(records) == threshold + 1, (
+        "only the first ``threshold`` ticks and the one escalation carry the "
+        "alert key; the backed-off ticks must not re-page"
+    )
+
+
+def test_enforcement_alerts_resume_after_a_successful_tick(
+    monkeypatch, caplog
+) -> None:
+    """The backoff is a state, not a latch: one successful enforcement resets
+    the count, so a NEW outage alerts from the first tick again."""
+    import live_runner.daemon_supervisor as supervisor
+
+    threshold = supervisor.CONFLICT_ENFORCE_ALERT_THRESHOLD
+    outcomes: list[object] = [RuntimeError("down")] * (threshold + 2) + [
+        [],
+        RuntimeError("down again"),
+    ]
+    calls = 0
+
+    def _scripted() -> list[dict]:
+        nonlocal calls
+        outcome = outcomes[min(calls, len(outcomes) - 1)]
+        calls += 1
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome  # type: ignore[return-value]
+
+    monkeypatch.setattr(
+        supervisor, "enforce_broker_order_conflict_halts", _scripted
+    )
+    monkeypatch.setattr(supervisor, "list_services", lambda **_kwargs: [])
+
+    class _Scheduler:
+        async def sync_services(self, _services) -> None:
+            return None
+
+    monkeypatch.setattr(
+        supervisor.asyncio, "sleep", _cancel_sleep_after(threshold + 4)
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
+        )
+
+    errors = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.ERROR
+        and getattr(record, "data", {}).get("alert")
+        == "live_broker_order_id_conflict_enforce_failed"
+    ]
+    # threshold failures, one success, one fresh failure: the fresh outage
+    # alerts on its first tick, so ERROR count is threshold + 1.
+    assert len(errors) == threshold + 1
