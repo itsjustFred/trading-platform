@@ -363,6 +363,9 @@ def test_buy_stop_gap_through_open_fills_at_the_ask_open() -> None:
     ask open — not the bid open (106.0) and not the level (105.0)."""
     bars = [*_flat_bars(2), (106.0, 107.0, 105.5, 106.5), *_flat_bars(2)]
     data = _frame(bars, two_sided=True)
+    # Premise guard: the ask side must sit SPREAD above the bid, or a
+    # wrong-side fill would satisfy the price assertions vacuously.
+    assert (data["ask_open"] - data["open"]).round(6).eq(SPREAD).all()
     result = _run(data, {0: _entry_stop_fields(105.0)})
 
     assert len(result.trades) == 1
@@ -386,6 +389,7 @@ def test_buy_limit_open_better_than_level_fills_at_the_ask_open() -> None:
     (94.0) and not the level (99.0)."""
     bars = [*_flat_bars(2), (94.0, 94.5, 93.5, 94.2), *_flat_bars(2)]
     data = _frame(bars, two_sided=True)
+    assert (data["ask_open"] - data["open"]).round(6).eq(SPREAD).all()
     result = _run(
         data,
         {0: {"entry_order_type": "limit", "entry_price": 99.0, "sl_price": 90.0}},
@@ -396,6 +400,9 @@ def test_buy_limit_open_better_than_level_fills_at_the_ask_open() -> None:
     assert trade.entry_price == pytest.approx(94.5)
     assert trade.meta["entry_fill"]["price"] == pytest.approx(94.5)
     assert trade.meta["entry_fill"]["requested_price"] == pytest.approx(99.0)
+    # Sizing base is the ask-open fill (94.5), not the level (99):
+    # |94.5 - sl 90| = 4.5 -> qty = 1000 / 4.5.
+    assert trade.quantity == pytest.approx((100_000 * 0.01) / abs(94.5 - 90.0))
     assert trade.meta["entry_fill"]["trigger_time"] == (
         data.iloc[2]["timestamp"].isoformat()
     )
@@ -406,6 +413,7 @@ def test_sell_stop_gap_through_open_fills_at_the_bid_open() -> None:
     sell stop -> fill at the bid open, not the ask open (94.5)."""
     bars = [*_flat_bars(2), (94.0, 96.0, 93.0, 94.5), *_flat_bars(2)]
     data = _frame(bars, two_sided=True)
+    assert (data["ask_open"] - data["open"]).round(6).eq(SPREAD).all()
     result = _run(
         data,
         {0: {"entry_order_type": "stop", "entry_price": 95.0, "sl_price": 110.0}},
@@ -417,6 +425,9 @@ def test_sell_stop_gap_through_open_fills_at_the_bid_open() -> None:
     assert trade.entry_price == pytest.approx(94.0)
     assert trade.meta["entry_fill"]["price"] == pytest.approx(94.0)
     assert trade.meta["entry_fill"]["requested_price"] == pytest.approx(95.0)
+    # Sizing base is the bid-open fill (94.0), not the level (95):
+    # |94.0 - sl 110| = 16 -> qty = 1000 / 16.
+    assert trade.quantity == pytest.approx((100_000 * 0.01) / abs(94.0 - 110.0))
     assert trade.meta["entry_fill"]["trigger_time"] == (
         data.iloc[2]["timestamp"].isoformat()
     )
@@ -427,6 +438,7 @@ def test_sell_limit_open_better_than_level_fills_at_the_bid_open() -> None:
     marketable at the open -> fill at the bid open, not the ask open (107.5)."""
     bars = [*_flat_bars(2), (107.0, 108.0, 106.0, 107.5), *_flat_bars(2)]
     data = _frame(bars, two_sided=True)
+    assert (data["ask_open"] - data["open"]).round(6).eq(SPREAD).all()
     result = _run(
         data,
         {0: {"entry_order_type": "limit", "entry_price": 105.0, "sl_price": 115.0}},
@@ -438,6 +450,9 @@ def test_sell_limit_open_better_than_level_fills_at_the_bid_open() -> None:
     assert trade.entry_price == pytest.approx(107.0)
     assert trade.meta["entry_fill"]["price"] == pytest.approx(107.0)
     assert trade.meta["entry_fill"]["requested_price"] == pytest.approx(105.0)
+    # Sizing base is the bid-open fill (107.0), not the level (105):
+    # |107.0 - sl 115| = 8 -> qty = 1000 / 8.
+    assert trade.quantity == pytest.approx((100_000 * 0.01) / abs(107.0 - 115.0))
     assert trade.meta["entry_fill"]["trigger_time"] == (
         data.iloc[2]["timestamp"].isoformat()
     )
