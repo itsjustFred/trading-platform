@@ -1,0 +1,732 @@
+"""(#601) money-path ``float()`` fallbacks must not coerce non-finite or malformed values.
+
+Every entry point parametrized here used to accept (or silently degrade on)
+booleans, non-finite numbers, numeric strings where none were meant, or
+non-positive distances — turning a malformed signal/payload/broker value into
+a size, a stop or a fill instead of a refusal. Live-path refusals raise
+``ValueError`` naming the field; backtest engines raise.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from live_runner import daemon
+from live_runner.exit_signals import ExitInstruction, resolve_exit_order
+from live_runner.pre_submit_caps import _safe_used_margin, safe_max_leverage
+from live_runner.trailing_stops import (
+    LiveTrailingStopManager,
+    _position_qty,
+    _TrailingFailure,
+)
+from risk.engine import RiskEngine
+from risk.models import TradeSignal
+from runner.engines.contract import usable_exit_price
+from runner.engines.signal_replay_adapter import ReplaySignal
+from shared.money import is_bool_value
+
+NAN = float("nan")
+INF = float("inf")
+NINF = float("-inf")
+
+#: Values that must never size, stop or fill anything. ``0``/``-1`` are only
+#: invalid where the field requires a positive number — the parametrized
+#: cases below pick the right list per field.
+BAD_ANY = [NAN, INF, NINF, True, np.bool_(True), "abc"]
+BAD_POSITIVE = [NAN, INF, NINF, True, np.bool_(True), "abc", 0.0, -1.0]
+
+
+def test_is_bool_value_covers_arrow_backed_dtype() -> None:
+    """``bool[pyarrow]`` is a boolean dtype too: the name-prefix check must
+    catch it, not just the exact ``bool``/``boolean`` spellings (pre-mortem
+    finding on the single money-path boolean gate)."""
+    arrow_bool = pd.array([True, False], dtype="bool[pyarrow]")
+    assert is_bool_value(arrow_bool)
+    assert is_bool_value(pd.Series(arrow_bool))
+    assert not is_bool_value(1.0)
+    assert not is_bool_value("true")
+
+
+def test_is_bool_value_rejects_lookalike_dtype_names() -> None:
+    """The dtype-name gate is exact ``bool``/``boolean`` plus the
+    ``bool[...]`` bracket form — a dtype merely *named* like a bool must
+    not be swept into the money-path refusal set (pre-mortem minor)."""
+    lookalike = SimpleNamespace(dtype=SimpleNamespace(name="boolish"))
+    assert not is_bool_value(lookalike)
+    arrow_bool = SimpleNamespace(dtype=SimpleNamespace(name="bool[pyarrow]"))
+    assert is_bool_value(arrow_bool)
+
+
+def _trade_signal(**metadata) -> TradeSignal:
+    return TradeSignal(
+        action="buy",
+        symbol="EURUSD",
+        entry_price=100.0,
+        stop_loss=None,
+        take_profit=105.0,
+        timeframe="1h",
+        metadata={"current_positions": 0, **metadata},
+    )
+
+
+# ── risk.engine: fallback stop distance / ATR / trailing market price ────────
+
+
+class TestFallbackStopDistance:
+    """``fallback_stop`` is the one protective-fallback computation (G03)."""
+
+    @pytest.fixture
+    def engine(self) -> RiskEngine:
+        return RiskEngine()
+
+    @pytest.mark.parametrize("bad", [INF, NINF, True, np.bool_(True), "abc"])
+    def test_bad_stop_distance_is_refused_not_fallen_back(
+        self, engine: RiskEngine, bad: object
+    ) -> None:
+        """A boolean, unparseable or infinite ``stop_distance`` must raise,
+        never degrade to the ATR/percent fallback — that fallback is a
+        guessed stop."""
+        with pytest.raises(ValueError, match="stop_distance"):
+            engine.fallback_stop(
+                action="buy", entry_price=100.0, stop_distance=bad
+            )
+
+    @pytest.mark.parametrize("absent", [NAN, 0.0, -1.0])
+    def test_nonpositive_or_nan_stop_distance_is_absent(
+        self, engine: RiskEngine, absent: object
+    ) -> None:
+        """``<= 0`` and NaN keep the long-standing ``> 0``-gate "no distance"
+        idiom — shipped strategies emit ``0.0`` on zero-ATR bars, and the
+        ATR/percent fallback there is documented behaviour, not a guessed
+        stop (pre-mortem on #601)."""
+        assert engine.fallback_stop(
+            action="buy", entry_price=100.0, stop_distance=absent
+        ) == pytest.approx(
+            engine.fallback_stop(action="buy", entry_price=100.0)
+        )
+
+    @pytest.mark.parametrize("bad", BAD_POSITIVE)
+    def test_bad_atr_is_refused(
+        self, engine: RiskEngine, bad: object
+    ) -> None:
+        """``float(True)`` is ``1.0``: a boolean ATR used to size on a
+        fabricated 1.0 * multiplier distance."""
+        with pytest.raises(ValueError, match=r"[Aa][Tt][Rr]"):
+            engine.fallback_stop(action="buy", entry_price=100.0, atr=bad)
+
+    @pytest.mark.parametrize("bad", BAD_POSITIVE)
+    def test_bad_sizing_atr_metadata_is_refused(
+        self, engine: RiskEngine, bad: object
+    ) -> None:
+        """The live path forwards payload ``metadata['atr']`` verbatim — a
+        boolean there must refuse the order, not become distance 1.0."""
+        signal = _trade_signal(atr=bad)
+        with pytest.raises(ValueError):
+            engine.calculate_position_size(
+                signal=signal,
+                account_balance=10_000.0,
+                pip_value=1.0,
+                current_exposure=0.0,
+            )
+
+    def test_numeric_string_distance_still_parses(
+        self, engine: RiskEngine
+    ) -> None:
+        """``float()`` has always parsed numeric strings on this path; that
+        acceptance is unchanged and pinned here."""
+        stop = engine.fallback_stop(
+            action="buy", entry_price=100.0, stop_distance="2.5"
+        )
+        assert stop == pytest.approx(97.5)
+
+    def test_numeric_string_atr_still_parses(
+        self, engine: RiskEngine
+    ) -> None:
+        stop = engine.fallback_stop(action="buy", entry_price=100.0, atr="1.5")
+        assert stop == pytest.approx(100.0 - 1.5 * 2.0)
+
+
+@pytest.mark.parametrize(
+    "bad", [True, False, np.bool_(True), np.bool_(False)]
+)
+def test_current_positions_metadata_boolean_is_refused(bad: object) -> None:
+    """``current_positions`` feeds the ``max_positions`` gate: a boolean —
+    including the falsy spellings ``False or 0`` would normalise to ``0``
+    before the check — must refuse, not under-count positions and size an
+    order beyond the cap (pre-mortem on #601)."""
+    engine = RiskEngine()
+    signal = _trade_signal(current_positions=bad)
+    with pytest.raises(ValueError, match="current_positions"):
+        engine.calculate_position_size(
+            signal=signal,
+            account_balance=10_000.0,
+            pip_value=1.0,
+            current_exposure=0.0,
+        )
+
+
+class TestApplyTrailingStopPrice:
+    """``market_price`` feeds the trailing arithmetic directly."""
+
+    @pytest.fixture
+    def engine(self) -> RiskEngine:
+        return RiskEngine()
+
+    def _signal(self) -> TradeSignal:
+        signal = _trade_signal(
+            trailing_sl_config={"mode": "percent", "percent": 0.02}
+        )
+        signal.stop_loss = 98.0
+        return signal
+
+    @pytest.mark.parametrize("bad", BAD_POSITIVE)
+    def test_bad_market_price_is_refused(
+        self, engine: RiskEngine, bad: object
+    ) -> None:
+        signal = self._signal()
+        with pytest.raises(ValueError, match="market_price"):
+            engine.apply_trailing_stop(signal, market_price=bad)
+
+    @pytest.mark.parametrize("bad", [NAN, INF, NINF, True, np.bool_(True), "abc"])
+    def test_bad_market_price_no_trailing_config(
+        self, engine: RiskEngine, bad: object
+    ) -> None:
+        """The price is validated before the trailing config is even read:
+        a malformed quote must not reach the arithmetic on any mode."""
+        signal = _trade_signal()
+        with pytest.raises(ValueError, match="market_price"):
+            engine.apply_trailing_stop(signal, market_price=bad)
+
+
+# ── signal replay: payload SL/TP/entry coercion ──────────────────────────────
+
+
+def _payload(**overrides) -> dict:
+    payload = {
+        "timestamp": "2026-01-01T00:00:00Z",
+        "symbol": "AAPL",
+        "action": "buy",
+        "entry_price": 100.0,
+    }
+    payload.update(overrides)
+    return payload
+
+
+@pytest.mark.parametrize("field", ["stop_loss", "take_profit"])
+@pytest.mark.parametrize("bad", BAD_POSITIVE)
+def test_replay_payload_level_is_refused(field: str, bad: object) -> None:
+    """``_to_optional_price`` used to map NaN to "absent" (a guessed fallback
+    stop) and ``float(True)`` to 1.0 — both now refuse the payload."""
+    payload = _payload(**{field: bad})
+    with pytest.raises(ValueError):
+        ReplaySignal.from_payload(payload)
+
+
+@pytest.mark.parametrize("bad", BAD_POSITIVE)
+def test_replay_payload_entry_price_is_refused(bad: object) -> None:
+    payload = _payload(entry_price=bad)
+    with pytest.raises(ValueError):
+        ReplaySignal.from_payload(payload)
+
+
+def test_replay_payload_absent_levels_still_work() -> None:
+    signal = ReplaySignal.from_payload(_payload(stop_loss=None, take_profit=None))
+    assert signal.stop_loss is None
+    assert signal.take_profit is None
+
+
+# ── native engine: stop_distance, sizing hints, ATR column, exit_price ───────
+
+
+def _native_engine():
+    from runner.engine import TradeEngine
+    from runner.engines.base import BacktestConfig
+
+    config = BacktestConfig(
+        strategy_name="test",
+        symbols=["EURUSD"],
+        timeframe="1m",
+        start_date="2024-01-01",
+        end_date="2024-01-02",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        parameters={"fees": "zero", "slippage": "none"},
+    )
+    return TradeEngine(config, symbol="EURUSD")
+
+
+def _signal_row(**overrides) -> pd.Series:
+    row = {
+        "close": 100.0,
+        "timestamp": pd.Timestamp("2024-01-01", tz="UTC"),
+        "take_profit": 110.0,
+    }
+    row.update(overrides)
+    return pd.Series(row)
+
+
+@pytest.mark.parametrize("bad", [INF, NINF, "abc", True, np.bool_(True)])
+def test_native_engine_bad_stop_distance_is_refused(bad: object) -> None:
+    """inf/-inf used to act as a real distance and ``float(True)`` became a
+    1.0 distance; every unreadable or non-finite distance refuses the
+    order."""
+    engine = _native_engine()
+    row = _signal_row(stop_distance=bad)
+    with pytest.raises(ValueError, match="stop_distance"):
+        engine._create_order(row, 0, "LONG")
+
+
+@pytest.mark.parametrize("absent", [NAN, 0.0, -1.0])
+def test_native_engine_nonpositive_stop_distance_is_absent(absent: object) -> None:
+    """``<= 0`` is the documented "no distance" idiom (the same ``> 0`` gate
+    every sizing branch uses): shipped strategies emit ``0.0`` on
+    zero-ATR bars, so the order proceeds on the signal's own levels rather
+    than aborting the run (pre-mortem on #601)."""
+    engine = _native_engine()
+    engine._create_order(_signal_row(stop_distance=absent), 0, "LONG")
+    assert len(engine.pending_orders) == 1
+
+
+@pytest.mark.parametrize("nan_cell", [NAN, "nan", Decimal("NaN")])
+def test_native_engine_nan_stop_distance_is_absent(nan_cell: object) -> None:
+    """A NaN cell is pandas' missing marker — "no distance on this bar",
+    exactly like a missing stop_loss; it must not refuse the order. Every
+    spelling that ``float()`` reads as NaN counts: ``_entry_signal_raw``
+    only filters ``pd.isna`` cells, so "nan"/``Decimal("NaN")`` arrive as
+    raw values (pre-mortem on #601)."""
+    engine = _native_engine()
+    engine._create_order(_signal_row(stop_distance=nan_cell), 0, "LONG")
+    assert len(engine.pending_orders) == 1
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None, NAN, "nan", Decimal("NaN"), pd.NA, pd.NaT,
+        0.0, -1.0, 2.5, INF, NINF, True, np.bool_(True), "abc",
+    ],
+)
+def test_stop_distance_rule_is_single_sourced_across_engines(
+    value: object,
+) -> None:
+    """``shared.money.parse_optional_distance`` is the one absent-vs-refuse rule:
+    the risk engine's ``fallback_stop`` and the native engine's
+    ``_entry_signal_distance`` must reach the same verdict on the same
+    input — they already drifted once inside this PR (pre-mortem BLOCK)."""
+    from runner.engine import TradeEngine
+
+    engine_raised = False
+    try:
+        engine_distance = TradeEngine._entry_signal_distance(
+            _signal_row(stop_distance=value), "stop_distance"
+        )
+    except ValueError:
+        engine_raised = True
+        engine_distance = None
+
+    risk_engine = RiskEngine()
+    risk_raised = False
+    try:
+        risk_engine.fallback_stop(
+            action="buy", entry_price=100.0, stop_distance=value
+        )
+    except ValueError:
+        risk_raised = True
+
+    assert engine_raised == risk_raised, (
+        f"stop_distance={value!r}: engine raised={engine_raised}, "
+        f"risk raised={risk_raised}"
+    )
+    if not engine_raised:
+        # Every non-raising input must resolve to the same distance the
+        # shared rule yields: the usable value itself, or "absent" (None)
+        # for missing/NaN/non-positive cells — not just the 2.5 case.
+        # ``isinstance`` keeps ``pd.NA == 2.5`` (which returns ``pd.NA``,
+        # not a bool) out of the comparison; bools never reach this branch
+        # (they raise above) and ``np.bool_`` is not an int/float instance.
+        expected = (
+            float(value)
+            if isinstance(value, (int, float)) and float(value) == 2.5
+            else None
+        )
+        assert engine_distance == expected, (
+            f"stop_distance={value!r}: resolved distance "
+            f"{engine_distance!r}"
+        )
+        # The risk side resolves the same distance through
+        # ``_fallback_stop_distance`` when a distance is present; for an
+        # absent cell it substitutes its documented percent fallback —
+        # that substitution IS the risk engine's job, so only the
+        # present-distance verdicts must match (code-review on #601).
+        risk_distance = risk_engine._fallback_stop_distance(
+            entry_price=100.0, stop_distance=value
+        )
+        if expected is not None:
+            assert risk_distance == expected, (
+                f"stop_distance={value!r}: risk distance {risk_distance!r}"
+            )
+        else:
+            assert risk_distance == pytest.approx(
+                100.0 * risk_engine.config.fallback_stop_pct
+            )
+
+
+def _engine_with_atr_column():
+    engine = _native_engine()
+    engine._signals_frame = pd.DataFrame({"atr": [2.0]})
+    return engine
+
+
+@pytest.mark.parametrize("zero_cell", [0.0, "0.0", -1.0])
+def test_native_engine_nonpositive_stop_distance_does_not_arm_atr_fallback(
+    zero_cell: object,
+) -> None:
+    """A *present* ``<= 0`` ``stop_distance`` is "no distance", not "absent":
+    the ATR-column fallback must stay off exactly like the pre-#601
+    ``is not None`` gate — only a missing/NaN cell arms it, and the raw and
+    parsed reads must agree on every spelling (pre-mortem on #601)."""
+    engine = _engine_with_atr_column()
+    engine._create_order(_signal_row(stop_distance=zero_cell, atr=2.0), 0, "LONG")
+    assert getattr(engine.pending_orders[0], "_atr_sizing_distance", None) is None
+
+
+@pytest.mark.parametrize("absent_cell", [None, NAN, "nan", Decimal("NaN"), pd.NA, pd.NaT])
+def test_native_engine_absent_stop_distance_arms_atr_fallback(
+    absent_cell: object,
+) -> None:
+    """A truly absent ``stop_distance`` cell still arms the ``atr*``
+    sizing-distance fallback (vectorbt parity, #484) — including the
+    NaN spellings ``parse_optional_distance`` normalizes to absent but
+    ``_entry_signal_raw`` does not (pre-mortem on #601)."""
+    engine = _engine_with_atr_column()
+    engine._create_order(_signal_row(stop_distance=absent_cell, atr=2.0), 0, "LONG")
+    assert getattr(engine.pending_orders[0], "_atr_sizing_distance", None) == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize(
+    "bad", ["abc", INF, NINF, 0.0, -1.0, True, np.bool_(True)]
+)
+def test_native_engine_unusable_sizing_stop_hint_is_refused(bad: object) -> None:
+    """An unparseable sizing-only stop used to degrade to "no hint" and size
+    on the fallback stop — a guessed distance."""
+    engine = _native_engine()
+    row = _signal_row(sizing_sl_price=bad)
+    with pytest.raises(ValueError, match="sizing_sl_price"):
+        engine._create_order(row, 0, "LONG")
+
+
+def test_native_engine_nan_sizing_stop_hint_is_absent() -> None:
+    engine = _native_engine()
+    engine._create_order(_signal_row(sizing_sl_price=NAN), 0, "LONG")
+    assert len(engine.pending_orders) == 1
+
+
+@pytest.mark.parametrize("bad", [True, False, np.bool_(True), np.bool_(False)])
+def test_native_engine_boolean_bar_close_is_refused(bad: object) -> None:
+    """``entry_price = float(row["close"])`` used to turn ``True`` into a
+    1.0-priced order — a valid positive float to every downstream check."""
+    engine = _native_engine()
+    row = _signal_row(close=bad)
+    with pytest.raises(ValueError, match="close"):
+        engine._create_order(row, 0, "LONG")
+
+
+@pytest.mark.parametrize("bad", [True, np.bool_(True), "abc"])
+def test_native_engine_boolean_atr_column_is_refused(bad: object) -> None:
+    """The ``atr*`` sizing-distance column: ``float(True)`` is 1.0."""
+    engine = _native_engine()
+    engine._signals_frame = pd.DataFrame({"atr": [1.0]})
+    row = _signal_row(atr=bad)
+    with pytest.raises(ValueError, match=r"[Aa][Tt][Rr]"):
+        engine._atr_sizing_distance(row)
+
+
+@pytest.mark.parametrize("bad", [NAN, INF, NINF, 0.0, -1.0])
+def test_native_engine_atr_column_nonpositive_or_nonfinite(bad: object) -> None:
+    """NaN stays "no distance" (vectorbt parity); other unusable values raise."""
+    engine = _native_engine()
+    engine._signals_frame = pd.DataFrame({"atr": [1.0]})
+    row = _signal_row(atr=bad)
+    if math.isnan(bad):
+        assert engine._atr_sizing_distance(row) is None
+    else:
+        with pytest.raises(ValueError, match=r"[Aa][Tt][Rr]"):
+            engine._atr_sizing_distance(row)
+
+
+@pytest.mark.parametrize("bad", [True, np.bool_(True)])
+def test_usable_exit_price_refuses_boolean(bad: object) -> None:
+    """``exit_order_type='level'`` + ``exit_price=True`` used to fill at 1.0."""
+    with pytest.raises(ValueError, match="boolean"):
+        usable_exit_price(bad)
+
+
+@pytest.mark.parametrize("bad", [NAN, INF, NINF, "abc", 0.0, -1.0])
+def test_usable_exit_price_unusable_numeric_still_absent(bad: object) -> None:
+    """Unusable *numeric* readings keep the documented market-fill fallback —
+    only the boolean coercion is a refusal (same asymmetry as TP levels)."""
+    assert usable_exit_price(bad) is None
+
+
+# ── exit sizing: broker position qty ─────────────────────────────────────────
+
+
+@pytest.mark.parametrize("bad", [True, False, np.bool_(True)])
+def test_exit_order_refuses_boolean_broker_qty(bad: object) -> None:
+    """``float(True)`` is 1.0: a boolean broker qty used to size a real close."""
+    instruction = ExitInstruction(fraction=1.0)
+    with pytest.raises(ValueError, match="quantity"):
+        resolve_exit_order(
+            symbol="AAPL",
+            ledger_qty=10.0,
+            broker_positions=[{"symbol": "AAPL", "qty": bad}],
+            instruction=instruction,
+        )
+
+
+# ── trailing stops: broker qty / bar close / entry placeholder ───────────────
+
+
+@pytest.mark.parametrize("bad", [True, False, np.bool_(True)])
+def test_position_qty_refuses_boolean(bad: object) -> None:
+    with pytest.raises(_TrailingFailure):
+        _position_qty({"qty": bad})
+
+
+@pytest.mark.parametrize("bad", [True, np.bool_(True), INF, NINF, "abc"])
+def test_new_closed_bars_skips_bad_close(bad: object) -> None:
+    """An unusable close skips that bar and reports it — it must not fail
+    the whole walk, or one corrupt bar stops the trail on every later bar
+    and re-fails every pass while it stays the newest closed bar
+    (pre-mortem on #601)."""
+    opened = datetime(2024, 1, 1, 0, 0, tzinfo=timezone.utc)
+    frame = pd.DataFrame(
+        {
+            "timestamp": [opened],
+            "close": pd.Series([bad], dtype=object),
+        }
+    )
+    bar_length = timedelta(minutes=1)
+    moment = opened + timedelta(minutes=2)
+    entered_at = opened - timedelta(minutes=1)
+    bars, unusable = LiveTrailingStopManager._new_closed_bars(
+        frame,
+        bar_length=bar_length,
+        moment=moment,
+        entered_at=entered_at,
+        after=None,
+    )
+    assert bars == []
+    assert unusable == [(opened, bad)]
+
+
+def test_new_closed_bars_trails_past_a_bad_close() -> None:
+    """Good bars around a corrupt one still feed the trail."""
+    opened = datetime(2024, 1, 1, 0, 0, tzinfo=timezone.utc)
+    frame = pd.DataFrame(
+        {
+            "timestamp": [
+                opened,
+                opened + timedelta(minutes=1),
+                opened + timedelta(minutes=2),
+            ],
+            "close": pd.Series([100.0, "abc", 102.0], dtype=object),
+        }
+    )
+    bars, unusable = LiveTrailingStopManager._new_closed_bars(
+        frame,
+        bar_length=timedelta(minutes=1),
+        moment=opened + timedelta(minutes=4),
+        entered_at=opened - timedelta(minutes=1),
+        after=None,
+    )
+    assert bars == [
+        (opened, 100.0),
+        (opened + timedelta(minutes=2), 102.0),
+    ]
+    assert [raw for _, raw in unusable] == ["abc"]
+
+
+# ── broker reconciliation: persisted signal qty metadata ────────────────────
+
+
+@pytest.mark.parametrize("bad", [True, np.bool_(True), np.bool_(False)])
+def test_requested_qty_metadata_refuses_numpy_bool(bad: object) -> None:
+    """``_positive_qty_metadata_value`` used ``isinstance(raw, bool)`` —
+    ``np.bool_`` slipped through and ``float(np.True_)`` became a real 1.0
+    qty expectation during reconciliation (code-review on #601)."""
+    from live_runner.broker_reconciliation import _requested_qty
+
+    assert _requested_qty({"qty": bad}) is None
+    assert _requested_qty({"explicit_qty": bad, "qty": 2.0}) == 2.0
+
+
+# ── pre-submit caps / balance: broker leverage & margin ──────────────────────
+
+
+def _coro_fn(value):
+    async def _call(*_args, **_kwargs):
+        return value
+
+    return _call
+
+
+def _resolve_balance(adapter: object, override: object) -> float:
+    return asyncio.run(daemon._resolve_account_balance(adapter, override))
+
+
+@pytest.mark.parametrize("bad", [True, np.bool_(True)])
+def test_safe_max_leverage_refuses_boolean(bad: object) -> None:
+    """``float(True)`` is 1.0 — indistinguishable from the fail-closed 1x,
+    but the bool must degrade through the unreadable path, not parse."""
+    adapter = SimpleNamespace(get_max_leverage=_coro_fn(bad))
+    assert asyncio.run(safe_max_leverage(adapter, "AAPL")) is None
+
+
+@pytest.mark.parametrize("bad", [True, np.bool_(True)])
+def test_safe_used_margin_refuses_boolean(bad: object) -> None:
+    """``float(True)`` is 1.0 of used margin: understating real used margin
+    overstates free margin and lifts the leverage ceiling — the unsafe
+    direction, so a boolean must read as unreadable (refuse)."""
+    adapter = SimpleNamespace(get_used_margin=_coro_fn(bad))
+    assert asyncio.run(_safe_used_margin(adapter)) is None
+
+
+# ── daemon: account balance resolution ───────────────────────────────────────
+
+
+@pytest.mark.parametrize("bad", [True, np.bool_(True), NAN, INF, NINF, "abc", -1.0])
+def test_resolve_account_balance_refuses_unusable_equity(
+    bad: object,
+) -> None:
+    """Broker equity is sizing input: a boolean used to become a $1 balance
+    and size a real (tiny) order on garbage."""
+    adapter = SimpleNamespace(get_balance=_coro_fn((0.0, bad)))
+    with pytest.raises(ValueError):
+        _resolve_balance(adapter, None)
+
+
+@pytest.mark.parametrize("bad", [True, np.bool_(True)])
+def test_resolve_account_balance_refuses_boolean_override(
+    bad: object,
+) -> None:
+    adapter = SimpleNamespace(get_balance=_coro_fn((0.0, 0.0)))
+    with pytest.raises(ValueError):
+        _resolve_balance(adapter, bad)
+
+
+@pytest.mark.parametrize("bad", [NAN, INF, NINF, "abc", -1.0])
+def test_resolve_account_balance_refuses_unusable_override(
+    bad: object,
+) -> None:
+    """Non-finite/non-numeric overrides already failed inside the engine;
+    the resolver now refuses them at the boundary with a named field."""
+    adapter = SimpleNamespace(get_balance=_coro_fn((0.0, 0.0)))
+    with pytest.raises(ValueError):
+        _resolve_balance(adapter, bad)
+
+
+def test_resolve_account_balance_accepts_normal_values() -> None:
+    async def _go():
+        adapter = SimpleNamespace(get_balance=_coro_fn((1000.0, 1050.0)))
+        assert await daemon._resolve_account_balance(adapter, None) == 1050.0
+        assert await daemon._resolve_account_balance(adapter, 900.0) == 900.0
+
+    asyncio.run(_go())
+
+
+def test_parse_optional_distance_callers_are_pinned() -> None:
+    """``shared.money.parse_optional_distance`` encodes "present but ``<= 0`` is
+    absent" — right for ``stop_distance``-style distances, wrong for a
+    field where non-positive is invalid data. Every caller must be listed
+    here so a new field cannot inherit the distance rule silently
+    (pre-mortem on #601). Best-effort static scan: dynamic imports and
+    generated code are not covered, so a clean scan is not proof of
+    completeness (code-review on #601)."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    # ``parse_optional_distance\(`` also matches the ``_absence`` variant's
+    # prefix only if the paren follows "distance" — it does not, so the two
+    # patterns stay disjoint exactly like the old names did.
+    pattern = re.compile(r"parse_optional_distance\(")
+    absence_pattern = re.compile(r"parse_optional_distance_absence\(")
+    callers = set()
+    absence_callers = set()
+    for path in root.rglob("*.py"):
+        if "__pycache__" in path.parts or path.name == Path(__file__).name:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if "def parse_optional_distance" in text and "shared/money.py" in str(path):
+            continue
+        rel = path.relative_to(root).as_posix()
+        if pattern.search(text):
+            callers.add(rel)
+        if absence_pattern.search(text):
+            absence_callers.add(rel)
+    assert callers == {
+        "risk/engine.py",
+        "runner/engine_pkg/trading_engine.py",
+    }
+    # The (distance, absent) variant exists only for the ATR-fallback gate;
+    # pin its caller so the two-verdict rule cannot leak to a field that
+    # only needs the distance.
+    assert absence_callers == {"runner/engine_pkg/trading_engine.py"}
+
+
+def test_usable_cap_number_callers_are_pinned() -> None:
+    """``_usable_cap_number`` degrades every unusable broker/setting figure
+    to ``None`` — safe only for callers whose own fallback is the safe
+    direction. Pin the caller set so a new reader cannot inherit the
+    degrade silently (pre-mortem on #601). Best-effort static scan:
+    dynamic imports and generated code are not covered (code-review on
+    #601)."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    pattern = re.compile(r"_usable_cap_number\(")
+    callers = set()
+    for path in root.rglob("*.py"):
+        if "__pycache__" in path.parts or path.name == Path(__file__).name:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        rel = path.relative_to(root).as_posix()
+        if pattern.search(text):
+            callers.add(rel)
+    # The helper is private to pre_submit_caps; every call site must live
+    # in one of its three documented degrade paths.
+    assert callers == {"live_runner/pre_submit_caps.py"}
+    source = (root / "live_runner/pre_submit_caps.py").read_text(encoding="utf-8")
+    sections = re.split(r"\n(?=(?:async )?def )", source)
+    calling = {
+        re.match(r"(?:async )?def (\w+)", section).group(1)
+        for section in sections
+        if pattern.search(section) and "def _usable_cap_number" not in section.split("\n", 1)[0]
+    }
+    assert calling == {"safe_max_leverage", "_safe_used_margin", "_adapter_qty_step"}
+
+
+def test_caller_fraction_limit_accepts_inf_as_uncapped() -> None:
+    """``_caller_fraction_limit`` deliberately keeps ``+inf`` as the
+    documented "uncapped" value while ``_finite_number`` refuses it —
+    pin the asymmetry so a "unify the helpers" edit cannot silently turn
+    an uncapped limit into a refusal (pre-mortem on #601)."""
+    assert RiskEngine._caller_fraction_limit(math.inf, "max_notional") == math.inf
+    with pytest.raises(ValueError):
+        RiskEngine._finite_number(math.inf, "market_price")

@@ -26,9 +26,9 @@ from shared.database import (
     LiveControlAuditModel,
     LiveExecutionModel,
     LiveSignalModel,
-    get_session,
     list_live_deployment_open_position_lots,
 )
+from shared.db.core import get_session
 from shared.models import LiveExecution
 from tests.builders import make_live_signal
 from tests.conftest import seed_live_deployments

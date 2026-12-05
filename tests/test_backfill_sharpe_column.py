@@ -367,7 +367,7 @@ def test_the_sentinels_are_the_writer_s_own_table_of_defaults():
     purpose - the operator tool must not import the app's model layer to report on its database -
     so the drift is pinned here instead.
     """
-    from shared.database import _SCALAR_STAT_COLUMNS
+    from shared.backtest_store import _SCALAR_STAT_COLUMNS
 
     module = _load()
     assert dict(_SCALAR_STAT_COLUMNS) == module.SENTINELS, (

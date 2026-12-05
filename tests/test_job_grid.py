@@ -2059,12 +2059,8 @@ def _cell_sqlite_snapshot(run_id: str):
     """(BacktestRecord dump, TradeRecord dumps, EquityPoint dumps) for a cell."""
     from sqlmodel import select
 
-    from shared.database import (
-        BacktestRecord,
-        EquityPoint,
-        TradeRecord,
-        get_session,
-    )
+    from shared.db.core import get_session
+    from shared.db.models import BacktestRecord, EquityPoint, TradeRecord
 
     with get_session() as session:
         record = session.get(BacktestRecord, run_id)

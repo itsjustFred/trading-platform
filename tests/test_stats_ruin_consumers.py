@@ -266,7 +266,7 @@ def test_undefined_metric_row_is_unrankable_for_live_deployment() -> None:
 
 
 def test_viewer_summary_keeps_ruined_cagr_null() -> None:
-    from viewer.main import _backtest_summary_from_meta
+    from viewer.routers.backtests import _backtest_summary_from_meta
 
     summary = _backtest_summary_from_meta(
         {"id": "r", "total_return": -1.0, "cagr": None, "ruined": True}

@@ -6,7 +6,7 @@ import time
 
 def _poison_viewer_state() -> None:
     """Fill every cache ``_reset_viewer_runtime_state`` covers with a marker."""
-    import viewer.main as m
+    import viewer.http_helpers as helpers
     import viewer.state as state_module
     from viewer import core as legacy
 
@@ -32,8 +32,8 @@ def _poison_viewer_state() -> None:
         state_module._DATA_VIEWS_CACHE["key"] = "poison"
         state_module._DATA_VIEWS_CACHE["overview_categories"] = ["poison"]
         state_module._DATA_VIEWS_PREWARM_DONE = True
-    with m.DATA_TASKS_LOCK:
-        m.DATA_TASKS["poison"] = {"status": "poison"}
+    with helpers.DATA_TASKS_LOCK:
+        helpers.DATA_TASKS["poison"] = {"status": "poison"}
     with state_module._COALESCED_CLEANUP_STATE_LOCK:
         state_module._COALESCED_CLEANUP_PENDING.add("poison")
         state_module._COALESCED_CLEANUP_ORDER.append("poison")
@@ -50,7 +50,7 @@ def _assert_viewer_state_clean() -> None:
     clock the viewer caches use — so a reset must leave them at 0.0 (or at
     least not in the future).
     """
-    import viewer.main as m
+    import viewer.http_helpers as helpers
     import viewer.state as state_module
     from viewer import core as legacy
 
@@ -74,8 +74,8 @@ def _assert_viewer_state_clean() -> None:
     with state_module._DATA_VIEWS_CACHE_LOCK:
         assert state_module._DATA_VIEWS_CACHE["key"] is None
         assert state_module._DATA_VIEWS_PREWARM_DONE is False
-    with m.DATA_TASKS_LOCK:
-        assert m.DATA_TASKS == {}
+    with helpers.DATA_TASKS_LOCK:
+        assert helpers.DATA_TASKS == {}
     with state_module._COALESCED_CLEANUP_STATE_LOCK:
         assert state_module._COALESCED_CLEANUP_PENDING == set()
         assert state_module._COALESCED_CLEANUP_ORDER == []

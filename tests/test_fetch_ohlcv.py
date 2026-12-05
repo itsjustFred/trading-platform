@@ -73,6 +73,95 @@ def test_fetch_plan_rejects_bad_input():
         fetch_ohlcv._split_csv(" , ", what="symbols")
 
 
+def test_fetch_plan_pairs_emits_exact_pairs_no_cross_product():
+    """Explicit pairs must not degenerate into a symbols x timeframes
+    product: ``XAUUSD:1h`` + ``EURUSD:1d`` is two syncs, not four (#563)."""
+    plan = fetch_ohlcv.fetch_plan_pairs(
+        "dukascopy", [("XAUUSD", "1h"), ("EURUSD", "1d")]
+    )
+    assert {(s.symbol, s.token) for s in plan.syncs} == {
+        ("XAUUSD", "H1"),
+        ("EURUSD", "D1"),
+    }
+    assert plan.manifest_key == "dukascopy/manifest.json"
+
+
+def test_fetch_plan_pairs_dedupes_and_normalizes():
+    plan = fetch_ohlcv.fetch_plan_pairs(
+        "dukascopy",
+        [("xauusd", "1h"), ("XAUUSD", "1h"), (" XAUUSD ", " 1H ")],
+    )
+    assert len(plan.syncs) == 1
+    assert plan.syncs[0].symbol == "XAUUSD"
+    assert plan.syncs[0].token == "H1"
+
+
+def test_fetch_plan_pairs_rejects_bad_input():
+    with pytest.raises(ValueError, match="at least one"):
+        fetch_ohlcv.fetch_plan_pairs("dukascopy", [])
+    with pytest.raises(ValueError):
+        fetch_ohlcv.fetch_plan_pairs("dukascopy", [("../escape", "1h")])
+    with pytest.raises(ValueError):
+        fetch_ohlcv.fetch_plan_pairs("dukascopy", [("XAUUSD", "7h")])
+
+
+def test_parse_pairs_validates_symbol_timeframe_shape():
+    assert fetch_ohlcv._parse_pairs("XAUUSD:1h,eurusd:1d") == [
+        ("XAUUSD", "1h"),
+        ("eurusd", "1d"),
+    ]
+    for bad in ("XAUUSD", "XAUUSD:", ":1h", "XAUUSD:1h:extra"):
+        with pytest.raises(ValueError, match="Invalid OHLCV pair"):
+            fetch_ohlcv._parse_pairs(bad)
+
+
+def test_main_pairs_dry_run_prints_the_plan(capsys):
+    rc = fetch_ohlcv.main(
+        [
+            "--dest",
+            ".cache/ohlcv",
+            "--pairs",
+            "XAUUSD:1h EURUSD:1d",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert {(s["symbol"], s["token"]) for s in plan["syncs"]} == {
+        ("XAUUSD", "H1"),
+        ("EURUSD", "D1"),
+    }
+
+
+def test_main_rejects_mixed_or_missing_selection(capsys):
+    rc = fetch_ohlcv.main(
+        [
+            "--dest",
+            ".cache/ohlcv",
+            "--pairs",
+            "XAUUSD:1h",
+            "--symbols",
+            "EURUSD",
+            "--dry-run",
+        ]
+    )
+    assert rc == 2
+    assert "cannot be combined" in capsys.readouterr().err
+    rc = fetch_ohlcv.main(["--dest", ".cache/ohlcv", "--dry-run"])
+    assert rc == 2
+    assert "--pairs" in capsys.readouterr().err
+    # --symbols and --timeframes are a pair: either one alone is rejected.
+    for extra in (
+        ["--symbols", "XAUUSD"],
+        ["--timeframes", "1h"],
+    ):
+        rc = fetch_ohlcv.main(
+            ["--dest", ".cache/ohlcv", "--dry-run", *extra]
+        )
+        assert rc == 2
+        assert "both --symbols and --timeframes" in capsys.readouterr().err
+
+
 def test_expected_files_selects_base_and_segments_only(tmp_path):
     sync = fetch_ohlcv.SymbolSync(
         symbol="EURUSD", token="TICK", includes=("x", "y")

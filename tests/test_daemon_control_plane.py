@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import pytest
 
 import live_runner.daemon as daemon
+import live_runner.daemon_supervisor as supervisor
 from live_runner.alpaca_adapter import AlpacaLiveAdapter
 from live_runner.base_adapter import ControlOutcome, LiveQuote, order_not_submitted
 from live_runner.runtime import current_runtime
@@ -25,6 +26,7 @@ from shared.database import (
     update_live_deployment_status,
     update_service_status,
 )
+from shared.db import core as _db_core
 from shared.models import (
     LiveAccountConfig,
     LiveDeploymentConfig,
@@ -112,8 +114,8 @@ class _ControlAdapter:
 
 
 def _seed(database, *, status: str = "STOPPED", is_demo: bool = True) -> None:
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(
             database.LiveAccountModel(
                 id=ACCOUNT_ID,
@@ -203,7 +205,7 @@ def _drain(
     drain_timeout: float = 5.0,
 ) -> asyncio.Task[bool]:
     return asyncio.get_running_loop().create_task(
-        daemon._shutdown_cleanup(
+        supervisor.shutdown_cleanup(
             loop_tasks=loop_tasks,
             active_listener_tasks={},
             active_adapters={},
@@ -653,7 +655,7 @@ def test_daemon_cleanup_clears_a_stamp_when_it_observes_a_pause(
     database, _, _ = isolated_db_sandbox
     _seed(database, status="PAUSED")
     assert clear_live_deployment_stopped_enforced(DEPLOYMENT_ID) is True
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         record = session.get(database.LiveDeploymentModel, DEPLOYMENT_ID)
         record.stopped_enforced_at = datetime.now(timezone.utc).replace(tzinfo=None)
         session.add(record)
@@ -670,7 +672,7 @@ def test_shared_account_is_not_flattened_for_one_stopped_deployment(
 ) -> None:
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveDeploymentModel(
                 id="22222222-2222-2222-2222-222222222222",

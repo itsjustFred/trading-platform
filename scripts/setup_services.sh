@@ -44,17 +44,17 @@ WantedBy=multi-user.target
 EOF
 
 # Worst-case graceful shutdown: 30 s drain + 20 s per bounded cleanup phase
-# (7 phases) + the daemon's own tail inside run_daemon (the bounded worker
+# (6 phases) + the daemon's own tail inside run_daemon (the bounded worker
 # join, WORKER_JOIN_TIMEOUT_SECONDS 30 s, and the bounded alert-sink flush,
 # SHUTDOWN_FLUSH_SECONDS 2 s) = live_runner.shutdown.WORST_CASE_SHUTDOWN_SECONDS,
-# 202 s, plus the bounded exit path that runs after the daemon has reported
+# 182 s, plus the bounded exit path that runs after the daemon has reported
 # its verdict (live_runner.shutdown.EXIT_PATH_TIMEOUT_SECONDS, 2 s, then the
 # bounded Sentry flush in live_runner.shutdown.SENTRY_FLUSH_TIMEOUT_SECONDS,
-# 2 s): 206 s in all.
+# 2 s): 186 s in all.
 # systemd's default TimeoutStopSec is 90 s, which SIGKILLs the daemon before it
 # can finish the drain and report its exit code - the operator's only signal
 # that a broker outcome was left unknown (docs/live-deploy-runbook.md,
-# "Stopping the daemon"). 240 s covers the whole 206 s window;
+# "Stopping the daemon"). 240 s covers the whole 186 s window;
 # tests/test_shutdown_budget_contract.py pins that against the constants.
 
 cat <<EOF > /etc/systemd/system/trading-daemon.service
@@ -72,6 +72,13 @@ EnvironmentFile=-${PROJECT_ROOT}/.accounts.env
 ExecStart=${PROJECT_ROOT}/.venv/bin/python -m live_runner.daemon
 Restart=always
 RestartSec=5
+# A refused start (live_runner.daemon_cli.EXIT_START_REFUSED, exit 5) means the
+# DATABASE_URL itself is unusable or the event loop cannot expose a verifiable
+# default executor: every retry fails identically, so restarting would loop
+# every RestartSec and turn one misconfiguration into an alert storm. Other
+# exits keep restarting - a second-instance refusal self-heals the moment the
+# lock holder dies.
+RestartPreventExitStatus=5
 TimeoutStopSec=240
 
 [Install]

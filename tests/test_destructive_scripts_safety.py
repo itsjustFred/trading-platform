@@ -17,19 +17,22 @@ import pandas as pd
 import pytest
 from sqlmodel import select
 
+import shared.backtest_store as _backtest_store
 import shared.database as database
+from shared.db import core as _db_core
+from shared.db import models as _db_models
 from shared.models import BacktestMeta, BacktestResult, Trade, TradeExit
 
 
 @pytest.fixture
 def isolated_db(monkeypatch, tmp_path: Path):
-    engine = database.create_engine(
+    engine = _db_core.create_engine(
         f"sqlite:///{(tmp_path / 'test.db').as_posix()}",
         connect_args={"check_same_thread": False},
     )
-    monkeypatch.setattr(database, "ENGINE", engine)
-    monkeypatch.setattr(database, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(database, "_DB_INITIALIZED", False)
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
+    monkeypatch.setattr(_db_core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(_db_core, "_DB_INITIALIZED", False)
     yield database
     engine.dispose()
 
@@ -74,8 +77,8 @@ def _result(backtest_id: str) -> BacktestResult:
 
 
 def _seed_corpus(database, tmp_path: Path) -> Path:
-    database.init_db()
-    database.save_result_to_sqlite(_result("bt-seed"))
+    _db_core.init_db()
+    _backtest_store.save_result_to_sqlite(_result("bt-seed"))
     backtests_dir = tmp_path / "backtests"
     backtests_dir.mkdir(parents=True, exist_ok=True)
     (backtests_dir / "bt-seed.trades.json").write_text(
@@ -92,8 +95,8 @@ def test_existing_db_path_prefers_absolute_engine_url(monkeypatch, tmp_path):
 
     db_file = tmp_path / "engine.db"
     db_file.touch()
-    engine = database.create_engine(f"sqlite:///{db_file.as_posix()}")
-    monkeypatch.setattr(database, "ENGINE", engine)
+    engine = _db_core.create_engine(f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
 
     assert script._existing_db_path() == db_file
     engine.dispose()
@@ -183,7 +186,7 @@ def test_existing_db_path_refuses_non_sqlite_engine_url(monkeypatch):
         url="postgresql://user:pass@localhost/trading",
         dialect=SimpleNamespace(name="postgresql"),
     )
-    monkeypatch.setattr(database, "ENGINE", engine)
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
 
     with pytest.raises(SystemExit, match="not SQLite"):
         script._existing_db_path()
@@ -193,8 +196,8 @@ def test_existing_db_path_refuses_non_sqlite_engine_url(monkeypatch):
 def test_existing_db_path_refuses_sqlite_url_without_file(monkeypatch, url):
     from scripts import regenerate_backtests as script
 
-    engine = database.create_engine(url)
-    monkeypatch.setattr(database, "ENGINE", engine)
+    engine = _db_core.create_engine(url)
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
 
     with pytest.raises(SystemExit, match="no database file"):
         script._existing_db_path()
@@ -204,8 +207,8 @@ def test_existing_db_path_refuses_sqlite_url_without_file(monkeypatch, url):
 def test_existing_db_path_refuses_relative_sqlite_url(monkeypatch):
     from scripts import regenerate_backtests as script
 
-    engine = database.create_engine("sqlite:///relative.db")
-    monkeypatch.setattr(database, "ENGINE", engine)
+    engine = _db_core.create_engine("sqlite:///relative.db")
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
 
     with pytest.raises(SystemExit, match="not absolute"):
         script._existing_db_path()
@@ -216,8 +219,8 @@ def test_existing_db_path_refuses_missing_sqlite_file(monkeypatch, tmp_path):
     from scripts import regenerate_backtests as script
 
     missing = tmp_path / "missing.db"
-    engine = database.create_engine(f"sqlite:///{missing.as_posix()}")
-    monkeypatch.setattr(database, "ENGINE", engine)
+    engine = _db_core.create_engine(f"sqlite:///{missing.as_posix()}")
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
 
     with pytest.raises(SystemExit, match="does not exist"):
         script._existing_db_path()
@@ -233,7 +236,7 @@ def test_regenerate_refuses_non_sqlite_engine_before_backup_or_purge(
         url="postgresql://user:pass@localhost/trading",
         dialect=SimpleNamespace(name="postgresql"),
     )
-    monkeypatch.setattr(database, "ENGINE", engine)
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
     monkeypatch.setattr(script, "DATA_DIR", tmp_path)
     monkeypatch.setattr(script, "BACKTESTS_DIR", tmp_path / "backtests")
     monkeypatch.setattr(
@@ -354,6 +357,220 @@ def test_regenerate_sizing_fallback_ignores_pynecore_fixed_risk(
         )
 
     assert captured["request"].risk_per_trade_pct == 0.01
+
+
+@pytest.mark.parametrize(
+    ("parameters", "expected_keys"),
+    [
+        ({"fees": "paid"}, ["fees"]),
+        ({"fee_rate": 0.001}, ["fee_rate"]),
+        ({"fee_flat_per_trade": 1.0}, ["fee_flat_per_trade"]),
+        ({"slippage": "spread"}, ["slippage"]),
+        ({"slippage_bps": 3.0}, ["slippage_bps"]),
+        ({"slippage_defaults": {"equity": 5.0}}, ["slippage_defaults"]),
+        # Gross-equivalent declarations agree with the override and pass.
+        ({"fees": "zero", "slippage": "none"}, []),
+        ({"slippage": "none"}, []),
+        # Null/empty spellings resolve as absent in the engines' own
+        # resolvers, so they are not conflicts either.
+        ({"fee_model": None}, []),
+        ({"slippage_defaults": {}}, []),
+        ({"slippage_model": None}, []),
+        # Case/whitespace-insensitive gross spellings still agree.
+        ({"fees": "Zero"}, []),
+        ({"fees": " zero "}, []),
+        # ``slippage='none'`` plus a tuning key is a cost declaration in
+        # ``slippage_declared`` and must be refused, not silently dropped.
+        ({"slippage": "none", "slippage_bps": 1.0}, ["slippage", "slippage_bps"]),
+    ],
+)
+def test_regenerate_refuses_strategy_declared_cost_model(
+    monkeypatch, tmp_path, parameters, expected_keys
+):
+    """A strategy whose STRATEGY_META.parameters declares its own cost model
+    must be refused loudly — the gross-parity override (fees='zero',
+    slippage='none') would otherwise silently discard the declaration."""
+    from scripts import regenerate_backtests as script
+
+    strategy_path = _write_sizing_strategy(tmp_path, parameters)
+    captured = {}
+
+    def fake_build_backtest_config(request, *, engine=None):
+        captured["request"] = request
+        raise script.BacktestRunError("captured request")
+
+    monkeypatch.setattr(script, "get_engine", lambda _name: object())
+    monkeypatch.setattr(script, "build_backtest_config", fake_build_backtest_config)
+
+    entry = {
+        "engine": "native",
+        "strategy": "sized_demo",
+        "symbol": "EURUSD",
+        "timeframe": "1h",
+        "start": "2024-01-01",
+        "end": "2024-01-31",
+    }
+    if expected_keys:
+        with pytest.raises(script.BacktestRunError) as excinfo:
+            script._run_strategy(
+                entry,
+                strategy_path,
+                data_dir=tmp_path,
+                backtests_dir=tmp_path / "backtests",
+            )
+        message = str(excinfo.value)
+        assert "sized_demo" in message
+        for key in expected_keys:
+            assert key in message
+        assert "captured request" not in message
+    else:
+        with pytest.raises(script.BacktestRunError, match="captured request"):
+            script._run_strategy(
+                entry,
+                strategy_path,
+                data_dir=tmp_path,
+                backtests_dir=tmp_path / "backtests",
+            )
+        assert captured["request"].parameters["fees"] == "zero"
+        assert captured["request"].parameters["slippage"] == "none"
+
+
+def test_declared_slippage_without_listed_key_still_refused(monkeypatch):
+    """``slippage_declared`` can recognise a declaration that none of the
+    mirrored ``_SLIPPAGE_COST_KEYS`` name (a tuning key added to the resolver
+    later); the refusal must still fire or the gross-parity override would
+    silently discard it."""
+    from scripts import regenerate_backtests as script
+
+    monkeypatch.setattr(
+        script,
+        "slippage_declared",
+        lambda params: "slippage_spread_mult" in params,
+    )
+
+    assert script._declared_cost_keys({"slippage_spread_mult": 2.0}) == [
+        "slippage (declared)"
+    ]
+
+
+def test_declared_fee_without_listed_key_still_refused(monkeypatch):
+    """Fee-side mirror of the slippage placeholder: ``fee_declared`` lives
+    next to ``resolve_fee_model`` and can recognise a declaration the
+    script's mirrored key list does not name yet."""
+    from scripts import regenerate_backtests as script
+
+    monkeypatch.setattr(
+        script, "fee_declared", lambda params: "fee_per_lot" in params
+    )
+
+    assert script._declared_cost_keys({"fee_per_lot": 1.0}) == ["fee (declared)"]
+
+
+def test_plan_regeneration_flags_unresolvable_strategy_parameters(
+    monkeypatch, tmp_path
+):
+    """A strategy whose parameters cannot be resolved cannot be proven
+    cost-clean: the plan flags it so the run refuses before the purge
+    instead of discovering the failure after the corpus is gone."""
+    from scripts import regenerate_backtests as script
+
+    strategy_dir = tmp_path / "strategies" / "broken_strategy"
+    strategy_dir.mkdir(parents=True)
+    strategy_path = strategy_dir / "broken_strategy.py"
+    strategy_path.write_text("STRATEGY_META = {\n", encoding="utf-8")
+
+    monkeypatch.setattr(script, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(script, "detect_strategy_type", lambda _p, _root: object())
+    monkeypatch.setattr(script, "load_strategy_meta", lambda _p, _root: {"tags": {}})
+    monkeypatch.setattr(
+        script, "_build_symbol_index", lambda _d: {"EURUSD": {"1h": [tmp_path / "x.parquet"]}}
+    )
+    monkeypatch.setattr(
+        script, "_read_parquet_date_range", lambda _p: ("2024-01-01", "2024-02-01")
+    )
+    monkeypatch.setattr(script, "_count_sqlite_backtests", lambda: 0)
+
+    plan = script.plan_regeneration(strategies=[str(strategy_path)])
+
+    assert [entry["strategy"] for entry in plan.entries] == ["broken_strategy"]
+    assert len(plan.cost_conflicts) == 1
+    assert "broken_strategy" in plan.cost_conflicts[0]
+    assert "could not resolve" in plan.cost_conflicts[0]
+
+
+def test_regenerate_refuses_cost_declaring_strategy_before_purge(
+    isolated_db, monkeypatch, tmp_path
+):
+    """The cost-model refusal runs at plan time: a corpus containing a
+    cost-declaring strategy is refused before the snapshot/purge, so that
+    strategy keeps its existing results instead of losing them to a run
+    that exits non-zero after the purge already ran."""
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = _seed_corpus(isolated_db, tmp_path)
+
+    def write_strategy(name: str, parameters: dict) -> Path:
+        strategy_dir = tmp_path / "strategies" / name
+        strategy_dir.mkdir(parents=True)
+        strategy_path = strategy_dir / f"{name}.py"
+        strategy_path.write_text(
+            "STRATEGY_META = {"
+            f"'name': '{name}', 'parameters': {parameters!r}"
+            "}\n",
+            encoding="utf-8",
+        )
+        return strategy_path
+
+    ok_path = write_strategy("ok_strategy", {})
+    cost_path = write_strategy("cost_strategy", {"slippage": "spread"})
+
+    monkeypatch.setattr(script, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(script, "BACKTESTS_DIR", backtests_dir)
+    monkeypatch.setattr(script, "detect_strategy_type", lambda _p, _root: object())
+    monkeypatch.setattr(script, "load_strategy_meta", lambda _p, _root: {"tags": {}})
+    monkeypatch.setattr(
+        script, "_build_symbol_index", lambda _d: {"EURUSD": {"1h": [tmp_path / "x.parquet"]}}
+    )
+    monkeypatch.setattr(
+        script, "_read_parquet_date_range", lambda _p: ("2024-01-01", "2024-02-01")
+    )
+
+    ran: list[str] = []
+    monkeypatch.setattr(
+        script,
+        "_run_strategy",
+        lambda entry, _path, **_kwargs: ran.append(entry["strategy"]),
+    )
+    monkeypatch.setattr(
+        script,
+        "_snapshot_corpus",
+        lambda *_args: pytest.fail("snapshot must not run when a strategy is refused"),
+    )
+    monkeypatch.setattr(
+        script,
+        "_purge_sqlite_backtests",
+        lambda: pytest.fail("SQLite purge must not run when a strategy is refused"),
+    )
+    monkeypatch.setattr(
+        script,
+        "_purge_json_backtests",
+        lambda *_args: pytest.fail("JSON purge must not run when a strategy is refused"),
+    )
+
+    backup_dir = tmp_path / "backup"
+    with pytest.raises(SystemExit, match="cost_strategy"):
+        script.regenerate(
+            dry_run=False,
+            assume_yes=True,
+            strategies=[str(ok_path), str(cost_path)],
+            backup_dir=backup_dir,
+        )
+
+    assert ran == []
+    assert not backup_dir.exists()
+    with _db_core.get_session() as session:
+        assert len(session.exec(select(_db_models.BacktestRecord)).all()) == 1
+    assert (backtests_dir / "bt-seed.trades.json").exists()
 
 
 def test_restore_backups_resolves_db_from_requested_data_dir(
@@ -479,6 +696,211 @@ def test_restore_backups_refuses_bogus_canonical_db_snapshot(
     assert not (other_dir / "backtests" / "bt-seed.trades.json").exists()
 
 
+@pytest.mark.parametrize("snapshot_name", ["trading_platform", "archive.sqlite"])
+def test_restore_backups_finds_snapshot_named_after_engine_file(
+    isolated_db, tmp_path, snapshot_name
+):
+    """Pre-#570 snapshots are named ``db_path.name`` — the DATABASE_URL file,
+    which need not end in ``.db``. The lookup must not depend on the suffix."""
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = _seed_corpus(isolated_db, tmp_path)
+    other_dir = tmp_path / "other"
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+
+    script._dump_sqlite_backup(script._existing_db_path(), backup_dir)
+    (backup_dir / "backtests.db").rename(backup_dir / snapshot_name)
+    script._backup_json_files(backtests_dir, backup_dir)
+
+    sqlite_restored, json_restored = script.restore_backups(
+        backup_dir, data_dir=other_dir
+    )
+
+    assert (sqlite_restored, json_restored) == (1, 1)
+    with sqlite3.connect(other_dir / "backtests.db") as connection:
+        assert connection.execute("SELECT id FROM backtests").fetchall() == [
+            ("bt-seed",)
+        ]
+    assert (other_dir / "backtests" / "bt-seed.trades.json").exists()
+
+
+def test_restore_backups_migrates_legacy_target_schema(
+    isolated_db, tmp_path
+):
+    """An older unmigrated target DB must get the app's schema migrations
+    before rows are copied, so the restore lands both halves instead of
+    failing the INSERT on columns only a migration creates."""
+    from sqlalchemy import create_engine, text
+    from sqlmodel import SQLModel
+
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = _seed_corpus(isolated_db, tmp_path)
+    legacy_dir = tmp_path / "legacy"
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+
+    script._dump_sqlite_backup(script._existing_db_path(), backup_dir)
+    script._backup_json_files(backtests_dir, backup_dir)
+
+    legacy_dir.mkdir()
+    legacy_db = legacy_dir / "backtests.db"
+    engine = create_engine(f"sqlite:///{legacy_db.as_posix()}")
+    try:
+        SQLModel.metadata.create_all(engine)
+        # Regress ``backtests`` to a pre-migration shape: the migration-owned
+        # columns are absent until ``_migrate_schema`` runs.
+        with engine.begin() as connection:
+            for column in (
+                "tags",
+                "equity_curve",
+                "sharpe_ratio",
+                "psr",
+                "cagr",
+                "p_value",
+            ):
+                connection.execute(
+                    text(f'ALTER TABLE "backtests" DROP COLUMN "{column}"')
+                )
+    finally:
+        engine.dispose()
+
+    sqlite_restored, json_restored = script.restore_backups(
+        backup_dir, data_dir=legacy_dir
+    )
+
+    assert (sqlite_restored, json_restored) == (1, 1)
+    with sqlite3.connect(legacy_db) as connection:
+        assert connection.execute("SELECT id FROM backtests").fetchall() == [
+            ("bt-seed",)
+        ]
+        columns = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(backtests)").fetchall()
+        }
+    assert {"tags", "equity_curve", "sharpe_ratio", "p_value"} <= columns
+    assert (legacy_dir / "backtests" / "bt-seed.trades.json").exists()
+
+
+def test_ensure_sqlite_schema_creates_missing_parent_dir(tmp_path):
+    """A restore target deep inside a not-yet-existing data dir must get its
+    parent directories created, not fail on ``unable to open database file``."""
+    from scripts import regenerate_backtests as script
+
+    target = tmp_path / "nested" / "deeper" / "backtests.db"
+    script._ensure_sqlite_schema(target)
+
+    assert target.exists()
+    with sqlite3.connect(target) as connection:
+        assert connection.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'backtests'"
+        ).fetchone() == ("backtests",)
+
+
+def test_ensure_sqlite_schema_sets_busy_timeout(monkeypatch, tmp_path):
+    """The restore engine must carry a lock timeout so a contended database
+    fails instead of hanging the restore forever."""
+    import sqlalchemy
+
+    from scripts import regenerate_backtests as script
+
+    captured = {}
+    real_create_engine = sqlalchemy.create_engine
+
+    def spy(*args, **kwargs):
+        captured.update(kwargs)
+        return real_create_engine(*args, **kwargs)
+
+    monkeypatch.setattr(sqlalchemy, "create_engine", spy)
+    script._ensure_sqlite_schema(tmp_path / "backtests.db")
+
+    assert captured["connect_args"]["timeout"] == 30.0
+
+
+def test_restore_backups_prefers_canonical_snapshot_name(
+    isolated_db, tmp_path
+):
+    """With ``backtests.db`` and a legacy-named snapshot both present, the
+    canonical name wins — the legacy file here has an emptied ``backtests``
+    table, so picking it would restore an empty corpus. The legacy name
+    sorts before ``backtests.db`` so a first-match fallback cannot pass."""
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = _seed_corpus(isolated_db, tmp_path)
+    other_dir = tmp_path / "other"
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+
+    script._dump_sqlite_backup(script._existing_db_path(), backup_dir)
+    (backup_dir / "archive.sqlite").write_bytes(
+        (backup_dir / "backtests.db").read_bytes()
+    )
+    with sqlite3.connect(backup_dir / "archive.sqlite") as connection:
+        for table in ("backtests", "trades", "equity_points", "drawings", "indicators"):
+            connection.execute(f'DELETE FROM "{table}"')
+    script._backup_json_files(backtests_dir, backup_dir)
+
+    sqlite_restored, json_restored = script.restore_backups(
+        backup_dir, data_dir=other_dir
+    )
+
+    assert (sqlite_restored, json_restored) == (1, 1)
+    with sqlite3.connect(other_dir / "backtests.db") as connection:
+        assert connection.execute("SELECT id FROM backtests").fetchall() == [
+            ("bt-seed",)
+        ]
+
+
+def test_restore_backups_replaces_existing_target_rows(
+    isolated_db, tmp_path
+):
+    """Restore must clear the target's backtest tables first: a stale row in
+    ``backtests.db`` is replaced by the snapshot, not left alongside it."""
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = _seed_corpus(isolated_db, tmp_path)
+    other_dir = tmp_path / "other"
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+
+    script._dump_sqlite_backup(script._existing_db_path(), backup_dir)
+    script._backup_json_files(backtests_dir, backup_dir)
+
+    other_dir.mkdir()
+    target_db = other_dir / "backtests.db"
+    script._ensure_sqlite_schema(target_db)
+    snapshot = backup_dir / "backtests.db"
+    with sqlite3.connect(target_db) as connection:
+        connection.execute(f"ATTACH DATABASE '{snapshot}' AS src")
+        columns = [
+            row[1]
+            for row in connection.execute("PRAGMA src.table_info(backtests)")
+        ]
+        quoted = ", ".join(f'"{column}"' for column in columns)
+        select_exprs = ", ".join(
+            "'stale-row'" if column == "id" else f'"{column}"' for column in columns
+        )
+        connection.execute(
+            f'INSERT INTO "backtests" ({quoted}) '
+            f'SELECT {select_exprs} FROM "src"."backtests"'
+        )
+        assert connection.execute("SELECT id FROM backtests").fetchall() == [
+            ("stale-row",)
+        ]
+
+    sqlite_restored, json_restored = script.restore_backups(
+        backup_dir, data_dir=other_dir
+    )
+
+    assert (sqlite_restored, json_restored) == (1, 1)
+    with sqlite3.connect(target_db) as connection:
+        assert connection.execute("SELECT id FROM backtests").fetchall() == [
+            ("bt-seed",)
+        ]
+
+
 def test_restore_backups_leaves_corpus_untouched_on_schema_mismatch(
     isolated_db, monkeypatch, tmp_path
 ):
@@ -560,8 +982,8 @@ def test_regenerate_dry_run_reports_plan_without_destroying(isolated_db, monkeyp
 
     plan = script.plan_regeneration()
 
-    with database.get_session() as session:
-        assert session.exec(select(database.BacktestRecord)).all()
+    with _db_core.get_session() as session:
+        assert session.exec(select(_db_models.BacktestRecord)).all()
     assert (backtests_dir / "bt-seed.trades.json").exists()
     assert hasattr(plan, "entries")
 
@@ -627,8 +1049,8 @@ def test_regenerate_confirmed_run_restores_corpus_when_all_runs_fail(
 
     assert outcome.successes == 0
     assert outcome.failures >= 1
-    with database.get_session() as session:
-        assert len(session.exec(select(database.BacktestRecord)).all()) == 1
+    with _db_core.get_session() as session:
+        assert len(session.exec(select(_db_models.BacktestRecord)).all()) == 1
     assert outcome.restored is True
     assert (backtests_dir / "bt-seed.trades.json").exists()
 
@@ -686,8 +1108,8 @@ def test_regenerate_refuses_backup_dir_inside_backtests_dir(isolated_db, monkeyp
         )
 
     # Nothing was purged: the validation runs before the destructive steps.
-    with database.get_session() as session:
-        assert len(session.exec(select(database.BacktestRecord)).all()) == 1
+    with _db_core.get_session() as session:
+        assert len(session.exec(select(_db_models.BacktestRecord)).all()) == 1
     assert (backtests_dir / "bt-seed.trades.json").exists()
 
 
@@ -703,8 +1125,8 @@ def test_regenerate_refuses_without_confirmation(isolated_db, monkeypatch, tmp_p
             dry_run=False, assume_yes=False, strategies=["s.py"], _input=lambda _p: "n"
         )
 
-    with database.get_session() as session:
-        assert len(session.exec(select(database.BacktestRecord)).all()) == 1
+    with _db_core.get_session() as session:
+        assert len(session.exec(select(_db_models.BacktestRecord)).all()) == 1
     assert (backtests_dir / "bt-seed.trades.json").exists()
 
 

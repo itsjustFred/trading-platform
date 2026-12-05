@@ -46,8 +46,8 @@ from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
 from runner.stats import EXECUTION_CONTEXT_CELL_KEPT_KEYS, merge_canonical_stats
 from shared import ohlcv_store
+from shared.backtest_store import save_result_to_sqlite
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
-from shared.database import save_result_to_sqlite
 from shared.logging import ensure_log_dir, get_logger
 from shared.models import BacktestResult, StrategyType
 from shared.strategy_registry import detect_strategy_type

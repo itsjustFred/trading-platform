@@ -404,12 +404,8 @@ def _ensure_ctrader_smoke_deployment(*, account_id: str, symbol: str) -> str:
     """
     from sqlmodel import select
 
-    from shared.database import (
-        LiveDeploymentModel,
-        get_session,
-        init_db,
-        register_live_account_if_absent,
-    )
+    from shared.database import LiveDeploymentModel, register_live_account_if_absent
+    from shared.db.core import get_session, init_db
 
     # The worker mode reaches this before anything else touches the database, so on a fresh data
     # dir the tables do not exist yet and the select below would raise "no such table".

@@ -31,13 +31,9 @@ _guard.ensure_own_checkout("recalculate_backtest_stats")
 import shared  # noqa: F401
 from runner.stats import compute_stats_for_result
 from shared.atomic_io import write_text_atomically
+from shared.backtest_store import list_backtest_ids, load_backtest_result, save_result_to_sqlite
 from shared.constants import DATA_DIR
-from shared.database import (
-    init_db,
-    list_backtest_ids,
-    load_backtest_result,
-    save_result_to_sqlite,
-)
+from shared.db.core import init_db
 
 
 def _iter_json_backtests(backtests_dir: Path) -> list[Path]:

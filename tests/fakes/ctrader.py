@@ -487,6 +487,10 @@ class FakeCTraderBroker:
             proto.orderStatus = _ORDER_STATUS_FILLED
             filled = True
         position_id, is_closing = self._resolve_position_id(record)
+        # The broker stamps the position a fill lands on onto the order:
+        # ``OrderListByPositionId`` finds the opener through exactly this
+        # field, so an entry that never carries it is invisible there.
+        proto.positionId = position_id
         deal = self._record_deal(
             record, chunk, price, position_id=position_id, closing=is_closing
         )

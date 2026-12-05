@@ -221,7 +221,7 @@ def set_data_dir(path: str | Path) -> None:
     """Override DATA_DIR for the current process (test isolation hook).
 
     Keeps the derived module-level constants (DATA_DIR, OPTIMIZATIONS_DIR)
-    and the already-imported ``shared.database`` bindings in sync.
+    and the already-imported ``shared.db.core`` bindings in sync.
     """
     global DATA_DIR, OPTIMIZATIONS_DIR
     resolved = Path(path).expanduser().resolve()
@@ -239,26 +239,26 @@ def reset_data_dir() -> None:
 
 
 def _sync_database_paths() -> None:
-    """Mirror DATA_DIR/DB_PATH into an already-imported shared.database.
+    """Mirror DATA_DIR/DB_PATH into an already-imported ``shared.db.core``.
 
-    Only synchronizes when ``shared.database`` is already in ``sys.modules``
+    Only synchronizes when ``shared.db.core`` is already in ``sys.modules``
     (importing it here would be a second, circular initialization path). The
     lazily created engine is disposed and reset so the next ``get_engine()``
     binds to the new DB_PATH — a cached engine must never keep pointing at the
-    previous data directory while ``database.DB_PATH`` already claims the new
+    previous data directory while ``core.DB_PATH`` already claims the new
     one. The schema-initialization flag is reset too, so the tables are
     (re-)created in the new location on the next ``init_db()``. An explicit
-    ``database.ENGINE`` override is left untouched.
+    ``core.ENGINE`` override is left untouched.
     """
-    database = sys.modules.get("shared.database")
-    if database is None:
+    core = sys.modules.get("shared.db.core")
+    if core is None:
         return
-    database.DATA_DIR = DATA_DIR
-    database.DB_PATH = DATA_DIR / "backtests.db"
+    core.DATA_DIR = DATA_DIR
+    core.DB_PATH = DATA_DIR / "backtests.db"
     with contextlib.suppress(Exception):
-        database.reset_engine()
+        core.reset_engine()
     with contextlib.suppress(Exception):
-        database.reset_initialized()
+        core.reset_initialized()
 
 
 DATA_DIR = _resolve_data_dir(_data_dir_env)

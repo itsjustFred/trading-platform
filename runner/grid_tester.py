@@ -18,8 +18,8 @@ from runner.engines.base import resolve_strategy_parameters
 from runner.job import ManifestMismatchError
 from runner.job_grid import cell_job_spec, cell_stats, run_cell_job
 from runner.run_request import EngineRunRequest, build_backtest_config
+from shared.backtest_store import get_grid_results
 from shared.constants import DATA_DIR
-from shared.database import get_grid_results
 from shared.logging import get_logger
 from shared.strategy_registry import find_strategy_entry
 
@@ -317,7 +317,7 @@ def _persist_grid_result(payload: dict[str, Any]) -> None:
     output_path = GRID_RESULTS_DIR / f"{payload['id']}.json"
     output_path.write_text(json.dumps(payload, indent=2))
 
-    from shared.database import save_grid_result as _save_grid_result
+    from shared.backtest_store import save_grid_result as _save_grid_result
 
     _save_grid_result(
         grid_id=payload["id"],
@@ -341,7 +341,7 @@ def run_strategy_grid(
     progress_callback: Callable[[float, str], None] | None = None,
 ) -> dict[str, Any]:
     """Run a strategy across all symbol/timeframe combinations.
-    
+
     Returns a grid matrix showing which combinations work best.
     """
     entry = find_strategy_entry(strategy_slug)

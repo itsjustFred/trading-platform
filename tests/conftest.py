@@ -4,6 +4,7 @@ import atexit
 import contextlib
 import importlib
 import ipaddress
+import json
 import logging
 import os
 import secrets
@@ -348,8 +349,42 @@ else:
 if _child_markers_are_genuine(os.environ):
     _handed_data_dirs = os.environ.get(REAL_DATA_DIRS_ENV_VAR)
     if _handed_data_dirs:
-        _REAL_DATA_DIRS = frozenset(
-            Path(entry) for entry in _handed_data_dirs.split(os.pathsep) if entry
+        # Union, not replace: the variable is environment a test can edit after
+        # sandboxed_env() returned, so a narrowed handoff must not be able to
+        # drop roots this process resolved for itself (#563). The encoding is
+        # JSON, not os.pathsep: a root may itself contain the separator.
+        # The value must decode to a non-empty list of path strings:
+        # json.loads also accepts a bare string or an object, and iterating
+        # one would turn the real roots into garbage and leave the real store
+        # unguarded silently; an empty list claims the parent resolved no
+        # roots at all, which sandboxed_env() can never write.
+        # This runs inside the child's sitecustomize, where Python's site module
+        # only prints an exception and starts the child anyway - unguarded. So a
+        # malformed handoff exits the child outright instead of raising - and
+        # the report is best-effort, because a closed stderr must not be the
+        # thing that re-opens the guard.
+        try:
+            _handed_roots = json.loads(_handed_data_dirs)
+        except Exception as _exc:
+            _handed_roots = _exc
+        if (
+            not isinstance(_handed_roots, list)
+            or not _handed_roots
+            or not all(isinstance(entry, str) and entry for entry in _handed_roots)
+        ):
+            try:
+                sys.stderr.write(
+                    f"{REAL_DATA_DIRS_ENV_VAR} must be the JSON list of path "
+                    f"strings sandboxed_env() writes, got "
+                    f"{type(_handed_roots).__name__}; refusing to run this "
+                    "child with its data-dir guard unknown\n"
+                )
+                sys.stderr.flush()
+            except Exception:
+                pass
+            os._exit(70)
+        _REAL_DATA_DIRS = _REAL_DATA_DIRS | frozenset(
+            Path(entry) for entry in _handed_roots
         )
 TEST_DATA_DIR = _SESSION_ROOT / "data"
 TEST_LOG_DIR = _SESSION_ROOT / "logs"
@@ -731,7 +766,9 @@ def sandboxed_env(
     env[CHILD_NONCE_ENV_VAR] = _CHILD_NONCE
     # The real DATA_DIRs as *this* process resolved them - in a child, the set it
     # adopted from its own parent, so the roots propagate unchanged down the tree.
-    env[REAL_DATA_DIRS_ENV_VAR] = os.pathsep.join(str(root) for root in _REAL_DATA_DIRS)
+    # JSON, not os.pathsep: a root path may itself contain the separator (#563).
+    # Sorted, so the encoding is deterministic; consumers still treat it as a set.
+    env[REAL_DATA_DIRS_ENV_VAR] = json.dumps(sorted(str(root) for root in _REAL_DATA_DIRS))
     if shares_sandbox:
         # The sharing flag is what makes the child inherit this session's directories instead
         # of building its own. The xdist identity belongs to the worker xdist started, never
@@ -1117,7 +1154,6 @@ dotenv.load_dotenv = _redirected_load_dotenv
 # before collection: patching one module's attribute leaves the others reading the real file.
 _ACCOUNTS_ENV_DEFINERS: tuple[tuple[str, str], ...] = (
     ("live_runner.accounts_env", "DEFAULT_ACCOUNTS_ENV"),
-    ("live_runner.credential_env", "DEFAULT_ACCOUNTS_ENV"),
     ("live_runner.account_discovery", "DEFAULT_ACCOUNTS_ENV"),
     ("live_runner.ctrader_adapter", "DEFAULT_ACCOUNTS_ENV"),
     ("live_runner.daemon", "DEFAULT_ACCOUNTS_ENV"),
@@ -1533,26 +1569,27 @@ def _make_sandbox_db(monkeypatch, tmp_path: Path, *, create_schema: bool):
     sandbox too.
     """
     import shared.database as database
+    from shared.db import core as _db_core
 
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True)
     db_path = data_dir / "backtests.db"
 
-    engine = database.create_engine(
+    engine = _db_core.create_engine(
         f"sqlite:///{db_path.as_posix()}",
         connect_args={"check_same_thread": False},
     )
-    database.event.listen(engine, "connect", database._configure_sqlite_connection)
+    _db_core.event.listen(engine, "connect", _db_core._configure_sqlite_connection)
     if create_schema:
         database.SQLModel.metadata.create_all(engine)
 
-    monkeypatch.setattr(database, "ENGINE", engine)
-    monkeypatch.setattr(database, "DB_PATH", db_path)
-    monkeypatch.setattr(database, "DATA_DIR", data_dir)
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
+    monkeypatch.setattr(_db_core, "DB_PATH", db_path)
+    monkeypatch.setattr(_db_core, "DATA_DIR", data_dir)
     # False on purpose: tests (and production code paths) must still be able to
     # call init_db() and run _migrate_schema() — e.g. the per-deployment UNIQUE
     # index migrations in shared/database.py.
-    monkeypatch.setattr(database, "_DB_INITIALIZED", False)
+    monkeypatch.setattr(_db_core, "_DB_INITIALIZED", False)
 
     try:
         yield database, engine, data_dir
@@ -1611,13 +1648,14 @@ def _no_viewer_interrupted_task_resume():
     ``_no_dukascopy_sdk_network`` can only blunt, not prevent).
 
     Only the lifespan entry point is stubbed: tests that exercise resume call
-    ``viewer.main._resume_interrupted_tasks`` directly and still see the real
-    function. ``app.router.lifespan_context`` is what ``TestClient`` runs on
-    ``__enter__``, so wrapping it covers every ``with TestClient(app)`` in the
-    suite without touching production code. ``viewer.main`` is imported here so
-    a test that imports it lazily still gets the wrapped app.
+    ``viewer.tasks.recovery.resume_interrupted_tasks`` directly and still see
+    the real function. ``app.router.lifespan_context`` is what ``TestClient``
+    runs on ``__enter__``, so wrapping it covers every ``with TestClient(app)``
+    in the suite without touching production code. ``viewer.main`` is imported
+    here so a test that imports it lazily still gets the wrapped app.
     """
     import viewer.main as viewer_main_module
+    import viewer.tasks.recovery as recovery_module
 
     app = viewer_main_module.app
     original_lifespan = app.router.lifespan_context
@@ -1625,7 +1663,9 @@ def _no_viewer_interrupted_task_resume():
     @contextlib.asynccontextmanager
     async def _lifespan_without_task_resume(lifespan_app):
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(viewer_main_module, "_resume_interrupted_tasks", lambda: None)
+            patch.setattr(
+                recovery_module, "resume_interrupted_tasks", lambda: None
+            )
             async with original_lifespan(lifespan_app):
                 yield
 
@@ -1665,8 +1705,10 @@ def seed_live_deployments(
     its deployment first, exactly like production code does. One definition, because several modules
     write signals against synthetic ids and every one of them predates the constraint.
     """
-    database.init_db()
-    with database.get_session() as session:
+    from shared.db import core as _db_core
+
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         if session.get(database.LiveAccountModel, account_id) is None:
             session.add(
                 database.LiveAccountModel(id=account_id, broker="fixture", name=account_id)
@@ -1748,10 +1790,14 @@ def _reset_viewer_runtime_state(viewer_main_module=None) -> None:
     legacy_module = (
         getattr(module, "legacy_viewer", None)
         if module is not None
-        else sys.modules.get("viewer.core")
+        else None
     )
+    if legacy_module is None:
+        legacy_module = sys.modules.get("viewer.core")
     if module is None and legacy_module is None:
         return
+    import viewer.http_helpers
+
     if module is not None:
         with _viewer_state_lock(state_module._STRATEGIES_CACHE_LOCK, "_STRATEGIES_CACHE_LOCK"):
             state_module._STRATEGIES_CACHE["payload"] = []
@@ -1782,7 +1828,7 @@ def _reset_viewer_runtime_state(viewer_main_module=None) -> None:
         ):
             state_module._TASK_CACHE_HYDRATED = False
         with _viewer_state_lock(state_module._DATA_VIEWS_CACHE_LOCK, "_DATA_VIEWS_CACHE_LOCK"):
-            module._invalidate_data_views_cache()
+            viewer.http_helpers._invalidate_data_views_cache()
             state_module._DATA_VIEWS_PREWARM_DONE = False
         with _viewer_state_lock(
             state_module._COALESCED_CLEANUP_STATE_LOCK, "_COALESCED_CLEANUP_STATE_LOCK"
@@ -1843,21 +1889,40 @@ def viewer_client(monkeypatch, tmp_path, viewer_app):
     """Shared viewer TestClient with DATA_DIR-scoped storage paths."""
     from fastapi.testclient import TestClient as _TestClient
 
+    import viewer.core
+    import viewer.http_helpers
     import viewer.main as viewer_app_module
+    import viewer.routers.optimizations
 
-    legacy_module = viewer_app_module.legacy_viewer
+    legacy_module = viewer.core
 
-    for module in (viewer_app_module, legacy_module):
-        monkeypatch.setattr(module, "DATA_DIR", tmp_path)
-        monkeypatch.setattr(module, "BACKTESTS_DIR", tmp_path / "backtests")
-        monkeypatch.setattr(module, "LOGS_DIR", tmp_path / "logs")
-        monkeypatch.setattr(module, "TASK_LOGS_DIR", tmp_path / "logs" / "tasks")
-        monkeypatch.setattr(module, "OPTIMIZATIONS_DIR", tmp_path / "optimizations")
-        monkeypatch.setattr(module, "PORTFOLIOS_DIR", tmp_path / "portfolios")
+    # Dir constants are bound per-module after the S07 router split: shared
+    # ones live in ``viewer.http_helpers`` (read via ``_vh.<name>``), the
+    # optimizations router keeps its own ``OPTIMIZATIONS_DIR`` alias, and the
+    # legacy copies stay on ``viewer.core``. Patch exactly the names each
+    # module binds — a missing attribute must fail loudly, not be skipped.
+    dir_values = {
+        "DATA_DIR": tmp_path,
+        "BACKTESTS_DIR": tmp_path / "backtests",
+        "LOG_DIR": tmp_path / "logs",
+        "LOGS_DIR": tmp_path / "logs",
+        "TASK_LOGS_DIR": tmp_path / "logs" / "tasks",
+        "OPTIMIZATIONS_DIR": tmp_path / "optimizations",
+        "PORTFOLIOS_DIR": tmp_path / "portfolios",
+    }
+    for module, names in (
+        (
+            viewer.http_helpers,
+            ("DATA_DIR", "BACKTESTS_DIR", "LOG_DIR", "TASK_LOGS_DIR", "PORTFOLIOS_DIR"),
+        ),
+        (viewer.routers.optimizations, ("OPTIMIZATIONS_DIR",)),
+        (legacy_module, tuple(dir_values)),
+    ):
+        for name in names:
+            monkeypatch.setattr(module, name, dir_values[name])
 
-    monkeypatch.setattr(viewer_app_module, "list_backtest_ids", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "load_backtest_result", lambda _backtest_id: None)
-    monkeypatch.setattr(viewer_app_module, "save_result_to_sqlite", lambda _result: None)
+    monkeypatch.setattr(viewer.http_helpers, "load_backtest_result", lambda _backtest_id: None)
+    monkeypatch.setattr(viewer.http_helpers, "save_result_to_sqlite", lambda _result: None)
     monkeypatch.setattr(
         viewer_app_module,
         "migrate_json_to_sqlite",
@@ -2045,12 +2110,12 @@ def _isolate_loss_breaker_state():
     from sqlalchemy import text
 
     import live_runner.loss_breaker as loss_breaker
-    import shared.database as database
+    from shared.db import core as _db_core
 
     # init_db first: the deletes below must hit real tables, and a failure
     # here is an isolation failure worth surfacing, not swallowing.
-    database.init_db()
-    with database.get_engine().begin() as conn:
+    _db_core.init_db()
+    with _db_core.get_engine().begin() as conn:
         conn.execute(text("DELETE FROM live_loss_breaker_state"))
         # ``ledger_reconciliation_*`` audit rows also latch breaker behaviour
         # (deployment P&L fails closed) and, unlike the state table, nothing

@@ -29,6 +29,7 @@ from typing import Any
 import pytest
 
 from live_runner import daemon_cli
+from shared.db import core as _db_core
 from shared.single_instance import (
     SingleInstanceError,
     SingleInstanceLock,
@@ -66,8 +67,9 @@ def _spy_on_migrations(monkeypatch: Any) -> list[str]:
 
         return _record
 
+    monkeypatch.setattr(_db_core, "init_db", _spy("init_db"))
     monkeypatch.setattr(database, "init_db", _spy("init_db"))
-    monkeypatch.setattr(database, "_migrate_schema", _spy("_migrate_schema"))
+    monkeypatch.setattr(_db_core, "_migrate_schema", _spy("_migrate_schema"))
     monkeypatch.setattr(database.SQLModel.metadata, "create_all", _spy("metadata.create_all"))
     return calls
 
@@ -129,6 +131,65 @@ class TestArgumentParsing:
         assert daemon_cli.main([]) == 0
         assert started == ["run_daemon"]
         assert exits == [0]
+
+    def test_an_unresolvable_database_url_gets_its_own_exit_code(
+        self, monkeypatch: Any, tmp_data_dir: Path, capsys: Any
+    ) -> None:
+        """A ``DATABASE_URL`` naming no SQLite file refuses with exit 5, not
+        the crash ``1``: a misconfiguration must not read as a cleanup
+        timeout, and the printed error must not echo URL credentials."""
+        migration_calls = _spy_on_migrations(monkeypatch)
+        monkeypatch.setenv("DATABASE_URL", "postgresql://user:secret@localhost/trading")
+
+        assert daemon_cli.main([]) == daemon_cli.EXIT_START_REFUSED
+
+        captured = capsys.readouterr()
+        assert "not a SQLite URL" in captured.err
+        assert "user:secret" not in captured.err
+        assert migration_calls == []
+        _assert_nothing_was_written(tmp_data_dir)
+
+    def test_an_unverifiable_worker_join_gets_the_start_refused_exit_code(
+        self, monkeypatch: Any, capsys: Any
+    ) -> None:
+        """A loop that cannot expose a verifiable default executor is a
+        permanent start refusal, not a crash: it maps to ``EXIT_START_REFUSED``
+        (exit 5) so ``RestartPreventExitStatus=5`` stops systemd retrying a
+        condition that cannot succeed - the same contract as an
+        unresolvable ``DATABASE_URL``."""
+        from live_runner import daemon, daemon_supervisor
+
+        async def _refusing_run_daemon(**_kwargs: Any) -> None:
+            raise daemon_supervisor.WorkerJoinUnsupportedError(
+                "the event loop does not expose a default executor"
+            )
+
+        monkeypatch.setattr(daemon, "run_daemon", _refusing_run_daemon)
+        monkeypatch.setattr(daemon, "_leave_the_process", lambda code: None)
+
+        assert daemon_cli.main([]) == daemon_cli.EXIT_START_REFUSED
+        assert "default executor" in capsys.readouterr().err
+
+    def test_an_unhonourable_shutdown_budget_gets_the_start_refused_exit_code(
+        self, monkeypatch: Any, capsys: Any
+    ) -> None:
+        """A ``ShutdownBudgetError`` (a ``ValueError`` subclass, so it stays
+        compatible with existing ``pytest.raises(ValueError)`` pins) is a
+        permanent start refusal: retrying the same unit changes nothing, so
+        it maps to ``EXIT_START_REFUSED`` rather than restart-looping as a
+        crash."""
+        from live_runner import daemon, daemon_supervisor
+
+        async def _refusing_run_daemon(**_kwargs: Any) -> None:
+            raise daemon_supervisor.ShutdownBudgetError(
+                "shutdown phase budgets sum to 999s, over the documented worst case"
+            )
+
+        monkeypatch.setattr(daemon, "run_daemon", _refusing_run_daemon)
+        monkeypatch.setattr(daemon, "_leave_the_process", lambda code: None)
+
+        assert daemon_cli.main([]) == daemon_cli.EXIT_START_REFUSED
+        assert "shutdown phase budgets" in capsys.readouterr().err
 
 
 class TestSingleInstanceGuard:
@@ -448,6 +509,41 @@ class TestShutdownJoin:
         SingleInstanceLock(daemon.daemon_lock_path()).acquire().release()
 
     @pytest.mark.timeout(60)
+    def test_shutdown_cleanup_runs_on_the_named_phase_budgets(
+        self, monkeypatch: Any, tmp_data_dir: Path
+    ) -> None:
+        """``run_daemon`` must pass ``cleanup_timeout=None`` so
+        ``SHUTDOWN_PHASE_BUDGETS`` - the budget the runbook documents - is the
+        one the daemon counts, not a uniform override."""
+        from live_runner import daemon
+
+        adapter = _StreamAdapterStub(releases=True)
+        _stub_the_daemons_loops(monkeypatch, adapter)
+        recorded: dict[str, Any] = {}
+
+        from live_runner import daemon_supervisor
+
+        async def _spy_cleanup(**kwargs: Any) -> bool:
+            recorded.update(kwargs)
+            # Delegate so the disconnect that releases the stream thread still
+            # runs - a bare stub would leave the worker join waiting 30s.
+            return await daemon_supervisor.shutdown_cleanup(**kwargs)
+
+        monkeypatch.setattr(daemon, "shutdown_cleanup", _spy_cleanup)
+
+        try:
+            with pytest.raises(_LoopsStopped):
+                asyncio.run(daemon.run_daemon())
+        finally:
+            adapter.release()
+
+        assert recorded["cleanup_timeout"] is None, (
+            "run_daemon must leave cleanup_timeout unset so the named per-phase "
+            "budgets apply; got "
+            f"{recorded.get('cleanup_timeout')!r}"
+        )
+
+    @pytest.mark.timeout(60)
     def test_a_worker_thread_that_never_returns_costs_the_daemon_its_join_budget(
         self, monkeypatch: Any, tmp_data_dir: Path
     ) -> None:
@@ -636,15 +732,18 @@ class TestLockPath:
 
         assert daemon.daemon_lock_path() == other_db.with_name("live.db.lock")
 
-    def test_the_lock_falls_back_to_the_data_dir_when_the_url_names_no_file(
+    def test_the_lock_refuses_a_url_that_names_no_sqlite_file(
         self, monkeypatch: Any, tmp_data_dir: Path
     ) -> None:
-        """An in-memory or non-SQLite URL has no adjacent file; DATA_DIR is the fallback."""
+        """A non-SQLite URL has no file the lock can sit beside; guessing DATA_DIR
+        would exclude a daemon trading that other database (G21: fail closed)."""
         from live_runner import daemon
+        from shared.db.core import DatabaseFileUnresolvableError
 
         monkeypatch.setenv("DATABASE_URL", "postgresql://user:pw@localhost/trading")
 
-        assert daemon.daemon_lock_path() == tmp_data_dir / "backtests.db.lock"
+        with pytest.raises(DatabaseFileUnresolvableError):
+            daemon.daemon_lock_path()
 
     @pytest.mark.skipif(
         os.name == "nt", reason="creating a symlink needs elevated privileges on Windows"
@@ -731,33 +830,38 @@ class TestLockPath:
         expected = Path("file:live.db").resolve().with_name("file:live.db.lock")
         assert daemon.daemon_lock_path() == expected
 
-    def test_the_lock_falls_back_to_the_data_dir_for_a_named_memory_uri(
-        self, monkeypatch: Any, tmp_data_dir: Path
+    def test_the_lock_refuses_a_named_memory_uri(
+        self, monkeypatch: Any
     ) -> None:
-        """``file:memdb1?mode=memory&cache=shared&uri=true`` is an in-memory database: it has no
-        file to sit beside, so the lock falls back to ``DATA_DIR`` like ``:memory:`` does."""
+        """``file:memdb1?mode=memory&cache=shared&uri=true`` is an in-memory database: it has
+        no file to sit beside, so the daemon refuses to start rather than lock a guess (G21)."""
         from live_runner import daemon
+        from shared.db.core import DatabaseFileUnresolvableError
 
         monkeypatch.setenv(
             "DATABASE_URL", "sqlite:///file:memdb1?mode=memory&cache=shared&uri=true"
         )
 
-        assert daemon.daemon_lock_path() == tmp_data_dir / "backtests.db.lock"
+        with pytest.raises(DatabaseFileUnresolvableError):
+            daemon.daemon_lock_path()
 
-    def test_the_lock_falls_back_to_the_data_dir_for_an_in_memory_url(
-        self, monkeypatch: Any, tmp_data_dir: Path
+    def test_the_lock_refuses_an_in_memory_url(
+        self, monkeypatch: Any
     ) -> None:
         """An in-memory database has no file to sit beside.
 
         Treating ``:memory:`` as a path would create ``:memory:.lock`` in the process's working
         directory - the repo root for the daemon - which is both the wrong directory and a file
-        the caller never asked for.
+        the caller never asked for; falling back to DATA_DIR would lock a database the daemon
+        is not trading. The daemon refuses to start instead (G21).
         """
         from live_runner import daemon
+        from shared.db.core import DatabaseFileUnresolvableError
 
         monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
 
-        assert daemon.daemon_lock_path() == tmp_data_dir / "backtests.db.lock"
+        with pytest.raises(DatabaseFileUnresolvableError):
+            daemon.daemon_lock_path()
 
 
 def _daemon_child_env(data_dir: Path) -> dict[str, str]:

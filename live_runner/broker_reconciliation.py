@@ -61,6 +61,7 @@ from shared.database import (
 from shared.logging import get_logger
 from shared.lot_grid import floor_qty_to_step
 from shared.models import LiveDeploymentConfig
+from shared.money import is_bool_value
 
 logger = get_logger("live-runner")
 
@@ -407,7 +408,10 @@ def effective_reconciliation_config(
 
 
 def _positive_qty_metadata_value(raw: Any) -> float | None:
-    if raw is None or isinstance(raw, bool):
+    # ``is_bool_value`` not ``isinstance(bool)``: ``float(np.True_)`` is
+    # ``1.0``, which would read a malformed persisted qty as a real 1.0
+    # expectation during reconciliation (code-review on #601).
+    if raw is None or is_bool_value(raw):
         return None
     try:
         value = float(raw)
@@ -490,7 +494,7 @@ def _parse_positions(rows: Iterable[Mapping[str, Any]]) -> tuple[dict[str, float
         if not symbol:
             return {}, "position row has no symbol"
         raw_qty = row.get("qty")
-        if raw_qty is None or isinstance(raw_qty, bool):
+        if raw_qty is None or is_bool_value(raw_qty):
             return {}, f"position {symbol} has no readable qty"
         try:
             qty = float(raw_qty)

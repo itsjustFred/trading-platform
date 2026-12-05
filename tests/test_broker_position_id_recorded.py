@@ -24,12 +24,13 @@ from typing import Any
 import pytest
 
 import shared.database as database
+from shared.db import core as _db_core
 from shared.models import LiveExecution
 
 
 def _seed_deployment(deployment_id: str) -> None:
     """An account and a deployment, so a signal has a parent row to point at."""
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(database.LiveAccountModel(id="acc-1", broker="ctrader", name="acc-1"))
         session.add(
             database.LiveDeploymentModel(
@@ -46,7 +47,7 @@ def _seed_deployment(deployment_id: str) -> None:
 def _seed_signal(dep: Any, *, broker_order_id: str = "450566f0") -> str:
     """A signal row that satisfies `live_executions`' foreign key."""
     signal_id = str(uuid.uuid4())
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveSignalModel(
                 id=signal_id,
@@ -89,7 +90,7 @@ def signal_id(isolated_db: Any) -> str:
 
 def _columns(table: str) -> dict[str, tuple[Any, ...]]:
     """`{name: (type, notnull, default)}` for one table, read-only."""
-    conn = sqlite3.connect(f"file:{Path(database.DB_PATH)}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{Path(_db_core.DB_PATH)}?mode=ro", uri=True)
     try:
         return {r[1]: (r[2], r[3], r[4]) for r in conn.execute(f"PRAGMA table_info({table})")}
     finally:
@@ -97,7 +98,7 @@ def _columns(table: str) -> dict[str, tuple[Any, ...]]:
 
 
 def _rows() -> list[tuple[Any, ...]]:
-    conn = sqlite3.connect(f"file:{Path(database.DB_PATH)}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{Path(_db_core.DB_PATH)}?mode=ro", uri=True)
     try:
         return list(
             conn.execute(
@@ -133,7 +134,7 @@ def test_a_broker_position_id_survives_the_round_trip(signal_id: str) -> None:
     )
     assert _rows() == [("ctrader:deal:26533115", 42)], _rows()
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         record = session.exec(select(database.LiveExecutionModel)).one()
     assert record.to_live_execution().broker_position_id == 42, (
         "the column is populated but the model drops the value on read"
@@ -150,7 +151,7 @@ def test_an_absent_position_id_is_stored_as_null_not_zero(signal_id: str) -> Non
 
 def test_the_migration_adds_the_column_and_is_idempotent(isolated_db: Any) -> None:
     """The wiring, and the no-op-on-repeat property `init_db` depends on."""
-    db_path = Path(database.DB_PATH)
+    db_path = Path(_db_core.DB_PATH)
     conn = sqlite3.connect(db_path)
     try:
         columns_before = {r[1] for r in conn.execute("PRAGMA table_info(live_executions)")}
@@ -164,8 +165,8 @@ def test_the_migration_adds_the_column_and_is_idempotent(isolated_db: Any) -> No
         conn.close()
     assert missing, "could not stage a table without the column, so this proves nothing"
 
-    with database.get_engine().connect() as writable:
-        database._add_live_executions_broker_position_id(writable)
+    with _db_core.get_engine().connect() as writable:
+        _db_core._add_live_executions_broker_position_id(writable)
         writable.commit()
     assert "broker_position_id" in _columns("live_executions"), (
         "the migration did not add the column"
@@ -175,8 +176,8 @@ def test_the_migration_adds_the_column_and_is_idempotent(isolated_db: Any) -> No
     )
 
     # Re-running must not raise: `init_db` runs on every process start.
-    with database.get_engine().connect() as writable:
-        database._add_live_executions_broker_position_id(writable)
+    with _db_core.get_engine().connect() as writable:
+        _db_core._add_live_executions_broker_position_id(writable)
         writable.commit()
 
 
@@ -264,7 +265,7 @@ def test_the_stream_fill_path_persists_the_deal_position_id(isolated_db: Any) ->
 
     asyncio.run(adapter._persist_execution_event(event))
 
-    conn = sqlite3.connect(f"file:{Path(database.DB_PATH)}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{Path(_db_core.DB_PATH)}?mode=ro", uri=True)
     try:
         rows = list(
             conn.execute(

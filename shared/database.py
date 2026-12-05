@@ -1,59 +1,95 @@
+"""Live-trading ledger and control-state storage.
+
+Backtest/portfolio/grid storage lives in ``shared.backtest_store``, task and
+verification-evidence storage in ``shared.tasks_store``, and engine/session/
+migrations in ``shared.db.core``. This module keeps the live signal/execution
+ledger, deployments, accounts, services, kill switch and loss-breaker state.
+"""
+
 from __future__ import annotations
 
-import contextlib
 import hashlib
-import json
 import math
-import os
-import re
-import subprocess
 import threading
-from collections.abc import Callable, Collection, Iterable, Mapping
-from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from typing import Any, Iterator
-from urllib.parse import parse_qsl, unquote
-from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+from collections.abc import (
+    Callable,
+    Collection,
+    Iterable,
+    Mapping,
+)
+from dataclasses import (
+    dataclass,
+)
+from datetime import (
+    datetime,
+    timedelta,
+    timezone,
+)
+from typing import (
+    Any,
+)
+from uuid import (
+    NAMESPACE_URL,
+    UUID,
+    uuid4,
+    uuid5,
+)
 
 from sqlalchemy import (
     JSON,
     Boolean,
     Column,
-    Float,
     String,
     Text,
-    TextClause,
     UniqueConstraint,
     and_,
     case,
     delete,
-    event,
     func,
     or_,
     text,
     update,
 )
-from sqlalchemy.engine import Connection
-from sqlalchemy.exc import IntegrityError
-from sqlmodel import Field, Session, SQLModel, create_engine, select
-from sqlmodel.sql.expression import SelectOfScalar
+from sqlalchemy.exc import (
+    IntegrityError,
+)
+from sqlmodel import (
+    Field,
+    Session,
+    SQLModel,
+    select,
+)
+from sqlmodel.sql.expression import (
+    SelectOfScalar,
+)
 
-from shared.alpaca_symbols import classify_alpaca_symbol, crypto_pair_key
-from shared.constants import DATA_DIR as RESOLVED_DATA_DIR
-from shared.constants import normalize_symbols
-from shared.deployment_source import resolve_signal_source_columns
-from shared.fill_keys import canonical_utc_timestamp
+from shared.alpaca_symbols import (
+    crypto_pair_key,
+)
+from shared.constants import (
+    normalize_symbols,
+)
+from shared.db.core import (
+    _SQLITE_BEGIN_IMMEDIATE,
+    _lift_optional_datetime,
+    _lift_optional_float,
+    _lift_optional_text,
+    _normalize_optional_id,
+    _utcnow_naive,
+    get_session,
+    init_db,
+)
+from shared.deployment_source import (
+    resolve_signal_source_columns,
+)
+from shared.fill_keys import (
+    canonical_utc_timestamp,
+)
 from shared.logging import get_logger
 from shared.models import (
-    LEGACY_SIGNAL_EXIT_FILL,
     PRICE_DERIVED,
     PRICE_DERIVED_UNAVAILABLE,
     STORED_ROW_CONTEXT,
-    BacktestMeta,
-    BacktestResult,
-    IndicatorSeries,
     LiveAccountConfig,
     LiveBalanceRecord,
     LiveDeploymentConfig,
@@ -63,667 +99,22 @@ from shared.models import (
     Service,
     ServiceStatus,
     ServiceType,
-    Trade,
-    TradeExit,
-    VerificationEvidenceRecord,
-    VerificationEvidenceStatus,
     execution_price_is_usable,
-    resolve_defined_stat,
     validate_commission_cost,
 )
-from shared.models import (
-    EquityPoint as EquityPointModel,
+from shared.trailing import (
+    validate_live_deployment_trailing_mode,
 )
-from shared.models import (
-    Portfolio as PortfolioModel,
-)
-from shared.models import (
-    PortfolioComponent as PortfolioComponentModel,
-)
-from shared.trailing import validate_live_deployment_trailing_mode
+
+logger = get_logger("database")
+
+
 
 
 def _deployment_trailing_timeframe(deployment: Any) -> str:
     """The timeframe a deployment signals on (signal_config override, else its own)."""
     return deployment.signal_timeframe
 
-
-logger = get_logger("database")
-
-# shared.constants loads .env exactly once (see its module docstring); importing
-# DATA_DIR from it here makes that ordering dependency explicit instead of
-# relying on callers importing shared.constants first.
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-# .env is loaded exactly once, in shared.constants, before any module reads
-# os.environ for configuration. Do not add load_dotenv() here: it would freeze
-# configuration at a different point in the import order and could disagree
-# with the DATA_DIR this module already resolved.
-DATA_DIR = RESOLVED_DATA_DIR
-DB_FILENAME = "backtests.db"
-DB_PATH = DATA_DIR / DB_FILENAME
-# Optional engine override. New code should call get_engine(); importing
-# ENGINE no longer forces engine creation at import time. Tests that need a
-# bespoke engine set this attribute directly (it is part of the module
-# contract, so monkeypatching it does not materialize hidden state).
-ENGINE: Any = None
-
-
-def _sqlite_url(path: Path) -> str:
-    return f"sqlite:///{path.as_posix()}"
-
-
-def _default_database_url() -> str:
-    return _sqlite_url(DATA_DIR / DB_FILENAME)
-
-
-def _is_sqlite_url(url: str) -> bool:
-    return url.strip().lower().startswith("sqlite")
-
-
-#: Query values SQLAlchemy's ``asbool`` coercion reads as true for the ``uri`` parameter - the
-#: spelling that turns a ``file:`` database name into a SQLite URI filename.
-_SQLITE_URI_TRUE_VALUES = frozenset({"true", "yes", "on", "y", "t", "1"})
-
-#: The SQLite write-lock pragma every read-modify-write critical section opens with.
-_SQLITE_BEGIN_IMMEDIATE = "BEGIN IMMEDIATE"
-
-
-def _sqlite_uri_file_path(body: str) -> str:
-    """The path inside a ``file:`` URI body, after ``uri=true`` was established.
-
-    ``file:/abs/db``, ``file:rel/db`` and ``file::memory:`` name their text after the prefix
-    directly. ``file://<authority>/<path>`` carries an authority SQLite accepts only when it is
-    empty or ``localhost`` (``file://localhost/abs/db`` is ``/abs/db``); any other authority is
-    refused by SQLite itself, so there is no file to name and the empty string is returned.
-    """
-    if not body.startswith("//"):
-        return body
-    authority, separator, path = body[2:].partition("/")
-    if authority not in ("", "localhost"):
-        return ""
-    result = separator + path if separator else ""
-    # On Windows ``file:///C:/x.db`` is the drive path ``C:/x.db``: SQLite drops the leading
-    # slash before a drive letter there, and keeping it would name ``/C:/x.db`` - a file the
-    # engine never opens, so the single-instance lock would sit beside the wrong path. On
-    # POSIX the same spelling is a literal ``/C:`` directory, so the strip is Windows-only.
-    if (
-        os.name == "nt"
-        and len(result) > 2
-        and result[0] == "/"
-        and result[1].isalpha()
-        and result[2] == ":"
-    ):
-        return result[1:]
-    return result
-
-
-def sqlite_url_file(url: str) -> str:
-    """The file part of a SQLite URL: query string and fragment stripped, percent-decoding undone.
-
-    ``DATABASE_URL`` is handed straight to SQLAlchemy, which reads everything after the first
-    ``?`` as driver options rather than as part of the filename, so
-    ``sqlite:////abs/backtests.db?timeout=30`` opens ``/abs/backtests.db``. Splitting the raw URL
-    kept ``?timeout=30`` in the path, and a ``Path`` carrying it is not a file: a working database
-    was reported as "Database file not found".
-
-    Empty when the URL names no file (``sqlite://``, or a ``file:`` URI in ``mode=memory``); the
-    caller decides what that means.
-
-    ``sqlite:///file:/abs/db.db?uri=true`` is SQLAlchemy's URI form for the same database as
-    ``sqlite:////abs/db.db``. The ``file:`` prefix is URI syntax the SQLite driver parses - and
-    only when ``uri=true`` enables URI filenames: without it the driver opens a literal file
-    named ``file:live.db``, so the prefix is kept. In URI mode the ``localhost`` authority of
-    ``file://localhost/...`` is normalised away and ``mode=memory`` names an in-memory database,
-    which has no file at all.
-    """
-    head, _, query = url.partition("?")
-    head = head.partition("#")[0]
-    raw_part = head.split("///", 1)[1] if "///" in head else ""
-    params = parse_qsl(query.partition("#")[0], keep_blank_values=True)
-    uri_mode = any(
-        key == "uri" and value.strip().lower() in _SQLITE_URI_TRUE_VALUES
-        for key, value in params
-    )
-    if raw_part.startswith("file:"):
-        if not uri_mode:
-            return unquote(raw_part)
-        if any(
-            key == "mode" and value.strip().lower() == "memory" for key, value in params
-        ):
-            # ``file:memdb1?mode=memory&cache=shared&uri=true`` is a named in-memory database.
-            return ""
-        return unquote(_sqlite_uri_file_path(raw_part[len("file:") :]))
-    return unquote(raw_part)
-
-
-def live_db_path() -> Path:
-    """The live database file this process trades.
-
-    The SQLite file ``DATABASE_URL`` names when it names one, so a caller acting on the file itself
-    (the daemon's single-instance lock, which sits next to it) sees the file the engine really
-    opens. A URL that names no file - in-memory, a bare ``sqlite://``, or another dialect - has no
-    file to point at, so the ``DATA_DIR/backtests.db`` default is used.
-    """
-    url = os.environ.get("DATABASE_URL", "").strip()
-    if url and _is_sqlite_url(url):
-        raw_file = sqlite_url_file(url)
-        if raw_file and raw_file != ":memory:":
-            return Path(raw_file)
-    return DATA_DIR / DB_FILENAME
-
-
-def _create_database_engine() -> Any:
-    url = os.environ.get("DATABASE_URL") or _default_database_url()
-    # SQLite-specific connect args (and the WAL pragma listener) are only
-    # meaningful for SQLite: passing check_same_thread/timeout to another
-    # dialect is an error.
-    connect_args = (
-        {"check_same_thread": False, "timeout": 30.0} if _is_sqlite_url(url) else {}
-    )
-    engine = create_engine(url, echo=False, connect_args=connect_args)
-    if _is_sqlite_url(url):
-        event.listen(engine, "connect", _configure_sqlite_connection)
-    return engine
-
-
-_ENGINE: Any = None
-_ENGINE_LOCK = threading.Lock()
-_WARNED_DRIFT = False
-
-
-def _warn_if_data_dir_drifted() -> None:
-    """Warn when this module's DATA_DIR diverged from shared.constants'.
-
-    ``shared.constants.set_data_dir()`` is the only supported way to move the
-    data directory: it re-binds ``database.DATA_DIR``/``DB_PATH`` and resets the
-    engine. A direct ``constants.DATA_DIR = ...`` assignment (or any future
-    second writer) leaves this module's by-value copy behind — every engine and
-    session then silently keeps reading/writing the OLD directory. The check is
-    warn-once and never raises: production behaviour must not depend on it, but
-    the drift must be visible in the logs.
-    """
-    global _WARNED_DRIFT
-    if _WARNED_DRIFT:
-        return
-    try:
-        from shared import constants as _constants
-    except Exception:  # pragma: no cover - constants is always importable here
-        return
-    if DATA_DIR != _constants.DATA_DIR:
-        _WARNED_DRIFT = True
-        logger.warning(
-            "DATA_DIR drift detected: shared.database is using %s while "
-            "shared.constants uses %s. Rebind via shared.constants.set_data_dir() "
-            "only — direct assignment does not update the database paths.",
-            DATA_DIR,
-            _constants.DATA_DIR,
-        )
-
-
-def get_engine() -> Any:
-    """Return the process-wide SQLAlchemy engine, creating it on first use.
-
-    Lazy creation keeps imports side-effect free (no engine bound to a
-    possibly stale DATA_DIR) while guaranteeing a single engine per process.
-    An explicit ``ENGINE`` override (set by tests or embedders via
-    ``shared.database.ENGINE = engine``) always wins — it is used as handed
-    over, so the override owns its own pragmas (the test fixtures register
-    ``_configure_sqlite_connection`` themselves).
-    """
-    global _ENGINE
-    if ENGINE is not None:
-        return ENGINE
-    _warn_if_data_dir_drifted()
-    if _ENGINE is None:
-        with _ENGINE_LOCK:
-            if _ENGINE is None:
-                # _create_database_engine registers the SQLite pragma listener
-                # itself; no second listener here (it would fire twice).
-                _ENGINE = _create_database_engine()
-    return _ENGINE
-
-
-def reset_engine() -> None:
-    """Dispose and forget the lazily created engine (test isolation helper)."""
-    global _ENGINE
-    with _ENGINE_LOCK:
-        if _ENGINE is not None:
-            with contextlib.suppress(Exception):
-                _ENGINE.dispose()
-        _ENGINE = None
-
-
-def reset_initialized() -> None:
-    """Forget that the schema was initialized (test isolation helper)."""
-    global _DB_INITIALIZED
-    with _DB_INIT_LOCK:
-        _DB_INITIALIZED = False
-
-
-def _configure_sqlite_connection(dbapi_connection: Any, _connection_record: Any) -> None:
-    cursor = dbapi_connection.cursor()
-    try:
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA synchronous=NORMAL")
-        cursor.execute("PRAGMA busy_timeout=30000")
-        cursor.execute("PRAGMA foreign_keys=ON")
-    finally:
-        cursor.close()
-
-
-_DB_INIT_LOCK = threading.Lock()
-_DB_INITIALIZED = False
-_CACHED_GIT_SHA: str | None = None
-_EXECUTABLE_COMMAND_KEYS = frozenset(
-    {"argv", "cmd", "command", "commandline", "entrypoint", "executable", "shell"}
-)
-TASK_STATUS_VALUES = frozenset(
-    {
-        "queued",
-        "starting",
-        "running",
-        "paused",
-        "completed",
-        "failed",
-        "cancelled",
-        "interrupted",
-        "partial",
-        "skipped",
-        "manual_required",
-        "cleanup_pending",
-        "cleanup_exhausted",
-    }
-)
-ACTIVE_TASK_STATUSES = frozenset({"queued", "starting", "running", "paused"})
-FINAL_TASK_STATUSES = frozenset(
-    {
-        "completed",
-        "failed",
-        "cancelled",
-        "interrupted",
-        "partial",
-        "skipped",
-        "manual_required",
-        "cleanup_pending",
-        "cleanup_exhausted",
-    }
-)
-_FINAL_TASK_STATUSES = FINAL_TASK_STATUSES
-_TASK_STATUS_TO_EVIDENCE_STATUS = {
-    "queued": VerificationEvidenceStatus.PARTIAL.value,
-    "starting": VerificationEvidenceStatus.PARTIAL.value,
-    "running": VerificationEvidenceStatus.PARTIAL.value,
-    "paused": VerificationEvidenceStatus.PARTIAL.value,
-    "completed": VerificationEvidenceStatus.SUCCESS.value,
-    "failed": VerificationEvidenceStatus.FAILED.value,
-    "cancelled": VerificationEvidenceStatus.SKIPPED.value,
-    "interrupted": VerificationEvidenceStatus.FAILED.value,
-    "partial": VerificationEvidenceStatus.PARTIAL.value,
-    "skipped": VerificationEvidenceStatus.SKIPPED.value,
-    "manual_required": VerificationEvidenceStatus.FAILED.value,
-    "cleanup_pending": VerificationEvidenceStatus.PARTIAL.value,
-    "cleanup_exhausted": VerificationEvidenceStatus.FAILED.value,
-}
-
-
-def normalize_task_status(status: object) -> str:
-    normalized = str(status or "").strip().lower()
-    if normalized not in TASK_STATUS_VALUES:
-        raise ValueError(f"unknown task status: {status!r}")
-    return normalized
-
-
-def _strip_executable_command_fields(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {
-            key: _strip_executable_command_fields(child)
-            for key, child in value.items()
-            if re.sub(r"[^a-z0-9]", "", str(key).lower()) not in _EXECUTABLE_COMMAND_KEYS
-        }
-    if isinstance(value, list):
-        return [_strip_executable_command_fields(child) for child in value]
-    if isinstance(value, tuple):
-        return tuple(_strip_executable_command_fields(child) for child in value)
-    return value
-
-
-def is_final_task_status(status: object) -> bool:
-    """True when ``status`` is a known final background-task status."""
-    try:
-        return normalize_task_status(status) in FINAL_TASK_STATUSES
-    except ValueError:
-        return False
-
-
-_MANUAL_VALIDATION_CATEGORIES = {
-    "discord",
-    "discord_bot",
-    "scheduler",
-    "service",
-    "daemon",
-    "websocket",
-    "provider",
-    "live",
-}
-
-
-class BacktestRecord(SQLModel, table=True):
-    __tablename__ = "backtests"
-
-    id: str = Field(primary_key=True)
-    strategies: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
-    engine: str = Field(default="native", index=True)
-    backtest_start: str = Field(default="")
-    backtest_end: str = Field(default="")
-    data: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
-    initial_capital: float = Field(default=100_000.0)
-    parameters: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
-    tags_json: list[str] = Field(
-        default_factory=list,
-        sa_column=Column("tags", JSON, nullable=False, server_default=text("'[]'")),
-    )
-    stats: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
-    notes: str = Field(default="")
-    created_at: str = Field(default="", index=True)
-    equity_curve: list[dict[str, Any]] = Field(
-        default_factory=list,
-        # Production has this column NULLABLE with DEFAULT '[]'; the model says NOT NULL. The
-        # nullability difference is left alone on purpose - narrowing it is a separate decision, and
-        # a model that claimed NOT NULL where production allows NULL is a much smaller problem than
-        # one that writes where it cannot.
-        sa_column=Column("equity_curve", JSON, nullable=False, server_default=text("'[]'")),
-    )
-    # These four columns have existed in the physical table for some time - NOT NULL, with defaults
-    # 0.0/0.0/0.0/1.0 - but the model never mapped them. Two consequences, both live:
-    #
-    #   * every INSERT took `DEFAULT 0.0`, so the fabricated 0.0 a corpus audit kept finding
-    #     was **manufactured by the schema**, not by a legacy backward-compatibility path;
-    #   * `session.merge()` issues an UPDATE over *mapped* columns only, so re-saving a backtest
-    #     with freshly computed stats left the scalar column at its old value forever - so the JSON
-    #     `stats` blob and the scalar column could disagree permanently, by construction.
-    #
-    # Mapped here so the columns can hold what the code computed. The defaults match the physical
-    # definitions exactly, so a row that says nothing still stores what it stored before.
-    # `Field(default=...)` is a *Python-side* default only, so `create_all` would produce NOT NULL
-    # columns with **no database default** - a schema that diverges from production's, where these
-    # carry DEFAULT 0.0/0.0/0.0/1.0. Any INSERT not going through the ORM would then fail outright,
-    # and a fresh install would not match the database it is supposed to replace. So the defaults
-    # are declared at the schema level too, matching production exactly - verified read-only
-    # against the production database.
-    sharpe_ratio: float = Field(
-        default=0.0,
-        sa_column=Column("sharpe_ratio", Float, nullable=False, server_default="0.0"),
-    )
-    psr: float = Field(
-        default=0.0,
-        sa_column=Column("psr", Float, nullable=False, server_default="0.0"),
-    )
-    cagr: float = Field(
-        default=0.0,
-        sa_column=Column("cagr", Float, nullable=False, server_default="0.0"),
-    )
-    p_value: float = Field(
-        default=1.0,
-        sa_column=Column("p_value", Float, nullable=False, server_default="1.0"),
-    )
-
-
-class PortfolioRecord(SQLModel, table=True):
-    __tablename__ = "portfolios"
-
-    id: str = Field(primary_key=True)
-    name: str = Field(default="", index=True)
-    created_at: str = Field(default="", index=True)
-    account_capital: float = Field(default=100_000.0)
-    combined_stats: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
-    combined_equity: list[dict[str, Any]] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
-    strategy_contributions: list[dict[str, Any]] = Field(
-        default_factory=list,
-        sa_column=Column(JSON, nullable=False),
-    )
-    component_contributions: list[dict[str, Any]] = Field(
-        default_factory=list,
-        sa_column=Column(JSON, nullable=False),
-    )
-    trades: list[dict[str, Any]] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
-
-    @classmethod
-    def from_portfolio(cls, portfolio: PortfolioModel) -> "PortfolioRecord":
-        return cls(
-            id=str(portfolio.id),
-            name=portfolio.name,
-            created_at=portfolio.created_at,
-            account_capital=portfolio.account_capital,
-            combined_stats=portfolio.combined_stats or {},
-            combined_equity=portfolio.combined_equity or [],
-            strategy_contributions=portfolio.strategy_contributions or [],
-            component_contributions=portfolio.component_contributions or [],
-            trades=portfolio.trades or [],
-        )
-
-    def to_portfolio(self, components: list["PortfolioComponentRecord"]) -> PortfolioModel:
-        return PortfolioModel(
-            id=self.id,
-            name=self.name or "",
-            created_at=self.created_at or "",
-            account_capital=float(self.account_capital or 100_000.0),
-            components=[item.to_model() for item in components],
-            combined_stats=self.combined_stats or {},
-            combined_equity=self.combined_equity or [],
-            strategy_contributions=self.strategy_contributions or [],
-            component_contributions=self.component_contributions or [],
-            trades=self.trades or [],
-        )
-
-
-class PortfolioComponentRecord(SQLModel, table=True):
-    __tablename__ = "portfolio_components"
-
-    id: int | None = Field(default=None, primary_key=True)
-    portfolio_id: str = Field(foreign_key="portfolios.id", index=True)
-    component_id: str = Field(default="", index=True)
-    strategy_name: str = Field(default="", index=True)
-    symbol: str = Field(default="", index=True)
-    timeframe: str = Field(default="", index=True)
-    weight: float = Field(default=1.0)
-    risk_config: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
-    settings: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
-    backtest_id: str = Field(default="", index=True)
-
-    @classmethod
-    def from_model(
-        cls,
-        *,
-        portfolio_id: str,
-        component_id: str,
-        component: PortfolioComponentModel,
-    ) -> "PortfolioComponentRecord":
-        return cls(
-            portfolio_id=portfolio_id,
-            component_id=component_id,
-            strategy_name=component.strategy_name,
-            symbol=component.symbol,
-            timeframe=component.timeframe,
-            weight=component.weight,
-            risk_config=component.risk_config or {},
-            settings=component.settings or {},
-            backtest_id=str(component.backtest_id or ""),
-        )
-
-    def to_model(self) -> PortfolioComponentModel:
-        return PortfolioComponentModel(
-            strategy_name=self.strategy_name or "",
-            symbol=self.symbol or "",
-            timeframe=self.timeframe or "1h",
-            weight=float(self.weight or 1.0),
-            risk_config=self.risk_config or {},
-            settings=self.settings or {},
-            backtest_id=self.backtest_id or None,
-        )
-
-
-_BACKTESTS_FK = "backtests.id"
-
-
-class TradeRecord(SQLModel, table=True):
-    __tablename__ = "trades"
-
-    id: int | None = Field(default=None, primary_key=True)
-    backtest_id: str = Field(foreign_key=_BACKTESTS_FK, index=True)
-    trade_nr: int = Field(index=True)
-    symbol: str = Field(default="", index=True)
-    direction: str = Field(default="LONG")
-    entry_time: str = Field(default="", index=True)
-    entry_price: float = Field(default=0.0)
-    quantity: float = Field(default=0.0)
-    position_size: float | None = Field(default=None)
-    risk_amount: float | None = Field(default=None)
-    risk_percent: float | None = Field(default=None)
-    exits: list[dict[str, Any]] = Field(
-        default_factory=list, sa_column=Column(JSON, nullable=False)
-    )
-    pnl: float = Field(default=0.0)
-    pnl_pct: float | None = Field(default=None)
-    fees: float | None = Field(default=None)
-    net_pnl: float | None = Field(default=None)
-    r_multiple: float | None = Field(default=None)
-    mae: float | None = Field(default=None)
-    mfe: float | None = Field(default=None)
-    holding_bars: int | None = Field(default=None)
-    exit_reason: str | None = Field(default=None)
-    meta: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
-    tags: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
-
-
-class EquityPoint(SQLModel, table=True):
-    __tablename__ = "equity_points"
-
-    id: int | None = Field(default=None, primary_key=True)
-    backtest_id: str = Field(foreign_key=_BACKTESTS_FK, index=True)
-    time: str = Field(sa_column=Column(String, index=True))
-    equity: float = Field(default=0.0)
-
-
-class DrawingRecord(SQLModel, table=True):
-    __tablename__ = "drawings"
-
-    id: int | None = Field(default=None, primary_key=True)
-    backtest_id: str = Field(foreign_key=_BACKTESTS_FK, index=True)
-    trade_nr: int | None = Field(default=None, index=True)
-    type: str = Field(default="", index=True)
-    data: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
-
-
-class IndicatorRecord(SQLModel, table=True):
-    __tablename__ = "indicators"
-
-    id: int | None = Field(default=None, primary_key=True)
-    backtest_id: str = Field(foreign_key=_BACKTESTS_FK, index=True)
-    series_nr: int = Field(default=0, index=True)
-    data: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
-
-
-class GridRecord(SQLModel, table=True):
-    """Model for grid strategy tester results stored in SQLite."""
-
-    __tablename__ = "grid_results"
-
-    id: str = Field(primary_key=True)
-    strategy: str = Field(index=True)
-    created_at: str = Field(default="", index=True)
-    symbols_json: list[str] = Field(
-        default_factory=list,
-        sa_column=Column("symbols", JSON, nullable=False),
-    )
-    timeframes_json: list[str] = Field(
-        default_factory=list,
-        sa_column=Column("timeframes", JSON, nullable=False),
-    )
-    results_json: dict[str, Any] = Field(
-        default_factory=dict,
-        sa_column=Column("results", JSON, nullable=False),
-    )
-    engine: str = Field(default="native", index=True)
-
-
-def _utcnow_naive() -> datetime:
-    """Timezone-aware UTC now, stored naive to keep the existing schema."""
-    return datetime.now(timezone.utc).replace(tzinfo=None)
-
-
-def utcnow_naive() -> datetime:
-    """Public alias for :func:`_utcnow_naive`.
-
-    The viewer needs the same clock the database writes with, and reaching into
-    a private name from another module is how two clocks start to drift.
-    """
-    return _utcnow_naive()
-
-
-def _normalize_optional_id(value: Any) -> str | None:
-    """Normalize an optional external id to a real ``None`` or a clean string.
-
-    Missing values (``None``), empty strings and whitespace-only strings all
-    collapse to ``None`` so they stay real SQL ``NULL`` (never the literal
-    ``"None"``). Any present value becomes its stripped string form.
-    """
-    if value is None:
-        return None
-    normalized = str(value).strip()
-    return normalized or None
-
-
-def _lift_optional_float(value: Any) -> float | None:
-    """A metadata value as a float column, or ``None`` when it is not one.
-
-    The quote snapshot columns are a projection of untrusted signal metadata:
-    a malformed value must degrade to NULL (the raw value stays in
-    ``metadata_json``), never raise inside ``save_live_signal`` and never be
-    stored as a number the broker did not send.
-    """
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return number if math.isfinite(number) else None
-
-
-def _lift_optional_text(value: Any) -> str | None:
-    """A metadata value as a text column, or ``None`` when absent/blank."""
-    if value is None:
-        return None
-    text_value = str(value).strip()
-    return text_value or None
-
-
-def _lift_optional_datetime(value: Any) -> datetime | None:
-    """A metadata timestamp (datetime or ISO-8601 text) as a datetime column.
-
-    Naive values are read as UTC, the same convention ``timestamp`` uses on
-    the way in. Anything unparseable degrades to ``None``: a timestamp that
-    cannot be read is "unknown", not "now".
-    """
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        parsed = value
-    elif isinstance(value, str):
-        try:
-            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-        except ValueError:
-            return None
-    else:
-        return None
-    try:
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc)
-    except (OverflowError, ValueError, TypeError):
-        # Producer-controlled stamps can name dates no datetime can hold
-        # (e.g. year 1 with a non-UTC offset); "unknown", never a raise.
-        return None
 
 
 #: Metadata keys projected into the ``live_signals`` quote-snapshot columns
@@ -735,11 +126,13 @@ _LIVE_SIGNAL_QUOTE_FLOAT_METADATA_KEYS = (
     "entry_quote_ask",
     "entry_quote_price",
 )
+
 _LIVE_SIGNAL_QUOTE_TEXT_METADATA_KEYS = (
     "entry_quote_side",
     "entry_quote_source",
     "entry_quote_time_source",
 )
+
 
 #: Metadata keys projected into the ``live_signals`` timing columns (#134).
 #: ``received_at`` is the producer-stated time (Discord message ``created_at``);
@@ -748,10 +141,12 @@ _LIVE_SIGNAL_QUOTE_TEXT_METADATA_KEYS = (
 #: process handled the message. ``timestamp`` is deliberately NOT a fallback:
 #: it is ambiguous producer-vs-processing time.
 _LIVE_SIGNAL_PRODUCER_AT_METADATA_KEYS = ("received_at", "signal_timestamp")
+
 _LIVE_SIGNAL_TIMING_METADATA_KEYS = {
     "producer_at": _LIVE_SIGNAL_PRODUCER_AT_METADATA_KEYS,
     "message_received_at": ("received_at_local",),
 }
+
 
 
 def _live_signal_quote_snapshot_fields(metadata: Mapping[str, Any]) -> dict[str, Any]:
@@ -791,6 +186,7 @@ def _live_signal_quote_snapshot_fields(metadata: Mapping[str, Any]) -> dict[str,
         )
         return {name: None for name in field_names}
     return fields
+
 
 
 class LiveSignalModel(SQLModel, table=True):
@@ -917,6 +313,7 @@ class LiveSignalModel(SQLModel, table=True):
         )
 
 
+
 class LiveExecutionModel(SQLModel, table=True):
     __tablename__ = "live_executions"
 
@@ -1011,6 +408,7 @@ class LiveExecutionModel(SQLModel, table=True):
         )
 
 
+
 class LiveSignalRejectionModel(SQLModel, table=True):
     """A live signal refused before its order reached the broker (#134).
 
@@ -1070,6 +468,7 @@ class LiveSignalRejectionModel(SQLModel, table=True):
     )
 
 
+
 class LiveBalanceModel(SQLModel, table=True):
     __tablename__ = "live_balances"
 
@@ -1097,6 +496,7 @@ class LiveBalanceModel(SQLModel, table=True):
             balance=self.balance,
             equity=self.equity,
         )
+
 
 
 class LiveLossBreakerStateModel(SQLModel, table=True):
@@ -1155,6 +555,7 @@ class LiveLossBreakerStateModel(SQLModel, table=True):
         )
 
 
+
 class LiveAccountModel(SQLModel, table=True):
     __tablename__ = "live_accounts"
 
@@ -1188,6 +589,7 @@ class LiveAccountModel(SQLModel, table=True):
         )
 
 
+
 class LiveAdapterStateModel(SQLModel, table=True):
     """Small persisted key/value store for adapter runtime state.
 
@@ -1218,6 +620,7 @@ class LiveAdapterStateModel(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=_utcnow_naive)
 
 
+
 def _adapter_state_part(value: Any, field_name: str) -> str:
     """One ``live_adapter_state`` key part, or a refusal.
 
@@ -1236,8 +639,10 @@ def _adapter_state_part(value: Any, field_name: str) -> str:
     return normalized
 
 
+
 def _adapter_state_id(account_id: str, key: str) -> str:
     return f"{account_id}|{key}"
+
 
 
 def get_live_adapter_state(account_id: str, key: str) -> dict[str, Any] | None:
@@ -1262,6 +667,7 @@ def get_live_adapter_state(account_id: str, key: str) -> dict[str, Any] | None:
     return dict(record.value_json)
 
 
+
 def set_live_adapter_state(
     account_id: str, key: str, value: Mapping[str, Any]
 ) -> None:
@@ -1284,6 +690,7 @@ def set_live_adapter_state(
         record.updated_at = _utcnow_naive()
         session.add(record)
         session.commit()
+
 
 
 class LiveControlAuditModel(SQLModel, table=True):
@@ -1315,6 +722,7 @@ class LiveControlAuditModel(SQLModel, table=True):
     )
 
 
+
 #: Reserved ``scope`` of the halt that covers every account. Refused as an account
 #: id on both sides: the account row cannot be created with it (see
 #: :func:`_assert_not_reserved_kill_switch_scope`), and a halt scope spelled that
@@ -1322,6 +730,7 @@ class LiveControlAuditModel(SQLModel, table=True):
 #: named ``global`` would otherwise be indistinguishable from the halt that covers
 #: everything, and halting it would halt the world.
 KILL_SWITCH_GLOBAL_SCOPE = "global"
+
 
 #: The halt modes, least restrictive first.
 #:
@@ -1336,6 +745,7 @@ KILL_SWITCH_GLOBAL_SCOPE = "global"
 #: global halt with a per-account one. Defined here, not there, because this is
 #: the layer that stores a mode and has to refuse one it cannot interpret.
 KILL_SWITCH_MODES: tuple[str, ...] = ("entries", "orders", "flatten")
+
 
 
 @dataclass(frozen=True)
@@ -1358,6 +768,7 @@ class LiveKillSwitchState:
         when, and who lifted it" stays answerable after the fact.
         """
         return self.cleared_at is None
+
 
 
 class LiveKillSwitchModel(SQLModel, table=True):
@@ -1394,6 +805,7 @@ class LiveKillSwitchModel(SQLModel, table=True):
             cleared_at=self.cleared_at,
             cleared_by=self.cleared_by,
         )
+
 
 
 class ServiceModel(SQLModel, table=True):
@@ -1456,6 +868,7 @@ class ServiceModel(SQLModel, table=True):
             last_attempt_at=self.last_attempt_at,
             created_at=self.created_at,
         )
+
 
 
 class LiveDeploymentModel(SQLModel, table=True):
@@ -1566,6 +979,7 @@ class LiveDeploymentModel(SQLModel, table=True):
         )
 
 
+
 class LiveDeploymentSubmissionClaimModel(SQLModel, table=True):
     """One in-flight submission lease per deployment.
 
@@ -1593,1516 +1007,6 @@ class LiveDeploymentSubmissionClaimModel(SQLModel, table=True):
     expires_at: datetime = Field(index=True)
 
 
-class BackgroundTaskRecord(SQLModel, table=True):
-    __tablename__ = "background_tasks"
-
-    id: str = Field(primary_key=True)
-    type: str = Field(index=True)
-    status: str = Field(index=True)
-    config_json: dict[str, Any] = Field(
-        default_factory=dict,
-        sa_column=Column("config_json", JSON, nullable=False),
-    )
-    progress_message: str = Field(default="")
-    name: str = Field(default="")
-    description: str = Field(default="")
-    source: str = Field(default="")
-    created_at: str = Field(default="", index=True)
-    updated_at: str = Field(default="", index=True)
-
-
-class VerificationEvidenceModel(SQLModel, table=True):
-    __tablename__ = "verification_evidence"
-
-    id: str = Field(primary_key=True)
-    run_id: str = Field(
-        sa_column=Column(String, nullable=False, unique=True, index=True),
-    )
-    component: str = Field(default="", index=True)
-    flow_name: str = Field(default="", index=True)
-    category: str = Field(default="", index=True)
-    status: str = Field(default=VerificationEvidenceStatus.SKIPPED.value, index=True)
-    started_at: str = Field(default="", index=True)
-    finished_at: str = Field(default="", index=True)
-    duration_seconds: float | None = Field(default=None)
-    git_sha: str = Field(default="", index=True)
-    environment: str = Field(default="", index=True)
-    mode: str = Field(default="", index=True)
-    metadata_json: dict[str, Any] = Field(
-        default_factory=dict,
-        sa_column=Column("metadata", JSON, nullable=False),
-    )
-    error_summary: str = Field(default="")
-    evidence_ref: str = Field(default="")
-    manual_validation_required: bool = Field(default=False, index=True)
-    source: str = Field(default="", index=True)
-    created_at: str = Field(default="", index=True)
-    updated_at: str = Field(default="", index=True)
-
-
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _parse_iso_datetime(value: str | None) -> datetime | None:
-    text = str(value or "").strip()
-    if not text:
-        return None
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
-
-
-def _safe_duration_seconds(
-    *,
-    started_at: str,
-    finished_at: str,
-    duration_seconds: float | None,
-) -> float | None:
-    if duration_seconds is not None:
-        try:
-            return max(float(duration_seconds), 0.0)
-        except (TypeError, ValueError):
-            return None
-    started_dt = _parse_iso_datetime(started_at)
-    finished_dt = _parse_iso_datetime(finished_at)
-    if started_dt is None or finished_dt is None:
-        return None
-    return max((finished_dt - started_dt).total_seconds(), 0.0)
-
-
-def _detect_git_sha() -> str:
-    global _CACHED_GIT_SHA
-    if _CACHED_GIT_SHA is not None:
-        return _CACHED_GIT_SHA
-
-    env_sha = str(os.environ.get("GIT_SHA", "")).strip()
-    if env_sha:
-        _CACHED_GIT_SHA = env_sha
-        return _CACHED_GIT_SHA
-
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=str(PROJECT_ROOT),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError:
-        _CACHED_GIT_SHA = ""
-        return _CACHED_GIT_SHA
-
-    _CACHED_GIT_SHA = result.stdout.strip() if result.returncode == 0 else ""
-    return _CACHED_GIT_SHA
-
-
-def _normalize_evidence_status(value: str) -> str:
-    normalized = str(value or "").strip().lower()
-    allowed = {item.value for item in VerificationEvidenceStatus}
-    if normalized not in allowed:
-        raise ValueError(f"Invalid verification evidence status '{value}'")
-    return normalized
-
-
-def _verification_evidence_core_fields(row: VerificationEvidenceModel) -> dict[str, Any]:
-    return {
-        "id": str(row.id),
-        "run_id": str(row.run_id or ""),
-        "component": str(row.component or ""),
-        "flow_name": str(row.flow_name or ""),
-        "category": str(row.category or ""),
-        "status": str(row.status or VerificationEvidenceStatus.SKIPPED.value),
-        "started_at": str(row.started_at or ""),
-        "finished_at": str(row.finished_at or ""),
-        "duration_seconds": (
-            float(row.duration_seconds) if row.duration_seconds is not None else None
-        ),
-        "git_sha": str(row.git_sha or ""),
-    }
-
-
-def _verification_evidence_context_fields(
-    row: VerificationEvidenceModel,
-) -> dict[str, Any]:
-    return {
-        "environment": str(row.environment or ""),
-        "mode": str(row.mode or ""),
-        "metadata": dict(row.metadata_json or {}),
-        "error_summary": str(row.error_summary or "") or None,
-        "evidence_ref": str(row.evidence_ref or "") or None,
-        "manual_validation_required": bool(row.manual_validation_required),
-        "source": str(row.source or ""),
-        "created_at": str(row.created_at or ""),
-        "updated_at": str(row.updated_at or ""),
-    }
-
-
-def _verification_evidence_payload(row: VerificationEvidenceModel) -> dict[str, Any]:
-    payload = _verification_evidence_core_fields(row)
-    payload.update(_verification_evidence_context_fields(row))
-    return payload
-
-
-def _serialize_verification_evidence(row: VerificationEvidenceModel) -> dict[str, Any]:
-    return _verification_evidence_payload(row)
-
-
-def _normalize_task_record(row: Any) -> BackgroundTaskRecord | None:
-    if row is None:
-        return None
-    if isinstance(row, BackgroundTaskRecord):
-        return row
-    if hasattr(row, "_mapping"):
-        values = list(row._mapping.values())
-        if values:
-            return _normalize_task_record(values[0])
-        return None
-    if isinstance(row, (tuple, list)):
-        return _normalize_task_record(row[0]) if row else None
-    return None
-
-
-@contextmanager
-def get_session() -> Iterator[Session]:
-    with Session(get_engine()) as session:
-        yield session
-
-
-def init_db() -> None:
-    global _DB_INITIALIZED
-    _warn_if_data_dir_drifted()
-    if _DB_INITIALIZED:
-        # The data directory may have moved (set_data_dir) since the last
-        # initialization; make sure it exists before any session touches it.
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        return
-
-    with _DB_INIT_LOCK:
-        if _DB_INITIALIZED:
-            return
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        SQLModel.metadata.create_all(get_engine())
-        _migrate_schema()
-        _DB_INITIALIZED = True
-
-
-def _table_column_names(connection: Connection, table_name: str) -> set[str]:
-    rows = connection.execute(text(f"PRAGMA table_info('{table_name}')")).fetchall()
-    return {str(row[1]) for row in rows}
-
-
-def _rebuild_live_signals_without_global_discord_unique(connection: Connection) -> None:
-    """Remove a SQLite table-backed global Discord UNIQUE without losing rows."""
-    table_sql = connection.execute(
-        text(
-            "SELECT sql FROM sqlite_master "
-            "WHERE type = 'table' AND name = 'live_signals'"
-        )
-    ).scalar_one_or_none()
-    if not table_sql:
-        raise RuntimeError("Cannot rebuild live_signals: table definition is missing")
-
-    discord_unique = re.compile(
-        r",?\s*(?:CONSTRAINT\s+(?:\"[^\"]+\"|`[^`]+`|\[[^\]]+\]|\w+)\s+)?"
-        r"UNIQUE\s*\(\s*(?:\"discord_message_id\"|`discord_message_id`|"
-        r"\[discord_message_id\]|discord_message_id)\s*\)",
-        flags=re.IGNORECASE,
-    )
-    rebuilt_sql, replacements = discord_unique.subn("", str(table_sql))
-    if replacements != 1:
-        raise RuntimeError(
-            "Cannot safely rebuild live_signals: expected exactly one table-backed "
-            "UNIQUE(discord_message_id) constraint"
-        )
-
-    index_sql = [
-        str(row[0])
-        for row in connection.execute(
-            text(
-                "SELECT sql FROM sqlite_master WHERE type = 'index' "
-                "AND tbl_name = 'live_signals' AND sql IS NOT NULL"
-            )
-        ).fetchall()
-        if row[0]
-    ]
-    column_names = [
-        str(row[1])
-        for row in connection.execute(text("PRAGMA table_info('live_signals')")).fetchall()
-    ]
-    quoted_columns = ", ".join(
-        connection.dialect.identifier_preparer.quote(column) for column in column_names
-    )
-
-    legacy_alter_table = int(
-        connection.execute(text("PRAGMA legacy_alter_table")).scalar_one()
-    )
-    try:
-        connection.execute(text("PRAGMA legacy_alter_table = ON"))
-        connection.execute(text("ALTER TABLE live_signals RENAME TO live_signals__discord_legacy"))
-        connection.execute(text(rebuilt_sql))
-        connection.execute(
-            text(
-                f"INSERT INTO live_signals ({quoted_columns}) "
-                f"SELECT {quoted_columns} FROM live_signals__discord_legacy"
-            )
-        )
-        connection.execute(text("DROP TABLE live_signals__discord_legacy"))
-    finally:
-        connection.execute(
-            text(f"PRAGMA legacy_alter_table = {legacy_alter_table}")
-        )
-    for statement in index_sql:
-        connection.execute(text(statement))
-
-
-def _add_live_signal_identity_columns(connection: Connection, column_names: set[str]) -> None:
-    """Add the columns required for deployment-scoped Discord identity."""
-    if "source" not in column_names:
-        connection.execute(
-            text("ALTER TABLE live_signals ADD COLUMN source TEXT NOT NULL DEFAULT 'internal'")
-        )
-    if "broker_order_id" not in column_names:
-        connection.execute(
-            text(
-                "ALTER TABLE live_signals "
-                "ADD COLUMN broker_order_id TEXT NOT NULL DEFAULT ''"
-            )
-        )
-    if "discord_message_id" not in column_names:
-        connection.execute(text("ALTER TABLE live_signals ADD COLUMN discord_message_id TEXT"))
-
-
-def _drop_live_signals_global_discord_unique_indexes(connection: Connection) -> bool:
-    """Drop every Discord-only global unique constraint on live_signals."""
-    # Named indexes can be dropped directly; SQLite table-backed constraints
-    # require one controlled transactional rebuild before the remaining
-    # migration continues.
-    table_rebuild_required = False
-    for row in connection.execute(text("PRAGMA index_list('live_signals')")).fetchall():
-        index_name = str(row[1])
-        is_unique = bool(row[2])
-        origin = str(row[3]) if len(row) > 3 else "c"
-        index_columns = [
-            str(info[2])
-            for info in connection.execute(
-                text(f"PRAGMA index_info({connection.dialect.identifier_preparer.quote(index_name)})")
-            ).fetchall()
-        ]
-        if is_unique and index_columns == ["discord_message_id"]:
-            if origin != "c":
-                table_rebuild_required = True
-                continue
-            quoted_name = connection.dialect.identifier_preparer.quote(index_name)
-            connection.execute(text(f"DROP INDEX {quoted_name}"))
-    if table_rebuild_required:
-        _rebuild_live_signals_without_global_discord_unique(connection)
-    return True
-
-
-def _backfill_live_signal_discord_message_ids(connection: Connection) -> None:
-    """Backfill discord_message_id from signal metadata after uniqueness drops."""
-    # Backfill only after global uniqueness is gone so legitimate historical
-    # fan-out rows in different deployments are not rejected mid-migration.
-    signals_to_fill = connection.execute(
-        text(
-            "SELECT id, metadata FROM live_signals "
-            "WHERE discord_message_id IS NULL OR discord_message_id = ''"
-        )
-    ).fetchall()
-    for sig_id, meta_json in signals_to_fill:
-        if not meta_json:
-            continue
-        try:
-            metadata = json.loads(meta_json) if isinstance(meta_json, str) else meta_json
-            discord_msg_id = metadata.get("discord_message_id")
-        except (TypeError, ValueError, AttributeError):
-            continue
-        if discord_msg_id:
-            connection.execute(
-                text(
-                    "UPDATE live_signals SET discord_message_id = :discord_message_id "
-                    "WHERE id = :id"
-                ),
-                {"discord_message_id": str(discord_msg_id), "id": sig_id},
-            )
-
-
-def _raise_on_duplicate_live_signal_discord_ids(connection: Connection) -> None:
-    """Refuse to create deployment-scoped uniqueness over conflicting rows."""
-    duplicate = connection.execute(
-        text(
-            "SELECT deployment_id, discord_message_id, COUNT(*) AS duplicate_count "
-            "FROM live_signals WHERE discord_message_id IS NOT NULL "
-            "GROUP BY deployment_id, discord_message_id HAVING COUNT(*) > 1 "
-            "LIMIT 1"
-        )
-    ).first()
-    if duplicate is not None:
-        raise RuntimeError(
-            "Cannot create deployment-scoped Discord uniqueness: live_signals "
-            "contains duplicate (deployment_id, discord_message_id) execution intents. "
-            "No rows were deleted; resolve the conflicting records explicitly."
-        )
-
-
-def _create_live_signal_discord_indexes(connection: Connection) -> None:
-    """Create the non-unique and deployment-scoped unique Discord indexes."""
-    connection.execute(
-        text(
-            "CREATE INDEX IF NOT EXISTS ix_live_signals_discord_message_id "
-            "ON live_signals(discord_message_id)"
-        )
-    )
-    connection.execute(
-        text(
-            "CREATE UNIQUE INDEX IF NOT EXISTS "
-            "uq_live_signals_deployment_discord_msg "
-            "ON live_signals(deployment_id, discord_message_id) "
-            "WHERE discord_message_id IS NOT NULL"
-        )
-    )
-
-
-def _migrate_live_signal_idempotency_key(connection: Connection) -> None:
-    """Add the idempotency_key column + deployment-scoped unique index (C1).
-
-    Non-Discord signals dedup on (deployment_id, idempotency_key) exactly
-    like Discord signals dedup on (deployment_id, discord_message_id).
-    """
-    column_names = _table_column_names(connection, "live_signals")
-    if not column_names:
-        return
-    if "idempotency_key" not in column_names:
-        connection.execute(text("ALTER TABLE live_signals ADD COLUMN idempotency_key TEXT"))
-    connection.execute(
-        text(
-            "CREATE INDEX IF NOT EXISTS ix_live_signals_idempotency_key "
-            "ON live_signals(idempotency_key)"
-        )
-    )
-    connection.execute(
-        text(
-            "CREATE UNIQUE INDEX IF NOT EXISTS "
-            "uq_live_signals_deployment_idempotency_key "
-            "ON live_signals(deployment_id, idempotency_key) "
-            "WHERE idempotency_key IS NOT NULL"
-        )
-    )
-
-
-def _migrate_live_signal_discord_identity(connection: Connection) -> None:
-    """Migrate Discord execution identity from global to deployment scope."""
-    column_names = _table_column_names(connection, "live_signals")
-    if not column_names:
-        return
-
-    _add_live_signal_identity_columns(connection, column_names)
-    _drop_live_signals_global_discord_unique_indexes(connection)
-    _backfill_live_signal_discord_message_ids(connection)
-    _raise_on_duplicate_live_signal_discord_ids(connection)
-    _create_live_signal_discord_indexes(connection)
-
-
-_FK_VIOLATION_REPORT_LIMIT = 10
-
-
-def _quote_identifier(name: str) -> str:
-    return '"' + str(name).replace('"', '""') + '"'
-
-
-def _describe_foreign_key_violations(connection: Connection, violations: list) -> str:
-    """Build the fail-closed error for a failed ``PRAGMA foreign_key_check``.
-
-    Names the blocking rows (table, rowid, the dangling value and the parent it points at, capped)
-    and says how to fix them, so an operator can act instead of guessing. Never raises: a problem
-    while describing must not mask the violation itself.
-    """
-    lines: list[str] = []
-    for violation in violations[:_FK_VIOLATION_REPORT_LIMIT]:
-        table, rowid, parent, fkid = violation[0], violation[1], violation[2], violation[3]
-        detail = ""
-        try:
-            fk_rows = connection.exec_driver_sql(
-                f"PRAGMA foreign_key_list({_quote_identifier(table)})"
-            ).fetchall()
-            column = next((row[3] for row in fk_rows if row[0] == fkid), None)
-            if column is not None and rowid is not None:
-                value = connection.exec_driver_sql(
-                    f"SELECT {_quote_identifier(column)} FROM {_quote_identifier(table)} "
-                    "WHERE rowid = ?",
-                    (rowid,),
-                ).scalar()
-                detail = f", {column}={value!r}"
-        except Exception:  # pragma: no cover - best-effort description only
-            logger.debug("Could not describe foreign key violation %r", violation, exc_info=True)
-        lines.append(f"  {table} rowid={rowid}{detail} -> missing row in {parent}")
-    extra = len(violations) - len(lines)
-    if extra > 0:
-        lines.append(f"  ... and {extra} more")
-    return (
-        f"Cannot safely migrate schema: foreign key violations remain "
-        f"({len(violations)} row(s); nothing was changed):\n"
-        + "\n".join(lines)
-        + "\nFix: re-point each row at an existing parent row, restore the missing parent, or "
-        "delete the orphan row after backing up the database, then restart."
-    )
-
-
-@contextmanager
-def _schema_migration_connection() -> Iterator[Connection]:
-    """Run SQLite schema changes with FK DDL disabled, then validate before commit."""
-    with get_engine().connect() as connection:
-        foreign_keys_enabled = int(
-            connection.execute(text("PRAGMA foreign_keys")).scalar_one()
-        )
-        connection.commit()
-        if foreign_keys_enabled:
-            connection.execute(text("PRAGMA foreign_keys = OFF"))
-            connection.commit()
-        try:
-            # Python's sqlite3 legacy transaction mode does not necessarily emit
-            # BEGIN for DDL. Start the transaction explicitly so ALTER/DROP INDEX
-            # statements roll back together with data backfills on any failure.
-            connection.exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
-            try:
-                yield connection
-                violations = connection.execute(text("PRAGMA foreign_key_check")).fetchall()
-                if violations:
-                    raise RuntimeError(_describe_foreign_key_violations(connection, violations))
-            except BaseException:
-                connection.rollback()
-                raise
-            else:
-                connection.commit()
-        finally:
-            if connection.in_transaction():
-                connection.rollback()
-            if foreign_keys_enabled:
-                connection.execute(text("PRAGMA foreign_keys = ON"))
-                connection.commit()
-
-
-def _add_live_deployment_columns(connection: Connection, column_names: set[str]) -> None:
-    """Add live_deployments signal-source and filter columns when missing."""
-    if "settings" not in column_names:
-        connection.execute(
-            text(
-                "ALTER TABLE live_deployments "
-                "ADD COLUMN settings JSON NOT NULL DEFAULT '{}'"
-            )
-        )
-    if "signal_source" not in column_names:
-        connection.execute(
-            text(
-                "ALTER TABLE live_deployments "
-                "ADD COLUMN signal_source TEXT NOT NULL DEFAULT 'internal'"
-            )
-        )
-    if "signal_config" not in column_names:
-        connection.execute(
-            text(
-                "ALTER TABLE live_deployments "
-                "ADD COLUMN signal_config JSON NOT NULL DEFAULT '{}'"
-            )
-        )
-    if "signal_source_type" not in column_names:
-        connection.execute(
-            text(
-                "ALTER TABLE live_deployments "
-                "ADD COLUMN signal_source_type TEXT NOT NULL DEFAULT 'internal'"
-            )
-        )
-        connection.execute(
-            text(
-                "UPDATE live_deployments "
-                "SET signal_source_type = LOWER(COALESCE(signal_source, 'internal')) "
-                "WHERE signal_source_type = 'internal'"
-            )
-        )
-    if "signal_source_id" not in column_names:
-        connection.execute(
-            text(
-                "ALTER TABLE live_deployments "
-                "ADD COLUMN signal_source_id TEXT NOT NULL DEFAULT ''"
-            )
-        )
-    if "symbol_filter" not in column_names:
-        connection.execute(
-            text(
-                "ALTER TABLE live_deployments "
-                "ADD COLUMN symbol_filter JSON NOT NULL DEFAULT '[]'"
-            )
-        )
-    if "stopped_enforced_at" not in column_names:
-        # The STOPPED enforcement ledger used to be a set in daemon memory, so a
-        # restart re-ran cancel/flatten for deployments that were already
-        # stopped. Persisting the stamp makes the ledger survive the process.
-        connection.execute(
-            text(
-                "ALTER TABLE live_deployments "
-                "ADD COLUMN stopped_enforced_at DATETIME"
-            )
-        )
-
-
-def _add_backtests_stat_columns(connection: Connection) -> None:
-    """Add the scalar stat columns to `backtests`, which were never migrated.
-
-    `sharpe_ratio`, `psr`, `cagr` and `p_value` exist in the production table and have done for some
-    time, but **no migration creates them**. They are absent from this model, so `create_all` never
-    made them, and there is no `_add_*_column` step for them either. Every database in existence
-    therefore splits two ways: production, where somebody added the columns by hand, and every other
-    database - a fresh install, a developer's sandbox, a test fixture - built from the model, where
-    they simply do not exist.
-
-    That is why the columns read `0.0` on 2,600 rows rather than being absent: on those rows the
-    *schema default* was taken, because nothing could write anything else.
-
-    It stayed invisible while the model ignored the columns, since nothing ever named them. It stops
-    being invisible the moment the model maps them, because then every `SELECT backtests.*` names
-    them and a database without them fails outright - which is exactly how this surfaced.
-
-    So the columns need the migration they should always have had. Definitions match production
-    exactly, verified read-only against the production database:
-
-        sharpe_ratio REAL NOT NULL DEFAULT 0.0
-        psr         REAL NOT NULL DEFAULT 0.0
-        cagr        REAL NOT NULL DEFAULT 0.0
-        p_value     REAL NOT NULL DEFAULT 1.0
-
-    `p_value` defaults to 1.0, not 0.0, because "no evidence against the null hypothesis" is the
-    correct value for a p-value that was never computed; 0.0 would assert the opposite.
-
-    No-ops when the columns are already present, so this is safe on production and on repeat runs.
-    """
-    column_names = _table_column_names(connection, "backtests")
-    if not column_names:
-        return
-    for column, ddl in (
-        ("sharpe_ratio", "REAL NOT NULL DEFAULT 0.0"),
-        ("psr", "REAL NOT NULL DEFAULT 0.0"),
-        ("cagr", "REAL NOT NULL DEFAULT 0.0"),
-        ("p_value", "REAL NOT NULL DEFAULT 1.0"),
-    ):
-        if column not in column_names:
-            connection.execute(
-                text(f"ALTER TABLE backtests ADD COLUMN {column} {ddl}")
-            )
-
-
-def _add_backtests_tags_column(connection: Connection) -> None:
-    """Add the tags column to legacy backtests tables."""
-    column_names = _table_column_names(connection, "backtests")
-    if column_names and "tags" not in column_names:
-        connection.execute(
-            text(
-                "ALTER TABLE backtests "
-                "ADD COLUMN tags JSON NOT NULL DEFAULT '[]'"
-            )
-        )
-
-
-def _add_live_account_columns(connection: Connection) -> None:
-    """Add broker identity columns to legacy live_accounts tables."""
-    column_names = _table_column_names(connection, "live_accounts")
-    if "ctid" not in column_names:
-        connection.execute(text("ALTER TABLE live_accounts ADD COLUMN ctid TEXT"))
-    if "broker_login" not in column_names:
-        connection.execute(text("ALTER TABLE live_accounts ADD COLUMN broker_login TEXT"))
-    # The model maps this now, so every `SELECT live_accounts.*` names it. A database built before
-    # that mapping existed does not have the column, and production's definition is NOT NULL
-    # DEFAULT 0 - matched here so a migrated database and a fresh one are the same shape.
-    if "is_demo" not in column_names:
-        connection.execute(
-            text("ALTER TABLE live_accounts ADD COLUMN is_demo BOOLEAN NOT NULL DEFAULT 0")
-        )
-    # The model declares `index=True`, which `create_all` turns into this index. `ADD COLUMN`
-    # cannot, so a migrated database would otherwise differ from a fresh one by exactly the index.
-    connection.execute(
-        text(
-            "CREATE INDEX IF NOT EXISTS ix_live_accounts_is_demo ON live_accounts (is_demo)"
-        )
-    )
-
-
-def _add_service_columns(connection: Connection) -> None:
-    """Add `services.last_attempt_at` to legacy tables.
-
-    Separate from `last_activity` on purpose: that column only advances on a
-    successful read, so a service failing for days shows the last time it worked.
-    The two questions - "when did this last work?" and "when did anyone last try?"
-    - need different answers, and conflating them makes a working retry look like
-    an idle process.
-    """
-    column_names = _table_column_names(connection, "services")
-    if "last_attempt_at" not in column_names:
-        connection.execute(
-            text("ALTER TABLE services ADD COLUMN last_attempt_at DATETIME")
-        )
-
-
-def _add_background_task_columns(connection: Connection) -> None:
-    """Add tracking columns to legacy background_tasks tables."""
-    column_names = _table_column_names(connection, "background_tasks")
-    if not column_names:
-        return
-    if "progress_message" not in column_names:
-        connection.execute(
-            text("ALTER TABLE background_tasks ADD COLUMN progress_message TEXT NOT NULL DEFAULT ''")
-        )
-    if "name" not in column_names:
-        connection.execute(
-            text("ALTER TABLE background_tasks ADD COLUMN name TEXT NOT NULL DEFAULT ''")
-        )
-    if "description" not in column_names:
-        connection.execute(
-            text("ALTER TABLE background_tasks ADD COLUMN description TEXT NOT NULL DEFAULT ''")
-        )
-    if "source" not in column_names:
-        connection.execute(
-            text("ALTER TABLE background_tasks ADD COLUMN source TEXT NOT NULL DEFAULT ''")
-        )
-    if "created_at" not in column_names:
-        connection.execute(
-            text("ALTER TABLE background_tasks ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
-        )
-    if "updated_at" not in column_names:
-        connection.execute(
-            text("ALTER TABLE background_tasks ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
-        )
-
-
-def _add_live_loss_breaker_state_columns(connection: Connection) -> None:
-    """Add ``live_loss_breaker_state.equity_anchor`` to legacy tables.
-
-    Deployment scopes anchor their synthetic equity to a persisted base
-    (``equity = equity_anchor + own trading P&L``) so P&L no deployment owns,
-    deposits/withdrawals and other deployments' P&L cannot move them. Existing
-    rows get NULL: they anchor on their next observation, continuing from
-    their last observed equity so the migration itself cannot trip a breaker.
-    """
-    column_names = _table_column_names(connection, "live_loss_breaker_state")
-    if column_names and "equity_anchor" not in column_names:
-        connection.execute(
-            text(
-                "ALTER TABLE live_loss_breaker_state "
-                "ADD COLUMN equity_anchor FLOAT"
-            )
-        )
-
-
-def _add_trade_columns(connection: Connection) -> None:
-    """Add risk and exit columns to legacy trades tables."""
-    column_names = _table_column_names(connection, "trades")
-    if not column_names:
-        return
-    if "position_size" not in column_names:
-        connection.execute(text("ALTER TABLE trades ADD COLUMN position_size FLOAT"))
-    if "risk_amount" not in column_names:
-        connection.execute(text("ALTER TABLE trades ADD COLUMN risk_amount FLOAT"))
-    if "risk_percent" not in column_names:
-        connection.execute(text("ALTER TABLE trades ADD COLUMN risk_percent FLOAT"))
-    if "exit_reason" not in column_names:
-        connection.execute(text("ALTER TABLE trades ADD COLUMN exit_reason TEXT"))
-
-
-def _add_backtests_equity_curve_column(connection: Connection) -> bool:
-    """Add equity_curve to backtests (for portfolio optimizer to read from SQLite)."""
-    column_names = _table_column_names(connection, "backtests")
-    if column_names and "equity_curve" not in column_names:
-        connection.execute(text("ALTER TABLE backtests ADD COLUMN equity_curve TEXT DEFAULT '[]'"))
-        return True
-    return "equity_curve" in column_names
-
-
-def _artifact_equity_curve(bt_id: str) -> list[Any]:
-    """Load an id-matched equity_curve payload from the legacy JSON artifact."""
-    artifact_path = DATA_DIR / "backtests" / f"{bt_id}.trades.json"
-    try:
-        payload = json.loads(artifact_path.read_text(encoding="utf-8"))
-        artifact_id = str(payload.get("meta", {}).get("id", ""))
-        candidate = payload.get("equity_curve", [])
-        if artifact_id == str(bt_id) and isinstance(candidate, list):
-            return candidate
-    except (OSError, TypeError, ValueError):
-        pass
-    return []
-
-
-def _equity_points_curve(connection: Connection, bt_id: str) -> list[dict[str, Any]]:
-    """Build a curve from normalized equity_points ordered by time then id."""
-    return [
-        {"time": row[0], "equity": row[1]}
-        for row in connection.execute(
-            text(
-                "SELECT time, equity FROM equity_points "
-                "WHERE backtest_id = :id ORDER BY time, id"
-            ),
-            {"id": bt_id},
-        ).fetchall()
-    ]
-
-
-def _backfill_backtest_equity_curves(connection: Connection) -> None:
-    """Backfill equity_curve for existing backtests with empty equity_curve."""
-    # Prefer normalized equity_points; fall back to the matching legacy JSON artifact.
-    backtests_to_fill = connection.execute(
-        text(
-            "SELECT id FROM backtests "
-            "WHERE equity_curve IS NULL OR equity_curve = '[]' OR equity_curve = ''"
-        )
-    ).fetchall()
-    for (bt_id,) in backtests_to_fill:
-        equity_curve = _equity_points_curve(connection, bt_id)
-        if not equity_curve and Path(str(bt_id)).name == str(bt_id):
-            equity_curve = _artifact_equity_curve(str(bt_id))
-        if equity_curve:
-            connection.execute(
-                text("UPDATE backtests SET equity_curve = :eq WHERE id = :id"),
-                {"eq": json.dumps(equity_curve), "id": bt_id},
-            )
-
-
-def _migrate_backtests_equity_curve(connection: Connection) -> None:
-    """Ensure the backtests.equity_curve column exists and is backfilled."""
-    has_equity_curve = _add_backtests_equity_curve_column(connection)
-    if has_equity_curve:
-        _backfill_backtest_equity_curves(connection)
-
-
-def _add_live_executions_broker_fill_id(connection: Connection) -> None:
-    """Add `live_executions.broker_fill_id`, the broker's per-fill identifier.
-
-    The dedupe key is a string this codebase assembled, so "were these two rows the same broker
-    fill?" is not answerable from the table afterwards. When two equal-sized fills on one order
-    collide - the case backlog item 1 is about - taking the key apart is the only evidence there is,
-    and it is ambiguous by construction.
-
-    Nullable with no default and no index: recorded evidence, not a constraint. Uniqueness stays
-    with `dedupe_key` and its partial unique index, and adapters with no such id leave this NULL.
-    No-ops when the column already exists.
-    """
-    column_names = _table_column_names(connection, "live_executions")
-    if not column_names:
-        return
-    if "broker_fill_id" not in column_names:
-        connection.execute(text("ALTER TABLE live_executions ADD COLUMN broker_fill_id INTEGER"))
-
-
-def _add_live_executions_broker_position_id(connection: Connection) -> None:
-    """Add `live_executions.broker_position_id`, the broker's per-position id (#422).
-
-    On a hedging book every entry opens its own position, so the id the broker states on the
-    entry fill (`deal.positionId`) is the cheapest exact record of which position an entry
-    opened - the exit resolver prefers it over re-deriving the mapping with an order-list
-    read. Nullable with no default and no index: recorded evidence, not a constraint, exactly
-    like `broker_fill_id`. No-ops when the column already exists.
-    """
-    column_names = _table_column_names(connection, "live_executions")
-    if not column_names:
-        return
-    if "broker_position_id" not in column_names:
-        connection.execute(
-            text("ALTER TABLE live_executions ADD COLUMN broker_position_id INTEGER")
-        )
-
-
-def _add_live_executions_actual_price_observed(connection: Connection) -> None:
-    """Add `live_executions.actual_price_observed`, the verdict on `actual_price`.
-
-    `actual_price` cannot say whether the broker stated a price at all: the resolver's "could not
-    be read" sentinel is `0.0`, so an omitted price, an explicitly-sent zero and a genuine zero
-    are one stored value. Anything derived from such a row is meaningless, and nothing on the
-    table said which rows those were.
-
-    Nullable, no default, unindexed: a row written before this column existed has *no verdict*,
-    which is a different fact from `observed` and must not be fabricated into one. Additive only -
-    no existing row changes, and a reader that ignores the column behaves exactly as before.
-
-    No-ops when the column already exists, because `init_db` runs on every process start.
-    """
-    column_names = _table_column_names(connection, "live_executions")
-    if not column_names:
-        return
-    if "actual_price_observed" not in column_names:
-        connection.execute(
-            text("ALTER TABLE live_executions ADD COLUMN actual_price_observed TEXT")
-        )
-
-
-def _add_live_signal_quote_snapshot_columns(connection: Connection) -> None:
-    """Add the #134 quote-snapshot and timing columns to ``live_signals``.
-
-    The #125 entry-deviation gate already persists the broker quote it judged
-    into signal metadata; these columns project it (plus the order timing
-    chain) so the slippage decomposition does not have to parse JSON. Every
-    column is nullable with no default: exits never pass the gate, rows
-    predating this change have no snapshot, and "no snapshot" must stay
-    distinguishable from a snapshot at zero. Additive only - no existing row
-    changes. No-ops when the columns already exist.
-    """
-    column_names = _table_column_names(connection, "live_signals")
-    if not column_names:
-        return
-    additions = {
-        "entry_quote_bid": "FLOAT",
-        "entry_quote_ask": "FLOAT",
-        "entry_quote_side": "TEXT",
-        "entry_quote_price": "FLOAT",
-        "entry_quote_time": "DATETIME",
-        "entry_quote_source": "TEXT",
-        "entry_quote_time_source": "TEXT",
-        "producer_at": "DATETIME",
-        "message_received_at": "DATETIME",
-        "order_submitted_at": "DATETIME",
-        "broker_ack_at": "DATETIME",
-    }
-    for name, ddl in additions.items():
-        if name not in column_names:
-            connection.execute(
-                text(f"ALTER TABLE live_signals ADD COLUMN {name} {ddl}")
-            )
-
-
-def _add_live_executions_order_context_columns(connection: Connection) -> None:
-    """Add the #134 order-context columns to ``live_executions``.
-
-    ``order_type`` is the broker's own label for the order a fill belongs to
-    and ``requested_qty`` the quantity it asked for, both in the fill's qty
-    units. Nullable with no default: a broker payload that does not state
-    them leaves NULL, which is "unknown", never an invented value.
-    """
-    column_names = _table_column_names(connection, "live_executions")
-    if not column_names:
-        return
-    if "order_type" not in column_names:
-        connection.execute(text("ALTER TABLE live_executions ADD COLUMN order_type TEXT"))
-    if "requested_qty" not in column_names:
-        connection.execute(text("ALTER TABLE live_executions ADD COLUMN requested_qty FLOAT"))
-
-
-_COMMISSION_NOT_NULL_RE = re.compile(
-    r"((?:\"commission\"|`commission`|\[commission\]|\bcommission\b)\s+[A-Za-z]+(?:\s*\([^)]*\))?)"
-    r"\s+NOT\s+NULL",
-    flags=re.IGNORECASE,
-)
-
-
-def _make_live_executions_commission_nullable(connection: Connection) -> bool:
-    """Relax ``live_executions.commission`` to nullable and un-fake the Alpaca crypto zeros (#124).
-
-    An unknown fee is NULL and ``0.0`` is reserved for a known zero. SQLite cannot drop a NOT NULL
-    constraint in place, so the table is rebuilt the same way `_migrate_live_signal_deployment_fk`
-    rebuilds `live_signals`: capture the index DDL before anything is dropped, reuse the table's own
-    CREATE text with only the constraint removed (a column-list rebuild loses the PRIMARY KEY and
-    the ``signal_id`` foreign key), copy, drop, rename, restore the indexes.
-
-    The data step runs only together with the rebuild, so it happens once. It turns ``0.0`` into
-    NULL on every Alpaca row whose zero is not a provable known zero: crypto in any accepted
-    spelling (``BTC/USD``, ``BTC-USD``, ``BTCUSD``), an orphan whose signal, deployment or account
-    row is missing (its broker is unknowable), and any symbol `shared.alpaca_symbols` cannot classify as an equity
-    (an option, a malformed symbol) - fail closed. Before #124 both Alpaca paths hard-coded
-    ``0.0`` - alpaca-py has no commission field - while crypto fills do carry a fee. Alpaca equity zeros are a known zero and
-    stay; other brokers' rows are not touched. The NULLs inside the backfill lookback get their
-    ``CFEE`` from `AlpacaLiveAdapter.backfill_commissions`; older ones stay NULL, which readers
-    report as "net PnL incomplete" - the truth, where ``0.0`` overstated it.
-
-    Returns True when the rebuild ran. No-ops when the column is already nullable or missing.
-    """
-    columns = connection.execute(text("PRAGMA table_info('live_executions')")).fetchall()
-    commission = next((row for row in columns if str(row[1]) == "commission"), None)
-    if commission is None or not int(commission[3]):
-        return False
-
-    index_ddl = [
-        row[0]
-        for row in connection.execute(
-            text(
-                "SELECT sql FROM sqlite_master WHERE type = 'index' "
-                "AND tbl_name = 'live_executions' AND sql IS NOT NULL"
-            )
-        ).fetchall()
-    ]
-    create_sql = connection.execute(
-        text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'live_executions'")
-    ).scalar_one_or_none()
-    if not create_sql:
-        raise RuntimeError("Cannot rebuild live_executions: table definition is missing")
-
-    new_create_sql, relaxed = _COMMISSION_NOT_NULL_RE.subn(r"\1", str(create_sql), count=2)
-    if relaxed != 1:
-        raise RuntimeError(
-            "Cannot safely rebuild live_executions: expected exactly one NOT NULL on commission"
-        )
-    new_create_sql, renamed = re.subn(
-        r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
-        r"(?:\"live_executions\"|`live_executions`|\[live_executions\]|live_executions)",
-        "CREATE TABLE live_executions__commission_new",
-        new_create_sql,
-        count=1,
-        flags=re.IGNORECASE,
-    )
-    if renamed != 1:
-        raise RuntimeError(
-            "Cannot rebuild live_executions: could not address the table in its own CREATE "
-            "statement"
-        )
-
-    column_list = ", ".join(
-        connection.dialect.identifier_preparer.quote(str(row[1])) for row in columns
-    )
-    foreign_keys_before = int(connection.execute(text("PRAGMA foreign_keys")).scalar_one())
-    legacy_alter_table_before = int(
-        connection.execute(text("PRAGMA legacy_alter_table")).scalar_one()
-    )
-    try:
-        connection.execute(text("PRAGMA foreign_keys=OFF"))
-        connection.execute(text("PRAGMA legacy_alter_table=ON"))
-        connection.execute(text("DROP TABLE IF EXISTS live_executions__commission_new"))
-        connection.execute(text(new_create_sql))
-        connection.execute(
-            text(
-                f"INSERT INTO live_executions__commission_new ({column_list}) "
-                f"SELECT {column_list} FROM live_executions"
-            )
-        )
-        connection.execute(text("DROP TABLE live_executions"))
-        connection.execute(
-            text("ALTER TABLE live_executions__commission_new RENAME TO live_executions")
-        )
-    finally:
-        connection.execute(text(f"PRAGMA legacy_alter_table={legacy_alter_table_before}"))
-        connection.execute(text(f"PRAGMA foreign_keys={foreign_keys_before}"))
-    for statement in index_ddl:
-        connection.execute(text(statement))
-
-    alpaca_zero_rows = connection.execute(
-        text(
-            "SELECT e.id, s.symbol FROM live_executions e"
-            " LEFT JOIN live_signals s ON s.id = e.signal_id"
-            " LEFT JOIN live_deployments d ON d.id = s.deployment_id"
-            " LEFT JOIN live_accounts a ON a.id = d.account_id"
-            # An orphan (signal/deployment/account row missing) has an undeterminable broker; the
-            # zero is only kept when it is provably an equity, so it joins the Alpaca rows.
-            " WHERE (a.broker IS NULL OR lower(a.broker) = 'alpaca') AND e.commission = 0.0"
-        )
-    ).fetchall()
-    # Classified from the symbol's data, not from a slash (`BTCUSD` is crypto too). Only a provable
-    # equity keeps its zero; crypto and anything undeterminable fail closed to unknown.
-    unfaked_ids = [
-        str(execution_id)
-        for execution_id, symbol in alpaca_zero_rows
-        if classify_alpaca_symbol(symbol) != "us_equity"
-    ]
-    for execution_id in unfaked_ids:
-        connection.execute(
-            text("UPDATE live_executions SET commission = NULL WHERE id = :id"),
-            {"id": execution_id},
-        )
-    unfaked = len(unfaked_ids)
-    logger.info(
-        "Rebuilt live_executions with a nullable commission; %s non-equity Alpaca fill(s) had a "
-        "hard-coded 0.0 commission and are now NULL (unknown), crypto until its CFEE is "
-        "backfilled",
-        unfaked,
-    )
-    return True
-
-
-_CTRADER_COMMISSION_COST_MIGRATION = "ctrader_commission_positive_cost_v1"
-
-
-def _migrate_ctrader_commission_to_cost(connection: Connection) -> bool:
-    """Convert existing cTrader ``live_executions.commission`` rows to a positive cost (#205).
-
-    Before the sign fix, cTrader rows stored ``ProtoOADeal.commission`` raw: a charge is a NEGATIVE
-    cash flow. The convention is now a positive cost for every broker (net = gross - commission), so
-    each cTrader row becomes ``abs`` of its stored value (maintainer decision 2026-11-16). Only
-    accounts whose broker is ``ctrader`` are touched, NULL (unknown) and zero stay as they are, and
-    a row whose broker cannot be determined (orphan) is left alone.
-
-    ``abs`` is not safe to repeat blindly: any negative row still in the table is legacy or
-    corrupt data, and a second pass would flip its sign. So the conversion is recorded in
-    ``schema_data_migrations`` and runs exactly once; ``init_db`` runs on every process start.
-
-    Returns True when the conversion ran. No-ops when it is already recorded.
-    """
-    connection.execute(
-        text(
-            "CREATE TABLE IF NOT EXISTS schema_data_migrations ("
-            "name TEXT NOT NULL PRIMARY KEY, applied_at TEXT NOT NULL)"
-        )
-    )
-    already_applied = connection.execute(
-        text("SELECT 1 FROM schema_data_migrations WHERE name = :name"),
-        {"name": _CTRADER_COMMISSION_COST_MIGRATION},
-    ).first()
-    if already_applied is not None:
-        return False
-
-    converted = 0
-    # Recorded even when the table is absent: a table created later only ever holds rows from the
-    # fixed adapter, and a converting re-run would turn their rebates into charges.
-    if _table_column_names(connection, "live_executions"):
-        converted = int(
-            connection.execute(
-                text(
-                    "UPDATE live_executions SET commission = abs(commission) "
-                    "WHERE commission < 0 AND signal_id IN ("
-                    "SELECT s.id FROM live_signals s "
-                    "JOIN live_deployments d ON d.id = s.deployment_id "
-                    "JOIN live_accounts a ON a.id = d.account_id "
-                    "WHERE lower(a.broker) = 'ctrader')"
-                )
-            ).rowcount
-            or 0
-        )
-    connection.execute(
-        text("INSERT INTO schema_data_migrations (name, applied_at) VALUES (:name, :now)"),
-        {
-            "name": _CTRADER_COMMISSION_COST_MIGRATION,
-            "now": datetime.now(timezone.utc).isoformat(),
-        },
-    )
-    logger.info(
-        "Converted %s cTrader live_executions commission(s) from the raw broker sign to a "
-        "positive cost",
-        converted,
-    )
-    return True
-
-
-def _migrate_live_executions_dedupe_key(connection: Connection) -> None:
-    """Add the dedupe_key column and its unique index to live_executions."""
-    execution_column_names = _table_column_names(connection, "live_executions")
-    if execution_column_names and "dedupe_key" not in execution_column_names:
-        connection.execute(text("ALTER TABLE live_executions ADD COLUMN dedupe_key TEXT"))
-    if _table_column_names(connection, "live_executions"):
-        connection.execute(
-            text(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_live_executions_dedupe_key "
-                "ON live_executions(dedupe_key) WHERE dedupe_key IS NOT NULL"
-            )
-        )
-
-
-_SMOKE_DEPLOYMENT_PREFIX = "ctrader-demo-smoke-"
-
-
-def _backfill_smoke_deployments(connection: Connection) -> int:
-    """Give smoke-sourced orphan signals the parent deployment row they were always meant to have.
-
-    ``live_smoke`` writes ``deployment_id = ctrader-demo-smoke-<account>`` but historically created
-    no deployment row, so those signals were invisible to every deployment-scoped query. This
-    recreates the row ``_ensure_ctrader_smoke_deployment`` writes on new runs. Where it has to
-    create one it names every symbol the orphaned signals traded, because the backfill sees all of
-    them at once while a single run only knows its own; an adopted row keeps the symbols it already
-    carries, since rewriting a JSON column inside the migration would turn one malformed value into
-    a startup failure.
-
-    Three deliberate restrictions, each a guard against fabricating a trading record:
-
-    * only ids carrying the smoke prefix are touched - anything else is somebody's real deployment;
-    * the account must already exist in ``live_accounts``, because ``live_deployments.account_id``
-      carries a foreign key and an invented account would be worse than an orphan;
-    * the row is ``PAUSED`` with the smoke label as ``strategy_name``, following the existing
-      ``discord::`` convention for synthetic deployments, so no runner trades it.
-
-    **Adoption, not just creation.** ``live_deployments.id`` is typed ``uuid.UUID`` on
-    ``LiveDeploymentConfig``, so the readable label lives in ``strategy_name`` and the key is a
-    UUID. That means a parent can already exist under the same label with a different key - the
-    shape left by a run that predates this backfill - and the signals naming the label are still
-    orphans.
-    An earlier version skipped that case, which left the signals orphaned *and* the parent present:
-    the migration then failed its ``foreign_key_check`` and ``init_db()`` raised. So an existing
-    parent is adopted and the signals are repointed at it, exactly as a newly created one is.
-
-    Never deletes. Non-smoke orphans are left untouched and reported.
-
-    Returns the number of smoke deployment rows created *or* adopted.
-    """
-    column_names = _table_column_names(connection, "live_deployments")
-    signal_columns = _table_column_names(connection, "live_signals")
-    if "account_id" not in column_names or "deployment_id" not in signal_columns:
-        return 0
-
-    orphans = connection.execute(
-        text(
-            "SELECT s.deployment_id, s.symbol "
-            "FROM live_signals s "
-            "WHERE s.deployment_id LIKE :prefix "
-            "AND s.deployment_id NOT IN (SELECT id FROM live_deployments)"
-        ),
-        {"prefix": _SMOKE_DEPLOYMENT_PREFIX + "%"},
-    ).fetchall()
-    if not orphans:
-        return 0
-
-    # One row per deployment, not per signal: the same smoke label covers every signal of that
-    # account, so iterating the pairs would count a deployment twice and give its `symbols` column
-    # whichever symbol happened to come back first.
-    symbols_by_deployment: dict[str, set[str]] = {}
-    for deployment_id, symbol in orphans:
-        symbols = symbols_by_deployment.setdefault(str(deployment_id), set())
-        if symbol:
-            symbols.add(str(symbol).upper())
-
-    resolved = 0
-    for deployment_id, symbols in symbols_by_deployment.items():
-        account_id = str(deployment_id)[len(_SMOKE_DEPLOYMENT_PREFIX):].strip()
-        if not account_id:
-            continue
-        known = connection.execute(
-            text("SELECT 1 FROM live_accounts WHERE id = :id"), {"id": account_id}
-        ).first()
-        if known is None:
-            # Refuse to invent an account. Leave the orphan and let the FK stay blocked.
-            logger.warning(
-                "Leaving smoke orphan %s: account %s is not in live_accounts",
-                deployment_id,
-                account_id,
-            )
-            continue
-        # A readable lookup keys on `strategy_name`, because the id is a UUID.
-        # `strategy_name` is not unique, so adoption must be unambiguous: more than one candidate,
-        # or a candidate that belongs to a different account, would make "the" parent a guess.
-        # Re-parenting signals onto the wrong deployment is worse than refusing to start.
-        candidates = connection.execute(
-            text(
-                "SELECT id, account_id FROM live_deployments "
-                "WHERE strategy_name = :name ORDER BY id"
-            ),
-            {"name": deployment_id},
-        ).fetchall()
-        if len(candidates) > 1:
-            raise RuntimeError(
-                f"Cannot safely adopt a parent for smoke signals labelled {deployment_id!r}: "
-                f"{len(candidates)} live_deployments rows share that strategy_name "
-                f"(ids: {', '.join(str(c[0]) for c in candidates[:10])}). Remove or rename the "
-                "extra rows so exactly one remains, then restart."
-            )
-        if candidates and str(candidates[0][1]) != account_id:
-            raise RuntimeError(
-                f"Cannot safely adopt live_deployments row {candidates[0][0]} for smoke signals "
-                f"labelled {deployment_id!r}: it belongs to account {candidates[0][1]!r}, the "
-                f"label names account {account_id!r}. Fix the row's account_id or rename it, "
-                "then restart."
-            )
-        existing = candidates[0] if candidates else None
-        if existing is not None:
-            new_id = str(existing[0])
-        else:
-            new_id = str(uuid4())
-            # Naive UTC, like every other timestamp in this schema: an aware ISO string carries a
-            # `+00:00` suffix that sorts and parses differently from the rows around it.
-            now = _utcnow_naive().isoformat(sep=" ")
-            connection.execute(
-                text(
-                    "INSERT INTO live_deployments "
-                    "(id, strategy_name, account_id, symbols, timeframe, status, "
-                    " signal_source, signal_source_type, signal_source_id, symbol_filter, "
-                    " signal_config, settings, created_at, updated_at) "
-                    "VALUES (:new_id, :name, :account_id, :symbols, '1m', 'PAUSED', "
-                    " 'smoke', 'internal', '', '[]', '{}', '{}', :now, :now)"
-                ),
-                {
-                    "new_id": new_id,
-                    "name": deployment_id,
-                    "account_id": account_id,
-                    "symbols": json.dumps(sorted(symbols)),
-                    "now": now,
-                },
-            )
-        # The signals still name the descriptive label, which is `strategy_name` rather than `id`.
-        # Repoint them, or the parent exists and every signal is still orphaned - the state this
-        # function exists to leave behind.
-        connection.execute(
-            text("UPDATE live_signals SET deployment_id = :new WHERE deployment_id = :old"),
-            {"new": new_id, "old": deployment_id},
-        )
-        resolved += 1
-    if resolved:
-        logger.info("Backfilled %d smoke deployment row(s) for orphaned signals", resolved)
-    return resolved
-
-
-def _migrate_live_signal_deployment_fk(connection: Connection) -> bool:
-    """Add the ``live_signals.deployment_id -> live_deployments.id`` foreign key.
-
-    SQLite cannot add a foreign key to an existing table, so the table is rebuilt: capture index DDL
-    *before* dropping, create the new table, copy, drop, rename, restore indexes.
-
-    Three traps this step exists to avoid:
-
-    * reading index DDL after ``DROP TABLE`` silently loses every index, because the drop removes
-      them. ``PRAGMA foreign_key_check`` validates referential integrity only and never notices.
-    * copying rows that violate the new constraint. That is not caught here either - the surrounding
-      ``_schema_migration_connection`` runs ``foreign_key_check`` and raises, rolling the whole
-      migration back. So this is safe to attempt while orphans remain: it either lands or changes
-      nothing.
-    * ``live_executions.signal_id`` already references ``live_signals(id)`` - a foreign key this
-      migration does not own and must not drop. With enforcement on, ``DROP TABLE live_signals`` is
-      refused *even when every dependent row has been removed*, because the surviving executions
-      point at rows inside the table being dropped. Measured on a production clone: the migration
-      failed at exactly that statement with no orphan rows left. So enforcement is off for the whole
-      swap; ``_schema_migration_connection`` turns it back on after the commit, and this function
-      restores both pragmas best-effort in a ``finally``. That restore is only real for
-      ``legacy_alter_table``: SQLite ignores a ``foreign_keys`` change made inside a transaction,
-      so for a direct caller inside one the outer context manager is what re-enables it.
-
-    Called from ``_migrate_schema``, after ``_backfill_smoke_deployments`` has parented what it can.
-    On a database that still carries a non-smoke orphan the rebuild lands, the surrounding
-    ``foreign_key_check`` reports the violation and the whole migration rolls back - so this is
-    fail-closed, not silent.
-
-    Returns True when the rebuild ran.
-    """
-    if any(
-        row[3] == "deployment_id"
-        for row in connection.execute(text("PRAGMA foreign_key_list(live_signals)")).fetchall()
-    ):
-        return False
-
-    # Capture index DDL before anything is dropped: DROP TABLE removes the indexes with it, and
-    # foreign_key_check validates referential integrity only, so lost indexes go unnoticed.
-    index_ddl = [
-        row[0]
-        for row in connection.execute(
-            text(
-                "SELECT sql FROM sqlite_master WHERE type = 'index' "
-                "AND tbl_name = 'live_signals' AND sql IS NOT NULL"
-            )
-        ).fetchall()
-    ]
-    create_sql = connection.execute(
-        text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'live_signals'")
-    ).scalar_one_or_none()
-    if not create_sql:
-        return False
-
-    # Reuse the real CREATE TABLE text and splice the constraint in just before the closing paren.
-    # Rebuilding from a column-name list silently drops PRIMARY KEY, which makes live_signals.id no
-    # longer unique - and live_executions has an FK to it, so every later pragma raises
-    # "foreign key mismatch" and the database is left unusable. The column-list approach was tried
-    # and failed exactly that way.
-    closing = create_sql.rstrip().rfind(")")
-    if closing == -1:
-        return False
-    body = create_sql.rstrip()[:closing].rstrip()
-    if body.endswith(","):
-        body = body[:-1]
-    new_create_sql = (
-        f"{body},\n\tFOREIGN KEY (deployment_id) REFERENCES live_deployments (id)\n)"
-    )
-
-    # The table name is rewritten through a pattern rather than `str.replace`, because SQLite may
-    # store it quoted: a rebuild that succeeds leaves `CREATE TABLE "live_signals" (...)` behind,
-    # and a plain replace of the unquoted spelling would then match nothing - so a second run (after
-    # the FK was lost some other way) would recreate `live_signals` while it still existed.
-    new_create_sql, replacements = re.subn(
-        r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
-        r"(?:\"live_signals\"|`live_signals`|\[live_signals\]|live_signals)",
-        "CREATE TABLE live_signals__fk_new",
-        new_create_sql,
-        count=1,
-        flags=re.IGNORECASE,
-    )
-    if replacements != 1:
-        raise RuntimeError(
-            "Cannot rebuild live_signals: could not address the table in its own CREATE statement"
-        )
-
-    columns = [
-        str(row[1])
-        for row in connection.execute(text("PRAGMA table_info('live_signals')")).fetchall()
-    ]
-    if not columns:
-        return False
-    column_list = ", ".join(
-        connection.dialect.identifier_preparer.quote(column) for column in columns
-    )
-
-    # `foreign_keys` must be OFF for the whole swap, not just around the DROP. SQLite ignores the
-    # pragma while a transaction is open, so setting it mid-transaction leaves enforcement ON and
-    # the DROP is still refused. `_schema_migration_connection` already disables it before BEGIN and
-    # re-enables it after the commit; the pair below is for callers that do not, and only the
-    # `legacy_alter_table` half takes effect inside a transaction.
-    #
-    # legacy_alter_table keeps RENAME from rewriting the live_executions -> live_signals reference.
-    foreign_keys_before = int(connection.execute(text("PRAGMA foreign_keys")).scalar_one())
-    legacy_alter_table_before = int(
-        connection.execute(text("PRAGMA legacy_alter_table")).scalar_one()
-    )
-    try:
-        connection.execute(text("PRAGMA foreign_keys=OFF"))
-        connection.execute(text("PRAGMA legacy_alter_table=ON"))
-        connection.execute(text("DROP TABLE IF EXISTS live_signals__fk_new"))
-        connection.execute(text(new_create_sql))
-        connection.execute(
-            text(
-                f"INSERT INTO live_signals__fk_new ({column_list}) "
-                f"SELECT {column_list} FROM live_signals"
-            )
-        )
-        connection.execute(text("DROP TABLE live_signals"))
-        connection.execute(text("ALTER TABLE live_signals__fk_new RENAME TO live_signals"))
-    finally:
-        connection.execute(text(f"PRAGMA legacy_alter_table={legacy_alter_table_before}"))
-        connection.execute(text(f"PRAGMA foreign_keys={foreign_keys_before}"))
-    for statement in index_ddl:
-        connection.execute(text(statement))
-    logger.info("Rebuilt live_signals with the deployment_id foreign key")
-    return True
-
-
-def _has_unique_index_on_column(connection: Connection, table: str, column: str) -> bool:
-    """True when ``table`` already enforces UNIQUE on exactly ``column``.
-
-    Covers both shapes SQLite can hold: a named index and the implicit
-    ``sqlite_autoindex_*`` behind a table-level UNIQUE constraint, which is what
-    ``SQLModel.metadata.create_all`` produces from the model declaration. A
-    database created fresh therefore needs no migration, and one created before
-    the constraint existed gets a named unique index instead.
-    """
-    quoted_table = connection.dialect.identifier_preparer.quote(table)
-    for row in connection.execute(text(f"PRAGMA index_list({quoted_table})")).fetchall():
-        if not bool(row[2]):  # row[2] is the "unique" flag
-            continue
-        index_name = str(row[1])
-        quoted_index = connection.dialect.identifier_preparer.quote(index_name)
-        indexed_columns = [
-            str(info[2])
-            for info in connection.execute(
-                text(f"PRAGMA index_info({quoted_index})")
-            ).fetchall()
-        ]
-        if indexed_columns == [column]:
-            return True
-    return False
-
-
-def _prune_duplicate_submission_claims(connection: Connection) -> int:
-    """Collapse concurrent claims for one deployment down to the live one.
-
-    A plain unique index cannot be created while two rows share a deployment, and
-    refusing the migration would take the whole database down for every caller,
-    which is a worse outcome than collapsing the duplicates.
-
-    The keeper is the **in-flight** lease, not merely the one with the latest
-    ``expires_at``. A lease that has not expired is a submission that may still
-    be at the broker, and deleting it would let a second dispatcher submit a
-    duplicate; an expired lease is evidence that an outcome was never observed.
-    So in-flight wins over expired unconditionally, and only among in-flight
-    leases does the latest expiry (the most remaining runway) decide. When every
-    lease has expired, the latest one is kept so the deployment stays claimable.
-    """
-    duplicated = connection.execute(
-        text(
-            "SELECT deployment_id FROM live_deployment_submission_claims "
-            "GROUP BY deployment_id HAVING COUNT(*) > 1"
-        )
-    ).fetchall()
-    now = _utcnow_naive()
-    removed = 0
-    for (deployment_id,) in duplicated:
-        keeper = connection.execute(
-            text(
-                "SELECT token FROM live_deployment_submission_claims "
-                "WHERE deployment_id = :deployment_id "
-                "ORDER BY (expires_at > :now) DESC, "
-                "expires_at DESC, claimed_at DESC, token DESC LIMIT 1"
-            ),
-            {"deployment_id": str(deployment_id), "now": now},
-        ).first()
-        if keeper is None:  # pragma: no cover - the group is non-empty by query
-            continue
-        result = connection.execute(
-            text(
-                "DELETE FROM live_deployment_submission_claims "
-                "WHERE deployment_id = :deployment_id AND token != :token"
-            ),
-            {"deployment_id": str(deployment_id), "token": str(keeper[0])},
-        )
-        dropped = int(result.rowcount or 0)
-        removed += dropped
-        logger.warning(
-            "Collapsed concurrent live deployment submission claims to satisfy the "
-            "one-lease-per-deployment invariant; the extra leases were superseded",
-            extra={"data": {"deployment_id": str(deployment_id), "dropped": dropped}},
-        )
-    return removed
-
-
-def _migrate_live_submission_claim_uniqueness(connection: Connection) -> None:
-    """Make the live submission claim mutually exclusive per deployment.
-
-    ``deployment_id`` used to carry only a non-unique index, so two dispatchers
-    could both claim the same ACTIVE deployment and both submit. The claim is
-    the only thing standing between a stale "still ACTIVE" snapshot and a real
-    broker order, so the uniqueness is enforced by the database itself.
-    """
-    if not _table_column_names(connection, "live_deployment_submission_claims"):
-        return
-    if _has_unique_index_on_column(
-        connection, "live_deployment_submission_claims", "deployment_id"
-    ):
-        return
-    _prune_duplicate_submission_claims(connection)
-    connection.execute(
-        text(
-            "CREATE UNIQUE INDEX IF NOT EXISTS "
-            "uq_live_deployment_submission_claims_deployment "
-            "ON live_deployment_submission_claims(deployment_id)"
-        )
-    )
-
-
-def _migrate_schema() -> None:
-    with _schema_migration_connection() as connection:
-        # The column migrations must stay ahead of the backfill: `_backfill_smoke_deployments`
-        # inserts a `live_deployments` row naming `signal_source`, `settings` and friends, which do
-        # not exist on a legacy table until `_add_live_deployment_columns` has run.
-        _add_live_deployment_columns(
-            connection, _table_column_names(connection, "live_deployments")
-        )
-        _add_backtests_tags_column(connection)
-        _add_backtests_stat_columns(connection)
-        _add_live_account_columns(connection)
-        _add_service_columns(connection)
-        _add_background_task_columns(connection)
-        _add_trade_columns(connection)
-        _add_live_loss_breaker_state_columns(connection)
-
-        # Parent the smoke-sourced orphans before the FK is added, so the rebuild never copies a
-        # row that violates the constraint it is introducing. On a database whose only orphans are
-        # smoke-shaped this makes the FK land; anything left over keeps the migration fail-closed
-        # via `foreign_key_check` at the end of `_schema_migration_connection`.
-        _backfill_smoke_deployments(connection)
-        _migrate_live_signal_deployment_fk(connection)
-
-        _migrate_live_signal_discord_identity(connection)
-        _migrate_live_signal_idempotency_key(connection)
-        _migrate_live_submission_claim_uniqueness(connection)
-        _add_live_signal_quote_snapshot_columns(connection)
-
-        _migrate_backtests_equity_curve(connection)
-        _migrate_live_executions_dedupe_key(connection)
-        _add_live_executions_broker_fill_id(connection)
-        _add_live_executions_actual_price_observed(connection)
-        _add_live_executions_order_context_columns(connection)
-        _add_live_executions_broker_position_id(connection)
-        # Last of the additive columns before the rebuild: the rebuild copies every column,
-        # so the additive ones must already exist.
-        _make_live_executions_commission_nullable(connection)
-        # Independent of the rebuild (both run in one transaction); the rebuild copies whatever
-        # sign the rows hold, so the order is not load-bearing.
-        _migrate_ctrader_commission_to_cost(connection)
-
 
 def _find_existing_live_signal(
     session: Session, deployment_id: str, discord_msg_id: str
@@ -3114,6 +1018,7 @@ def _find_existing_live_signal(
         .where(LiveSignalModel.discord_message_id == discord_msg_id)
         .limit(1)
     ).first()
+
 
 
 def _find_existing_live_signal_by_idempotency_key(
@@ -3128,9 +1033,11 @@ def _find_existing_live_signal_by_idempotency_key(
     ).first()
 
 
+
 # metadata_json key holding broker order ids that conflicted with a signal's tracked id.
 # Reserved for the conflict ledger: producer-supplied values under this key are dropped.
 BROKER_ORDER_CONFLICTS_KEY = "conflicting_broker_order_ids"
+
 
 
 def _conflicting_broker_order_ids(metadata: Mapping[str, Any]) -> list[str]:
@@ -3148,6 +1055,7 @@ def _conflicting_broker_order_ids(metadata: Mapping[str, Any]) -> list[str]:
     return [str(item).strip() for item in raw if str(item).strip()]
 
 
+
 def _log_duplicate_live_signal_skipped(record: LiveSignalModel) -> None:
     """Log the one duplicate shape that needs no ledger change (shared by both skip paths)."""
     logger.info(
@@ -3155,15 +1063,19 @@ def _log_duplicate_live_signal_skipped(record: LiveSignalModel) -> None:
     )
 
 
+
 #: What :func:`_pause_live_deployment_for_conflict` reports about the halt.
 #: "PAUSED": this call wrote the pause. "already-halted": the deployment was already
 #: PAUSED or STOPPED, so no new halt was needed (a redelivered conflict).
 CONFLICT_HALT_PAUSED = "PAUSED"
+
 CONFLICT_HALT_ALREADY_HALTED = "already-halted"
+
 
 #: The status a deployment may open a new position from (#126 decision: a pause or a stop
 #: blocks entries in every wording of the rule).
 LIVE_DISPATCH_ENTRY_STATUSES: tuple[str, ...] = ("ACTIVE",)
+
 
 #: The statuses a deployment may close a position from. PAUSED is included on purpose
 #: (#126 decision): "stop opening new positions" must not also stop a deployment closing
@@ -3181,9 +1093,11 @@ LIVE_DISPATCH_ENTRY_STATUSES: tuple[str, ...] = ("ACTIVE",)
 #: request payload can widen them.
 LIVE_DISPATCH_EXIT_STATUSES: tuple[str, ...] = ("ACTIVE", "PAUSED")
 
+
 #: The statuses a conflict halt never touches: they are a stronger operator intent (or a
 #: row that is already halted), so a re-pause must leave them exactly as they are.
 CONFLICT_HALT_EXEMPT_STATUSES: tuple[str, ...] = ("PAUSED", "STOPPED")
+
 
 
 def _pause_live_deployment_for_conflict(session: Session, deployment_id: object) -> str:
@@ -3227,6 +1141,7 @@ def _pause_live_deployment_for_conflict(session: Session, deployment_id: object)
     return CONFLICT_HALT_PAUSED
 
 
+
 def pause_live_deployment_for_order_conflict(deployment_id: str) -> str:
     """Pause one deployment for an unresolved broker order id conflict, atomically.
 
@@ -3263,6 +1178,7 @@ def pause_live_deployment_for_order_conflict(deployment_id: str) -> str:
         )
         session.commit()
     return CONFLICT_HALT_PAUSED if int(result.rowcount or 0) == 1 else CONFLICT_HALT_ALREADY_HALTED
+
 
 
 def _reconcile_existing_live_signal(
@@ -3352,6 +1268,7 @@ def _reconcile_existing_live_signal(
     )
 
 
+
 def save_live_signal(signal: LiveSignal) -> tuple[str, bool]:
     """Persist a signal and return ``(canonical_signal_id, created)``.
 
@@ -3431,6 +1348,7 @@ def save_live_signal(signal: LiveSignal) -> tuple[str, bool]:
     return record_id, True
 
 
+
 def _live_signal_rejection_dedupe_key(
     signal: LiveSignal,
     *,
@@ -3472,6 +1390,7 @@ def _live_signal_rejection_dedupe_key(
         ]
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
 
 
 def save_live_signal_rejection(
@@ -3557,6 +1476,7 @@ def save_live_signal_rejection(
     return True
 
 
+
 def _auto_execution_dedupe_key(execution: LiveExecution) -> str:
     """Deterministic dedupe key for a fill whose caller supplied none (C1, #127).
 
@@ -3587,6 +1507,7 @@ def _auto_execution_dedupe_key(execution: LiveExecution) -> str:
     )
 
 
+
 def _log_dedupe_key_owned_by_other_signal(
     existing: LiveExecutionModel, incoming_signal_id: str, dedupe_key: str | None
 ) -> None:
@@ -3603,6 +1524,7 @@ def _log_dedupe_key_owned_by_other_signal(
         existing.signal_id,
         incoming_signal_id,
     )
+
 
 
 def _insert_live_execution_locked(session: Session, record: LiveExecutionModel) -> bool:
@@ -3652,6 +1574,7 @@ def _insert_live_execution_locked(session: Session, record: LiveExecutionModel) 
     return True
 
 
+
 def save_live_execution(execution: LiveExecution) -> bool:
     """Persist a fill. Returns False when a duplicate (same dedupe_key) was skipped."""
     init_db()
@@ -3667,6 +1590,7 @@ def save_live_execution(execution: LiveExecution) -> bool:
         except Exception:
             session.rollback()
             raise
+
 
 
 def save_live_execution_up_to_cumulative(
@@ -3850,6 +1774,7 @@ def save_live_execution_up_to_cumulative(
             raise
 
 
+
 #: A derived remainder price must lie within this fraction of the order's own ``filled_avg_price``
 #: (review of #143). The average is a quantity-weighted mean of every fill of the ONE order, and
 #: the orders this platform submits (market and bracket entries) fill within seconds, so a real
@@ -3859,6 +1784,7 @@ def save_live_execution_up_to_cumulative(
 #: the market moved - and the cost of a false rejection is bounded: the quantity is still recorded
 #: (`derived_unavailable`), only PnL is reported incomplete.
 REMAINDER_PRICE_MAX_REL_DEVIATION = 0.10
+
 
 
 def _derive_remainder_price(
@@ -3934,11 +1860,13 @@ def _derive_remainder_price(
     return None
 
 
+
 def _naive_utc(value: datetime) -> datetime:
     """``value`` as the naive UTC wall time SQLite stores, so bounds compare like with like."""
     if value.tzinfo is None:
         return value
     return value.astimezone(timezone.utc).replace(tzinfo=None)
+
 
 
 def _account_execution_rows_query(account_id: str) -> SelectOfScalar:
@@ -3948,6 +1876,7 @@ def _account_execution_rows_query(account_id: str) -> SelectOfScalar:
         .join(LiveDeploymentModel, LiveDeploymentModel.id == LiveSignalModel.deployment_id)
         .where(LiveDeploymentModel.account_id == account_id)
     )
+
 
 
 def _commission_backfill_row(execution: LiveExecutionModel, signal: LiveSignalModel) -> dict:
@@ -3966,6 +1895,7 @@ def _commission_backfill_row(execution: LiveExecutionModel, signal: LiveSignalMo
         "timestamp": timestamp,
         "broker_order_id": str(execution.broker_order_id or ""),
     }
+
 
 
 def list_live_executions_missing_commission(
@@ -3991,6 +1921,7 @@ def list_live_executions_missing_commission(
     return [_commission_backfill_row(execution, signal) for execution, signal in rows]
 
 
+
 def list_live_executions_for_broker_orders(
     account_id: str, broker_order_ids: list[str]
 ) -> list[dict[str, Any]]:
@@ -4012,6 +1943,7 @@ def list_live_executions_for_broker_orders(
             .order_by(LiveExecutionModel.timestamp.asc(), LiveExecutionModel.id.asc())
         ).all()
     return [_commission_backfill_row(execution, signal) for execution, signal in rows]
+
 
 
 def apply_live_execution_commissions(account_id: str, commissions: Mapping[str, float]) -> int:
@@ -4065,6 +1997,7 @@ def apply_live_execution_commissions(account_id: str, commissions: Mapping[str, 
     return len(updates)
 
 
+
 def get_live_signal_filled_qty(signal_id: str) -> float:
     """Return the cumulative quantity persisted across execution events for a signal."""
     normalized_signal_id = str(signal_id or "").strip()
@@ -4080,6 +2013,7 @@ def get_live_signal_filled_qty(signal_id: str) -> float:
     return float(filled_qty or 0.0)
 
 
+
 # ─── broker-side closes (#144) ────────────────────────────────────────────────────────────────────
 
 #: Metadata key marking a signal this platform created to carry a broker-side close (#144): a
@@ -4087,31 +2021,41 @@ def get_live_signal_filled_qty(signal_id: str) -> float:
 #: deployment as the signal whose position it closed, so the deployment's ledger nets it, but it
 #: is neither an entry nor an exit order of ours - nothing dispatches it to a broker.
 BROKER_SIDE_CLOSE_KEY = "broker_side_close"
+
 #: Metadata key: which kind of broker-side close the signal carries (see the callers).
 BROKER_CLOSE_REASON_KEY = "broker_close_reason"
+
 #: Metadata key: the signal whose position the close reduced.
 BROKER_CLOSE_PARENT_SIGNAL_KEY = "parent_signal_id"
+
 
 #: `source` of a broker-close signal. Deliberately neither `internal` nor `discord*`: the replay
 #: path only replays those two, and a close that already happened at the broker must never be
 #: re-submitted as a new order.
 BROKER_CLOSE_SIGNAL_SOURCE = "broker_close"
 
+
 #: Namespace for the deterministic ids of broker-close signals.
 _BROKER_CLOSE_NAMESPACE = uuid5(NAMESPACE_URL, "trading-platform/live/broker-side-close")
 
+
 #: Close reasons an adapter passes to :func:`record_live_broker_side_close_fill`.
 BROKER_CLOSE_REASON_ALPACA_STOP_LEG = "alpaca_bracket_stop"
+
 BROKER_CLOSE_REASON_ALPACA_TARGET_LEG = "alpaca_bracket_target"
+
 BROKER_CLOSE_REASON_ALPACA_LEG = "alpaca_bracket_leg"
+
 #: The protective-stop heal's market close (#435): a ``-reprotect`` order that
 #: is not a bracket leg at all, so it must not book as ``alpaca_bracket_leg``.
 BROKER_CLOSE_REASON_ALPACA_REPROTECT_CLOSE = "alpaca_reprotect_close"
+
 #: A cTrader position close the platform did not submit (SL/TP, flatten, manual).
 #: cTrader does not say WHICH of those fired, so one reason covers them all; the
 #: deal -> position -> opening-order -> clientOrderId chain is what makes the
 #: attribution exact rather than guessed.
 BROKER_CLOSE_REASON_CTRADER_POSITION_CLOSE = "ctrader_position_close"
+
 
 
 def broker_close_signal_id(parent_signal_id: str) -> str:
@@ -4123,6 +2067,7 @@ def broker_close_signal_id(parent_signal_id: str) -> str:
     an audit field in the signal's metadata.
     """
     return str(uuid5(_BROKER_CLOSE_NAMESPACE, str(parent_signal_id or "")))
+
 
 
 def get_live_signal_account_id(signal_id: str) -> str | None:
@@ -4149,6 +2094,7 @@ def get_live_signal_account_id(signal_id: str) -> str | None:
     return str(account_id) if account_id is not None else None
 
 
+
 def live_execution_dedupe_key_exists(dedupe_key: str) -> bool:
     """Whether an execution row already carries this dedupe key (#144).
 
@@ -4169,6 +2115,7 @@ def live_execution_dedupe_key_exists(dedupe_key: str) -> bool:
             .limit(1)
         ).first()
     return row is not None
+
 
 
 def list_live_execution_broker_position_ids(signal_id: str) -> list[int]:
@@ -4195,6 +2142,7 @@ def list_live_execution_broker_position_ids(signal_id: str) -> list[int]:
     )
 
 
+
 def live_execution_dedupe_keys_present(dedupe_keys: Iterable[str]) -> set[str]:
     """The subset of ``dedupe_keys`` an execution row already carries.
 
@@ -4217,6 +2165,7 @@ def live_execution_dedupe_keys_present(dedupe_keys: Iterable[str]) -> set[str]:
     return {str(row) for row in rows}
 
 
+
 def get_live_signal_filled_qty_for_broker_order(signal_id: str, broker_order_id: str) -> float:
     """The quantity already recorded for one signal and one broker order (a leg's own id).
 
@@ -4237,6 +2186,7 @@ def get_live_signal_filled_qty_for_broker_order(signal_id: str, broker_order_id:
             .where(LiveExecutionModel.broker_order_id == normalized_order_id)
         ).one()
     return float(filled_qty or 0.0)
+
 
 
 def record_live_broker_side_close_fill(
@@ -4549,12 +2499,14 @@ def record_live_broker_side_close_fill(
     return quantity
 
 
+
 #: ``live_control_audit.action`` written when a close the ledgers never saw could
 #: not be attributed to one deployment (#144 maintainer decision). The audit row
 #: is the durable flag; periodic broker reconciliation (#330) acts on the
 #: ledger-vs-broker mismatch it computes itself, and this record is what tells an
 #: operator the gap was already detected rather than discovered at the next exit.
 LEDGER_RECONCILIATION_AUDIT_ACTION = "ledger_reconciliation_required"
+
 
 
 def flag_live_ledger_reconciliation(
@@ -4586,6 +2538,7 @@ def flag_live_ledger_reconciliation(
             **dict(detail or {}),
         },
     )
+
 
 
 def list_live_ledger_reconciliation_deal_ids(account_id: str) -> set[int]:
@@ -4624,6 +2577,7 @@ def list_live_ledger_reconciliation_deal_ids(account_id: str) -> set[int]:
     return deal_ids
 
 
+
 def list_live_ledger_reconciliation_flag_entries(
     account_id: str,
 ) -> list[dict[str, Any]]:
@@ -4660,6 +2614,7 @@ def list_live_ledger_reconciliation_flag_entries(
     ]
 
 
+
 def list_live_ledger_reconciliation_flag_details(account_id: str) -> list[dict[str, Any]]:
     """The ``detail`` payloads of every ledger-reconciliation flag on an account.
 
@@ -4673,6 +2628,7 @@ def list_live_ledger_reconciliation_flag_details(account_id: str) -> list[dict[s
         entry["detail"]
         for entry in list_live_ledger_reconciliation_flag_entries(account_id)
     ]
+
 
 
 def get_live_deployment_net_filled_qty(deployment_id: str, symbol: str) -> float:
@@ -4721,6 +2677,7 @@ def get_live_deployment_net_filled_qty(deployment_id: str, symbol: str) -> float
                 f"({normalized_symbol}) has no known position sign; refusing to size an exit."
             )
     return net
+
 
 
 def list_live_deployment_unfilled_entry_order_refs(
@@ -4784,6 +2741,7 @@ def list_live_deployment_unfilled_entry_order_refs(
     return refs
 
 
+
 def list_live_deployment_order_refs_by_symbol(
     deployment_id: str,
 ) -> tuple[dict[str, set[str]], set[str]]:
@@ -4840,6 +2798,7 @@ def list_live_deployment_order_refs_by_symbol(
     return refs_by_symbol, unattributed_refs
 
 
+
 def list_live_deployment_entry_signal_ids(deployment_id: str) -> set[str]:
     """Every entry signal id the deployment ever persisted (#422).
 
@@ -4872,6 +2831,7 @@ def list_live_deployment_entry_signal_ids(deployment_id: str) -> set[str]:
             continue
         ids.add(str(signal_id))
     return ids
+
 
 
 def list_live_deployment_open_entry_counts_by_symbol(
@@ -4999,6 +2959,7 @@ def list_live_deployment_open_entry_counts_by_symbol(
     return counts
 
 
+
 def _reduction_target_signal_id(metadata: Mapping[str, Any]) -> str:
     """The entry signal a reducing fill names, or ``""`` when it names none.
 
@@ -5013,6 +2974,7 @@ def _reduction_target_signal_id(metadata: Mapping[str, Any]) -> str:
         if target:
             return target
     return ""
+
 
 
 def _position_lot_entries(
@@ -5080,6 +3042,7 @@ def _position_lot_entries(
         remaining_reduction -= closed
         entry["residual_qty"] = residual - closed
     return entries
+
 
 
 def list_live_deployment_open_position_lots(
@@ -5151,6 +3114,7 @@ def list_live_deployment_open_position_lots(
                 }
             )
     return lots
+
 
 
 def list_live_account_open_position_lots(account_id: str) -> list[dict[str, Any]]:
@@ -5244,6 +3208,7 @@ def list_live_account_open_position_lots(account_id: str) -> list[dict[str, Any]
     return lots
 
 
+
 def get_account_net_filled_qty_by_deployment(account_id: str, symbol: str) -> dict[str, float]:
     """Every deployment's signed net filled quantity for ``symbol`` on one account.
 
@@ -5291,6 +3256,7 @@ def get_account_net_filled_qty_by_deployment(account_id: str, symbol: str) -> di
     return ledgers
 
 
+
 def list_live_account_filled_symbols(account_id: str) -> list[str]:
     """Symbols with at least one persisted fill on one account.
 
@@ -5309,6 +3275,7 @@ def list_live_account_filled_symbols(account_id: str) -> list[str]:
             .where(LiveDeploymentModel.account_id == normalized_account_id)
         ).all()
     return sorted({str(symbol).strip().upper() for symbol in rows if str(symbol or "").strip()})
+
 
 
 def list_live_account_order_expectations(account_id: str) -> list[dict[str, Any]]:
@@ -5376,8 +3343,10 @@ def list_live_account_order_expectations(account_id: str) -> list[dict[str, Any]
     ]
 
 
+
 #: A filled quantity this close to the requested one counts as fully filled.
 _EXIT_FILL_TOLERANCE = 1e-9
+
 
 
 def list_live_deployment_unfilled_exit_orders(
@@ -5405,6 +3374,7 @@ def list_live_deployment_unfilled_exit_orders(
     )
 
 
+
 def list_account_unfilled_exit_orders(
     account_id: str, symbol: str, *, exclude_deployment_id: str | None = None
 ) -> list[dict[str, Any]]:
@@ -5425,6 +3395,7 @@ def list_account_unfilled_exit_orders(
         account_id=normalized_account_id,
         exclude_deployment_id=str(exclude_deployment_id or "").strip() or None,
     )
+
 
 
 def _list_unfilled_exit_orders(
@@ -5508,6 +3479,7 @@ def _list_unfilled_exit_orders(
     return pending
 
 
+
 def _exit_reprotection_qualifying_statement(
     account_id: str,
     *,
@@ -5565,6 +3537,7 @@ def _exit_reprotection_qualifying_statement(
     if exclude_signal_id is not None:
         statement = statement.where(LiveSignalModel.id != exclude_signal_id)
     return statement
+
 
 
 def list_pending_exit_reprotections(
@@ -5641,6 +3614,7 @@ def list_pending_exit_reprotections(
     return pending
 
 
+
 def clear_superseded_exit_reprotection_markers(
     account_id: str, symbol: str, *, keep_signal_id: str
 ) -> int:
@@ -5673,6 +3647,7 @@ def clear_superseded_exit_reprotection_markers(
         if clear_live_signal_metadata_key(signal_id, EXIT_REPROTECTION_METADATA_KEY):
             cleared += 1
     return cleared
+
 
 
 def earliest_live_signal_timestamp(
@@ -5711,6 +3686,7 @@ def earliest_live_signal_timestamp(
     if earliest is not None and earliest.tzinfo is None:
         earliest = earliest.replace(tzinfo=timezone.utc)
     return earliest
+
 
 
 def _open_lot_earliest_entry_for_deployment(
@@ -5779,6 +3755,7 @@ def _open_lot_earliest_entry_for_deployment(
     return earliest
 
 
+
 def earliest_live_open_lot_entry_timestamp(
     account_id: str, symbols: set[str] | list[str] | tuple[str, ...]
 ) -> datetime | None:
@@ -5822,6 +3799,7 @@ def earliest_live_open_lot_entry_timestamp(
     return earliest
 
 
+
 def clear_live_signal_metadata_key(signal_id: str, key: str) -> bool:
     """Remove one key from a signal's persisted metadata (best-effort cleanup)."""
     normalized_signal_id = str(signal_id or "").strip()
@@ -5842,6 +3820,7 @@ def clear_live_signal_metadata_key(signal_id: str, key: str) -> bool:
         session.add(record)
         session.commit()
     return True
+
 
 
 def set_live_signal_broker_order_id(
@@ -5891,6 +3870,7 @@ def set_live_signal_broker_order_id(
     return True
 
 
+
 def get_live_signal_broker_order_id(signal_id: str) -> str | None:
     """Return the persisted broker order id for a signal, if any (crash recovery)."""
     normalized_signal_id = str(signal_id or "").strip()
@@ -5903,6 +3883,7 @@ def get_live_signal_broker_order_id(signal_id: str) -> str | None:
             return None
         broker_order_id = str(record.broker_order_id or "").strip()
     return broker_order_id or None
+
 
 
 def get_live_signal_metadata(signal_id: str) -> dict[str, Any] | None:
@@ -5918,10 +3899,12 @@ def get_live_signal_metadata(signal_id: str) -> dict[str, Any] | None:
     return metadata
 
 
+
 #: Page size for the newest-first scan in
 #: :func:`find_latest_filled_live_entry_signals`. The entry signal of an open
 #: position is normally the newest or second-newest filled signal of its symbol.
 _ENTRY_SIGNAL_SCAN_PAGE_SIZE = 25
+
 
 
 def is_exit_only_signal_metadata(metadata: Mapping[str, Any]) -> bool:
@@ -5950,6 +3933,7 @@ def is_exit_only_signal_metadata(metadata: Mapping[str, Any]) -> bool:
         str(metadata.get("risk_sizing_mode") or "").strip().lower()
         == EXIT_ONLY_RISK_SIZING_MODE
     )
+
 
 
 def find_latest_filled_live_entry_signals(
@@ -5989,6 +3973,7 @@ def find_latest_filled_live_entry_signals(
             if entry is not None:
                 found[symbol] = entry
     return found
+
 
 
 def _newest_filled_entry_signal(
@@ -6039,6 +4024,7 @@ def _newest_filled_entry_signal(
         offset += len(rows)
 
 
+
 def list_live_signal_broker_order_conflicts(limit: int | None = 200) -> list[dict[str, Any]]:
     """Signals whose duplicate delivery carried a different broker order id.
 
@@ -6083,6 +4069,7 @@ def list_live_signal_broker_order_conflicts(limit: int | None = 200) -> list[dic
             }
         )
     return conflicts
+
 
 
 def resolve_live_signal_broker_order_conflicts(signal_id: str) -> list[str]:
@@ -6134,6 +4121,7 @@ def resolve_live_signal_broker_order_conflicts(signal_id: str) -> list[str]:
     return removed
 
 
+
 def deployments_with_broker_order_conflicts(
     limit: int | None = 200,
 ) -> dict[str, list[dict[str, Any]]]:
@@ -6159,6 +4147,7 @@ def deployments_with_broker_order_conflicts(
     return grouped
 
 
+
 def get_live_signal_timestamp(signal_id: str) -> datetime | None:
     """Return the persisted signal timestamp used for bounded broker recovery."""
     normalized_signal_id = str(signal_id or "").strip()
@@ -6175,6 +4164,7 @@ def get_live_signal_timestamp(signal_id: str) -> datetime | None:
     if timestamp.tzinfo is None:
         return timestamp.replace(tzinfo=timezone.utc)
     return timestamp.astimezone(timezone.utc)
+
 
 
 def find_live_signal_ids_by_broker_order_id(
@@ -6209,6 +4199,7 @@ def find_live_signal_ids_by_broker_order_id(
     return [str(row.id) for row in rows]
 
 
+
 def find_live_signal_id_by_broker_order_id(
     account_id: str, broker_order_id: str
 ) -> str | None:
@@ -6223,6 +4214,7 @@ def find_live_signal_id_by_broker_order_id(
     return owner_ids[0] if len(owner_ids) == 1 else None
 
 
+
 def get_live_signal_reconciliation_cursor(signal_id: str) -> tuple[datetime, str] | None:
     normalized_signal_id = str(signal_id or "").strip()
     if not normalized_signal_id:
@@ -6233,6 +4225,7 @@ def get_live_signal_reconciliation_cursor(signal_id: str) -> tuple[datetime, str
     if row is None:
         return None
     return row.timestamp, str(row.id)
+
 
 
 def list_live_signal_ids_for_reconciliation(
@@ -6290,6 +4283,7 @@ def list_live_signal_ids_for_reconciliation(
     return [str(row.id) for row in rows]
 
 
+
 def list_live_signal_ids_missing_executions(limit: int = 200) -> list[str]:
     """Signals persisted before broker submit that never received a fill record.
 
@@ -6311,6 +4305,7 @@ def list_live_signal_ids_missing_executions(limit: int = 200) -> list[str]:
     return [str(row.id) for row in rows]
 
 
+
 def save_live_balance(record: LiveBalanceRecord) -> None:
     init_db()
     with get_session() as session:
@@ -6318,11 +4313,13 @@ def save_live_balance(record: LiveBalanceRecord) -> None:
         session.commit()
 
 
+
 def list_live_accounts() -> list[LiveAccountConfig]:
     init_db()
     with get_session() as session:
         rows = session.exec(select(LiveAccountModel).order_by(LiveAccountModel.id.asc())).all()
     return [row.to_live_account() for row in rows]
+
 
 
 def get_live_account(account_id: str) -> LiveAccountConfig | None:
@@ -6334,11 +4331,13 @@ def get_live_account(account_id: str) -> LiveAccountConfig | None:
     return row.to_live_account()
 
 
+
 def _optional_trimmed(value: str | None) -> str | None:
     """Return a stripped non-empty string, else ``None``."""
     if isinstance(value, str) and value.strip():
         return value.strip()
     return None
+
 
 
 def _create_live_account_record(
@@ -6365,6 +4364,7 @@ def _create_live_account_record(
     session.commit()
     session.refresh(account)
     return account.to_live_account()
+
 
 
 def _apply_live_account_updates(
@@ -6403,6 +4403,7 @@ def _apply_live_account_updates(
     return changed
 
 
+
 def ensure_live_account(
     account_id: str,
     broker: str,
@@ -6438,6 +4439,7 @@ def ensure_live_account(
         return current.to_live_account()
 
 
+
 def register_live_account_if_absent(
     account_id: str,
     broker: str,
@@ -6468,6 +4470,7 @@ def register_live_account_if_absent(
             is_demo=is_demo,
         )
     return True
+
 
 
 def upsert_live_accounts(accounts: list[LiveAccountConfig]) -> None:
@@ -6508,6 +4511,7 @@ def upsert_live_accounts(accounts: list[LiveAccountConfig]) -> None:
         session.commit()
 
 
+
 def _normalize_service_type(value: ServiceType | str) -> str:
     normalized = (
         str(value.value if isinstance(value, ServiceType) else value or "").strip().lower()
@@ -6515,6 +4519,7 @@ def _normalize_service_type(value: ServiceType | str) -> str:
     if normalized not in {ServiceType.DISCORD_BOT.value, ServiceType.SCHEDULED_JOB.value}:
         raise ValueError(f"Invalid service type '{value}'")
     return normalized
+
 
 
 def _normalize_service_status(value: ServiceStatus | str) -> str:
@@ -6529,6 +4534,7 @@ def _normalize_service_status(value: ServiceStatus | str) -> str:
     }:
         raise ValueError(f"Invalid service status '{value}'")
     return normalized
+
 
 
 def create_service(service: Service) -> Service:
@@ -6562,6 +4568,7 @@ def create_service(service: Service) -> Service:
     return record.to_service()
 
 
+
 def get_service(service_id: str) -> Service | None:
     normalized_id = str(service_id or "").strip()
     if not normalized_id:
@@ -6572,6 +4579,7 @@ def get_service(service_id: str) -> Service | None:
         if row is None:
             return None
     return row.to_service()
+
 
 
 def list_services(*, service_type: ServiceType | str | None = None) -> list[Service]:
@@ -6586,12 +4594,14 @@ def list_services(*, service_type: ServiceType | str | None = None) -> list[Serv
     return [row.to_service() for row in rows]
 
 
+
 #: Statuses only an operator sets. Automated writers (`respect_operator_intent=True`) never
 #: move a service out of one of them.
 _OPERATOR_INTENT_SERVICE_STATUSES = (
     ServiceStatus.PAUSED.value,
     ServiceStatus.STOPPED.value,
 )
+
 
 
 def update_service_status(
@@ -6676,6 +4686,7 @@ def update_service_status(
         return record.to_service()
 
 
+
 def delete_service(service_id: str) -> bool:
     normalized_id = str(service_id or "").strip()
     if not normalized_id:
@@ -6690,6 +4701,7 @@ def delete_service(service_id: str) -> bool:
     return True
 
 
+
 def list_live_deployments() -> list[LiveDeploymentConfig]:
     init_db()
     with get_session() as session:
@@ -6702,6 +4714,7 @@ def list_live_deployments() -> list[LiveDeploymentConfig]:
     return [row.to_live_deployment() for row in rows]
 
 
+
 def get_live_deployment(deployment_id: str) -> LiveDeploymentConfig | None:
     init_db()
     with get_session() as session:
@@ -6709,6 +4722,7 @@ def get_live_deployment(deployment_id: str) -> LiveDeploymentConfig | None:
         if row is None:
             return None
     return row.to_live_deployment()
+
 
 
 def _resolve_deployment_signal_source(deployment: LiveDeploymentConfig) -> tuple[str, str]:
@@ -6720,6 +4734,7 @@ def _resolve_deployment_signal_source(deployment: LiveDeploymentConfig) -> tuple
     return resolve_signal_source_columns(
         deployment.signal_source, deployment.signal_source_type
     )
+
 
 
 def _stockkit_route_env() -> dict[str, str]:
@@ -6743,6 +4758,7 @@ def _stockkit_route_env() -> dict[str, str]:
         return {}
 
 
+
 def _validate_deployment_settings_rules(
     deployment: LiveDeploymentConfig,
     *,
@@ -6764,12 +4780,21 @@ def _validate_deployment_settings_rules(
     from live_runner.broker_reconciliation import validate_broker_reconciliation_settings
     from live_runner.loss_breaker import deployment_loss_breaker_limits
     from live_runner.pre_submit_caps import validate_pre_submit_cap_settings
-    from risk.live import entry_gate_settings
+    from risk.live import (
+        deployment_position_limits,
+        entry_gate_settings,
+        warn_when_deployment_cap_resolves_to_the_account_cap,
+    )
 
     # Entry-gate settings (#125) are refused at creation, not first at
     # dispatch: a value such as max_entry_deviation_sl_fraction=25 would
     # otherwise sit in the database until the first signal is rejected.
     entry_gate_settings(deployment.settings)
+    # Same for the position caps (#422): a malformed max_positions or
+    # max_deployment_positions must not sit in the database until the first
+    # entry is refused by it.
+    deployment_position_limits(deployment.settings)
+    warn_when_deployment_cap_resolves_to_the_account_cap(deployment.settings)
     # Same for the broker-reconciliation settings (#303): a typo'd boolean
     # or out-of-range interval is refused here, not silently defaulted later.
     validate_broker_reconciliation_settings(deployment.settings)
@@ -6781,6 +4806,7 @@ def _validate_deployment_settings_rules(
     deployment_loss_breaker_limits(
         deployment, env_values=env_values, account_id=account_id
     )
+
 
 
 def _validate_deployment_write_rules(
@@ -6839,6 +4865,7 @@ def _validate_deployment_write_rules(
         )
 
 
+
 def create_live_deployment(deployment: LiveDeploymentConfig) -> LiveDeploymentConfig:
     # One accounts-env read feeds both rule layers: the loss-breaker env
     # lookup and the StockKit route resolution see the same values.
@@ -6866,11 +4893,14 @@ def create_live_deployment(deployment: LiveDeploymentConfig) -> LiveDeploymentCo
     return record.to_live_deployment()
 
 
+
 #: ``settings`` key the broker reconciler uses for its entry-only halt (#303).
 #: The value is a small marker dict; only a marker written by the reconciler
 #: itself is cleared automatically (see :func:`resume_live_deployment_entries_halt`).
 ENTRIES_HALT_SETTINGS_KEY = "broker_reconciliation_entries_halted"
+
 ENTRIES_HALT_ACTOR = "broker_reconciliation"
+
 
 
 def entries_halt_marker_is_halted(value: object) -> bool:
@@ -6890,6 +4920,7 @@ def entries_halt_marker_is_halted(value: object) -> bool:
         # number halt (fail closed), matching SQLite's ``IN (0, '')``.
         return bool(value)
     return True
+
 
 
 def set_live_deployment_entries_halt(
@@ -6920,6 +4951,7 @@ def set_live_deployment_entries_halt(
     return True
 
 
+
 def live_deployment_entries_halted(deployment_id: str) -> bool:
     """Fresh read of the entry-halt flag; a read failure counts as halted.
 
@@ -6940,6 +4972,7 @@ def live_deployment_entries_halted(deployment_id: str) -> bool:
     )
 
 
+
 def live_deployment_entries_halt_marker(deployment_id: str) -> Mapping[str, Any] | None:
     """The persisted entries-halt marker dict, or ``None`` when absent/unreadable.
 
@@ -6955,6 +4988,7 @@ def live_deployment_entries_halt_marker(deployment_id: str) -> Mapping[str, Any]
         return None
     marker = (deployment.settings or {}).get(ENTRIES_HALT_SETTINGS_KEY)
     return dict(marker) if isinstance(marker, dict) else None
+
 
 
 def resume_live_deployment_entries_halt(deployment_id: str) -> bool:
@@ -6984,6 +5018,7 @@ def resume_live_deployment_entries_halt(deployment_id: str) -> bool:
     return True
 
 
+
 def _apply_live_deployment_status_row(row: LiveDeploymentModel, status: str) -> None:
     """Write a deployment's status (and the fields that go with it) on a loaded row.
 
@@ -7004,6 +5039,7 @@ def _apply_live_deployment_status_row(row: LiveDeploymentModel, status: str) -> 
         # enforcement.
         row.stopped_enforced_at = None
     row.updated_at = _utcnow_naive()
+
 
 
 def update_live_deployment_status(
@@ -7037,6 +5073,7 @@ def update_live_deployment_status(
     return record.to_live_deployment()
 
 
+
 #: How long one submission lease is valid. Short enough that a crashed
 #: dispatcher does not wedge a deployment for long, long enough that a normal
 #: broker call finishes well inside it. A slow call renews its lease (see
@@ -7044,11 +5081,13 @@ def update_live_deployment_status(
 #: submission duration.
 LIVE_SUBMISSION_CLAIM_TTL_SECONDS = 30.0
 
+
 #: How long an operator's PAUSE/DELETE may wait for in-flight submissions to
 #: drain. Derived from the claim TTL rather than written independently: a drain
 #: budget shorter than one lease would report a merely slow submission as "still
 #: in flight". Two TTLs cover a full remaining lease plus one more lease window.
 LIVE_SUBMISSION_DRAIN_BUDGET_SECONDS = LIVE_SUBMISSION_CLAIM_TTL_SECONDS * 2.0
+
 
 
 def mark_live_deployment_stopped_enforced(deployment_id: str) -> bool:
@@ -7092,6 +5131,7 @@ def mark_live_deployment_stopped_enforced(deployment_id: str) -> bool:
         return int(result.rowcount or 0) == 1
 
 
+
 def clear_live_deployment_stopped_enforced(deployment_id: str) -> bool:
     """Forget the enforcement stamp so a later STOPPED transition re-enforces.
 
@@ -7112,6 +5152,7 @@ def clear_live_deployment_stopped_enforced(deployment_id: str) -> bool:
         session.add(record)
         session.commit()
     return True
+
 
 
 def _normalize_kill_switch_scope(scope: object) -> str:
@@ -7135,6 +5176,7 @@ def _normalize_kill_switch_scope(scope: object) -> str:
     return normalized
 
 
+
 def _assert_not_reserved_kill_switch_scope(account_id: object) -> None:
     """Refuse an account id that would collide with the reserved halt scope.
 
@@ -7150,6 +5192,7 @@ def _assert_not_reserved_kill_switch_scope(account_id: object) -> None:
             f"'{account_id}' is the reserved kill switch scope and cannot be a "
             f"live account id; halting that account would halt every account"
         )
+
 
 
 def _kill_switch_scope_is_unknown_account(scope: str) -> bool:
@@ -7170,6 +5213,7 @@ def _kill_switch_scope_is_unknown_account(scope: str) -> bool:
         )
         return False
     return scope not in known
+
 
 
 def set_live_kill_switch(
@@ -7285,6 +5329,7 @@ def set_live_kill_switch(
         return record.to_state()
 
 
+
 def clear_live_kill_switch(
     scope: object,
     *,
@@ -7317,6 +5362,7 @@ def clear_live_kill_switch(
     return True
 
 
+
 def get_live_kill_switch_state(scope: object) -> LiveKillSwitchState | None:
     """One scope's stored state, cleared or active, or ``None`` if never halted."""
     normalized_scope = _normalize_kill_switch_scope(scope)
@@ -7324,6 +5370,7 @@ def get_live_kill_switch_state(scope: object) -> LiveKillSwitchState | None:
     with get_session() as session:
         record = session.get(LiveKillSwitchModel, normalized_scope)
         return None if record is None else record.to_state()
+
 
 
 def read_live_kill_switch_scopes() -> dict[str, str]:
@@ -7347,6 +5394,7 @@ def read_live_kill_switch_scopes() -> dict[str, str]:
     return {str(scope): str(mode) for scope, mode in rows}
 
 
+
 def list_stopped_enforced_deployment_ids() -> set[str]:
     """Deployment ids whose STOPPED enforcement already completed.
 
@@ -7361,6 +5409,7 @@ def list_stopped_enforced_deployment_ids() -> set[str]:
             )
         ).all()
     return {str(row) for row in rows}
+
 
 
 def claim_live_deployment_submission(
@@ -7461,6 +5510,7 @@ def claim_live_deployment_submission(
             raise
 
 
+
 def renew_live_deployment_submission(
     token: str,
     *,
@@ -7492,6 +5542,7 @@ def renew_live_deployment_submission(
         return int(result.rowcount or 0) == 1
 
 
+
 def release_live_deployment_submission(token: str) -> bool:
     """Release a lease whose submission outcome is known.
 
@@ -7513,6 +5564,7 @@ def release_live_deployment_submission(token: str) -> bool:
         return int(result.rowcount or 0) > 0
 
 
+
 @dataclass(frozen=True)
 class LiveDeploymentSubmissionClaim:
     """One observed submission lease, and whether it is still within its TTL."""
@@ -7520,6 +5572,7 @@ class LiveDeploymentSubmissionClaim:
     token: str
     expires_at: datetime
     expired: bool
+
 
 
 def list_live_deployment_submission_claims(
@@ -7553,6 +5606,7 @@ def list_live_deployment_submission_claims(
     ]
 
 
+
 class LiveDeploymentInUseError(RuntimeError):
     """Raised when a deployment cannot be deleted because records still reference it.
 
@@ -7580,6 +5634,7 @@ class LiveDeploymentInUseError(RuntimeError):
         self.deployment_id = deployment_id
         self.signal_count = signal_count
         self.execution_count = execution_count
+
 
 
 def update_live_deployment_account(
@@ -7711,6 +5766,7 @@ def update_live_deployment_account(
     return record.to_live_deployment()
 
 
+
 def record_live_control_audit(
     *,
     action: str,
@@ -7757,6 +5813,7 @@ def record_live_control_audit(
             extra={"data": {"action": payload["action"], "error": repr(exc)}},
         )
     return payload
+
 
 
 def list_live_control_audit(
@@ -7816,6 +5873,7 @@ def list_live_control_audit(
         }
         for row in rows
     ]
+
 
 
 def delete_live_deployment(deployment_id: str) -> bool:
@@ -7882,6 +5940,7 @@ def delete_live_deployment(deployment_id: str) -> bool:
     return True
 
 
+
 def list_live_deployments_for_account(account_id: str) -> list[LiveDeploymentConfig]:
     init_db()
     with get_session() as session:
@@ -7893,6 +5952,7 @@ def list_live_deployments_for_account(account_id: str) -> list[LiveDeploymentCon
     return [row.to_live_deployment() for row in rows]
 
 
+
 def list_live_balances(account_id: str) -> list[LiveBalanceRecord]:
     init_db()
     with get_session() as session:
@@ -7902,6 +5962,7 @@ def list_live_balances(account_id: str) -> list[LiveBalanceRecord]:
             .order_by(LiveBalanceModel.timestamp.asc(), LiveBalanceModel.id.asc())
         ).all()
     return [row.to_live_balance() for row in rows]
+
 
 
 def get_latest_live_balance(account_id: str) -> LiveBalanceRecord | None:
@@ -7922,7 +5983,9 @@ def get_latest_live_balance(account_id: str) -> LiveBalanceRecord | None:
     return row.to_live_balance()
 
 
+
 _LATEST_BALANCES_ROW_BUDGET = 50
+
 
 
 def get_latest_live_balances(account_ids: list[str]) -> dict[str, LiveBalanceRecord]:
@@ -7962,6 +6025,7 @@ def get_latest_live_balances(account_ids: list[str]) -> dict[str, LiveBalanceRec
     return latest
 
 
+
 # ─── Loss circuit breaker (#301) ─────────────────────────────────────────────
 #
 # One row per scope in ``live_loss_breaker_state``. The observe/latch/reset
@@ -7975,7 +6039,9 @@ def get_latest_live_balances(account_ids: list[str]) -> dict[str, LiveBalanceRec
 # ``IntegrityError`` on the primary key).
 
 _OBSERVE_LOCKS_GUARD = threading.Lock()
+
 _OBSERVE_LOCKS: dict[str, threading.Lock] = {}
+
 
 
 def _loss_breaker_observe_lock(scope: str) -> threading.Lock:
@@ -7987,6 +6053,7 @@ def _loss_breaker_observe_lock(scope: str) -> threading.Lock:
         return lock
 
 
+
 def _loss_breaker_utc_day(observed_at: datetime) -> str:
     """The UTC calendar day ``observed_at`` falls on, as ``YYYY-MM-DD``."""
     if observed_at.tzinfo is None:
@@ -7994,6 +6061,7 @@ def _loss_breaker_utc_day(observed_at: datetime) -> str:
     else:
         aware = observed_at
     return aware.astimezone(timezone.utc).date().isoformat()
+
 
 
 def get_live_loss_breaker_state(scope: str) -> LiveLossBreakerRecord | None:
@@ -8004,6 +6072,7 @@ def get_live_loss_breaker_state(scope: str) -> LiveLossBreakerRecord | None:
     with get_session() as session:
         row = session.get(LiveLossBreakerStateModel, normalized_scope)
     return row.to_record() if row is not None else None
+
 
 
 def list_live_loss_breaker_states(
@@ -8020,6 +6089,7 @@ def list_live_loss_breaker_states(
             )
         rows = session.exec(statement).all()
     return [row.to_record() for row in rows]
+
 
 
 def _apply_loss_breaker_observation(
@@ -8053,6 +6123,7 @@ def _apply_loss_breaker_observation(
     row.updated_at = observed_naive
 
 
+
 def _validate_loss_breaker_series(
     normalized_scope: str,
     equity_value: float,
@@ -8073,6 +6144,7 @@ def _validate_loss_breaker_series(
             "account scopes never carry an equity anchor; "
             f"got one for {normalized_scope!r}"
         )
+
 
 
 def _observe_live_loss_breaker_row(
@@ -8156,6 +6228,7 @@ def _observe_live_loss_breaker_row(
             raise
 
 
+
 def observe_live_loss_breaker_series(
     scope: str,
     account_id: str,
@@ -8183,6 +6256,7 @@ def observe_live_loss_breaker_series(
     return _observe_live_loss_breaker_row(
         normalized_scope, normalized_account, observed_at, resolve_series
     )
+
 
 
 def observe_live_loss_breaker(
@@ -8249,6 +6323,7 @@ def observe_live_loss_breaker(
     )
 
 
+
 def latch_live_loss_breaker_breach(
     scope: str,
     kind: str,
@@ -8281,6 +6356,7 @@ def latch_live_loss_breaker_breach(
         session.add(row)
         session.commit()
         return not already
+
 
 
 def reset_live_loss_breaker_drawdown(
@@ -8329,6 +6405,7 @@ def reset_live_loss_breaker_drawdown(
         session.commit()
         session.refresh(row)
         return row.to_record()
+
 
 
 def reanchor_live_loss_breaker_deployment(
@@ -8423,6 +6500,7 @@ def reanchor_live_loss_breaker_deployment(
             raise
 
 
+
 # ─── Deployment trading flows (loss breaker, #301) ────────────────────────────
 #
 # The deployment loss-breaker scope cannot read a "deployment equity" from the
@@ -8447,6 +6525,7 @@ def reanchor_live_loss_breaker_deployment(
 #: the column existed; its ``actual_price`` was still recorded, so it counts
 #: when positive.
 _TRUSTED_FILL_PRICE_OBSERVED = ("observed", "derived")
+
 
 
 def get_account_deployment_trading_flows(
@@ -8535,12 +6614,14 @@ def get_account_deployment_trading_flows(
     return flows
 
 
+
 #: ``live_control_audit.action`` written when a broker-side close could not be
 #: attributed to one deployment's ledger (#144; the writer lands with #277).
 #: The loss breaker treats any such row on the account as "the fill ledger may
 #: be incomplete" and fails deployment scopes closed - a stale ledger P&L
 #: would otherwise move every OTHER deployment's synthetic equity.
 LEDGER_RECONCILIATION_AUDIT_ACTION = "ledger_reconciliation_required"
+
 
 #: ``live_control_audit.action`` written by the operator resolution path
 #: (``scripts.live_loss_breaker resolve-ledger-flag``): an operator has
@@ -8549,6 +6630,7 @@ LEDGER_RECONCILIATION_AUDIT_ACTION = "ledger_reconciliation_required"
 #: ``account:symbol`` - audit rows are append-only, so "resolved" can never
 #: delete the flag, only supersede it.
 LEDGER_RECONCILIATION_RESOLVED_AUDIT_ACTION = "ledger_reconciliation_resolved"
+
 
 
 def _ledger_flag_account_like(account_id: str) -> str:
@@ -8562,6 +6644,7 @@ def _ledger_flag_account_like(account_id: str) -> str:
         .replace("_", "\\_")
     )
     return f"{escaped_account}:%"
+
 
 
 def _latest_audit_timestamps_by_target(
@@ -8578,6 +6661,7 @@ def _latest_audit_timestamps_by_target(
         .group_by(LiveControlAuditModel.target_id)
     ).all()
     return {str(target_id): created_at for target_id, created_at in rows}
+
 
 
 def list_unresolved_ledger_reconciliation_flags(account_id: str) -> list[str]:
@@ -8615,6 +6699,7 @@ def list_unresolved_ledger_reconciliation_flags(account_id: str) -> list[str]:
     )
 
 
+
 def account_has_ledger_reconciliation_flags(account_id: str) -> bool:
     """Whether ``account_id`` has any UNRESOLVED ledger-reconciliation flag.
 
@@ -8623,6 +6708,7 @@ def account_has_ledger_reconciliation_flags(account_id: str) -> bool:
     it is not trustworthy.
     """
     return bool(list_unresolved_ledger_reconciliation_flags(account_id))
+
 
 
 def list_outstanding_ledger_flag_details(
@@ -8661,6 +6747,7 @@ def list_outstanding_ledger_flag_details(
     return [dict(detail) for detail in rows if isinstance(detail, dict)]
 
 
+
 def resolve_ledger_reconciliation_flag(
     *,
     account_id: str,
@@ -8692,6 +6779,7 @@ def resolve_ledger_reconciliation_flag(
             "note": str(note or ""),
         },
     )
+
 
 
 def list_untrusted_fill_references(
@@ -8752,6 +6840,7 @@ def list_untrusted_fill_references(
     ]
 
 
+
 def list_live_signal_executions_for_deployments(
     deployment_ids: list[str],
 ) -> list[dict[str, Any]]:
@@ -8771,6 +6860,7 @@ def list_live_signal_executions_for_deployments(
     return _serialize_live_signal_execution_rows(rows)
 
 
+
 def _bounded_query_limit(
     raw_limit: Any, *, default: int, maximum: int
 ) -> int:
@@ -8778,6 +6868,7 @@ def _bounded_query_limit(
         return max(1, min(int(raw_limit), maximum))
     except (TypeError, ValueError):
         return default
+
 
 
 def _latest_executions_by_signal(
@@ -8789,6 +6880,7 @@ def _latest_executions_by_signal(
         if signal_id not in latest_execution_by_signal:
             latest_execution_by_signal[signal_id] = execution
     return latest_execution_by_signal
+
 
 
 def _live_signal_deployment_base_fields(
@@ -8804,6 +6896,7 @@ def _live_signal_deployment_base_fields(
         "signal_timestamp": signal.timestamp,
         "signal_metadata": signal.metadata_json or {},
     }
+
 
 
 def _live_signal_deployment_execution_fields(
@@ -8829,6 +6922,7 @@ def _live_signal_deployment_execution_fields(
     }
 
 
+
 def _live_signal_deployment_payload(
     signal_rows: list[LiveSignalModel],
     latest_execution_by_signal: dict[str, LiveExecutionModel],
@@ -8840,6 +6934,7 @@ def _live_signal_deployment_payload(
         entry.update(_live_signal_deployment_execution_fields(execution))
         payload.append(entry)
     return payload
+
 
 
 def list_live_signals_for_deployments(
@@ -8875,12 +6970,14 @@ def list_live_signals_for_deployments(
     return _live_signal_deployment_payload(signal_rows, latest_execution_by_signal)
 
 
+
 def _normalized_replay_deployment_ids(
     deployment_ids: list[str] | None,
 ) -> list[str]:
     return sorted(
         {str(item).strip() for item in (deployment_ids or []) if str(item).strip()}
     )
+
 
 
 def _validate_replay_source(source: str | None) -> str:
@@ -8890,6 +6987,7 @@ def _validate_replay_source(source: str | None) -> str:
     ):
         raise ValueError(f"Invalid signal source '{source}'")
     return normalized_source
+
 
 
 def _replay_signal_statement(
@@ -8922,6 +7020,7 @@ def _replay_signal_statement(
     return statement
 
 
+
 def _replay_signal_payload(rows: list[LiveSignalModel]) -> list[dict[str, Any]]:
     payload: list[dict[str, Any]] = []
     for row in rows:
@@ -8942,6 +7041,7 @@ def _replay_signal_payload(rows: list[LiveSignalModel]) -> list[dict[str, Any]]:
             }
         )
     return payload
+
 
 
 def list_live_signals_for_replay(
@@ -8966,81 +7066,6 @@ def list_live_signals_for_replay(
     return _replay_signal_payload(rows)
 
 
-# The scalar stat columns, with the default each physically carries. `p_value` defaults to 1.0
-# because "no evidence against the null hypothesis" is the right value for a p-value that was never
-# computed - which is exactly why it must never be silently replaced by 0.0.
-_SCALAR_STAT_COLUMNS: tuple[tuple[str, float], ...] = (
-    ("sharpe_ratio", 0.0),
-    ("psr", 0.0),
-    ("cagr", 0.0),
-    ("p_value", 1.0),
-)
-
-
-def _scalar_stats_for_save(
-    session: Session, backtest_id: str, stats: dict[str, Any]
-) -> dict[str, float]:
-    """The values the four scalar stat columns should hold after this save.
-
-    A metric the stats **define** is written. A metric they do not - because the producer listed it
-    in `undefined_metrics`, or because the artifact predates the convention and never named it -
-    **carries its current column value forward**.
-
-    That second half is the whole point. These columns are NOT NULL, so "undefined" cannot be
-    stored. Letting the model's default land instead would mean a re-save of a backtest whose
-    Sharpe is no longer computable overwrites a real stored value with 0.0 - destroying data to
-    express absence, which is the failure the corpus audit found in the first place, reintroduced
-    by the fix for it. So absence leaves the column alone and only a finite number moves it - a
-    malformed or non-finite value is not a number the column can hold honestly, so it counts as
-    absence and is logged.
-    """
-    current: dict[str, float] = {name: default for name, default in _SCALAR_STAT_COLUMNS}
-    # Built from the same tuple that names the columns, not spelled out: the zip below pairs by
-    # position, so a fifth entry added to `_SCALAR_STAT_COLUMNS` alone would silently shift every
-    # value into the wrong column instead of failing.
-    row = session.exec(
-        select(
-            *(getattr(BacktestRecord, name) for name, _default in _SCALAR_STAT_COLUMNS)
-        ).where(BacktestRecord.id == backtest_id)
-    ).first()
-    if row is not None:
-        # `strict=True` is the invariant the comment above is defending: the
-        # select list and the row are built from the same tuple, so a length
-        # mismatch means a column moved, and failing here is the only way that
-        # does not publish a mislabelled stat.
-        current.update(
-            zip((name for name, _ in _SCALAR_STAT_COLUMNS), row, strict=True)
-        )
-    resolved: dict[str, float] = {}
-    for name, _default in _SCALAR_STAT_COLUMNS:
-        # `default=None` makes "the producer did not name it" and "the producer declared it
-        # undefined" both resolve to None, which is precisely the do-not-write case.
-        value = resolve_defined_stat(stats, name, None)
-        resolved[name] = current[name]
-        if value is None:
-            continue
-        # A value that is not a finite number cannot be stored honestly: the columns are NOT NULL
-        # REAL, and a stored NaN or infinity poisons every later comparison and any JSON read of
-        # the row. Carrying the stored value forward is the same rule as for an absent metric, and
-        # it is logged because a malformed number is a producer bug, not an absence.
-        try:
-            number = float(value)
-        except (TypeError, ValueError, OverflowError):
-            # OverflowError: a JSON integer outside float64 range (10**400) is
-            # stored JSON that cannot be read as a stat. Same rule as NaN:
-            # absence, so the stored column carries forward (#256).
-            number = math.nan
-        if math.isfinite(number):
-            resolved[name] = number
-        else:
-            logger.warning(
-                "Ignoring unusable %s value %r for backtest %s: not a finite number",
-                name,
-                value,
-                backtest_id,
-            )
-    return resolved
-
 
 def _optional_execution_price(execution: LiveExecutionModel | None) -> float | None:
     """A row's price, or None when it is not a price (see `execution_price_is_usable`)."""
@@ -9051,11 +7076,13 @@ def _optional_execution_price(execution: LiveExecutionModel | None) -> float | N
     return float(execution.actual_price)
 
 
+
 def _optional_commission(execution: LiveExecutionModel | None) -> float | None:
     """A row's commission, keeping NULL ("not known yet", #124) distinct from a known 0.0."""
     if execution is None or execution.commission is None:
         return None
     return float(execution.commission)
+
 
 
 def _usable_quote_price(value: Any) -> float | None:
@@ -9072,6 +7099,7 @@ def _usable_quote_price(value: Any) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) and number > 0.0 else None
+
 
 
 def _live_slippage_decomposition(
@@ -9153,6 +7181,7 @@ def _live_slippage_decomposition(
     return result
 
 
+
 def _serialize_live_signal_execution_rows(rows: list[Any]) -> list[dict[str, Any]]:
     payload: list[dict[str, Any]] = []
     for signal, execution in rows:
@@ -9210,6 +7239,7 @@ def _serialize_live_signal_execution_rows(rows: list[Any]) -> list[dict[str, Any
     return payload
 
 
+
 def load_live_account_stats_inputs(
     account_id: str,
 ) -> tuple[list[LiveBalanceRecord], list[dict[str, Any]]]:
@@ -9251,1684 +7281,3 @@ def load_live_account_stats_inputs(
         [row.to_live_balance() for row in balance_rows],
         _serialize_live_signal_execution_rows(execution_rows),
     )
-
-
-def save_result_to_sqlite(result: BacktestResult) -> None:
-    init_db()
-    with get_session() as session:
-        backtest_id = result.meta.id
-        session.exec(delete(TradeRecord).where(TradeRecord.backtest_id == backtest_id))
-        session.exec(delete(EquityPoint).where(EquityPoint.backtest_id == backtest_id))
-        session.exec(delete(DrawingRecord).where(DrawingRecord.backtest_id == backtest_id))
-        session.exec(delete(IndicatorRecord).where(IndicatorRecord.backtest_id == backtest_id))
-
-        stored_data = dict(result.meta.data or {})
-        stored_data["_backtest_config"] = {
-            "risk_per_trade_pct": result.meta.risk_per_trade_pct,
-            "max_position_exposure_pct": result.meta.max_position_exposure_pct,
-            "max_leverage": result.meta.max_leverage,
-            "modeling_resolution": result.meta.modeling_resolution,
-            "signal_exit_fill": result.meta.signal_exit_fill,
-            "allow_fallback_stop": result.meta.allow_fallback_stop,
-            "reject_missing_stop": result.meta.reject_missing_stop,
-            "require_explicit_column_roles": result.meta.require_explicit_column_roles,
-        }
-        scalar_stats = _scalar_stats_for_save(session, backtest_id, result.stats or {})
-
-        backtest_record = BacktestRecord(
-            id=backtest_id,
-            **scalar_stats,
-            strategies=result.meta.strategies,
-            engine=result.meta.engine,
-            backtest_start=result.meta.backtest_start,
-            backtest_end=result.meta.backtest_end,
-            data=stored_data,
-            initial_capital=result.meta.initial_capital,
-            parameters=result.meta.parameters,
-            tags_json=result.meta.tags or [],
-            stats=result.stats or {},
-            notes=result.meta.notes,
-            created_at=result.meta.created_at,
-            equity_curve=[point.to_dict() for point in result.equity_curve],
-        )
-        session.merge(backtest_record)
-
-        for trade in result.trades:
-            exit_reason = trade.exit_reason
-            if exit_reason is None and trade.exits:
-                exit_reason = trade.exits[-1].reason
-            session.add(
-                TradeRecord(
-                    backtest_id=backtest_id,
-                    trade_nr=trade.id,
-                    symbol=trade.symbol,
-                    direction=trade.direction,
-                    entry_time=trade.entry_time,
-                    entry_price=trade.entry_price,
-                    quantity=trade.quantity,
-                    position_size=trade.position_size,
-                    risk_amount=trade.risk_amount,
-                    risk_percent=trade.risk_percent,
-                    exits=[exit_item.to_dict() for exit_item in trade.exits],
-                    pnl=trade.pnl,
-                    pnl_pct=trade.pnl_pct,
-                    fees=trade.fees,
-                    net_pnl=trade.net_pnl,
-                    r_multiple=trade.r_multiple,
-                    mae=trade.mae,
-                    mfe=trade.mfe,
-                    holding_bars=trade.holding_bars,
-                    exit_reason=exit_reason,
-                    meta=trade.meta,
-                    tags=trade.tags,
-                )
-            )
-
-        for point in result.equity_curve:
-            session.add(EquityPoint(backtest_id=backtest_id, time=point.time, equity=point.equity))
-
-        for drawing in result.drawings:
-            drawing_payload = dict(drawing)
-            session.add(
-                DrawingRecord(
-                    backtest_id=backtest_id,
-                    trade_nr=drawing_payload.get("trade_nr"),
-                    type=str(drawing_payload.get("type", "")),
-                    data=drawing_payload,
-                )
-            )
-
-        for idx, indicator in enumerate(result.indicators):
-            session.add(
-                IndicatorRecord(
-                    backtest_id=backtest_id,
-                    series_nr=idx,
-                    data=indicator.to_dict(),
-                )
-            )
-
-        session.commit()
-
-
-def _top_up_equity_curve(result: BacktestResult) -> bool:
-    """Fill an existing record's empty equity_curve from a migrated result.
-
-    Returns True when the curve was topped up, False when the row was
-    genuinely up to date (non-empty curve or nothing to fill from).
-    """
-    if not result.equity_curve:
-        return False
-    with get_session() as session:
-        record = session.get(BacktestRecord, result.meta.id)
-        if record is None:
-            return False
-        if record.equity_curve:
-            return False
-        record.equity_curve = [point.to_dict() for point in result.equity_curve]
-        session.add(record)
-        session.commit()
-    return True
-
-
-def migrate_json_to_sqlite(*, skip_existing: bool = True) -> dict[str, int]:
-    """Migrate legacy ``*.trades.json`` files into SQLite.
-
-    By default this is idempotent for app startup: existing backtest IDs are
-    skipped instead of being re-written on every boot. Set ``skip_existing`` to
-    false for an explicit repair/rebuild pass.
-    """
-    init_db()
-    backtests_dir = DATA_DIR / "backtests"
-    summary = {"migrated": 0, "skipped": 0, "failed": 0, "total": 0}
-
-    if not backtests_dir.exists():
-        return summary
-
-    existing_ids: set[str] = set()
-    if skip_existing:
-        with get_session() as session:
-            rows = session.exec(select(BacktestRecord.id)).all()
-        existing_ids = {
-            row_id
-            for row in rows
-            if (row_id := _coerce_backtest_row_id(row)) is not None
-        }
-
-    for path in sorted(backtests_dir.glob("*.trades.json")):
-        summary["total"] += 1
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            result = BacktestResult.from_dict(payload)
-            if skip_existing and result.meta.id in existing_ids:
-                if _top_up_equity_curve(result):
-                    summary["migrated"] += 1  # topped up rather than plain skipped
-                else:
-                    summary["skipped"] += 1
-                continue
-            save_result_to_sqlite(result)
-            existing_ids.add(result.meta.id)
-            summary["migrated"] += 1
-        except Exception as exc:
-            summary["failed"] += 1
-            logger.warning("Could not migrate %s: %s", path, exc)
-
-    if summary["total"]:
-        logger.info(
-            "JSON→SQLite migration finished: total=%s migrated=%s skipped=%s failed=%s",
-            summary["total"],
-            summary["migrated"],
-            summary["skipped"],
-            summary["failed"],
-        )
-    return summary
-
-
-def _coerce_backtest_row_id(row: Any) -> str | None:
-    """Extract a backtest id string from str/mapping/tuple query rows."""
-    if isinstance(row, str):
-        return row
-    if row is None:
-        return None
-    if hasattr(row, "_mapping"):
-        mapping = row._mapping
-        value = mapping.get("id")
-        return str(value) if value else None
-    if isinstance(row, (tuple, list)) and row and row[0]:
-        return str(row[0])
-    return None
-
-
-def list_backtest_ids() -> list[str]:
-    init_db()
-    with get_session() as session:
-        rows = session.exec(
-            select(BacktestRecord.id).order_by(BacktestRecord.created_at.desc())
-        ).all()
-    ids: list[str] = []
-    for row in rows:
-        row_id = _coerce_backtest_row_id(row)
-        if row_id is not None:
-            ids.append(row_id)
-    return ids
-
-
-def _as_string_list(value: Any) -> list[str]:
-    if not isinstance(value, list):
-        return []
-    return [str(item) for item in value if str(item).strip()]
-
-
-def _stat_number_or_undefined(
-    stats: dict[str, Any], key: str, default: float
-) -> float | None:
-    """Resolve a stat, honouring the producer's ``undefined_metrics`` list.
-
-    Delegates to :func:`shared.models.resolve_defined_stat`, which owns the
-    convention. Substituting a numeric default here turns an undefined PSR into
-    0.0 - the *worst* attainable value - so a backtest with no trades is listed
-    as a measured 0.0 PSR. A default p_value of 1.0 has the same shape.
-
-    The default is only applied to a metric the producer did not name, so
-    artifacts written before the convention keep their previous values.
-
-    A resolved value that is not a finite number is reported as undefined, not
-    coerced: an artifact carrying ``NaN``/``Infinity`` (or a string) has no
-    measurable value for that key, and publishing it as-is puts a non-JSON number
-    in the payload while still reading as a measurement.
-    """
-    resolved = resolve_defined_stat(stats, key, default)
-    if resolved is None:
-        return None
-    try:
-        numeric = float(resolved)
-    except (TypeError, ValueError, OverflowError):
-        # OverflowError: a corrupt artifact can carry a JSON integer outside
-        # float64 range (10**400); that is unreadable, not a measurement (#256).
-        return None
-    return numeric if math.isfinite(numeric) else None
-
-
-def _backtest_is_ruined(backtest: BacktestRecord, stats: dict[str, Any]) -> bool:
-    """Whether a stored backtest's account reached zero (#132).
-
-    Artifacts saved after the flag existed carry ``ruined`` in their stats and
-    that is authoritative. Older artifacts carry no such key, and reading that
-    as "not ruined" would let a liquidated legacy run (whose pre-ruin Sharpe can
-    look excellent) reach live deployment selection. For those the persisted
-    equity curve is checked directly: any non-positive equity point means ruin.
-    A legacy artifact with no curve at all keeps the previous reading (not
-    ruined) because there is nothing to derive it from.
-
-    A curve that exists but has a point that cannot be read as a finite number
-    (``None``, text, NaN/inf, a malformed entry) fails closed: that point could
-    have been the liquidation, and this gate guards live deployment, so an
-    unprovable "survived" counts as ruined. A readable non-positive point is
-    ruin regardless of where unreadable points sit.
-    """
-    flag = stats.get("ruined")
-    if isinstance(flag, bool):
-        return flag
-    curve = backtest.equity_curve
-    if not isinstance(curve, list):
-        return False
-    for point in curve:
-        try:
-            equity = float(point.get("equity")) if isinstance(point, dict) else math.nan
-        except (TypeError, ValueError, OverflowError):
-            # OverflowError: a JSON integer outside float64 range (10**400) is
-            # stored JSON that cannot be read as an account value. Same rule as
-            # None/text: unable to read it, so unable to prove the account
-            # survived.
-            equity = math.nan
-        if not (math.isfinite(equity) and equity > 0):
-            logger.warning(
-                "Backtest %s predates the ruin flag and its equity curve reaches %s; "
-                "treating it as ruined (non-positive or unreadable)",
-                backtest.id,
-                equity,
-            )
-            return True
-    return False
-
-
-def _backtest_metadata_payload(backtest: BacktestRecord, trade_count: int) -> dict[str, Any]:
-    data = backtest.data or {}
-    stats = backtest.stats or {}
-    strategies = _as_string_list(backtest.strategies)
-    timeframes = _as_string_list(data.get("timeframes"))
-    symbols = _as_string_list(data.get("symbols"))
-    strategy_name = strategies[0] if strategies else "unknown"
-    notes = str(backtest.notes or "").strip()
-    display_name = notes or strategy_name
-    timeframe = timeframes[0] if timeframes else ""
-    tags = _as_string_list(backtest.tags_json)
-
-    return {
-        "id": str(backtest.id),
-        "engine": str(backtest.engine or "unknown"),
-        "strategy_name": strategy_name,
-        "display_name": display_name,
-        "notes": notes,
-        "symbols": symbols,
-        "timeframe": timeframe,
-        "start_date": str(backtest.backtest_start or ""),
-        "end_date": str(backtest.backtest_end or ""),
-        "total_return": _stat_number_or_undefined(stats, "total_return", 0.0),
-        "cagr": _stat_number_or_undefined(stats, "cagr", 0.0),
-        "sharpe_ratio": _stat_number_or_undefined(stats, "sharpe_ratio", 0.0),
-        # #349: lets ranking tell pre-#229 rows (fixed sqrt(252) on the
-        # unfiltered calendar-filled series, field absent) from rows on the
-        # asset-class convention (252 equities/FX/CFDs, 365 crypto).
-        "equity_return_periods_per_year": stats.get("equity_return_periods_per_year"),
-        "psr": _stat_number_or_undefined(stats, "psr", 0.0),
-        "p_value": _stat_number_or_undefined(stats, "p_value", 1.0),
-        "max_drawdown": _stat_number_or_undefined(stats, "max_drawdown_pct", 0.0),
-        "win_rate": stats.get("win_rate"),
-        "trade_count": max(int(trade_count), 0),
-        # #132: a ruined run has undefined return metrics; consumers that rank
-        # backtests (live deployment selection) must be able to exclude it.
-        "ruined": _backtest_is_ruined(backtest, stats),
-        "created_at": str(backtest.created_at or ""),
-        "tags": tags,
-    }
-
-
-def _backtest_fingerprint_payload(backtest: BacktestRecord) -> dict[str, Any]:
-    data = backtest.data or {}
-    strategies = _as_string_list(backtest.strategies)
-    timeframes = _as_string_list(data.get("timeframes"))
-    symbols = _as_string_list(data.get("symbols"))
-    strategy_name = strategies[0] if strategies else "unknown"
-    timeframe = timeframes[0] if timeframes else ""
-    return {
-        "id": str(backtest.id),
-        "strategy_name": strategy_name,
-        "symbols": symbols,
-        "timeframe": timeframe,
-        "start_date": str(backtest.backtest_start or ""),
-        "end_date": str(backtest.backtest_end or ""),
-        "engine": str(backtest.engine or "unknown"),
-        "created_at": str(backtest.created_at or ""),
-        "tags": _as_string_list(backtest.tags_json),
-    }
-
-
-def _extract_backtest_and_trade_count(row: Any) -> tuple[BacktestRecord | None, int]:
-    if isinstance(row, BacktestRecord):
-        return row, 0
-
-    if hasattr(row, "_mapping"):
-        values = list(row._mapping.values())
-    elif isinstance(row, (tuple, list)):
-        values = list(row)
-    else:
-        values = [row]
-
-    backtest: BacktestRecord | None = None
-    trade_count = 0
-
-    for value in values:
-        if isinstance(value, BacktestRecord):
-            backtest = value
-            continue
-        if value is None:
-            continue
-        try:
-            trade_count = int(value)
-        except (TypeError, ValueError):
-            continue
-
-    return backtest, max(trade_count, 0)
-
-
-def list_backtest_metadata_rows() -> list[dict[str, Any]]:
-    init_db()
-    trade_counts = (
-        select(
-            TradeRecord.backtest_id,
-            func.count(TradeRecord.id).label("trade_count"),
-        )
-        .group_by(TradeRecord.backtest_id)
-        .subquery()
-    )
-    with get_session() as session:
-        rows = session.exec(
-            select(BacktestRecord, trade_counts.c.trade_count)
-            .outerjoin(trade_counts, trade_counts.c.backtest_id == BacktestRecord.id)
-            .order_by(BacktestRecord.created_at.desc(), BacktestRecord.id.desc())
-        ).all()
-
-    payload: list[dict[str, Any]] = []
-    for row in rows:
-        backtest, trade_count = _extract_backtest_and_trade_count(row)
-        if backtest is None:
-            continue
-        payload.append(_backtest_metadata_payload(backtest, trade_count))
-    return payload
-
-
-def list_backtest_fingerprint_rows() -> list[dict[str, Any]]:
-    init_db()
-    with get_session() as session:
-        rows = session.exec(
-            select(BacktestRecord).order_by(BacktestRecord.created_at.desc(), BacktestRecord.id.desc())
-        ).all()
-
-    payload: list[dict[str, Any]] = []
-    for row in rows:
-        backtest = row if isinstance(row, BacktestRecord) else None
-        if backtest is None and hasattr(row, "_mapping"):
-            values = list(row._mapping.values())
-            if values and isinstance(values[0], BacktestRecord):
-                backtest = values[0]
-        if backtest is None and isinstance(row, (tuple, list)) and row and isinstance(row[0], BacktestRecord):
-            backtest = row[0]
-        if backtest is None:
-            continue
-        payload.append(_backtest_fingerprint_payload(backtest))
-    return payload
-
-
-def load_backtest_metadata_row(backtest_id: str) -> dict[str, Any] | None:
-    normalized_id = str(backtest_id or "").strip()
-    if not normalized_id:
-        return None
-
-    init_db()
-    with get_session() as session:
-        backtest = session.get(BacktestRecord, normalized_id)
-        if backtest is None:
-            return None
-        trade_count = session.exec(
-            select(func.count(TradeRecord.id)).where(TradeRecord.backtest_id == normalized_id)
-        ).one()
-    return _backtest_metadata_payload(backtest, int(trade_count or 0))
-
-
-def _validated_evidence_identifiers(
-    *,
-    component: str,
-    flow_name: str,
-    category: str,
-) -> tuple[str, str, str]:
-    """Validate and normalize the required evidence identifier fields."""
-    normalized_component = str(component or "").strip()
-    if not normalized_component:
-        raise ValueError("component is required")
-    normalized_flow_name = str(flow_name or "").strip()
-    if not normalized_flow_name:
-        raise ValueError("flow_name is required")
-    normalized_category = str(category or "").strip().lower()
-    if not normalized_category:
-        raise ValueError("category is required")
-    return normalized_component, normalized_flow_name, normalized_category
-
-
-def _verification_evidence_run_record(
-    session: Session,
-    *,
-    run_id: str,
-    now_iso: str,
-) -> VerificationEvidenceModel:
-    """Load the existing evidence row for a run or create a fresh one."""
-    existing = session.exec(
-        select(VerificationEvidenceModel)
-        .where(VerificationEvidenceModel.run_id == run_id)
-        .limit(1)
-    ).first()
-    record = existing if isinstance(existing, VerificationEvidenceModel) else None
-    if record is None:
-        record = VerificationEvidenceModel(
-            id=str(uuid4()),
-            run_id=run_id,
-            created_at=now_iso,
-        )
-    return record
-
-
-def _verification_evidence_schedule(
-    record: VerificationEvidenceModel,
-    *,
-    started_at: str | None,
-    finished_at: str | None,
-    duration_seconds: float | None,
-    now_iso: str,
-) -> tuple[str, str, float]:
-    """Resolve started/finished timestamps and duration for an evidence upsert."""
-    started_value = str(started_at or "").strip()
-    if not started_value:
-        started_value = str(record.started_at or "").strip() or now_iso
-    finished_value = str(finished_at or "").strip()
-    if not finished_value:
-        finished_value = str(record.finished_at or "").strip() or now_iso
-
-    safe_duration = _safe_duration_seconds(
-        started_at=started_value,
-        finished_at=finished_value,
-        duration_seconds=duration_seconds,
-    )
-    if (
-        duration_seconds is None
-        and not str(started_at or "").strip()
-        and not str(finished_at or "").strip()
-        and record.duration_seconds is not None
-    ):
-        safe_duration = float(record.duration_seconds)
-    return started_value, finished_value, safe_duration
-
-
-def upsert_verification_evidence(
-    *,
-    component: str,
-    flow_name: str,
-    category: str,
-    status: VerificationEvidenceStatus | str,
-    started_at: str | None = None,
-    finished_at: str | None = None,
-    duration_seconds: float | None = None,
-    git_sha: str | None = None,
-    environment: str | None = None,
-    mode: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    error_summary: str | None = None,
-    evidence_ref: str | None = None,
-    manual_validation_required: bool = False,
-    source: str = "",
-    run_id: str | None = None,
-) -> VerificationEvidenceRecord:
-    normalized_component, normalized_flow_name, normalized_category = (
-        _validated_evidence_identifiers(component=component, flow_name=flow_name, category=category)
-    )
-
-    status_value = status.value if isinstance(status, VerificationEvidenceStatus) else str(status)
-    normalized_status = _normalize_evidence_status(status_value)
-    now_iso = _now_iso()
-    normalized_run_id = str(run_id or "").strip() or str(uuid4())
-    normalized_metadata = dict(metadata or {})
-    normalized_source = str(source or "").strip().lower()
-    normalized_environment = str(environment or os.environ.get("APP_ENV", "local")).strip().lower()
-    normalized_mode = str(mode or "").strip().lower()
-    normalized_git_sha = str(git_sha or _detect_git_sha()).strip()
-    normalized_error = str(error_summary or "").strip()
-    normalized_evidence_ref = str(evidence_ref or "").strip()
-    init_db()
-    with get_session() as session:
-        record = _verification_evidence_run_record(session, run_id=normalized_run_id, now_iso=now_iso)
-
-        started_value, finished_value, safe_duration = _verification_evidence_schedule(
-            record,
-            started_at=started_at,
-            finished_at=finished_at,
-            duration_seconds=duration_seconds,
-            now_iso=now_iso,
-        )
-
-        record.component = normalized_component
-        record.flow_name = normalized_flow_name
-        record.category = normalized_category
-        record.status = normalized_status
-        record.started_at = started_value
-        record.finished_at = finished_value
-        record.duration_seconds = safe_duration
-        record.git_sha = normalized_git_sha
-        record.environment = normalized_environment
-        record.mode = normalized_mode
-        record.metadata_json = normalized_metadata
-        record.error_summary = normalized_error
-        record.evidence_ref = normalized_evidence_ref
-        record.manual_validation_required = bool(manual_validation_required)
-        record.source = normalized_source
-        record.updated_at = now_iso
-        if not str(record.created_at or "").strip():
-            record.created_at = now_iso
-
-        session.add(record)
-        session.commit()
-        session.refresh(record)
-        payload = _serialize_verification_evidence(record)
-    return VerificationEvidenceRecord.model_validate(payload)
-
-
-def list_verification_evidence_records(
-    *,
-    component: str | None = None,
-    category: str | None = None,
-    status: VerificationEvidenceStatus | str | None = None,
-    limit: int = 200,
-) -> list[VerificationEvidenceRecord]:
-    init_db()
-    try:
-        bounded_limit = max(1, min(int(limit), 2000))
-    except (TypeError, ValueError):
-        bounded_limit = 200
-
-    normalized_component = str(component or "").strip()
-    normalized_category = str(category or "").strip().lower()
-    if status is not None and str(status).strip():
-        raw_status = status.value if isinstance(status, VerificationEvidenceStatus) else str(status)
-        normalized_status = _normalize_evidence_status(raw_status)
-    else:
-        normalized_status = ""
-
-    with get_session() as session:
-        statement = select(VerificationEvidenceModel)
-        if normalized_component:
-            statement = statement.where(VerificationEvidenceModel.component == normalized_component)
-        if normalized_category:
-            statement = statement.where(VerificationEvidenceModel.category == normalized_category)
-        if normalized_status:
-            statement = statement.where(VerificationEvidenceModel.status == normalized_status)
-        rows = session.exec(
-            statement.order_by(
-                VerificationEvidenceModel.finished_at.desc(),
-                VerificationEvidenceModel.started_at.desc(),
-                VerificationEvidenceModel.updated_at.desc(),
-            ).limit(bounded_limit)
-        ).all()
-
-    payload: list[VerificationEvidenceRecord] = []
-    for row in rows:
-        if not isinstance(row, VerificationEvidenceModel):
-            continue
-        payload.append(VerificationEvidenceRecord.model_validate(_serialize_verification_evidence(row)))
-    return payload
-
-
-def list_verification_evidence_summary(
-    *,
-    component: str | None = None,
-    category: str | None = None,
-    limit: int = 200,
-) -> list[dict[str, Any]]:
-    records = list_verification_evidence_records(
-        component=component,
-        category=category,
-        limit=max(limit * 20, 400),
-    )
-    grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for record in records:
-        key = (record.component, record.flow_name, record.category)
-        bucket = grouped.get(key)
-        if bucket is None:
-            bucket = {
-                "component": record.component,
-                "flow_name": record.flow_name,
-                "category": record.category,
-                "run_count": 0,
-                "success_count": 0,
-                "failed_count": 0,
-                "partial_count": 0,
-                "skipped_count": 0,
-                "last_status": record.status.value,
-                "last_run_at": record.finished_at or record.started_at or record.updated_at,
-                "last_success_at": "",
-                "last_error": "",
-                "latest_git_sha": record.git_sha,
-                "latest_environment": record.environment,
-                "latest_mode": record.mode,
-                "manual_validation_required": bool(record.manual_validation_required),
-            }
-            grouped[key] = bucket
-        bucket["run_count"] += 1
-        bucket[f"{record.status.value}_count"] += 1
-        bucket["manual_validation_required"] = bool(bucket["manual_validation_required"]) or bool(
-            record.manual_validation_required
-        )
-        if record.status == VerificationEvidenceStatus.SUCCESS and not bucket["last_success_at"]:
-            bucket["last_success_at"] = record.finished_at or record.started_at or record.updated_at
-        if not bucket["last_error"] and record.error_summary:
-            bucket["last_error"] = record.error_summary
-
-    items = list(grouped.values())
-    items.sort(key=lambda item: str(item.get("last_run_at") or ""), reverse=True)
-    bounded = max(1, min(int(limit), 2000))
-    return items[:bounded]
-
-
-def _task_status_to_evidence_status(task_status: str) -> str:
-    normalized = normalize_task_status(task_status)
-    return _TASK_STATUS_TO_EVIDENCE_STATUS[normalized]
-
-
-def _task_requires_manual_validation(category: str) -> bool:
-    normalized = str(category or "").strip().lower()
-    if not normalized:
-        return False
-    return normalized in _MANUAL_VALIDATION_CATEGORIES
-
-
-def _record_verification_evidence_for_task(
-    *,
-    task_id: str,
-    task_type: str,
-    status: str,
-    config_json: dict[str, Any],
-    progress_message: str,
-    name: str,
-    description: str,
-    source: str,
-    created_at: str,
-    updated_at: str,
-) -> None:
-    category = str(config_json.get("category") or task_type or "task").strip().lower()
-    evidence_status = _task_status_to_evidence_status(status)
-    started_at = str(config_json.get("started_at") or created_at or "").strip()
-    finished_at = str(config_json.get("finished_at") or updated_at or "").strip()
-    error_summary = ""
-    if evidence_status in {VerificationEvidenceStatus.FAILED.value, VerificationEvidenceStatus.PARTIAL.value}:
-        error_summary = str(config_json.get("error") or progress_message or "").strip()
-
-    metadata = {
-        "task_id": task_id,
-        "task_type": task_type,
-        "task_status": status,
-        "task_name": name,
-        "task_description": description,
-        "task_source": source,
-        "progress_message": progress_message,
-        "total_items": config_json.get("total_items"),
-        "result": config_json.get("result"),
-    }
-    evidence_ref = str(config_json.get("log_file") or "").strip()
-    upsert_verification_evidence(
-        run_id=f"task:{task_id}",
-        component=str(source or task_type or category or "task").strip().lower(),
-        flow_name=str(name or task_type or "background-task").strip(),
-        category=category or "task",
-        status=evidence_status,
-        started_at=started_at or created_at,
-        finished_at=finished_at or updated_at,
-        duration_seconds=config_json.get("duration_seconds"),
-        mode=str(config_json.get("control_mode") or "").strip().lower(),
-        metadata=metadata,
-        error_summary=error_summary or None,
-        evidence_ref=evidence_ref or None,
-        manual_validation_required=_task_requires_manual_validation(category),
-        source=source or "task",
-    )
-
-
-def _build_background_task_record(
-    *,
-    task_id: str,
-    task_type: str,
-    status: str,
-    config_json: dict[str, Any],
-    progress_message: str,
-    name: str,
-    description: str,
-    source: str,
-    created_at: str,
-    updated_at: str,
-) -> BackgroundTaskRecord:
-    """Create a fresh background task row with all fields populated."""
-    return BackgroundTaskRecord(
-        id=task_id,
-        type=task_type,
-        status=status,
-        config_json=config_json,
-        progress_message=str(progress_message or ""),
-        name=str(name or ""),
-        description=str(description or ""),
-        source=str(source or ""),
-        created_at=created_at,
-        updated_at=updated_at,
-    )
-
-
-def _update_background_task_record(
-    record: BackgroundTaskRecord,
-    *,
-    task_type: str,
-    status: str,
-    config_json: dict[str, Any],
-    progress_message: str,
-    name: str,
-    description: str,
-    source: str,
-    created_at: str | None,
-    created_value: str,
-    updated_value: str,
-) -> None:
-    """Overwrite an existing background task row in place."""
-    record.type = task_type
-    record.status = status
-    record.config_json = config_json
-    record.progress_message = str(progress_message or "")
-    record.name = str(name or "")
-    record.description = str(description or "")
-    record.source = str(source or "")
-    if created_at or not str(record.created_at or "").strip():
-        record.created_at = created_value
-    record.updated_at = updated_value
-
-
-def _record_task_completion_evidence(
-    *,
-    task_id: str,
-    task_type: str,
-    status: str,
-    config_json: dict[str, Any],
-    progress_message: str,
-    name: str,
-    description: str,
-    source: str,
-    created_value: str,
-    updated_value: str,
-) -> None:
-    """Mirror a finished task into verification evidence, logging on failure."""
-    try:
-        _record_verification_evidence_for_task(
-            task_id=task_id,
-            task_type=task_type,
-            status=status,
-            config_json=config_json,
-            progress_message=str(progress_message or ""),
-            name=str(name or ""),
-            description=str(description or ""),
-            source=str(source or ""),
-            created_at=created_value,
-            updated_at=updated_value,
-        )
-    except Exception as exc:
-        logger.warning(
-            "Failed to record verification evidence for task %s: %s",
-            task_id,
-            exc,
-        )
-
-
-def upsert_background_task_record(
-    *,
-    task_id: str,
-    task_type: str,
-    status: str,
-    config_json: dict[str, Any] | None = None,
-    progress_message: str = "",
-    name: str = "",
-    description: str = "",
-    source: str = "",
-    created_at: str | None = None,
-    updated_at: str | None = None,
-) -> None:
-    normalized_id = str(task_id or "").strip()
-    if not normalized_id:
-        raise ValueError("task_id is required")
-
-    normalized_type = str(task_type or "").strip() or "unknown"
-    normalized_status = normalize_task_status(status)
-    normalized_config = _strip_executable_command_fields(dict(config_json or {}))
-    now_iso = _now_iso()
-    created_value = str(created_at or "").strip() or now_iso
-    updated_value = str(updated_at or "").strip() or now_iso
-
-    init_db()
-    with get_session() as session:
-        record = session.get(BackgroundTaskRecord, normalized_id)
-        if record is None:
-            record = _build_background_task_record(
-                task_id=normalized_id,
-                task_type=normalized_type,
-                status=normalized_status,
-                config_json=normalized_config,
-                progress_message=progress_message,
-                name=name,
-                description=description,
-                source=source,
-                created_at=created_value,
-                updated_at=updated_value,
-            )
-        else:
-            _update_background_task_record(
-                record,
-                task_type=normalized_type,
-                status=normalized_status,
-                config_json=normalized_config,
-                progress_message=progress_message,
-                name=name,
-                description=description,
-                source=source,
-                created_at=created_at,
-                created_value=created_value,
-                updated_value=updated_value,
-            )
-        session.add(record)
-        session.commit()
-
-    if normalized_status in FINAL_TASK_STATUSES:
-        _record_task_completion_evidence(
-            task_id=normalized_id,
-            task_type=normalized_type,
-            status=normalized_status,
-            config_json=normalized_config,
-            progress_message=progress_message,
-            name=name,
-            description=description,
-            source=source,
-            created_value=created_value,
-            updated_value=updated_value,
-        )
-
-
-def get_background_task_record(task_id: str) -> dict[str, Any] | None:
-    normalized_id = str(task_id or "").strip()
-    if not normalized_id:
-        return None
-
-    init_db()
-    with get_session() as session:
-        record = session.get(BackgroundTaskRecord, normalized_id)
-    if record is None:
-        return None
-    return {
-        "id": record.id,
-        "type": record.type,
-        "status": record.status,
-        "config_json": dict(record.config_json or {}),
-        "progress_message": str(record.progress_message or ""),
-        "name": str(record.name or ""),
-        "description": str(record.description or ""),
-        "source": str(record.source or ""),
-        "created_at": str(record.created_at or ""),
-        "updated_at": str(record.updated_at or ""),
-    }
-
-
-def list_background_task_records(*, statuses: list[str] | None = None) -> list[dict[str, Any]]:
-    init_db()
-    with get_session() as session:
-        statement = select(BackgroundTaskRecord)
-        if statuses:
-            normalized_statuses = [normalize_task_status(status) for status in statuses]
-            if normalized_statuses:
-                statement = statement.where(BackgroundTaskRecord.status.in_(normalized_statuses))
-        rows = session.exec(
-            statement.order_by(BackgroundTaskRecord.created_at.desc(), BackgroundTaskRecord.id.desc())
-        ).all()
-
-    payload: list[dict[str, Any]] = []
-    for row in rows:
-        record = _normalize_task_record(row)
-        if record is None:
-            continue
-        payload.append(
-            {
-                "id": record.id,
-                "type": record.type,
-                "status": record.status,
-                "config_json": dict(record.config_json or {}),
-                "progress_message": str(record.progress_message or ""),
-                "name": str(record.name or ""),
-                "description": str(record.description or ""),
-                "source": str(record.source or ""),
-                "created_at": str(record.created_at or ""),
-                "updated_at": str(record.updated_at or ""),
-            }
-        )
-    return payload
-
-
-def mark_background_tasks_interrupted(
-    *,
-    from_statuses: list[str] | tuple[str, ...] = ("queued", "running"),
-) -> list[dict[str, Any]]:
-    normalized = [normalize_task_status(status) for status in from_statuses]
-    if not normalized:
-        return []
-
-    init_db()
-    now_iso = _now_iso()
-    with get_session() as session:
-        rows = session.exec(
-            select(BackgroundTaskRecord).where(BackgroundTaskRecord.status.in_(normalized))
-        ).all()
-        interrupted: list[dict[str, Any]] = []
-        for row in rows:
-            record = _normalize_task_record(row)
-            if record is None:
-                continue
-            record.status = "interrupted"
-            record.progress_message = "Interrupted by server restart"
-            record.updated_at = now_iso
-            session.add(record)
-            interrupted.append(
-                {
-                    "id": record.id,
-                    "type": record.type,
-                    "status": record.status,
-                    "config_json": dict(record.config_json or {}),
-                    "progress_message": str(record.progress_message or ""),
-                    "name": str(record.name or ""),
-                    "description": str(record.description or ""),
-                    "source": str(record.source or ""),
-                    "created_at": str(record.created_at or ""),
-                    "updated_at": str(record.updated_at or ""),
-                }
-            )
-        session.commit()
-    return interrupted
-
-
-def delete_background_task_record(task_id: str) -> bool:
-    normalized_id = str(task_id or "").strip()
-    if not normalized_id:
-        return False
-
-    init_db()
-    with get_session() as session:
-        record = session.get(BackgroundTaskRecord, normalized_id)
-        if record is None:
-            return False
-        session.delete(record)
-        session.commit()
-    return True
-
-
-def delete_backtest(backtest_id: str) -> bool:
-    normalized_id = str(backtest_id or "").strip()
-    if not normalized_id:
-        return False
-
-    init_db()
-    with get_session() as session:
-        backtest = session.get(BacktestRecord, normalized_id)
-        if backtest is None:
-            return False
-        session.exec(delete(TradeRecord).where(TradeRecord.backtest_id == normalized_id))
-        session.exec(delete(EquityPoint).where(EquityPoint.backtest_id == normalized_id))
-        session.exec(delete(DrawingRecord).where(DrawingRecord.backtest_id == normalized_id))
-        session.exec(delete(IndicatorRecord).where(IndicatorRecord.backtest_id == normalized_id))
-        session.delete(backtest)
-        session.commit()
-    return True
-
-
-def _unwrap_equity_point_row(raw_row: Any) -> EquityPoint | None:
-    """Coerce str/mapping/tuple/model query rows to an EquityPoint model."""
-    if raw_row is None:
-        return None
-    if isinstance(raw_row, EquityPoint):
-        row = raw_row
-    elif hasattr(raw_row, "_mapping"):
-        values = list(raw_row._mapping.values())
-        row = values[0] if values else None
-    elif isinstance(raw_row, (tuple, list)):
-        row = raw_row[0] if raw_row else None
-    else:
-        row = raw_row
-    return row if isinstance(row, EquityPoint) else None
-
-
-def load_backtest_equity_points(backtest_id: str) -> list[EquityPointModel]:
-    normalized_id = str(backtest_id or "").strip()
-    if not normalized_id:
-        return []
-
-    init_db()
-    with get_session() as session:
-        rows = session.exec(
-            select(EquityPoint)
-            .where(EquityPoint.backtest_id == normalized_id)
-            .order_by(EquityPoint.time.asc(), EquityPoint.id.asc())
-        ).all()
-
-    points: list[EquityPointModel] = []
-    for raw_row in rows:
-        row = _unwrap_equity_point_row(raw_row)
-        if row is None:
-            continue
-        points.append(EquityPointModel(time=row.time, equity=row.equity))
-    return points
-
-
-def load_backtest_equity_preview_points(backtest_id: str, limit: int = 80) -> list[EquityPointModel]:
-    normalized_id = str(backtest_id or "").strip()
-    if not normalized_id:
-        return []
-    preview_map = load_backtest_equity_preview_points_map([normalized_id], limit=limit)
-    return list(preview_map.get(normalized_id, []))
-
-
-def load_backtest_equity_preview_map(
-    backtest_ids: list[str],
-    limit: int = 50,
-) -> dict[str, list[float]]:
-    point_map = load_backtest_equity_preview_points_map(backtest_ids, limit=limit)
-    return {
-        backtest_id: [float(point.equity) for point in points]
-        for backtest_id, points in point_map.items()
-    }
-
-
-def _equity_preview_query_params(
-    normalized_ids: list[str], normalized_limit: int
-) -> tuple[TextClause, dict[str, Any]]:
-    """Build the ranked/bucketed preview SQL and its bound parameters."""
-    params: dict[str, Any] = {"limit": normalized_limit}
-    placeholders: list[str] = []
-    for index, backtest_id in enumerate(normalized_ids):
-        param_name = f"id_{index}"
-        params[param_name] = backtest_id
-        placeholders.append(f":{param_name}")
-
-    if normalized_limit <= 1:
-        ranked_query = text(
-            f"""
-            WITH ranked AS (
-                SELECT
-                    backtest_id,
-                    time,
-                    equity,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY backtest_id
-                        ORDER BY time DESC, id DESC
-                    ) AS row_number
-                FROM equity_points
-                WHERE backtest_id IN ({", ".join(placeholders)})
-            )
-            SELECT backtest_id, time, equity
-            FROM ranked
-            WHERE row_number = 1
-            ORDER BY time ASC, backtest_id ASC
-            """
-        )
-    else:
-        ranked_query = text(
-            f"""
-            WITH ordered AS (
-                SELECT
-                    backtest_id,
-                    time,
-                    equity,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY backtest_id
-                        ORDER BY time ASC, id ASC
-                    ) AS row_number,
-                    COUNT(*) OVER (
-                        PARTITION BY backtest_id
-                    ) AS total_count
-                FROM equity_points
-                WHERE backtest_id IN ({", ".join(placeholders)})
-            ),
-            bucketed AS (
-                SELECT
-                    backtest_id,
-                    time,
-                    equity,
-                    row_number,
-                    total_count,
-                    CASE
-                        WHEN total_count <= :limit THEN row_number
-                        ELSE CAST(
-                            ((row_number - 1) * 1.0 * (:limit - 1)) / (total_count - 1)
-                            AS INTEGER
-                        ) + 1
-                    END AS bucket
-                FROM ordered
-            ),
-            picked AS (
-                SELECT
-                    backtest_id,
-                    time,
-                    equity,
-                    total_count,
-                    bucket,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY backtest_id, bucket
-                        ORDER BY row_number ASC
-                    ) AS bucket_first_rank,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY backtest_id, bucket
-                        ORDER BY row_number DESC
-                    ) AS bucket_last_rank
-                FROM bucketed
-            )
-            SELECT backtest_id, time, equity
-            FROM picked
-            WHERE total_count <= :limit
-               OR (bucket = :limit AND bucket_last_rank = 1)
-               OR (bucket != :limit AND bucket_first_rank = 1)
-            ORDER BY time ASC, backtest_id ASC
-            """
-        )
-    return ranked_query, params
-
-
-def _equity_preview_row_fields(row: Any) -> tuple[str, str, Any] | None:
-    if hasattr(row, "_mapping"):
-        mapping = row._mapping
-        return (
-            str(mapping.get("backtest_id") or "").strip(),
-            str(mapping.get("time") or "").strip(),
-            mapping.get("equity"),
-        )
-    if isinstance(row, (tuple, list)):
-        return (
-            str(row[0] or "").strip() if len(row) > 0 else "",
-            str(row[1] or "").strip() if len(row) > 1 else "",
-            row[2] if len(row) > 2 else None,
-        )
-    return None
-
-
-def _append_equity_preview_row(
-    previews: dict[str, list[EquityPointModel]], row: Any
-) -> None:
-    """Append one query row to its backtest's preview list, skipping bad rows."""
-    fields = _equity_preview_row_fields(row)
-    if fields is None:
-        return
-    backtest_id, timestamp, equity_value = fields
-    if not backtest_id or backtest_id not in previews or not timestamp:
-        return
-    try:
-        previews[backtest_id].append(EquityPointModel(time=timestamp, equity=float(equity_value)))
-    except (TypeError, ValueError):
-        return
-
-
-def load_backtest_equity_preview_points_map(
-    backtest_ids: list[str],
-    limit: int = 50,
-) -> dict[str, list[EquityPointModel]]:
-    normalized_ids = [str(backtest_id).strip() for backtest_id in backtest_ids if str(backtest_id).strip()]
-    if not normalized_ids:
-        return {}
-
-    try:
-        normalized_limit = int(limit)
-    except (TypeError, ValueError):
-        normalized_limit = 50
-    normalized_limit = max(1, min(normalized_limit, 200))
-
-    init_db()
-    ranked_query, params = _equity_preview_query_params(normalized_ids, normalized_limit)
-
-    with get_session() as session:
-        rows = session.exec(ranked_query, params=params).all()
-
-    previews: dict[str, list[EquityPointModel]] = {backtest_id: [] for backtest_id in normalized_ids}
-    for row in rows:
-        _append_equity_preview_row(previews, row)
-
-    return previews
-
-
-def _unwrap_model_row(row: Any) -> Any:
-    if row is None:
-        return None
-    if hasattr(row, "_mapping"):
-        mapping = row._mapping
-        values = list(mapping.values())
-        return values[0] if values else None
-    if isinstance(row, (tuple, list)):
-        return row[0] if row else None
-    return row
-
-
-def _load_backtest_child_rows(
-    session: Session, backtest_id: str
-) -> tuple[
-    list[TradeRecord],
-    list[EquityPoint],
-    list[DrawingRecord],
-    list[IndicatorRecord],
-]:
-    trade_rows = session.exec(
-        select(TradeRecord)
-        .where(TradeRecord.backtest_id == backtest_id)
-        .order_by(TradeRecord.trade_nr.asc(), TradeRecord.id.asc())
-    ).all()
-    equity_rows = session.exec(
-        select(EquityPoint)
-        .where(EquityPoint.backtest_id == backtest_id)
-        .order_by(EquityPoint.time.asc(), EquityPoint.id.asc())
-    ).all()
-    drawing_rows = session.exec(
-        select(DrawingRecord)
-        .where(DrawingRecord.backtest_id == backtest_id)
-        .order_by(DrawingRecord.id.asc())
-    ).all()
-    indicator_rows = session.exec(
-        select(IndicatorRecord)
-        .where(IndicatorRecord.backtest_id == backtest_id)
-        .order_by(IndicatorRecord.series_nr.asc(), IndicatorRecord.id.asc())
-    ).all()
-    return trade_rows, equity_rows, drawing_rows, indicator_rows
-
-
-def _apply_backtest_trade_risk_fallbacks(
-    row: TradeRecord,
-    position_size: float | None,
-    risk_amount: float | None,
-    risk_percent: float | None,
-) -> tuple[float | None, float | None, float | None]:
-    if not isinstance(row.meta, dict):
-        return position_size, risk_amount, risk_percent
-    risk_math = row.meta.get("risk_math")
-    if not isinstance(risk_math, dict):
-        return position_size, risk_amount, risk_percent
-    if position_size is None:
-        position_size = risk_math.get("position_size")
-    realized_amount = risk_math.get("realized_risk_amount")
-    realized_percent = risk_math.get("realized_risk_percent")
-    if realized_amount is None:
-        realized_amount = row.meta.get("realized_risk_amount")
-    if realized_percent is None:
-        realized_percent = row.meta.get("realized_risk_percent")
-    if risk_amount is None:
-        risk_amount = realized_amount
-    if risk_percent is None:
-        risk_percent = realized_percent
-        if risk_percent is None and realized_amount is not None:
-            equity_at_entry = risk_math.get("equity_at_entry")
-            try:
-                equity_value = float(equity_at_entry)
-                amount_value = float(realized_amount)
-            except (TypeError, ValueError):
-                equity_value = 0.0
-                amount_value = 0.0
-            if equity_value > 0 and amount_value >= 0:
-                risk_percent = amount_value / equity_value
-    return position_size, risk_amount, risk_percent
-
-
-def _build_backtest_trades(trade_rows: list[Any]) -> list[Trade]:
-    trades: list[Trade] = []
-    for raw_row in trade_rows:
-        row = _unwrap_model_row(raw_row)
-        if row is None:
-            continue
-        exits_payload = row.exits or []
-        exits = [TradeExit.from_dict(item) for item in exits_payload]
-        position_size, risk_amount, risk_percent = _apply_backtest_trade_risk_fallbacks(
-            row, row.position_size, row.risk_amount, row.risk_percent
-        )
-        trades.append(
-            Trade(
-                id=row.trade_nr,
-                symbol=row.symbol,
-                direction=row.direction,
-                entry_time=row.entry_time,
-                entry_price=row.entry_price,
-                quantity=row.quantity,
-                exits=exits,
-                pnl=row.pnl,
-                position_size=position_size,
-                risk_amount=risk_amount,
-                risk_percent=risk_percent,
-                exit_reason=row.exit_reason,
-                pnl_pct=row.pnl_pct,
-                fees=row.fees,
-                net_pnl=row.net_pnl,
-                r_multiple=row.r_multiple,
-                mae=row.mae,
-                mfe=row.mfe,
-                holding_bars=row.holding_bars,
-                tags=row.tags or [],
-                meta=row.meta or {},
-            )
-        )
-    return trades
-
-
-def _build_backtest_equity_curve(equity_rows: list[Any]) -> list[EquityPointModel]:
-    equity_curve = []
-    for raw_row in equity_rows:
-        row = _unwrap_model_row(raw_row)
-        if row is None:
-            continue
-        equity_curve.append(EquityPointModel(time=row.time, equity=row.equity))
-    return equity_curve
-
-
-def _backtest_meta_from_record(backtest: BacktestRecord) -> BacktestMeta:
-    data = backtest.data or {}
-    runtime = data.get("_backtest_config", {}) if isinstance(data, dict) else {}
-    return BacktestMeta(
-        id=backtest.id,
-        created_at=backtest.created_at,
-        engine=backtest.engine,
-        strategies=backtest.strategies or [],
-        backtest_start=backtest.backtest_start,
-        backtest_end=backtest.backtest_end,
-        data=data,
-        initial_capital=backtest.initial_capital,
-        risk_per_trade_pct=runtime.get("risk_per_trade_pct"),
-        max_position_exposure_pct=runtime.get("max_position_exposure_pct"),
-        max_leverage=runtime.get("max_leverage"),
-        modeling_resolution=runtime.get("modeling_resolution", "main_timeframe"),
-        signal_exit_fill=runtime.get("signal_exit_fill", LEGACY_SIGNAL_EXIT_FILL),
-        allow_fallback_stop=runtime.get("allow_fallback_stop", True),
-        reject_missing_stop=runtime.get("reject_missing_stop", False),
-        require_explicit_column_roles=runtime.get("require_explicit_column_roles", False),
-        parameters=backtest.parameters or {},
-        tags=backtest.tags_json or [],
-        notes=backtest.notes or "",
-    )
-
-
-def _collect_backtest_data_payloads(raw_rows: list[Any]) -> list[dict[str, Any]]:
-    payloads: list[dict[str, Any]] = []
-    for raw_row in raw_rows:
-        row = _unwrap_model_row(raw_row)
-        if row is None:
-            continue
-        if row.data:
-            payloads.append(row.data)
-    return payloads
-
-
-def load_backtest_result(backtest_id: str) -> BacktestResult | None:
-    init_db()
-    with get_session() as session:
-        backtest = session.get(BacktestRecord, backtest_id)
-        if backtest is None:
-            return None
-
-        trade_rows, equity_rows, drawing_rows, indicator_rows = _load_backtest_child_rows(
-            session, backtest_id
-        )
-
-    trades = _build_backtest_trades(trade_rows)
-
-    equity_curve = _build_backtest_equity_curve(equity_rows)
-
-    meta = _backtest_meta_from_record(backtest)
-
-    drawings = _collect_backtest_data_payloads(drawing_rows)
-
-    indicators = _collect_backtest_data_payloads(indicator_rows)
-
-    return BacktestResult(
-        meta=meta,
-        trades=trades,
-        equity_curve=equity_curve,
-        stats=backtest.stats or {},
-        indicators=[IndicatorSeries.from_dict(item) for item in indicators],
-        drawings=drawings,
-    )
-
-
-def _portfolio_component_id(settings: dict[str, Any], index: int) -> str:
-    """Prefer a caller-supplied component id, else the positional default."""
-    component_id = f"component-{index:03d}"
-    raw_component_id = settings.get("component_id")
-    if isinstance(raw_component_id, str) and raw_component_id.strip():
-        component_id = raw_component_id.strip()
-    return component_id
-
-
-def _portfolio_component_settings(component: PortfolioComponentModel) -> dict[str, Any]:
-    """Copy component settings without the transient component_id key."""
-    settings = dict(component.settings or {})
-    settings.pop("component_id", None)
-    return settings
-
-
-def save_portfolio(portfolio: PortfolioModel) -> None:
-    normalized_id = str(portfolio.id or "").strip()
-    if not normalized_id:
-        raise ValueError("Portfolio id is required")
-
-    init_db()
-    with get_session() as session:
-        session.exec(delete(PortfolioComponentRecord).where(PortfolioComponentRecord.portfolio_id == normalized_id))
-
-        record = session.get(PortfolioRecord, normalized_id)
-        if record is None:
-            record = PortfolioRecord.from_portfolio(portfolio)
-            session.add(record)
-        else:
-            record.name = portfolio.name
-            record.created_at = portfolio.created_at
-            record.account_capital = portfolio.account_capital
-            record.combined_stats = portfolio.combined_stats or {}
-            record.combined_equity = portfolio.combined_equity or []
-            record.strategy_contributions = portfolio.strategy_contributions or []
-            record.component_contributions = portfolio.component_contributions or []
-            record.trades = portfolio.trades or []
-            session.add(record)
-        session.flush()
-
-        for index, component in enumerate(portfolio.components, start=1):
-            component_settings = _portfolio_component_settings(component)
-            component_id = _portfolio_component_id(component.settings, index)
-            session.add(
-                PortfolioComponentRecord.from_model(
-                    portfolio_id=normalized_id,
-                    component_id=component_id,
-                    component=PortfolioComponentModel(
-                        strategy_name=component.strategy_name,
-                        symbol=component.symbol,
-                        timeframe=component.timeframe,
-                        weight=component.weight,
-                        risk_config=component.risk_config or {},
-                        settings=component_settings,
-                        backtest_id=component.backtest_id,
-                    ),
-                )
-            )
-        session.commit()
-
-
-def load_portfolio(portfolio_id: str) -> PortfolioModel | None:
-    normalized_id = str(portfolio_id or "").strip()
-    if not normalized_id:
-        return None
-
-    init_db()
-    with get_session() as session:
-        portfolio_row = session.get(PortfolioRecord, normalized_id)
-        if portfolio_row is None:
-            return None
-        component_rows = session.exec(
-            select(PortfolioComponentRecord)
-            .where(PortfolioComponentRecord.portfolio_id == normalized_id)
-            .order_by(PortfolioComponentRecord.id.asc())
-        ).all()
-
-    components = [row for row in component_rows if isinstance(row, PortfolioComponentRecord)]
-    portfolio = portfolio_row.to_portfolio(components)
-    for index, component in enumerate(portfolio.components, start=1):
-        try:
-            source_component = components[index - 1]
-        except IndexError:
-            source_component = None
-        if source_component is None:
-            continue
-        settings = dict(component.settings or {})
-        settings.setdefault("component_id", source_component.component_id or f"component-{index:03d}")
-        component.settings = settings
-    return portfolio
-
-
-def list_portfolios() -> list[PortfolioModel]:
-    init_db()
-    with get_session() as session:
-        portfolio_rows = session.exec(
-            select(PortfolioRecord).order_by(PortfolioRecord.created_at.desc(), PortfolioRecord.id.desc())
-        ).all()
-        component_rows = session.exec(
-            select(PortfolioComponentRecord).order_by(
-                PortfolioComponentRecord.portfolio_id.asc(),
-                PortfolioComponentRecord.id.asc(),
-            )
-        ).all()
-
-    by_portfolio: dict[str, list[PortfolioComponentRecord]] = {}
-    for row in component_rows:
-        if not isinstance(row, PortfolioComponentRecord):
-            continue
-        by_portfolio.setdefault(row.portfolio_id, []).append(row)
-
-    payload: list[PortfolioModel] = []
-    for row in portfolio_rows:
-        if not isinstance(row, PortfolioRecord):
-            continue
-        components = by_portfolio.get(row.id, [])
-        portfolio = row.to_portfolio(components)
-        for index, component in enumerate(portfolio.components, start=1):
-            source = components[index - 1] if index - 1 < len(components) else None
-            settings = dict(component.settings or {})
-            settings.setdefault("component_id", source.component_id if source is not None else f"component-{index:03d}")
-            component.settings = settings
-        payload.append(portfolio)
-    return payload
-
-
-def delete_portfolio(portfolio_id: str) -> bool:
-    normalized_id = str(portfolio_id or "").strip()
-    if not normalized_id:
-        return False
-
-    init_db()
-    with get_session() as session:
-        portfolio = session.get(PortfolioRecord, normalized_id)
-        if portfolio is None:
-            return False
-        session.exec(delete(PortfolioComponentRecord).where(PortfolioComponentRecord.portfolio_id == normalized_id))
-        session.delete(portfolio)
-        session.commit()
-    return True
-
-
-def save_grid_result_to_sqlite(grid_result: dict[str, Any]) -> None:
-    """Save grid strategy tester result to SQLite.
-
-    Args:
-        grid_result: Grid result payload from backtest_matrix.run_strategy_grid()
-    """
-    init_db()
-    with get_session() as session:
-        record = GridRecord(
-            id=grid_result.get("id", ""),
-            strategy=grid_result.get("strategy", ""),
-            created_at=grid_result.get("created_at", ""),
-            symbols_json=grid_result.get("symbols", []),
-            timeframes_json=grid_result.get("timeframes", []),
-            results_json=grid_result.get("results", {}),
-            engine=grid_result.get("engine", "native"),
-        )
-        session.merge(record)
-        session.commit()
-
-
-def _grid_record_payload(record: GridRecord) -> dict[str, Any]:
-    return {
-        "id": record.id,
-        "strategy": record.strategy,
-        "created_at": record.created_at,
-        "symbols": record.symbols_json,
-        "timeframes": record.timeframes_json,
-        "results": record.results_json,
-        "engine": record.engine,
-    }
-
-
-def get_grid_results(limit: int = 100) -> list[dict[str, Any]]:
-    """Retrieve grid results from SQLite, newest first.
-
-    Args:
-        limit: Maximum number of results to return
-
-    Returns:
-        List of grid result payloads
-    """
-    init_db()
-    with get_session() as session:
-        records = session.exec(
-            select(GridRecord).order_by(GridRecord.created_at.desc()).limit(limit)
-        ).all()
-
-        return [_grid_record_payload(rec) for rec in records if isinstance(rec, GridRecord)]
-
-
-def load_grid_result(grid_id: str) -> dict[str, Any] | None:
-    """Load a single grid result payload from SQLite."""
-    normalized_id = str(grid_id or "").strip()
-    if not normalized_id:
-        return None
-    init_db()
-    with get_session() as session:
-        record = session.get(GridRecord, normalized_id)
-    return _grid_record_payload(record) if isinstance(record, GridRecord) else None
-
-
-def save_grid_result(
-    grid_id: str,
-    strategy: str,
-    symbols: list[str],
-    timeframes: list[str],
-    results: dict[str, Any],
-    engine: str = "native",
-) -> None:
-    """Save grid test results to SQLite."""
-    init_db()
-    with get_session() as session:
-        record = GridRecord(
-            id=grid_id,
-            strategy=strategy,
-            created_at=_now_iso(),
-            symbols_json=symbols,
-            timeframes_json=timeframes,
-            results_json=results,
-            engine=engine,
-        )
-        session.add(record)
-        session.commit()
-
-
-def list_grid_results() -> list[GridRecord]:
-    """List all grid results, newest first."""
-    init_db()
-    with get_session() as session:
-        rows = session.exec(
-            select(GridRecord).order_by(GridRecord.created_at.desc())
-        ).all()
-    return [row for row in rows if isinstance(row, GridRecord)]
-
-
-def load_grid_results(limit: int = 100) -> list[dict[str, Any]]:
-    """Load persisted grid results from SQLite (newest first)."""
-    return get_grid_results(limit=limit)

@@ -23,11 +23,13 @@ from pathlib import Path
 import pytest
 
 import shared.database as database
+from shared.db import core as _db_core
+from shared.db import models as _db_models
 
 # Captured at import: the unpatched production database location.
-REAL_DB_PATH: Path = database.DB_PATH
-REAL_ENGINE = database.ENGINE
-REAL_DATA_DIR = database.DATA_DIR
+REAL_DB_PATH: Path = _db_core.DB_PATH
+REAL_ENGINE = _db_core.ENGINE
+REAL_DATA_DIR = _db_core.DATA_DIR
 
 
 def _count_real_backtest_rows() -> int:
@@ -52,22 +54,22 @@ def test_isolated_db_redirects_module_at_tmp_database(isolated_db, tmp_path: Pat
     assert data_dir.exists()
 
     # The module globals the suite's helpers read must point at the sandbox.
-    assert database.ENGINE.url.database == (data_dir / "backtests.db").as_posix()
-    assert database.DB_PATH == data_dir / "backtests.db"
-    assert database.DATA_DIR == data_dir
+    assert _db_core.ENGINE.url.database == (data_dir / "backtests.db").as_posix()
+    assert _db_core.DB_PATH == data_dir / "backtests.db"
+    assert _db_core.DATA_DIR == data_dir
 
 
 def test_isolated_db_writes_stay_out_of_real_database(isolated_db) -> None:
     before = _count_real_backtest_rows()
 
     record_id = "fixture_isolation_probe"
-    with database.get_session() as session:
-        session.add(database.BacktestRecord(id=record_id, strategies=["fixture"], engine="native"))
+    with _db_core.get_session() as session:
+        session.add(_db_models.BacktestRecord(id=record_id, strategies=["fixture"], engine="native"))
         session.commit()
         from sqlmodel import select
 
         saved = session.exec(
-            select(database.BacktestRecord).where(database.BacktestRecord.id == record_id)
+            select(_db_models.BacktestRecord).where(_db_models.BacktestRecord.id == record_id)
         ).first()
 
     assert saved is not None, "the write must land in the sandboxed database"
@@ -77,7 +79,7 @@ def test_isolated_db_writes_stay_out_of_real_database(isolated_db) -> None:
 def test_isolated_db_attaches_production_sqlite_pragmas(isolated_db) -> None:
     from sqlalchemy import text
 
-    with database.ENGINE.connect() as connection:
+    with _db_core.ENGINE.connect() as connection:
         journal_mode = connection.execute(text("PRAGMA journal_mode")).scalar()
         foreign_keys = connection.execute(text("PRAGMA foreign_keys")).scalar()
         busy_timeout = connection.execute(text("PRAGMA busy_timeout")).scalar()
@@ -89,16 +91,16 @@ def test_isolated_db_attaches_production_sqlite_pragmas(isolated_db) -> None:
 
 def test_isolated_db_supports_bare_init_db(isolated_db) -> None:
     """init_db() inside the fixture must build schema in the sandbox, not real DB."""
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(
-            database.BacktestRecord(id="init_db_probe", strategies=["fixture"], engine="native")
+            _db_models.BacktestRecord(id="init_db_probe", strategies=["fixture"], engine="native")
         )
         session.commit()
 
     from sqlalchemy import text
 
-    with database.ENGINE.connect() as connection:
+    with _db_core.ENGINE.connect() as connection:
         tables = {
             str(row[0])
             for row in connection.execute(
@@ -110,9 +112,9 @@ def test_isolated_db_supports_bare_init_db(isolated_db) -> None:
 
 def test_isolated_db_restores_module_state_after_teardown(restored_db_state, isolated_db) -> None:
     """Patching is active inside the test and undone once the fixture tears down."""
-    assert database.ENGINE is not REAL_ENGINE
-    assert database.DB_PATH != REAL_DB_PATH
-    assert database.DATA_DIR != REAL_DATA_DIR
+    assert _db_core.ENGINE is not REAL_ENGINE
+    assert _db_core.DB_PATH != REAL_DB_PATH
+    assert _db_core.DATA_DIR != REAL_DATA_DIR
 
 
 def test_grid_tester_sqlite_tests_do_not_use_bare_init_db() -> None:
@@ -124,7 +126,7 @@ def test_grid_tester_sqlite_tests_do_not_use_bare_init_db() -> None:
     source = Path(__file__).parent.joinpath("test_grid_tester_sqlite.py").read_text()
     assert "isolated_db" in source, "grid tester sqlite tests must opt into isolated_db"
     # Any top-level (0-indent) statement that merely calls init_db() is a bare
-    # production write. Calls nested deeper (e.g. under `with database.get_session()`)
+    # production write. Calls nested deeper (e.g. under `with _db_core.get_session()`)
     # still operate on the sandbox the test opted into.
     bare_calls = [
         line
@@ -142,6 +144,6 @@ def restored_db_state():
     has already restored the production module attributes.
     """
     yield
-    assert database.ENGINE is REAL_ENGINE
-    assert database.DB_PATH == REAL_DB_PATH
-    assert database.DATA_DIR == REAL_DATA_DIR
+    assert _db_core.ENGINE is REAL_ENGINE
+    assert _db_core.DB_PATH == REAL_DB_PATH
+    assert _db_core.DATA_DIR == REAL_DATA_DIR

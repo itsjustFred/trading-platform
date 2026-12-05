@@ -1,0 +1,7610 @@
+{
+ "components": {
+  "schemas": {
+   "AgentConvertRequest": {
+    "properties": {
+     "capital": {
+      "default": 100000.0,
+      "title": "Capital",
+      "type": "number"
+     },
+     "code": {
+      "title": "Code",
+      "type": "string"
+     },
+     "end": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "End"
+     },
+     "engine": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Engine"
+     },
+     "model": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Model"
+     },
+     "provider": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Provider"
+     },
+     "start": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Start"
+     },
+     "strategy_name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Strategy Name"
+     },
+     "symbols": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Symbols"
+     },
+     "timeframe": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Timeframe"
+     }
+    },
+    "required": [
+     "code"
+    ],
+    "title": "AgentConvertRequest",
+    "type": "object"
+   },
+   "BacktestRunFromSignalsRequest": {
+    "properties": {
+     "account_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Account Id"
+     },
+     "auto_download": {
+      "default": true,
+      "title": "Auto Download",
+      "type": "boolean"
+     },
+     "capital": {
+      "default": 100000.0,
+      "title": "Capital",
+      "type": "number"
+     },
+     "end_date": {
+      "title": "End Date",
+      "type": "string"
+     },
+     "fee_flat_per_trade": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Fee Flat Per Trade"
+     },
+     "fee_rate": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Fee Rate"
+     },
+     "fees_zero": {
+      "default": false,
+      "title": "Fees Zero",
+      "type": "boolean"
+     },
+     "filepath": {
+      "default": "",
+      "title": "Filepath",
+      "type": "string"
+     },
+     "max_leverage": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Max Leverage"
+     },
+     "max_notional_per_trade": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Max Notional Per Trade"
+     },
+     "max_position_pct": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Max Position Pct"
+     },
+     "max_positions": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Max Positions"
+     },
+     "risk_per_trade_pct": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Risk Per Trade Pct"
+     },
+     "signal_processor": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Signal Processor"
+     },
+     "signal_source": {
+      "default": "csv",
+      "title": "Signal Source",
+      "type": "string"
+     },
+     "slippage": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Slippage"
+     },
+     "slippage_bps": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Slippage Bps"
+     },
+     "slippage_default_bps": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Slippage Default Bps"
+     },
+     "start_date": {
+      "title": "Start Date",
+      "type": "string"
+     },
+     "timeframe": {
+      "default": "",
+      "title": "Timeframe",
+      "type": "string"
+     }
+    },
+    "required": [
+     "start_date",
+     "end_date"
+    ],
+    "title": "BacktestRunFromSignalsRequest",
+    "type": "object"
+   },
+   "BacktestRunRequest": {
+    "properties": {
+     "capital": {
+      "default": 100000.0,
+      "title": "Capital",
+      "type": "number"
+     },
+     "data_source": {
+      "default": "",
+      "title": "Data Source",
+      "type": "string"
+     },
+     "end": {
+      "default": "",
+      "title": "End",
+      "type": "string"
+     },
+     "engine": {
+      "default": "native",
+      "title": "Engine",
+      "type": "string"
+     },
+     "intrabar_resolution": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Intrabar Resolution"
+     },
+     "max_leverage": {
+      "anyOf": [
+       {
+        "exclusiveMinimum": 0.0,
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Max Leverage"
+     },
+     "max_position_pct": {
+      "anyOf": [
+       {
+        "exclusiveMinimum": 0.0,
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Max Position Pct"
+     },
+     "modeling_resolution": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": "open_close",
+      "title": "Modeling Resolution"
+     },
+     "parameters": {
+      "additionalProperties": true,
+      "default": {},
+      "title": "Parameters",
+      "type": "object"
+     },
+     "risk_per_trade_pct": {
+      "anyOf": [
+       {
+        "exclusiveMaximum": 1.0,
+        "minimum": 0.0,
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Risk Per Trade Pct"
+     },
+     "start": {
+      "default": "",
+      "title": "Start",
+      "type": "string"
+     },
+     "strategy": {
+      "title": "Strategy",
+      "type": "string"
+     },
+     "symbols": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Symbols",
+      "type": "array"
+     },
+     "timeframe": {
+      "default": "1d",
+      "title": "Timeframe",
+      "type": "string"
+     }
+    },
+    "required": [
+     "strategy",
+     "symbols"
+    ],
+    "title": "BacktestRunRequest",
+    "type": "object"
+   },
+   "BacktestRunSignalsRequest": {
+    "properties": {
+     "account_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Account Id"
+     },
+     "auto_download": {
+      "default": true,
+      "title": "Auto Download",
+      "type": "boolean"
+     },
+     "capital": {
+      "default": 100000.0,
+      "title": "Capital",
+      "type": "number"
+     },
+     "end_date": {
+      "title": "End Date",
+      "type": "string"
+     },
+     "fee_flat_per_trade": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Fee Flat Per Trade"
+     },
+     "fee_rate": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Fee Rate"
+     },
+     "fees_zero": {
+      "default": false,
+      "title": "Fees Zero",
+      "type": "boolean"
+     },
+     "max_leverage": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Max Leverage"
+     },
+     "max_notional_per_trade": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Max Notional Per Trade"
+     },
+     "max_position_pct": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Max Position Pct"
+     },
+     "max_positions": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Max Positions"
+     },
+     "risk_per_trade_pct": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Risk Per Trade Pct"
+     },
+     "signal_processor": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Signal Processor"
+     },
+     "signal_source": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Signal Source"
+     },
+     "signals": {
+      "default": [],
+      "items": {
+       "$ref": "#/components/schemas/SignalReplayInput"
+      },
+      "title": "Signals",
+      "type": "array"
+     },
+     "slippage": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Slippage"
+     },
+     "slippage_bps": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Slippage Bps"
+     },
+     "slippage_default_bps": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Slippage Default Bps"
+     },
+     "start_date": {
+      "title": "Start Date",
+      "type": "string"
+     },
+     "timeframe": {
+      "default": "1h",
+      "title": "Timeframe",
+      "type": "string"
+     }
+    },
+    "required": [
+     "start_date",
+     "end_date"
+    ],
+    "title": "BacktestRunSignalsRequest",
+    "type": "object"
+   },
+   "BacktestsBulkDeleteRequest": {
+    "properties": {
+     "ids": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Ids",
+      "type": "array"
+     }
+    },
+    "required": [
+     "ids"
+    ],
+    "title": "BacktestsBulkDeleteRequest",
+    "type": "object"
+   },
+   "BacktestsDeduplicateRequest": {
+    "description": "Two-phase bulk delete of duplicate backtests.\n\nSame contract as :class:`BacktestsRemoveEmptyRequest`; the deletion\ncriterion is \"member of a duplicate group that is not the kept (newest)\nentry\".",
+    "properties": {
+     "dry_run": {
+      "default": true,
+      "title": "Dry Run",
+      "type": "boolean"
+     },
+     "ids": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Ids",
+      "type": "array"
+     }
+    },
+    "title": "BacktestsDeduplicateRequest",
+    "type": "object"
+   },
+   "BacktestsDeduplicateResponse": {
+    "properties": {
+     "candidate_ids": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Candidate Ids",
+      "type": "array"
+     },
+     "deleted_ids": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Deleted Ids",
+      "type": "array"
+     },
+     "dry_run": {
+      "default": false,
+      "title": "Dry Run",
+      "type": "boolean"
+     },
+     "groups_affected": {
+      "title": "Groups Affected",
+      "type": "integer"
+     },
+     "items": {
+      "items": {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      "title": "Items",
+      "type": "array"
+     },
+     "kept_ids": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Kept Ids",
+      "type": "array"
+     },
+     "skipped_ids": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Skipped Ids",
+      "type": "array"
+     }
+    },
+    "required": [
+     "deleted_ids",
+     "kept_ids",
+     "groups_affected"
+    ],
+    "title": "BacktestsDeduplicateResponse",
+    "type": "object"
+   },
+   "BacktestsDuplicatesResponse": {
+    "properties": {
+     "groups": {
+      "items": {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      "title": "Groups",
+      "type": "array"
+     },
+     "total_backtests": {
+      "title": "Total Backtests",
+      "type": "integer"
+     },
+     "total_groups": {
+      "title": "Total Groups",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "groups",
+     "total_groups",
+     "total_backtests"
+    ],
+    "title": "BacktestsDuplicatesResponse",
+    "type": "object"
+   },
+   "BacktestsListResponse": {
+    "properties": {
+     "items": {
+      "items": {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      "title": "Items",
+      "type": "array"
+     },
+     "order": {
+      "title": "Order",
+      "type": "string"
+     },
+     "page": {
+      "title": "Page",
+      "type": "integer"
+     },
+     "pages": {
+      "default": 1,
+      "title": "Pages",
+      "type": "integer"
+     },
+     "per_page": {
+      "title": "Per Page",
+      "type": "integer"
+     },
+     "sort": {
+      "title": "Sort",
+      "type": "string"
+     },
+     "total": {
+      "title": "Total",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "items",
+     "page",
+     "per_page",
+     "total",
+     "sort",
+     "order"
+    ],
+    "title": "BacktestsListResponse",
+    "type": "object"
+   },
+   "BacktestsRemoveEmptyRequest": {
+    "description": "Two-phase bulk delete of backtests with zero trades.\n\nPhase 1 (default, ``dry_run=True``) ignores ``ids`` and returns the exact\ncandidate list without deleting anything. Phase 2 (``dry_run=False``)\nrequires the ``ids`` returned by phase 1; every id is re-checked against\nthe zero-trades criterion before its deletion.",
+    "properties": {
+     "dry_run": {
+      "default": true,
+      "title": "Dry Run",
+      "type": "boolean"
+     },
+     "ids": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Ids",
+      "type": "array"
+     }
+    },
+    "title": "BacktestsRemoveEmptyRequest",
+    "type": "object"
+   },
+   "BenchmarkPoint": {
+    "properties": {
+     "equity": {
+      "title": "Equity",
+      "type": "number"
+     },
+     "time": {
+      "title": "Time",
+      "type": "number"
+     }
+    },
+    "required": [
+     "time",
+     "equity"
+    ],
+    "title": "BenchmarkPoint",
+    "type": "object"
+   },
+   "BenchmarkResponse": {
+    "properties": {
+     "equity": {
+      "items": {
+       "$ref": "#/components/schemas/BenchmarkPoint"
+      },
+      "title": "Equity",
+      "type": "array"
+     },
+     "symbol": {
+      "title": "Symbol",
+      "type": "string"
+     },
+     "timeframe": {
+      "title": "Timeframe",
+      "type": "string"
+     }
+    },
+    "required": [
+     "symbol",
+     "timeframe",
+     "equity"
+    ],
+    "title": "BenchmarkResponse",
+    "type": "object"
+   },
+   "CTraderTopDeployRequest": {
+    "properties": {
+     "activate": {
+      "default": false,
+      "title": "Activate",
+      "type": "boolean"
+     },
+     "dry_run": {
+      "default": true,
+      "title": "Dry Run",
+      "type": "boolean"
+     },
+     "limit": {
+      "default": 5,
+      "title": "Limit",
+      "type": "integer"
+     }
+    },
+    "title": "CTraderTopDeployRequest",
+    "type": "object"
+   },
+   "CapmRegressionLine": {
+    "properties": {
+     "intercept": {
+      "title": "Intercept",
+      "type": "number"
+     },
+     "slope": {
+      "title": "Slope",
+      "type": "number"
+     }
+    },
+    "required": [
+     "slope",
+     "intercept"
+    ],
+    "title": "CapmRegressionLine",
+    "type": "object"
+   },
+   "CapmResponse": {
+    "properties": {
+     "alpha": {
+      "title": "Alpha",
+      "type": "number"
+     },
+     "benchmark_symbol": {
+      "title": "Benchmark Symbol",
+      "type": "string"
+     },
+     "beta": {
+      "title": "Beta",
+      "type": "number"
+     },
+     "p_value": {
+      "title": "P Value",
+      "type": "number"
+     },
+     "r_squared": {
+      "title": "R Squared",
+      "type": "number"
+     },
+     "regression_line": {
+      "$ref": "#/components/schemas/CapmRegressionLine"
+     },
+     "scatter_data": {
+      "items": {
+       "$ref": "#/components/schemas/CapmScatterPoint"
+      },
+      "title": "Scatter Data",
+      "type": "array"
+     }
+    },
+    "required": [
+     "alpha",
+     "beta",
+     "r_squared",
+     "p_value",
+     "scatter_data",
+     "regression_line",
+     "benchmark_symbol"
+    ],
+    "title": "CapmResponse",
+    "type": "object"
+   },
+   "CapmScatterPoint": {
+    "properties": {
+     "x": {
+      "title": "X",
+      "type": "number"
+     },
+     "y": {
+      "title": "Y",
+      "type": "number"
+     }
+    },
+    "required": [
+     "x",
+     "y"
+    ],
+    "title": "CapmScatterPoint",
+    "type": "object"
+   },
+   "CreatePortfolioRequest": {
+    "properties": {
+     "account_capital": {
+      "default": 100000.0,
+      "title": "Account Capital",
+      "type": "number"
+     },
+     "components": {
+      "default": [],
+      "items": {
+       "$ref": "#/components/schemas/PortfolioComponentConfig"
+      },
+      "title": "Components",
+      "type": "array"
+     },
+     "name": {
+      "default": "Untitled",
+      "title": "Name",
+      "type": "string"
+     },
+     "strategies": {
+      "default": [],
+      "items": {
+       "$ref": "#/components/schemas/PortfolioStrategyConfig"
+      },
+      "title": "Strategies",
+      "type": "array"
+     }
+    },
+    "title": "CreatePortfolioRequest",
+    "type": "object"
+   },
+   "DataCalibrateRequest": {
+    "properties": {
+     "force": {
+      "default": false,
+      "title": "Force",
+      "type": "boolean"
+     },
+     "min_year": {
+      "default": 1990,
+      "title": "Min Year",
+      "type": "integer"
+     },
+     "price_type": {
+      "default": "bid",
+      "title": "Price Type",
+      "type": "string"
+     },
+     "start_year": {
+      "default": 2020,
+      "title": "Start Year",
+      "type": "integer"
+     },
+     "symbols": {
+      "title": "Symbols",
+      "type": "string"
+     },
+     "timeframes": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Timeframes"
+     },
+     "verbose": {
+      "default": false,
+      "title": "Verbose",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "symbols"
+    ],
+    "title": "DataCalibrateRequest",
+    "type": "object"
+   },
+   "DataDownloadRequest": {
+    "properties": {
+     "batch_size": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Batch Size"
+     },
+     "concurrency": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Concurrency"
+     },
+     "end": {
+      "default": "",
+      "title": "End",
+      "type": "string"
+     },
+     "merge_bid_ask": {
+      "default": false,
+      "title": "Merge Bid Ask",
+      "type": "boolean"
+     },
+     "merge_s1": {
+      "default": false,
+      "title": "Merge S1",
+      "type": "boolean"
+     },
+     "merge_tick": {
+      "default": false,
+      "title": "Merge Tick",
+      "type": "boolean"
+     },
+     "offer_side": {
+      "default": "bid",
+      "title": "Offer Side",
+      "type": "string"
+     },
+     "pause_ms": {
+      "default": 1000,
+      "title": "Pause Ms",
+      "type": "integer"
+     },
+     "price_type": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Price Type"
+     },
+     "query_timeout_seconds": {
+      "default": 900,
+      "title": "Query Timeout Seconds",
+      "type": "integer"
+     },
+     "source": {
+      "default": "dukascopy",
+      "title": "Source",
+      "type": "string"
+     },
+     "start": {
+      "default": "",
+      "title": "Start",
+      "type": "string"
+     },
+     "symbols": {
+      "default": "",
+      "title": "Symbols",
+      "type": "string"
+     },
+     "timeframes": {
+      "default": "1m",
+      "title": "Timeframes",
+      "type": "string"
+     }
+    },
+    "title": "DataDownloadRequest",
+    "type": "object"
+   },
+   "DataHarvestRequest": {
+    "properties": {
+     "asset_class": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Asset Class"
+     },
+     "source": {
+      "default": "dukascopy",
+      "title": "Source",
+      "type": "string"
+     },
+     "start": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Start"
+     },
+     "symbol": {
+      "title": "Symbol",
+      "type": "string"
+     }
+    },
+    "required": [
+     "symbol"
+    ],
+    "title": "DataHarvestRequest",
+    "type": "object"
+   },
+   "DataResampleRequest": {
+    "properties": {
+     "source_path": {
+      "title": "Source Path",
+      "type": "string"
+     },
+     "target_timeframes": {
+      "title": "Target Timeframes",
+      "type": "string"
+     }
+    },
+    "required": [
+     "source_path",
+     "target_timeframes"
+    ],
+    "title": "DataResampleRequest",
+    "type": "object"
+   },
+   "DataValidateRequest": {
+    "properties": {
+     "report": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Report"
+     },
+     "symbol": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Symbol"
+     }
+    },
+    "title": "DataValidateRequest",
+    "type": "object"
+   },
+   "HTTPValidationError": {
+    "properties": {
+     "detail": {
+      "items": {
+       "$ref": "#/components/schemas/ValidationError"
+      },
+      "title": "Detail",
+      "type": "array"
+     }
+    },
+    "title": "HTTPValidationError",
+    "type": "object"
+   },
+   "LiveControlConfirmation": {
+    "description": "Explicit acknowledgement attached to a state-changing live control.\n\nA client-side dialog is not a control: the API is directly callable, so a\ndialog constrains the UI and nothing else. This field is the server-side\nhalf, and it is required rather than advisory for the operations that can\nmove real money or destroy state - arming, re-pointing and deleting.\n\n``deployment_id`` is echoed back deliberately. Typing a fixed phrase proves\nonly that the operator was present; naming the deployment proves they\nconfirmed *this* one, which is the mistake that actually happens when\nseveral similar rows are stacked in a list.",
+    "properties": {
+     "confirmed_deployment_id": {
+      "title": "Confirmed Deployment Id",
+      "type": "string"
+     },
+     "reason": {
+      "default": "",
+      "title": "Reason",
+      "type": "string"
+     }
+    },
+    "required": [
+     "confirmed_deployment_id"
+    ],
+    "title": "LiveControlConfirmation",
+    "type": "object"
+   },
+   "LiveDeploymentAccountUpdateRequest": {
+    "description": "Payload for re-pointing a deployment at a different broker account.",
+    "properties": {
+     "account_id": {
+      "title": "Account Id",
+      "type": "string"
+     },
+     "acknowledge_unreconciled_submissions": {
+      "default": false,
+      "title": "Acknowledge Unreconciled Submissions",
+      "type": "boolean"
+     },
+     "confirmation": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/LiveControlConfirmation"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    "required": [
+     "account_id"
+    ],
+    "title": "LiveDeploymentAccountUpdateRequest",
+    "type": "object"
+   },
+   "LiveDeploymentCreateRequest": {
+    "description": "Payload for creating a live deployment via API.",
+    "properties": {
+     "account_id": {
+      "title": "Account Id",
+      "type": "string"
+     },
+     "settings": {
+      "additionalProperties": true,
+      "title": "Settings",
+      "type": "object"
+     },
+     "signal_config": {
+      "additionalProperties": true,
+      "title": "Signal Config",
+      "type": "object"
+     },
+     "signal_source": {
+      "default": "internal",
+      "enum": [
+       "internal",
+       "discord"
+      ],
+      "title": "Signal Source",
+      "type": "string"
+     },
+     "signal_source_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Signal Source Id"
+     },
+     "signal_source_type": {
+      "anyOf": [
+       {
+        "enum": [
+         "internal",
+         "discord"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Signal Source Type"
+     },
+     "strategy_name": {
+      "default": "",
+      "title": "Strategy Name",
+      "type": "string"
+     },
+     "symbol_filter": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Symbol Filter",
+      "type": "array"
+     },
+     "symbols": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Symbols",
+      "type": "array"
+     },
+     "timeframe": {
+      "title": "Timeframe",
+      "type": "string"
+     }
+    },
+    "required": [
+     "account_id",
+     "symbols",
+     "timeframe"
+    ],
+    "title": "LiveDeploymentCreateRequest",
+    "type": "object"
+   },
+   "LiveDeploymentStatusUpdateRequest": {
+    "description": "Payload for updating a deployment runtime status via API.",
+    "properties": {
+     "confirmation": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/LiveControlConfirmation"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "status": {
+      "enum": [
+       "ACTIVE",
+       "PAUSED",
+       "STOPPED"
+      ],
+      "title": "Status",
+      "type": "string"
+     }
+    },
+    "required": [
+     "status"
+    ],
+    "title": "LiveDeploymentStatusUpdateRequest",
+    "type": "object"
+   },
+   "LiveKillSwitchHaltRequest": {
+    "description": "Halt one scope. ``scope`` is 'global' or a live account id.",
+    "properties": {
+     "confirmed_scope": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Confirmed Scope"
+     },
+     "mode": {
+      "title": "Mode",
+      "type": "string"
+     },
+     "reason": {
+      "default": "",
+      "title": "Reason",
+      "type": "string"
+     },
+     "scope": {
+      "title": "Scope",
+      "type": "string"
+     }
+    },
+    "required": [
+     "scope",
+     "mode"
+    ],
+    "title": "LiveKillSwitchHaltRequest",
+    "type": "object"
+   },
+   "LiveKillSwitchResumeRequest": {
+    "description": "Lift the halt on one scope. Confirmed, because it re-enables trading.",
+    "properties": {
+     "confirmed_scope": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Confirmed Scope"
+     },
+     "scope": {
+      "title": "Scope",
+      "type": "string"
+     }
+    },
+    "required": [
+     "scope"
+    ],
+    "title": "LiveKillSwitchResumeRequest",
+    "type": "object"
+   },
+   "LogContentModel": {
+    "properties": {
+     "lines": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Lines",
+      "type": "array"
+     },
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "total_lines": {
+      "title": "Total Lines",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "name",
+     "lines",
+     "total_lines"
+    ],
+    "title": "LogContentModel",
+    "type": "object"
+   },
+   "LogFileModel": {
+    "properties": {
+     "modified": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Modified"
+     },
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "size_bytes": {
+      "title": "Size Bytes",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "name",
+     "size_bytes"
+    ],
+    "title": "LogFileModel",
+    "type": "object"
+   },
+   "NameUpdateRequest": {
+    "properties": {
+     "name": {
+      "title": "Name",
+      "type": "string"
+     }
+    },
+    "required": [
+     "name"
+    ],
+    "title": "NameUpdateRequest",
+    "type": "object"
+   },
+   "PortfolioComponentConfig": {
+    "properties": {
+     "backtest_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Backtest Id"
+     },
+     "risk_config": {
+      "additionalProperties": true,
+      "title": "Risk Config",
+      "type": "object"
+     },
+     "settings": {
+      "additionalProperties": true,
+      "title": "Settings",
+      "type": "object"
+     },
+     "strategy_name": {
+      "default": "",
+      "title": "Strategy Name",
+      "type": "string"
+     },
+     "symbol": {
+      "default": "",
+      "title": "Symbol",
+      "type": "string"
+     },
+     "timeframe": {
+      "default": "1h",
+      "title": "Timeframe",
+      "type": "string"
+     },
+     "weight": {
+      "default": 1.0,
+      "title": "Weight",
+      "type": "number"
+     }
+    },
+    "title": "PortfolioComponentConfig",
+    "type": "object"
+   },
+   "PortfolioStrategyConfig": {
+    "properties": {
+     "backtest_id": {
+      "default": "",
+      "title": "Backtest Id",
+      "type": "string"
+     },
+     "max_positions": {
+      "default": 99,
+      "title": "Max Positions",
+      "type": "integer"
+     },
+     "name": {
+      "default": "",
+      "title": "Name",
+      "type": "string"
+     },
+     "risk_per_trade_pct": {
+      "default": 1.0,
+      "title": "Risk Per Trade Pct",
+      "type": "number"
+     }
+    },
+    "title": "PortfolioStrategyConfig",
+    "type": "object"
+   },
+   "PortfoliosBulkDeleteRequest": {
+    "properties": {
+     "ids": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Ids",
+      "type": "array"
+     }
+    },
+    "required": [
+     "ids"
+    ],
+    "title": "PortfoliosBulkDeleteRequest",
+    "type": "object"
+   },
+   "PortfoliosDeduplicateRequest": {
+    "description": "Two-phase bulk delete of duplicate portfolios.\n\nSame contract as :class:`BacktestsDeduplicateRequest`.",
+    "properties": {
+     "dry_run": {
+      "default": true,
+      "title": "Dry Run",
+      "type": "boolean"
+     },
+     "ids": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Ids",
+      "type": "array"
+     }
+    },
+    "title": "PortfoliosDeduplicateRequest",
+    "type": "object"
+   },
+   "PortfoliosDeduplicateResponse": {
+    "properties": {
+     "candidate_ids": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Candidate Ids",
+      "type": "array"
+     },
+     "deleted_ids": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Deleted Ids",
+      "type": "array"
+     },
+     "dry_run": {
+      "default": false,
+      "title": "Dry Run",
+      "type": "boolean"
+     },
+     "groups_affected": {
+      "title": "Groups Affected",
+      "type": "integer"
+     },
+     "items": {
+      "items": {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      "title": "Items",
+      "type": "array"
+     },
+     "kept_ids": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Kept Ids",
+      "type": "array"
+     },
+     "skipped_ids": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Skipped Ids",
+      "type": "array"
+     }
+    },
+    "required": [
+     "deleted_ids",
+     "kept_ids",
+     "groups_affected"
+    ],
+    "title": "PortfoliosDeduplicateResponse",
+    "type": "object"
+   },
+   "PortfoliosDuplicatesResponse": {
+    "properties": {
+     "groups": {
+      "items": {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      "title": "Groups",
+      "type": "array"
+     },
+     "total_groups": {
+      "title": "Total Groups",
+      "type": "integer"
+     },
+     "total_portfolios": {
+      "title": "Total Portfolios",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "groups",
+     "total_groups",
+     "total_portfolios"
+    ],
+    "title": "PortfoliosDuplicatesResponse",
+    "type": "object"
+   },
+   "PortfoliosRemoveEmptyRequest": {
+    "description": "Two-phase bulk delete of portfolios without components.\n\nSame contract as :class:`BacktestsRemoveEmptyRequest`.",
+    "properties": {
+     "dry_run": {
+      "default": true,
+      "title": "Dry Run",
+      "type": "boolean"
+     },
+     "ids": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Ids",
+      "type": "array"
+     }
+    },
+    "title": "PortfoliosRemoveEmptyRequest",
+    "type": "object"
+   },
+   "ServiceCreateRequest": {
+    "properties": {
+     "config": {
+      "additionalProperties": true,
+      "default": {},
+      "title": "Config",
+      "type": "object"
+     },
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "status": {
+      "default": "stopped",
+      "enum": [
+       "running",
+       "paused",
+       "failed",
+       "stopped"
+      ],
+      "title": "Status",
+      "type": "string"
+     },
+     "type": {
+      "enum": [
+       "discord_bot",
+       "scheduled_job"
+      ],
+      "title": "Type",
+      "type": "string"
+     }
+    },
+    "required": [
+     "name",
+     "type"
+    ],
+    "title": "ServiceCreateRequest",
+    "type": "object"
+   },
+   "ServiceStatusUpdateRequest": {
+    "properties": {
+     "status": {
+      "enum": [
+       "running",
+       "paused",
+       "failed",
+       "stopped"
+      ],
+      "title": "Status",
+      "type": "string"
+     }
+    },
+    "required": [
+     "status"
+    ],
+    "title": "ServiceStatusUpdateRequest",
+    "type": "object"
+   },
+   "SignalReplayInput": {
+    "properties": {
+     "action": {
+      "title": "Action",
+      "type": "string"
+     },
+     "entry_price": {
+      "title": "Entry Price",
+      "type": "number"
+     },
+     "metadata": {
+      "additionalProperties": true,
+      "title": "Metadata",
+      "type": "object"
+     },
+     "source": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Source"
+     },
+     "stop_loss": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Stop Loss"
+     },
+     "symbol": {
+      "title": "Symbol",
+      "type": "string"
+     },
+     "take_profit": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Take Profit"
+     },
+     "timeframe": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Timeframe"
+     },
+     "timestamp": {
+      "title": "Timestamp",
+      "type": "string"
+     }
+    },
+    "required": [
+     "timestamp",
+     "symbol",
+     "action",
+     "entry_price"
+    ],
+    "title": "SignalReplayInput",
+    "type": "object"
+   },
+   "SymbolsResponse": {
+    "properties": {
+     "categories": {
+      "additionalProperties": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "title": "Categories",
+      "type": "object"
+     },
+     "symbols": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Symbols",
+      "type": "array"
+     }
+    },
+    "required": [
+     "symbols",
+     "categories"
+    ],
+    "title": "SymbolsResponse",
+    "type": "object"
+   },
+   "ValidationError": {
+    "properties": {
+     "ctx": {
+      "title": "Context",
+      "type": "object"
+     },
+     "input": {
+      "title": "Input"
+     },
+     "loc": {
+      "items": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "integer"
+        }
+       ]
+      },
+      "title": "Location",
+      "type": "array"
+     },
+     "msg": {
+      "title": "Message",
+      "type": "string"
+     },
+     "type": {
+      "title": "Error Type",
+      "type": "string"
+     }
+    },
+    "required": [
+     "loc",
+     "msg",
+     "type"
+    ],
+    "title": "ValidationError",
+    "type": "object"
+   },
+   "VerificationEvidenceCreateRequest": {
+    "properties": {
+     "category": {
+      "title": "Category",
+      "type": "string"
+     },
+     "component": {
+      "title": "Component",
+      "type": "string"
+     },
+     "duration_seconds": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Duration Seconds"
+     },
+     "environment": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Environment"
+     },
+     "error_summary": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Error Summary"
+     },
+     "evidence_ref": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Evidence Ref"
+     },
+     "finished_at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Finished At"
+     },
+     "flow_name": {
+      "title": "Flow Name",
+      "type": "string"
+     },
+     "git_sha": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Git Sha"
+     },
+     "manual_validation_required": {
+      "default": false,
+      "title": "Manual Validation Required",
+      "type": "boolean"
+     },
+     "metadata": {
+      "additionalProperties": true,
+      "title": "Metadata",
+      "type": "object"
+     },
+     "mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Mode"
+     },
+     "run_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Run Id"
+     },
+     "source": {
+      "default": "",
+      "title": "Source",
+      "type": "string"
+     },
+     "started_at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Started At"
+     },
+     "status": {
+      "enum": [
+       "success",
+       "failed",
+       "partial",
+       "skipped"
+      ],
+      "title": "Status",
+      "type": "string"
+     }
+    },
+    "required": [
+     "component",
+     "flow_name",
+     "category",
+     "status"
+    ],
+    "title": "VerificationEvidenceCreateRequest",
+    "type": "object"
+   },
+   "VerificationEvidenceRecord": {
+    "properties": {
+     "category": {
+      "title": "Category",
+      "type": "string"
+     },
+     "component": {
+      "title": "Component",
+      "type": "string"
+     },
+     "created_at": {
+      "default": "",
+      "title": "Created At",
+      "type": "string"
+     },
+     "duration_seconds": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Duration Seconds"
+     },
+     "environment": {
+      "default": "",
+      "title": "Environment",
+      "type": "string"
+     },
+     "error_summary": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Error Summary"
+     },
+     "evidence_ref": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Evidence Ref"
+     },
+     "finished_at": {
+      "default": "",
+      "title": "Finished At",
+      "type": "string"
+     },
+     "flow_name": {
+      "title": "Flow Name",
+      "type": "string"
+     },
+     "git_sha": {
+      "default": "",
+      "title": "Git Sha",
+      "type": "string"
+     },
+     "id": {
+      "title": "Id",
+      "type": "string"
+     },
+     "manual_validation_required": {
+      "default": false,
+      "title": "Manual Validation Required",
+      "type": "boolean"
+     },
+     "metadata": {
+      "additionalProperties": true,
+      "title": "Metadata",
+      "type": "object"
+     },
+     "mode": {
+      "default": "",
+      "title": "Mode",
+      "type": "string"
+     },
+     "run_id": {
+      "title": "Run Id",
+      "type": "string"
+     },
+     "source": {
+      "default": "",
+      "title": "Source",
+      "type": "string"
+     },
+     "started_at": {
+      "default": "",
+      "title": "Started At",
+      "type": "string"
+     },
+     "status": {
+      "$ref": "#/components/schemas/VerificationEvidenceStatus"
+     },
+     "updated_at": {
+      "default": "",
+      "title": "Updated At",
+      "type": "string"
+     }
+    },
+    "required": [
+     "id",
+     "run_id",
+     "component",
+     "flow_name",
+     "category",
+     "status"
+    ],
+    "title": "VerificationEvidenceRecord",
+    "type": "object"
+   },
+   "VerificationEvidenceStatus": {
+    "enum": [
+     "success",
+     "failed",
+     "partial",
+     "skipped"
+    ],
+    "title": "VerificationEvidenceStatus",
+    "type": "string"
+   },
+   "VerificationEvidenceSummary": {
+    "properties": {
+     "category": {
+      "title": "Category",
+      "type": "string"
+     },
+     "component": {
+      "title": "Component",
+      "type": "string"
+     },
+     "failed_count": {
+      "title": "Failed Count",
+      "type": "integer"
+     },
+     "flow_name": {
+      "title": "Flow Name",
+      "type": "string"
+     },
+     "last_error": {
+      "default": "",
+      "title": "Last Error",
+      "type": "string"
+     },
+     "last_run_at": {
+      "title": "Last Run At",
+      "type": "string"
+     },
+     "last_status": {
+      "$ref": "#/components/schemas/VerificationEvidenceStatus"
+     },
+     "last_success_at": {
+      "default": "",
+      "title": "Last Success At",
+      "type": "string"
+     },
+     "latest_environment": {
+      "default": "",
+      "title": "Latest Environment",
+      "type": "string"
+     },
+     "latest_git_sha": {
+      "default": "",
+      "title": "Latest Git Sha",
+      "type": "string"
+     },
+     "latest_mode": {
+      "default": "",
+      "title": "Latest Mode",
+      "type": "string"
+     },
+     "manual_validation_required": {
+      "default": false,
+      "title": "Manual Validation Required",
+      "type": "boolean"
+     },
+     "partial_count": {
+      "title": "Partial Count",
+      "type": "integer"
+     },
+     "run_count": {
+      "title": "Run Count",
+      "type": "integer"
+     },
+     "skipped_count": {
+      "title": "Skipped Count",
+      "type": "integer"
+     },
+     "success_count": {
+      "title": "Success Count",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "component",
+     "flow_name",
+     "category",
+     "run_count",
+     "success_count",
+     "failed_count",
+     "partial_count",
+     "skipped_count",
+     "last_status",
+     "last_run_at"
+    ],
+    "title": "VerificationEvidenceSummary",
+    "type": "object"
+   }
+  }
+ },
+ "info": {
+  "title": "trading-platform viewer",
+  "version": "0.1.0"
+ },
+ "openapi": "3.1.0",
+ "paths": {
+  "/api/agent/convert": {
+   "post": {
+    "operationId": "agent_convert_api_agent_convert_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/AgentConvertRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "202": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Agent Convert Api Agent Convert Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Agent Convert"
+   }
+  },
+  "/api/backtest/{backtest_id}": {
+   "get": {
+    "operationId": "get_backtest_api_backtest__backtest_id__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "backtest_id",
+      "required": true,
+      "schema": {
+       "title": "Backtest Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "include_trades",
+      "required": false,
+      "schema": {
+       "default": true,
+       "title": "Include Trades",
+       "type": "boolean"
+      }
+     },
+     {
+      "in": "query",
+      "name": "include_equity",
+      "required": false,
+      "schema": {
+       "default": false,
+       "title": "Include Equity",
+       "type": "boolean"
+      }
+     },
+     {
+      "in": "query",
+      "name": "include_indicators",
+      "required": false,
+      "schema": {
+       "default": false,
+       "title": "Include Indicators",
+       "type": "boolean"
+      }
+     },
+     {
+      "in": "query",
+      "name": "include_drawings",
+      "required": false,
+      "schema": {
+       "default": false,
+       "title": "Include Drawings",
+       "type": "boolean"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Backtest Api Backtest  Backtest Id  Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Backtest"
+   }
+  },
+  "/api/backtest/{backtest_id}/capm": {
+   "get": {
+    "operationId": "get_backtest_capm_api_backtest__backtest_id__capm_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "backtest_id",
+      "required": true,
+      "schema": {
+       "title": "Backtest Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "benchmark",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Benchmark",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/CapmResponse"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Backtest Capm"
+   }
+  },
+  "/api/backtest/{backtest_id}/equity": {
+   "get": {
+    "operationId": "get_equity_curve_api_backtest__backtest_id__equity_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "backtest_id",
+      "required": true,
+      "schema": {
+       "title": "Backtest Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "max_points",
+      "required": false,
+      "schema": {
+       "default": 0,
+       "maximum": 20000,
+       "minimum": 0,
+       "title": "Max Points",
+       "type": "integer"
+      }
+     },
+     {
+      "in": "query",
+      "name": "sampling",
+      "required": false,
+      "schema": {
+       "default": "none",
+       "title": "Sampling",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "additionalProperties": {
+           "type": "number"
+          },
+          "type": "object"
+         },
+         "title": "Response Get Equity Curve Api Backtest  Backtest Id  Equity Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Equity Curve"
+   }
+  },
+  "/api/backtest/{backtest_id}/info": {
+   "get": {
+    "operationId": "get_backtest_info_api_backtest__backtest_id__info_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "backtest_id",
+      "required": true,
+      "schema": {
+       "title": "Backtest Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Backtest Info Api Backtest  Backtest Id  Info Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Backtest Info"
+   }
+  },
+  "/api/backtest/{backtest_id}/ohlcv": {
+   "get": {
+    "operationId": "get_backtest_ohlcv_api_backtest__backtest_id__ohlcv_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "backtest_id",
+      "required": true,
+      "schema": {
+       "title": "Backtest Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Backtest Ohlcv Api Backtest  Backtest Id  Ohlcv Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Backtest Ohlcv"
+   }
+  },
+  "/api/backtest/{backtest_id}/replay": {
+   "get": {
+    "operationId": "get_backtest_replay_api_backtest__backtest_id__replay_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "backtest_id",
+      "required": true,
+      "schema": {
+       "title": "Backtest Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Backtest Replay Api Backtest  Backtest Id  Replay Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Backtest Replay"
+   }
+  },
+  "/api/backtest/{backtest_id}/stats": {
+   "get": {
+    "operationId": "get_backtest_stats_api_backtest__backtest_id__stats_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "backtest_id",
+      "required": true,
+      "schema": {
+       "title": "Backtest Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Backtest Stats Api Backtest  Backtest Id  Stats Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Backtest Stats"
+   }
+  },
+  "/api/backtest/{backtest_id}/trade/{trade_nr}": {
+   "get": {
+    "operationId": "get_trade_with_context_api_backtest__backtest_id__trade__trade_nr__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "backtest_id",
+      "required": true,
+      "schema": {
+       "title": "Backtest Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "trade_nr",
+      "required": true,
+      "schema": {
+       "title": "Trade Nr",
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Trade With Context Api Backtest  Backtest Id  Trade  Trade Nr  Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Trade With Context"
+   }
+  },
+  "/api/backtest/{backtest_id}/trades": {
+   "get": {
+    "operationId": "get_backtest_trades_api_backtest__backtest_id__trades_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "backtest_id",
+      "required": true,
+      "schema": {
+       "title": "Backtest Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "offset",
+      "required": false,
+      "schema": {
+       "default": 0,
+       "minimum": 0,
+       "title": "Offset",
+       "type": "integer"
+      }
+     },
+     {
+      "in": "query",
+      "name": "limit",
+      "required": false,
+      "schema": {
+       "default": 100,
+       "maximum": 100,
+       "minimum": 1,
+       "title": "Limit",
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "additionalProperties": true,
+          "type": "object"
+         },
+         "title": "Response Get Backtest Trades Api Backtest  Backtest Id  Trades Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Backtest Trades"
+   }
+  },
+  "/api/backtests": {
+   "get": {
+    "operationId": "list_backtests_api_backtests_get",
+    "parameters": [
+     {
+      "in": "query",
+      "name": "page",
+      "required": false,
+      "schema": {
+       "default": 1,
+       "minimum": 1,
+       "title": "Page",
+       "type": "integer"
+      }
+     },
+     {
+      "in": "query",
+      "name": "per_page",
+      "required": false,
+      "schema": {
+       "default": 50,
+       "maximum": 50,
+       "minimum": 1,
+       "title": "Per Page",
+       "type": "integer"
+      }
+     },
+     {
+      "in": "query",
+      "name": "sort",
+      "required": false,
+      "schema": {
+       "default": "created_at",
+       "title": "Sort",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "order",
+      "required": false,
+      "schema": {
+       "default": "desc",
+       "title": "Order",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "name",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Name",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "total_return_min",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "number"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Total Return Min"
+      }
+     },
+     {
+      "in": "query",
+      "name": "total_return_max",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "number"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Total Return Max"
+      }
+     },
+     {
+      "in": "query",
+      "name": "sharpe_min",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "number"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Sharpe Min"
+      }
+     },
+     {
+      "in": "query",
+      "name": "sharpe_max",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "number"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Sharpe Max"
+      }
+     },
+     {
+      "in": "query",
+      "name": "psr_min",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "number"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Psr Min"
+      }
+     },
+     {
+      "in": "query",
+      "name": "psr_max",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "number"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Psr Max"
+      }
+     },
+     {
+      "in": "query",
+      "name": "p_value_min",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "number"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "P Value Min"
+      }
+     },
+     {
+      "in": "query",
+      "name": "p_value_max",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "number"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "P Value Max"
+      }
+     },
+     {
+      "in": "query",
+      "name": "cagr_min",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "number"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Cagr Min"
+      }
+     },
+     {
+      "in": "query",
+      "name": "cagr_max",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "number"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Cagr Max"
+      }
+     },
+     {
+      "in": "query",
+      "name": "win_rate_min",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "number"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Win Rate Min"
+      }
+     },
+     {
+      "in": "query",
+      "name": "win_rate_max",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "number"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Win Rate Max"
+      }
+     },
+     {
+      "in": "query",
+      "name": "drawdown_min",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "number"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Drawdown Min"
+      }
+     },
+     {
+      "in": "query",
+      "name": "drawdown_max",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "number"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Drawdown Max"
+      }
+     },
+     {
+      "in": "query",
+      "name": "max_drawdown_min",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "number"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Max Drawdown Min"
+      }
+     },
+     {
+      "in": "query",
+      "name": "max_drawdown_max",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "number"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Max Drawdown Max"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/BacktestsListResponse"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "List Backtests"
+   }
+  },
+  "/api/backtests/all": {
+   "get": {
+    "operationId": "list_backtests_all_api_backtests_all_get",
+    "parameters": [
+     {
+      "in": "query",
+      "name": "include_equity_preview",
+      "required": false,
+      "schema": {
+       "default": false,
+       "title": "Include Equity Preview",
+       "type": "boolean"
+      }
+     },
+     {
+      "in": "query",
+      "name": "preview_limit",
+      "required": false,
+      "schema": {
+       "default": 50,
+       "maximum": 100,
+       "minimum": 1,
+       "title": "Preview Limit",
+       "type": "integer"
+      }
+     },
+     {
+      "in": "query",
+      "name": "name",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Name",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "additionalProperties": true,
+          "type": "object"
+         },
+         "title": "Response List Backtests All Api Backtests All Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "List Backtests All"
+   }
+  },
+  "/api/backtests/compare": {
+   "get": {
+    "operationId": "compare_two_backtests_api_backtests_compare_get",
+    "parameters": [
+     {
+      "in": "query",
+      "name": "ids",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Ids",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Compare Two Backtests Api Backtests Compare Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Compare Two Backtests"
+   }
+  },
+  "/api/backtests/deduplicate": {
+   "post": {
+    "description": "Two-phase bulk delete of duplicate backtests (dry-run + confirm).\n\nPhase 1 (default, ``dry_run=True``): returns ``candidate_ids`` \u2014 exactly\nthe ids that would be deleted (every duplicate-group member except the\nkept newest entry) \u2014 plus per-candidate display info in ``items``. Nothing\nis deleted.\n\nPhase 2 (``dry_run=False``): requires ``ids``, the candidate id list from\nphase 1. Only submitted ids are deleted, and each id is re-checked against\nthe criterion first: a member that is no longer in a duplicate group, is\nnow the kept newest entry, or no longer exists is reported per item with\nstatus ``skipped`` and a ``reason`` and is not deleted. If the re-check\nitself raises, that id is skipped with reason ``recheck_failed`` and the\nrest of the request continues. ``kept_ids`` is the group snapshot taken\nwhen the request starts; the per-item reasons are authoritative. A\nphase-2 call without ``ids`` deletes nothing and returns HTTP 400.\n\nDeletion is journaled per item, so a failure in the middle leaves earlier\nitems deleted; ``items`` reports every item (``deleted`` / ``skipped`` /\n``failed``) and retrying with the same id list is safe (an id that is no\nlonger a duplicate comes back as ``no_longer_duplicate``). Nothing outside\nthe submitted list is ever touched.",
+    "operationId": "deduplicate_backtests_api_backtests_deduplicate_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "anyOf": [
+         {
+          "$ref": "#/components/schemas/BacktestsDeduplicateRequest"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Payload"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/BacktestsDeduplicateResponse"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Deduplicate Backtests"
+   }
+  },
+  "/api/backtests/delete-bulk": {
+   "post": {
+    "operationId": "delete_backtests_bulk_api_backtests_delete_bulk_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/BacktestsBulkDeleteRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Delete Backtests Bulk Api Backtests Delete Bulk Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Delete Backtests Bulk"
+   }
+  },
+  "/api/backtests/duplicates": {
+   "get": {
+    "operationId": "list_backtest_duplicates_api_backtests_duplicates_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/BacktestsDuplicatesResponse"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "List Backtest Duplicates"
+   }
+  },
+  "/api/backtests/equity-preview/batch": {
+   "get": {
+    "operationId": "get_backtest_equity_preview_batch_api_backtests_equity_preview_batch_get",
+    "parameters": [
+     {
+      "in": "query",
+      "name": "ids",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Ids",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "limit",
+      "required": false,
+      "schema": {
+       "default": 48,
+       "maximum": 100,
+       "minimum": 1,
+       "title": "Limit",
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": {
+          "items": {
+           "type": "number"
+          },
+          "type": "array"
+         },
+         "title": "Response Get Backtest Equity Preview Batch Api Backtests Equity Preview Batch Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Backtest Equity Preview Batch"
+   }
+  },
+  "/api/backtests/matrix/daily-equity.csv": {
+   "get": {
+    "operationId": "get_backtest_matrix_daily_equity_csv_api_backtests_matrix_daily_equity_csv_get",
+    "responses": {
+     "200": {
+      "content": {
+       "text/csv": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "Get Backtest Matrix Daily Equity Csv"
+   }
+  },
+  "/api/backtests/matrix/matrix.csv": {
+   "get": {
+    "operationId": "get_backtest_matrix_csv_api_backtests_matrix_matrix_csv_get",
+    "responses": {
+     "200": {
+      "content": {
+       "text/csv": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "Get Backtest Matrix Csv"
+   }
+  },
+  "/api/backtests/matrix/summary": {
+   "get": {
+    "operationId": "get_backtest_matrix_summary_api_backtests_matrix_summary_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Backtest Matrix Summary Api Backtests Matrix Summary Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "Get Backtest Matrix Summary"
+   }
+  },
+  "/api/backtests/remove-empty": {
+   "post": {
+    "description": "Two-phase bulk delete of backtests with zero trades (dry-run + confirm).\n\nPhase 1 (default, ``dry_run=True``): returns ``candidates`` (id, name,\nstrategy, symbols, timeframe, trade count) and ``candidate_ids`` \u2014 exactly\nthe backtests that would be deleted. Nothing is deleted.\n\nPhase 2 (``dry_run=False``): requires ``ids``, the candidate id list from\nphase 1. Only submitted ids are deleted, and each id is re-checked against\nthe zero-trades criterion first (fresh database read, not the cache): a\nbacktest that gained trades or no longer exists is reported per item with\nstatus ``skipped`` and a ``reason`` and is not deleted. A phase-2 call\nwithout ``ids`` deletes nothing and returns HTTP 400.\n\nDeletion is journaled per item, so a failure in the middle leaves earlier\nitems deleted; ``items`` reports every item (``deleted`` / ``skipped`` /\n``failed`` / ``cleanup_pending``) and retrying with the same id list is\nsafe. Nothing outside the submitted list is ever touched.",
+    "operationId": "remove_empty_backtests_api_backtests_remove_empty_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "anyOf": [
+         {
+          "$ref": "#/components/schemas/BacktestsRemoveEmptyRequest"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Payload"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Remove Empty Backtests Api Backtests Remove Empty Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Remove Empty Backtests"
+   }
+  },
+  "/api/backtests/run": {
+   "post": {
+    "operationId": "run_backtest_api_backtests_run_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/BacktestRunRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "202": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Run Backtest Api Backtests Run Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Run Backtest"
+   }
+  },
+  "/api/backtests/run-from-signals": {
+   "post": {
+    "operationId": "run_backtest_from_signals_api_backtests_run_from_signals_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/BacktestRunFromSignalsRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "202": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Run Backtest From Signals Api Backtests Run From Signals Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "400": {
+      "description": "Invalid signal_source, filepath, date range, missing/conflicting fee declaration, or no replayable signals"
+     },
+     "403": {
+      "description": "Signal CSV is outside the OHLCV data directory"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Run Backtest From Signals"
+   }
+  },
+  "/api/backtests/run-signals": {
+   "post": {
+    "operationId": "run_backtest_signals_api_backtests_run_signals_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/BacktestRunSignalsRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "202": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Run Backtest Signals Api Backtests Run Signals Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Run Backtest Signals"
+   }
+  },
+  "/api/backtests/run/{job_id}/status": {
+   "get": {
+    "operationId": "get_backtest_run_status_api_backtests_run__job_id__status_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "job_id",
+      "required": true,
+      "schema": {
+       "title": "Job Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Backtest Run Status Api Backtests Run  Job Id  Status Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Backtest Run Status"
+   }
+  },
+  "/api/backtests/{backtest_id}": {
+   "delete": {
+    "operationId": "delete_single_backtest_api_backtests__backtest_id__delete",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "backtest_id",
+      "required": true,
+      "schema": {
+       "title": "Backtest Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Delete Single Backtest Api Backtests  Backtest Id  Delete",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Delete Single Backtest"
+   },
+   "get": {
+    "operationId": "get_backtest_api_backtests__backtest_id__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "backtest_id",
+      "required": true,
+      "schema": {
+       "title": "Backtest Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "include_trades",
+      "required": false,
+      "schema": {
+       "default": true,
+       "title": "Include Trades",
+       "type": "boolean"
+      }
+     },
+     {
+      "in": "query",
+      "name": "include_equity",
+      "required": false,
+      "schema": {
+       "default": false,
+       "title": "Include Equity",
+       "type": "boolean"
+      }
+     },
+     {
+      "in": "query",
+      "name": "include_indicators",
+      "required": false,
+      "schema": {
+       "default": false,
+       "title": "Include Indicators",
+       "type": "boolean"
+      }
+     },
+     {
+      "in": "query",
+      "name": "include_drawings",
+      "required": false,
+      "schema": {
+       "default": false,
+       "title": "Include Drawings",
+       "type": "boolean"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Backtest Api Backtests  Backtest Id  Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Backtest"
+   },
+   "patch": {
+    "operationId": "rename_backtest_api_backtests__backtest_id__patch",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "backtest_id",
+      "required": true,
+      "schema": {
+       "title": "Backtest Id",
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/NameUpdateRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Rename Backtest Api Backtests  Backtest Id  Patch",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Rename Backtest"
+   }
+  },
+  "/api/backtests/{backtest_id}/equity": {
+   "get": {
+    "operationId": "get_equity_curve_api_backtests__backtest_id__equity_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "backtest_id",
+      "required": true,
+      "schema": {
+       "title": "Backtest Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "max_points",
+      "required": false,
+      "schema": {
+       "default": 0,
+       "maximum": 20000,
+       "minimum": 0,
+       "title": "Max Points",
+       "type": "integer"
+      }
+     },
+     {
+      "in": "query",
+      "name": "sampling",
+      "required": false,
+      "schema": {
+       "default": "none",
+       "title": "Sampling",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "additionalProperties": {
+           "type": "number"
+          },
+          "type": "object"
+         },
+         "title": "Response Get Equity Curve Api Backtests  Backtest Id  Equity Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Equity Curve"
+   }
+  },
+  "/api/backtests/{backtest_id}/equity-preview": {
+   "get": {
+    "operationId": "get_backtest_equity_preview_api_backtests__backtest_id__equity_preview_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "backtest_id",
+      "required": true,
+      "schema": {
+       "title": "Backtest Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "limit",
+      "required": false,
+      "schema": {
+       "default": 50,
+       "maximum": 100,
+       "minimum": 1,
+       "title": "Limit",
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "type": "number"
+         },
+         "title": "Response Get Backtest Equity Preview Api Backtests  Backtest Id  Equity Preview Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Backtest Equity Preview"
+   }
+  },
+  "/api/backtests/{backtest_id}/info": {
+   "get": {
+    "operationId": "get_backtest_info_api_backtests__backtest_id__info_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "backtest_id",
+      "required": true,
+      "schema": {
+       "title": "Backtest Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Backtest Info Api Backtests  Backtest Id  Info Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Backtest Info"
+   }
+  },
+  "/api/backtests/{backtest_id}/name": {
+   "put": {
+    "operationId": "rename_backtest_name_api_backtests__backtest_id__name_put",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "backtest_id",
+      "required": true,
+      "schema": {
+       "title": "Backtest Id",
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/NameUpdateRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Rename Backtest Name Api Backtests  Backtest Id  Name Put",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Rename Backtest Name"
+   }
+  },
+  "/api/backtests/{backtest_id}/stats": {
+   "get": {
+    "operationId": "get_backtest_stats_api_backtests__backtest_id__stats_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "backtest_id",
+      "required": true,
+      "schema": {
+       "title": "Backtest Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Backtest Stats Api Backtests  Backtest Id  Stats Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Backtest Stats"
+   }
+  },
+  "/api/backtests/{backtest_id}/trades": {
+   "get": {
+    "operationId": "get_backtest_trades_api_backtests__backtest_id__trades_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "backtest_id",
+      "required": true,
+      "schema": {
+       "title": "Backtest Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "offset",
+      "required": false,
+      "schema": {
+       "default": 0,
+       "minimum": 0,
+       "title": "Offset",
+       "type": "integer"
+      }
+     },
+     {
+      "in": "query",
+      "name": "limit",
+      "required": false,
+      "schema": {
+       "default": 100,
+       "maximum": 100,
+       "minimum": 1,
+       "title": "Limit",
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "additionalProperties": true,
+          "type": "object"
+         },
+         "title": "Response Get Backtest Trades Api Backtests  Backtest Id  Trades Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Backtest Trades"
+   }
+  },
+  "/api/benchmark/{symbol}": {
+   "get": {
+    "operationId": "get_benchmark_api_benchmark__symbol__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "symbol",
+      "required": true,
+      "schema": {
+       "title": "Symbol",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "start",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Start",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "end",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "End",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "timeframe",
+      "required": false,
+      "schema": {
+       "default": "1d",
+       "title": "Timeframe",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/BenchmarkResponse"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Benchmark"
+   }
+  },
+  "/api/compare": {
+   "get": {
+    "operationId": "compare_backtests_endpoint_api_compare_get",
+    "parameters": [
+     {
+      "in": "query",
+      "name": "ids",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Ids",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Compare Backtests Endpoint Api Compare Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Compare Backtests Endpoint"
+   }
+  },
+  "/api/data/cache/invalidate": {
+   "post": {
+    "operationId": "invalidate_data_cache_api_data_cache_invalidate_post",
+    "parameters": [
+     {
+      "in": "query",
+      "name": "reason",
+      "required": false,
+      "schema": {
+       "default": "manual",
+       "title": "Reason",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "include_validation",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "boolean"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Include Validation"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Invalidate Data Cache Api Data Cache Invalidate Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Invalidate Data Cache"
+   }
+  },
+  "/api/data/calibrate": {
+   "post": {
+    "operationId": "data_calibrate_api_data_calibrate_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/DataCalibrateRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Data Calibrate Api Data Calibrate Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Data Calibrate"
+   }
+  },
+  "/api/data/category/{category_name}": {
+   "get": {
+    "operationId": "data_category_details_api_data_category__category_name__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "category_name",
+      "required": true,
+      "schema": {
+       "title": "Category Name",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Data Category Details Api Data Category  Category Name  Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Data Category Details"
+   }
+  },
+  "/api/data/check": {
+   "get": {
+    "operationId": "data_check_api_data_check_get",
+    "parameters": [
+     {
+      "in": "query",
+      "name": "symbol",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Symbol",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "timeframe",
+      "required": false,
+      "schema": {
+       "default": "1d",
+       "title": "Timeframe",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "start",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Start",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "end",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "End",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Data Check Api Data Check Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Data Check"
+   }
+  },
+  "/api/data/download": {
+   "post": {
+    "operationId": "data_download_api_data_download_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/DataDownloadRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Data Download Api Data Download Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "400": {
+      "description": "Invalid download request"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Data Download"
+   }
+  },
+  "/api/data/dukascopy/genesis": {
+   "get": {
+    "operationId": "get_dukascopy_genesis_api_data_dukascopy_genesis_get",
+    "parameters": [
+     {
+      "in": "query",
+      "name": "symbols",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Symbols",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "timeframes",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Timeframes",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Dukascopy Genesis Api Data Dukascopy Genesis Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Dukascopy Genesis"
+   }
+  },
+  "/api/data/dukascopy/instruments": {
+   "get": {
+    "description": "Every instrument the Dukascopy feed registry can serve.\n\nThe download modal's symbol picker is searchable over this list; the\nregistry (~1600 entries) is the same one ``update_dataset`` resolves\nagainst, so anything listed here passes request validation.",
+    "operationId": "get_dukascopy_instruments_api_data_dukascopy_instruments_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Dukascopy Instruments Api Data Dukascopy Instruments Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "Get Dukascopy Instruments"
+   }
+  },
+  "/api/data/harvest": {
+   "post": {
+    "operationId": "data_harvest_api_data_harvest_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/DataHarvestRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Data Harvest Api Data Harvest Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Data Harvest"
+   }
+  },
+  "/api/data/overview": {
+   "get": {
+    "operationId": "data_overview_api_data_overview_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Data Overview Api Data Overview Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "Data Overview"
+   }
+  },
+  "/api/data/resample": {
+   "post": {
+    "operationId": "data_resample_api_data_resample_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/DataResampleRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Data Resample Api Data Resample Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "400": {
+      "description": "source_path is not a parquet file in the data directory"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Data Resample"
+   }
+  },
+  "/api/data/symbol": {
+   "delete": {
+    "operationId": "delete_symbol_data_api_data_symbol_delete",
+    "parameters": [
+     {
+      "in": "query",
+      "name": "path",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Path",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Delete Symbol Data Api Data Symbol Delete",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "400": {
+      "description": "Path query parameter is missing"
+     },
+     "403": {
+      "description": "Path is outside the OHLCV data directory or is not a parquet file"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Delete Symbol Data"
+   }
+  },
+  "/api/data/tasks": {
+   "get": {
+    "operationId": "list_data_tasks_api_data_tasks_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response List Data Tasks Api Data Tasks Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "List Data Tasks"
+   }
+  },
+  "/api/data/tasks/{task_id}": {
+   "delete": {
+    "operationId": "delete_data_task_api_data_tasks__task_id__delete",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "task_id",
+      "required": true,
+      "schema": {
+       "title": "Task Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Delete Data Task Api Data Tasks  Task Id  Delete",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Delete Data Task"
+   },
+   "get": {
+    "operationId": "get_data_task_api_data_tasks__task_id__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "task_id",
+      "required": true,
+      "schema": {
+       "title": "Task Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Data Task Api Data Tasks  Task Id  Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Data Task"
+   }
+  },
+  "/api/data/tasks/{task_id}/cancel": {
+   "post": {
+    "operationId": "cancel_data_task_api_data_tasks__task_id__cancel_post",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "task_id",
+      "required": true,
+      "schema": {
+       "title": "Task Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Cancel Data Task Api Data Tasks  Task Id  Cancel Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Cancel Data Task"
+   }
+  },
+  "/api/data/tasks/{task_id}/logs": {
+   "get": {
+    "operationId": "get_data_task_logs_api_data_tasks__task_id__logs_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "task_id",
+      "required": true,
+      "schema": {
+       "title": "Task Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Data Task Logs Api Data Tasks  Task Id  Logs Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Data Task Logs"
+   }
+  },
+  "/api/data/tasks/{task_id}/pause": {
+   "post": {
+    "operationId": "pause_data_task_api_data_tasks__task_id__pause_post",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "task_id",
+      "required": true,
+      "schema": {
+       "title": "Task Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Pause Data Task Api Data Tasks  Task Id  Pause Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Pause Data Task"
+   }
+  },
+  "/api/data/tasks/{task_id}/restart": {
+   "post": {
+    "operationId": "restart_data_task_api_data_tasks__task_id__restart_post",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "task_id",
+      "required": true,
+      "schema": {
+       "title": "Task Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Restart Data Task Api Data Tasks  Task Id  Restart Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Restart Data Task"
+   }
+  },
+  "/api/data/tasks/{task_id}/resume": {
+   "post": {
+    "operationId": "resume_data_task_api_data_tasks__task_id__resume_post",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "task_id",
+      "required": true,
+      "schema": {
+       "title": "Task Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Resume Data Task Api Data Tasks  Task Id  Resume Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Resume Data Task"
+   }
+  },
+  "/api/data/validate": {
+   "post": {
+    "operationId": "data_validate_api_data_validate_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/DataValidateRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Data Validate Api Data Validate Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Data Validate"
+   }
+  },
+  "/api/grid/{strategy_id}": {
+   "get": {
+    "operationId": "get_grid_strategy_detail_api_grid__strategy_id__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "strategy_id",
+      "required": true,
+      "schema": {
+       "title": "Strategy Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "trades_limit",
+      "required": false,
+      "schema": {
+       "default": 3,
+       "maximum": 20,
+       "minimum": 0,
+       "title": "Trades Limit",
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Grid Strategy Detail Api Grid  Strategy Id  Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Grid Strategy Detail"
+   }
+  },
+  "/api/live/accounts": {
+   "get": {
+    "operationId": "get_live_accounts_api_live_accounts_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "additionalProperties": true,
+          "type": "object"
+         },
+         "title": "Response Get Live Accounts Api Live Accounts Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "Get Live Accounts"
+   }
+  },
+  "/api/live/audit": {
+   "get": {
+    "description": "Read-only history of state-changing live controls, newest first.\n\nRefused attempts are included: a gate that stopped something is exactly the\nevent worth seeing. There is no write, update or delete route on purpose --\nan audit trail that can be edited is not one.",
+    "operationId": "get_live_control_audit_api_live_audit_get",
+    "parameters": [
+     {
+      "in": "query",
+      "name": "limit",
+      "required": false,
+      "schema": {
+       "default": 100,
+       "maximum": 1000,
+       "minimum": 1,
+       "title": "Limit",
+       "type": "integer"
+      }
+     },
+     {
+      "in": "query",
+      "name": "target_id",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Target Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "additionalProperties": true,
+          "type": "object"
+         },
+         "title": "Response Get Live Control Audit Api Live Audit Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Live Control Audit"
+   }
+  },
+  "/api/live/balances/{account_id}": {
+   "get": {
+    "operationId": "get_live_balances_api_live_balances__account_id__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "account_id",
+      "required": true,
+      "schema": {
+       "title": "Account Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Live Balances Api Live Balances  Account Id  Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Live Balances"
+   }
+  },
+  "/api/live/dashboard": {
+   "get": {
+    "operationId": "get_live_dashboard_api_live_dashboard_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Live Dashboard Api Live Dashboard Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "Get Live Dashboard"
+   }
+  },
+  "/api/live/deployments": {
+   "get": {
+    "operationId": "get_live_deployments_api_live_deployments_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "additionalProperties": true,
+          "type": "object"
+         },
+         "title": "Response Get Live Deployments Api Live Deployments Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "Get Live Deployments"
+   },
+   "post": {
+    "operationId": "create_live_deployment_endpoint_api_live_deployments_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/LiveDeploymentCreateRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "201": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Create Live Deployment Endpoint Api Live Deployments Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "400": {
+      "description": "The payload is refused (retired source, bad fields or config)"
+     },
+     "409": {
+      "description": "The deployment is refused by the promotion gate (#165)"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Create Live Deployment Endpoint"
+   }
+  },
+  "/api/live/deployments/ctrader/top5": {
+   "post": {
+    "operationId": "deploy_top_ctrader_strategies_api_live_deployments_ctrader_top5_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/CTraderTopDeployRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Deploy Top Ctrader Strategies Api Live Deployments Ctrader Top5 Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "409": {
+      "description": "A deployment is refused by the promotion gate (#165)"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Deploy Top Ctrader Strategies"
+   }
+  },
+  "/api/live/deployments/{deployment_id}": {
+   "delete": {
+    "operationId": "delete_live_deployment_endpoint_api_live_deployments__deployment_id__delete",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "deployment_id",
+      "required": true,
+      "schema": {
+       "title": "Deployment Id",
+       "type": "string"
+      }
+     },
+     {
+      "description": "Must equal deployment_id, so a stray or replayed delete request cannot remove a row the operator did not name.",
+      "in": "query",
+      "name": "confirm_deployment_id",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "description": "Must equal deployment_id, so a stray or replayed delete request cannot remove a row the operator did not name.",
+       "title": "Confirm Deployment Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Delete Live Deployment Endpoint Api Live Deployments  Deployment Id  Delete",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Delete Live Deployment Endpoint"
+   }
+  },
+  "/api/live/deployments/{deployment_id}/account": {
+   "put": {
+    "description": "Re-point a deployment at a different broker account.\n\nGuarded on the DB side: the target must be a known account, the deployment\nmust not be ACTIVE, and no submission lease may leave an order in flight or\nan outcome unknown. The target is re-verified against the broker here, the\nsame check arming performs.",
+    "operationId": "update_live_deployment_account_endpoint_api_live_deployments__deployment_id__account_put",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "deployment_id",
+      "required": true,
+      "schema": {
+       "title": "Deployment Id",
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/LiveDeploymentAccountUpdateRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Update Live Deployment Account Endpoint Api Live Deployments  Deployment Id  Account Put",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "400": {
+      "description": "Unknown target account, deployment failed validation, or confirmation missing/incorrect"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Update Live Deployment Account Endpoint"
+   }
+  },
+  "/api/live/deployments/{deployment_id}/broker-order-conflicts/resolve": {
+   "post": {
+    "description": "Record that a deployment's broker order id conflicts were reconciled (#126).\n\nThe way out of a conflict halt. While a conflict is recorded the daemon keeps\nthe deployment paused, so a resolution cannot be a status write and nothing\nelse: this clears the recorded ids and reports what it cleared, and the\noperator then resumes the deployment through the status endpoint (which does\nits own broker re-verification).\n\nThe confirmation and the reason are required on purpose. Clearing one of these\nsays \"there is no untracked broker order any more\", which is a statement about\nthe broker, not about the UI; the reason is the evidence of the reconciliation\nand it goes into the audit trail next to who made it.",
+    "operationId": "resolve_live_deployment_broker_order_conflicts_endpoint_api_live_deployments__deployment_id__broker_order_conflicts_resolve_post",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "deployment_id",
+      "required": true,
+      "schema": {
+       "title": "Deployment Id",
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "anyOf": [
+         {
+          "$ref": "#/components/schemas/LiveControlConfirmation"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Payload"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Resolve Live Deployment Broker Order Conflicts Endpoint Api Live Deployments  Deployment Id  Broker Order Conflicts Resolve Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "400": {
+      "description": "The resolution carries no reason"
+     },
+     "404": {
+      "description": "Live deployment not found"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     },
+     "428": {
+      "description": "The control was not confirmed"
+     }
+    },
+    "summary": "Resolve Live Deployment Broker Order Conflicts Endpoint"
+   }
+  },
+  "/api/live/deployments/{deployment_id}/status": {
+   "put": {
+    "operationId": "update_live_deployment_status_endpoint_api_live_deployments__deployment_id__status_put",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "deployment_id",
+      "required": true,
+      "schema": {
+       "title": "Deployment Id",
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/LiveDeploymentStatusUpdateRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Update Live Deployment Status Endpoint Api Live Deployments  Deployment Id  Status Put",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "409": {
+      "description": "Activation is refused by the promotion gate (#165) or by an unresolved broker order id conflict (#126)"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Update Live Deployment Status Endpoint"
+   }
+  },
+  "/api/live/kill-switch": {
+   "get": {
+    "description": "The halt state. Read-only: it touches no trading state.",
+    "operationId": "get_live_kill_switch_api_live_kill_switch_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Live Kill Switch Api Live Kill Switch Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "Get Live Kill Switch"
+   }
+  },
+  "/api/live/kill-switch/halt": {
+   "post": {
+    "description": "Halt one scope. The daemon enforces it on its next tick.\n\nThe scope must name a real account: the database refuses one that does not,\nbecause a halt that covers nothing while the dashboard reads it as armed is\nworse than no halt at all. That refusal is a 400 and it is audited.",
+    "operationId": "halt_live_kill_switch_api_live_kill_switch_halt_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/LiveKillSwitchHaltRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Halt Live Kill Switch Api Live Kill Switch Halt Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "400": {
+      "description": "Unknown scope, or a mode this build cannot interpret"
+     },
+     "409": {
+      "description": "The confirmation named a different scope"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     },
+     "428": {
+      "description": "A money-moving mode was not confirmed"
+     }
+    },
+    "summary": "Halt Live Kill Switch"
+   }
+  },
+  "/api/live/kill-switch/resume": {
+   "post": {
+    "description": "Lift the halt on one scope, so the daemon may trade it again.\n\nIdempotent: resuming a scope that is not halted reports ``lifted: false``\nrather than failing, because the state the caller wants is the state that\nresults. Confirmed anyway - it is the action that re-enables trading.",
+    "operationId": "resume_live_kill_switch_api_live_kill_switch_resume_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/LiveKillSwitchResumeRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Resume Live Kill Switch Api Live Kill Switch Resume Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "409": {
+      "description": "The confirmation named a different scope"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     },
+     "428": {
+      "description": "The resume was not confirmed"
+     }
+    },
+    "summary": "Resume Live Kill Switch"
+   }
+  },
+  "/api/live/positions/{account_id}": {
+   "get": {
+    "operationId": "get_live_positions_api_live_positions__account_id__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "account_id",
+      "required": true,
+      "schema": {
+       "title": "Account Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Live Positions Api Live Positions  Account Id  Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Live Positions"
+   }
+  },
+  "/api/live/quotes/{symbol}": {
+   "get": {
+    "operationId": "get_live_quotes_api_live_quotes__symbol__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "symbol",
+      "required": true,
+      "schema": {
+       "title": "Symbol",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Live Quotes Api Live Quotes  Symbol  Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Live Quotes"
+   }
+  },
+  "/api/live/reconciliation": {
+   "get": {
+    "description": "Latest periodic broker-reconciliation report (#303), read-only.",
+    "operationId": "get_live_broker_reconciliation_api_live_reconciliation_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Live Broker Reconciliation Api Live Reconciliation Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "Get Live Broker Reconciliation"
+   }
+  },
+  "/api/live/signals/{account_id}": {
+   "get": {
+    "operationId": "get_live_signals_api_live_signals__account_id__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "account_id",
+      "required": true,
+      "schema": {
+       "title": "Account Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "limit",
+      "required": false,
+      "schema": {
+       "default": 200,
+       "maximum": 1000,
+       "minimum": 1,
+       "title": "Limit",
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Live Signals Api Live Signals  Account Id  Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Live Signals"
+   }
+  },
+  "/api/live/stats/{account_id}": {
+   "get": {
+    "operationId": "get_live_stats_api_live_stats__account_id__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "account_id",
+      "required": true,
+      "schema": {
+       "title": "Account Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Live Stats Api Live Stats  Account Id  Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Live Stats"
+   }
+  },
+  "/api/live/trades/{account_id}": {
+   "get": {
+    "operationId": "get_live_trades_api_live_trades__account_id__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "account_id",
+      "required": true,
+      "schema": {
+       "title": "Account Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Live Trades Api Live Trades  Account Id  Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Live Trades"
+   }
+  },
+  "/api/logs": {
+   "get": {
+    "operationId": "list_logs_api_logs_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "$ref": "#/components/schemas/LogFileModel"
+         },
+         "title": "Response List Logs Api Logs Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "List Logs"
+   }
+  },
+  "/api/logs/{log_name}": {
+   "get": {
+    "operationId": "get_log_api_logs__log_name__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "log_name",
+      "required": true,
+      "schema": {
+       "title": "Log Name",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "lines",
+      "required": false,
+      "schema": {
+       "default": 200,
+       "maximum": 100000,
+       "minimum": 1,
+       "title": "Lines",
+       "type": "integer"
+      }
+     },
+     {
+      "in": "query",
+      "name": "level",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Level",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "search",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Search",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/LogContentModel"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Log"
+   }
+  },
+  "/api/optimizations": {
+   "get": {
+    "operationId": "list_optimizations_api_optimizations_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "additionalProperties": true,
+          "type": "object"
+         },
+         "title": "Response List Optimizations Api Optimizations Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "List Optimizations"
+   }
+  },
+  "/api/optimizations/run": {
+   "post": {
+    "operationId": "run_optimization_job_api_optimizations_run_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": true,
+        "title": "Payload",
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "202": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Run Optimization Job Api Optimizations Run Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Run Optimization Job"
+   }
+  },
+  "/api/optimizations/{optimization_id}": {
+   "get": {
+    "operationId": "get_optimization_api_optimizations__optimization_id__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "optimization_id",
+      "required": true,
+      "schema": {
+       "title": "Optimization Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Optimization Api Optimizations  Optimization Id  Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Optimization"
+   }
+  },
+  "/api/portfolios": {
+   "get": {
+    "operationId": "list_portfolios_api_portfolios_get",
+    "parameters": [
+     {
+      "in": "query",
+      "name": "name",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Name",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "sort",
+      "required": false,
+      "schema": {
+       "default": "created_at",
+       "title": "Sort",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "order",
+      "required": false,
+      "schema": {
+       "default": "desc",
+       "title": "Order",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "additionalProperties": true,
+          "type": "object"
+         },
+         "title": "Response List Portfolios Api Portfolios Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "List Portfolios"
+   },
+   "post": {
+    "operationId": "create_portfolio_api_portfolios_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/CreatePortfolioRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "201": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Create Portfolio Api Portfolios Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "400": {
+      "description": "Invalid account_capital or no valid components"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     },
+     "500": {
+      "description": "Failed to resolve the portfolio output path"
+     }
+    },
+    "summary": "Create Portfolio"
+   }
+  },
+  "/api/portfolios/compare": {
+   "get": {
+    "operationId": "compare_portfolios_api_portfolios_compare_get",
+    "parameters": [
+     {
+      "in": "query",
+      "name": "ids",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Ids",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Compare Portfolios Api Portfolios Compare Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Compare Portfolios"
+   }
+  },
+  "/api/portfolios/deduplicate": {
+   "post": {
+    "description": "Two-phase bulk delete of duplicate portfolios (dry-run + confirm).\n\nPhase 1 (default, ``dry_run=True``): returns ``candidate_ids`` \u2014 exactly\nthe ids that would be deleted (every duplicate-group member except the\nkept newest entry) \u2014 plus per-candidate display info in ``items``. Nothing\nis deleted.\n\nPhase 2 (``dry_run=False``): requires ``ids``, the candidate id list from\nphase 1. Only submitted ids are deleted, and each id is re-checked against\nthe criterion first: a portfolio that is no longer in a duplicate group,\nis now the kept newest entry, or no longer exists is reported per item\nwith status ``skipped`` and a ``reason`` and is not deleted. If the\nre-check itself raises, that id is skipped with reason ``recheck_failed``\nand the rest of the request continues. ``kept_ids`` is the group snapshot\ntaken when the request starts; the per-item reasons are authoritative. A\nphase-2 call without ``ids`` deletes nothing and returns HTTP 400.\n\nDeletion is journaled per item, so a failure in the middle leaves earlier\nitems deleted; ``items`` reports every item (``deleted`` / ``skipped`` /\n``failed``) and retrying with the same id list is safe (an id that is no\nlonger a duplicate comes back as ``no_longer_duplicate``). Nothing outside\nthe submitted list is ever touched.",
+    "operationId": "deduplicate_portfolios_api_portfolios_deduplicate_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "anyOf": [
+         {
+          "$ref": "#/components/schemas/PortfoliosDeduplicateRequest"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Payload"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/PortfoliosDeduplicateResponse"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Deduplicate Portfolios"
+   }
+  },
+  "/api/portfolios/delete-bulk": {
+   "post": {
+    "operationId": "delete_portfolios_bulk_api_portfolios_delete_bulk_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/PortfoliosBulkDeleteRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Delete Portfolios Bulk Api Portfolios Delete Bulk Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Delete Portfolios Bulk"
+   }
+  },
+  "/api/portfolios/duplicates": {
+   "get": {
+    "operationId": "list_portfolio_duplicates_api_portfolios_duplicates_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/PortfoliosDuplicatesResponse"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "List Portfolio Duplicates"
+   }
+  },
+  "/api/portfolios/remove-empty": {
+   "post": {
+    "description": "Two-phase bulk delete of portfolios without components (dry-run + confirm).\n\nPhase 1 (default, ``dry_run=True``): returns ``candidates`` (id, name,\ncomponent count) and ``candidate_ids`` \u2014 exactly the portfolios that\nwould be deleted. Nothing is deleted.\n\nPhase 2 (``dry_run=False``): requires ``ids``, the candidate id list from\nphase 1. Only submitted ids are deleted, and each id is re-checked against\nthe no-components criterion first: a portfolio that gained components or\nno longer exists is reported per item with status ``skipped`` and a\n``reason`` and is not deleted. A phase-2 call without ``ids`` deletes\nnothing and returns HTTP 400.\n\nDeletion is journaled per item, so a failure in the middle leaves earlier\nitems deleted; ``items`` reports every item (``deleted`` / ``skipped`` /\n``failed`` / ``cleanup_pending``) and retrying with the same id list is\nsafe. Nothing outside the submitted list is ever touched.",
+    "operationId": "remove_empty_portfolios_api_portfolios_remove_empty_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "anyOf": [
+         {
+          "$ref": "#/components/schemas/PortfoliosRemoveEmptyRequest"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Payload"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Remove Empty Portfolios Api Portfolios Remove Empty Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Remove Empty Portfolios"
+   }
+  },
+  "/api/portfolios/{portfolio_id}": {
+   "delete": {
+    "operationId": "delete_portfolio_api_portfolios__portfolio_id__delete",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "portfolio_id",
+      "required": true,
+      "schema": {
+       "title": "Portfolio Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Delete Portfolio Api Portfolios  Portfolio Id  Delete",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "404": {
+      "description": "Portfolio not found"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     },
+     "500": {
+      "description": "Portfolio deletion failed"
+     },
+     "503": {
+      "description": "Portfolio deletion is pending cleanup"
+     }
+    },
+    "summary": "Delete Portfolio"
+   },
+   "get": {
+    "operationId": "get_portfolio_api_portfolios__portfolio_id__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "portfolio_id",
+      "required": true,
+      "schema": {
+       "title": "Portfolio Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Portfolio Api Portfolios  Portfolio Id  Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "404": {
+      "description": "Portfolio not found"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Portfolio"
+   },
+   "patch": {
+    "operationId": "rename_portfolio_api_portfolios__portfolio_id__patch",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "portfolio_id",
+      "required": true,
+      "schema": {
+       "title": "Portfolio Id",
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/NameUpdateRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Rename Portfolio Api Portfolios  Portfolio Id  Patch",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "400": {
+      "description": "Portfolio name cannot be empty"
+     },
+     "404": {
+      "description": "Portfolio not found"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     },
+     "500": {
+      "description": "Portfolio rename failed"
+     }
+    },
+    "summary": "Rename Portfolio"
+   }
+  },
+  "/api/portfolios/{portfolio_id}/contributions": {
+   "get": {
+    "operationId": "get_portfolio_contributions_api_portfolios__portfolio_id__contributions_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "portfolio_id",
+      "required": true,
+      "schema": {
+       "title": "Portfolio Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "group_by",
+      "required": false,
+      "schema": {
+       "default": "component",
+       "title": "Group By",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "additionalProperties": true,
+          "type": "object"
+         },
+         "title": "Response Get Portfolio Contributions Api Portfolios  Portfolio Id  Contributions Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "404": {
+      "description": "Portfolio not found"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Portfolio Contributions"
+   }
+  },
+  "/api/portfolios/{portfolio_id}/name": {
+   "put": {
+    "operationId": "rename_portfolio_name_api_portfolios__portfolio_id__name_put",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "portfolio_id",
+      "required": true,
+      "schema": {
+       "title": "Portfolio Id",
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/NameUpdateRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Rename Portfolio Name Api Portfolios  Portfolio Id  Name Put",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "400": {
+      "description": "Portfolio name cannot be empty"
+     },
+     "404": {
+      "description": "Portfolio not found"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     },
+     "500": {
+      "description": "Portfolio rename failed"
+     }
+    },
+    "summary": "Rename Portfolio Name"
+   }
+  },
+  "/api/portfolios/{portfolio_id}/trades": {
+   "get": {
+    "operationId": "get_portfolio_trades_api_portfolios__portfolio_id__trades_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "portfolio_id",
+      "required": true,
+      "schema": {
+       "title": "Portfolio Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "strategy",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Strategy",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "symbol",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Symbol",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "timeframe",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Timeframe",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "additionalProperties": true,
+          "type": "object"
+         },
+         "title": "Response Get Portfolio Trades Api Portfolios  Portfolio Id  Trades Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "404": {
+      "description": "Portfolio not found"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Portfolio Trades"
+   }
+  },
+  "/api/services": {
+   "get": {
+    "operationId": "get_services_endpoint_api_services_get",
+    "parameters": [
+     {
+      "in": "query",
+      "name": "type",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Type"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "additionalProperties": true,
+          "type": "object"
+         },
+         "title": "Response Get Services Endpoint Api Services Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Services Endpoint"
+   },
+   "post": {
+    "operationId": "create_service_endpoint_api_services_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/ServiceCreateRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "201": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Create Service Endpoint Api Services Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Create Service Endpoint"
+   }
+  },
+  "/api/services/{service_id}": {
+   "delete": {
+    "operationId": "delete_service_endpoint_api_services__service_id__delete",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "service_id",
+      "required": true,
+      "schema": {
+       "title": "Service Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Delete Service Endpoint Api Services  Service Id  Delete",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Delete Service Endpoint"
+   },
+   "get": {
+    "operationId": "get_service_endpoint_api_services__service_id__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "service_id",
+      "required": true,
+      "schema": {
+       "title": "Service Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Service Endpoint Api Services  Service Id  Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Service Endpoint"
+   }
+  },
+  "/api/services/{service_id}/logs": {
+   "get": {
+    "operationId": "get_service_logs_endpoint_api_services__service_id__logs_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "service_id",
+      "required": true,
+      "schema": {
+       "title": "Service Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "lines",
+      "required": false,
+      "schema": {
+       "default": 200,
+       "maximum": 100000,
+       "minimum": 1,
+       "title": "Lines",
+       "type": "integer"
+      }
+     },
+     {
+      "in": "query",
+      "name": "level",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Level",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "search",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Search",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/LogContentModel"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Service Logs Endpoint"
+   }
+  },
+  "/api/services/{service_id}/status": {
+   "put": {
+    "operationId": "update_service_status_endpoint_api_services__service_id__status_put",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "service_id",
+      "required": true,
+      "schema": {
+       "title": "Service Id",
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/ServiceStatusUpdateRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Update Service Status Endpoint Api Services  Service Id  Status Put",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Update Service Status Endpoint"
+   }
+  },
+  "/api/signal-processors": {
+   "get": {
+    "operationId": "list_signal_processors_api_signal_processors_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "additionalProperties": {
+           "type": "string"
+          },
+          "type": "object"
+         },
+         "title": "Response List Signal Processors Api Signal Processors Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "List Signal Processors"
+   }
+  },
+  "/api/strategies": {
+   "get": {
+    "operationId": "list_strategies_api_strategies_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "additionalProperties": true,
+          "type": "object"
+         },
+         "title": "Response List Strategies Api Strategies Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "List Strategies"
+   }
+  },
+  "/api/strategies/{name}": {
+   "get": {
+    "operationId": "get_strategy_api_strategies__name__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "name",
+      "required": true,
+      "schema": {
+       "title": "Name",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Strategy Api Strategies  Name  Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Strategy"
+   },
+   "patch": {
+    "operationId": "rename_strategy_api_strategies__name__patch",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "name",
+      "required": true,
+      "schema": {
+       "title": "Name",
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/NameUpdateRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Rename Strategy Api Strategies  Name  Patch",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Rename Strategy"
+   }
+  },
+  "/api/strategies/{relative_file}/approval": {
+   "get": {
+    "description": "Report whether a strategy file's current content is covered by a human approval.",
+    "operationId": "get_strategy_approval_api_strategies__relative_file__approval_get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "relative_file",
+      "required": true,
+      "schema": {
+       "title": "Relative File",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Get Strategy Approval Api Strategies  Relative File  Approval Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "400": {
+      "description": "Invalid strategy file path"
+     },
+     "404": {
+      "description": "Strategy not found"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Strategy Approval"
+   }
+  },
+  "/api/strategies/{relative_file}/approve": {
+   "post": {
+    "description": "Record a SHA256-bound human approval for a generated strategy file.",
+    "operationId": "approve_strategy_api_strategies__relative_file__approve_post",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "relative_file",
+      "required": true,
+      "schema": {
+       "title": "Relative File",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Approve Strategy Api Strategies  Relative File  Approve Post",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "400": {
+      "description": "Invalid strategy file path"
+     },
+     "404": {
+      "description": "Strategy not found"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     },
+     "500": {
+      "description": "Could not record the approval"
+     }
+    },
+    "summary": "Approve Strategy"
+   }
+  },
+  "/api/symbols": {
+   "get": {
+    "operationId": "list_symbols_api_symbols_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/SymbolsResponse"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "List Symbols"
+   }
+  },
+  "/api/tasks": {
+   "get": {
+    "operationId": "list_tasks_api_tasks_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response List Tasks Api Tasks Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "List Tasks"
+   }
+  },
+  "/api/verification/evidence": {
+   "get": {
+    "operationId": "get_verification_evidence_api_verification_evidence_get",
+    "parameters": [
+     {
+      "in": "query",
+      "name": "component",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Component",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "category",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Category",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "status",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Status",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "limit",
+      "required": false,
+      "schema": {
+       "default": 200,
+       "maximum": 2000,
+       "minimum": 1,
+       "title": "Limit",
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "$ref": "#/components/schemas/VerificationEvidenceRecord"
+         },
+         "title": "Response Get Verification Evidence Api Verification Evidence Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Verification Evidence"
+   },
+   "post": {
+    "operationId": "create_verification_evidence_api_verification_evidence_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/VerificationEvidenceCreateRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "201": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/VerificationEvidenceRecord"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Create Verification Evidence"
+   }
+  },
+  "/api/verification/evidence/summary": {
+   "get": {
+    "operationId": "get_verification_evidence_summary_api_verification_evidence_summary_get",
+    "parameters": [
+     {
+      "in": "query",
+      "name": "component",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Component",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "category",
+      "required": false,
+      "schema": {
+       "default": "",
+       "title": "Category",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "limit",
+      "required": false,
+      "schema": {
+       "default": 200,
+       "maximum": 2000,
+       "minimum": 1,
+       "title": "Limit",
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "$ref": "#/components/schemas/VerificationEvidenceSummary"
+         },
+         "title": "Response Get Verification Evidence Summary Api Verification Evidence Summary Get",
+         "type": "array"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Verification Evidence Summary"
+   }
+  }
+ }
+}
