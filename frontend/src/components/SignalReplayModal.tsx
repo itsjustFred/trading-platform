@@ -128,9 +128,12 @@ export function SignalReplayModal({
     setProcessorsLoading(true);
     getSignalProcessors()
       .then((payload) => setProcessors(payload))
-      .catch(() => setProcessors([]))
+      .catch(() => {
+        setProcessors([]);
+        showToast("Could not load signal processors.", "warning");
+      })
       .finally(() => setProcessorsLoading(false));
-  }, [open, defaultAccountId]);
+  }, [open, defaultAccountId, showToast]);
 
   const setField = <K extends keyof SignalReplayFormState>(
     key: K,

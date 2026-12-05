@@ -143,6 +143,7 @@ const PortfolioCard = memo(function PortfolioCard({
         </div>
         <button
           type="button"
+          aria-label={`Delete portfolio ${portfolio.name || portfolio.id}`}
           onClick={(event) => onDelete(portfolio.id, event)}
           style={{
             background: "none",
@@ -413,6 +414,7 @@ export function PortfoliosPage() {
           : undefined,
       })),
     onEmpty: () => setShowDuplicatesModal(false),
+    onCandidates: () => setShowDuplicatesModal(false),
     onSuccess: (payload) => {
       applyMaintenanceResult(payload.items);
       loadPortfolios();
@@ -558,6 +560,9 @@ export function PortfoliosPage() {
       const message =
         describeError(error, "Failed to delete portfolio");
       showToast(message, "error");
+    } finally {
+      setDeleteBusy(false);
+      setDeleteTargetId(null);
     }
   };
 
@@ -594,6 +599,9 @@ export function PortfoliosPage() {
       const message =
         describeError(error, "Bulk delete failed");
       showToast(message, "error");
+    } finally {
+      setBulkDeleteBusy(false);
+      setBulkDeleteIds(null);
     }
   };
 

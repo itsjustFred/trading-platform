@@ -42,6 +42,8 @@ export function Modal({
         onClick={onClose}
       />
       <div
+        role="dialog"
+        aria-modal="true"
         style={{
           position: "relative",
           background: "var(--color-surface)",

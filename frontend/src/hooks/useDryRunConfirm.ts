@@ -30,6 +30,9 @@ interface UseDryRunConfirmOptions<TDryRun extends { candidate_ids: string[] }, T
   describeRows: (dryRun: TDryRun) => DryRunCandidateRow[];
   /** Called instead of opening the confirm modal when there are no candidates. */
   onEmpty?: () => void;
+  /** Called when the dry run finds candidates and the confirm modal opens -
+   * e.g. to close a summary modal the flow was launched from. */
+  onCandidates?: () => void;
   /** Called after a successful confirm, with the confirm response. */
   onSuccess?: (result: TResult) => void | Promise<void>;
   /** Called when the operator cancels the confirm modal. */
@@ -54,6 +57,7 @@ export function useDryRunConfirm<
   formatResult,
   describeRows,
   onEmpty,
+  onCandidates,
   onSuccess,
   onCancel,
 }: UseDryRunConfirmOptions<TDryRun, TResult>) {
@@ -63,6 +67,7 @@ export function useDryRunConfirm<
   const [running, setRunning] = useState(false);
 
   const start = useCallback(async () => {
+    if (running) return;
     setRunning(true);
     try {
       const dryRun = await runDryRun();
@@ -73,12 +78,21 @@ export function useDryRunConfirm<
       }
       setCandidates(dryRun);
       setConfirmOpen(true);
+      onCandidates?.();
     } catch (error: unknown) {
       showToast(describeError(error, dryRunErrorFallback), "error");
     } finally {
       setRunning(false);
     }
-  }, [runDryRun, emptyMessage, dryRunErrorFallback, onEmpty, showToast]);
+  }, [
+    running,
+    runDryRun,
+    emptyMessage,
+    dryRunErrorFallback,
+    onEmpty,
+    onCandidates,
+    showToast,
+  ]);
 
   const confirm = useCallback(async () => {
     if (!candidates || running) return;
@@ -90,7 +104,12 @@ export function useDryRunConfirm<
       showToast(notice.message, notice.tone);
       setConfirmOpen(false);
       setCandidates(null);
-      await onSuccess?.(result);
+      try {
+        await onSuccess?.(result);
+      } catch {
+        // A page refresh failure must not report the already-successful
+        // delete as failed.
+      }
     } catch (error: unknown) {
       showToast(describeError(error, confirmErrorFallback), "error");
     } finally {

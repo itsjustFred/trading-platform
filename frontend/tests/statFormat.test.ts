@@ -162,3 +162,88 @@ test("sharpeTone accepts the string spelling a payload may carry", () => {
   // refuses to grade what it cannot parse.
   assert.equal(sharpeTone("n/a"), undefined);
 });
+
+// ── shared page formatters (added by the frontend shared-helpers refactor) ──
+
+import {
+  formatFixed,
+  formatPercent,
+  formatSignedPercent,
+  formatSignedUsd,
+  formatUsd,
+  METRIC_TONE_COLORS,
+  psrTone,
+  signMetricTone,
+} from "../src/lib/statFormat.ts";
+
+test("formatUsd renders a fixed-decimal dollar amount and em-dash when unmeasured", () => {
+  assert.equal(formatUsd(1234.5), "$1,234.50");
+  assert.equal(formatUsd(-5), "$-5.00");
+  assert.equal(formatUsd(0), "$0.00");
+  assert.equal(formatUsd(7, 0), "$7");
+  assert.equal(formatUsd(null), "—");
+  assert.equal(formatUsd(undefined), "—");
+  assert.equal(formatUsd(Number.NaN), "—");
+  assert.equal(formatUsd(""), "—");
+});
+
+test("formatPercent renders a fixed-decimal percent and em-dash when unmeasured", () => {
+  assert.equal(formatPercent(12.34), "12.3%");
+  assert.equal(formatPercent(12.34, 2), "12.34%");
+  assert.equal(formatPercent(0), "0.0%");
+  assert.equal(formatPercent(null), "—");
+  assert.equal(formatPercent(Number.POSITIVE_INFINITY), "—");
+});
+
+test("formatSignedPercent always shows the sign, including a genuine zero", () => {
+  assert.equal(formatSignedPercent(1.5), "+1.50%");
+  assert.equal(formatSignedPercent(-2), "-2.00%");
+  assert.equal(formatSignedPercent(0), "+0.00%");
+  assert.equal(formatSignedPercent(null), "—");
+  assert.equal(formatSignedPercent(Number.NaN), "—");
+});
+
+test("formatSignedUsd puts the sign before the dollar sign and em-dashes missing values", () => {
+  assert.equal(formatSignedUsd(10), "+$10.00");
+  assert.equal(formatSignedUsd(-1234.5), "-$1,234.50");
+  // A genuine zero is a measurement: it renders $0.00, not an em-dash and
+  // not +$0.00 (the pre-refactor pages disagreed on both counts).
+  assert.equal(formatSignedUsd(0), "$0.00");
+  assert.equal(formatSignedUsd(null), "—");
+  assert.equal(formatSignedUsd(undefined), "—");
+  assert.equal(formatSignedUsd(Number.NaN), "—");
+});
+
+test("formatFixed renders a fixed-decimal number or the em-dash", () => {
+  assert.equal(formatFixed(1.23456), "1.235");
+  assert.equal(formatFixed(-2.5, 1), "-2.5");
+  assert.equal(formatFixed(null), "—");
+  assert.equal(formatFixed(Number.NaN), "—");
+});
+
+test("signMetricTone is neutral for unmeasured values, never a judgement", () => {
+  assert.equal(signMetricTone(5), "positive");
+  assert.equal(signMetricTone(0), "positive");
+  assert.equal(signMetricTone(-0.01), "negative");
+  assert.equal(signMetricTone(null), "neutral");
+  assert.equal(signMetricTone(undefined), "neutral");
+  assert.equal(signMetricTone(Number.NaN), "neutral");
+  assert.equal(METRIC_TONE_COLORS.positive, "#3fb950");
+  assert.equal(METRIC_TONE_COLORS.negative, "#f85149");
+  assert.equal(METRIC_TONE_COLORS.warning, "#d29922");
+});
+
+test("psrTone tiers at >=0.95 / >=0.5 and refuses unparseable input", () => {
+  assert.equal(psrTone(0.96), "#3fb950");
+  assert.equal(psrTone(0.95), "#3fb950");
+  assert.equal(psrTone(0.5), "#d29922");
+  assert.equal(psrTone(0.7), "#d29922");
+  assert.equal(psrTone(0.3), "#f85149");
+  // The pages that inlined this rule disagreed on the boundary (>0.95 vs
+  // >=0.95); the shared rule takes the higher tier at exactly 0.95.
+  assert.equal(psrTone("0.9"), "#d29922");
+  assert.equal(psrTone(null), undefined);
+  assert.equal(psrTone(undefined), undefined);
+  assert.equal(psrTone(Number.NaN), undefined);
+  assert.equal(psrTone("n/a"), undefined);
+});

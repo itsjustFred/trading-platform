@@ -54,7 +54,7 @@ import { Sparkline } from "../components/Sparkline";
 import { useToast } from "../components/toastContext";
 import { useDryRunConfirm } from "../hooks/useDryRunConfirm";
 import { queryClient } from "../lib/queryClient";
-import { formatPValue as formatSharedPValue, pValueColor as sharedPValueColor } from "../utils/stats";
+import { formatPValue, pValueColor } from "../utils/stats";
 
 type SortField =
   | "created_at"
@@ -298,14 +298,12 @@ async function loadBacktestsAllCached(
       ),
     );
   }
-  if (force) {
-    // Drop the cached list so the next fetchQuery below cannot serve stale
-    // rows; in-flight dedup is handled by react-query itself.
-    queryClient.removeQueries({ queryKey: BACKTESTS_ALL_QUERY_KEY });
-  }
   const rows = await queryClient.fetchQuery({
     queryKey: BACKTESTS_ALL_QUERY_KEY,
-    staleTime: Number.POSITIVE_INFINITY,
+    // `force` marks the cached list stale rather than dropping it, so a
+    // force call still joins an in-flight fetch (the dedup the old
+    // module-level promise gave) while never serving pre-mutation rows.
+    staleTime: force ? 0 : Number.POSITIVE_INFINITY,
     queryFn: async () => {
       const payload = await getBacktestsAll();
       return (payload ?? []).map((row) =>
@@ -978,6 +976,7 @@ export function BacktestsPage() {
         secondary: `trades: ${item.trade_count}`,
       })),
     onEmpty: () => setShowDuplicatesModal(false),
+    onCandidates: () => setShowDuplicatesModal(false),
     onSuccess: () => loadAllMetadata(true),
     onCancel: () => setShowDuplicatesModal(true),
   });
@@ -1875,13 +1874,13 @@ export function BacktestsPage() {
                       borderRadius: "999px",
                       border: "1px solid rgba(148, 163, 184, 0.3)",
                       background: "rgba(15, 23, 42, 0.9)",
-                      color: sharedPValueColor(item.p_value),
+                      color: pValueColor(item.p_value),
                       padding: "5px 10px",
                       fontSize: "0.72rem",
                       fontFamily: NUMERIC_FONT,
                     }}
                   >
-                    p-Value (lower = better) {formatSharedPValue(item.p_value)}
+                    p-Value (lower = better) {formatPValue(item.p_value)}
                   </span>
                 </div>
               </article>

@@ -28,10 +28,14 @@ export default defineConfig([
       'no-restricted-globals': [
         'error',
         { name: 'confirm', message: 'Use components/ConfirmDialog instead of window.confirm.' },
+        { name: 'alert', message: 'Use the toast context instead of window.alert.' },
       ],
       'no-restricted-properties': [
         'error',
         { object: 'window', property: 'confirm', message: 'Use components/ConfirmDialog instead of window.confirm.' },
+        { object: 'window', property: 'alert', message: 'Use the toast context instead of window.alert.' },
+        { object: 'globalThis', property: 'confirm', message: 'Use components/ConfirmDialog instead of window.confirm.' },
+        { object: 'globalThis', property: 'alert', message: 'Use the toast context instead of window.alert.' },
       ],
     },
   },
