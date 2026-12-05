@@ -370,6 +370,45 @@ def test_the_pre_entry_observation_includes_realized_pnl():
     assert all(t.exits[-1].reason == "stop_loss" for t in result.trades)
 
 
+def test_a_market_entry_in_flight_when_the_latch_fires_still_opens():
+    # Documented live-parity divergence, pinned: live's submit path acks a
+    # MARKET order to the broker immediately and its trip handler only
+    # cancels RESTING (limit/stop) entries (#562), so a market order in
+    # flight when the latch fires still opens its position. The engine
+    # fills market orders at the next bar's open, so the bar-7 entry
+    # below is still unfilled when bar 8's pre-entry observation latches
+    # — it fills on the trip bar's open and the latch does not close it
+    # (only ``flatten_on_trip`` does). ``flatten_on_trip`` drops unfilled
+    # MARKET orders instead (``_flatten_for_loss_breaker``).
+    closes = list(_DECLINE)
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        out = pd.DataFrame(index=df.index)
+        out["entries"] = False
+        out["exits"] = False
+        out["direction"] = "LONG"
+        for i in (0, 1, 2, 3):
+            out.loc[i, "entries"] = True
+        # Bar 8's pre-entry observation is the first breach: the bar-7
+        # market order is already submitted and unfilled by then.
+        out.loc[7, "entries"] = True
+        return out
+
+    result = _engine(
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}}
+    ).run(_frame(closes), strategy_fn)
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 1
+    # The in-flight market order is not a resting pending entry, so it is
+    # neither cancelled nor counted as a refused entry.
+    assert result.stats["pending_entry_orders"]["cancelled"] == 0
+    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 0
+    # It opens on the trip bar's open and exits at end of data with the
+    # rest of the book.
+    assert len(result.trades) == 5
+    assert result.trades[-1].entry_time == "2024-01-01T08:00:00+00:00"
+    assert all(t.exits[-1].reason == "end_of_data" for t in result.trades)
+
+
 def test_a_pending_entry_that_would_fill_on_the_trip_bar_is_cancelled():
     # The latch is observed BEFORE the bar's fills are processed, so an
     # order resting into the trip bar cannot take a fill the trip would
@@ -630,6 +669,55 @@ def test_flatten_drops_resting_entry_orders():
         for t in result.trades
         if (t.meta.get("entry_fill") or {}).get("order_type") == "stop"
     ]
+
+
+def test_flatten_books_its_exit_costs_into_the_trip_bar_equity_point():
+    # ``flatten_on_trip`` closes positions inside the end-of-bar
+    # observation, which runs AFTER ``_update_equity`` appended that bar's
+    # curve point — so the flatten's exit costs (here a 5.00 flat fee per
+    # exit) would be missing from the point, and on the LAST bar from the
+    # terminal equity and every curve-derived stat in ``stats.json``,
+    # silently. The point must report the post-flatten equity so the curve
+    # and the trades' net P&L agree.
+    closes = [100.0] * 39 + [98.0]
+    highs = [c + 0.2 for c in closes]
+    lows = [c - 0.2 for c in closes]
+    # Bar 39's spike fills the resting buy stop at 120, so the loss the
+    # daily breaker measures only exists at bar 39's END-of-bar
+    # observation: the pre-entry mark (bar 39's close, one position) stays
+    # inside the limit and the latch fires after the fill.
+    highs[39] = 130.0
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        out = pd.DataFrame(index=df.index)
+        out["entries"] = False
+        out["exits"] = False
+        out["direction"] = "LONG"
+        out.loc[0, "entries"] = True
+        out.loc[3, "entries"] = True
+        out.loc[3, "entry_order_type"] = "stop"
+        out.loc[3, "entry_price"] = 120.0
+        out["entry_order_type"] = out["entry_order_type"].astype(object)
+        out["entry_price"] = pd.to_numeric(out["entry_price"], errors="coerce")
+        return out
+
+    result = _engine(
+        rules={
+            "loss_breaker": {
+                "daily_loss_fraction": 0.05,
+                "flatten_on_trip": True,
+            }
+        },
+        parameters={"fees": "zero", "fee_flat_per_trade": 5.0, "slippage": "none"},
+    ).run(_frame(closes, highs=highs, lows=lows), strategy_fn)
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 1
+    assert len(result.trades) == 2
+    assert all(t.exits[-1].reason == "loss_breaker" for t in result.trades)
+    # The curve's terminal point is the post-flatten equity: the initial
+    # capital plus the closed trades' net P&L, exit fees included.
+    assert result.equity_curve[-1].equity == pytest.approx(
+        100_000.0 + sum(t.net_pnl for t in result.trades), abs=0.01
+    )
 
 
 _SINGLE_SYMBOL_ENTRY_STRATEGY = '''

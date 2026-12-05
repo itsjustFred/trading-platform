@@ -201,6 +201,55 @@ def test_bad_specs_rejected(store, overrides):
         JobSpec.model_validate(payload)
 
 
+def test_loss_breaker_rule_is_refused_on_a_multi_symbol_spec(store):
+    # #431/#603: `expand_jobs` splits a spec into ONE-symbol jobs, so the
+    # adapter's `len(config.symbols) > 1` refusal never fires on the job
+    # path — a 2-symbol `rules.loss_breaker` spec would silently run each
+    # symbol's breaker on its own curve against the FULL capital (the
+    # portfolio under-trip the refusal exists to prevent). The spec
+    # boundary must refuse it, before any job is expanded or run.
+    _data_root, sha = store
+    payload = _spec_payload(
+        sha,
+        symbols=["PARITY", "OTHER"],
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    with pytest.raises(ValidationError, match=r"loss_breaker.*single-symbol"):
+        JobSpec.model_validate(payload)
+
+
+def test_loss_breaker_rule_is_refused_even_when_disabled_on_a_multi_symbol_spec(store):
+    # An `enabled: false` block still observes one per-symbol series and
+    # still reports per-symbol trip counters, so it is refused on a
+    # multi-symbol spec exactly like the armed rule.
+    _data_root, sha = store
+    payload = _spec_payload(
+        sha,
+        symbols=["PARITY", "OTHER"],
+        rules={"loss_breaker": {"enabled": False}},
+    )
+    with pytest.raises(ValidationError, match=r"loss_breaker.*single-symbol"):
+        JobSpec.model_validate(payload)
+
+
+def test_single_symbol_loss_breaker_spec_still_validates(store):
+    # The refusal is scoped to multi-symbol specs: a single-symbol ruled
+    # spec is the supported shape and must validate (and expand to one
+    # job carrying the rule).
+    _data_root, sha = store
+    payload = _spec_payload(
+        sha,
+        symbols=["PARITY"],
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    spec = JobSpec.model_validate(payload)
+    assert spec.rules is not None
+    assert spec.rules.loss_breaker is not None
+    assert len(expand_jobs(spec)) == 1
+    assert expand_jobs(spec)[0].rules is not None
+    assert expand_jobs(spec)[0].rules.loss_breaker is not None
+
+
 def test_missing_required_fields_rejected(store):
     _data_root, sha = store
     payload = _spec_payload(sha)
@@ -276,6 +325,23 @@ def test_load_spec_rejects_garbage(tmp_path):
     bad.write_text("strategy: [unclosed\n", encoding="utf-8")
     with pytest.raises(JobSpecError):
         load_spec(bad)
+
+
+def test_load_spec_refuses_a_multi_symbol_loss_breaker(store, tmp_path):
+    # The production path a caller actually takes — a YAML spec file through
+    # ``load_spec`` — refuses the multi-symbol ``rules.loss_breaker`` spec
+    # with the reason in the error, not silently as expanded per-symbol
+    # jobs (the portfolio under-trip #431/#603 tracks).
+    _data_root, sha = store
+    payload = _spec_payload(
+        sha,
+        symbols=["PARITY", "OTHER"],
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    spec_path = tmp_path / "multi_symbol_breaker.yaml"
+    spec_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+    with pytest.raises(JobSpecError, match=r"loss_breaker.*single-symbol"):
+        load_spec(spec_path)
 
 
 # ─── Expansion ───────────────────────────────────────────────────────────────

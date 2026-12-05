@@ -256,7 +256,12 @@ full `initial_capital` — an account-level limit (prop-firm daily/total
 rules, live's per-account gate) approximated per symbol under-trips on
 a portfolio: three symbols each down 2 % is a 6 % account loss with no
 trip. An account-level breaker evaluated on the shared-equity replay is
-tracked as #603.
+tracked as #603. Two boundaries refuse it, with the same message: the
+job spec (`runner/job.py::JobSpec`, so a spec file, the API, the CLI and
+an optimization sweep all fail before any job is expanded — a spec's
+`symbols` × `timeframes` matrix otherwise expands into one-symbol jobs
+that each slip past an adapter-only check) and `NativeAdapter.run` for a
+run built directly.
 
 Documented approximations vs live:
 

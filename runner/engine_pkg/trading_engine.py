@@ -4100,13 +4100,33 @@ class TradeEngine:
 
         self.positions = remaining_positions
 
+    def _unrealized_pnl(self, close_price: float) -> float:
+        """Unrealized P&L of the open positions marked at ``close_price``.
+
+        ONE basis for both the equity curve (``_update_equity``) and the
+        breaker's pre-entry mark (``_mark_to_market_equity``). The breaker
+        gates entries on the equity the curve reports, so a position-type
+        or sign change that lands on one side only would refuse or clear
+        an entry the curve contradicts — the shared helper is the seam
+        that keeps them the same.
+        """
+        total = 0.0
+        for position in self.positions:
+            if position.direction == "LONG":
+                total += (
+                    close_price - position.entry_price
+                ) * position.remaining_qty
+            else:
+                total += (
+                    position.entry_price - close_price
+                ) * position.remaining_qty
+        return total
+
     def _update_equity(self, row: pd.Series, i: int) -> None:
         close_price = float(row["close"])
-        unrealized = 0.0
 
         for position in self.positions:
             if position.direction == "LONG":
-                unrealized += (close_price - position.entry_price) * position.remaining_qty
                 high_pnl = (float(row["high"]) - position.entry_price) * position.remaining_qty
                 low_pnl = (float(row["low"]) - position.entry_price) * position.remaining_qty
             else:
@@ -4117,14 +4137,17 @@ class TradeEngine:
                 ask_high, ask_low = self._ask_bar(row)
                 ref_high = ask_high if ask_high is not None else float(row["high"])
                 ref_low = ask_low if ask_low is not None else float(row["low"])
-                unrealized += (position.entry_price - close_price) * position.remaining_qty
                 high_pnl = (position.entry_price - ref_low) * position.remaining_qty
                 low_pnl = (position.entry_price - ref_high) * position.remaining_qty
 
             position.mfe = max(position.mfe, high_pnl)
             position.mae = min(position.mae, low_pnl)
 
-        self.equity = self.config.initial_capital + self._realized_pnl + unrealized
+        self.equity = (
+            self.config.initial_capital
+            + self._realized_pnl
+            + self._unrealized_pnl(close_price)
+        )
         # NOTE (Cleanup 16-D1, F21 / decision record D2): ``self.equity`` is the
         # mark-to-market REPORTING equity (it feeds the equity curve); it
         # deliberately does NOT feed position sizing. Sizing draws on
@@ -4140,22 +4163,15 @@ class TradeEngine:
         """Mark-to-market equity at ``row``'s close.
 
         The same basis ``_update_equity`` reports (realized + unrealized
-        at the close) without its mfe/mae bookkeeping or equity-curve
-        append — used for the pre-entry breaker observation. Keep the
-        unrealized sum in lockstep with ``_update_equity``.
+        at the close, through the shared ``_unrealized_pnl``) without its
+        mfe/mae bookkeeping or equity-curve append — used for the
+        pre-entry breaker observation.
         """
-        close_price = float(row["close"])
-        unrealized = 0.0
-        for position in self.positions:
-            if position.direction == "LONG":
-                unrealized += (
-                    close_price - position.entry_price
-                ) * position.remaining_qty
-            else:
-                unrealized += (
-                    position.entry_price - close_price
-                ) * position.remaining_qty
-        return self.config.initial_capital + self._realized_pnl + unrealized
+        return (
+            self.config.initial_capital
+            + self._realized_pnl
+            + self._unrealized_pnl(float(row["close"]))
+        )
 
     def _observe_loss_breaker_mark(self, row: pd.Series, i: int) -> None:
         """Pre-entry mark-to-market observation for ``rules.loss_breaker``.
@@ -4266,6 +4282,28 @@ class TradeEngine:
         self._cancel_working_pending_entries()
         if self._loss_breaker_flatten:
             self._flatten_for_loss_breaker(row, i)
+            # The flatten books exit costs (fees, a SHORT's ask spread)
+            # into realized P&L, and this observation runs AFTER the bar's
+            # curve point was appended — so refresh that point, or the
+            # curve (and on the run's last bar the terminal equity and
+            # every curve-derived stat in ``stats.json``) reports the
+            # pre-flatten mark instead of the post-flatten equity.
+            self._refresh_loss_breaker_curve_point(row)
+
+    def _refresh_loss_breaker_curve_point(self, row: pd.Series) -> None:
+        """Re-mark this bar's equity point after a flatten closed positions.
+
+        A no-op when the last curve point is not this bar's — the flatten
+        ran on the bar's pre-entry observation, so ``_update_equity``
+        still appends the post-flatten point itself.
+        """
+        if not self.equity_curve:
+            return
+        point = self.equity_curve[-1]
+        if point.time != self._to_iso(row["timestamp"]):
+            return
+        self.equity = self._mark_to_market_equity(row)
+        point.equity = round(float(self.equity), 2)
 
     def _cancel_working_pending_entries(self) -> None:
         """Drop every resting pending entry order, counted as ``cancelled``.
@@ -4275,7 +4313,12 @@ class TradeEngine:
         on the latch bar itself — must not fill afterwards. MARKET orders
         are not pending entries and stay: like live's already-filled
         orders they become positions the latch does not close (only
-        ``flatten_on_trip`` does).
+        ``flatten_on_trip`` does). Live's submit path acks a MARKET order
+        to the broker immediately, so a MARKET order resting across the
+        latch bar still opens the position the next bar's open the way
+        live would fill it; ``flatten_on_trip`` — the prop-firm extension
+        that removes exposure rather than mirroring live — drops unfilled
+        MARKET orders too (see ``_flatten_for_loss_breaker``).
         """
         if not self.pending_orders:
             return
