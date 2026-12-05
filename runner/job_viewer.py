@@ -461,18 +461,23 @@ def _build_parser() -> argparse.ArgumentParser:
 def _cleanup_spec_file(spec_path: str | Path) -> None:
     """Delete the viewer's ``delete=False`` temp spec after it was loaded.
 
-    ``--spec`` is a CLI argument, so only the viewer's own temp naming
-    (``viewer-job-*.job.json``) directly inside the temp dir is eligible —
-    never an arbitrary path (S8707).
+    ``--spec`` is a CLI argument, so the delete target is rebuilt through
+    ``safe_join`` under the temp dir and only removed when it IS the
+    viewer-named file the caller pointed at — never an arbitrary path
+    (S8707).
     """
     spec_file = Path(spec_path)
+    name = spec_file.name
+    if not (name.startswith("viewer-job-") and name.endswith(".job.json")):
+        return
     temp_root = Path(tempfile.gettempdir()).resolve()
-    if (
-        spec_file.name.startswith("viewer-job-")
-        and spec_file.name.endswith(".job.json")
-        and spec_file.resolve().parent == temp_root
-    ):
-        spec_file.unlink(missing_ok=True)
+    try:
+        confined = safe_join(temp_root, name)
+    except PathContainmentError:
+        return
+    if spec_file.resolve() != confined.resolve():
+        return
+    confined.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:
