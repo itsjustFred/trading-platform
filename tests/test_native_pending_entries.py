@@ -1042,19 +1042,26 @@ def _m1_subbars(
     specs: list[tuple[float, float, float, float]],
     *,
     freq: str = "15min",
+    ask_specs: list[tuple[float, float, float, float]] | None = None,
 ) -> pd.DataFrame:
-    """Intrabar frame covering one H1 bar; ``specs`` are (o, h, l, c)."""
+    """Intrabar frame covering one H1 bar; ``specs`` are (o, h, l, c).
+
+    ``ask_specs`` adds explicit ``ask_*`` columns (two-sided intrabar rows);
+    without them the rows are bid-only and the ask side derives to the bid.
+    """
     stamps = pd.date_range(bar_open, periods=len(specs), freq=freq, tz="UTC")
-    return pd.DataFrame(
-        {
-            "timestamp": stamps,
-            "open": [s[0] for s in specs],
-            "high": [s[1] for s in specs],
-            "low": [s[2] for s in specs],
-            "close": [s[3] for s in specs],
-            "volume": [100.0] * len(specs),
-        }
-    )
+    data: dict[str, Any] = {
+        "timestamp": stamps,
+        "open": [s[0] for s in specs],
+        "high": [s[1] for s in specs],
+        "low": [s[2] for s in specs],
+        "close": [s[3] for s in specs],
+        "volume": [100.0] * len(specs),
+    }
+    if ask_specs is not None:
+        for index, name in enumerate(("open", "high", "low", "close")):
+            data[f"ask_{name}"] = [spec[index] for spec in ask_specs]
+    return pd.DataFrame(data)
 
 
 def test_fill_bar_stop_touched_only_before_entry_survives_with_intrabar() -> None:
@@ -1205,18 +1212,20 @@ def test_two_sided_gap_fill_scopes_fill_bar_check_with_intrabar() -> None:
     """Two-sided gap-through fill on the ask open with intrabar data: the
     entry triggers at the bar open, so the fill-bar SL/TP re-check is scoped
     from ``trigger_time`` and the pessimistic whole-bar fallback is NOT
-    counted — the two-sided mirror of the one-sided #528 coverage."""
+    counted. A post-entry sub-bar trades through the SL, so the scoped
+    re-check must produce a real stop_loss on the fill bar."""
     bars = [*_flat_bars(2), (106.0, 107.0, 105.5, 106.5), *_flat_bars(3)]
     data = _frame(bars, two_sided=True)
-    # The fill bar is index 2 -> 2024-01-01 02:00; sub-bars stay well above
-    # the sl_price of 100 so the scoped re-check finds no stop.
+    # The fill bar is index 2 -> 2024-01-01 02:00. The third sub-bar's low
+    # (99.0) crosses the sl_price of 100 AFTER the open fill — the scoped
+    # re-check has to see it and stop the trade out at the stop.
     intrabar = _m1_subbars(
         "2024-01-01 02:00",
         [
             (106.5, 106.8, 106.2, 106.6),
             (106.6, 106.9, 106.3, 106.7),
-            (106.7, 106.8, 106.4, 106.5),
-            (106.5, 106.7, 106.3, 106.4),
+            (106.7, 106.8, 99.0, 105.0),
+            (105.0, 105.5, 104.8, 105.2),
         ],
     )
     result = _run(
@@ -1232,6 +1241,49 @@ def test_two_sided_gap_fill_scopes_fill_bar_check_with_intrabar() -> None:
     assert trade.meta["entry_fill"]["trigger_time"] == (
         data.iloc[2]["timestamp"].isoformat()
     )
+    assert trade.meta["exit_reason"] == "stop_loss"
+    assert trade.exits[-1].price == pytest.approx(100.0)
+    assert result.stats["pending_entry_fill_bar_fallback"] == 0
+
+
+def test_two_sided_gap_fill_scopes_short_fill_bar_check_with_intrabar() -> None:
+    """SHORT mirror: the fill-bar re-check resolves exits on the ASK side of
+    the intrabar rows. The bid sub-bars never reach the 110 stop while one
+    ask sub-bar spikes through it — a bid-side resolution would miss the
+    stop-out entirely."""
+    bars = [*_flat_bars(2), (94.0, 96.0, 93.0, 94.5), *_flat_bars(3)]
+    data = _frame(bars, two_sided=True)
+    intrabar = _m1_subbars(
+        "2024-01-01 02:00",
+        [
+            (94.0, 94.4, 93.8, 94.2),
+            (94.2, 94.5, 94.0, 94.3),
+            (94.3, 94.6, 94.1, 94.4),
+            (94.4, 94.7, 94.2, 94.5),
+        ],
+        ask_specs=[
+            (94.5, 94.9, 94.3, 94.7),
+            (94.7, 111.0, 94.5, 110.6),  # ask spikes through the 110 SL
+            (94.9, 95.1, 94.6, 94.9),
+            (95.0, 95.2, 94.7, 95.0),
+        ],
+    )
+    result = _run(
+        data,
+        {0: {"entry_order_type": "stop", "entry_price": 95.0, "sl_price": 110.0}},
+        direction="SHORT",
+        modeling_resolution="15m",
+        intrabar=intrabar,
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(94.0)
+    assert trade.meta["entry_fill"]["trigger_time"] == (
+        data.iloc[2]["timestamp"].isoformat()
+    )
+    assert trade.meta["exit_reason"] == "stop_loss"
+    assert trade.exits[-1].price == pytest.approx(110.0)
     assert result.stats["pending_entry_fill_bar_fallback"] == 0
 
 
