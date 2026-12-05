@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
-from urllib.parse import parse_qsl, unquote
+from urllib.parse import parse_qsl, unquote, urlparse
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from sqlalchemy import (
@@ -35,7 +35,7 @@ from sqlalchemy import (
     text,
     update,
 )
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Field, Session, SQLModel, create_engine, select
 from sqlmodel.sql.expression import SelectOfScalar
@@ -158,7 +158,10 @@ def _sqlite_uri_file_path(body: str) -> str:
 
 
 def sqlite_url_file(url: str) -> str:
-    """The file part of a SQLite URL: query string and fragment stripped, percent-decoding undone.
+    """The file part of a SQLite URL, resolved the way the driver resolves it.
+
+    The return value is the exact filename the driver receives - percent-encoding
+    and ``#`` intact wherever the driver gets them intact - not a decoded path.
 
     ``DATABASE_URL`` is handed straight to SQLAlchemy, which reads everything after the first
     ``?`` as driver options rather than as part of the filename, so
@@ -175,9 +178,19 @@ def sqlite_url_file(url: str) -> str:
     named ``file:live.db``, so the prefix is kept. In URI mode the ``localhost`` authority of
     ``file://localhost/...`` is normalised away and ``mode=memory`` names an in-memory database,
     which has no file at all.
+
+    ``#`` follows the same rule as percent-encoding: it is verbatim everywhere the driver
+    receives it verbatim - a plain path ``sqlite:///db#x.db`` opens a file literally named
+    ``db#x.db`` - but inside a ``file:`` URI in ``uri=true`` mode SQLite treats it as a
+    fragment delimiter, so ``file:db#x.db`` names ``db``.
+
+    Percent-decoding happens only where the driver itself decodes: inside a ``file:`` URI in
+    ``uri=true`` mode, where SQLite unescapes ``%XX`` in the filename. A plain path - and the
+    literal ``file:`` filename without URI mode - reaches ``sqlite3.connect`` verbatim, so
+    ``sqlite:///my%20db.db`` opens a file literally named ``my%20db.db`` and this function keeps
+    the encoding. Decoding it anyway would name a file the engine never opens.
     """
     head, _, query = url.partition("?")
-    head = head.partition("#")[0]
     raw_part = head.split("///", 1)[1] if "///" in head else ""
     params = parse_qsl(query.partition("#")[0], keep_blank_values=True)
     uri_mode = any(
@@ -186,37 +199,212 @@ def sqlite_url_file(url: str) -> str:
     )
     if raw_part.startswith("file:"):
         if not uri_mode:
-            return unquote(raw_part)
+            return raw_part
         if any(
             key == "mode" and value.strip().lower() == "memory" for key, value in params
         ):
             # ``file:memdb1?mode=memory&cache=shared&uri=true`` is a named in-memory database.
             return ""
-        return unquote(_sqlite_uri_file_path(raw_part[len("file:") :]))
-    return unquote(raw_part)
+        return unquote(
+            _sqlite_uri_file_path(raw_part[len("file:") :].partition("#")[0])
+        )
+    return raw_part
+
+
+def _url_for_refusal(url: str, *, sqlite_path: str | None = None) -> str:
+    """How ``DATABASE_URL`` is named in a refusal message - never the URL itself.
+
+    A URL can carry credentials in its userinfo or secrets in its query
+    string; a refusal must not paste either into the journal, an alert
+    webhook or CLI output. A non-SQLite URL is named by its scheme only; a
+    SQLite URL by the file path the resolver extracted from it.
+    """
+    if sqlite_path is not None:
+        if sqlite_path:
+            return f"SQLite file {sqlite_path!r}"
+        return "a SQLite URL with no file path"
+    return f"scheme {urlparse(url).scheme or '(no scheme)'!r}"
+
+
+class DatabaseFileUnresolvableError(ValueError):
+    """``DATABASE_URL`` does not name exactly one SQLite file the daemon can act on.
+
+    Raised instead of guessing: the single-instance lock and the read-only
+    preflight must sit beside the file the engine really opens, and a URL that
+    names no file (in-memory, empty) or another dialect has no such file - a
+    guessed path would exclude nobody.
+    """
+
+
+def _sqlite_url_requests_memory_db(url: str) -> bool:
+    """True when the URL query asks SQLite for ``mode=memory``.
+
+    ``sqlite_url_file`` already returns ``""`` for a ``file:`` URI in
+    ``uri=true`` mode carrying ``mode=memory``; this distinguishes that named
+    in-memory database (and ``sqlite://?mode=memory``) from a bare
+    ``sqlite://`` that simply names no path.
+    """
+    _, _, query = url.partition("?")
+    return any(
+        key == "mode" and value.strip().lower() == "memory"
+        for key, value in parse_qsl(query.partition("#")[0], keep_blank_values=True)
+    )
+
+
+def _sqlite_url_has_non_localhost_authority(url: str) -> bool:
+    """True for a ``file://<authority>/...`` URI in ``uri=true`` mode whose
+    authority is neither empty nor ``localhost``.
+
+    ``_sqlite_uri_file_path`` returns ``""`` for those - SQLite itself refuses
+    them - which ``sqlite_url_file`` cannot distinguish from a bare
+    ``sqlite://``. This check names the cause for the refusal message.
+    """
+    head, _, query = url.partition("?")
+    raw_part = head.split("///", 1)[1] if "///" in head else ""
+    if not raw_part.startswith("file:"):
+        return False
+    params = parse_qsl(query.partition("#")[0], keep_blank_values=True)
+    uri_mode = any(
+        key == "uri" and value.strip().lower() in _SQLITE_URI_TRUE_VALUES
+        for key, value in params
+    )
+    if not uri_mode:
+        return False
+    body = raw_part[len("file:") :]
+    if not body.startswith("//"):
+        return False
+    authority = body[2:].partition("/")[0]
+    return authority not in ("", "localhost")
+
+
+def database_file_for_url(url: str) -> Path:
+    """The SQLite file ``url`` makes SQLAlchemy open, canonicalised to its real path.
+
+    Mirrors the engine exactly: the ``file:`` prefix is URI syntax only when
+    ``uri=true`` is in the query (without it SQLite opens a literal file named
+    ``file:...``), percent-encoding is decoded only inside a ``file:`` URI -
+    a plain path keeps its ``%XX`` verbatim, the way the driver receives it -
+    and relative paths resolve against the process cwd, the same base the
+    engine uses. Symlinks are resolved so two spellings of one database select
+    one file.
+
+    Raises :class:`DatabaseFileUnresolvableError` when the URL names no file
+    (``sqlite://``, ``:memory:``, a ``mode=memory`` URI) or is not SQLite at
+    all: there is no file to act on, and guessing one would be a lock that
+    excludes nobody.
+
+    The parser edge cases this mirrors - ``file:`` URI authority rules,
+    ``uri=true`` gating, ``#`` and ``%XX`` handling - are pinned by
+    ``TestEngineParity`` in ``tests/live_runner/test_daemon_supervisor.py``,
+    which creates real engines and the files they open. For the dominant
+    plain-path spelling there is also a runtime check below: the filename
+    must equal what ``make_url`` hands the driver, so a SQLAlchemy upgrade
+    that splits the URL differently refuses at startup instead of moving
+    the lock. ``file:`` URIs are exempt - the resolver decodes them the way
+    the driver does, which ``make_url`` deliberately does not.
+    """
+    url = url.strip()
+    if not _is_sqlite_url(url):
+        raise DatabaseFileUnresolvableError(
+            f"DATABASE_URL with {_url_for_refusal(url)} is not a SQLite URL; "
+            "there is no SQLite file for the daemon's "
+            "single-instance lock to sit beside"
+        )
+    extracted_path = sqlite_url_file(url)
+    if extracted_path == ":memory:" or (
+        not extracted_path and _sqlite_url_requests_memory_db(url)
+    ):
+        raise DatabaseFileUnresolvableError(
+            f"DATABASE_URL {_url_for_refusal(url, sqlite_path=extracted_path)} "
+            "is an in-memory SQLite database; the live daemon needs a file "
+            "so its single-instance lock has somewhere to sit"
+        )
+    if not extracted_path:
+        if _sqlite_url_has_non_localhost_authority(url):
+            raise DatabaseFileUnresolvableError(
+                f"DATABASE_URL {_url_for_refusal(url, sqlite_path=extracted_path)} "
+                "names a non-localhost file: URI authority; SQLite accepts only an "
+                "empty or localhost authority, so there is no file for the "
+                "daemon's single-instance lock to sit beside"
+            )
+        raise DatabaseFileUnresolvableError(
+            f"DATABASE_URL {_url_for_refusal(url, sqlite_path=extracted_path)} "
+            "has no SQLite file path; refusing to guess one"
+        )
+    # Runtime parity for the dominant spelling: when the URL carries no
+    # ``file:`` prefix, SQLAlchemy's own parser must hand the driver the same
+    # filename this resolver did. A dialect or driver upgrade that splits the
+    # URL differently fails here - at startup, before the lock is taken -
+    # instead of silently moving the lock beside a file the daemon is not
+    # trading. Paths starting with ``file:`` are exempt: with ``uri=true``
+    # this resolver decodes them the way the driver does, which ``make_url``
+    # deliberately does not; without it they are literal filenames where
+    # neither side decodes, so the comparison would be vacuous anyway. The
+    # engine-parity tests in ``TestEngineParity`` are the ``uri=true``
+    # enforcement.
+    url_head = url.split("?", 1)[0]
+    raw_part = url_head.split("///", 1)[1] if "///" in url_head else ""
+    if raw_part and not raw_part.startswith("file:"):
+        try:
+            engine_file = make_url(url).database
+        except Exception as exc:  # the engine could not parse what we accepted - fail closed
+            # The exception text is not included: SQLAlchemy's parse errors
+            # echo the URL they failed on, credentials and query included.
+            raise DatabaseFileUnresolvableError(
+                f"DATABASE_URL {_url_for_refusal(url, sqlite_path=extracted_path)} "
+                "could not be parsed by SQLAlchemy's own URL parser "
+                f"({type(exc).__name__}); refusing to place the "
+                "single-instance lock beside a file the engine may not open"
+            ) from exc
+        if engine_file != extracted_path:
+            raise DatabaseFileUnresolvableError(
+                f"DATABASE_URL {_url_for_refusal(url, sqlite_path=extracted_path)} "
+                f"resolves to {extracted_path!r} here but SQLAlchemy's parser hands "
+                f"the driver {engine_file!r}; refusing to place the "
+                "single-instance lock beside a file the engine may not open"
+            )
+    return Path(extracted_path).resolve()
+
+
+def database_lock_path(db_path: Path) -> Path:
+    """``<db>.lock`` - the single-instance lock file beside a SQLite database.
+
+    The one spelling of the lock's name and place: the daemon's
+    ``live_runner.daemon_supervisor.daemon_lock_path`` and the backup tool's
+    ``scripts/db_backup.daemon_lock_path`` both resolve through here, so a
+    rename cannot leave one of them probing a file no daemon holds. The path
+    is canonicalised through ``realpath`` first: a symlink can rename as well
+    as redirect, and two spellings of one database must not be two locks.
+    """
+    resolved = Path(db_path).resolve()
+    return resolved.with_name(f"{resolved.name}.lock")
 
 
 def live_db_path() -> Path:
     """The live database file this process trades.
 
-    The SQLite file ``DATABASE_URL`` names when it names one, so a caller acting on the file itself
-    (the daemon's single-instance lock, which sits next to it) sees the file the engine really
-    opens. A URL that names no file - in-memory, a bare ``sqlite://``, or another dialect - has no
-    file to point at, so the ``DATA_DIR/backtests.db`` default is used.
+    The SQLite file ``DATABASE_URL`` names when it names one, resolved so the
+    single-instance lock beside it (``live_runner.daemon_supervisor.daemon_lock_path``)
+    sees the file the engine really opens. With no ``DATABASE_URL`` the default
+    ``DATA_DIR/backtests.db`` is used, exactly as ``_create_database_engine``
+    resolves it. A URL that names no file - in-memory, a bare ``sqlite://``, or
+    another dialect - raises :class:`DatabaseFileUnresolvableError` rather than
+    silently locking beside a database the daemon is not trading.
     """
     url = os.environ.get("DATABASE_URL", "").strip()
-    if url and _is_sqlite_url(url):
-        raw_file = sqlite_url_file(url)
-        if raw_file and raw_file != ":memory:":
-            return Path(raw_file)
-    return DATA_DIR / DB_FILENAME
+    if url:
+        return database_file_for_url(url)
+    return (DATA_DIR / DB_FILENAME).resolve()
 
 
 def _create_database_engine() -> Any:
     url = os.environ.get("DATABASE_URL") or _default_database_url()
     # SQLite-specific connect args (and the WAL pragma listener) are only
     # meaningful for SQLite: passing check_same_thread/timeout to another
-    # dialect is an error.
+    # dialect is an error. This factory stays dialect-agnostic on purpose -
+    # ``shared.database`` serves backtests and tools too - while the daemon's
+    # file-based single-instance lock is what refuses non-SQLite URLs
+    # (``database_file_for_url``).
     connect_args = (
         {"check_same_thread": False, "timeout": 30.0} if _is_sqlite_url(url) else {}
     )
@@ -2054,9 +2242,15 @@ def _describe_foreign_key_violations(connection: Connection, violations: list) -
 
 
 @contextmanager
-def _schema_migration_connection() -> Iterator[Connection]:
-    """Run SQLite schema changes with FK DDL disabled, then validate before commit."""
-    with get_engine().connect() as connection:
+def _schema_migration_connection(engine: Engine | None = None) -> Iterator[Connection]:
+    """Run SQLite schema changes with FK DDL disabled, then validate before commit.
+
+    ``engine`` defaults to the live engine from ``get_engine()``; callers
+    migrating a database file other than the live one (the regeneration
+    restore path) pass an engine bound to that file so the same migration
+    steps run against it.
+    """
+    with (engine if engine is not None else get_engine()).connect() as connection:
         foreign_keys_enabled = int(
             connection.execute(text("PRAGMA foreign_keys")).scalar_one()
         )
@@ -3062,8 +3256,8 @@ def _migrate_live_submission_claim_uniqueness(connection: Connection) -> None:
     )
 
 
-def _migrate_schema() -> None:
-    with _schema_migration_connection() as connection:
+def _migrate_schema(engine: Engine | None = None) -> None:
+    with _schema_migration_connection(engine) as connection:
         # The column migrations must stay ahead of the backfill: `_backfill_smoke_deployments`
         # inserts a `live_deployments` row naming `signal_source`, `settings` and friends, which do
         # not exist on a legacy table until `_add_live_deployment_columns` has run.
@@ -4104,6 +4298,9 @@ _BROKER_CLOSE_NAMESPACE = uuid5(NAMESPACE_URL, "trading-platform/live/broker-sid
 BROKER_CLOSE_REASON_ALPACA_STOP_LEG = "alpaca_bracket_stop"
 BROKER_CLOSE_REASON_ALPACA_TARGET_LEG = "alpaca_bracket_target"
 BROKER_CLOSE_REASON_ALPACA_LEG = "alpaca_bracket_leg"
+#: The protective-stop heal's market close (#435): a ``-reprotect`` order that
+#: is not a bracket leg at all, so it must not book as ``alpaca_bracket_leg``.
+BROKER_CLOSE_REASON_ALPACA_REPROTECT_CLOSE = "alpaca_reprotect_close"
 #: A cTrader position close the platform did not submit (SL/TP, flatten, manual).
 #: cTrader does not say WHICH of those fired, so one reason covers them all; the
 #: deal -> position -> opening-order -> clientOrderId chain is what makes the
@@ -6804,12 +7001,21 @@ def _validate_deployment_settings_rules(
     from live_runner.broker_reconciliation import validate_broker_reconciliation_settings
     from live_runner.loss_breaker import deployment_loss_breaker_limits
     from live_runner.pre_submit_caps import validate_pre_submit_cap_settings
-    from risk.live import entry_gate_settings
+    from risk.live import (
+        deployment_position_limits,
+        entry_gate_settings,
+        warn_when_deployment_cap_resolves_to_the_account_cap,
+    )
 
     # Entry-gate settings (#125) are refused at creation, not first at
     # dispatch: a value such as max_entry_deviation_sl_fraction=25 would
     # otherwise sit in the database until the first signal is rejected.
     entry_gate_settings(deployment.settings)
+    # Same for the position caps (#422): a malformed max_positions or
+    # max_deployment_positions must not sit in the database until the first
+    # entry is refused by it.
+    deployment_position_limits(deployment.settings)
+    warn_when_deployment_cap_resolves_to_the_account_cap(deployment.settings)
     # Same for the broker-reconciliation settings (#303): a typo'd boolean
     # or out-of-range interval is refused here, not silently defaulted later.
     validate_broker_reconciliation_settings(deployment.settings)
@@ -7803,9 +8009,18 @@ def list_live_control_audit(
     *,
     limit: int = 100,
     target_id: str | None = None,
+    action: str | None = None,
+    created_after: datetime | None = None,
+    offset: int = 0,
 ) -> list[dict[str, Any]]:
-    """Most recent first. Read-only; there is no delete path on purpose."""
+    """Most recent first. Read-only; there is no delete path on purpose.
+
+    ``limit`` is capped at 1000 rows per page; callers needing a complete
+    window must bound it with ``created_after`` and page with ``offset`` -
+    the cap silently drops the oldest rows otherwise.
+    """
     bounded = max(1, min(int(limit or 100), 1000))
+    bounded_offset = max(0, int(offset or 0))
     init_db()
     with get_session() as session:
         statement = select(LiveControlAuditModel)
@@ -7813,8 +8028,26 @@ def list_live_control_audit(
             statement = statement.where(
                 LiveControlAuditModel.target_id == str(target_id).strip()
             )
+        if action is not None:
+            statement = statement.where(
+                LiveControlAuditModel.action == str(action).strip()
+            )
+        if created_after is not None:
+            # ``created_at`` is stored naive UTC (``_utcnow_naive``).
+            if created_after.tzinfo is not None:
+                created_after = created_after.astimezone(timezone.utc).replace(
+                    tzinfo=None
+                )
+            statement = statement.where(
+                LiveControlAuditModel.created_at >= created_after
+            )
         rows = session.exec(
-            statement.order_by(LiveControlAuditModel.created_at.desc()).limit(bounded)
+            statement.order_by(
+                LiveControlAuditModel.created_at.desc(),
+                LiveControlAuditModel.id.desc(),
+            )
+            .offset(bounded_offset)
+            .limit(bounded)
         ).all()
     return [
         {

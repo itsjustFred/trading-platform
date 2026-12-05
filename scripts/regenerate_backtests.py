@@ -15,6 +15,10 @@ The previous corpus is destroyed in the process, so the script is guarded:
   previous corpus is restored automatically, so a failing batch can never leave
   the repository without historical results. Use
   ``scripts.regenerate_backtests.restore_backups`` to restore a backup manually.
+- A strategy whose ``STRATEGY_META.parameters`` declares its own cost model is
+  refused during planning — before the snapshot and purge — because the
+  gross-parity override (``fees='zero'``/``slippage='none'``) would otherwise
+  silently discard that declaration.
 
 Usage:
     python -m scripts.regenerate_backtests                     # dry run (default)
@@ -65,7 +69,14 @@ _guard.ensure_own_checkout("regenerate_backtests")
 import shared  # noqa: F401
 from runner.cli import get_engine
 from runner.engines.base import resolve_strategy_parameters
+from runner.fees import (
+    FEE_MODEL_PARAM_KEY,
+    FEE_RATE_PARAM_KEYS,
+    FEES_PARAM_KEY,
+    fee_declared,
+)
 from runner.run_request import EngineRunRequest, build_backtest_config
+from runner.slippage import SLIPPAGE_COST_PARAM_KEYS, slippage_declared
 from runner.stats import compute_stats_for_result
 from shared import ohlcv_store
 from shared.database import (
@@ -237,6 +248,7 @@ class RegenerationPlan:
 
     entries: list[dict[str, str]] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    cost_conflicts: list[str] = field(default_factory=list)
     sqlite_backtests: int = 0
     json_backtests: int = 0
     no_data: bool = False
@@ -324,17 +336,27 @@ def _db_path_for_data_dir(data_dir: Path, *, require_exists: bool) -> Path:
 
 
 def _ensure_sqlite_schema(db_path: Path) -> None:
-    """Create the current SQLModel schema in ``db_path`` if it is absent."""
+    """Create the current schema in ``db_path``, then run the app migrations.
+
+    ``create_all`` alone leaves an older database without the columns the
+    migration steps own (stat columns, ``tags``, ``equity_curve``, ...), so
+    the row copy would fail on INSERT. ``_migrate_schema`` — the same path
+    ``init_db`` uses — brings an unmigrated target up first, so a manual
+    restore into an older DB gets both halves.
+    """
     from sqlalchemy import create_engine
     from sqlmodel import SQLModel
+
+    from shared import database as database_module
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
     engine = create_engine(
         f"sqlite:///{db_path.as_posix()}",
-        connect_args={"check_same_thread": False},
+        connect_args={"check_same_thread": False, "timeout": 30.0},
     )
     try:
         SQLModel.metadata.create_all(engine)
+        database_module._migrate_schema(engine)
     finally:
         engine.dispose()
 
@@ -457,13 +479,16 @@ def _is_backtest_snapshot(db_path: Path) -> bool:
 def _find_backup_db(resolved_backup_dir: Path) -> Path | None:
     """Locate the SQLite snapshot inside ``resolved_backup_dir``.
 
-    Snapshots are named ``DB_FILENAME``; pre-#570 snapshots were named after
-    the live engine's file (e.g. ``engine.db``), so any ``*.db`` carrying the
-    backtest schema is accepted. Multiple valid candidates prefer the
-    canonical name; a directory whose ``*.db`` files are all bogus refuses
-    rather than restoring the JSON half against an empty database.
+    Current snapshots are named ``DB_FILENAME``; pre-#570 snapshots were
+    named ``db_path.name`` — the ``DATABASE_URL`` file, which need not end
+    in ``.db`` — so every regular file carrying the backtest schema is a
+    candidate, not just ``*.db``. Multiple valid candidates prefer the
+    canonical name; a directory whose files are all bogus refuses rather
+    than restoring the JSON half against an empty database.
     """
-    candidates = sorted(resolved_backup_dir.glob("*.db"))
+    candidates = sorted(
+        path for path in resolved_backup_dir.glob("*") if path.is_file()
+    )
     if not candidates:
         return None
     valid = [path for path in candidates if _is_backtest_snapshot(path)]
@@ -479,7 +504,7 @@ def _find_backup_db(resolved_backup_dir: Path) -> Path | None:
         return valid[0]
     raise SystemExit(
         f"Refusing backup: {resolved_backup_dir} holds {len(candidates)} "
-        "database file(s) but none is a backtest snapshot"
+        "file(s) but none is a backtest snapshot"
     )
 
 
@@ -494,6 +519,9 @@ def restore_backups(backup_dir: Path, *, data_dir: Path | None = None) -> tuple[
     # mismatch rolls back leaving the corpus untouched — restoring the JSON
     # half first would split it from a database that then fails to restore.
     if backup_db is not None:
+        # Name the chosen snapshot: with several valid-looking files in the
+        # backup dir, "restored" counts alone cannot show which one won.
+        print(f"Restoring SQLite snapshot: {backup_db}")
         _restore_sqlite_backup(db_path, backup_db)
         sqlite_restored = 1
     json_restored = _restore_json_backups(resolved_data_dir / "backtests", resolved_backup_dir)
@@ -582,6 +610,19 @@ def plan_regeneration(
                 "end": end_date,
             }
         )
+
+    for entry in plan.entries:
+        cost_keys = _strategy_declared_cost_keys(Path(entry["path"]))
+        if cost_keys is None:
+            plan.cost_conflicts.append(
+                f"{entry['strategy']}: could not resolve STRATEGY_META.parameters "
+                "for the cost-model check"
+            )
+        elif cost_keys:
+            plan.cost_conflicts.append(
+                f"{entry['strategy']}: STRATEGY_META.parameters declares its own "
+                f"cost model ({', '.join(cost_keys)})"
+            )
     return plan
 
 
@@ -615,6 +656,66 @@ def _engine_declares_sizing(engine_name: str, parameters: dict[str, Any]) -> boo
         return False
 
 
+def _declared_fee_keys(parameters: dict[str, Any]) -> list[str]:
+    """The fee-declaration keys present in ``parameters``.
+
+    Names come from the resolver-exported constants so the message can
+    never disagree with ``resolve_fee_model`` about which keys exist.
+    """
+    matched: list[str] = []
+    if parameters.get(FEE_MODEL_PARAM_KEY) is not None:
+        matched.append(FEE_MODEL_PARAM_KEY)
+    matched.extend(key for key in FEE_RATE_PARAM_KEYS if key in parameters)
+    fees = parameters.get(FEES_PARAM_KEY)
+    if fees is not None and str(fees).strip().lower() != "zero":
+        matched.append(FEES_PARAM_KEY)
+    return matched
+
+
+def _declared_slippage_keys(parameters: dict[str, Any]) -> list[str]:
+    """The ``SLIPPAGE_COST_PARAM_KEYS`` entries carrying a value."""
+    return [
+        key
+        for key in SLIPPAGE_COST_PARAM_KEYS
+        if parameters.get(key) is not None and parameters.get(key) != {}
+    ]
+
+
+def _declared_cost_keys(parameters: dict[str, Any]) -> list[str]:
+    """Cost-model keys in ``parameters`` that the gross override would hide.
+
+    Detects the same cost-model keys that ``runner.fees.resolve_fee_model``
+    and ``runner.slippage.slippage_declared`` treat as declarations;
+    validation is left to the run-time resolvers. Gross-equivalent
+    spellings (``fees='zero'``, ``slippage='none'``) agree with the
+    override and are not conflicts; anything costed is. When a resolver
+    predicate (``fee_declared``/``slippage_declared``) recognises a
+    declaration that none of the resolver-exported keys name — a cost key
+    added to a resolver later — the conflict is still reported under a
+    placeholder rather than silently overridden.
+    """
+    keys: list[str] = []
+    if fee_declared(parameters):
+        keys.extend(_declared_fee_keys(parameters) or ["fee (declared)"])
+    if slippage_declared(parameters):
+        keys.extend(_declared_slippage_keys(parameters) or ["slippage (declared)"])
+    return keys
+
+
+def _strategy_declared_cost_keys(strategy_path: Path) -> list[str] | None:
+    """Declared cost keys for planning, before anything is destroyed.
+
+    ``None`` when the parameters cannot be resolved: such a strategy
+    cannot be proven cost-clean either, so the plan reports it as a
+    conflict rather than discovering the failure after the purge.
+    """
+    try:
+        parameters = resolve_strategy_parameters(strategy_path, {})
+    except (OSError, RuntimeError, ValueError, KeyError, ImportError):
+        return None
+    return _declared_cost_keys(parameters)
+
+
 def _run_strategy(
     entry: dict[str, str],
     strategy_path: Path,
@@ -627,6 +728,14 @@ def _run_strategy(
     strategy_name = entry["strategy"]
     engine = get_engine(engine_name)
     parameters = resolve_strategy_parameters(strategy_path, {})
+    declared_cost_keys = _declared_cost_keys(parameters)
+    if declared_cost_keys:
+        raise BacktestRunError(
+            f"{strategy_name}: STRATEGY_META.parameters declares its own cost "
+            f"model ({', '.join(declared_cost_keys)}); regeneration forces the "
+            "gross-parity declarations fees='zero'/slippage='none' and refuses "
+            "to override them silently"
+        )
     # #84: explicit no-cost declaration — regeneration preserves the
     # canonical gross-parity artifacts until a realistic fee model lands.
     # ``slippage: "none"`` is the matching explicit opt-out (#130): the
@@ -827,6 +936,19 @@ def regenerate(
     # even on a fresh DATA_DIR — ``init_db`` is otherwise only reached later
     # through ``plan_regeneration``/``list_backtest_ids``.
     init_db()
+    plan = plan_regeneration(strategies=strategies)
+    if plan.cost_conflicts:
+        # The conflict is knowable before anything is destroyed: refuse the
+        # whole run so a cost-declaring strategy never loses its existing
+        # results to a regeneration that exits non-zero after the purge.
+        raise SystemExit(
+            "Refusing to regenerate — strategy cost-model declarations would "
+            "be silently overridden by the gross-parity declarations "
+            "fees='zero'/slippage='none':\n"
+            + "\n".join(f"  - {message}" for message in plan.cost_conflicts)
+            + "\nThe existing corpus is unchanged (nothing was snapshotted "
+            "or purged)."
+        )
     _snapshot_corpus(resolved_backup_dir)
     outcome.backup_dir = resolved_backup_dir
 
@@ -835,7 +957,6 @@ def regenerate(
     purged_json = _purge_json_backtests(BACKTESTS_DIR)
     print(f"Purged existing corpus: sqlite backtests + {purged_json} JSON file(s)")
 
-    plan = plan_regeneration(strategies=strategies)
     successes, skipped, failures = _execute_runs(plan)
 
     outcome.successes = successes
@@ -909,6 +1030,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         for message in plan.skipped:
             print(f"  ! skipped: {message}")
+        for message in plan.cost_conflicts:
+            print(f"  ! refused: {message}")
         print(
             f"At risk: sqlite_backtests={plan.sqlite_backtests} "
             f"json_backtests={plan.json_backtests}. Pass --yes to regenerate."

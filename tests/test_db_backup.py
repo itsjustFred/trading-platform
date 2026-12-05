@@ -122,6 +122,16 @@ def test_backup_refuses_a_missing_database(db_path: Path, backup_dir: Path) -> N
         db_backup.backup_db(db_path, backup_dir)
 
 
+def test_main_refuses_a_database_url_with_no_sqlite_file(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The resolver's refusal reaches the CLI: a non-SQLite ``DATABASE_URL``
+    exits 1 with its message, never a guessed ``DATA_DIR`` default."""
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pw@localhost/trading")
+    assert db_backup.main(["backup"]) == 1
+    assert "SQLite" in capsys.readouterr().err
+
+
 def test_backup_rotates_to_keep_newest(db_path: Path, backup_dir: Path) -> None:
     _make_db(db_path, [1.0], ["m1"])
     created = [db_backup.backup_db(db_path, backup_dir, keep=2).path for _ in range(3)]
@@ -519,6 +529,36 @@ def _hold_flock(path: Path):
         handle.close()
 
 
+def test_daemon_lock_path_is_the_shared_single_spelling(db_path: Path) -> None:
+    """The backup probes the same lock file the daemon takes (#313, G21).
+
+    ``db_backup.daemon_lock_path`` and ``daemon_supervisor.daemon_lock_path``
+    both resolve through ``shared.database.database_lock_path``: one formula,
+    so a rename cannot leave the restore probing a file no daemon holds.
+    """
+    from shared.database import database_lock_path
+
+    assert db_backup.daemon_lock_path(db_path) == database_lock_path(db_path)
+    resolved = db_path.resolve()
+    assert db_backup.daemon_lock_path(db_path) == resolved.with_name(
+        f"{resolved.name}.lock"
+    )
+
+
+def test_daemon_lock_path_resolves_a_symlinked_database(
+    db_path: Path, tmp_path: Path
+) -> None:
+    """A symlinked database must select the *target's* lock file - the same
+    one the daemon's ``realpath`` resolution takes - or a backup could probe
+    a lock no daemon holds while the real database is locked."""
+    alias = tmp_path / "alias.db"
+    alias.symlink_to(db_path)
+    resolved = db_path.resolve()
+    assert db_backup.daemon_lock_path(alias) == resolved.with_name(
+        f"{resolved.name}.lock"
+    )
+
+
 def test_lock_probe_sees_a_held_lock(db_path: Path, tmp_path: Path) -> None:
     lock_path = db_backup.daemon_lock_path(db_path)
     held, _authoritative = db_backup.probe_single_instance_lock(lock_path)
@@ -536,6 +576,49 @@ def test_check_daemon_reports_lock_and_scan(tmp_path: Path) -> None:
     check = db_backup.check_daemon(tmp_path / "backtests.db")
     assert check.lock_held is False
     assert isinstance(check.processes, tuple)
+
+
+def test_verify_backup_rejects_a_failed_quick_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A backup whose ``PRAGMA quick_check`` is not ``ok`` must be refused:
+    restoring it could corrupt the live database."""
+    backup = tmp_path / "corrupt.db"
+    backup.touch()
+
+    class _Result:
+        def __init__(self, value: object) -> None:
+            self._value = value
+
+        def fetchone(self):
+            return (self._value,)
+
+        def fetchall(self):
+            return []
+
+    class _Conn:
+        def execute(self, sql: str, *args: object) -> _Result:
+            if "quick_check" in sql:
+                return _Result("corrupt")
+            if "page_count" in sql:
+                return _Result(1)
+            return _Result(None)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(db_backup, "_connect_read", lambda path: _Conn())
+    with pytest.raises(db_backup.BackupVerificationError, match="quick_check"):
+        db_backup.verify_backup(backup)
+
+
+def test_check_daemon_reports_a_held_single_instance_lock(db_path: Path) -> None:
+    """``check_daemon`` must surface a held lock through the real probe: it is
+    the restore guard's only database-scoped daemon signal (#313)."""
+    lock_path = db_backup.daemon_lock_path(db_path)
+    with _hold_flock(lock_path):
+        check = db_backup.check_daemon(db_path)
+    assert check.lock_held is True
 
 
 # --- CLI ---------------------------------------------------------------------

@@ -17,7 +17,7 @@ run-name: "Agent Pre-Mortem PR #${{ github.event.pull_request.number || github.e
 # draft becomes ready for review, a base retarget, and a `labeled`/`unlabeled`
 # event for the `strategy-integration` label - on a PR carrying that label the
 # stage is skipped and the post job writes a "skipped: strategy-integration"
-# comment plus a pending status, because a skip is not a pass), with a
+# comment plus a pending status, because a skipped stage gives no verdict), with a
 # `workflow_dispatch`
 # for a manual rerun of a PR (`pr_number`, and `head_sha` when an older commit has
 # to be re-analysed, e.g. after an infra failure). Its run-name carries the PR
@@ -365,7 +365,7 @@ jobs:
             echo "base=$(jq -r .base.sha pr.json)"
             echo "head=${head}"
             echo "same_repo=$(jq -r --arg r "$GITHUB_REPOSITORY" '.head.repo.full_name == $r' pr.json)"
-            echo "si_label=$(jq -r '[.labels[].name] | contains(["strategy-integration"])' pr.json)"
+            echo "si_label=$(jq -r 'any(.labels[]?.name; . == "strategy-integration")' pr.json)"
           } >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -413,7 +413,7 @@ jobs:
     # keeps the expression from implying `success()`, which would skip the agent
     # on a failed probe - the fail-open case above. A `strategy-integration` PR
     # skips the agent too: the post job then writes the "skipped" comment and a
-    # pending status instead of a verdict - a skip is not a pass.
+    # pending status instead of a verdict.
     if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.same_repo == 'true' && needs.resolve.outputs.si_label != 'true' && needs.quota-probe.outputs.available != 'false' }}
     runs-on: ubuntu-latest
     # The skill stops starting new scenarios at about 20 minutes of work.
@@ -672,16 +672,16 @@ jobs:
       # has no neutral state, so `pending` carries it - the same non-green,
       # non-red answer the quota path gives. "Mark running" never ran on this
       # path, so there is no mark of this run's to convert; the write is a new
-      # status, append-only like every other, and its description says a skip
-      # is not a pass. An earlier verdict on this head stays in the status
-      # history but is no longer the newest word.
+      # status, append-only like every other, and its description says the
+      # stage gives no verdict. An earlier verdict on this head stays in the
+      # status history but is no longer the newest word.
       - name: Report label skip
         if: needs.resolve.outputs.si_label == 'true'
         run: |
           set -euo pipefail
           gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
             -f state=pending -f context="$PREMORTEM_CONTEXT" \
-            -f description="Skipped: strategy-integration label - a skip is not a pass - head ${HEAD_SHA:0:8} on base ${BASE_SHA:0:8} - PR #${PR_NUMBER}" \
+            -f description="Skipped: strategy-integration label - no verdict - head ${HEAD_SHA:0:8} on base ${BASE_SHA:0:8} - PR #${PR_NUMBER}" \
             -f target_url="$RUN_URL" > /dev/null
 
       # A quota skip is not a verdict and not a failure: the commit status API

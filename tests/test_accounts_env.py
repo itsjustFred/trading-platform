@@ -9,6 +9,7 @@ the assertions are unchanged, which is what makes the move a pure refactor.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from live_runner.accounts_env import (
     load,
     mtime,
     overlay,
+    parse_bool_env,
     read_file,
     redact,
     redaction_values,
@@ -407,3 +409,176 @@ def test_lookup_recorder_mapping_protocol_iterates_all_keys() -> None:
 
     assert set(recorder) == {"A", "B"}
     assert len(recorder) == 2
+
+
+# ─── strict boolean parsing ──────────────────────────────────────────────────
+#
+# The token matrix and the rejection message are pinned caller-side in
+# tests/live_runner/test_bool_env_parity.py; what remains here is the signature
+# contract that file does not cover.
+
+
+def test_parse_bool_env_default_must_be_passed_explicitly() -> None:
+    """The caller decides the fallback, so ``default`` cannot become optional.
+
+    ``allow_short`` is ``False`` when unconfigured; a signature that defaults
+    it to ``True`` would let a caller that forgets it enable live short selling
+    with every existing test still green. Pre-mortem finding on PR #457.
+    """
+
+    with pytest.raises(TypeError):
+        parse_bool_env("SOME_FLAG", None)  # type: ignore[call-arg]
+
+    with pytest.raises(TypeError):
+        parse_bool_env("SOME_FLAG", None, True)  # type: ignore[call-arg]
+
+
+# ─── loading edge cases the characterization above does not pin ──────────────
+
+
+def test_load_returns_exactly_the_file_keys(tmp_path: Path) -> None:
+    env_file = _write_env(
+        tmp_path / ".accounts.env", "ALPACA_API_KEY=file-key\nCTRADER_DEMO=false\n"
+    )
+
+    values = load(env_file, environ={})
+
+    assert values == {"ALPACA_API_KEY": "file-key", "CTRADER_DEMO": "false"}
+
+
+def test_load_unreadable_file_warns_and_uses_environ(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file that exists but cannot be read is a config error: discovery decides
+    which accounts exist from this result, so it must not silently look like
+    "no accounts configured"."""
+    unreadable = tmp_path / ".accounts.env"
+    unreadable.write_text("ALPACA_API_KEY=file-key\n", encoding="utf-8")
+
+    def _raise_oserror(_path: object) -> dict[str, str]:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(accounts_env, "dotenv_values", _raise_oserror)
+    warnings: list[str] = []
+
+    def _capture_warning(message: str, extra: dict | None = None) -> None:
+        warnings.append(message)
+
+    monkeypatch.setattr(accounts_env.logger, "warning", _capture_warning)
+
+    values = load(unreadable, environ={"ALPACA_API_KEY": "os-key"})
+
+    assert values == {"ALPACA_API_KEY": "os-key"}
+    assert any("Could not read accounts env file" in message for message in warnings)
+
+
+def test_load_defaults_to_process_environ(tmp_path: Path, monkeypatch) -> None:
+    env_file = _write_env(tmp_path / ".accounts.env", "ALPACA_API_KEY=file-key\n")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "os-secret")
+
+    values = load(env_file)
+
+    assert values["ALPACA_API_KEY"] == "file-key"
+    assert values["ALPACA_SECRET_KEY"] == "os-secret"
+
+
+def test_daemon_load_accounts_env_values_is_file_first(tmp_path: Path, monkeypatch) -> None:
+    """daemon._load_accounts_env_values delegates to the shared file-first resolver."""
+    import live_runner.daemon as daemon
+
+    env_file = _write_env(tmp_path / ".accounts.env", "CTRADER_DEMO=false\n")
+    monkeypatch.setenv("CTRADER_DEMO", "true")
+
+    assert daemon._load_accounts_env_values(env_file)["CTRADER_DEMO"] == "false"
+
+
+def test_discovery_accounts_env_is_file_first(tmp_path: Path, monkeypatch) -> None:
+    """account_discovery must not let os.environ overwrite .accounts.env values."""
+    import live_runner.account_discovery as account_discovery
+
+    env_file = _write_env(tmp_path / ".accounts.env", "CTRADER_APP_ID=file-app\n")
+    monkeypatch.setenv("CTRADER_APP_ID", "os-app")
+    monkeypatch.setattr(account_discovery, "DEFAULT_ACCOUNTS_ENV", env_file)
+
+    captured: dict[str, object] = {}
+
+    def _capture_load(accounts_env_path, **_kwargs):
+        values = load(accounts_env_path, environ={})
+        captured.update(values)
+        return values
+
+    monkeypatch.setattr(account_discovery, "load_accounts_env_values", _capture_load)
+
+    async def _none_discovery(*_args, **_kwargs):
+        return []
+
+    monkeypatch.setattr(account_discovery, "discover_ctrader_accounts", _none_discovery)
+
+    accounts = asyncio_run(account_discovery.discover_configured_accounts(accounts_env=env_file))
+
+    assert accounts == []
+    assert captured == {"CTRADER_APP_ID": "file-app"}
+    # os.environ must not have been mutated by discovery.
+    assert os.environ["CTRADER_APP_ID"] == "os-app"
+
+
+def asyncio_run(coro):
+    import asyncio
+
+    return asyncio.run(coro)
+
+
+class TestResolveEnvValue:
+    """C1: file-first precedence with absent-vs-empty distinction."""
+
+    def test_file_value_wins_over_process_env(self, monkeypatch) -> None:
+        monkeypatch.setenv("C1_TEST_KEY", "stale-env")
+        assert resolve_env_value({"C1_TEST_KEY": "fresh-file"}, "C1_TEST_KEY") == "fresh-file"
+
+    def test_present_but_empty_stays_empty(self, monkeypatch) -> None:
+        """The `or`-fallback hole: '' must not fall through to os.environ."""
+        monkeypatch.setenv("C1_TEST_KEY", "stale-env")
+        assert resolve_env_value({"C1_TEST_KEY": ""}, "C1_TEST_KEY") == ""
+
+    def test_absent_key_falls_back_to_process_env(self, monkeypatch) -> None:
+        monkeypatch.setenv("C1_TEST_KEY", "env-only")
+        assert resolve_env_value({}, "C1_TEST_KEY") == "env-only"
+
+    def test_missing_everywhere_returns_default(self, monkeypatch) -> None:
+        monkeypatch.delenv("C1_TEST_KEY", raising=False)
+        assert resolve_env_value({}, "C1_TEST_KEY") == ""
+        assert resolve_env_value(None, "C1_TEST_KEY", default="d") == "d"
+
+
+class TestAdapterEnvValues:
+    def test_alpaca_adapter_prefers_env_values_map(self, monkeypatch) -> None:
+        from live_runner import alpaca_adapter as module
+
+        monkeypatch.setenv("ALPACA_API_KEY", "stale-env-key")
+        adapter = module.AlpacaLiveAdapter(
+            account_id="test",
+            env_values={"ALPACA_API_KEY": "file-key", "ALPACA_SECRET_KEY": "file-secret"},
+        )
+        assert adapter.api_key == "file-key"
+        assert adapter.secret_key == "file-secret"
+
+    def test_alpaca_adapter_empty_file_value_not_shadowed(self, monkeypatch) -> None:
+        from live_runner import alpaca_adapter as module
+
+        monkeypatch.setenv("ALPACA_API_KEY", "stale-env-key")
+        with pytest.raises(ValueError, match="Missing Alpaca credentials"):
+            module.AlpacaLiveAdapter(
+                account_id="test",
+                env_values={"ALPACA_API_KEY": "", "ALPACA_SECRET_KEY": "s"},
+            )
+
+    def test_alpaca_adapter_defaults_to_paper_when_unset(self, monkeypatch) -> None:
+        """``ALPACA_PAPER`` absent everywhere must resolve to paper, never live."""
+        from live_runner import alpaca_adapter as module
+
+        monkeypatch.delenv("ALPACA_PAPER", raising=False)
+        adapter = module.AlpacaLiveAdapter(
+            account_id="test",
+            env_values={"ALPACA_API_KEY": "k", "ALPACA_SECRET_KEY": "s"},
+        )
+        assert adapter.paper is True

@@ -21,7 +21,8 @@ Map of the top-level packages. Detail lives in the linked docs; decisions in
   `downloaders/`. Layout: `docs/DATA_SOURCES.md`.
 - `risk/` — position sizing and risk gating (`engine.py`, `live.py`,
   `models.py`, `config.py`) shared by backtest and live paths.
-- `live_runner/` — live trading: `daemon.py`, broker adapters
+- `live_runner/` — live trading: `daemon.py`, the shutdown/supervision
+  lifecycle in `daemon_supervisor.py`, broker adapters
   (`alpaca_adapter.py`, `ctrader_adapter.py`, `base_adapter.py`), the
   per-broker adapter factories (`brokers/`; the static facts live in
   `shared/broker_facts.py`),

@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+import numpy as np
 import pytest
 
 from live_runner.base_adapter import BaseLiveAdapter, LiveQuote, is_order_not_submitted
@@ -250,7 +251,7 @@ def _live_signal(deployment: LiveDeploymentConfig) -> LiveSignal:
 
 
 def test_submit_order_with_risk_blocks_when_broker_positions_fill_max_positions():
-    from live_runner.daemon import submit_order_with_risk
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
 
     deployment = _deployment(max_positions=2)
     adapter = _PositionsAdapter(
@@ -260,9 +261,13 @@ def test_submit_order_with_risk_blocks_when_broker_positions_fill_max_positions(
         ]
     )
 
-    with pytest.raises(ValueError, match="zero-size"):
+    # #422: the account-wide cap names itself (scope/count/limit).
+    with pytest.raises(PositionLimitError) as excinfo:
         asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
 
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count == 2
+    assert excinfo.value.limit == 2
     assert adapter.submitted_signal is None
 
 
@@ -1074,6 +1079,22 @@ def test_targeted_exit_sizes_off_the_lot_residual(monkeypatch):
     assert qty == pytest.approx(2.0)
     assert prepared.metadata["exit_target_signal_id"] == "entry-1"
     assert prepared.metadata["exit_ledger_qty"] == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("bad_qty", [True, np.bool_(True)])
+def test_targeted_exit_refuses_a_boolean_lot_qty(monkeypatch, bad_qty):
+    """#601: ``float(True)`` is ``1.0`` — a boolean ledger qty must refuse
+    like any other unreadable quantity, not size a 1.0 close. Pins the
+    ``is_bool_value`` guard in ``prepare_exit_intent_order``: without it the
+    exit silently sizes off ``1.0``."""
+    with pytest.raises(ValueError, match="boolean qty"):
+        _prepare_targeted_exit(
+            monkeypatch,
+            [{"symbol": "EURUSD", "qty": 2.0}],
+            ledger_qty=2.0,
+            lots=[_lot("entry-1", qty=bad_qty)],
+            target="entry-1",
+        )
 
 
 def test_targeted_exit_for_a_short_lot_buys_back(monkeypatch):
@@ -2087,6 +2108,11 @@ def test_count_open_broker_positions_ignores_readable_flat_rows():
         float("inf"),
         float("-inf"),
         True,
+        # ``np.bool_(False)`` coerces to ``0.0`` — without ``is_bool_value``
+        # the row reads as flat and the entry gates see an empty book
+        # (pre-mortem on #601).
+        np.bool_(True),
+        np.bool_(False),
         Decimal("sNaN"),
         10**400,
     ],
@@ -2447,6 +2473,13 @@ def test_ctrader_fill_quantities_are_persisted_in_qty_units(monkeypatch):
         "find_live_signal_id_by_broker_order_id",
         lambda account_id, order_id: str(uuid4()),
     )
+    # The pipeline is under test, not attribution: the resolved signal id
+    # names no persisted row, so #429's account guard would flag it foreign.
+    monkeypatch.setattr(
+        module,
+        "get_live_signal_account_id",
+        lambda _sid: adapter.account_config_id,
+    )
     saved: list[LiveExecution] = []
     monkeypatch.setattr(module, "save_live_execution", lambda e: saved.append(e) or True)
 
@@ -2488,6 +2521,13 @@ def test_ctrader_sparse_deal_uses_order_executed_volume(monkeypatch):
         return execution.filled_qty
 
     monkeypatch.setattr(module, "save_live_execution_up_to_cumulative", _capture)
+    # The fill pipeline is under test, not attribution: this UUID names no
+    # persisted signal, so #429's account guard would flag it foreign.
+    monkeypatch.setattr(
+        module,
+        "get_live_signal_account_id",
+        lambda _sid: adapter.account_config_id,
+    )
 
     event = SimpleNamespace(
         executionType=1,
@@ -3590,6 +3630,9 @@ def test_alpaca_partial_fill_persists_event_qty_not_cumulative(monkeypatch):
     # The fill pipeline is under test, not attribution: this UUID names no
     # persisted signal, so the stream's unknown-signal guard would flag it.
     monkeypatch.setattr(module, "get_live_signal_metadata", lambda _sid: {})
+    monkeypatch.setattr(
+        module, "get_live_signal_account_id", lambda _sid: adapter.account_id
+    )
 
     signal_id = str(uuid4())
     update = SimpleNamespace(
@@ -3671,6 +3714,9 @@ def test_alpaca_delayed_stream_fill_is_reported_as_duplicate(monkeypatch):
     # The fill pipeline is under test, not attribution: this UUID names no
     # persisted signal, so the stream's unknown-signal guard would flag it.
     monkeypatch.setattr(module, "get_live_signal_metadata", lambda _sid: {})
+    monkeypatch.setattr(
+        module, "get_live_signal_account_id", lambda _sid: adapter.account_id
+    )
     update = SimpleNamespace(
         event="fill",
         qty="1",

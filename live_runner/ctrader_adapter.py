@@ -18,6 +18,7 @@ from uuid import UUID, uuid4
 
 import pandas as pd
 
+from live_runner import ctrader_payload as _payload
 from live_runner.accounts_env import (
     DEFAULT_ACCOUNTS_ENV,
     parse_bool_env,
@@ -59,6 +60,7 @@ from live_runner.brokers.ctrader import (
 )
 from live_runner.exit_signals import ExitBelowStepError
 from live_runner.ledger import writer as ledger_writer
+from live_runner.ledger.writer import LedgerReconciliationCause
 from live_runner.reconciliation.ctrader_scan import (
     BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
     CTraderBrokerCloseScan,
@@ -73,6 +75,7 @@ from shared.constants import DATA_DIR
 from shared.database import (
     find_live_signal_id_by_broker_order_id,
     find_live_signal_ids_by_broker_order_id,
+    flag_live_ledger_reconciliation,
     get_live_adapter_state,  # noqa: F401 - read by reconciliation.ctrader_scan via this module
     get_live_deployment,
     get_live_signal_account_id,
@@ -93,13 +96,7 @@ from shared.database import (
 )
 from shared.logging import get_logger
 from shared.lot_grid import STEP_NOISE, floor_qty_to_step
-from shared.models import (
-    PRICE_ABSENT,
-    PRICE_OBSERVED,
-    PRICE_SENT_BAD,
-    LiveExecution,
-    LiveSignal,
-)
+from shared.models import LiveExecution, LiveSignal
 from shared.money import parse_money, parse_optional
 
 logger = get_logger("live-runner")
@@ -200,13 +197,6 @@ def _to_datetime_from_ms(timestamp_ms: int | float | None) -> datetime:
         return datetime.fromtimestamp(timestamp_value / 1000.0, tz=timezone.utc)
     except (TypeError, ValueError, OSError):
         return datetime.now(timezone.utc)
-
-
-def _to_float(value: Any, *, default: float = 0.0) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
 
 
 # ── cTrader volume unit contract ───────────────────────────────────────────────
@@ -1656,6 +1646,10 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         # ``_on_message``; only SpotEvent is rate-limited this way (a steady
         # drip cannot flood), every other dropped payload is logged each time.
         self._dropped_foreign_account_payload_types: set[int] = set()
+        # Order/deal ids of foreign-or-unattributed fills already alerted this
+        # process (#429): a second process trading the same account redelivers
+        # its fills, and one ERROR per deal is enough.
+        self._foreign_fill_alerted_ids: set[str] = set()
         # Monotonic per-adapter suffix plus a per-adapter random token for the
         # ``clientMsgId`` ``_send_request`` puts on the wire, so a NO RESPONSE
         # log line identifies the request and two adapters can never mint the
@@ -3244,7 +3238,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         if order is None:
             return None
         trade_data = getattr(order, "tradeData", None)
-        volume = _to_float(getattr(trade_data, "volume", 0), default=0.0)
+        volume = _payload._to_float(getattr(trade_data, "volume", 0), default=0.0)
         if volume <= 0.0:
             return None
         return _broker_volume_to_qty(volume, self._scale_for(symbol).volume_per_qty)
@@ -7196,6 +7190,26 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     signal_id,
                     position_id=position_id,
                 )
+        if signal_id is not None:
+            # #429: the clientOrderId is only a claim. Book the fill solely
+            # when the signal it names exists AND belongs to a deployment on
+            # this account - a UUID persisted under another account's
+            # deployment would otherwise receive the fill (the foreign-key
+            # violation only ever covered the unknown case). Anything else is
+            # foreign or unattributed: alerted, flagged, never inserted.
+            signal_account_id = await asyncio.to_thread(
+                get_live_signal_account_id, str(signal_id)
+            )
+            if signal_account_id is None or str(signal_account_id) != str(
+                self.account_config_id
+            ):
+                self._alert_foreign_order_fill(
+                    order=order,
+                    deal=deal,
+                    order_id=order_id,
+                    client_order_id=client_order_id,
+                )
+                return
         if signal_id is None:
             # A ClosePositionReq has no clientOrderId of ours: the fill's id
             # is SDK-assigned, so the broker order id the submit persisted is
@@ -7386,6 +7400,65 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 },
             )
             return None
+
+    def _alert_foreign_order_fill(
+        self,
+        *,
+        order: Any | None,
+        deal: Any | None,
+        order_id: int | None,
+        client_order_id: str,
+    ) -> None:
+        """#429: a fill whose clientOrderId names no signal on THIS account.
+
+        A second process trading the same cTrader account - or a client order
+        id persisted under another account's deployment - produces fills this
+        daemon must never book. The stream cannot tell that apart from an own
+        fill whose registration was lost, so this keeps the unattributed ERROR
+        severity (#350 S1): the fill is not inserted, the account is flagged
+        for reconciliation (the broker position no ledger explains), and one
+        ERROR per deal - or per order when the event carries no deal - per
+        process carries a stable alert key.
+        """
+        dedupe_id = str(order_id or "") or str(client_order_id or "")
+        deal_id = _deal_id_or_none(deal)
+        if deal_id is not None:
+            dedupe_id = f"deal:{deal_id}"
+        if dedupe_id and dedupe_id in self._foreign_fill_alerted_ids:
+            return
+        symbol = (
+            self._fill_symbol_name(order_id=order_id, order=order, deal=deal) or ""
+        )
+        ledger_writer.flag_reconciliation(
+            account_id=self.account_config_id,
+            symbol=symbol,
+            cause=LedgerReconciliationCause.CTRADER_FOREIGN_ORDER_FILL,
+            detail={
+                "client_order_id": str(client_order_id or ""),
+                "order_id": str(order_id or ""),
+                "deal_id": deal_id,
+            },
+            flag_live_ledger_reconciliation=flag_live_ledger_reconciliation,
+        )
+        if dedupe_id:
+            self._foreign_fill_alerted_ids.add(dedupe_id)
+        logger.error(
+            "fill for a signal not owned by this account (foreign or "
+            "unattributed order), not booked",
+            extra={
+                "data": {
+                    "account_id": self.account_config_id,
+                    "symbol": symbol,
+                    "order_id": str(order_id or ""),
+                    "deal_id": deal_id,
+                    "client_order_id": str(client_order_id or ""),
+                    "alert": "foreign_order_fill_not_booked",
+                    "alert_key": (
+                        f"foreign-fill:{self.account_config_id}:{dedupe_id}"
+                    ),
+                }
+            },
+        )
 
     async def _exit_signal_uuid_for_order_id(
         self, order_id: int | None, *, position_id: int | None
@@ -7652,113 +7725,28 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
 
     @staticmethod
     def _resolve_execution_price(*, order: Any | None, deal: Any | None) -> float:
-        """The best readable execution price, or 0.0 when none is readable.
-
-        Guarded exactly as `_resolve_filled_volume` below: finite and positive. It used to test
-        truthiness alone, which admitted a negative price and - worse - NaN, because `if value:`
-        is true for NaN. A NaN row makes `avg(actual_price)` NaN and makes `WHERE actual_price >
-        x` silently skip it, so neither was a cosmetic problem.
-
-        0.0 remains the "could not be read" answer rather than an error: refusing the row would
-        drop `filled_qty`, and a fill the database never saw is how a duplicate live order gets
-        submitted. What a reader needs is to know that the price is not evidence, and that is
-        `_execution_price_presence`, stored in `actual_price_observed`.
-        """
-        if deal is not None:
-            value = _to_float(getattr(deal, "executionPrice", 0.0))
-            if math.isfinite(value) and value > 0:
-                return value
-        if order is not None:
-            value = _to_float(getattr(order, "executionPrice", 0.0))
-            if math.isfinite(value) and value > 0:
-                return value
-        return 0.0
+        """Delegate to ``ctrader_payload.resolve_execution_price`` (#539)."""
+        return _payload.resolve_execution_price(order=order, deal=deal)
 
     @staticmethod
     def _execution_price_presence(*, order: Any | None, deal: Any | None) -> str:
-        """Whether a price was observed, sent-but-unusable, or never sent at all.
-
-        Three states, not two, and the third is why this exists. `_resolve_execution_price`
-        returns `0.0` for two different situations and a reader of the stored row cannot tell
-        them apart:
-
-            observed   a finite, positive price was read from the deal or the order
-            sent_bad   the broker sent a price and it is unusable (zero, negative, non-finite)
-            absent     no price was sent at all, on either payload
-
-        `0.0` is therefore never `observed`. A price of exactly zero is `sent_bad`, which is the
-        point: it looks like a price and is not one.
-
-        The deal is checked before the order because that is the resolver's own precedence - a
-        deal price is the executed one, an order price a fallback.
-
-        Read-only and side-effect free: it logs nothing, so a caller may ask without a second
-        copy of whatever `_resolve_execution_price` already said.
-        """
-        for payload in (deal, order):
-            if payload is None:
-                continue
-            raw = getattr(payload, "executionPrice", None)
-            if raw is None:
-                continue
-            # `executionPrice` is an `optional double`, so presence separates a sent zero from an
-            # omitted field. A payload without `HasField` (a test double, a replay adapter) has
-            # only the attribute being present at all, which is the same fallback the resolver
-            # uses - the value test below still decides.
-            has_field = getattr(payload, "HasField", None)
-            if has_field is not None:
-                try:
-                    if not bool(has_field("executionPrice")):
-                        continue
-                except (TypeError, ValueError):
-                    continue
-            value = _to_float(raw)
-            if math.isfinite(value) and value > 0:
-                return PRICE_OBSERVED
-            return PRICE_SENT_BAD
-        return PRICE_ABSENT
+        """Delegate to ``ctrader_payload.execution_price_presence`` (#539)."""
+        return _payload.execution_price_presence(order=order, deal=deal)
 
     @staticmethod
     def _resolve_filled_volume(*, order: Any | None, deal: Any | None) -> float:
-        if deal is not None:
-            for attribute in ("filledVolume", "volume"):
-                value = _to_float(getattr(deal, attribute, 0.0))
-                if math.isfinite(value) and value > 0:
-                    return value
-        if order is not None:
-            value = _to_float(getattr(order, "executedVolume", 0.0))
-            if math.isfinite(value) and value > 0:
-                return value
-        return 0.0
+        """Delegate to ``ctrader_payload.resolve_filled_volume`` (#539)."""
+        return _payload.resolve_filled_volume(order=order, deal=deal)
 
     @staticmethod
     def _resolve_execution_timestamp_ms(*, order: Any | None, deal: Any | None) -> int:
-        if deal is not None:
-            for attribute in ("executionTimestamp", "utcLastUpdateTimestamp"):
-                value = _to_float(getattr(deal, attribute, 0.0), default=0.0)
-                if value > 0:
-                    return int(value)
-        if order is not None:
-            value = _to_float(getattr(order, "utcLastUpdateTimestamp", 0.0), default=0.0)
-            if value > 0:
-                return int(value)
-        return 0
+        """Delegate to ``ctrader_payload.resolve_execution_timestamp_ms`` (#539)."""
+        return _payload.resolve_execution_timestamp_ms(order=order, deal=deal)
 
     @staticmethod
     def _resolve_order_cumulative_volume(order: Any | None) -> float:
-        """The order's cumulative executed volume, in broker units, or 0.0 when unreadable.
-
-        `ProtoOAOrder.executedVolume` is the total filled on the order so far - not this
-        event's slice. It is what the persistence cap compares against, and it strictly
-        increases per fill, which is why it is also part of the fill's identity when the broker
-        sent no per-fill id.
-        """
-        if order is None:
-            return 0.0
-        value = _to_float(getattr(order, "executedVolume", 0.0))
-        if math.isfinite(value) and value > 0:
-            return value
-        return 0.0
+        """Delegate to ``ctrader_payload.resolve_order_cumulative_volume`` (#539)."""
+        return _payload.resolve_order_cumulative_volume(order)
 
     @staticmethod
     def _stated_order_cumulative_volume(order: Any | None) -> float | None:
@@ -7776,7 +7764,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             order, "executedVolume"
         ):
             return None
-        return _to_float(getattr(order, "executedVolume", 0.0))
+        return _payload._to_float(getattr(order, "executedVolume", 0.0))
 
     def _cumulative_qty_for_write(
         self, stated_volume: float | None, symbol: str | None

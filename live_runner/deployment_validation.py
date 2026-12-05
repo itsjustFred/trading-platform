@@ -62,14 +62,29 @@ def validate_deployment(
     from live_runner.loss_breaker import deployment_loss_breaker_limits
     from live_runner.pre_submit_caps import validate_pre_submit_cap_settings
     from live_runner.stockkit_routing import validate_stockkit_deployment_route
-    from risk.live import entry_gate_settings
+    from risk.live import (
+        deployment_position_limits,
+        entry_gate_settings,
+        warn_when_deployment_cap_resolves_to_the_account_cap,
+    )
     from shared.trailing import validate_live_deployment_trailing_mode
 
     # Entry-gate settings (#125), broker-reconciliation settings (#303),
-    # pre-submit caps (#302) and loss-breaker settings (#301): refused here,
-    # not first at dispatch. These run before the account check, matching the
-    # DB write path, which has always validated settings before the lookup.
+    # pre-submit caps (#302), position caps (#422) and loss-breaker settings
+    # (#301): refused here, not first at dispatch. These run before the
+    # account check, matching the DB write path, which has always validated
+    # settings before the lookup.
     entry_gate_settings(deployment.settings)
+    # This resolves the FULL RiskConfig, not just the two cap keys: a stored
+    # row whose risk settings RiskConfig rejects is refused here at load
+    # rather than first at dispatch. That is safe because a load failure
+    # QUARANTINES the row (G05) - it stays managed, so STOP/PAUSE
+    # enforcement, exits, trailing amendments, breaker scopes and
+    # reconciliation keep working; only its entries are refused, with this
+    # reason. ``test_quarantined_active_deployment_exit_still_submits`` pins
+    # the exits half of that contract.
+    deployment_position_limits(deployment.settings)
+    warn_when_deployment_cap_resolves_to_the_account_cap(deployment.settings)
     validate_broker_reconciliation_settings(deployment.settings)
     validate_pre_submit_cap_settings(deployment.settings)
     # The account-scope breaker limits resolve against the same env view the
