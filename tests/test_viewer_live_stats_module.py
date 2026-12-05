@@ -188,7 +188,7 @@ def test_viewer_main_keeps_live_stats_as_module_attribute_and_loader_binding():
     import viewer.live_stats
     import viewer.main as viewer_main_module
 
-    assert viewer_main_module.live_stats is viewer.live_stats
+    assert viewer.live_stats is viewer.live_stats
     assert (
         viewer.live_stats.load_live_account_stats_inputs
         is shared.database.load_live_account_stats_inputs

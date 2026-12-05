@@ -27,6 +27,7 @@ import pytest
 
 from live_runner.ctrader_adapter import CTraderLiveAdapter
 from risk.models import TradeSignal
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.builders import make_live_deployment, make_live_signal
 from tests.conftest import seed_live_deployments
@@ -89,7 +90,7 @@ def _execution(
 def _rows(database) -> list[tuple[str | None, int | None, float]]:
     import sqlite3
 
-    conn = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         return list(
             conn.execute(
@@ -783,7 +784,7 @@ def test_c2_safe_a_capped_out_deal_is_healed_by_reconciliation_not_doubled(datab
 def _commissions(database) -> list[float | None]:
     import sqlite3
 
-    conn = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         return [
             row[0]
@@ -932,7 +933,8 @@ def test_a_key_owned_by_another_signal_is_refused_on_the_unique_constraint_race(
     """
     from uuid import uuid4
 
-    from shared.database import LiveExecutionModel, _insert_live_execution_locked, init_db
+    from shared.database import LiveExecutionModel, _insert_live_execution_locked
+    from shared.db.core import init_db
 
     init_db()
     signal_id_1 = _persist_signal(database, deployment_id=DEP_1)
@@ -951,7 +953,7 @@ def test_a_key_owned_by_another_signal_is_refused_on_the_unique_constraint_race(
         dedupe_key=key,
         broker_fill_id=None,
     )
-    from shared.database import get_session
+    from shared.db.core import get_session
     with get_session() as session:
         assert _insert_live_execution_locked(session, exec1) is True
 
@@ -1030,7 +1032,8 @@ def test_a_key_owned_by_another_signal_is_refused_before_the_insert(database, ca
     """
     from uuid import uuid4
 
-    from shared.database import LiveExecutionModel, _insert_live_execution_locked, init_db
+    from shared.database import LiveExecutionModel, _insert_live_execution_locked
+    from shared.db.core import init_db
 
     init_db()
     signal_id_1 = _persist_signal(database, deployment_id=DEP_1)
@@ -1049,7 +1052,7 @@ def test_a_key_owned_by_another_signal_is_refused_before_the_insert(database, ca
         dedupe_key=key,
         broker_fill_id=None,
     )
-    from shared.database import get_session
+    from shared.db.core import get_session
     with get_session() as session:
         assert _insert_live_execution_locked(session, exec1) is True
 

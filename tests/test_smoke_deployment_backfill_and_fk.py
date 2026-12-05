@@ -19,10 +19,7 @@ import json
 import pytest
 from sqlalchemy import create_engine, event, text
 
-from shared.database import (
-    _backfill_smoke_deployments,
-    _migrate_live_signal_deployment_fk,
-)
+from shared.db.core import _backfill_smoke_deployments, _migrate_live_signal_deployment_fk
 
 SIGNAL_COLUMNS = (
     "id, deployment_id, symbol, action, theoretical_price, timestamp, metadata, source, "
