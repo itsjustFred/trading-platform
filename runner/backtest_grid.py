@@ -402,57 +402,84 @@ def _init_cell_result(request: CellRequest) -> dict[str, Any]:
     }
 
     if request.skip_existing and path.exists():
-        try:
-            backtest_result = BacktestResult.load(path)
-            stale_reason = _stale_cell_reason(
-                backtest_result, request, resolved_start, resolved_end, identity
-            )
-            if stale_reason is not None:
-                logger.info(
-                    "Existing cell output is stale (%s); recomputing instead of "
-                    "selling it as fresh.",
-                    stale_reason,
-                    extra={"data": {"run_id": run_id}},
-                )
-            else:
-                # ``attach_daily_equity`` is not idempotent (see the cell
-                # body below): artifacts this code wrote already carry
-                # ``equity_frequency``, and re-attaching would feed the
-                # adopted curve back in as the engine curve. Older
-                # artifacts lacking the stamp still get attached here.
-                existing_meta = (
-                    backtest_result.meta.data
-                    if isinstance(backtest_result.meta.data, dict)
-                    else {}
-                )
-                if "equity_frequency" not in existing_meta:
-                    attach_daily_equity(
-                        backtest_result, start=resolved_start, end=resolved_end
-                    )
-                merge_canonical_stats(backtest_result)
-                backtest_result.save(path)
-                result.update(read_backtest_stats(path))
-                # Routing provenance lives on the artifact (``pin_fallback``
-                # and ``spec_inexpressible`` are stamped by the cell body,
-                # ``subprocess_unpinned`` by the subprocess stamp) — copy it
-                # onto the reused row or a resumed grid would report zero
-                # unpinned cells for artifacts that ran unpinned.
-                for marker in ROUTING_MARKERS:
-                    if existing_meta.get(marker):
-                        result[marker] = True
-                result.update(
-                    {
-                        "status": "skipped_existing",
-                        "finished_at": datetime.now(timezone.utc).isoformat(),
-                        "grid_identity": identity["fingerprint"],
-                    }
-                )
-                return result
-        except (ValidationError, OSError, ValueError) as exc:
-            result.update({"status": "failed", "error": f"existing output is invalid: {exc}"})
-            return result
+        reused = _reuse_existing_cell_result(
+            request,
+            result,
+            path,
+            resolved_start=resolved_start,
+            resolved_end=resolved_end,
+            identity=identity,
+        )
+        if reused is not None:
+            return reused
 
     return result
+
+
+def _reuse_existing_cell_result(
+    request: CellRequest,
+    result: dict[str, Any],
+    path: Path,
+    *,
+    resolved_start: str,
+    resolved_end: str,
+    identity: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Finish ``result`` from the existing artifact, or return ``None``.
+
+    ``None`` means the artifact is stale — the caller proceeds with the
+    pending record and recomputes. A reusable artifact yields the
+    ``skipped_existing`` record; an unreadable one yields ``failed``.
+    """
+    try:
+        backtest_result = BacktestResult.load(path)
+        stale_reason = _stale_cell_reason(
+            backtest_result, request, resolved_start, resolved_end, identity
+        )
+        if stale_reason is not None:
+            logger.info(
+                "Existing cell output is stale (%s); recomputing instead of "
+                "selling it as fresh.",
+                stale_reason,
+                extra={"data": {"run_id": result["run_id"]}},
+            )
+            return None
+        # ``attach_daily_equity`` is not idempotent (see the cell
+        # body below): artifacts this code wrote already carry
+        # ``equity_frequency``, and re-attaching would feed the
+        # adopted curve back in as the engine curve. Older
+        # artifacts lacking the stamp still get attached here.
+        existing_meta = (
+            backtest_result.meta.data
+            if isinstance(backtest_result.meta.data, dict)
+            else {}
+        )
+        if "equity_frequency" not in existing_meta:
+            attach_daily_equity(
+                backtest_result, start=resolved_start, end=resolved_end
+            )
+        merge_canonical_stats(backtest_result)
+        backtest_result.save(path)
+        result.update(read_backtest_stats(path))
+        # Routing provenance lives on the artifact (``pin_fallback``
+        # and ``spec_inexpressible`` are stamped by the cell body,
+        # ``subprocess_unpinned`` by the subprocess stamp) — copy it
+        # onto the reused row or a resumed grid would report zero
+        # unpinned cells for artifacts that ran unpinned.
+        for marker in ROUTING_MARKERS:
+            if existing_meta.get(marker):
+                result[marker] = True
+        result.update(
+            {
+                "status": "skipped_existing",
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "grid_identity": identity["fingerprint"],
+            }
+        )
+        return result
+    except (ValidationError, OSError, ValueError) as exc:
+        result.update({"status": "failed", "error": f"existing output is invalid: {exc}"})
+        return result
 
 
 def _validate_max_workers(max_workers: Any) -> int:

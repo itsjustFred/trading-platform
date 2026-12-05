@@ -44,6 +44,81 @@ def load_grid_results(limit: int = 100) -> list[dict[str, Any]]:
     return get_grid_results(limit=limit)
 
 
+def _run_routed_cell(
+    *,
+    engine_name: str,
+    strategy_slug: str,
+    symbol: str,
+    timeframe: str,
+    start: str,
+    end: str,
+    capital: float,
+    risk_per_trade_pct: float,
+) -> tuple[Any | None, bool, bool]:
+    """Try the job-spec path for one cell.
+
+    Returns ``(job_result, pin_fallback, spec_inexpressible)``:
+    ``job_result`` is the completed ``JobResult`` or ``None`` when the
+    legacy path must run; ``pin_fallback`` marks a spec whose pin failed
+    mid-run (degraded); ``spec_inexpressible`` marks a cell the spec
+    cannot express at all (legacy by design). Any non-``ManifestMismatchError``
+    failure — including store faults, which are NOT pin races — propagates
+    so the cell fails loudly instead of degrading silently.
+    """
+    # Expressible cells run through the job-spec entry point (#556):
+    # same manifest pinning, fills enforcement and canonical stats as
+    # every other platform backtest. ``cell_job_spec`` returns None for
+    # runs the spec cannot express (non-native engine, unresolvable
+    # strategy, missing/single-price data) — those keep the legacy
+    # direct engine path.
+    spec = cell_job_spec(
+        engine_name=engine_name,
+        strategy=strategy_slug,
+        symbol=symbol,
+        timeframe=timeframe,
+        start=start,
+        end=end,
+        capital=capital,
+        risk_per_trade_pct=risk_per_trade_pct,
+    )
+    if spec is None:
+        return None, False, True
+    try:
+        return run_cell_job(spec, data_root=DATA_DIR), False, False
+    except ManifestMismatchError as exc:
+        # A concurrent data refresh rewrote the manifest between
+        # the spec pin and run_job's re-verify — same fallback as
+        # ``backtest_grid``: the unpinned legacy path. Log it
+        # at WARNING: the cell record cannot distinguish pinned
+        # from unpinned, so a degraded pin must be loud.
+        logger.warning(
+            "Grid cell %s/%s fell back to the legacy path: %s",
+            symbol, timeframe, exc,
+        )
+        return None, True, False
+
+
+def _stamp_routing_markers(
+    cell: dict[str, Any], *, pin_fallback: bool, spec_inexpressible: bool
+) -> dict[str, Any]:
+    """Copy the routing markers onto a cell record.
+
+    ``pin_fallback`` marks the DEGRADED case only: a spec was built and
+    its pin failed mid-run, so this cell ran unpinned. Never-expressible
+    cells carry no ``pin_fallback`` — they are legacy by design, not
+    degraded. ``spec_inexpressible`` is routing provenance: the spec
+    could not express this cell at all, so it ran unpinned by
+    definition. Mutually exclusive with ``pin_fallback``. Markers are
+    kept on error rows too — a degraded or inexpressible cell that then
+    fails must still count as unpinned.
+    """
+    if pin_fallback:
+        cell["pin_fallback"] = True
+    if spec_inexpressible:
+        cell["spec_inexpressible"] = True
+    return cell
+
+
 def _run_grid_cell(
     engine: Any,
     strategy_path: str,
@@ -61,15 +136,9 @@ def _run_grid_cell(
     spec_inexpressible = False
     try:
         require_generated_strategy_approval(strategy_path)
-        # Expressible cells run through the job-spec entry point (#556):
-        # same manifest pinning, fills enforcement and canonical stats as
-        # every other platform backtest. ``cell_job_spec`` returns None for
-        # runs the spec cannot express (non-native engine, unresolvable
-        # strategy, missing/single-price data) — those keep the legacy
-        # direct engine path below.
-        spec = cell_job_spec(
+        job_result, pin_fallback, spec_inexpressible = _run_routed_cell(
             engine_name=str(getattr(engine, "name", "") or ""),
-            strategy=strategy_slug,
+            strategy_slug=strategy_slug,
             symbol=symbol,
             timeframe=timeframe,
             start=start,
@@ -77,23 +146,6 @@ def _run_grid_cell(
             capital=capital,
             risk_per_trade_pct=risk_per_trade_pct,
         )
-        spec_inexpressible = spec is None
-        job_result = None
-        if spec is not None:
-            try:
-                job_result = run_cell_job(spec, data_root=DATA_DIR)
-            except ManifestMismatchError as exc:
-                # A concurrent data refresh rewrote the manifest between
-                # the spec pin and run_job's re-verify — same fallback as
-                # ``backtest_grid``: the unpinned legacy path below. Log it
-                # at WARNING: the cell record cannot distinguish pinned
-                # from unpinned, so a degraded pin must be loud.
-                logger.warning(
-                    "Grid cell %s/%s fell back to the legacy path: %s",
-                    symbol, timeframe, exc,
-                )
-                job_result = None
-                pin_fallback = True
         if job_result is not None:
             # ``cell_stats`` is the engine's own stats dict — identical to
             # what the legacy ``engine.run`` path below returns. The job
@@ -132,32 +184,20 @@ def _run_grid_cell(
                 raise ValueError("; ".join(errors))
         result = engine.run(config, strategy_path)
     except Exception as exc:  # noqa: BLE001  # except-kind: loop-survival - cell error row
-        cell = {"status": "error", "error": str(exc)}
-        # Keep the routing markers on error rows too — a degraded or
-        # inexpressible cell that then fails must still count as unpinned.
-        if pin_fallback:
-            cell["pin_fallback"] = True
-        if spec_inexpressible:
-            cell["spec_inexpressible"] = True
-        return cell
+        return _stamp_routing_markers(
+            {"status": "error", "error": str(exc)},
+            pin_fallback=pin_fallback,
+            spec_inexpressible=spec_inexpressible,
+        )
 
     cell = _cell_from_stats(
         result.stats if result.stats else {},
         has_trades=bool(result.trades),
         trade_count=len(result.trades),
     )
-    # Marks the DEGRADED case only: a spec was built and its pin failed
-    # mid-run, so this cell ran unpinned. Never-expressible cells carry
-    # no marker — they are legacy by design, not degraded.
-    if pin_fallback:
-        cell["pin_fallback"] = True
-    # Routing provenance, not market data: the spec could not express
-    # this cell at all (designed-legacy engine/dataset, or data the pin
-    # cannot cover), so it ran unpinned by definition. Mutually exclusive
-    # with ``pin_fallback``.
-    if spec_inexpressible:
-        cell["spec_inexpressible"] = True
-    return cell
+    return _stamp_routing_markers(
+        cell, pin_fallback=pin_fallback, spec_inexpressible=spec_inexpressible
+    )
 
 
 def _cell_from_stats(

@@ -1099,6 +1099,56 @@ def test_matrix_cell_falls_back_to_legacy_on_manifest_mismatch(
     )
 
 
+def test_matrix_cell_fails_on_store_fault_not_pin_race(
+    monkeypatch, tmp_path
+):
+    """A ``JobSpecError`` from ``run_cell_job`` (e.g. a ``find_dataset``
+    store fault while fingerprinting the cell's datasets) is NOT a pin
+    race: the cell must error out, not fall back to the unpinned legacy
+    path — a persistently faulty store would otherwise turn every routed
+    cell of a grid into a silent unpinned "ok"."""
+    import runner.backtest_matrix as matrix_module
+
+    _write_data_dir_store("JGRIDFB4")
+
+    def _boom(spec, **kwargs):
+        raise rjob.JobSpecError("cannot resolve OHLCV dataset: store fault")
+
+    class FakeEngine:
+        name = "native"
+
+        def __init__(self):
+            self.calls = 0
+
+        def run(self, config, strategy_path, progress_callback=None):
+            self.calls += 1
+            return SimpleNamespace(stats={"total_trades": 0}, trades=[])
+
+    engine = FakeEngine()
+    monkeypatch.setattr(matrix_module, "run_cell_job", _boom)
+    monkeypatch.setattr(matrix_module, "get_engine", lambda name: engine)
+    monkeypatch.setattr(
+        matrix_module, "GRID_RESULTS_DIR", tmp_path / "grid_results"
+    )
+    monkeypatch.setattr(matrix_module, "save_grid_result", lambda **kw: None)
+
+    result = matrix_module.run_strategy_grid(
+        strategy_slug="example_sma",
+        symbols=["JGRIDFB4"],
+        timeframes=["1h"],
+        start="2024-01-01",
+        end="2024-03-31",
+        engine_name="native",
+    )
+
+    cell = result["results"]["JGRIDFB4"]["1h"]
+    assert cell["status"] == "error"
+    assert "pin_fallback" not in cell
+    # The legacy path is never attempted: running unpinned on a broken
+    # store is exactly what the pin exists to prevent.
+    assert engine.calls == 0
+
+
 # ─── backtest_grid in-process cell routing ────────────────────────────────────
 
 
@@ -1158,6 +1208,59 @@ def test_backtest_grid_cell_routes_through_run_job(store, tmp_path, monkeypatch)
     # The cell record surfaces the canonical stats read back from the
     # persisted artifact, exactly like the legacy path.
     assert record["total_trades"] == len(payload.get("trades", []))
+
+
+def test_backtest_grid_cell_fails_on_store_fault_not_pin_race(
+    store, tmp_path, monkeypatch
+):
+    """A ``JobSpecError`` from ``run_job`` (e.g. a ``find_dataset`` store
+    fault while fingerprinting the cell's datasets, or a pin-root/run-root
+    mismatch — a caller bug) is NOT a pin race: the cell must fail, not
+    fall back to the unpinned legacy path. A persistently faulty store
+    would otherwise turn every routed cell into a silent unpinned "ok"."""
+    import runner.backtest_grid as bg
+
+    data_root, _sha = store
+    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: {})
+
+    def _boom(spec, out, **kwargs):
+        raise rjob.JobSpecError("cannot resolve OHLCV dataset: store fault")
+
+    class FakeEngine:
+        name = "native"
+
+        def __init__(self):
+            self.calls = 0
+
+        def run(self, config, strategy_path, progress_callback=None):
+            self.calls += 1
+            return SimpleNamespace(stats={"total_trades": 0}, trades=[])
+
+    engine = FakeEngine()
+    monkeypatch.setattr(bg, "run_job", _boom)
+    monkeypatch.setattr(bg, "get_engine", lambda name: engine)
+
+    request = bg.CellRequest(
+        strategy=str(rjob.resolve_strategy_path("example_sma")),
+        symbol="PARITY",
+        timeframe="1h",
+        start="2024-01-01",
+        end="2024-06-30",
+        engine="native",
+        capital=100_000.0,
+        risk_pct=0.01,
+        params={"fees": "zero"},
+        output_dir=tmp_path / "cells",
+        data_dir=str(data_root),
+        save_sqlite=False,
+    )
+    record = bg.run_one_backtest_in_process(request)
+
+    assert record["status"] == "failed"
+    assert "pin_fallback" not in record
+    # The legacy path is never attempted: running unpinned on a broken
+    # store is exactly what the pin exists to prevent.
+    assert engine.calls == 0
 
 
 @pytest.mark.parametrize("intrabar_source", ["other_src", "base_src"])
@@ -1318,6 +1421,76 @@ def test_backtest_grid_cell_attaches_daily_equity_exactly_once(
     assert calls == 1
 
 
+def test_resume_does_not_reattach_daily_equity(store, tmp_path, monkeypatch):
+    """``--resume`` must not re-attach daily equity to an artifact that
+    already carries ``meta.data["equity_frequency"]``.
+
+    ``attach_daily_equity`` is not idempotent: a second pass feeds the
+    adopted curve back in as the engine curve and diverges whenever it
+    fails the density gate. Before this guard, every ``--resume`` re-ran
+    attach on reused cells — including artifacts written before the stamp
+    existed — so resumed grids could report different stats from the
+    original run. The skip is derived from the artifact stamp, not a
+    routing flag, so it covers legacy, routed and pre-PR artifacts."""
+    import runner.backtest_grid as bg
+    from shared.models import BacktestResult
+
+    data_root, _sha = store
+    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: {})
+
+    strategy_path = str(rjob.resolve_strategy_path("example_sma"))
+    output_dir = tmp_path / "cells"
+
+    def _request() -> bg.CellRequest:
+        return bg.CellRequest(
+            strategy=strategy_path,
+            symbol="PARITY",
+            timeframe="1h",
+            start="2024-01-01",
+            end="2024-06-30",
+            engine="native",
+            capital=100_000.0,
+            risk_pct=0.01,
+            params={"fees": "zero"},
+            output_dir=output_dir,
+            data_dir=str(data_root),
+            skip_existing=True,
+            save_sqlite=False,
+        )
+
+    first = bg.run_one_backtest_in_process(_request())
+    assert first["status"] == "ok", first.get("error")
+
+    artifact = BacktestResult.load(Path(first["output"]))
+    stats_before = dict(artifact.stats)
+    curve_before = artifact.meta.data.get("daily_equity_curve")
+    freq_before = artifact.meta.data.get("equity_frequency")
+    # The run attached — there is a stamp for the resume guard to skip on.
+    assert freq_before
+
+    calls = 0
+    real_attach = bg.attach_daily_equity
+
+    def _spy(result, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_attach(result, **kwargs)
+
+    monkeypatch.setattr(bg, "attach_daily_equity", _spy)
+
+    record = bg._init_cell_result(_request())
+
+    assert record["status"] == "skipped_existing"
+    assert calls == 0
+    # The reused row and the re-saved artifact carry the SAME stats and
+    # daily curve the original run published — resume is a no-op, not a
+    # recompute.
+    after = BacktestResult.load(Path(first["output"]))
+    assert after.stats == stats_before
+    assert after.meta.data.get("daily_equity_curve") == curve_before
+    assert after.meta.data.get("equity_frequency") == freq_before
+
+
 def test_venue_context_keys_cover_every_execution_context_read():
     """``VENUE_CONTEXT_KEYS`` must name every ``execution_context`` key
     ``_result_venue_context``/``book_asset_class`` reads that steers
@@ -1433,8 +1606,11 @@ def test_routing_markers_round_trip_to_the_csv_writers(tmp_path):
         header = next(csv.reader(path.open(encoding="utf-8")))
         for marker in ROUTING_MARKERS:
             assert marker in header, (writer.__module__, marker)
-    # And the resume path consumes the same list, not a copy.
-    assert "ROUTING_MARKERS" in inspect.getsource(grid_module._init_cell_result)
+    # And the resume path consumes the same list, not a copy — the marker
+    # copy lives in the reuse helper ``_init_cell_result`` delegates to.
+    assert "ROUTING_MARKERS" in inspect.getsource(
+        grid_module._reuse_existing_cell_result
+    )
 
 
 def test_engine_stats_snapshot_precedes_post_processing(store, monkeypatch):
