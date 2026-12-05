@@ -75,6 +75,14 @@ def validate_deployment(
     # account check, matching the DB write path, which has always validated
     # settings before the lookup.
     entry_gate_settings(deployment.settings)
+    # This resolves the FULL RiskConfig, not just the two cap keys: a stored
+    # row whose risk settings RiskConfig rejects is refused here at load
+    # rather than first at dispatch. That is safe because a load failure
+    # QUARANTINES the row (G05) - it stays managed, so STOP/PAUSE
+    # enforcement, exits, trailing amendments, breaker scopes and
+    # reconciliation keep working; only its entries are refused, with this
+    # reason. ``test_quarantined_active_deployment_exit_still_submits`` pins
+    # the exits half of that contract.
     deployment_position_limits(deployment.settings)
     warn_when_deployment_cap_resolves_to_the_account_cap(deployment.settings)
     validate_broker_reconciliation_settings(deployment.settings)
