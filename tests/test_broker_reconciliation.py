@@ -2069,6 +2069,73 @@ def test_position_resolver_reads_are_bounded_and_fail_closed(isolated_db, tmp_pa
     assert MAX_POSITION_RESOLVER_LOOKUPS == 10
 
 
+def test_position_ledger_reads_start_before_the_slow_phases(
+    isolated_db, tmp_path, monkeypatch
+) -> None:
+    """The per-position pass's two ledger reads are issued right after the
+    broker snapshot, so a fill or close landing during compare / terminal-order
+    / halt work cannot be read as phantom drift against a stale ledger."""
+    import threading
+
+    import live_runner.broker_reconciliation as broker_reconciliation_module
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-1")
+
+    events: list[str] = []
+    ledger_reads_done = threading.Event()
+    real_lots = broker_reconciliation_module.list_live_account_open_position_lots
+    real_attributions = (
+        broker_reconciliation_module.list_live_broker_position_attributions
+    )
+    real_compare = broker_reconciliation_module.compare_account_state
+
+    def lots_spy(account_id):
+        events.append("lots")
+        if len(events) >= 2:
+            ledger_reads_done.set()
+        return real_lots(account_id)
+
+    def attributions_spy(account_id):
+        events.append("attributions")
+        if len(events) >= 2:
+            ledger_reads_done.set()
+        return real_attributions(account_id)
+
+    def compare_spy(**kwargs):
+        # Without the prefetch the ledger reads only happen inside the
+        # per-position phase, after this compare - the wait expires and the
+        # recorded order proves the reads came too late.
+        ledger_reads_done.wait(timeout=10)
+        events.append("compare")
+        return real_compare(**kwargs)
+
+    monkeypatch.setattr(
+        broker_reconciliation_module,
+        "list_live_account_open_position_lots",
+        lots_spy,
+    )
+    monkeypatch.setattr(
+        broker_reconciliation_module,
+        "list_live_broker_position_attributions",
+        attributions_spy,
+    )
+    monkeypatch.setattr(
+        broker_reconciliation_module, "compare_account_state", compare_spy
+    )
+
+    manager = _manager(tmp_path, [])
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)], orders=[], stops_supported=False
+    )
+
+    _reconcile(manager, [_deployment()], {ACCOUNT_ID: adapter})
+
+    assert events.index("compare") == 2
+    assert {"lots", "attributions"} <= set(events[:2])
+
+
 def test_a_timed_out_resolver_read_blocks_the_next_lots_lookup(
     isolated_db, tmp_path, monkeypatch
 ) -> None:

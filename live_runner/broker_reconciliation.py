@@ -1406,6 +1406,7 @@ class BrokerReconciliationManager:
         snapshot: BrokerStateSnapshot,
         config: BrokerReconciliationConfig,
         pending: set[asyncio.Task[Any]],
+        ledger_reads: tuple[asyncio.Task[Any], asyncio.Task[Any]] | None = None,
     ) -> tuple[list[ReconciliationFinding], bool]:
         """Per-deployment, per-position check on proven-hedged accounts (#422).
 
@@ -1444,7 +1445,14 @@ class BrokerReconciliationManager:
             """The read's own timeout, clamped to what the phase still has."""
             return max(0.0, min(default, phase_deadline - loop_now()))
 
-        if any(not task.done() for task in pending):
+        # THIS pass's own prefetched ledger reads are expected to still be in
+        # flight here - they were issued right after the broker snapshot, ahead
+        # of the slow phases, and are awaited (with their own bound) below.
+        # Only a task this pass did NOT issue blocks the check.
+        prefetched = set(ledger_reads or ())
+        if any(
+            not task.done() for task in pending if task not in prefetched
+        ):
             # FIRST, ahead of every read this phase issues: a read that
             # outlived its timeout leaves its task in ``pending``, and without a
             # guard at the top one more read would be issued per pass, stacking
@@ -1625,17 +1633,31 @@ class BrokerReconciliationManager:
             # the NEXT pass refuses to re-issue it while that task is alive:
             # without the guard each pass would pile another thread onto the
             # shared executor until the net path's own unbounded read queues.
-            lots = await _shielded_read(
-                asyncio.to_thread(
+            lots_read: Awaitable[Any]
+            attributions_read: Awaitable[Any]
+            if ledger_reads is None:
+                lots_read = asyncio.to_thread(
                     list_live_account_open_position_lots, account_id
-                ),
+                )
+                attributions_read = asyncio.to_thread(
+                    list_live_broker_position_attributions, account_id
+                )
+            else:
+                # Issued right after the broker snapshot (see
+                # ``reconcile_account``): the ledger state this pass compares
+                # against is from the same moment as the snapshot, so a fill
+                # or close landing during compare / terminal-order / halt work
+                # cannot read as phantom drift. The tasks are already tracked
+                # in ``pending``; awaiting them keeps the same bound.
+                lots_read = ledger_reads[0]
+                attributions_read = ledger_reads[1]
+            lots = await _shielded_read(
+                lots_read,
                 remaining_phase_seconds(POSITION_DB_READ_TIMEOUT_SECONDS),
                 pending,
             )
             attributions = await _shielded_read(
-                asyncio.to_thread(
-                    list_live_broker_position_attributions, account_id
-                ),
+                attributions_read,
                 remaining_phase_seconds(POSITION_DB_READ_TIMEOUT_SECONDS),
                 pending,
             )
@@ -2205,6 +2227,31 @@ class BrokerReconciliationManager:
                 )
             else:
                 snapshot = await _broker_state(adapter, pending=pending)
+            # The per-position phase's two ledger reads start NOW, ahead of
+            # compare / terminal-order lookups / the halt machine: the phase
+            # compares this snapshot against ledger state from the same
+            # moment, so a fill or close landing during the slow phases can no
+            # longer read as phantom drift. Only adapters that can resolve a
+            # lot's position ever consume them; on every other account the
+            # tasks still run to completion, tracked like any phase read.
+            ledger_reads = None
+            if snapshot.readable and adapter_implements(
+                adapter, BaseLiveAdapter.resolve_exit_position_target
+            ):
+                ledger_reads = (
+                    _track_read_task(
+                        asyncio.to_thread(
+                            list_live_account_open_position_lots, account_id
+                        ),
+                        position_pending,
+                    ),
+                    _track_read_task(
+                        asyncio.to_thread(
+                            list_live_broker_position_attributions, account_id
+                        ),
+                        position_pending,
+                    ),
+                )
             try:
                 findings, summary = await asyncio.to_thread(
                     compare_account_state,
@@ -2368,6 +2415,7 @@ class BrokerReconciliationManager:
                         snapshot=snapshot,
                         config=config,
                         pending=position_pending,
+                        ledger_reads=ledger_reads,
                     )
                 )
             except Exception as exc:  # except-kind: money-decision
