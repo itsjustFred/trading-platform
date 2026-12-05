@@ -1368,21 +1368,25 @@ def test_only_daily_equity_writes_equity_frequency():
     assert writers == {"daily_equity"}
 
 
-def test_routing_markers_round_trip_to_the_matrix_csv(tmp_path):
+def test_routing_markers_round_trip_to_the_csv_writers(tmp_path):
     """``ROUTING_MARKERS`` is the single list the resume propagation
-    (``_init_cell_result``) and the matrix CSV fieldnames both read —
-    pin that the CSV actually emits every marker, so a marker added to
-    the constant cannot be dropped silently at summary time."""
+    (``_init_cell_result``) and BOTH matrix CSV writers read — pin that
+    each CSV actually emits every marker, so a marker added to the
+    constant cannot be dropped silently at summary time."""
     import csv
 
     import runner.backtest_grid as grid_module
     import runner.backtest_matrix as matrix_module
     from runner.job_grid import ROUTING_MARKERS
 
-    path = matrix_module.write_matrix_csv(tmp_path, [])
-    header = next(csv.reader(path.open(encoding="utf-8")))
-    for marker in ROUTING_MARKERS:
-        assert marker in header
+    for writer in (
+        matrix_module.write_matrix_csv,
+        grid_module.write_matrix_csv,
+    ):
+        path = writer(tmp_path, [])
+        header = next(csv.reader(path.open(encoding="utf-8")))
+        for marker in ROUTING_MARKERS:
+            assert marker in header, (writer.__module__, marker)
     # And the resume path consumes the same list, not a copy.
     assert "ROUTING_MARKERS" in inspect.getsource(grid_module._init_cell_result)
 

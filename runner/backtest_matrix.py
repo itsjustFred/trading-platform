@@ -129,7 +129,7 @@ def run_strategy_grid(
                 spec_inexpressible = spec is None
                 if spec is not None:
                     try:
-                        job_result = run_cell_job(spec)
+                        job_result = run_cell_job(spec, data_root=DATA_DIR)
                     except ManifestMismatchError as exc:
                         # A concurrent data refresh rewrote the manifest
                         # between the spec pin and run_job's re-verify —

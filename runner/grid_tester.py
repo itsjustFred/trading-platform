@@ -81,7 +81,7 @@ def _run_grid_cell(
         job_result = None
         if spec is not None:
             try:
-                job_result = run_cell_job(spec)
+                job_result = run_cell_job(spec, data_root=DATA_DIR)
             except ManifestMismatchError as exc:
                 # A concurrent data refresh rewrote the manifest between
                 # the spec pin and run_job's re-verify — same fallback as

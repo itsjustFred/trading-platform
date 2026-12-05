@@ -935,6 +935,27 @@ def test_run_job_two_sided_run_records_price_basis(store, tmp_path):
     assert stats["total_trades"] == result.trade_count
 
 
+def test_run_job_never_writes_top_level_venue_keys():
+    """``_result_venue_context``/``book_asset_class`` fall back to TOP-LEVEL
+    ``meta.data`` keys (``source``/``data_dir``/``asset_class``) when
+    ``execution_context`` lacks them — a routed artifact that gained one
+    at top level would annualise under the manifest asset class where
+    legacy cells use symbol-shape heuristics, and the cell strip only
+    touches ``execution_context``. (``meta.data["source"]`` itself is
+    engine-written on BOTH paths, so it is not a routed-only input.)
+    Guard the writer side: ``run_job`` must never subscript-assign a
+    venue key at ``meta.data`` top level — venue inputs belong inside
+    ``execution_context``, where the cell strip can reach them."""
+    import re
+
+    source = Path(rjob.__file__).read_text()
+    venue_keys = "asset_class|data_dir|data_source"
+    offenders = re.findall(
+        rf'meta\.data\["(?:{venue_keys})"\]\s*=', source
+    )
+    assert offenders == []
+
+
 # ─── Output integrity (code-review SHOULD-FIX round) ─────────────────────────
 
 

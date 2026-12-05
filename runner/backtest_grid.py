@@ -988,9 +988,9 @@ def write_matrix_csv(output_dir: Path, rows: list[dict[str, Any]]) -> Path:
         "win_rate",
         "daily_return_count",
         "grid_identity",
-        "pin_fallback",
-        "spec_inexpressible",
-        "subprocess_unpinned",
+        # Routing-provenance markers — the shared list, same as
+        # ``backtest_matrix.write_matrix_csv``.
+        *ROUTING_MARKERS,
         "output",
         "error",
     ]

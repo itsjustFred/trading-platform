@@ -298,6 +298,15 @@ so a crash mid-write never leaves a partial file behind.
   `run_jobs` deduplicates jobs on their full canonical payload across all
   input specs: two specs expanding to an identical single job run once.
 
+Grid/matrix cell artifacts are a special case: a cell routed through
+`run_job` persists this same `result.json` shape, so its `meta.data`
+carries strictly MORE provenance keys than a legacy-path cell artifact —
+`pnl_basis`, `risk_config`, `execution_context`, `job_spec` (with the
+`manifest_sha_scope` note) and universe provenance. Cell consumers must
+not assume key-set equality across routed and legacy cells in one grid;
+the venue-context keys inside `execution_context` are stripped before
+the cell's stats are computed so both paths annualise identically.
+
 ## CLI
 
 ```bash

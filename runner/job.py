@@ -920,7 +920,8 @@ def _annotate_result(
     result.meta.data["job_spec"]["manifest_sha_scope"] = (
         "manifest declaration only (row counts, bounds, columns); "
         "not a file-content hash — drift detection is a stat-based "
-        "(mtime+size) best-effort fingerprint, not byte-identical proof"
+        "(mtime+size) best-effort fingerprint, not byte-identical proof "
+        "(a rewrite preserving mtime+size, e.g. copystat/rsync -a, evades it)"
     )
 
 
