@@ -182,7 +182,7 @@ class NativeAdapter(EngineAdapter):
                 "per-symbol engines each measure the breaker against the "
                 "full initial_capital on their own equity curve, which "
                 "under-trips on a portfolio — an account-level breaker on "
-                "the shared-equity replay is follow-up work on #431"
+                "the shared-equity replay is #603"
             )
         require_generated_strategy_approval(strategy_path)
         signal_key_errors = native_unsupported_signal_key_errors(strategy_path)

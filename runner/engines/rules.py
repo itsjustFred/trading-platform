@@ -126,7 +126,7 @@ class LossBreakerRule(BaseModel):
     multi-symbol config — each engine would measure the breaker on its
     own equity curve against the full capital, which under-trips on a
     portfolio (an account-level breaker on the shared-equity replay is
-    follow-up work on #431).
+    tracked as #603).
 
     ``enabled: false`` observes but never refuses — the stats keys are
     still published so a ruled run always reports its counters.

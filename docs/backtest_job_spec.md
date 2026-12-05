@@ -256,7 +256,7 @@ full `initial_capital` — an account-level limit (prop-firm daily/total
 rules, live's per-account gate) approximated per symbol under-trips on
 a portfolio: three symbols each down 2 % is a 6 % account loss with no
 trip. An account-level breaker evaluated on the shared-equity replay is
-follow-up work on #431.
+tracked as #603.
 
 Documented approximations vs live:
 

@@ -573,7 +573,7 @@ def test_multi_symbol_loss_breaker_rule_is_refused():
     # approximation under-trips — three symbols each down 2 % is a 6 %
     # account loss with no trip, while live's limits bind per account.
     # Until an account-level breaker on the shared-equity replay exists
-    # (follow-up on #431), the adapter refuses the ruled multi-symbol run
+    # (#603), the adapter refuses the ruled multi-symbol run
     # as a config error rather than report an optimistic backtest as live
     # parity. The refusal fires before any data is loaded, so no OHLCV
     # fixtures are needed here.
