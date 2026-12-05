@@ -5760,6 +5760,22 @@ def test_protective_stop_tolerates_an_unreadable_qty() -> None:
     assert stop.qty is None
 
 
+def test_protective_stop_ignores_a_terminal_candidate() -> None:
+    from live_runner.alpaca_adapter import _protective_stop_of
+
+    order = {
+        "id": "stop-1",
+        "symbol": "AAPL",
+        "side": "sell",
+        "order_type": "stop",
+        "status": "filled",
+        "stop_price": 190.0,
+        "qty": 1.0,
+    }
+
+    assert _protective_stop_of(order, order, {"AAPL": "sell"}) is None
+
+
 def test_list_protective_stops_isolates_a_malformed_candidate() -> None:
     client = _FakeTradingClient(
         positions=[_FakePosition("AAPL", 10.0), _FakePosition("MSFT", 5.0)],

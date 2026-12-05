@@ -1051,6 +1051,8 @@ def _protective_stop_of(
     reducing_sides: Mapping[str, str],
     unreadable_symbols: set[str] | None = None,
 ) -> ProtectiveStop | None:
+    if _order_status(candidate) in _TERMINAL_ORDER_STATUSES:
+        return None
     symbol = _order_symbol(candidate) or _order_symbol(parent)
     if not symbol or reducing_sides.get(symbol) != _order_side(candidate):
         return None
