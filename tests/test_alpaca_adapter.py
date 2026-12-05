@@ -21,7 +21,6 @@ import pytest
 from live_runner import alpaca_adapter as alpaca_module
 from live_runner.alpaca_adapter import (
     _ALPACA_HELD_LEG_LOOKUP_LIMIT,
-    _RESTING_LEG_STATUSES,
     AlpacaLiveAdapter,
     _alpaca_market_data_start,
     _covered_exit_protection_qty,
@@ -559,8 +558,11 @@ def _working(order: object) -> bool:
 
 
 def _resting(order: object) -> bool:
-    """Whether a bracket leg still rests at the broker (the adapter's own set)."""
-    return str(getattr(order, "status", "new")).strip().lower() in _RESTING_LEG_STATUSES
+    """Whether a bracket leg still rests at the broker (any non-terminal status)."""
+    return (
+        str(getattr(order, "status", "new")).strip().lower()
+        not in _TERMINAL_ORDER_STATUSES
+    )
 
 
 def _adapter(client: _FakeTradingClient) -> AlpacaLiveAdapter:
@@ -2010,7 +2012,8 @@ def test_the_orphan_sweep_scopes_its_verification_to_the_symbols_it_cancelled() 
 
     client = _BracketPositionClient(positions=[])
     client.parent.symbol = ""
-    client.parent.legs[1].symbol = ""
+    for leg in client.parent.legs:
+        leg.symbol = ""
     client.orders = []
 
     outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
@@ -4748,6 +4751,29 @@ def test_working_book_finds_the_flat_symbols_held_leg(monkeypatch) -> None:
     )
 
     assert "sl-bbb" in {getattr(order, "id", None) for order in book}
+
+
+def test_working_book_finds_a_leg_whose_cancel_still_reads_new() -> None:
+    """Paper kept an accepted cancel's leg listed as ``new`` (#322, #574).
+
+    ``_list_resting_legs`` kept only ``held``/``pending_cancel`` legs, so a
+    leg that read ``new`` - the status paper showed while the cancel
+    settled, and one a leg can carry between the open and nested fetches of
+    a single poll - was invisible to the flatten's verify re-read and the
+    orphan sweep. Any non-terminal status still rests; only a terminal one
+    is dropped.
+    """
+    client = _BracketPositionClient(positions=[_FakePosition("AAPL", 10.0)])
+    for leg in client.parent.legs:
+        leg.status = "new"
+    adapter = _adapter(client)
+
+    legs = asyncio.run(adapter._list_resting_legs(client, symbols=None))
+
+    assert {getattr(resting.leg, "id", None) for resting in legs} == {
+        "tp-leg",
+        "sl-leg",
+    }
 
 
 def test_reconcile_reprotect_orders_uses_and_advances_the_watermark(

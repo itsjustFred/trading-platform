@@ -209,11 +209,6 @@ _HEAL_QUOTE_MAX_AGE_SECONDS = 60.0
 _HEAL_CLOSE_LOOKUP_ATTEMPTS = 3
 _HEAL_CLOSE_LOOKUP_RETRY_SECONDS = 0.5
 
-#: States in which a bracket leg still rests at the broker: ``held`` is the OCO-inactive
-#: leg of a filled parent, ``pending_cancel`` one whose cancel has not settled yet and may
-#: still fill (#198). A leg whose cancel has settled says so in the listing.
-_RESTING_LEG_STATUSES = frozenset({"held", "pending_cancel"})
-
 #: Terminal states in which an order left the book without executing. Only these let a
 #: refuse-cancel be excused: a ``filled``/``partially_filled`` order executed (a stop that
 #: fills on a position that is already flat opens a short), a ``done_for_day`` order is only
@@ -9023,12 +9018,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
     @staticmethod
     def _parents_with_resting_legs(orders: Any) -> list[Any]:
-        """Filled bracket parents that still have a bracket leg resting at the broker."""
+        """Filled bracket parents that still have a non-terminal bracket leg."""
         return [
             order
             for order in orders
             if _order_status(order) == "filled"
-            and any(_order_status(leg) in _RESTING_LEG_STATUSES for leg in _order_legs(order))
+            and any(
+                _order_status(leg) not in _TERMINAL_ORDER_STATUSES
+                for leg in _order_legs(order)
+            )
         ]
 
     async def _list_orders_status_all(
@@ -9119,8 +9117,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
         A leg in ``pending_cancel`` still rests: its cancel has not settled and it can
         still fill, so a sweep that dropped it would report a clean book while the leg
-        was still reserving quantity (#198). A leg whose cancel did settle says so in
-        the listing and is not resting. Each leg comes back with the parent it rests
+        was still reserving quantity (#198). Paper keeps an accepted cancel's leg
+        listed as ``new`` until it settles (#322), and a leg can read ``new`` in the
+        nested listing after reading ``held`` in the open one - a single poll is not
+        atomic (#574) - so every non-terminal status counts as resting and only a
+        terminal leg is dropped. Each leg comes back with the parent it rests
         under, so a caller can resolve a symbol the leg itself does not carry.
         """
         parents = await self._list_filled_parents_with_held_legs(client, symbols)
@@ -9128,7 +9129,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             _RestingLeg(leg=leg, parent=parent)
             for parent in parents
             for leg in _order_legs(parent)
-            if _order_status(leg) in _RESTING_LEG_STATUSES
+            if _order_status(leg) not in _TERMINAL_ORDER_STATUSES
         ]
 
     async def _list_working_book(
