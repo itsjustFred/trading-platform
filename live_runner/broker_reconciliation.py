@@ -726,6 +726,7 @@ _NOT_DRIFT_REASONS = frozenset(
     {
         "resolver_budget_exhausted",
         "resolver_no_match",
+        "resolver_unreadable",
         "read_in_flight",
         "position_row_unreadable",
     }
@@ -1953,12 +1954,26 @@ class BrokerReconciliationManager:
                         pending,
                     )
                 except Exception as exc:  # except-kind: money-decision
+                    # A resolver read that failed or timed out degrades the
+                    # lot exactly like a ``None`` on a symbol with open
+                    # positions: it stays unverified and the matching orphan
+                    # names it as a possible owner, never an unqualified
+                    # "missing" plus a phantom orphan an operator would close.
                     findings.append(
                         _finding(
                             "position_attribution_unreadable",
                             **base_detail,
                             error=str(exc),
+                            reason="resolver_unreadable",
                         )
+                    )
+                    unverified_lots.append(
+                        {
+                            "symbol": symbol,
+                            "expected_signed_qty": _lot_side_sign(lot_qty, action),
+                            "signal_id": signal_id,
+                            "reason": "resolver_unreadable",
+                        }
                     )
                     continue
                 resolved_position_id: int | None = None

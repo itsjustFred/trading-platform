@@ -1984,10 +1984,12 @@ def test_a_resolver_none_on_a_symbol_with_open_positions_is_degraded(
 
 def test_hedged_attribution_error_is_a_finding(isolated_db, tmp_path) -> None:
     """An unreadable order list during opener resolution fails closed as a
-    position finding, not a crashed pass."""
+    position finding, not a crashed pass - and the open position the lot may
+    own is reported as possibly theirs, never as an unqualified orphan an
+    operator would close."""
     database, _engine, _data_dir = isolated_db
     _seed_db(database)
-    _entry_signal(
+    signal_id = _entry_signal(
         DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
     )
 
@@ -2004,6 +2006,74 @@ def test_hedged_attribution_error_is_a_finding(isolated_db, tmp_path) -> None:
 
     kinds = {finding.kind for finding in report.position_findings}
     assert "position_attribution_unreadable" in kinds
+    unreadable = [
+        finding
+        for finding in report.position_findings
+        if finding.kind == "position_attribution_unreadable"
+    ]
+    assert unreadable[0].detail["reason"] == "resolver_unreadable"
+    orphan = [
+        finding
+        for finding in report.position_findings
+        if finding.kind == "position_without_ledger_lot"
+    ]
+    assert len(orphan) == 1
+    assert orphan[0].detail["broker_position_id"] == 101
+    assert orphan[0].detail["reason"] == "resolver_unreadable"
+    assert orphan[0].detail["possible_owner_signal_ids"] == [signal_id]
+    assert report.ok is False
+
+
+def test_hedged_resolver_timeout_marks_the_orphan_unverified(
+    isolated_db, tmp_path, monkeypatch
+) -> None:
+    """A resolver read that outlives its timeout is the same degraded mode as
+    an unreadable order list: the lot stays unverified and its position names
+    it as a possible owner instead of reading as a phantom orphan."""
+    from live_runner import broker_reconciliation as broker_reconciliation_module
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    signal_id = _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+
+    class SlowResolverAdapter(FakeHedgedAdapter):
+        async def resolve_exit_position_target(self, symbol, entry_signal_id):
+            self.resolve_calls.append((str(symbol), str(entry_signal_id)))
+            # Outlives the read's own timeout; the shielded task stays tracked.
+            await asyncio.sleep(2.0)
+            return None
+
+    deployment = _deployment()
+    adapter = SlowResolverAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    monkeypatch.setattr(
+        broker_reconciliation_module, "BROKER_READ_TIMEOUT_SECONDS", 0.05
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    unreadable = [
+        finding
+        for finding in report.position_findings
+        if finding.kind == "position_attribution_unreadable"
+    ]
+    assert len(unreadable) == 1
+    assert unreadable[0].detail["reason"] == "resolver_unreadable"
+    orphan = [
+        finding
+        for finding in report.position_findings
+        if finding.kind == "position_without_ledger_lot"
+    ]
+    assert len(orphan) == 1
+    assert orphan[0].detail["broker_position_id"] == 101
+    assert orphan[0].detail["reason"] == "resolver_unreadable"
+    assert orphan[0].detail["possible_owner_signal_ids"] == [signal_id]
     assert report.ok is False
 
 
