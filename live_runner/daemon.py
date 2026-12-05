@@ -4410,11 +4410,25 @@ async def _stopped_shared_account_stop(
     position" is every status but STOPPED: ACTIVE and PAUSED hold or can open
     positions, and an UNKNOWN status - a stored row this daemon cannot read -
     cannot be proven terminal, so it counts too (fail closed). Only a
-    deployment that is itself being stopped contributes no symbols.
+    deployment that is itself being stopped contributes no symbols. A read
+    that raises - sqlite busy, a stored row that cannot be validated - is
+    the same fail-closed answer for this deployment, returned as a refusal
+    rather than raised: an exception here would leave
+    ``_enforce_stopped_deployments`` and skip the kill switch and the
+    remaining STOPPED deployments for the tick.
     """
-    account_rows = await asyncio.to_thread(
-        list_live_deployments_for_account, str(deployment.account_id)
-    )
+    try:
+        account_rows = await asyncio.to_thread(
+            list_live_deployments_for_account, str(deployment.account_id)
+        )
+    except Exception as exc:  # except-kind: money-decision
+        # Fail closed for this deployment only: without the account's rows
+        # nothing can be proven exclusive, so the sweep refuses - but the
+        # error must not escape into the tick's loop-survival catch, where
+        # it would skip the kill switch and every later STOPPED deployment.
+        return _SharedAccountStop(
+            refusal_reason=f"account deployment rows unreadable: {exc!r}"
+        )
     siblings = [
         row
         for row in account_rows

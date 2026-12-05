@@ -398,14 +398,17 @@ def test_netted_stop_refuses_a_symbol_only_a_case_and_space_apart(
 
 
 def test_netted_stop_counts_an_unreadable_sibling_status_as_trading(
-    isolated_db_sandbox,
+    isolated_db_sandbox, monkeypatch
 ) -> None:
     """A sibling status outside the known three counts as trading.
 
     ``normalize_deployment_status`` folds every unrecognised status into
     ``UNKNOWN``, which cannot be proven terminal - it may still hold
     positions opened before its status went bad - so it counts as trading
-    and every own symbol is refused.
+    and every own symbol is refused. The status filter lives in the fresh
+    account read inside ``_stopped_shared_account_stop``, so the test drives
+    the gate: a stored row's ``Literal`` status cannot hold the bad value,
+    so the account read is fed the constructed row directly.
     """
     database, _, _ = isolated_db_sandbox
     _seed(database)
@@ -431,14 +434,21 @@ def test_netted_stop_counts_an_unreadable_sibling_status_as_trading(
         timeframe="1h",
         status="draining",
     )
+    adapter = _NettedAdapter()
 
-    plan = asyncio.run(
-        daemon._stopped_netted_symbol_plan(stopped, [stopped, sibling])
+    def _account_rows(account_id):
+        return [stopped, sibling] if account_id == ACCOUNT_ID else []
+
+    monkeypatch.setattr(
+        daemon, "list_live_deployments_for_account", _account_rows
     )
 
-    assert plan.shared_symbols == frozenset({"AAPL"})
-    assert plan.exclusive_symbols == frozenset()
-    assert not plan.has_unattributed_signals
+    ledger = _enforce_shared(database, adapter, deployments=[stopped])
+
+    assert adapter.flattened_symbols == []
+    assert "flatten" not in adapter.calls
+    assert ledger == set()
+    assert not _stamped(database)
 
 
 def test_netted_stop_refuses_everything_when_a_sibling_signal_has_no_symbol(
@@ -696,3 +706,95 @@ def test_netted_stop_reads_sibling_statuses_fresh_inside_the_lock(
     assert adapter.flattened_symbols == []
     assert ledger == set()
     assert not _stamped(database)
+
+
+ACCOUNT_B = "acc-2"
+DEPLOYMENT_B = "33333333-3333-3333-3333-333333333333"
+
+
+def test_an_unreadable_account_row_read_refuses_only_that_deployment(
+    isolated_db_sandbox, monkeypatch, caplog
+) -> None:
+    """A raising sibling read fails closed for its deployment, not the tick.
+
+    ``_stopped_shared_account_stop`` re-reads the account's deployment rows
+    inside the sweep. A database error there (sqlite busy, a row that cannot
+    be validated) must not propagate into the tick's loop-survival catch:
+    that would skip ``enforce_live_kill_switch`` for the tick and every
+    STOPPED deployment after this one. The deployment is refused - nothing
+    closed, nothing stamped - and the sweep moves on.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    with database.get_session() as session:
+        session.add(
+            database.LiveAccountModel(
+                id=ACCOUNT_B, broker="ctrader", name="b", is_demo=True
+            )
+        )
+        session.add(
+            database.LiveDeploymentModel(
+                id=DEPLOYMENT_B,
+                strategy_name="b",
+                account_id=ACCOUNT_B,
+                symbols_json=["MSFT"],
+                timeframe="1h",
+                status="STOPPED",
+            )
+        )
+        session.commit()
+    adapter_bad = _NettedAdapter()
+    adapter_good = _NettedAdapter()
+    ledger: set[str] = set()
+    kill_switch_calls: list[bool] = []
+
+    real_rows = database.list_live_deployments_for_account
+
+    def _rows(account_id):
+        if account_id == ACCOUNT_ID:
+            raise RuntimeError("database is locked")
+        return real_rows(account_id)
+
+    async def _spy_kill_switch(*args, **kwargs):
+        kill_switch_calls.append(True)
+        return None
+
+    monkeypatch.setattr(daemon, "list_live_deployments_for_account", _rows)
+    monkeypatch.setattr(daemon, "enforce_live_kill_switch", _spy_kill_switch)
+
+    async def _tick() -> None:
+        # The tick's order: the STOPPED sweep, then the kill switch.
+        await daemon._enforce_stopped_deployments(
+            database.list_live_deployments(),
+            {ACCOUNT_ID: adapter_bad, ACCOUNT_B: adapter_good},
+            already_enforced=ledger,
+            account_lookup={
+                ACCOUNT_ID: LiveAccountConfig(id=ACCOUNT_ID, broker="ctrader"),
+                ACCOUNT_B: LiveAccountConfig(id=ACCOUNT_B, broker="ctrader"),
+            },
+        )
+        await daemon.enforce_live_kill_switch()
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(_tick())
+
+    # The unreadable account's deployment is refused: nothing touched,
+    # nothing stamped - but the sweep did not die with it.
+    assert adapter_bad.calls == []
+    assert adapter_bad.flattened_symbols == []
+    assert DEPLOYMENT_ID not in ledger
+    assert not _stamped(database)
+    # The next deployment still ran its whole sweep and stamped.
+    assert adapter_good.calls == ["cancel", "flatten", "orphan"]
+    assert DEPLOYMENT_B in ledger
+    assert DEPLOYMENT_B in list_stopped_enforced_deployment_ids()
+    # And the kill switch - the tick's next step - still ran.
+    assert kill_switch_calls == [True]
+    refusals = [
+        record
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert")
+        == "stopped_shared_account_refused"
+    ]
+    assert len(refusals) == 1
+    assert "database is locked" in refusals[0].data["reason"]
