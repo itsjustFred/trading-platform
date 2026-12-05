@@ -16,8 +16,8 @@ from typing import Any
 from data_tools.auto_download import ensure_backtest_data, has_ohlcv_bars_in_range
 from data_tools.path_safety import validate_dataset_component
 from shared.constants import normalize_timeframe
-from shared.database import upsert_background_task_record
 from shared.logging import get_logger
+from shared.tasks_store import upsert_background_task_record
 
 logger = get_logger("scheduler")
 

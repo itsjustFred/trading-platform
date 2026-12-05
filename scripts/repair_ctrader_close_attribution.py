@@ -82,10 +82,9 @@ from shared.database import (
     LiveControlAuditModel,
     LiveExecutionModel,
     LiveSignalModel,
-    get_session,
-    init_db,
     is_exit_only_signal_metadata,
 )
+from shared.db.core import get_session, init_db
 from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
 
 logger = get_logger("scripts.repair-ctrader-close-attribution")

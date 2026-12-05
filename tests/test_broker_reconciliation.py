@@ -31,6 +31,7 @@ from shared.models import LiveDeploymentConfig, LiveExecution
 from tests.builders import make_live_deployment, make_live_signal
 from tests.conftest import seed_live_deployments
 from tests.helpers.adapter import FakeLiveAdapter
+import viewer.routers.live
 
 ACCOUNT_ID = "acct-recon"
 DEPLOYMENT_ID = str(uuid4())
@@ -349,7 +350,7 @@ def test_reconciliation_endpoint_returns_read_only_report(viewer_client, monkeyp
     import viewer.main as viewer_main
 
     payload = {"generated_at": "now", "accounts": {ACCOUNT_ID: {"ok": True}}}
-    monkeypatch.setattr(viewer_main, "load_reconciliation_report", lambda: payload)
+    monkeypatch.setattr(viewer.routers.live, "load_reconciliation_report", lambda: payload)
     response = viewer_client.get("/api/live/reconciliation")
     assert response.status_code == 200
     assert response.json() == payload

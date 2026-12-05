@@ -52,7 +52,7 @@ _guard.ensure_own_checkout("dedupe_executions")
 # scripts that must carry the guard. Kept deliberately, and silenced rather than removed:
 # dropping it would take this script off the roster and out of the gate that keeps it alive.
 import shared  # noqa: F401
-from shared.database import get_session, init_db
+from shared.db.core import get_session, init_db
 from shared.logging import ensure_log_dir, get_logger
 
 logger = get_logger("scripts.dedupe-executions")

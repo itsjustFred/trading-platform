@@ -27,8 +27,9 @@ _guard.ensure_own_checkout("seed_demo_backtests")
 # dropping it would take this script off the roster and out of the gate that keeps it alive.
 import shared  # noqa: F401
 from shared import ohlcv_store
+from shared.backtest_store import save_result_to_sqlite
 from shared.constants import DATA_DIR
-from shared.database import init_db, save_result_to_sqlite
+from shared.db.core import init_db
 from shared.models import (
     BacktestMeta,
     BacktestResult,

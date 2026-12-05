@@ -22,6 +22,7 @@ import live_runner.daemon as daemon
 from live_runner.base_adapter import ControlOutcome
 from live_runner.runtime import current_runtime
 from shared.database import list_stopped_enforced_deployment_ids
+from shared.db import core as _db_core
 from shared.models import LiveAccountConfig, LiveDeploymentConfig
 from tests.live_runner.test_stopped_shared_hedged import (
     ACCOUNT_ID,
@@ -83,7 +84,7 @@ def _add_sibling(
     database, *, symbols: list[str] | None = None, status: str = "ACTIVE"
 ) -> None:
     """A second deployment on the same account - the sibling the sweep must spare."""
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveDeploymentModel(
                 id=SIBLING_ID,
@@ -289,7 +290,7 @@ def test_netted_stop_unattributed_signal_blocks_the_stamp(
     _seed(database)
     _add_sibling(database)
     _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveSignalModel(
                 id="sig-blank",
@@ -464,7 +465,7 @@ def test_netted_stop_refuses_everything_when_a_sibling_signal_has_no_symbol(
     _seed(database)
     _add_sibling(database)
     _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveSignalModel(
                 id="sig-sibling-blank",
@@ -504,7 +505,7 @@ def test_netted_stop_logs_both_a_shared_symbol_and_an_unattributed_signal(
     _add_sibling(database, symbols=["AAPL"])
     _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
     _entry_signal(database, DEPLOYMENT_ID, symbol="TSLA", broker_order_id="BRK-T-1")
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveSignalModel(
                 id="sig-blank",
@@ -695,7 +696,7 @@ def test_netted_stop_reads_sibling_statuses_fresh_inside_the_lock(
 
     # This tick's list was read while the sibling was stopped...
     snapshot = database.list_live_deployments()
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.get(database.LiveDeploymentModel, SIBLING_ID)
         assert row is not None
         row.status = "ACTIVE"
@@ -726,7 +727,7 @@ def test_an_unreadable_account_row_read_refuses_only_that_deployment(
     """
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveAccountModel(
                 id=ACCOUNT_B, broker="ctrader", name="b", is_demo=True
@@ -1012,7 +1013,7 @@ def test_netted_stop_refuses_a_sibling_resumed_between_the_reads(
     _seed(database)
     _add_sibling(database, symbols=["MSFT"])
     stopped_sibling = "44444444-4444-4444-4444-444444444444"
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveDeploymentModel(
                 id=stopped_sibling,

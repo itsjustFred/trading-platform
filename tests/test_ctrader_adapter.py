@@ -17,6 +17,7 @@ from live_runner.ctrader_adapter import (
     _is_terminal_auth_error,
 )
 from live_runner.ledger import writer as ledger_writer
+from shared.db import core as _db_core
 from shared.money import MoneyParseError
 
 
@@ -3538,7 +3539,7 @@ def test_get_balance_marks_terminal_auth_failure_for_not_authorized() -> None:
 def _seed_signal(database, signal_id: str, *, broker_order_id: str = "45678") -> None:
     from datetime import datetime, timezone
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(database.LiveAccountModel(id="acc-1", broker="ctrader", name="acc-1"))
         session.add(
             database.LiveDeploymentModel(
@@ -3617,7 +3618,7 @@ def _order_fill_event(*, signal_id: str, executed_volume: int, timestamp: int = 
 def _rows(database) -> list[tuple[str | None, int | None, float]]:
     import sqlite3
 
-    conn = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         return list(
             conn.execute(
@@ -3903,7 +3904,7 @@ def test_the_verdict_is_persisted_beside_the_price(isolated_db) -> None:
 
     import sqlite3
 
-    conn = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         rows = list(
             conn.execute(
@@ -3923,8 +3924,7 @@ def test_the_column_is_additive_nullable_and_has_no_default(isolated_db) -> None
     """No verdict is not a verdict of `observed`, so the column must be nullable and defaultless."""
     import sqlite3
 
-    database = isolated_db[0]
-    conn = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         columns = {row[1]: row for row in conn.execute("PRAGMA table_info(live_executions)")}
     finally:
@@ -3945,8 +3945,7 @@ def test_the_migration_adds_the_column_and_is_idempotent(isolated_db) -> None:
     """Staged by dropping the column, so this exercises the ALTER rather than `create_all`."""
     import sqlite3
 
-    database = isolated_db[0]
-    db_path = database.DB_PATH
+    db_path = _db_core.DB_PATH
     conn = sqlite3.connect(db_path)
     try:
         conn.execute("ALTER TABLE live_executions DROP COLUMN actual_price_observed")
@@ -3958,8 +3957,8 @@ def test_the_migration_adds_the_column_and_is_idempotent(isolated_db) -> None:
         conn.close()
     assert missing, "could not stage a table without the column, so this proves nothing"
 
-    with database.get_engine().connect() as writable:
-        database._add_live_executions_actual_price_observed(writable)
+    with _db_core.get_engine().connect() as writable:
+        _db_core._add_live_executions_actual_price_observed(writable)
         writable.commit()
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
@@ -3968,8 +3967,8 @@ def test_the_migration_adds_the_column_and_is_idempotent(isolated_db) -> None:
         conn.close()
     assert "actual_price_observed" in after, "the migration did not add the column"
 
-    with database.get_engine().connect() as writable:
-        database._add_live_executions_actual_price_observed(writable)
+    with _db_core.get_engine().connect() as writable:
+        _db_core._add_live_executions_actual_price_observed(writable)
         writable.commit()
 
 
@@ -4227,7 +4226,7 @@ def test_reconciliation_heals_an_out_of_order_stream(isolated_db) -> None:
 def _commission_rows(database) -> list[float]:
     import sqlite3
 
-    conn = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         return [row[0] for row in conn.execute("SELECT commission FROM live_executions")]
     finally:
@@ -6701,7 +6700,7 @@ def test_a_fill_for_another_accounts_signal_is_not_booked(
     from datetime import datetime, timezone
 
     database = isolated_db[0]
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(database.LiveAccountModel(id="acc-2", broker="ctrader", name="acc-2"))
         session.add(
             database.LiveDeploymentModel(
@@ -7006,7 +7005,7 @@ def test_resolve_exit_position_target_null_rows_fall_back_to_the_opener_read(
 
 def _seed_label_deployments(database, rows: list[tuple[str, str]]) -> None:
     """``(deployment_id, strategy_name)`` rows on account ``acc-label``."""
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         if session.get(database.LiveAccountModel, "acc-label") is None:
             session.add(
                 database.LiveAccountModel(id="acc-label", broker="ctrader", name="acc-label")

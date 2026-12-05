@@ -16,6 +16,7 @@ import optuna
 import pytest
 
 import runner.optimizer as optimizer_module
+import viewer.routers.optimizations
 from runner.optimizer import OptimizationConfig
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
 
@@ -977,6 +978,9 @@ def test_old_two_way_optimization_payload_still_loads(
         json.dumps(old_payload), encoding="utf-8"
     )
     monkeypatch.setattr(viewer_core, "OPTIMIZATIONS_DIR", optimizations_dir)
+    monkeypatch.setattr(
+        viewer.routers.optimizations, "OPTIMIZATIONS_DIR", viewer_core.OPTIMIZATIONS_DIR
+    )
 
     loaded = viewer_core._load_optimization_payload("opt_old_two_way")
     assert loaded == old_payload
