@@ -13,6 +13,7 @@ import pytest
 from live_runner.base_adapter import BrokerOrderView, ProtectiveStop
 from live_runner.broker_reconciliation import (
     MAX_POSITION_RESOLVER_LOOKUPS,
+    AccountReconciliationReport,
     BrokerReconciliationManager,
     _finding,
     load_reconciliation_report,
@@ -3346,6 +3347,82 @@ def test_a_wedged_ledger_read_fails_closed_instead_of_hanging(
         "position_attribution_unreadable"
     ]
     assert "ledger read failed" in report.position_findings[0].detail["error"]
+
+
+def test_a_skipped_pass_serves_position_check_verified_false(
+    isolated_db, tmp_path
+) -> None:
+    """A proven-hedged account whose per-position pass was skipped serves
+    `position_check_verified: false`, so a skipped pass cannot read identical
+    to a verified-clean one at `/api/live/reconciliation`. An unproven netted
+    account has nothing to verify and stays True."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+
+    deployment = _deployment()
+    hedged_without_resolver = _HedgedWithoutResolverAdapter(
+        positions=[_position_row(101, 10.0)], orders=[], stops_supported=False
+    )
+    netted = FakeHedgedAdapter(
+        account_type="netted",
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    skipped = _reconcile(
+        manager, [deployment], {ACCOUNT_ID: hedged_without_resolver}
+    )[ACCOUNT_ID]
+    assert skipped.position_findings == ()
+    assert skipped.ok is True
+    assert skipped.position_check_verified is False
+    assert skipped.to_dict()["position_check_verified"] is False
+
+    clean_scope = _reconcile(manager, [deployment], {ACCOUNT_ID: netted})[ACCOUNT_ID]
+    assert clean_scope.position_findings == ()
+    assert clean_scope.position_check_verified is True
+
+    verified = _reconcile(
+        manager,
+        [deployment],
+        {ACCOUNT_ID: FakeHedgedAdapter(
+            positions=[_position_row(101, 10.0)], orders=[], stops_supported=False
+        )},
+    )[ACCOUNT_ID]
+    assert verified.position_check_verified is True
+
+
+def test_the_written_report_survives_a_non_json_detail(isolated_db, tmp_path) -> None:
+    """The report writer hardens its dump the way the signature does: a finding
+    detail a future ledger read cannot serialise (a Decimal, a UUID) must not
+    raise after the alerts and freeze the served report behind a WARNING."""
+    from decimal import Decimal
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    manager = _manager(tmp_path, [])
+    manager._reports[ACCOUNT_ID] = AccountReconciliationReport(
+        account_id=ACCOUNT_ID,
+        generated_at=datetime.now(timezone.utc),
+        ok=False,
+        unreadable=False,
+        position_findings=(
+            _finding(
+                "position_lot_qty_mismatch",
+                account_id=ACCOUNT_ID,
+                broker_qty=Decimal("10.5"),
+            ),
+        ),
+    )
+
+    manager.write_report()
+
+    payload = json.loads(manager.report_path.read_text(encoding="utf-8"))
+    assert payload["accounts"][ACCOUNT_ID]["ok"] is False
 
 
 def test_hedged_adapter_without_the_resolver_stays_per_symbol_only(

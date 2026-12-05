@@ -842,14 +842,19 @@ drifted pass. They mark the report
 keeps that blast radius. Netted accounts, Alpaca and
 accounts whose type cannot be proven reconcile per-symbol only.
 
-A skipped per-position pass is never silent: a proven-hedging account whose
-account type cannot be read logs
-`alert=broker_reconciliation_account_type_unreadable`, one whose adapter
-cannot resolve exit position targets logs
-`alert=broker_reconciliation_position_check_unsupported` (only cTrader runs
-the pass today, and it implements the resolver), and an account type this
-build does not know logs `alert=broker_reconciliation_account_type_unknown`
-with the observed value. The halt-bearing report fields stay
+A skipped per-position pass is never silent, and never reads green either: a
+proven-hedging account whose per-position check was skipped serves
+`position_check_verified: false` in the account's report entry (`true` also
+for an account whose per-position check cannot run at all - netted, unproven,
+Alpaca - because there is nothing to verify), and it pages one of
+`alert=broker_reconciliation_account_type_unreadable` (an unreadable account
+type), `alert=broker_reconciliation_position_check_unsupported` (an adapter
+that cannot resolve exit position targets; only cTrader runs the pass today,
+and it implements the resolver) or
+`alert=broker_reconciliation_account_type_unknown` (a type this build does not
+know, with the observed value). Each marker is gated to one page per account
+per `live_runner/broker_reconciliation.py::POSITION_SKIP_RELOG_SECONDS`, which
+matches the cTrader adapter's own 60 s negative cache for an unreadable read. The halt-bearing report fields stay
 `consecutive_mismatches` and `entries_halted_deployment_ids`; `mismatches:
 true` on its own means this pass found drift and nothing more, and a pass
 logs its shape (open lots, attribution rows, resolver lookups, findings) at

@@ -117,11 +117,11 @@ POSITION_FINDING_REPAGE_SECONDS = 3600.0
 #: reconciliation interval a genuinely new drift still pages within a minute.
 #: One page per hour while unchanged stays the cadence for a stable set.
 POSITION_MISMATCH_MIN_PAGE_SECONDS = 60.0
-#: Minimum gap between two ``account_type`` unreadable pages for one account.
-#: A marker-bearing warning bypasses the alert sink's level floor, and the
-#: cTrader adapter's own negative cache holds the unreadable read for 60 s, so
-#: one page per window is the honest cadence.
-ACCOUNT_TYPE_UNREADABLE_RELOG_SECONDS = 60.0
+#: Minimum gap between two per-pass marker pages for one account: the skipped-pass
+#: warnings (an unreadable account type, an adapter without the resolver) are
+#: bounded by the cTrader adapter's own 60 s negative cache, so one page per
+#: window is the honest cadence.
+POSITION_SKIP_RELOG_SECONDS = 60.0
 RESOLVED_VIA_PERSISTED = "persisted"
 RESOLVED_VIA_RESOLVER = "resolver"
 #: The account type that runs the per-position pass, mirroring the values
@@ -269,6 +269,13 @@ class AccountReconciliationReport:
     required_mismatches: int = DEFAULT_CONSECUTIVE_MISMATCHES
     entries_halted_deployment_ids: tuple[str, ...] = ()
     resume_failed_deployment_ids: tuple[str, ...] = ()
+    #: Whether the last pass actually VERIFIED this account's book per position
+    #: (``True`` also for accounts the per-position pass does not cover:
+    #: netted, unproven and Alpaca have nothing to verify). A proven-hedged
+    #: account whose per-position pass was skipped - an unreadable account type,
+    #: an adapter without the resolver, a read still in flight - is ``False``,
+    #: so a skipped pass cannot read identical to a verified-clean one.
+    position_check_verified: bool = True
     #: Per-deployment, per-position findings on proven-hedged accounts (#422
     #: step 5). Report-only by design: they alert and mark the pass not-ok
     #: but never feed ``consecutive_mismatches`` or the entry halt - the
@@ -307,6 +314,7 @@ class AccountReconciliationReport:
             "required_mismatches": self.required_mismatches,
             "entries_halted_deployment_ids": list(self.entries_halted_deployment_ids),
             "resume_failed_deployment_ids": list(self.resume_failed_deployment_ids),
+            "position_check_verified": self.position_check_verified,
             "findings": [finding.to_dict() for finding in self.findings],
             "position_findings": [
                 finding.to_dict() for finding in self.position_findings
@@ -1114,9 +1122,11 @@ class BrokerReconciliationManager:
         # going quiet after one page.
         self._position_finding_repeats: dict[str, int] = {}
         self._position_finding_unchanged_since: dict[str, float] = {}
-        # Last monotonic instant each account's account_type-unreadable
-        # warning paged, so one page per negative window.
-        self._account_type_unreadable_paged_at: dict[str, float] = {}
+        # Last monotonic instant each (alert marker, account) pair paged. The
+        # marker bypasses the alert sink's level floor, so every marker-bearing
+        # warning on a per-pass schedule needs its own gate: one page per
+        # window per account, or a per-pass marker is a flood.
+        self._alert_paged_at: dict[str, float] = {}
         # Last monotonic instant each account's per-position mismatch page
         # went out, and whether the last pass verified that account at all
         # (a wedged read makes it unverified, which is a distinct operator
@@ -1148,7 +1158,16 @@ class BrokerReconciliationManager:
         path = self._report_path
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(self.latest_report(), indent=2, sort_keys=True), encoding="utf-8")
+        # ``default=str`` so a finding detail a future read cannot serialise
+        # (a Decimal, a UUID) cannot raise here: ``reconcile_once`` has already
+        # alerted, and a failed write would freeze the served report behind a
+        # WARNING the sink level floor drops.
+        tmp.write_text(
+            json.dumps(
+                self.latest_report(), indent=2, sort_keys=True, default=str
+            ),
+            encoding="utf-8",
+        )
         os.replace(tmp, path)
 
     @staticmethod
@@ -1316,6 +1335,8 @@ class BrokerReconciliationManager:
         resolver keep the per-symbol check only.
         """
         if not snapshot.readable:
+            # The whole account is unreadable, so nothing was verified.
+            self._position_verified[account_id] = False
             return []
         try:
             # A broker read like any other: bounded by its own timeout and
@@ -1341,13 +1362,12 @@ class BrokerReconciliationManager:
             # unreported for the adapter's whole negative-cache window with no
             # trace. Alpaca and every adapter without the concept of an account
             # type stay silent - they are not in a degraded mode.
-            now_monotonic = asyncio.get_running_loop().time()
-            last_paged = self._account_type_unreadable_paged_at.get(account_id)
-            if (
-                last_paged is None
-                or now_monotonic - last_paged >= ACCOUNT_TYPE_UNREADABLE_RELOG_SECONDS
+            self._position_verified[account_id] = False
+            if self._page_due(
+                "broker_reconciliation_account_type_unreadable",
+                account_id,
+                POSITION_SKIP_RELOG_SECONDS,
             ):
-                self._account_type_unreadable_paged_at[account_id] = now_monotonic
                 logger.warning(
                     "Broker reconciliation could not read the account type; "
                     "per-position check skipped",
@@ -1370,6 +1390,7 @@ class BrokerReconciliationManager:
                 # drifted - an adapter edit, a new broker variant - and the
                 # pass would silently stop running on accounts it should
                 # cover, so the observed value is logged instead.
+                self._position_verified[account_id] = False
                 logger.warning(
                     "Broker reconciliation saw an unknown account type "
                     f"{account_type!r}; per-position check skipped",
@@ -1383,6 +1404,11 @@ class BrokerReconciliationManager:
                         }
                     },
                 )
+            else:
+                # netted, spread_betting and adapters that cannot report an
+                # account type at all have nothing to verify, so the flag reads
+                # as verified rather than inheriting the previous pass's value.
+                self._position_verified[account_id] = True
             return []
         if not adapter_implements(
             adapter, BaseLiveAdapter.resolve_exit_position_target
@@ -1394,9 +1420,15 @@ class BrokerReconciliationManager:
             # silently green - cross-attribution and volume drift would go
             # unreported on that account with no trace at all. Only cTrader
             # reaches this today; it implements the resolver.
-            logger.warning(
-                "Broker reconciliation adapter cannot resolve exit position "
-                "targets; per-position check skipped",
+            self._position_verified[account_id] = False
+            if self._page_due(
+                "broker_reconciliation_position_check_unsupported",
+                account_id,
+                POSITION_SKIP_RELOG_SECONDS,
+            ):
+                logger.warning(
+                    "Broker reconciliation adapter cannot resolve exit position "
+                    "targets; per-position check skipped",
                 extra={
                     "data": {
                         "alert": (
@@ -2208,7 +2240,7 @@ class BrokerReconciliationManager:
             self._position_finding_signatures.pop(account_id, None)
             self._position_finding_repeats.pop(account_id, None)
             self._position_finding_unchanged_since.pop(account_id, None)
-            self._account_type_unreadable_paged_at.pop(account_id, None)
+            self._alert_paged_at.pop(account_id, None)
             self._position_mismatch_paged_at.pop(account_id, None)
             if streak == 0 and account_id in self._reports:
                 logger.info(
@@ -2219,6 +2251,7 @@ class BrokerReconciliationManager:
         report = AccountReconciliationReport(
             account_id=account_id,
             generated_at=generated_at,
+            position_check_verified=self._position_verified.get(account_id, True),
             ok=(
                 not net_drift
                 and not position_findings
@@ -2263,7 +2296,7 @@ class BrokerReconciliationManager:
                 self._position_finding_signatures.pop(account_id, None)
                 self._position_finding_repeats.pop(account_id, None)
                 self._position_finding_unchanged_since.pop(account_id, None)
-                self._account_type_unreadable_paged_at.pop(account_id, None)
+                self._alert_paged_at.pop(account_id, None)
                 self._position_mismatch_paged_at.pop(account_id, None)
                 self._position_verified.pop(account_id, None)
                 for reads in (self._pending_reads, self._position_pending_reads):
@@ -2308,11 +2341,29 @@ class BrokerReconciliationManager:
             self._position_finding_signatures.pop(account_id, None)
             self._position_finding_repeats.pop(account_id, None)
             self._position_finding_unchanged_since.pop(account_id, None)
-            self._account_type_unreadable_paged_at.pop(account_id, None)
+            self._alert_paged_at.pop(account_id, None)
             self._position_mismatch_paged_at.pop(account_id, None)
             self._position_verified.pop(account_id, None)
         self.write_report()
         return reports
+
+    def _page_due(
+        self, marker: str, account_id: str, min_gap_seconds: float
+    ) -> bool:
+        """Whether a marker-bearing warning may page for this account now.
+
+        An ``alert`` marker bypasses the alert sink's level floor
+        (``AlertLogHandler.emit``), so a per-pass marker is a flood unless the
+        caller gates it: this records the page and answers whether the marker's
+        minimum gap (the negative-cache window it reports) has passed.
+        """
+        key = f"{marker}|{account_id}"
+        now = asyncio.get_running_loop().time()
+        last = self._alert_paged_at.get(key)
+        if last is not None and now - last < min_gap_seconds:
+            return False
+        self._alert_paged_at[key] = now
+        return True
 
     def next_interval_seconds(self, deployments: Iterable[LiveDeploymentConfig]) -> int:
         deployment_list = list(deployments)
