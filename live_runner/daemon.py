@@ -5291,10 +5291,23 @@ async def _sibling_set_changed(
     as "exclusive". Re-reading the rows costs one query and answers the
     question the split silently assumed.
 
+    This narrows the resume race rather than closing it: a resume landing
+    after this read and before ``flatten_symbols`` runs is still unseen. It
+    is acceptable because a resume takes no broker lock while the sweep
+    holds the account order-placement lock - the resumed sibling cannot
+    submit until the sweep releases it - so the only exposure it could add
+    is what it held while STOPPED, which a sweep is meant to flatten anyway.
+
     ``True`` (refuse) also covers a read that raises: without the rows the
     sweep cannot prove the set is the one it split against, and the caller
     already treats this plan's own exceptions as the same fail-closed
     answer.
+
+    The comparison is on id AND configured symbols, not id alone: a sibling
+    whose ``symbols`` were edited between the two reads may now trade a
+    symbol the split counted exclusive, so a same-id/different-symbols set
+    is just as untrustworthy as a resumed one. Symbols compare in
+    ``crypto_pair_key`` form, the same normalisation the split itself uses.
     """
     try:
         account_rows = await asyncio.to_thread(
@@ -5303,12 +5316,31 @@ async def _sibling_set_changed(
     except Exception:  # except-kind: money-decision
         return True
     fresh = {
-        str(row.id)
+        _trading_sibling_signature(row)
         for row in account_rows
         if str(row.id) != str(deployment.id)
         and _normalize_deployment_status(row.status) != "STOPPED"
     }
-    return fresh != {str(other.id) for other in siblings}
+    return fresh != {_trading_sibling_signature(other) for other in siblings}
+
+
+def _trading_sibling_signature(
+    row: LiveDeploymentConfig,
+) -> tuple[str, frozenset[str]]:
+    """What ``_sibling_set_changed`` compares: id plus configured symbols.
+
+    The configured ``symbols`` are read in ``crypto_pair_key`` form - the
+    same normalisation ``_stopped_netted_symbol_plan`` applies to them -
+    so a spelling-only edit (``BTC/USD`` vs ``BTCUSD``) is not a change.
+    """
+    return (
+        str(row.id),
+        frozenset(
+            crypto_pair_key(symbol)
+            for symbol in (row.symbols or [])
+            if str(symbol or "").strip()
+        ),
+    )
 
 
 async def _cancel_stopped_deployment_orders(

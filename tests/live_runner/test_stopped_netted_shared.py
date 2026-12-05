@@ -834,6 +834,62 @@ def test_netted_stop_refuses_a_hedged_account_whose_type_read_failed(
     assert "account type" in refusals[0].data["reason"]
 
 
+def test_netted_stop_refuses_a_sibling_whose_symbols_changed_between_reads(
+    isolated_db_sandbox, monkeypatch, caplog
+) -> None:
+    """A sibling config edit between the two reads refuses the whole sweep.
+
+    ``_sibling_set_changed`` compares the account's trading deployments by
+    id AND configured symbols: a sibling whose ``symbols`` were edited
+    between the first account read and the re-read may now trade a symbol
+    the split counted exclusive - here ``AAPL`` - so the sweep refuses
+    rather than flatten on a stale split.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database, symbols=["MSFT"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    _entry_signal(database, SIBLING_ID, symbol="MSFT", broker_order_id="BRK-B-1")
+    adapter = _NettedAdapter()
+
+    real_rows = database.list_live_deployments_for_account
+    reads: list[list[LiveDeploymentConfig]] = []
+
+    def _rows(account_id):
+        rows = real_rows(account_id)
+        if reads:
+            # The re-read sees the config edit the first read could not:
+            # the sibling now trades AAPL too.
+            rows = [
+                (
+                    row.model_copy(update={"symbols": ["AAPL"]})
+                    if str(row.id) == SIBLING_ID
+                    else row
+                )
+                for row in rows
+            ]
+        reads.append(rows)
+        return rows
+
+    monkeypatch.setattr(daemon, "list_live_deployments_for_account", _rows)
+
+    with caplog.at_level("WARNING"):
+        ledger = _enforce_shared(database, adapter)
+
+    assert len(reads) >= 2, "the plan must re-read the account's rows"
+    assert adapter.flattened_symbols == []
+    assert "flatten_symbols" not in adapter.calls
+    assert ledger == set()
+    assert not _stamped(database)
+    blocked = [
+        record
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert")
+        == "stopped_netted_sibling_set_changed"
+    ]
+    assert blocked, "the refusal must be logged under its own alert"
+
+
 def test_netted_stop_refuses_a_spread_betting_account(
     isolated_db_sandbox, caplog
 ) -> None:
