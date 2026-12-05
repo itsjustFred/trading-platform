@@ -482,11 +482,20 @@ job that needs it syncs it itself.
 
 `.github/workflows/ohlcv-data-tests.yml` uses it to run the
 `TP_TEST_OHLCV_DIR`-gated strategy tests plus the real-data engine smoke
-test. The fetch list is derived from the native goldens by
-`scripts/ci/native_golden_requirements.py`, so CI syncs only the
-`(symbol, timeframe)` slices those goldens consume (currently XAUUSD/1h and
-EURUSD/1h; the US500/SPY/AAPL-gated modules still skip because those symbols
-are not in the Dukascopy mirror). `TP_TEST_OHLCV_DIR` there names the *store
+test under `FAIL_ON_MISSING_DATA=1` — a dataset-gated test fails loudly in
+CI rather than skipping silently (#563). The fetch list is the union of the
+native goldens' pairs, the `ohlcv_slice_pins.json` window pins, and every
+`tests/strategies/test_*.py` module's
+`TEST_SYMBOL`/`TEST_TIMEFRAME` declaration (a string literal — a computed
+declaration fails the requirements run rather than silently dropping the
+module), emitted as explicit
+`(symbol, timeframe)` pairs by `scripts/ci/ohlcv_test_requirements.py`
+(`scripts/ci/native_golden_requirements.py` covers the golden half alone).
+Module pairs the weekly mirror cannot serve — anything outside the
+pipeline's `CANONICAL_SYMBOLS` at the weekly candle timeframes, e.g. the
+US500/SPY/AAPL-gated modules — are named in the job summary and excluded
+from the strict pytest run by `--ignore`, since `fetch_ohlcv` would abort
+on a pair with no remote files. `TP_TEST_OHLCV_DIR` there names the *store
 root* (`<dest>/ohlcv`).
 
 `.github/workflows/backtest-job.yml` uses it to run a dispatched
@@ -502,9 +511,9 @@ file), the `shared/ohlcv_slice.py` hash of the consumed window, and the
 expected `trades`/`stats` produced by `run_job`. Regenerate with
 `python -m scripts.generate_native_goldens --data-dir <ohlcv-data-root>
 --reason "<why>"` (`--check` verifies without writing and needs no reason);
-a regeneration is a deliberate re-baseline, the `--reason` text is recorded
-in the golden under `regenerated`, and the PR must state why the trades
-moved.
+a regeneration is a deliberate re-baseline, the `--reason` text plus the
+`trades_before`/`trades_after` counts are recorded in the golden under
+`regenerated`, and the PR must state why the trades moved.
 
 Dataset correctness is pinned by *window*, not by file: the weekly pipeline
 appends to the parquet files, so
