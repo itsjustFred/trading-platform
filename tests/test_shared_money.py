@@ -65,7 +65,11 @@ def test_parse_optional_still_raises_on_garbage(value) -> None:
     ],
 )
 def test_is_bool_value_recognises_every_boolean_spelling(value) -> None:
-    """Every form ``float()`` would read as ``1.0``/``0.0`` is a boolean."""
+    """Every form ``float()`` would read as ``1.0``/``0.0`` is a boolean.
+
+    Pyarrow-backed ``bool[pyarrow]`` dtype coverage lives in
+    ``tests/test_nonfinite_coercions.py::test_is_bool_value_covers_arrow_backed_dtype``
+    (code-review on #601)."""
     assert is_bool_value(value) is True
 
 

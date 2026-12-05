@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+import numpy as np
 import pytest
 
 from live_runner.base_adapter import BaseLiveAdapter, LiveQuote, is_order_not_submitted
@@ -1081,6 +1082,22 @@ def test_targeted_exit_sizes_off_the_lot_residual(monkeypatch):
     assert prepared.metadata["exit_ledger_qty"] == pytest.approx(2.0)
 
 
+@pytest.mark.parametrize("bad_qty", [True, np.bool_(True)])
+def test_targeted_exit_refuses_a_boolean_lot_qty(monkeypatch, bad_qty):
+    """#601: ``float(True)`` is ``1.0`` — a boolean ledger qty must refuse
+    like any other unreadable quantity, not size a 1.0 close. Pins the
+    ``is_bool_value`` guard in ``prepare_exit_intent_order``: without it the
+    exit silently sizes off ``1.0``."""
+    with pytest.raises(ValueError, match="boolean qty"):
+        _prepare_targeted_exit(
+            monkeypatch,
+            [{"symbol": "EURUSD", "qty": 2.0}],
+            ledger_qty=2.0,
+            lots=[_lot("entry-1", qty=bad_qty)],
+            target="entry-1",
+        )
+
+
 def test_targeted_exit_for_a_short_lot_buys_back(monkeypatch):
     prepared, qty = _prepare_targeted_exit(
         monkeypatch,
@@ -2092,6 +2109,11 @@ def test_count_open_broker_positions_ignores_readable_flat_rows():
         float("inf"),
         float("-inf"),
         True,
+        # ``np.bool_(False)`` coerces to ``0.0`` — without ``is_bool_value``
+        # the row reads as flat and the entry gates see an empty book
+        # (pre-mortem on #601).
+        np.bool_(True),
+        np.bool_(False),
         Decimal("sNaN"),
         10**400,
     ],
