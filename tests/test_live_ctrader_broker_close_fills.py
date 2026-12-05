@@ -50,9 +50,13 @@ POSITION_ID = 4242
 ENTRY_ORDER_ID = 555
 CLOSE_ORDER_ID = 777
 PROTECTION_ORDER_ID = 888
-T0 = datetime(2026, 7, 15, 10, 0, 0, tzinfo=timezone.utc)
+# Fixture times stay inside every broker-read window the adapter computes
+# (open-exposure minus margin, or the flat 7-day fallback): the shared fake
+# honours ``fromTimestamp``/``toTimestamp`` like the real broker, so a fixed
+# calendar date would silently age out of the windows as time passes.
+T0 = datetime.now(timezone.utc) - timedelta(days=2)
 T0_MS = int(T0.timestamp() * 1000)
-T1 = datetime(2026, 7, 15, 14, 30, 0, tzinfo=timezone.utc)
+T1 = T0 + timedelta(hours=4, minutes=30)
 T1_MS = int(T1.timestamp() * 1000)
 
 
@@ -74,19 +78,23 @@ def _persist_entry(
     action: str = "buy",
     qty: float = 10.0,
     order_id: int | None = ENTRY_ORDER_ID,
+    at: datetime | None = None,
 ) -> str:
     """One entry signal of one deployment, filled at the broker and recorded.
 
     ``order_id=None`` leaves ``broker_order_id`` unset - the state between
     the submit ack and ``set_live_signal_broker_order_id`` (or after a crash
-    inside that window).
+    inside that window). ``at`` backdates the signal/execution timestamps;
+    reconcile scan floors derive from the oldest open lot, so tests needing
+    a deep scan window age the entry rather than the fake's clock.
     """
+    entry_at = at or T0
     signal = LiveSignal(
         deployment_id=deployment_id,
         symbol=symbol,
         action=action,
         theoretical_price=100.0,
-        timestamp=T0,
+        timestamp=entry_at,
         metadata=(
             {"broker_order_id": str(order_id)} if order_id is not None else {}
         ),
@@ -100,7 +108,7 @@ def _persist_entry(
             actual_price_observed="observed",
             filled_qty=qty,
             commission=0.0,
-            timestamp=T0,
+            timestamp=entry_at,
             broker_order_id=str(order_id or ""),
             dedupe_key=f"ctrader:test:entry:{signal_id}",
         )
@@ -108,53 +116,73 @@ def _persist_entry(
     return signal_id
 
 
-def _entry_order(signal_id: str, *, order_id: int = ENTRY_ORDER_ID) -> SimpleNamespace:
+def _ctrader_messages() -> tuple[Any, Any]:
+    """``(OpenApiMessages_pb2, OpenApiModelMessages_pb2)`` after type loading."""
+    from tests.fakes import ctrader as fakes_mod
+
+    fakes_mod._ensure_types()
+    return fakes_mod._m, fakes_mod._mm
+
+
+def _entry_order(signal_id: str, *, order_id: int = ENTRY_ORDER_ID) -> Any:
     """The position's opening order as OrderListByPositionId reports it."""
-    return SimpleNamespace(
-        orderId=order_id,
-        clientOrderId=str(signal_id),
-        positionId=POSITION_ID,
-        closingOrder=False,
-        tradeSide=1,  # BUY
-        orderType=1,
-        orderStatus=2,
-        symbolId=SYMBOL_ID,
-        executedVolume=10.0,
-        executionPrice=100.0,
-        utcLastUpdateTimestamp=T0_MS,
-    )
+    _m, mm = _ctrader_messages()
+    order = mm.ProtoOAOrder()
+    order.orderId = order_id
+    order.clientOrderId = str(signal_id)
+    order.positionId = POSITION_ID
+    order.closingOrder = False
+    order.orderType = mm.ProtoOAOrderType.MARKET
+    order.orderStatus = mm.ProtoOAOrderStatus.ORDER_STATUS_FILLED
+    order.executionPrice = 100.0
+    order.executedVolume = 10
+    order.utcLastUpdateTimestamp = T0_MS
+    trade_data = order.tradeData
+    trade_data.symbolId = SYMBOL_ID
+    trade_data.volume = 10
+    trade_data.tradeSide = mm.ProtoOATradeSide.BUY
+    trade_data.openTimestamp = T0_MS
+    return order
 
 
-def _protection_order() -> SimpleNamespace:
+def _protection_order() -> Any:
     """The attached SL/TP order: on the position, but it names no signal."""
-    return SimpleNamespace(
-        orderId=PROTECTION_ORDER_ID,
-        clientOrderId="",
-        positionId=POSITION_ID,
-        closingOrder=False,
-        tradeSide=2,
-        orderType=4,  # STOP_LOSS_TAKE_PROFIT
-        orderStatus=1,
-        symbolId=SYMBOL_ID,
-        executedVolume=0.0,
-        utcLastUpdateTimestamp=T0_MS,
-    )
+    _m, mm = _ctrader_messages()
+    order = mm.ProtoOAOrder()
+    order.orderId = PROTECTION_ORDER_ID
+    order.clientOrderId = ""
+    order.positionId = POSITION_ID
+    order.closingOrder = False
+    order.orderType = mm.ProtoOAOrderType.STOP_LOSS_TAKE_PROFIT
+    order.orderStatus = mm.ProtoOAOrderStatus.ORDER_STATUS_ACCEPTED
+    order.executedVolume = 0
+    order.utcLastUpdateTimestamp = T0_MS
+    trade_data = order.tradeData
+    trade_data.symbolId = SYMBOL_ID
+    trade_data.volume = 10
+    trade_data.tradeSide = mm.ProtoOATradeSide.SELL
+    trade_data.openTimestamp = T0_MS
+    return order
 
 
-def _closing_order(*, order_id: int = CLOSE_ORDER_ID, volume: float = 10.0) -> SimpleNamespace:
-    return SimpleNamespace(
-        orderId=order_id,
-        clientOrderId="",
-        positionId=POSITION_ID,
-        closingOrder=True,
-        tradeSide=2,  # SELL closes the long
-        orderType=1,
-        orderStatus=2,
-        symbolId=SYMBOL_ID,
-        executedVolume=volume,
-        executionPrice=95.0,
-        utcLastUpdateTimestamp=T1_MS,
-    )
+def _closing_order(*, order_id: int = CLOSE_ORDER_ID, volume: float = 10.0) -> Any:
+    _m, mm = _ctrader_messages()
+    order = mm.ProtoOAOrder()
+    order.orderId = order_id
+    order.clientOrderId = ""
+    order.positionId = POSITION_ID
+    order.closingOrder = True
+    order.orderType = mm.ProtoOAOrderType.MARKET
+    order.orderStatus = mm.ProtoOAOrderStatus.ORDER_STATUS_FILLED
+    order.executedVolume = int(volume)
+    order.executionPrice = 95.0
+    order.utcLastUpdateTimestamp = T1_MS
+    trade_data = order.tradeData
+    trade_data.symbolId = SYMBOL_ID
+    trade_data.volume = int(volume)
+    trade_data.tradeSide = mm.ProtoOATradeSide.SELL  # SELL closes the long
+    trade_data.openTimestamp = T1_MS
+    return order
 
 
 def _close_deal(
@@ -163,55 +191,66 @@ def _close_deal(
     order_id: int = CLOSE_ORDER_ID,
     volume: float = 10.0,
     timestamp_ms: int = T1_MS,
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        dealId=deal_id,
-        orderId=order_id,
-        positionId=POSITION_ID,
-        symbolId=SYMBOL_ID,
-        volume=volume,
-        filledVolume=volume,
-        dealStatus=2,  # FILLED
-        tradeSide=2,  # SELL
-        executionPrice=95.0,
-        executionTimestamp=timestamp_ms,
-        utcLastUpdateTimestamp=0,
-        commission=0,
-        closePositionDetail=SimpleNamespace(),
+) -> Any:
+    _m, mm = _ctrader_messages()
+    deal = mm.ProtoOADeal()
+    deal.dealId = deal_id
+    deal.orderId = order_id
+    deal.positionId = POSITION_ID
+    deal.symbolId = SYMBOL_ID
+    deal.volume = int(volume)
+    deal.filledVolume = int(volume)
+    deal.dealStatus = mm.ProtoOADealStatus.FILLED
+    deal.tradeSide = mm.ProtoOATradeSide.SELL
+    deal.executionPrice = 95.0
+    deal.executionTimestamp = timestamp_ms
+    deal.utcLastUpdateTimestamp = 0
+    deal.commission = 0
+    deal.moneyDigits = 2
+    # A deal that closed position volume: setting any subfield marks the
+    # message present, which is what ``HasField("closePositionDetail")`` reads.
+    deal.closePositionDetail.closedVolume = int(volume)
+    return deal
+
+
+def _event(order: Any, deal: Any, *, execution_type: int | None = None) -> Any:
+    """A ProtoOAExecutionEvent carrying ``order`` and ``deal``."""
+    m, mm = _ctrader_messages()
+    if execution_type is None:
+        execution_type = int(mm.ProtoOAExecutionType.ORDER_FILLED)
+    event = m.ProtoOAExecutionEvent()
+    event.executionType = execution_type
+    if order is not None:
+        event.order.CopyFrom(order)
+    if deal is not None:
+        event.deal.CopyFrom(deal)
+    return event
+
+
+_ADAPTER_LOOP: Any = None
+
+
+def _shared_adapter_loop() -> Any:
+    """One throwaway loop for ``_load_openapi_types``' ``_loop`` assert.
+
+    The reactor pin is stubbed by the autouse fixture and the wire is faked
+    at ``_send_request_with_refresh_retry``, so the loop never runs.
+    """
+    global _ADAPTER_LOOP
+    if _ADAPTER_LOOP is None:
+        _ADAPTER_LOOP = asyncio.new_event_loop()
+    return _ADAPTER_LOOP
+
+
+@pytest.fixture(autouse=True)
+def _ctrader_adapter_without_reactor_pin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``_load_openapi_types`` pins the asyncio reactor to ``adapter._loop``;
+    these tests never touch the wire, so the pin is stubbed out."""
+    from live_runner import ctrader_adapter as ctrader_module
+
+    monkeypatch.setattr(
+        ctrader_module, "_ensure_asyncio_twisted_reactor", lambda _loop: None
     )
-
-
-def _event(order: Any, deal: Any, *, execution_type: int = 1) -> SimpleNamespace:
-    return SimpleNamespace(executionType=execution_type, order=order, deal=deal)
-
-
-class _OrderListReq:
-    pass
-
-
-class _OrderListRes:
-    def __init__(self, orders: list[Any]) -> None:
-        self.order = list(orders)
-
-
-class _DealListReq:
-    pass
-
-
-class _DealListRes:
-    def __init__(self, deals: list[Any]) -> None:
-        self.deal = list(deals)
-        self.hasMore = False
-
-
-class _OrderDetailsReq:
-    pass
-
-
-class _OrderDetailsRes:
-    def __init__(self, order: Any = None, deals: list[Any] | None = None) -> None:
-        self.order = order
-        self.deal = list(deals or [])
 
 
 def _adapter(
@@ -224,7 +263,90 @@ def _adapter(
     order_details: dict[int, Any] | None = None,
     order_details_deals: dict[int, list[Any]] | None = None,
 ) -> CTraderLiveAdapter:
-    """A cTrader adapter whose broker reads are faked, on the isolated DB."""
+    """A cTrader adapter whose broker is ``tests.fakes.ctrader.FakeCTraderBroker``.
+
+    ``position_orders``/``order_details`` seed the broker's order book (the
+    same rows ``OrderListByPositionId``/``OrderDetails`` report); ``deal_list``
+    and ``order_details_deals`` seed its deal tape. ``deal_list_has_more`` and
+    ``deal_list_fail_predicate`` reproduce window-dependent DealList
+    truncation/failures the fake clock cannot express, applied in the
+    transport shim below.
+    """
+    from tests.fakes import ctrader as fakes_mod
+    from tests.fakes.ctrader import FakeCTraderBroker, FakeCTraderSymbol
+
+    _m, _mm = _ctrader_messages()
+    broker = FakeCTraderBroker(
+        account_id=12345,
+        symbols=[
+            FakeCTraderSymbol.fx(
+                "AAPL",
+                SYMBOL_ID,
+                digits=2,
+                lot_size=100.0,  # volume_per_qty = lotSize / 100 = 1.0
+                min_volume=1,
+                step_volume=1,
+            )
+        ],
+        mark_prices={"AAPL": 100.0},
+    )
+
+    def _seed_order(order: Any) -> None:
+        order_id = int(getattr(order, "orderId", 0) or 0)
+        assert order_id, "seeded order has no orderId"
+        broker.orders[order_id] = fakes_mod._FakeOrder(
+            proto=order,
+            symbol_name="AAPL",
+            symbol_id=SYMBOL_ID,
+            accepted_ms=int(getattr(order, "utcLastUpdateTimestamp", 0) or 0),
+        )
+
+    for orders in (position_orders or {}).values():
+        for order in orders:
+            _seed_order(order)
+    for order in (order_details or {}).values():
+        _seed_order(order)
+
+    seen_deal_ids: set[int] = set()
+    for deal in list(deal_list or []) + [
+        deal
+        for deals in (order_details_deals or {}).values()
+        for deal in deals
+    ]:
+        deal_id = int(getattr(deal, "dealId", 0) or 0)
+        if deal_id and deal_id in seen_deal_ids:
+            continue
+        if deal_id:
+            seen_deal_ids.add(deal_id)
+        broker.deals.append(deal)
+
+    real_handle = broker.handle
+
+    def handle(request: Any) -> Any:
+        if isinstance(request, _m.ProtoOADealListReq):
+            from_ms = int(getattr(request, "fromTimestamp", 0) or 0)
+            to_ms = int(getattr(request, "toTimestamp", 0) or 0)
+            failure = (
+                deal_list_fail_predicate(from_ms, to_ms)
+                if callable(deal_list_fail_predicate)
+                else None
+            )
+            if failure:
+                if isinstance(failure, BaseException):
+                    raise failure
+                raise CTraderApiError("TOO_MANY_REQUESTS", "deal list window failed")
+            response = real_handle(request)
+            has_more = (
+                deal_list_has_more(from_ms, to_ms)
+                if callable(deal_list_has_more)
+                else deal_list_has_more
+            )
+            response.hasMore = bool(has_more)
+            return response
+        return real_handle(request)
+
+    broker.handle = handle  # type: ignore[assignment]
+
     adapter = CTraderLiveAdapter(
         app_id="app",
         app_secret="secret",
@@ -239,72 +361,19 @@ def _adapter(
     adapter._symbol_props["AAPL"] = SymbolScale(
         volume_per_qty=1.0, price_digits=2, min_volume=1, lot_size=100.0, source="test"
     )
-    adapter._ProtoOAExecutionType = SimpleNamespace(ORDER_FILLED=1, ORDER_PARTIAL_FILL=2)
-    adapter._ProtoOADealStatus = SimpleNamespace(FILLED=2, PARTIALLY_FILLED=3)
-    adapter._ProtoOATradeSide = SimpleNamespace(BUY=1, SELL=2)
-    adapter._ProtoOAOrderListByPositionIdReq = _OrderListReq
-    adapter._ProtoOAOrderListByPositionIdRes = _OrderListRes
-    adapter._ProtoOADealListReq = _DealListReq
-    adapter._ProtoOADealListRes = _DealListRes
-    adapter._ProtoOAOrderDetailsReq = _OrderDetailsReq
-    adapter._ProtoOAOrderDetailsRes = _OrderDetailsRes
+    adapter._loop = _shared_adapter_loop()
+    adapter._load_openapi_types()
 
-    orders_by_position = dict(position_orders or {})
-    details_by_order = dict(order_details or {})
     requests_log: list[Any] = []
 
     async def fake_send(request: Any, *, timeout_seconds: int = 10, _depth: int = 0) -> Any:
         requests_log.append(request)
-        if isinstance(request, _OrderListReq):
-            return _OrderListRes(orders_by_position.get(int(request.positionId), []))
-        if isinstance(request, _DealListReq):
-            # Honour the request's from/to window like the broker does: a deal
-            # outside it is not returned, which is what made the flat 7-day
-            # scan miss closes older than a week.
-            from_ms = int(getattr(request, "fromTimestamp", 0) or 0)
-            to_ms = int(getattr(request, "toTimestamp", 0) or 0)
-            failure = (
-                deal_list_fail_predicate(from_ms, to_ms)
-                if callable(deal_list_fail_predicate)
-                else None
-            )
-            if failure:
-                if isinstance(failure, BaseException):
-                    raise failure
-                raise CTraderApiError(
-                    "TOO_MANY_REQUESTS", "deal list window failed"
-                )
-
-            def _deal_ts(deal: Any) -> int:
-                for attr in ("executionTimestamp", "utcLastUpdateTimestamp", "createTimestamp"):
-                    value = int(getattr(deal, attr, 0) or 0)
-                    if value:
-                        return value
-                return 0
-
-            response = _DealListRes(
-                [
-                    deal
-                    for deal in (deal_list or [])
-                    if not _deal_ts(deal)
-                    or from_ms <= _deal_ts(deal) < to_ms
-                ]
-            )
-            response.hasMore = (
-                deal_list_has_more(from_ms, to_ms)
-                if callable(deal_list_has_more)
-                else deal_list_has_more
-            )
-            return response
-        if isinstance(request, _OrderDetailsReq):
-            order = details_by_order.get(int(request.orderId))
-            deals = list((order_details_deals or {}).get(int(request.orderId), []))
-            return _OrderDetailsRes(order=order, deals=deals)
-        raise AssertionError(f"unexpected broker request {type(request).__name__}")
+        return broker.handle(request)
 
     adapter._send_request_with_refresh_retry = fake_send  # type: ignore[assignment]
     adapter._test_requests = requests_log
     adapter._broker_close_deal_list_min_interval_seconds = 0.0
+    adapter._fake_broker = broker
     return adapter
 
 
@@ -366,7 +435,7 @@ def test_the_close_lands_on_a_broker_close_signal_of_the_parents_deployment(data
 def test_a_sell_entry_is_closed_by_a_buy_deal(database) -> None:
     signal_id = _persist_entry(database, action="sell", qty=4.0)
     closing = _closing_order(volume=4.0)
-    closing.tradeSide = 1  # BUY closes the short
+    closing.tradeData.tradeSide = 1  # BUY closes the short
     deal = _close_deal(volume=4.0)
     deal.tradeSide = 1
     adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(signal_id)]})
@@ -1416,11 +1485,17 @@ def _reconcilable_adapter(database, **kwargs) -> CTraderLiveAdapter:
 
 
 def _deal_list_requests(adapter: CTraderLiveAdapter) -> list[Any]:
-    return [r for r in adapter._test_requests if isinstance(r, _DealListReq)]
+    m, _mm = _ctrader_messages()
+    return [r for r in adapter._test_requests if isinstance(r, m.ProtoOADealListReq)]
 
 
 def _order_list_requests(adapter: CTraderLiveAdapter) -> list[Any]:
-    return [r for r in adapter._test_requests if isinstance(r, _OrderListReq)]
+    m, _mm = _ctrader_messages()
+    return [
+        r
+        for r in adapter._test_requests
+        if isinstance(r, m.ProtoOAOrderListByPositionIdReq)
+    ]
 
 
 def _deal_windows(adapter: CTraderLiveAdapter) -> list[tuple[int, int]]:
@@ -1498,12 +1573,17 @@ def test_reconcile_scans_back_only_to_the_oldest_open_exposure(database) -> None
     the scan floor back months when the only live lot is newer (#415 B5)."""
     import shared.database as db
 
+    # The scan floor only reaches past the flat 7-day window when the open
+    # lot itself is older than that, so the closed pair sits at ~60d and the
+    # surviving lot at ~30d.
+    old_at = datetime.now(timezone.utc) - timedelta(days=60)
+    open_timestamp = datetime.now(timezone.utc) - timedelta(days=30)
     old_signal = LiveSignal(
         deployment_id=DEP_ENTRY,
         symbol="AAPL",
         action="buy",
         theoretical_price=100.0,
-        timestamp=T0,
+        timestamp=old_at,
         metadata={"broker_order_id": str(ENTRY_ORDER_ID)},
     )
     old_signal_id, created = db.save_live_signal(old_signal)
@@ -1515,7 +1595,7 @@ def test_reconcile_scans_back_only_to_the_oldest_open_exposure(database) -> None
             actual_price_observed="observed",
             filled_qty=10.0,
             commission=0.0,
-            timestamp=T0,
+            timestamp=old_at,
             broker_order_id=str(ENTRY_ORDER_ID),
             dedupe_key=f"ctrader:test:entry:{old_signal_id}",
         )
@@ -1525,7 +1605,7 @@ def test_reconcile_scans_back_only_to_the_oldest_open_exposure(database) -> None
         symbol="AAPL",
         action="sell",
         theoretical_price=95.0,
-        timestamp=T0 + timedelta(hours=1),
+        timestamp=old_at + timedelta(hours=1),
         metadata={
             "broker_order_id": str(ENTRY_ORDER_ID + 1),
             "risk_sizing_mode": "exit_only",
@@ -1546,7 +1626,6 @@ def test_reconcile_scans_back_only_to_the_oldest_open_exposure(database) -> None
         )
     )
 
-    open_timestamp = datetime(2026, 8, 1, 12, 0, 0, tzinfo=timezone.utc)
     open_signal = LiveSignal(
         deployment_id=DEP_ENTRY,
         symbol="AAPL",
@@ -1579,7 +1658,8 @@ def test_reconcile_scans_back_only_to_the_oldest_open_exposure(database) -> None
     windows = _deal_windows(adapter)
     assert windows
     assert min(from_ms for from_ms, _to_ms in windows) == expected_floor_ms
-    assert expected_floor_ms > T0_MS
+    # The floor tracks the surviving lot, not the closed pair's older era.
+    assert expected_floor_ms > int(old_at.timestamp() * 1000)
 
 
 def test_reconcile_caps_deal_list_requests_when_has_more_persists(
@@ -1589,7 +1669,11 @@ def test_reconcile_caps_deal_list_requests_when_has_more_persists(
     thousands of deal-list requests (#415 B2)."""
     import logging
 
-    signal_id = _persist_entry(database, qty=10.0)
+    # A ~300-day-old open lot puts the scan floor far enough back that the
+    # request budget is genuinely exhausted within one pass.
+    signal_id = _persist_entry(
+        database, qty=10.0, at=T0 - timedelta(days=300)
+    )
     adapter = _reconcilable_adapter(
         database,
         position_orders={POSITION_ID: [_entry_order(signal_id)]},
@@ -1753,6 +1837,19 @@ def test_reconcile_processes_a_timestamp_less_deal_once_per_pass(database) -> No
         position_orders={POSITION_ID: []},
         deal_list=[deal],
     )
+    # An undated deal cannot be placed in any ``[from, to)`` window, so the
+    # broker surfaces it on every window's page - the dedupe guard is the
+    # only thing keeping it to one booking.
+    inner_send = adapter._send_request_with_refresh_retry
+    deal_list_req = _ctrader_messages()[0].ProtoOADealListReq
+
+    async def undated_deal_on_every_window(request: Any, **kwargs: Any) -> Any:
+        response = await inner_send(request, **kwargs)
+        if isinstance(request, deal_list_req):
+            response.deal.add().CopyFrom(deal)
+        return response
+
+    adapter._send_request_with_refresh_retry = undated_deal_on_every_window  # type: ignore[assignment]
     calls = 0
     original = adapter._reconcile_position_close_deal
 
@@ -1876,7 +1973,7 @@ def test_reconcile_skips_a_close_our_own_exit_order_made(database) -> None:
         timestamp=T1,
         metadata={"broker_order_id": str(CLOSE_ORDER_ID)},
     )
-    db.save_live_signal(exit_signal)
+    exit_signal_id, _ = db.save_live_signal(exit_signal)
     adapter = _reconcilable_adapter(
         database,
         position_orders={POSITION_ID: []},
@@ -1886,7 +1983,9 @@ def test_reconcile_skips_a_close_our_own_exit_order_made(database) -> None:
 
     asyncio.run(adapter.reconcile_executions())
 
-    # Nothing booked as a broker close; no flag either - the order is ours.
+    # The per-signal pass books the exit order's own fill (its OrderDetails
+    # page carries the deal, as the real broker reports it); the broker-close
+    # pass must not book it a second time as a synthetic close.
     assert _reconciliation_flags(database) == []
     entry_id = _entry_row_id(database)
     with db.get_session() as session:
@@ -1896,7 +1995,9 @@ def test_reconcile_skips_a_close_our_own_exit_order_made(database) -> None:
             )
         ).all()
     assert close_rows == []
-    assert _ledger(database) == pytest.approx(10.0)
+    exit_rows = _signal_execution_rows(database, exit_signal_id)
+    assert [row.dedupe_key for row in exit_rows] == ["ctrader:deal:9001"]
+    assert _ledger(database) == pytest.approx(0.0)
 
 
 def _entry_row_id(database) -> str:
@@ -1962,7 +2063,7 @@ def test_reconcile_ignores_a_deal_that_is_not_filled(database) -> None:
     """Only FILLED/PARTIALLY_FILLED deals carry volume worth booking (#144)."""
     signal_id = _persist_entry(database, qty=10.0)
     deal = _close_deal()
-    deal.dealStatus = 1  # neither FILLED (2) nor PARTIALLY_FILLED (3)
+    deal.dealStatus = _ctrader_messages()[1].ProtoOADealStatus.REJECTED
     adapter = _reconcilable_adapter(
         database,
         position_orders={POSITION_ID: [_entry_order(signal_id)]},
@@ -2022,7 +2123,7 @@ def test_a_refused_close_on_a_fresh_dedupe_key_is_flagged_and_retained(database)
     signal_id = _persist_entry(database, qty=10.0)
     adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(signal_id)]})
     order = _closing_order()
-    order.tradeSide = 1  # BUY extends the long the parent opened: refused as a close
+    order.tradeData.tradeSide = 1  # BUY extends the long the parent opened: refused as a close
     deal = _close_deal()
     deal.tradeSide = 1
 
@@ -2544,9 +2645,10 @@ def test_an_unreadable_position_order_list_parks_the_close_fill_budget_free(
     entry_id = _persist_entry(database, qty=10.0)
     adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
     inner_send = adapter._send_request_with_refresh_retry
+    order_list_req = _ctrader_messages()[0].ProtoOAOrderListByPositionIdReq
 
     async def unreadable_order_list(request: Any, **kwargs: Any) -> Any:
-        if isinstance(request, _OrderListReq):
+        if isinstance(request, order_list_req):
             return object()
         return await inner_send(request, **kwargs)
 
@@ -2593,9 +2695,10 @@ def test_a_failed_position_order_read_parks_the_close_fill_budget_free(
     entry_id = _persist_entry(database, qty=10.0)
     adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
     inner_send = adapter._send_request_with_refresh_retry
+    order_list_req = _ctrader_messages()[0].ProtoOAOrderListByPositionIdReq
 
     async def failing_order_list(request: Any, **kwargs: Any) -> Any:
-        if isinstance(request, _OrderListReq):
+        if isinstance(request, order_list_req):
             raise CTraderApiError("TOO_MANY_REQUESTS", "position order list failed")
         return await inner_send(request, **kwargs)
 
@@ -2834,9 +2937,10 @@ def test_reconcile_retries_a_flagged_close_once_the_broker_recovers(database) ->
         deal_list=[old_close],
     )
     inner_send = first._send_request_with_refresh_retry
+    order_list_req = _ctrader_messages()[0].ProtoOAOrderListByPositionIdReq
 
     async def unreadable_order_list(request: Any, **kwargs: Any) -> Any:
-        if isinstance(request, _OrderListReq):
+        if isinstance(request, order_list_req):
             return object()
         return await inner_send(request, **kwargs)
 
@@ -2960,7 +3064,9 @@ def test_reconcile_cursor_carries_coverage_forward_instead_of_rescanning(
         "live_runner.reconciliation.ctrader_scan.BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS",
         3,
     )
-    _persist_entry(database, qty=10.0)
+    # A ~30-day floor gives the capped first pass real older ranges to leave
+    # pending for the second pass to resume.
+    _persist_entry(database, qty=10.0, at=T0 - timedelta(days=30))
     first = _reconcilable_adapter(database, deal_list=[])
     asyncio.run(first.reconcile_executions())
     first_windows = _deal_windows(first)
@@ -3008,7 +3114,9 @@ def test_reconcile_incomplete_coverage_alerts_once_per_process(
         "live_runner.reconciliation.ctrader_scan.BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS",
         1,
     )
-    _persist_entry(database, qty=10.0)
+    # A ~30-day floor leaves uncovered ranges that reach the open exposure,
+    # which is what the once-per-process incomplete-coverage alert watches.
+    _persist_entry(database, qty=10.0, at=T0 - timedelta(days=30))
     adapter = _reconcilable_adapter(database, deal_list=[])
 
     with caplog.at_level(logging.ERROR):
@@ -3051,7 +3159,8 @@ def test_reconcile_paces_order_reads_like_deal_list_reads(database) -> None:
     close_order_details = [
         r
         for r in adapter._test_requests
-        if isinstance(r, _OrderDetailsReq) and int(r.orderId) == CLOSE_ORDER_ID
+        if isinstance(r, _ctrader_messages()[0].ProtoOAOrderDetailsReq)
+        and int(r.orderId) == CLOSE_ORDER_ID
     ]
     broker_close_reads = (
         len(_deal_list_requests(adapter))
@@ -3132,9 +3241,10 @@ def test_a_later_deterministic_flag_survives_a_reconnect_pass(database) -> None:
         deal_list=[deal],
     )
     inner_send = first._send_request_with_refresh_retry
+    order_list_req = _ctrader_messages()[0].ProtoOAOrderListByPositionIdReq
 
     async def unreadable_order_list(request: Any, **kwargs: Any) -> Any:
-        if isinstance(request, _OrderListReq):
+        if isinstance(request, order_list_req):
             return object()
         return await inner_send(request, **kwargs)
 
@@ -3196,13 +3306,14 @@ def test_a_later_deterministic_flag_survives_a_reconnect_pass(database) -> None:
 def _strip_hasmore_parent_rows(adapter: CTraderLiveAdapter) -> None:
     """Make ``hasMore`` windows return no rows, like a >maxRows account."""
     inner_send = adapter._send_request_with_refresh_retry
+    deal_list_req = _ctrader_messages()[0].ProtoOADealListReq
 
     async def stripped(request: Any, **kwargs: Any) -> Any:
         response = await inner_send(request, **kwargs)
-        if isinstance(request, _DealListReq) and getattr(
+        if isinstance(request, deal_list_req) and getattr(
             response, "hasMore", False
         ):
-            response.deal = []
+            response.ClearField("deal")
         return response
 
     adapter._send_request_with_refresh_retry = stripped  # type: ignore[assignment]
@@ -3314,9 +3425,10 @@ def test_reconcile_retries_a_deal_whose_processing_timed_out(database) -> None:
         order_details={CLOSE_ORDER_ID: _closing_order()},
     )
     inner_send = first._send_request_with_refresh_retry
+    order_list_req = _ctrader_messages()[0].ProtoOAOrderListByPositionIdReq
 
     async def timeout_order_list(request: Any, **kwargs: Any) -> Any:
-        if isinstance(request, _OrderListReq):
+        if isinstance(request, order_list_req):
             raise TimeoutError("order list timed out")
         return await inner_send(request, **kwargs)
 
@@ -3363,10 +3475,11 @@ def test_reconcile_retries_unprocessed_deals_after_an_order_list_api_error(
         order_details=order_details,
     )
     inner_send = first._send_request_with_refresh_retry
+    order_list_req = _ctrader_messages()[0].ProtoOAOrderListByPositionIdReq
     failed_once = {"done": False}
 
     async def fail_order_list_once(request: Any, **kwargs: Any) -> Any:
-        if isinstance(request, _OrderListReq) and not failed_once["done"]:
+        if isinstance(request, order_list_req) and not failed_once["done"]:
             failed_once["done"] = True
             raise CTraderApiError("TEST_FAILURE", "order list failed")
         return await inner_send(request, **kwargs)
@@ -3417,10 +3530,11 @@ def test_reconcile_retries_unprocessed_deals_after_a_cancellation(
         order_details=order_details,
     )
     inner_send = first._send_request_with_refresh_retry
+    order_list_req = _ctrader_messages()[0].ProtoOAOrderListByPositionIdReq
     cancelled_once = {"done": False}
 
     async def cancel_order_list_once(request: Any, **kwargs: Any) -> Any:
-        if isinstance(request, _OrderListReq) and not cancelled_once["done"]:
+        if isinstance(request, order_list_req) and not cancelled_once["done"]:
             cancelled_once["done"] = True
             raise asyncio.CancelledError()
         return await inner_send(request, **kwargs)
