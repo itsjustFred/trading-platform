@@ -72,7 +72,7 @@ def _trade_signal(**metadata) -> TradeSignal:
 class TestFallbackStopDistance:
     """``fallback_stop`` is the one protective-fallback computation (G03)."""
 
-    @pytest.fixture()
+    @pytest.fixture
     def engine(self) -> RiskEngine:
         return RiskEngine()
 
@@ -102,9 +102,10 @@ class TestFallbackStopDistance:
     ) -> None:
         """The live path forwards payload ``metadata['atr']`` verbatim — a
         boolean there must refuse the order, not become distance 1.0."""
+        signal = _trade_signal(atr=bad)
         with pytest.raises(ValueError):
             engine.calculate_position_size(
-                signal=_trade_signal(atr=bad),
+                signal=signal,
                 account_balance=10_000.0,
                 pip_value=1.0,
                 current_exposure=0.0,
@@ -130,7 +131,7 @@ class TestFallbackStopDistance:
 class TestApplyTrailingStopPrice:
     """``market_price`` feeds the trailing arithmetic directly."""
 
-    @pytest.fixture()
+    @pytest.fixture
     def engine(self) -> RiskEngine:
         return RiskEngine()
 
@@ -145,8 +146,9 @@ class TestApplyTrailingStopPrice:
     def test_bad_market_price_is_refused(
         self, engine: RiskEngine, bad: object
     ) -> None:
+        signal = self._signal()
         with pytest.raises(ValueError, match="market_price"):
-            engine.apply_trailing_stop(self._signal(), market_price=bad)
+            engine.apply_trailing_stop(signal, market_price=bad)
 
     @pytest.mark.parametrize("bad", [NAN, INF, NINF, True, np.bool_(True), "abc"])
     def test_bad_market_price_no_trailing_config(
@@ -154,8 +156,9 @@ class TestApplyTrailingStopPrice:
     ) -> None:
         """The price is validated before the trailing config is even read:
         a malformed quote must not reach the arithmetic on any mode."""
+        signal = _trade_signal()
         with pytest.raises(ValueError, match="market_price"):
-            engine.apply_trailing_stop(_trade_signal(), market_price=bad)
+            engine.apply_trailing_stop(signal, market_price=bad)
 
 
 # ── signal replay: payload SL/TP/entry coercion ──────────────────────────────
@@ -177,14 +180,16 @@ def _payload(**overrides) -> dict:
 def test_replay_payload_level_is_refused(field: str, bad: object) -> None:
     """``_to_optional_float`` used to map NaN to "absent" (a guessed fallback
     stop) and ``float(True)`` to 1.0 — both now refuse the payload."""
+    payload = _payload(**{field: bad})
     with pytest.raises(ValueError):
-        ReplaySignal.from_payload(_payload(**{field: bad}))
+        ReplaySignal.from_payload(payload)
 
 
 @pytest.mark.parametrize("bad", BAD_POSITIVE)
 def test_replay_payload_entry_price_is_refused(bad: object) -> None:
+    payload = _payload(entry_price=bad)
     with pytest.raises(ValueError):
-        ReplaySignal.from_payload(_payload(entry_price=bad))
+        ReplaySignal.from_payload(payload)
 
 
 def test_replay_payload_absent_levels_still_work() -> None:
@@ -230,8 +235,9 @@ def test_native_engine_bad_stop_distance_is_refused(bad: object) -> None:
     """inf/-inf/<=0 used to act as "absent" and ``float(True)`` became a 1.0
     distance; every present-but-unusable distance now refuses the order."""
     engine = _native_engine()
+    row = _signal_row(stop_distance=bad)
     with pytest.raises(ValueError, match="stop_distance"):
-        engine._create_order(_signal_row(stop_distance=bad), 0, "LONG")
+        engine._create_order(row, 0, "LONG")
 
 
 def test_native_engine_nan_stop_distance_is_absent() -> None:
@@ -249,8 +255,9 @@ def test_native_engine_unusable_sizing_stop_hint_is_refused(bad: object) -> None
     """An unparseable sizing-only stop used to degrade to "no hint" and size
     on the fallback stop — a guessed distance."""
     engine = _native_engine()
+    row = _signal_row(sizing_sl_price=bad)
     with pytest.raises(ValueError, match="sizing_sl_price"):
-        engine._create_order(_signal_row(sizing_sl_price=bad), 0, "LONG")
+        engine._create_order(row, 0, "LONG")
 
 
 def test_native_engine_nan_sizing_stop_hint_is_absent() -> None:
@@ -264,8 +271,9 @@ def test_native_engine_boolean_bar_close_is_refused(bad: object) -> None:
     """``entry_price = float(row["close"])`` used to turn ``True`` into a
     1.0-priced order — a valid positive float to every downstream check."""
     engine = _native_engine()
+    row = _signal_row(close=bad)
     with pytest.raises(ValueError, match="close"):
-        engine._create_order(_signal_row(close=bad), 0, "LONG")
+        engine._create_order(row, 0, "LONG")
 
 
 @pytest.mark.parametrize("bad", [True, np.bool_(True), "abc"])
@@ -273,8 +281,9 @@ def test_native_engine_boolean_atr_column_is_refused(bad: object) -> None:
     """The ``atr*`` sizing-distance column: ``float(True)`` is 1.0."""
     engine = _native_engine()
     engine._signals_frame = pd.DataFrame({"atr": [1.0]})
+    row = _signal_row(atr=bad)
     with pytest.raises(ValueError, match=r"[Aa][Tt][Rr]"):
-        engine._atr_sizing_distance(_signal_row(atr=bad))
+        engine._atr_sizing_distance(row)
 
 
 @pytest.mark.parametrize("bad", [NAN, INF, NINF, 0.0, -1.0])
@@ -309,12 +318,13 @@ def test_usable_exit_price_unusable_numeric_still_absent(bad: object) -> None:
 @pytest.mark.parametrize("bad", [True, False, np.bool_(True)])
 def test_exit_order_refuses_boolean_broker_qty(bad: object) -> None:
     """``float(True)`` is 1.0: a boolean broker qty used to size a real close."""
+    instruction = ExitInstruction(fraction=1.0)
     with pytest.raises(ValueError, match="quantity"):
         resolve_exit_order(
             symbol="AAPL",
             ledger_qty=10.0,
             broker_positions=[{"symbol": "AAPL", "qty": bad}],
-            instruction=ExitInstruction(fraction=1.0),
+            instruction=instruction,
         )
 
 
@@ -336,12 +346,15 @@ def test_new_closed_bars_refuses_bad_close(bad: object) -> None:
             "close": pd.Series([bad], dtype=object),
         }
     )
+    bar_length = timedelta(minutes=1)
+    moment = opened + timedelta(minutes=2)
+    entered_at = opened - timedelta(minutes=1)
     with pytest.raises(_TrailingFailure):
         LiveTrailingStopManager._new_closed_bars(
             frame,
-            bar_length=timedelta(minutes=1),
-            moment=opened + timedelta(minutes=2),
-            entered_at=opened - timedelta(minutes=1),
+            bar_length=bar_length,
+            moment=moment,
+            entered_at=entered_at,
             after=None,
         )
 
@@ -354,6 +367,10 @@ def _coro_fn(value):
         return value
 
     return _call
+
+
+def _resolve_balance(adapter: object, override: object) -> float:
+    return asyncio.run(daemon._resolve_account_balance(adapter, override))
 
 
 @pytest.mark.parametrize("bad", [True, np.bool_(True)])
@@ -384,7 +401,7 @@ def test_resolve_account_balance_refuses_unusable_equity(
     and size a real (tiny) order on garbage."""
     adapter = SimpleNamespace(get_balance=_coro_fn((0.0, bad)))
     with pytest.raises(ValueError):
-        asyncio.run(daemon._resolve_account_balance(adapter, None))
+        _resolve_balance(adapter, None)
 
 
 @pytest.mark.parametrize("bad", [True, np.bool_(True)])
@@ -393,7 +410,7 @@ def test_resolve_account_balance_refuses_boolean_override(
 ) -> None:
     adapter = SimpleNamespace(get_balance=_coro_fn((0.0, 0.0)))
     with pytest.raises(ValueError):
-        asyncio.run(daemon._resolve_account_balance(adapter, bad))
+        _resolve_balance(adapter, bad)
 
 
 @pytest.mark.parametrize("bad", [NAN, INF, NINF, "abc"])
@@ -404,7 +421,7 @@ def test_resolve_account_balance_refuses_unusable_override(
     the resolver now refuses them at the boundary with a named field."""
     adapter = SimpleNamespace(get_balance=_coro_fn((0.0, 0.0)))
     with pytest.raises(ValueError):
-        asyncio.run(daemon._resolve_account_balance(adapter, bad))
+        _resolve_balance(adapter, bad)
 
 
 def test_resolve_account_balance_accepts_normal_values() -> None:

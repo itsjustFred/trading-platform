@@ -995,11 +995,12 @@ class InternalStrategyRunner:
                 # (#601) a boolean is not a quantity — ``float(False)`` is
                 # ``0.0``, which would read a malformed row as flat and let a
                 # duplicate entry through. Unreadable counts as held.
-                qty_value = (
-                    float("inf")
-                    if is_bool_value(qty)
-                    else (abs(float(qty)) if qty is not None else 0.0)
-                )
+                if is_bool_value(qty):
+                    qty_value = float("inf")
+                elif qty is not None:
+                    qty_value = abs(float(qty))
+                else:
+                    qty_value = 0.0
             except (TypeError, ValueError):
                 qty_value = float("inf")
             # An unparseable or non-finite qty, or the adapter's explicit

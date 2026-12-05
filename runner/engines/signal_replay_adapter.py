@@ -81,6 +81,24 @@ def _to_optional_float(value: Any) -> float | None:
     return numeric
 
 
+def _to_required_price(value: Any, field: str) -> float:
+    """A required positive-finite payload price (``entry_price``).
+
+    Same refusal discipline as ``_to_optional_float`` — (#601) a boolean,
+    non-finite or unparseable value raises naming the field; there is no
+    "absent" for a required price.
+    """
+    if is_bool_value(value):
+        raise ValueError(f"{field} must be finite and > 0, got {value!r}")
+    try:
+        price = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{field} must be finite and > 0, got {value!r}") from exc
+    if not math.isfinite(price) or price <= 0:
+        raise ValueError(f"{field} must be finite and > 0")
+    return price
+
+
 def _coerce_action(value: Any) -> str:
     action = str(value or "").strip().lower()
     if action in {"buy", "long"}:
@@ -119,19 +137,7 @@ class ReplaySignal:
 
         timestamp = _to_timestamp(payload.get("timestamp"))
         action = _coerce_action(payload.get("action"))
-        raw_entry_price = payload.get("entry_price")
-        if is_bool_value(raw_entry_price):
-            raise ValueError(
-                f"entry_price must be finite and > 0, got {raw_entry_price!r}"
-            )
-        try:
-            entry_price = float(raw_entry_price)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(
-                f"entry_price must be finite and > 0, got {raw_entry_price!r}"
-            ) from exc
-        if not math.isfinite(entry_price) or entry_price <= 0:
-            raise ValueError("entry_price must be finite and > 0")
+        entry_price = _to_required_price(payload.get("entry_price"), "entry_price")
 
         stop_loss = _to_optional_float(payload.get("stop_loss"))
         take_profit = _to_optional_float(payload.get("take_profit"))

@@ -433,6 +433,18 @@ def _adapter_qty_step(adapter: BaseLiveAdapter, symbol: str) -> float | None:
     return step if math.isfinite(step) and step > 0 else None
 
 
+def _broker_number(value: Any, field: str) -> float:
+    """One broker-supplied figure as a float; ``is_bool_value`` refuses first.
+
+    (#601) ``float(True)`` is ``1.0`` — a boolean pip value or equity used to
+    pass the finite checks and compute caps on fabricated figures (a $1
+    pip_value understates notional ~1000x and lifts the leverage ceiling).
+    """
+    if is_bool_value(value):
+        raise ValueError(f"{field} must be a number, got {value!r}")
+    return float(value)
+
+
 async def _verify_broker_facts(
     *,
     adapter: BaseLiveAdapter,
@@ -496,20 +508,10 @@ async def _verify_broker_facts(
         )
 
     try:
-        # (#601) ``float(True)`` is ``1.0`` — a boolean pip value or equity used
-        # to pass the finite checks and compute caps on fabricated figures (a
-        # $1 pip_value understates notional ~1000x and lifts the leverage
-        # ceiling).
-        if is_bool_value(pip_value.value):
-            raise ValueError(
-                f"pip value must be a number, got {pip_value.value!r}"
-            )
-        if is_bool_value(equity):
-            raise ValueError(f"account equity must be a number, got {equity!r}")
         bid, ask = validate_live_quote_prices(quote, symbol=signal.symbol)
         quote_price = ask if signal.action == "buy" else bid
-        pip = float(pip_value.value)
-        equity_value = float(equity)
+        pip = _broker_number(pip_value.value, "pip value")
+        equity_value = _broker_number(equity, "account equity")
     except (ValueError, TypeError, AttributeError) as exc:
         await fail("broker_facts_unusable", str(exc))
     if not math.isfinite(pip) or pip <= 0:
