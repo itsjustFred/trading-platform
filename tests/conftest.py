@@ -1932,8 +1932,22 @@ def _playwright_browser_launchable(browser_name: str) -> tuple[bool, str]:
         return False, str(exc)
 
 
-def patch_viewer_dir_constants(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Patch every viewer dir constant on the module that binds it.
+#: Every dir constant the viewer fixtures know how to redirect. The
+#: per-module patch table below must cover exactly the live subset -
+#: ``tests/test_live_patch_guard.py`` asserts that reconciliation.
+VIEWER_DIR_NAMES = (
+    "DATA_DIR",
+    "BACKTESTS_DIR",
+    "LOG_DIR",
+    "LOGS_DIR",
+    "TASK_LOGS_DIR",
+    "OPTIMIZATIONS_DIR",
+    "PORTFOLIOS_DIR",
+)
+
+
+def viewer_dir_patch_specs() -> tuple[tuple[ModuleType, tuple[str, ...]], ...]:
+    """``(module, names)`` pairs the viewer dir fixtures patch.
 
     Dir constants are bound per-module after the S07 router split: shared
     ones live in ``viewer.http_helpers`` (read via ``_vh.<name>``), the
@@ -1948,6 +1962,18 @@ def patch_viewer_dir_constants(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     import viewer.http_helpers
     import viewer.routers.optimizations
 
+    return (
+        (
+            viewer.http_helpers,
+            ("DATA_DIR", "BACKTESTS_DIR", "LOG_DIR", "TASK_LOGS_DIR", "PORTFOLIOS_DIR"),
+        ),
+        (viewer.routers.optimizations, ("OPTIMIZATIONS_DIR",)),
+        (legacy_module, tuple(name for name in VIEWER_DIR_NAMES if name != "LOG_DIR")),
+    )
+
+
+def patch_viewer_dir_constants(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Patch every viewer dir constant on the module that binds it."""
     dir_values = {
         "DATA_DIR": tmp_path,
         "BACKTESTS_DIR": tmp_path / "backtests",
@@ -1957,14 +1983,7 @@ def patch_viewer_dir_constants(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
         "OPTIMIZATIONS_DIR": tmp_path / "optimizations",
         "PORTFOLIOS_DIR": tmp_path / "portfolios",
     }
-    for module, names in (
-        (
-            viewer.http_helpers,
-            ("DATA_DIR", "BACKTESTS_DIR", "LOG_DIR", "TASK_LOGS_DIR", "PORTFOLIOS_DIR"),
-        ),
-        (viewer.routers.optimizations, ("OPTIMIZATIONS_DIR",)),
-        (legacy_module, tuple(name for name in dir_values if name != "LOG_DIR")),
-    ):
+    for module, names in viewer_dir_patch_specs():
         for name in names:
             monkeypatch.setattr(module, name, dir_values[name])
 

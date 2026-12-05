@@ -614,6 +614,12 @@ def _module_own_reads(
     the ``def``/``class`` line, so a patch there is ambiguous rather than
     provably dead.
 
+    Assumption: the module was imported before the patch window opened, so
+    its module-level loads already ran against the real values. A guarded
+    module first imported *inside* a test would evaluate those loads against
+    the patch and make it live - no guarded module is imported lazily in
+    tests today.
+
     Keyed on (path, mtime, size) like ``_source_fingerprint``: a rewrite that
     preserves mtime but changes size still misses the cache.
     """

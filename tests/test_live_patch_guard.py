@@ -106,6 +106,46 @@ def test_module_level_name_loads_do_not_keep_patch_live(tmp_path: Path) -> None:
     assert patch_target_is_live(module, "DEFAULTED", empty)
 
 
+def test_viewer_dir_fixtures_patch_exactly_the_live_names() -> None:
+    """The viewer dir fixtures must patch every bound dir name the guard
+    calls live, and no dead one.
+
+    ``patch_viewer_dir_constants`` omits ``viewer.core.LOG_DIR`` because the
+    guard proves it dead; if ``viewer/core.py`` ever reads ``LOG_DIR`` at
+    call time (or a new dir binding appears), this fails instead of letting
+    the fixtures silently run against the suite sandbox.
+    """
+    import viewer.core
+    import viewer.http_helpers
+    import viewer.routers.optimizations
+    from tests.conftest import VIEWER_DIR_NAMES, viewer_dir_patch_specs
+
+    patched = {module.__name__: set(names) for module, names in viewer_dir_patch_specs()}
+    for module in (viewer.http_helpers, viewer.routers.optimizations, viewer.core):
+        for name in VIEWER_DIR_NAMES:
+            live = patch_target_is_live(module, name)
+            is_patched = name in patched[module.__name__]
+            assert live == is_patched, (
+                f"{module.__name__}.{name}: guard says "
+                f"{'live' if live else 'dead'} but the fixture patch is "
+                f"{'present' if is_patched else 'absent'}"
+            )
+
+
+def test_daemon_caps_timeout_patch_stays_live_via_entry_gate() -> None:
+    """``daemon.PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS`` is read at call time
+    only through ``live_runner/entry_gate.py``'s ``daemon.<name>`` attribute
+    form - the owner module itself loads it only at import. Pin both halves
+    so the live-sizing timeout override cannot silently become a dead patch.
+    """
+    import live_runner.daemon as daemon
+
+    repo_root = Path(__file__).resolve().parents[1]
+    attribute_reads, _nested, _opaque = _scan_file(repo_root / "live_runner" / "entry_gate.py")
+    assert "live_runner.daemon.PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS" in attribute_reads
+    assert patch_target_is_live(daemon, "PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS")
+
+
 def test_non_live_runner_module_is_not_guarded(tmp_path: Path) -> None:
     module = types.ModuleType("shared._probe")
     module.__file__ = str(tmp_path / "x.py")
