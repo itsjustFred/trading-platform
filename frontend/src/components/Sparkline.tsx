@@ -1,9 +1,6 @@
 import { memo, useMemo, useState } from "react";
 
-function formatSignedPercent(value: number): string {
-  const sign = value >= 0 ? "+" : "";
-  return `${sign}${value.toFixed(2)}%`;
-}
+import { formatSignedPercent } from "../lib/statFormat";
 
 /**
  * Sparkline — tiny SVG equity curve for card previews.

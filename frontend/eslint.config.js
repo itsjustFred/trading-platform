@@ -21,6 +21,25 @@ export default defineConfig([
     },
   },
   {
+    // Destructive actions confirm through components/ConfirmDialog (built on
+    // the shared Modal), never the browser's blocking window.confirm.
+    files: ['src/**/*.{ts,tsx}'],
+    rules: {
+      'no-restricted-globals': [
+        'error',
+        { name: 'confirm', message: 'Use components/ConfirmDialog instead of window.confirm.' },
+        { name: 'alert', message: 'Use the toast context instead of window.alert.' },
+      ],
+      'no-restricted-properties': [
+        'error',
+        { object: 'window', property: 'confirm', message: 'Use components/ConfirmDialog instead of window.confirm.' },
+        { object: 'window', property: 'alert', message: 'Use the toast context instead of window.alert.' },
+        { object: 'globalThis', property: 'confirm', message: 'Use components/ConfirmDialog instead of window.confirm.' },
+        { object: 'globalThis', property: 'alert', message: 'Use the toast context instead of window.alert.' },
+      ],
+    },
+  },
+  {
     // `react-hooks/incompatible-library` only reports APIs that the React
     // Compiler's inferred memoization must not wrap; the compiler bails out of
     // such a component instead of miscompiling it. This project does not run the
