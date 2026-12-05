@@ -458,6 +458,23 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _cleanup_spec_file(spec_path: str | Path) -> None:
+    """Delete the viewer's ``delete=False`` temp spec after it was loaded.
+
+    ``--spec`` is a CLI argument, so only the viewer's own temp naming
+    (``viewer-job-*.job.json``) directly inside the temp dir is eligible —
+    never an arbitrary path (S8707).
+    """
+    spec_file = Path(spec_path)
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    if (
+        spec_file.name.startswith("viewer-job-")
+        and spec_file.name.endswith(".job.json")
+        and spec_file.resolve().parent == temp_root
+    ):
+        spec_file.unlink(missing_ok=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.command == "run":
@@ -471,9 +488,7 @@ def main(argv: list[str] | None = None) -> int:
                 progress_stdout=bool(args.progress_stdout),
             )
         finally:
-            # The viewer hands us a delete=False temp spec; once loaded it is
-            # ours to remove so a killed parent cannot leak /tmp files.
-            Path(args.spec).unlink(missing_ok=True)
+            _cleanup_spec_file(args.spec)
         return 0
     return 2
 

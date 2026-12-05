@@ -727,6 +727,33 @@ def test_run_spec_backtest_rejects_backtests_dir_outside_data_root(store, tmp_pa
         )
 
 
+def test_cleanup_spec_file_only_removes_viewer_temp_specs(tmp_path, monkeypatch):
+    """The child may delete the spec the viewer handed it, but --spec is a
+    CLI argument: only ``viewer-job-*.job.json`` inside the temp dir is
+    eligible (S8707)."""
+    import tempfile
+
+    import runner.job_viewer as job_viewer
+
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+
+    viewer_spec = tmp_path / "viewer-job-abc123.job.json"
+    viewer_spec.write_text("{}", encoding="utf-8")
+    job_viewer._cleanup_spec_file(viewer_spec)
+    assert not viewer_spec.exists()
+
+    arbitrary = tmp_path / "important.job.json"
+    arbitrary.write_text("{}", encoding="utf-8")
+    job_viewer._cleanup_spec_file(arbitrary)
+    assert arbitrary.exists()
+
+    nested = tmp_path / "nested" / "viewer-job-x.job.json"
+    nested.parent.mkdir()
+    nested.write_text("{}", encoding="utf-8")
+    job_viewer._cleanup_spec_file(nested)
+    assert nested.exists()
+
+
 def test_job_viewer_main_cli(store, tmp_path, monkeypatch, capsys):
     import runner.job_viewer as job_viewer
     from runner.job_viewer import viewer_job_spec
