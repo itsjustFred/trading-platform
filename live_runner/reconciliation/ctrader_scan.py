@@ -31,7 +31,11 @@ Each module binds its own reference, so ``monkeypatch.setattr`` on
 single dispatch point: the scan calls ``self._resolve_*`` like it always
 did, ``CTraderLiveAdapter``'s staticmethods delegate to the module functions
 below, and patching ``CTraderLiveAdapter._resolve_*`` steers BOTH the
-adapter's own paths and the scan.
+adapter's own paths and the scan. For these five readers the live patch
+targets are ``CTraderLiveAdapter._resolve_*`` /
+``live_runner.ctrader_adapter.<name>`` - patching
+``ctrader_scan.resolve_*`` directly is a dead target, because the adapter
+wrappers bind their own module-level names.
 """
 
 from __future__ import annotations
@@ -456,6 +460,9 @@ def broker_close_deal_retry_ranges(
     ``deal_subset`` must still be alive when this runs - the reconcile
     pass's ``deals`` list guarantees that; a caller that does not would
     silently widen every fallback to the full ``[floor_ms, now_ms]`` band.
+    The caller also owns clamping the returned windows to
+    ``[floor_ms, now_ms]`` - the reconcile pass does it when it merges
+    them into the persisted cursor.
     """
     ranges: list[list[int]] = []
     for deal in deal_subset:

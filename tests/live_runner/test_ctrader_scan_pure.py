@@ -441,3 +441,22 @@ def test_adapter_entry_points_resolve_identically_to_the_module_functions() -> N
         assert CTraderLiveAdapter._resolve_order_cumulative_volume(
             order
         ) == scan.resolve_order_cumulative_volume(order)
+
+
+def test_scan_retry_ranges_dispatch_through_the_adapter_member() -> None:
+    """Patching ``adapter._resolve_execution_timestamp_ms`` must steer the
+    scan's retry windows - the single dispatch point the extraction kept."""
+    from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+    adapter = CTraderLiveAdapter.__new__(CTraderLiveAdapter)
+    ts = 1_700_000_000_000
+
+    def _fixed_ts(**_kwargs: Any) -> int:
+        return ts
+
+    adapter._resolve_execution_timestamp_ms = _fixed_ts
+    deal = _deal()  # no readable timestamp of its own; the member supplies it
+    ranges = adapter._broker_close_deal_retry_ranges(
+        [deal], {}, floor_ms=FLOOR, now_ms=NOW
+    )
+    assert ranges == [[ts - RETRY_MARGIN_MS, ts + RETRY_MARGIN_MS]]
