@@ -1,0 +1,378 @@
+"""Grid/matrix cell runs through the job-spec entry point (#556).
+
+``runner.job.run_job`` is the single backtest entry point; the grid and
+matrix cell runners used to invoke ``engine.run`` directly. This module is
+the adapter between the two worlds: it expresses ONE symbol×timeframe cell
+as a single-job :class:`runner.job.JobSpec` and runs it through
+:func:`runner.job.run_job`, so a grid cell gets the same manifest pinning,
+``fills: bid_ask`` enforcement, parameter resolution and canonical-stats
+pipeline as every other platform backtest.
+
+A cell is only expressible as a job spec when ALL of these hold; otherwise
+``cell_job_spec`` returns ``None`` and the caller keeps its legacy direct
+engine path (the spec contract must never degrade a run the legacy path
+could execute without an explicit, logged fallback):
+
+- the engine is ``native`` — the spec's ``platform`` engine (#490). Frozen
+  engines (``lean``/``pynecore``) and test doubles stay on the legacy path
+  until the spec grows engine coverage.
+- the strategy resolves through the registry (slug/alias or the
+  ``strategies/<slug>/<slug>.py`` convention) — arbitrary ``.py`` paths are
+  refused by design (#541).
+- the symbol/timeframe dataset exists under a source whose
+  ``manifest.json`` can be hashed for the spec's ``data`` pin.
+- the loaded frame is two-sided — ``fills: bid_ask`` is enforced, so a
+  single-price feed stays on the legacy path rather than failing loudly.
+- the window parses as ISO dates.
+
+Callers that need per-cell error isolation (grid semantics) run
+``run_job`` per expanded job themselves — ``run_jobs`` is fail-fast and
+would abort the whole grid on the first bad cell.
+"""
+
+from __future__ import annotations
+
+import tempfile
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+from runner.engines._shared import frame_has_ask_side
+from runner.engines.contract import resolve_intrabar_timeframe
+from runner.job import (
+    JobResult,
+    JobSpec,
+    JobSpecError,
+    manifest_sha256,
+    run_job,
+)
+from shared import ohlcv_store
+from shared.constants import DATA_DIR
+from shared.strategy_registry import (
+    DEFAULT_STRATEGIES_DIR,
+    StrategyEntry,
+    find_strategy_entry,
+    iter_strategy_entries,
+)
+
+#: Engine names the job spec can express. ``platform`` is the spec spelling
+#: of the registry's ``native`` adapter; ``native`` is accepted so callers
+#: holding the engine-registry name don't have to translate. Eligibility
+#: also requires the engine to resolve its data through ``ohlcv_store``
+#: (the manifest pin and ``_pinned_source_matches_legacy`` assume it) —
+#: an engine reading data elsewhere (e.g. a project directory) is
+#: ineligible until the spec grows engine coverage, and each addition
+#: needs its own routed-vs-legacy differential.
+_JOB_EXPRESSIBLE_ENGINES = frozenset({"native", "platform"})
+
+#: Routing-provenance markers a grid cell artifact/row may carry — ONE
+#: list every consumer reads: ``backtest_grid._init_cell_result`` copies
+#: them onto ``--resume`` rows, ``backtest_matrix.write_matrix_csv``
+#: emits them as columns, and the grid summaries count the spec-failure
+#: pair. Adding a marker here without wiring it everywhere fails the
+#: round-trip guard test, not a ``DictWriter`` at summary time.
+ROUTING_MARKERS = ("pin_fallback", "spec_inexpressible", "subprocess_unpinned")
+
+
+def _spec_strategy_entry(strategy: str) -> StrategyEntry | None:
+    """The registry entry a cell's ``strategy`` value resolves to, or None.
+
+    Accepts a registry slug/alias directly, or a path inside the strategies
+    tree (matched against each entry's resolved file path) so callers that
+    only hold ``strategy_file`` paths — ``backtest_grid``, walk-forward —
+    can still express the run. Anything else is inexpressible: the spec
+    deliberately refuses arbitrary ``.py`` paths (#541).
+    """
+    text = str(strategy or "").strip()
+    if not text:
+        return None
+    entry = find_strategy_entry(text)
+    if entry is not None:
+        return entry
+    candidate = Path(text).expanduser()
+    if not candidate.is_absolute():
+        candidate = (Path.cwd() / candidate)
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return None
+    if not resolved.is_file():
+        return None
+    for entry in iter_strategy_entries(DEFAULT_STRATEGIES_DIR):
+        try:
+            if entry.file_path.resolve() == resolved:
+                return entry
+        except OSError:
+            continue
+    return None
+
+
+def _iso_date(value: Any) -> date | None:
+    try:
+        return date.fromisoformat(str(value or "").strip())
+    except ValueError:
+        return None
+
+
+def _cell_data_pin(
+    root: Path,
+    symbol: str,
+    timeframe: str,
+    range_start: date,
+    range_end: date,
+) -> tuple[str, str] | None:
+    """The ``(source, manifest_sha)`` pin for one cell's dataset, or ``None``.
+
+    Returns ``None`` for every data-shape problem the spec would refuse —
+    missing dataset, unreadable manifest, or a frame ``fills: bid_ask``
+    cannot be enforced on — so the caller keeps its legacy path and lets it
+    produce its own error/success exactly as before.
+    """
+    try:
+        entry = ohlcv_store.find_dataset(root, symbol, timeframe)
+    except Exception:  # noqa: BLE001  # except-kind: best-effort - any store fault means inexpressible
+        return None
+    if entry is None:
+        return None
+    source = str(entry.source or "").strip()
+    if not source:
+        return None
+    try:
+        manifest_sha = manifest_sha256(root, source)
+    except JobSpecError:
+        return None
+    # ``fills: bid_ask`` is enforced by run_job; probe the same frame now so
+    # a single-price feed keeps the legacy path instead of failing the cell.
+    # An empty frame is not a refusal (the engine reports no-data itself).
+    try:
+        two_sided = _frame_has_two_sided_prices(entry, range_start, range_end)
+    except Exception:  # noqa: BLE001  # except-kind: best-effort - any read fault means inexpressible
+        return None
+    if not two_sided:
+        return None
+    return source, manifest_sha
+
+
+def _frame_has_two_sided_prices(
+    entry: ohlcv_store.DatasetEntry,
+    range_start: date,
+    range_end: date,
+) -> bool:
+    """``fills: bid_ask`` probe shared by ``_cell_data_pin`` and
+    ``_pinned_source_matches_legacy``: an EMPTY frame is not a refusal
+    (the engine reports no-data itself); a populated frame must carry
+    ask-side prices. Read errors propagate to each caller's own
+    ``(ValueError, OSError)`` handling."""
+    frame = ohlcv_store.read_frame(
+        entry,
+        start=range_start.isoformat(),
+        end=range_end.isoformat(),
+    )
+    return frame.empty or frame_has_ask_side(frame)
+
+
+def _pinned_source_matches_legacy(
+    root: Path,
+    symbol: str,
+    timeframe: str,
+    modeling_resolution: str,
+    source: str,
+    range_start: date,
+    range_end: date,
+) -> bool:
+    """Whether the pinned ``source`` selects the same datasets the legacy cell loads.
+
+    A job spec pins ONE data source; the legacy cell resolves every
+    timeframe unfiltered. The spec can only express the run when the
+    pinned source selects the SAME dataset the legacy path would load -
+    for the base timeframe AND for the intrabar timeframe
+    ``modeling_resolution`` selects. Without this check a 1m intrabar
+    stored only under another source would be silently dropped on the
+    job path (``native_adapter`` filters by ``data_source``), changing
+    fills while reporting success. The intrabar frame must also be
+    two-sided: ``fills: bid_ask`` is probed and enforced on the base
+    timeframe only, so a single-price intrabar frame would fill the
+    intrabar walk on one price while the artifact claims ``bid_ask``.
+    """
+    intrabar_timeframe = resolve_intrabar_timeframe(timeframe, modeling_resolution)
+    candidates = [timeframe] + ([intrabar_timeframe] if intrabar_timeframe else [])
+    try:
+        for candidate in dict.fromkeys(candidates):
+            legacy_entry = ohlcv_store.find_dataset(root, symbol, candidate)
+            if legacy_entry is None:
+                continue  # no dataset anywhere: both paths see no frame
+            pinned_entry = ohlcv_store.find_dataset(
+                root, symbol, candidate, data_source=source
+            )
+            if (
+                pinned_entry is None
+                or pinned_entry.path.resolve() != legacy_entry.path.resolve()
+            ):
+                return False
+            if candidate == timeframe:
+                continue  # two-sidedness already probed by ``_cell_data_pin``
+            if not _frame_has_two_sided_prices(
+                pinned_entry, range_start, range_end
+            ):
+                return False
+    except Exception:  # noqa: BLE001  # except-kind: best-effort - any store fault means inexpressible
+        return False
+    return True
+
+
+def cell_job_spec(
+    *,
+    engine_name: str,
+    strategy: str,
+    symbol: str,
+    timeframe: str,
+    start: str,
+    end: str,
+    params: dict[str, Any] | None = None,
+    capital: float = 100_000.0,
+    risk_per_trade_pct: float | None = None,
+    max_position_exposure_pct: float | None = None,
+    max_leverage: float | None = None,
+    modeling_resolution: str = "main_timeframe",
+    warmup_start: str = "",
+    data_root: str | Path = "",
+) -> JobSpec | None:
+    """Express one grid cell as a single-job spec, or ``None``.
+
+    ``None`` means "the spec cannot express this run" — the caller must
+    keep its legacy direct engine path. Data-shape problems the spec
+    WOULD refuse (missing dataset, single-price frame, unreadable
+    manifest) also return ``None`` so the legacy path produces its own
+    error/success exactly as before; only genuinely spec-expressible,
+    two-sided, pinned runs take the job path.
+
+    ``modeling_resolution`` defaults to ``"main_timeframe"`` — the
+    ``EngineRunRequest`` default the ``grid_tester``/``backtest_matrix``
+    cell runners have always used — NOT the ``JobSpec`` field default
+    (``"open_close"``). Each caller therefore resolves the same
+    ``modeling_resolution`` its legacy cell path resolves:
+    ``grid_tester``/``backtest_matrix`` through this default (their legacy
+    ``EngineRunRequest`` omits the field), ``backtest_grid`` through its
+    own explicit ``intrabar_resolution or "open_close"`` argument.
+    ``warmup_start`` passes through to the spec verbatim; an invalid value
+    fails validation and returns ``None`` (the cell keeps its legacy path,
+    which has no warmup knob either).
+    """
+    if str(engine_name or "").strip().lower() not in _JOB_EXPRESSIBLE_ENGINES:
+        return None
+    entry = _spec_strategy_entry(strategy)
+    if entry is None:
+        return None
+    # The spec carries only the slug; ``run_job`` resolves it through
+    # ``find_strategy_entry``, which returns the FIRST alias match. Two
+    # same-stem files in different directories share a slug — without
+    # this round-trip a path request for the second file would silently
+    # run the first. Mismatch means inexpressible: keep the legacy path,
+    # which resolves the caller's own value.
+    resolved_entry = find_strategy_entry(entry.slug, DEFAULT_STRATEGIES_DIR)
+    if (
+        resolved_entry is None
+        # ``.resolve()`` canonicalises both sides so a symlinked strategies
+        # dir cannot fake a slug collision (or hide a real one).
+        or resolved_entry.file_path.resolve() != entry.file_path.resolve()
+    ):
+        return None
+    slug = entry.slug
+    range_start = _iso_date(start)
+    range_end = _iso_date(end)
+    if range_start is None or range_end is None:
+        return None
+
+    root = Path(data_root) if str(data_root or "").strip() else DATA_DIR
+    pin = _cell_data_pin(root, symbol, timeframe, range_start, range_end)
+    if pin is None:
+        return None
+    source, manifest_sha = pin
+
+    if not _pinned_source_matches_legacy(
+        root, symbol, timeframe, modeling_resolution, source,
+        range_start, range_end,
+    ):
+        return None
+
+    try:
+        return JobSpec.model_validate(
+            {
+                "version": 1,
+                "strategy": slug,
+                "engine": "platform",
+                "params": dict(params or {}),
+                "symbols": [str(symbol)],
+                "timeframes": [str(timeframe)],
+                "range": {
+                    "from": range_start.isoformat(),
+                    "to": range_end.isoformat(),
+                },
+                # ``root`` records the store the pin was taken against;
+                # ``run_job`` refuses the spec if it is run against a
+                # different root, so pin-root and run-root cannot diverge.
+                "data": {
+                    "source": source,
+                    "manifest_sha": manifest_sha,
+                    "root": str(root),
+                },
+                "fills": "bid_ask",
+                "initial_capital": float(capital),
+                "risk_per_trade_pct": risk_per_trade_pct,
+                "max_position_exposure_pct": max_position_exposure_pct,
+                "max_leverage": max_leverage,
+                "modeling_resolution": modeling_resolution,
+                "warmup_start": warmup_start,
+            }
+        )
+    except (ValueError, TypeError):
+        return None
+
+
+def cell_stats(job_result: JobResult) -> dict[str, Any]:
+    """The stats dict a grid/matrix cell reports for a routed ``JobResult``.
+
+    This is the SINGLE decision point for the cell stats convention:
+    cells report the engine's own stats — identical to what the legacy
+    direct ``engine.run`` path returned — never the canonical merge
+    ``run_job`` adds on top. ``runner.backtest_grid`` does not consume
+    this (it re-persists the full artifact instead). #596 revisits the
+    convention; changing it must happen here, once — the three cell
+    runners are kept in sync by nothing else.
+    """
+    return dict(job_result.engine_stats or {})
+
+
+def run_cell_job(
+    spec: JobSpec,
+    *,
+    data_root: str | Path,
+    strategies_root: str | Path = DEFAULT_STRATEGIES_DIR,
+) -> JobResult:
+    """Run one cell spec through :func:`run_job` into a scratch directory.
+
+    ``data_root`` is REQUIRED and shares ``cell_job_spec``'s name on
+    purpose: a caller that pins the spec against a non-default store must
+    pass the SAME root here — a defaulted root would let a future store
+    knob pin one store while the engine runs another, and the manifest
+    pin would self-verify against the wrong store so nothing would
+    notice. Callers with no store knob pass their runner's store
+    explicitly (``DATA_DIR`` today).
+
+    Callers consume ``JobResult.engine_stats``/``trade_count`` for cell
+    payloads (``engine_stats`` is the engine's own stats dict, identical to
+    what the legacy direct ``engine.run`` path returns) and
+    ``JobResult.stats`` only where canonical metrics are wanted. The
+    ``JobResult`` artifact paths (``result_path``, ``stats_path``,
+    ``trades_path``) point into the temporary directory, which is deleted
+    before this function returns. Callers that need the persisted
+    artifacts should call :func:`run_job` themselves with their own
+    ``out_dir`` — ``runner.backtest_grid`` does exactly that.
+    """
+    with tempfile.TemporaryDirectory(prefix="tp_grid_job_") as scratch:
+        return run_job(
+            spec,
+            scratch,
+            data_dir=data_root,
+            strategies_dir=strategies_root,
+        )

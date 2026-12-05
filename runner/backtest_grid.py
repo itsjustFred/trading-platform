@@ -13,6 +13,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -39,9 +40,11 @@ from runner.grid_identity import (
     identity_from_result_meta,
     identity_matches,
 )
+from runner.job import ManifestMismatchError, run_job
+from runner.job_grid import ROUTING_MARKERS, cell_job_spec
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
-from runner.stats import merge_canonical_stats
+from runner.stats import EXECUTION_CONTEXT_CELL_KEPT_KEYS, merge_canonical_stats
 from shared import ohlcv_store
 from shared.backtest_store import save_result_to_sqlite
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
@@ -331,9 +334,17 @@ def _cell_identity(
 
 
 def _stamp_cell_identity(
-    path: Path, identity: Mapping[str, Any]
+    path: Path,
+    identity: Mapping[str, Any],
+    extra_meta: Mapping[str, Any] | None = None,
 ) -> bool:
     """Write a cell's identity into its persisted artifact.
+
+    ``extra_meta`` carries routing-provenance markers (e.g.
+    ``spec_inexpressible``) the subprocess path cannot set any other way —
+    ``runner.cli`` knows nothing about job-spec routing, so the parent
+    stamps them here and ``--resume`` can rebuild the row's markers from
+    the artifact.
 
     Returns False when the artifact could not be stamped, which the caller must
     treat as a failed cell: an unstamped artifact is one that the next
@@ -348,7 +359,11 @@ def _stamp_cell_identity(
             if isinstance(backtest_result.meta.data, dict)
             else {}
         )
-        backtest_result.meta.data = {**data, GRID_IDENTITY_KEY: dict(identity)}
+        backtest_result.meta.data = {
+            **data,
+            GRID_IDENTITY_KEY: dict(identity),
+            **dict(extra_meta or {}),
+        }
         backtest_result.save(path)
     except (ValidationError, OSError, ValueError) as exc:
         logger.warning("Could not stamp the grid identity on %s: %s", path, exc)
@@ -387,36 +402,84 @@ def _init_cell_result(request: CellRequest) -> dict[str, Any]:
     }
 
     if request.skip_existing and path.exists():
-        try:
-            backtest_result = BacktestResult.load(path)
-            stale_reason = _stale_cell_reason(
-                backtest_result, request, resolved_start, resolved_end, identity
-            )
-            if stale_reason is not None:
-                logger.info(
-                    "Existing cell output is stale (%s); recomputing instead of "
-                    "selling it as fresh.",
-                    stale_reason,
-                    extra={"data": {"run_id": run_id}},
-                )
-            else:
-                attach_daily_equity(backtest_result, start=resolved_start, end=resolved_end)
-                merge_canonical_stats(backtest_result)
-                backtest_result.save(path)
-                result.update(read_backtest_stats(path))
-                result.update(
-                    {
-                        "status": "skipped_existing",
-                        "finished_at": datetime.now(timezone.utc).isoformat(),
-                        "grid_identity": identity["fingerprint"],
-                    }
-                )
-                return result
-        except (ValidationError, OSError, ValueError) as exc:
-            result.update({"status": "failed", "error": f"existing output is invalid: {exc}"})
-            return result
+        reused = _reuse_existing_cell_result(
+            request,
+            result,
+            path,
+            resolved_start=resolved_start,
+            resolved_end=resolved_end,
+            identity=identity,
+        )
+        if reused is not None:
+            return reused
 
     return result
+
+
+def _reuse_existing_cell_result(
+    request: CellRequest,
+    result: dict[str, Any],
+    path: Path,
+    *,
+    resolved_start: str,
+    resolved_end: str,
+    identity: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Finish ``result`` from the existing artifact, or return ``None``.
+
+    ``None`` means the artifact is stale — the caller proceeds with the
+    pending record and recomputes. A reusable artifact yields the
+    ``skipped_existing`` record; an unreadable one yields ``failed``.
+    """
+    try:
+        backtest_result = BacktestResult.load(path)
+        stale_reason = _stale_cell_reason(
+            backtest_result, request, resolved_start, resolved_end, identity
+        )
+        if stale_reason is not None:
+            logger.info(
+                "Existing cell output is stale (%s); recomputing instead of "
+                "selling it as fresh.",
+                stale_reason,
+                extra={"data": {"run_id": result["run_id"]}},
+            )
+            return None
+        # ``attach_daily_equity`` is not idempotent (see the cell
+        # body below): artifacts this code wrote already carry
+        # ``equity_frequency``, and re-attaching would feed the
+        # adopted curve back in as the engine curve. Older
+        # artifacts lacking the stamp still get attached here.
+        existing_meta = (
+            backtest_result.meta.data
+            if isinstance(backtest_result.meta.data, dict)
+            else {}
+        )
+        if "equity_frequency" not in existing_meta:
+            attach_daily_equity(
+                backtest_result, start=resolved_start, end=resolved_end
+            )
+        merge_canonical_stats(backtest_result)
+        backtest_result.save(path)
+        result.update(read_backtest_stats(path))
+        # Routing provenance lives on the artifact (``pin_fallback``
+        # and ``spec_inexpressible`` are stamped by the cell body,
+        # ``subprocess_unpinned`` by the subprocess stamp) — copy it
+        # onto the reused row or a resumed grid would report zero
+        # unpinned cells for artifacts that ran unpinned.
+        for marker in ROUTING_MARKERS:
+            if existing_meta.get(marker):
+                result[marker] = True
+        result.update(
+            {
+                "status": "skipped_existing",
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "grid_identity": identity["fingerprint"],
+            }
+        )
+        return result
+    except (ValidationError, OSError, ValueError) as exc:
+        result.update({"status": "failed", "error": f"existing output is invalid: {exc}"})
+        return result
 
 
 def _validate_max_workers(max_workers: Any) -> int:
@@ -538,48 +601,82 @@ class CellRequest:
     max_position_pct: float | None = None
 
 
-def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
-    """Run the engine for one cell and persist the result.
+def _run_routed_cell_spec(
+    spec: Any, data_dir: str, symbol: str, timeframe: str, routing: dict[str, bool]
+) -> BacktestResult | None:
+    """Run an expressible cell through ``run_job``; None means legacy path.
 
-    Reads the cell knobs through ``request`` (single source of truth); only the
-    short-lived locals used several times in a row are unpacked. Returns the
-    extra cell fields (e.g. ``auto_downloaded_data``); raising propagates to
-    the caller's failure classification.
+    A pin race (``ManifestMismatchError``) records ``routing["pin_fallback"]``
+    and returns None; any other ``JobSpecError`` propagates and fails the cell.
     """
-    strategy = request.strategy
-    require_generated_strategy_approval(strategy)
-    symbol = request.symbol
-    timeframe = request.timeframe
-    data_dir = request.data_dir
-    keep_indicators = request.keep_indicators
-    save_sqlite = request.save_sqlite
-    intrabar_resolution = request.intrabar_resolution
-    strategy_type = detect_strategy_type(Path(strategy).resolve())
-    if strategy_type == StrategyType.SIGNAL_PROCESSOR:
-        raise ValueError(
-            "Detected signal_processor strategy. runner.cli run currently supports market_data strategies only."
+    backtest_result: BacktestResult | None = None
+    # run_job writes its own artifact layout into a scratch dir; the
+    # cell contract below re-persists the SAME BacktestResult at the
+    # grid's ``{run_id}.trades.json`` path with the identity stamp, so
+    # viewers and --resume see an identical artifact either way.
+    with tempfile.TemporaryDirectory(prefix="tp_grid_cell_") as scratch:
+        try:
+            job_result = run_job(spec, scratch, data_dir=data_dir)
+        except ManifestMismatchError as exc:
+            # A sibling cell's auto-download rewrote the manifest
+            # between this cell's pin and run_job's re-verify. The
+            # legacy path never pins, so fall through to it rather
+            # than fail a cell that would have run fine pre-#556.
+            # WARNING, not INFO: the cell record and artifact cannot
+            # distinguish a pinned from an unpinned run afterwards, so
+            # a degraded (persistently mismatching) pin must be loud.
+            logger.warning(
+                "Grid cell %s/%s fell back to the legacy path: %s",
+                symbol, timeframe, exc,
+            )
+            routing["pin_fallback"] = True
+        else:
+            backtest_result = BacktestResult.load(job_result.result_path)
+    if backtest_result is not None:
+        # The job path records ``execution_context.data_dir``/``data_source``
+        # for stats venue-calendar resolution; the legacy cell path never
+        # wrote them, so ``merge_canonical_stats`` below would annualise
+        # Sharpe/Sortino/p_value under the manifest's asset class (and
+        # broker-calendar caches) where the legacy artifact used the
+        # symbol-shape heuristics. Invariant this buys: a routed cell
+        # artifact must not carry the venue inputs the legacy artifact
+        # never wrote — #596 revisits this deliberately. The
+        # ``execution_context`` dict itself stays, but only the
+        # allowlisted non-venue keys survive
+        # (``EXECUTION_CONTEXT_CELL_KEPT_KEYS``) — a future venue
+        # input is dropped by construction rather than relying on
+        # ``VENUE_CONTEXT_KEYS`` staying complete.
+        meta_data = (
+            backtest_result.meta.data
+            if isinstance(backtest_result.meta.data, dict)
+            else {}
         )
+        execution_context = meta_data.get("execution_context")
+        if isinstance(execution_context, dict):
+            meta_data["execution_context"] = {
+                key: value
+                for key, value in execution_context.items()
+                if key in EXECUTION_CONTEXT_CELL_KEPT_KEYS
+            }
+    return backtest_result
 
-    resolved_parameters = resolve_strategy_parameters(strategy, dict(request.params or {}))
-    normalized_timeframe = normalize_timeframe_value(timeframe)
-    start_date = request.start
-    end_date = request.end
-    if not start_date or not end_date:
-        detected_start, detected_end = _detect_date_range(symbol, normalized_timeframe, data_dir)
-        start_date = start_date or detected_start
-        end_date = end_date or detected_end
 
-    downloaded = ensure_backtest_data(
-        symbols=[symbol],
-        timeframe=normalized_timeframe,
-        start=start_date,
-        end=end_date,
-        data_dir=data_dir,
-        modeling_resolution=intrabar_resolution or "open_close",
-        log_callback=logger.info,
-    )
-
+def _run_legacy_cell(
+    request: CellRequest,
+    *,
+    normalized_timeframe: str,
+    start_date: str,
+    end_date: str,
+) -> BacktestResult:
+    """Run one cell on the direct engine path (spec-inexpressible or pin race)."""
+    strategy = request.strategy
+    symbol = request.symbol
+    data_dir = request.data_dir
+    intrabar_resolution = request.intrabar_resolution
     engine_adapter = get_engine(request.engine)
+    resolved_parameters = resolve_strategy_parameters(
+        strategy, dict(request.params or {})
+    )
     # Shared request->config builder (#556): identical mapping to the one
     # run_job and runner.cli run use. ``signal_exit_fill`` stays unset so the
     # builder declares the engine's default — the legacy close fill on the
@@ -607,10 +704,58 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
     if errors:
         raise ValueError("; ".join(errors))
 
-    logger.info("Running grid cell: engine=%s strategy=%s symbol=%s timeframe=%s", request.engine, strategy, symbol, timeframe)
-    backtest_result = engine_adapter.run(config, strategy)
-    backtest_result.meta.id = build_run_id(strategy, symbol, timeframe)
-    if not keep_indicators:
+    return engine_adapter.run(config, strategy)
+
+
+def _stamp_cell_provenance(
+    backtest_result: BacktestResult,
+    engine: str,
+    *,
+    pin_fallback: bool,
+    spec_inexpressible: bool,
+) -> None:
+    """Stamp the routing markers and the #130 slippage note on the artifact."""
+    if pin_fallback:
+        # The cell record flag lives in the grid row; stamp the artifact
+        # too so a persisted trades.json shows on its own that the run
+        # was unpinned — no cross-referencing grid_summary.json needed.
+        backtest_result.meta.data["pin_fallback"] = True
+    if spec_inexpressible:
+        # Same provenance stamp as ``pin_fallback``: the artifact alone
+        # must show the cell ran without a manifest pin, and ``--resume``
+        # rebuilds the row marker from it.
+        backtest_result.meta.data["spec_inexpressible"] = True
+    # #130: engines outside the slippage scope record an explicit "not
+    # modeled" note on every cell artifact — the same record `runner.cli
+    # run` writes — never silence. Slippage-capable engines (native)
+    # already recorded their per-symbol models and setdefault keeps them.
+    if engine not in SLIPPAGE_CAPABLE_ENGINES:
+        backtest_result.meta.data.setdefault(
+            "slippage",
+            {
+                "models": {},
+                "note": (
+                    f"engine '{engine}' does not apply a slippage "
+                    "model (#130 scope: native + signal replay)"
+                ),
+            },
+        )
+
+
+def _finalize_cell_artifact(
+    backtest_result: BacktestResult,
+    request: CellRequest,
+    routing: dict[str, bool],
+    *,
+    start_date: str,
+    end_date: str,
+) -> dict[str, Any]:
+    """Stamp identity/provenance, attach equity and stats, persist the artifact.
+
+    Returns the cell identity the grid row reports.
+    """
+    backtest_result.meta.id = build_run_id(request.strategy, request.symbol, request.timeframe)
+    if not request.keep_indicators:
         backtest_result.indicators = []
     # Stamp the identity AFTER the run (and after any auto-download above) so
     # it describes the data this artifact was actually computed from.
@@ -621,36 +766,158 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
         else {}
     )
     backtest_result.meta.data = {**meta_data, GRID_IDENTITY_KEY: identity}
-    # #130: engines outside the slippage scope record an explicit "not
-    # modeled" note on every cell artifact — the same record `runner.cli
-    # run` writes — never silence. Slippage-capable engines (native)
-    # already recorded their per-symbol models and setdefault keeps them.
-    if request.engine not in SLIPPAGE_CAPABLE_ENGINES:
-        backtest_result.meta.data.setdefault(
-            "slippage",
-            {
-                "models": {},
-                "note": (
-                    f"engine '{request.engine}' does not apply a slippage "
-                    "model (#130 scope: native + signal replay)"
-                ),
-            },
-        )
-    # Use the resolved dates for daily equity attachment
-    attach_daily_equity(backtest_result, start=start_date, end=end_date)
+    _stamp_cell_provenance(
+        backtest_result,
+        request.engine,
+        pin_fallback=bool(routing.get("pin_fallback")),
+        spec_inexpressible=bool(routing.get("spec_inexpressible")),
+    )
+    # ``attach_daily_equity`` is NOT idempotent: a second pass feeds the
+    # curve the first pass adopted (calendar fill or reconciled engine
+    # daily) back in as the engine curve, which diverges whenever that
+    # curve fails the density gate. A routed cell already had it applied
+    # inside ``run_job`` before ``result.json`` was written. Every attach
+    # path stamps ``meta.data["equity_frequency"]`` and no engine sets it,
+    # so deriving the skip from the artifact — not a routing flag — stays
+    # correct even if ``run_job``'s post-processing order ever changes.
+    # ``merge_canonical_stats`` IS idempotent (canonical keys always win
+    # over a fresh recompute) and must run on both paths: for a routed
+    # cell it recomputes stats after the ``execution_context`` strip
+    # above removed the venue inputs the legacy artifact never carried.
+    cell_meta = (
+        backtest_result.meta.data
+        if isinstance(backtest_result.meta.data, dict)
+        else {}
+    )
+    if "equity_frequency" not in cell_meta:
+        attach_daily_equity(backtest_result, start=start_date, end=end_date)
     merge_canonical_stats(backtest_result)
     # Save to the exact path the cell record reports (result["output"]), so the
     # persisted artifact and the grid row can never diverge.
     backtest_result.save(output_path_for(request.output_dir, backtest_result.meta.id))
-    if save_sqlite:
+    if request.save_sqlite:
         try:
             save_result_to_sqlite(backtest_result)
         except Exception as exc:  # except-kind: best-effort - SQLite persist is best-effort
             logger.warning("Could not persist grid cell to SQLite: %s", exc, exc_info=True)
+    return identity
+
+
+def _resolve_cell_dates(request: CellRequest, normalized_timeframe: str) -> tuple[str, str]:
+    """The cell's start/end, filling a missing bound from the stored data."""
+    start_date = request.start
+    end_date = request.end
+    if not start_date or not end_date:
+        detected_start, detected_end = _detect_date_range(
+            request.symbol, normalized_timeframe, request.data_dir
+        )
+        start_date = start_date or detected_start
+        end_date = end_date or detected_end
+    return start_date, end_date
+
+
+def _run_backtest_in_process_body(
+    request: CellRequest, routing: dict[str, bool] | None = None
+) -> dict[str, Any]:
+    """Run the engine for one cell and persist the result.
+
+    Reads the cell knobs through ``request`` (single source of truth); only the
+    short-lived locals used several times in a row are unpacked. Returns the
+    extra cell fields (e.g. ``auto_downloaded_data``); raising propagates to
+    the caller's failure classification. ``routing`` receives the
+    ``pin_fallback``/``spec_inexpressible`` markers as soon as they are known,
+    so a cell that degraded and then failed still counts as unpinned.
+    """
+    routing = {} if routing is None else routing
+    strategy = request.strategy
+    require_generated_strategy_approval(strategy)
+    symbol = request.symbol
+    timeframe = request.timeframe
+    data_dir = request.data_dir
+    intrabar_resolution = request.intrabar_resolution
+    strategy_type = detect_strategy_type(Path(strategy).resolve())
+    if strategy_type == StrategyType.SIGNAL_PROCESSOR:
+        raise ValueError(
+            "Detected signal_processor strategy. runner.cli run currently supports market_data strategies only."
+        )
+
+    normalized_timeframe = normalize_timeframe_value(timeframe)
+    start_date, end_date = _resolve_cell_dates(request, normalized_timeframe)
+
+    downloaded = ensure_backtest_data(
+        symbols=[symbol],
+        timeframe=normalized_timeframe,
+        start=start_date,
+        end=end_date,
+        data_dir=data_dir,
+        modeling_resolution=intrabar_resolution or "open_close",
+        log_callback=logger.info,
+    )
+
+    # Expressible cells run through the job-spec entry point (#556): the
+    # spec pins the data manifest, enforces ``fills: bid_ask`` and gets the
+    # same parameter/cost resolution as every other platform backtest.
+    # ``cell_job_spec`` returns None for runs the spec cannot express
+    # (non-native engine, unresolvable strategy, missing/single-price
+    # data) — those keep the legacy direct engine path below. The spec
+    # takes the RAW cell params: ``run_job`` resolves strategy defaults
+    # itself (``_engine_parameters``), exactly like ``resolve_strategy_
+    # parameters`` does for the legacy config.
+    logger.info("Running grid cell: engine=%s strategy=%s symbol=%s timeframe=%s", request.engine, strategy, symbol, timeframe)
+    spec = cell_job_spec(
+        engine_name=request.engine,
+        strategy=strategy,
+        symbol=symbol,
+        timeframe=normalized_timeframe,
+        start=start_date,
+        end=end_date,
+        params=dict(request.params or {}),
+        capital=request.capital,
+        risk_per_trade_pct=request.risk_pct,
+        max_position_exposure_pct=request.max_position_exposure_pct,
+        max_leverage=request.max_leverage,
+        modeling_resolution=intrabar_resolution or "open_close",
+        data_root=data_dir,
+    )
+    spec_inexpressible = spec is None
+    if spec_inexpressible:
+        routing["spec_inexpressible"] = True
+    backtest_result = (
+        None
+        if spec is None
+        else _run_routed_cell_spec(spec, data_dir, symbol, timeframe, routing)
+    )
+    pin_fallback = bool(routing.get("pin_fallback"))
+    if backtest_result is None:
+        backtest_result = _run_legacy_cell(
+            request,
+            normalized_timeframe=normalized_timeframe,
+            start_date=start_date,
+            end_date=end_date,
+        )
+    identity = _finalize_cell_artifact(
+        backtest_result,
+        request,
+        routing,
+        start_date=start_date,
+        end_date=end_date,
+    )
 
     return {
         "grid_identity": identity["fingerprint"],
         **({"auto_downloaded_data": downloaded} if downloaded else {}),
+        # Marks the DEGRADED case only: a spec was built and its pin
+        # failed mid-run, so this cell ran unpinned. Cells that were
+        # never expressible carry no marker — they are legacy by design,
+        # not degraded.
+        **({"pin_fallback": True} if pin_fallback else {}),
+        # Routing provenance: the spec could not express this cell at
+        # all, so it ran unpinned by definition. Mutually exclusive with
+        # ``pin_fallback`` (a spec WAS built and its pin failed) and with
+        # ``subprocess_unpinned`` (the subprocess path never attempts a
+        # spec — a distinct marker so --subprocess grids do not inflate
+        # this count).
+        **({"spec_inexpressible": True} if spec_inexpressible else {}),
     }
 
 
@@ -666,14 +933,17 @@ def run_one_backtest_in_process(request: CellRequest, cell: dict[str, Any] | Non
     if result["status"] != "pending":
         return result
 
+    # Routing markers survive a failed row, like grid_tester/backtest_matrix.
+    routing: dict[str, bool] = {}
     try:
-        result.update(_run_backtest_in_process_body(request))
+        result.update(_run_backtest_in_process_body(request, routing))
         result.update(read_backtest_stats(Path(result["output"])))
         result.update({"status": "ok", "returncode": 0})
     except ValidationError as exc:
-        result.update({"status": "failed", "returncode": 2, "error": str(exc)})
+        result.update({"status": "failed", "returncode": 2, "error": str(exc), **routing})
     except Exception as exc:  # except-kind: loop-survival - failure recorded as a failed row
-        result.update({"status": "failed", "returncode": 1, "error": f"{exc}\n{traceback.format_exc()[-4000:]}"})
+        error = f"{exc}\n{traceback.format_exc()[-4000:]}"
+        result.update({"status": "failed", "returncode": 1, "error": error, **routing})
 
     result["finished_at"] = datetime.now(timezone.utc).isoformat()
     return result
@@ -776,8 +1046,16 @@ def run_one_backtest(
             # `runner.cli` knows nothing about grid identity, so the parent
             # stamps it here. An unstamped artifact is a cell the next
             # --resume must refuse, so it is a failed cell, not a slow one.
+            # The subprocess path never attempts ``cell_job_spec`` — every
+            # subprocess cell ran without a manifest pin BY REQUESTED MODE,
+            # so it carries ``subprocess_unpinned`` (not
+            # ``spec_inexpressible``, which stays meaningful as "the spec
+            # could not express this cell"); the grid summary counts it
+            # and a later --resume rebuilds the marker from the artifact.
             identity = _cell_identity(request, resolved_start, resolved_end)
-            if not _stamp_cell_identity(path, identity):
+            if not _stamp_cell_identity(
+                path, identity, extra_meta={"subprocess_unpinned": True}
+            ):
                 result["status"] = "failed"
                 result["error"] = (
                     f"grid identity could not be stamped on {path}; the cell is "
@@ -786,6 +1064,7 @@ def run_one_backtest(
                 return result
             result.update(read_backtest_stats(path))
             result["grid_identity"] = identity["fingerprint"]
+            result["subprocess_unpinned"] = True
             result["status"] = "ok"
         else:
             result["status"] = "failed"
@@ -825,6 +1104,9 @@ def write_matrix_csv(output_dir: Path, rows: list[dict[str, Any]]) -> Path:
         "win_rate",
         "daily_return_count",
         "grid_identity",
+        # Routing-provenance markers — the shared list, same as
+        # ``backtest_matrix.write_matrix_csv``.
+        *ROUTING_MARKERS,
         "output",
         "error",
     ]
@@ -979,6 +1261,41 @@ def run_backtest_grid(
     summary["ok"] = sum(1 for row in rows if row.get("status") == "ok")
     summary["failed"] = sum(1 for row in rows if row.get("status") == "failed")
     summary["skipped_existing"] = sum(1 for row in rows if row.get("status") == "skipped_existing")
+    # Cells whose manifest/content pin failed mid-run and degraded to the
+    # unpinned legacy path — a nonzero count means the grid ran partly
+    # without the #556 pin guarantee.
+    summary["pin_fallback_cells"] = sum(
+        1 for row in rows if row.get("pin_fallback")
+    )
+    # Cells the spec could not express at all — unpinned legacy path by
+    # definition (in-process cells only; failed cells report
+    # status=failed already). A nonzero count means the grid published
+    # "ok" rows without the #556 pin guarantee.
+    summary["spec_inexpressible_cells"] = sum(
+        1 for row in rows if row.get("spec_inexpressible")
+    )
+    # ``--subprocess`` cells never attempt the spec — unpinned by the
+    # requested mode, counted separately so they cannot mask (or be
+    # masked by) genuinely inexpressible in-process cells.
+    summary["subprocess_unpinned_cells"] = sum(
+        1 for row in rows if row.get("subprocess_unpinned")
+    )
+    if summary["spec_inexpressible_cells"]:
+        # An unpinned grid must be loud, not just countable.
+        logger.warning(
+            "backtest_grid: %d/%d in-process cells are "
+            "spec-inexpressible and ran unpinned (legacy path — no "
+            "manifest pin, no bid_ask enforcement)",
+            summary["spec_inexpressible_cells"],
+            summary["requested"],
+        )
+    if summary["subprocess_unpinned_cells"]:
+        logger.info(
+            "backtest_grid: %d/%d cells ran via --subprocess without a "
+            "manifest pin (requested mode — no pin, no bid_ask enforcement)",
+            summary["subprocess_unpinned_cells"],
+            summary["requested"],
+        )
     summary["matrix_csv"] = str(write_matrix_csv(output_dir, rows))
 
     summary_path = output_dir / "grid_summary.json"
