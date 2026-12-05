@@ -1,11 +1,13 @@
 """Guard against ``monkeypatch.setattr`` patches that can never take effect.
 
-Improvement-run proposal G28, part 1. ``live_runner.daemon`` is patched ~150
-times across the suite; once the module is split (#283) a patch can keep
-"passing" while silently hitting a name the code under test no longer reads.
-``raising=True`` already fails a patch whose attribute does not exist - this
-guard covers the other half: the attribute exists but *nothing reads it*, so
-the patch is dead on arrival.
+Improvement-run proposal G28. ``live_runner.daemon`` is patched ~150 times
+across the suite (part 1); ``viewer.*`` is covered too since the S07 router
+split gave every moved name a single owner module - a patch on the wrong
+namespace is dead on arrival there as well. Once a module is split a patch
+can keep "passing" while silently hitting a name the code under test no
+longer reads. ``raising=True`` already fails a patch whose attribute does not
+exist - this guard covers the other half: the attribute exists but *nothing
+reads it*, so the patch is dead on arrival.
 
 Mechanism (the cheapest reliable one): a patch is live when the name is
 provably observable through the module, checked statically -
@@ -18,7 +20,7 @@ provably observable through the module, checked statically -
   (``from live_runner.daemon import _foo`` resolves the attribute at call
   time), or reads it through ``getattr``/``hasattr``/``__dict__[...]``.
   Not resolved: ``vars(module)["name"]`` and ``module.__dict__.get("name")``
-  subscripts/calls - none exist against ``live_runner.*`` today; if one is
+  subscripts/calls - none exist against the guarded packages today; if one is
   added the patch may be misjudged, so extend the scanner first.
 
 Test files are deliberately *not* readers: after the #283 split a test that
@@ -37,7 +39,7 @@ reader rule.
 
 The check is deliberately conservative: anything it cannot resolve statically
 (a ``getattr`` with a computed attribute name, an ``import_module`` with a
-computed module name - only constant ``live_runner.*`` strings mark the target
+computed module name - only constant ``live_runner.*``/``viewer.*`` strings mark the target
 opaque - an unparseable module) counts as live, so the guard only
 fails a patch it can prove is unread. It cannot prove the opposite - a name
 loaded in a code path the test never executes, or bound only as a local
@@ -74,7 +76,8 @@ from typing import Any
 import pytest
 from _pytest.compat import NOTSET as _OMITTED
 
-_LIVE_RUNNER_PREFIX = "live_runner."
+_GUARDED_PREFIXES = ("live_runner.", "viewer.")
+_GUARDED_TOP_LEVEL = {"live_runner", "viewer"}
 _OPAQUE_ALL: Any = object()  # sentinel: an unparseable reader could read anything
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 # Directories never descended into while probing for Python sources (mirrors
@@ -240,11 +243,11 @@ def _nested_from_imports(tree: ast.AST, package: str) -> tuple[set[str], set[str
             module = _abs_module(node.module, node.level, package)
             for alias in node.names:
                 if alias.name == "*":
-                    if module.startswith(_LIVE_RUNNER_PREFIX):
+                    if _has_guarded_prefix(module):
                         opaque.add(module)
                     continue
                 absolute = f"{module}.{alias.name}" if module else alias.name
-                if absolute.startswith(_LIVE_RUNNER_PREFIX):
+                if _has_guarded_prefix(absolute):
                     reads.add(absolute)
         for child in ast.iter_child_nodes(node):
             visit(child, in_function)
@@ -261,8 +264,194 @@ def _call_target_name(func: ast.expr) -> str:
     return ""
 
 
-def _is_live_runner_module(module_name: str) -> bool:
-    return module_name == "live_runner" or module_name.startswith(_LIVE_RUNNER_PREFIX)
+def _module_dotted_name(path: Path) -> str:
+    """The dotted module name a source file defines (``viewer.http_helpers``)."""
+    parts = list(path.relative_to(_REPO_ROOT).with_suffix("").parts)
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def _is_module_path(dotted: str) -> bool:
+    """True when ``dotted`` resolves to a real module file in the repo."""
+    rel = Path(*dotted.split("."))
+    return (_REPO_ROOT / rel.with_suffix(".py")).is_file() or (
+        _REPO_ROOT / rel / "__init__.py"
+    ).is_file()
+
+
+# ``{owner_module}.{local_name} -> target module`` for every guarded-module
+# attribute that is itself a module object. The router split binds sibling
+# modules as attributes (``http_helpers.legacy_viewer`` is ``viewer.core``,
+# ``http_helpers._task_recovery`` is ``viewer.tasks.recovery``), so a read
+# ``_vh.legacy_viewer._load_ohlcv_df`` resolves statically to
+# ``viewer.http_helpers.legacy_viewer._load_ohlcv_df`` - this map rewrites
+# the alias prefix back to the real owner before the read is recorded.
+_MODULE_ATTR_ALIASES: dict[str, str] = {}
+
+
+def _collect_module_attr_aliases() -> dict[str, str]:
+    """Module-object bindings inside guarded modules' own namespaces.
+
+    Only files that ARE guarded modules contribute: ``viewer.http_helpers``'s
+    ``legacy_viewer`` attribute is what other modules read through, and the
+    binding lives in ``viewer/http_helpers.py``. Function-scoped imports are
+    included for the same over-approximation reason as ``_collect_imports``.
+    """
+    aliases: dict[str, str] = {}
+    for path in _iter_source_files():
+        try:
+            module_name = _module_dotted_name(path)
+        except ValueError:
+            continue
+        if not _is_guarded_module(module_name):
+            continue
+        package = _package_of(path)
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except (OSError, SyntaxError, ValueError):
+            continue  # _scan_file reports the file as opaque anyway
+        file_aliases = _collect_imports(tree, package)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.asname:
+                        key = f"{module_name}.{alias.asname}"
+                        if key != alias.name:
+                            aliases[key] = alias.name
+            elif isinstance(node, ast.ImportFrom):
+                module = _abs_module(node.module, node.level, package)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    absolute = f"{module}.{alias.name}" if module else alias.name
+                    if _is_module_path(absolute):
+                        local = alias.asname or alias.name
+                        key = f"{module_name}.{local}"
+                        if key != absolute:
+                            aliases[key] = absolute
+            elif (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                # ``local = some.module`` binds a module object the same way
+                # an import alias does.
+                dotted = _resolve_dotted(node.value, file_aliases)
+                if dotted and _is_module_path(dotted):
+                    key = f"{module_name}.{node.targets[0].id}"
+                    if key != dotted:
+                        aliases[key] = dotted
+    return aliases
+
+
+def _rewrite_module_aliases(dotted: str) -> str:
+    """Resolve ``owner.alias.attr`` chains through ``_MODULE_ATTR_ALIASES``.
+
+    ``viewer.http_helpers.legacy_viewer._load_ohlcv_df`` becomes
+    ``viewer.core._load_ohlcv_df``. Iterates to a fixpoint so chained aliases
+    resolve; the cap only guards against a pathological alias cycle. Alias
+    keys are all guarded-module attributes, so non-guarded dotted paths can
+    never match - skip them before scanning the map.
+    """
+    if not _has_guarded_prefix(dotted):
+        return dotted
+    for _ in range(len(_MODULE_ATTR_ALIASES) + 1):
+        for key, target in _MODULE_ATTR_ALIASES.items():
+            if dotted == key:
+                rewritten = target
+            elif dotted.startswith(key + "."):
+                rewritten = target + dotted[len(key) :]
+            else:
+                continue
+            if rewritten == dotted:
+                return dotted
+            dotted = rewritten
+            break
+        else:
+            return dotted
+    return dotted
+
+
+def _is_guarded_module(module_name: str) -> bool:
+    return module_name in _GUARDED_TOP_LEVEL or module_name.startswith(_GUARDED_PREFIXES)
+
+
+def _has_guarded_prefix(dotted: str) -> bool:
+    """``dotted`` names a ``live_runner.*`` or ``viewer.*`` attribute."""
+    return dotted.startswith(_GUARDED_PREFIXES)
+
+
+def _function_return_values(func: ast.AST) -> list[ast.expr]:
+    """``return`` expressions belonging to ``func`` itself (not nested defs)."""
+    values: list[ast.expr] = []
+
+    def visit(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (_FUNCTION_NODES, ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(child, ast.Return) and child.value is not None:
+                values.append(child.value)
+            else:
+                visit(child)
+
+    visit(func)
+    return values
+
+
+def _snapshot_read_ids(tree: ast.AST) -> set[int]:
+    """Node ids inside module-level assignment values.
+
+    ``X = module.attr`` at module scope binds the value once at import time -
+    the same snapshot semantics as a top-level ``from module import attr``,
+    which ``_nested_from_imports`` already excludes. Reads inside the RHS
+    must not keep a patch on ``module.attr`` "live": the rebound local is
+    what call sites actually use. ``Lambda`` bodies are pruned because they
+    evaluate at call time, not at the assignment.
+    """
+    ids: set[int] = set()
+
+    def mark(node: ast.AST) -> None:
+        if isinstance(node, ast.Lambda):
+            return
+        ids.add(id(node))
+        for child in ast.iter_child_nodes(node):
+            mark(child)
+
+    def visit(node: ast.AST, in_function: bool) -> None:
+        if isinstance(node, _FUNCTION_NODES):
+            in_function = True
+        elif (
+            isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign))
+            and not in_function
+            and getattr(node, "value", None) is not None
+        ):
+            mark(node.value)
+        for child in ast.iter_child_nodes(node):
+            visit(child, in_function)
+
+    visit(tree, False)
+    return ids
+
+
+def _module_getters(tree: ast.AST, aliases: dict[str, str]) -> dict[str, set[str]]:
+    """``name -> {module paths}`` for functions returning a guarded module.
+
+    The split's lazy getters (``_helpers()``, ``_live_router()``,
+    ``_backtests()``) return ``viewer.*`` modules on every call so patches keep
+    propagating; ``_helpers()._foo`` is therefore a real read of
+    ``viewer.http_helpers._foo`` that a plain attribute scan cannot see.
+    """
+    getters: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, _FUNCTION_NODES):
+            for value in _function_return_values(node):
+                dotted = _resolve_dotted(value, aliases)
+                if dotted:
+                    dotted = _rewrite_module_aliases(dotted)
+                    if _has_guarded_prefix(dotted) and _is_module_path(dotted):
+                        getters.setdefault(node.name, set()).add(dotted)
+    return getters
 
 
 def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
@@ -273,30 +462,49 @@ def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     except (OSError, SyntaxError, ValueError) as exc:
-        # An unreadable reader could read any live_runner name: treat the
+        # An unreadable reader could read any guarded name: treat the
         # whole guard as unable to prove anything rather than report false
         # dead patches off an empty read set, and say which file did it.
         warnings.warn(
             f"live_patch_guard: cannot parse {path} ({exc}); "
-            "treating every live_runner patch as live",
+            "treating every guarded patch as live",
             stacklevel=2,
         )
         return attribute_reads, nested_from_reads, {_OPAQUE_ALL}
 
     package = _package_of(path)
     aliases = _collect_imports(tree, package)
+    getters = _module_getters(tree, aliases)
+    snapshot_ids = _snapshot_read_ids(tree)
     nested_from_reads, star_opaque = _nested_from_imports(tree, package)
     opaque |= star_opaque
 
     for node in ast.walk(tree):
+        if id(node) in snapshot_ids:
+            continue
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            if (
+                isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id in getters
+            ):
+                # ``_helpers()._foo`` reads ``_foo`` on every module the
+                # getter can return.
+                for module in getters[node.value.func.id]:
+                    attribute_reads.add(
+                        _rewrite_module_aliases(f"{module}.{node.attr}")
+                    )
             dotted = _resolve_dotted(node, aliases)
-            if dotted and dotted.startswith(_LIVE_RUNNER_PREFIX):
-                attribute_reads.add(dotted)
+            if dotted:
+                dotted = _rewrite_module_aliases(dotted)
+                if _has_guarded_prefix(dotted):
+                    attribute_reads.add(dotted)
         elif isinstance(node, ast.Subscript):
             # ``module.__dict__["name"]``-style reads.
             value = _resolve_dotted(node.value, aliases)
-            if value and value.startswith(_LIVE_RUNNER_PREFIX):
+            if value:
+                value = _rewrite_module_aliases(value)
+            if value and _has_guarded_prefix(value):
                 base = value[: -len(".__dict__")] if value.endswith(".__dict__") else value
                 if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
                     attribute_reads.add(f"{base}.{node.slice.value}")
@@ -307,7 +515,9 @@ def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
             name = _call_target_name(node.func)
             if name in {"getattr", "hasattr"} and len(node.args) >= 2:
                 target = _resolve_dotted(node.args[0], aliases)
-                if target and target.startswith(_LIVE_RUNNER_PREFIX):
+                if target:
+                    target = _rewrite_module_aliases(target)
+                if target and _has_guarded_prefix(target):
                     attr = node.args[1]
                     if isinstance(attr, ast.Constant) and isinstance(attr.value, str):
                         attribute_reads.add(f"{target}.{attr.value}")
@@ -318,7 +528,7 @@ def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
                 if (
                     isinstance(first, ast.Constant)
                     and isinstance(first.value, str)
-                    and first.value.startswith(_LIVE_RUNNER_PREFIX)
+                    and _has_guarded_prefix(first.value)
                 ):
                     # The returned module's later attribute reads are
                     # unresolvable statically: treat it as opaque.
@@ -332,7 +542,7 @@ _RESCAN_ENV = "TP_LIVE_PATCH_GUARD_RESCAN"
 
 
 def _repo_reads() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
-    """Every attribute read of a ``live_runner.*`` name in non-test repo code.
+    """Every attribute read of a guarded name in non-test repo code.
 
     Computed once per process: re-scanning ~700 files per test would cost
     minutes per run, and mid-session source edits are not a realistic CI
@@ -340,9 +550,10 @@ def _repo_reads() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     use). Files that fail to parse are recorded in ``_UNPARSEABLE`` (they
     make every patch count as live via the ``_OPAQUE_ALL`` sentinel).
     """
-    global _REPO_READS, _UNPARSEABLE
+    global _REPO_READS, _UNPARSEABLE, _MODULE_ATTR_ALIASES
     if _REPO_READS is not None and not os.environ.get(_RESCAN_ENV):
         return _REPO_READS
+    _MODULE_ATTR_ALIASES = _collect_module_attr_aliases()
     attribute_reads: set[str] = set()
     nested_from_reads: set[str] = set()
     opaque: set[str] = set()
@@ -453,7 +664,7 @@ def patch_target_is_live(
 ) -> bool:
     """True unless the patch on ``module.name`` is provably never read."""
     module_name = getattr(module, "__name__", "") or ""
-    if not _is_live_runner_module(module_name):
+    if not _is_guarded_module(module_name):
         return True
     attribute_reads, nested_from_reads, opaque = reads or _repo_reads()
     if _OPAQUE_ALL in opaque:
@@ -520,18 +731,18 @@ def _recorded_delattr(target: Any, name: Any) -> tuple[str, str] | None:
 
 def _recorded_dict_mutation(dic: Any, name: Any) -> tuple[str, str] | None:
     """The (module path, key) a ``setitem``/``delitem`` on a module ``__dict__``
-    mutates, if the mapping is a loaded ``live_runner.*`` module's namespace."""
+    mutates, if the mapping is a loaded guarded module's namespace."""
     if not isinstance(dic, dict) or not isinstance(name, str):
         return None
     for module in list(sys.modules.values()):
         module_name = getattr(module, "__name__", "") or ""
-        if _is_live_runner_module(module_name) and module.__dict__ is dic:
+        if _is_guarded_module(module_name) and module.__dict__ is dic:
             return module_name, name
     return None
 
 
 class LiveRunnerPatchGuard:
-    """Records ``MonkeyPatch.setattr``/``delattr`` calls on ``live_runner.*`` modules.
+    """Records ``MonkeyPatch`` mutators on guarded (``live_runner.*``/``viewer.*``) modules.
 
     Installed once per session (see :func:`session_guard`): autouse fixtures
     run in *name* order, so a function-scoped fixture cannot guarantee it
@@ -598,7 +809,7 @@ class LiveRunnerPatchGuard:
             name = args[1] if len(args) > 1 else kwargs.get("name")
             value = args[2] if len(args) > 2 else kwargs.get("value", _OMITTED)
             recorded = _recorded_patch(target, name, value)
-            if recorded is not None and _is_live_runner_module(recorded[0]):
+            if recorded is not None and _is_guarded_module(recorded[0]):
                 guard_self.records.append(recorded)
             return original_setattr(mp_self, *args, **kwargs)
 
@@ -606,7 +817,7 @@ class LiveRunnerPatchGuard:
             target = args[0] if args else kwargs.get("target")
             name = args[1] if len(args) > 1 else kwargs.get("name", _OMITTED)
             recorded = _recorded_delattr(target, name)
-            if recorded is not None and _is_live_runner_module(recorded[0]):
+            if recorded is not None and _is_guarded_module(recorded[0]):
                 guard_self.records.append(recorded)
             return original_delattr(mp_self, *args, **kwargs)
 
@@ -684,13 +895,13 @@ class LiveRunnerPatchGuard:
         problems: list[str] = []
         if dead:
             problems.append(
-                "monkeypatch patched live_runner names that nothing reads "
+                "monkeypatch patched names that nothing reads "
                 "(dead patches - after the #283 split these would hit nothing):\n  "
                 + "\n  ".join(sorted(dead))
             )
         if uninspectable:
             problems.append(
-                "monkeypatch patched live_runner modules that cannot be inspected, "
+                "monkeypatch patched guarded modules that cannot be inspected, "
                 "so their patches went unchecked:\n  " + "\n  ".join(sorted(uninspectable))
             )
         if problems:

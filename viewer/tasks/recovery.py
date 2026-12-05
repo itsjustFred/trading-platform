@@ -525,7 +525,7 @@ def dispatch_typed_data_recovery(
 def resume_interrupted_tasks() -> None:
     if not _viewer_state._LEGACY_HOOKS_INSTALLED:
         raise RuntimeError(
-            "install_legacy_task_hooks() must run before _resume_interrupted_tasks: "
+            "install_legacy_task_hooks() must run before resume_interrupted_tasks: "
             "the resume path writes task records through the persistence-aware "
             "implementations, which only exist once the hooks are installed."
         )
