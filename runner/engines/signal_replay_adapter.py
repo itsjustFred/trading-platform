@@ -64,7 +64,7 @@ def _to_timestamp(value: Any) -> pd.Timestamp:
 def _to_optional_float(value: Any) -> float | None:
     """An optional payload level: ``None`` only when the field is absent.
 
-    F02: a present-but-unusable level refuses — NaN used to map to "absent"
+    # (#601) a present-but-unusable level refuses — NaN used to map to "absent"
     (a guessed fallback stop downstream), ``float(True)`` became ``1.0``,
     and ``inf`` slipped past ``pd.isna``.
     """

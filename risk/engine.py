@@ -50,7 +50,7 @@ class RiskEngine:
         positions.
         """
         if stop_distance is not None:
-            # F02: a present-but-unusable distance refuses — NaN used to
+            # (#601) a present-but-unusable distance refuses — NaN used to
             # degrade silently to the percent fallback and ``float(True)``
             # used to become a 1.0 distance, both guessed stops.
             distance = self._finite_number(stop_distance, "stop_distance")
@@ -653,7 +653,7 @@ class RiskEngine:
         *,
         market_price: float,
     ) -> float | None:
-        # F02: ``float(market_price)`` let NaN through ``<= 0`` (NaN compares
+        # (#601) ``float(market_price)`` let NaN through ``<= 0`` (NaN compares
         # False) and ``float(True)`` became a 1.0 quote — validate before the
         # arithmetic, on every trailing mode.
         price = self._finite_number(market_price, "market_price")

@@ -1,4 +1,4 @@
-"""F02: money-path ``float()`` fallbacks must not coerce non-finite or malformed values.
+"""(#601) money-path ``float()`` fallbacks must not coerce non-finite or malformed values.
 
 Every entry point parametrized here used to accept (or silently degrade on)
 booleans, non-finite numbers, numeric strings where none were meant, or

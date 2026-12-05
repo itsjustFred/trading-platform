@@ -233,7 +233,7 @@ def _broker_quantity(positions: Iterable[Mapping[str, object]], symbol: str) -> 
         if str(position.get("symbol") or "").strip().upper() != wanted:
             continue
         raw = position.get("qty")
-        # F02: ``float(True)`` is ``1.0`` — a boolean broker quantity used to
+        # (#601) ``float(True)`` is ``1.0`` — a boolean broker quantity used to
         # size a real close. Refuse like any other unreadable quantity.
         if is_bool_value(raw):
             raise ValueError(

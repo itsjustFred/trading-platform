@@ -992,7 +992,7 @@ class InternalStrategyRunner:
                 continue
             qty = row.get("qty")
             try:
-                # F02: a boolean is not a quantity — ``float(False)`` is
+                # (#601) a boolean is not a quantity — ``float(False)`` is
                 # ``0.0``, which would read a malformed row as flat and let a
                 # duplicate entry through. Unreadable counts as held.
                 qty_value = (
@@ -1489,7 +1489,7 @@ class InternalStrategyRunner:
             except (TypeError, ValueError):
                 usable_close = False
             if not usable_close:
-                # F02: ``float(True)`` is ``1.0`` and ``inf`` passed the
+                # (#601) ``float(True)`` is ``1.0`` and ``inf`` passed the
                 # ``<= 0`` check — a malformed broker bar must never size an
                 # order. The whole bar is skipped (entry AND exit): an exit's
                 # TradeSignal still needs a positive finite ``entry_price``,

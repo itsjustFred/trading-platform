@@ -245,7 +245,7 @@ def _position_qty(position: Mapping[str, Any]) -> float:
         raise _TrailingFailure(
             f"broker position qty is unparseable ({position.get('qty_raw')!r})"
         )
-    # F02: ``float(True)`` is ``1.0`` — a boolean broker quantity used to pass
+    # (#601) ``float(True)`` is ``1.0`` — a boolean broker quantity used to pass
     # the finite check and size trailing decisions on a fabricated 1.0.
     if is_bool_value(position.get("qty")):
         raise _TrailingFailure(
@@ -868,7 +868,7 @@ class LiveTrailingStopManager:
         """
         raw_entry_price = position.get("entry_price")
         try:
-            # F02: a boolean is not a price — ``float(True)`` is ``1.0``. It
+            # (#601) a boolean is not a price — ``float(True)`` is ``1.0``. It
             # takes the same "no usable entry price" fallback as a missing
             # one (the percent arithmetic never reads it; the model only
             # requires a positive placeholder).
@@ -1016,7 +1016,7 @@ class LiveTrailingStopManager:
                 continue
             if after is not None and open_time <= after:
                 continue
-            # F02: ``float(True)`` is ``1.0`` and an unparseable close used to
+            # (#601) ``float(True)`` is ``1.0`` and an unparseable close used to
             # escape as a bare ValueError — both are the same unusable bar.
             if is_bool_value(raw_close):
                 raise _TrailingFailure(

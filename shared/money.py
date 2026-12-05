@@ -51,7 +51,7 @@ def is_bool_value(value: Any) -> bool:
     # ``name`` startswith, not equality: ``bool``, pandas' nullable
     # ``boolean`` and pyarrow-backed ``bool[pyarrow]`` are all boolean
     # dtypes, and a cell lifted out of an arrow-backed frame can carry the
-    # last spelling (F02 pre-mortem).
+    # last spelling (pre-mortem on #601).
     name = getattr(dtype, "name", None)
     return name is not None and str(name).startswith("bool")
 

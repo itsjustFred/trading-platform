@@ -420,7 +420,7 @@ def _adapter_qty_step(adapter: BaseLiveAdapter, symbol: str) -> float | None:
     if not adapter_implements(adapter, BaseLiveAdapter.exit_qty_step):
         return None
     step_raw = adapter.exit_qty_step(symbol)
-    # F02: a boolean is not a step — ``float(True)`` is ``1.0``. ``None`` is
+    # (#601) a boolean is not a step — ``float(True)`` is ``1.0``. ``None`` is
     # safe HERE (unlike the exit-side floor in ``daemon``): the adapter's own
     # submit-time conversion stays authoritative for entries, so an
     # unreadable step degrades to "no pre-floor", never to a guessed 1.0.
@@ -496,7 +496,7 @@ async def _verify_broker_facts(
         )
 
     try:
-        # F02: ``float(True)`` is ``1.0`` — a boolean pip value or equity used
+        # (#601) ``float(True)`` is ``1.0`` — a boolean pip value or equity used
         # to pass the finite checks and compute caps on fabricated figures (a
         # $1 pip_value understates notional ~1000x and lifts the leverage
         # ceiling).

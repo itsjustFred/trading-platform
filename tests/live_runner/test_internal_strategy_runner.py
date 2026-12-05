@@ -737,7 +737,7 @@ def test_entry_without_stop_loss_gets_fallback_broker_stop(tmp_path: Path) -> No
 def test_unusable_bar_close_never_becomes_an_entry_price(
     tmp_path: Path, bad_close: Any
 ) -> None:
-    """F02: ``float(close)`` accepted ``True`` as price 1.0 and ``inf`` past
+    """(#601) ``float(close)`` accepted ``True`` as price 1.0 and ``inf`` past
     the ``<= 0`` check — a malformed broker bar must skip the signal, not
     size an order on it (same skip as an unparseable close)."""
 

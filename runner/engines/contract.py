@@ -189,7 +189,7 @@ def usable_exit_price(value: Any) -> float | None:
     A boolean is the one unusable reading that refuses instead of degrading
     to the market fill: ``float(True)`` is ``1.0``, a level the row never
     asked for — the same refusal ``risk.signal_levels`` applies to SL/TP
-    levels (F02). Every other unusable reading keeps the documented
+    levels (#601). Every other unusable reading keeps the documented
     market-fill fallback.
     """
     if value is None:

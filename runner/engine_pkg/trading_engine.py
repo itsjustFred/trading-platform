@@ -1795,7 +1795,7 @@ class TradeEngine:
         if key is None:
             return None
         value = row.get(key)
-        # A boolean is never a distance (F02): ``float(True)`` is ``1.0``,
+        # A boolean is never a distance (#601): ``float(True)`` is ``1.0``,
         # checked before ``pd.isna`` like every sibling level parser.
         if is_bool_value(value):
             raise ValueError("ATR value must be numeric")
@@ -1879,7 +1879,7 @@ class TradeEngine:
         this bar", a boolean is never a distance (``float(True)`` is ``1.0``),
         and anything else unreadable, non-finite or non-positive fails loudly
         — a present-but-unusable distance must never degrade to the guessed
-        ATR/percent fallback stop (F02).
+        ATR/percent fallback stop (#601).
         """
         value = cls._entry_signal_raw(row, key)
         if value is None:
@@ -2095,7 +2095,7 @@ class TradeEngine:
         return False
 
     def _create_order(self, row: pd.Series, i: int, direction: str) -> None:
-        # F02: ``float(True)`` is ``1.0`` — a boolean bar close used to price
+        # (#601) ``float(True)`` is ``1.0`` — a boolean bar close used to price
         # the order at 1.0 (it survives every downstream finite/>0 check as a
         # perfectly valid price). Refuse like the level parsers do; NaN and
         # non-finite still refuse inside ``TradeSignal``.
@@ -2119,7 +2119,7 @@ class TradeEngine:
             # applies to SL/TP aliases. ``_entry_signal_price`` applies the
             # full discipline: absent/NaN cell -> try the next alias, any
             # other unusable spelling raises instead of degrading to "no
-            # hint" and sizing on the fallback stop (F02).
+            # hint" and sizing on the fallback stop (#601).
             candidate = self._entry_signal_price(row, sizing_key)
             if candidate is None:
                 continue
