@@ -24,6 +24,7 @@ from alpaca.trading.requests import (
 )
 
 from tests.fakes.alpaca import (
+    _FAKE_NON_RESERVING_RESTING_STATUSES,
     _RESERVING_ORDER_STATUSES,
     _TERMINAL_ORDER_STATUSES,
     ALPACA_DEFAULT_PAGE_SIZE,
@@ -303,6 +304,28 @@ def test_nothing_the_fake_reserves_is_terminal_for_the_adapter() -> None:
         frozenset(_RESERVING_ORDER_STATUSES)
         & alpaca_module._TERMINAL_ORDER_STATUSES
         == frozenset()
+    )
+
+
+def test_the_fakes_reservation_gap_is_exactly_the_named_statuses() -> None:
+    """The statuses this fake does not reserve are the ones it names.
+
+    The gap between the adapter's resting boundary and this fake's
+    reservation set is a judgement, so it is asserted: a status that moves
+    across either boundary without this list being edited with it is red
+    here, rather than the two models drifting while every test stays green.
+    """
+    from alpaca.trading.enums import OrderStatus
+
+    import live_runner.alpaca_adapter as alpaca_module
+
+    resting = {
+        status.value for status in OrderStatus
+    } - alpaca_module._TERMINAL_ORDER_STATUSES
+
+    assert (
+        resting - frozenset(_RESERVING_ORDER_STATUSES)
+        == _FAKE_NON_RESERVING_RESTING_STATUSES
     )
 
 

@@ -91,16 +91,31 @@ _TERMINAL_ORDER_STATUSES = frozenset(
 #: tied together in ``tests/fakes/test_alpaca.py``): this set models what
 #: the *broker* refuses a close over, the adapter's set what its sweeps must
 #: not call gone, and ``tests/test_alpaca_adapter.py``'s mirror names every
-#: status its parametrized sweep tests expect to rest. The adapter fails
-#: closed on every status its terminal set omits, including the ones a real
-#: equity/crypto order never reaches (``stopped``, ``suspended``,
-#: ``calculated``), while those same states are not orders a server would
-#: still reserve quantity for - so a test driven through the fake meets the
-#: strict refusal, and the adapter's own wider boundary keeps the sweeps
-#: conservative. Do not merge the sets without deciding which of those jobs
-#: they serve.
+#: status its parametrized sweep tests expect to rest. The six statuses the
+#: adapter counts as resting but this fake does not model as reserving are
+#: named in ``_FAKE_NON_RESERVING_RESTING_STATUSES`` below and asserted
+#: there, so the difference is a decision with a test rather than a drift.
+#: Do not merge the sets without deciding which of those jobs they serve.
 _RESERVING_ORDER_STATUSES = frozenset(
     {"new", "accepted", "partially_filled", "pending_new", "held", "pending_cancel"}
+)
+
+#: Resting for the adapter's sweeps, not modelled as reserving here. None of
+#: the six is a state a close on a live position is refused over in the tests
+#: this fake serves, and a test driven through it meets the strict refusal;
+#: the adapter's own wider boundary is what keeps the sweeps conservative.
+#: ``pending_replace`` is the one this platform's own amend path produces, so
+#: a future fake that models amends in flight may need it here - that would
+#: be an edit to this set, which the assertion below turns red.
+_FAKE_NON_RESERVING_RESTING_STATUSES = frozenset(
+    {
+        "accepted_for_bidding",
+        "calculated",
+        "pending_replace",
+        "pending_review",
+        "stopped",
+        "suspended",
+    }
 )
 
 
