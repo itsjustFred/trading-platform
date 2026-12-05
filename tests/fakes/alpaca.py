@@ -90,13 +90,15 @@ _TERMINAL_ORDER_STATUSES = frozenset(
 #: (``live_runner.alpaca_adapter._TERMINAL_ORDER_STATUSES`` and its inverse,
 #: tied together in ``tests/fakes/test_alpaca.py``): this set models what
 #: the *broker* refuses a close over, the adapter's set what its sweeps must
-#: not call gone. The adapter fails closed on every status its terminal set
-#: omits, including the ones a real equity/crypto order never reaches
-#: (``stopped``, ``suspended``, ``calculated``), while those same states are
-#: not orders a server would still reserve quantity for - so a test driven
-#: through the fake meets the strict refusal, and the adapter's own wider
-#: boundary keeps the sweeps conservative. Do not merge the two sets without
-#: deciding which of those two jobs they serve.
+#: not call gone, and ``tests/test_alpaca_adapter.py``'s mirror names every
+#: status its parametrized sweep tests expect to rest. The adapter fails
+#: closed on every status its terminal set omits, including the ones a real
+#: equity/crypto order never reaches (``stopped``, ``suspended``,
+#: ``calculated``), while those same states are not orders a server would
+#: still reserve quantity for - so a test driven through the fake meets the
+#: strict refusal, and the adapter's own wider boundary keeps the sweeps
+#: conservative. Do not merge the sets without deciding which of those jobs
+#: they serve.
 _RESERVING_ORDER_STATUSES = frozenset(
     {"new", "accepted", "partially_filled", "pending_new", "held", "pending_cancel"}
 )

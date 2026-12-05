@@ -6,7 +6,15 @@ import math
 import os
 import re
 import time
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any, NamedTuple
@@ -739,7 +747,10 @@ async def _reread_exit_order_until_terminal(
 
 
 async def _reread_book_until_clear(
-    read: Any, still_listed: Any, *, sleep: Any = asyncio.sleep
+    read: Any,
+    still_listed: Any,
+    *,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> tuple[list[Any], bool]:
     """Re-read a broker listing until ``still_listed`` clears or the bound ends.
 
