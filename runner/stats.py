@@ -511,6 +511,16 @@ def _ohlcv_asset_class_for(
 #: silently annualise under a convention legacy cells never saw.
 VENUE_CONTEXT_KEYS = frozenset({"asset_class", "data_dir", "data_source"})
 
+#: ``execution_context`` keys a routed grid cell may keep after the
+#: venue-context strip. The strip is an ALLOWLIST: any key not listed
+#: here is dropped, so a future venue input that ``_result_venue_context``
+#: starts reading cannot leak into cell stats by evading the
+#: ``VENUE_CONTEXT_KEYS`` read-guard (which only sees the literal
+#: ``execution_context.get("…")`` spellings it scans for).
+EXECUTION_CONTEXT_CELL_KEPT_KEYS = frozenset(
+    {"engine", "symbols", "timeframe", "initial_capital", "risk_config"}
+)
+
 
 def _result_venue_context(result: BacktestResult) -> dict[str, Any]:
     """Venue/asset-class context a persisted result carries for stats (#229).

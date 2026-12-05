@@ -447,6 +447,9 @@ def write_matrix_csv(output_dir: Path, rows: list[dict[str, Any]]) -> Path:
         "grid_identity",
         "output",
         "error",
+        "pin_fallback",
+        "spec_inexpressible",
+        "subprocess_unpinned",
     ]
     with path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)

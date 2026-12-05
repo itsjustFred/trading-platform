@@ -1419,6 +1419,96 @@ def test_backtest_grid_cell_marks_spec_inexpressible(
     assert artifact.meta.data["spec_inexpressible"] is True
 
 
+def test_routed_and_legacy_cells_build_identical_engine_run_requests(
+    store, tmp_path, monkeypatch
+):
+    """Knob-for-knob parity guard: ``cell_job_spec`` re-spells every engine
+    knob a ``CellRequest`` carries into ``JobSpec`` fields. If a knob is
+    added to the legacy cell path without a ``JobSpec`` counterpart, the
+    routed ``EngineRunRequest`` ``run_job`` builds diverges from the
+    legacy one and this test fails — the spec cannot silently ignore a
+    sizing/fill knob. ``data_source`` is excluded: it is pin provenance
+    the cell strips before stats, not an engine knob."""
+    import dataclasses
+
+    import runner.backtest_grid as bg
+
+    data_root, _sha = store
+    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: {})
+
+    legacy_requests: list[EngineRunRequest] = []
+    routed_requests: list[EngineRunRequest] = []
+    real_build_backtest_config = bg.build_backtest_config
+    real_build_engine_run = rjob.build_engine_run
+    real_cell_job_spec = bg.cell_job_spec
+
+    def capture_legacy(request, **kwargs):
+        legacy_requests.append(request)
+        return real_build_backtest_config(request, **kwargs)
+
+    def capture_routed(request):
+        routed_requests.append(request)
+        return real_build_engine_run(request)
+
+    monkeypatch.setattr(bg, "build_backtest_config", capture_legacy)
+    monkeypatch.setattr(rjob, "build_engine_run", capture_routed)
+
+    strategy_path = str(rjob.resolve_strategy_path("example_sma"))
+
+    def _request(output_dir: Path) -> bg.CellRequest:
+        return bg.CellRequest(
+            strategy=strategy_path,
+            symbol="PARITY",
+            timeframe="1h",
+            start="2024-01-01",
+            end="2024-06-30",
+            engine="native",
+            capital=100_000.0,
+            risk_pct=0.01,
+            max_position_exposure_pct=0.4,
+            max_leverage=3.0,
+            params={"fees": "zero"},
+            output_dir=output_dir,
+            data_dir=str(data_root),
+            save_sqlite=False,
+        )
+
+    monkeypatch.setattr(bg, "cell_job_spec", lambda **kw: None)
+    legacy_record = bg.run_one_backtest_in_process(_request(tmp_path / "legacy"))
+    assert legacy_record["status"] == "ok", legacy_record.get("error")
+
+    monkeypatch.setattr(bg, "cell_job_spec", real_cell_job_spec)
+    routed_record = bg.run_one_backtest_in_process(_request(tmp_path / "routed"))
+    assert routed_record["status"] == "ok", routed_record.get("error")
+
+    assert len(legacy_requests) == len(routed_requests) == 1
+    legacy_request = legacy_requests[0]
+    routed_request = routed_requests[0]
+    for field in dataclasses.fields(EngineRunRequest):
+        if field.name == "data_source":
+            continue
+        legacy_value = getattr(legacy_request, field.name)
+        routed_value = getattr(routed_request, field.name)
+        assert legacy_value == routed_value, (
+            f"EngineRunRequest.{field.name} diverges: "
+            f"{legacy_value!r} != {routed_value!r}"
+        )
+
+    # The routed artifact's ``execution_context`` survives only as the
+    # allowlisted non-venue subset — a future venue input is dropped by
+    # construction, not by ``VENUE_CONTEXT_KEYS`` staying complete.
+    from runner.stats import (
+        EXECUTION_CONTEXT_CELL_KEPT_KEYS,
+        VENUE_CONTEXT_KEYS,
+    )
+    from shared.models import BacktestResult
+
+    routed_artifact = BacktestResult.load(Path(routed_record["output"]))
+    exec_ctx = routed_artifact.meta.data["execution_context"]
+    assert set(exec_ctx) <= set(EXECUTION_CONTEXT_CELL_KEPT_KEYS)
+    assert not (set(exec_ctx) & VENUE_CONTEXT_KEYS)
+
+
 def test_run_job_refuses_spec_pinned_against_a_different_data_root(
     store, tmp_path
 ):

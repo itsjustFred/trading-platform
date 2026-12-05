@@ -44,7 +44,7 @@ from runner.job import ManifestMismatchError, run_job
 from runner.job_grid import cell_job_spec
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
-from runner.stats import VENUE_CONTEXT_KEYS, merge_canonical_stats
+from runner.stats import EXECUTION_CONTEXT_CELL_KEPT_KEYS, merge_canonical_stats
 from shared import ohlcv_store
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
 from shared.database import save_result_to_sqlite
@@ -679,11 +679,11 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
             # symbol-shape heuristics. Invariant this buys: a routed cell
             # artifact must not carry the venue inputs the legacy artifact
             # never wrote — #596 revisits this deliberately. The
-            # ``execution_context`` dict itself stays (symbols, engine,
-            # timeframes...) and so do the other provenance keys; only the
-            # venue inputs ``_result_venue_context`` reads are removed —
-            # the shared ``VENUE_CONTEXT_KEYS`` set, so a future venue
-            # input is stripped here automatically.
+            # ``execution_context`` dict itself stays, but only the
+            # allowlisted non-venue keys survive
+            # (``EXECUTION_CONTEXT_CELL_KEPT_KEYS``) — a future venue
+            # input is dropped by construction rather than relying on
+            # ``VENUE_CONTEXT_KEYS`` staying complete.
             meta_data = (
                 backtest_result.meta.data
                 if isinstance(backtest_result.meta.data, dict)
@@ -691,8 +691,11 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
             )
             execution_context = meta_data.get("execution_context")
             if isinstance(execution_context, dict):
-                for key in VENUE_CONTEXT_KEYS:
-                    execution_context.pop(key, None)
+                meta_data["execution_context"] = {
+                    key: value
+                    for key, value in execution_context.items()
+                    if key in EXECUTION_CONTEXT_CELL_KEPT_KEYS
+                }
     if backtest_result is None:
         engine_adapter = get_engine(request.engine)
         # Shared request->config builder (#556): identical mapping to the one
