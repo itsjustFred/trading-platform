@@ -1998,6 +1998,69 @@ def test_position_resolver_reads_are_bounded_and_fail_closed(isolated_db, tmp_pa
     assert report.ok is False
     assert report.consecutive_mismatches == 0
     assert report.entries_halted_deployment_ids == ()
+    # The cap is a bound in its own right, not a number a test derives from
+    # the constant it is pinning: shrinking it silently would leave more
+    # legacy lots unverified while every assertion above still adapted.
+    assert MAX_POSITION_RESOLVER_LOOKUPS == 10
+
+
+def test_a_timed_out_resolver_read_blocks_the_next_lots_lookup(
+    isolated_db, tmp_path, monkeypatch
+) -> None:
+    """A resolver read that timed out keeps its worker thread alive, so the
+    NEXT lot's budget check must see the pending read and refuse to stack
+    another lookup on the same executor: one hung broker call costs one
+    orphaned thread, not one per remaining lot of the book."""
+    from live_runner import broker_reconciliation as broker_reconciliation_module
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    legacy_lots = 2
+    for index in range(legacy_lots):
+        _entry_signal(
+            DEPLOYMENT_ID,
+            qty=10.0,
+            broker_order_id=f"ord-{index}",
+            position_id=None,
+        )
+
+    class HangingResolverAdapter(FakeHedgedAdapter):
+        async def resolve_exit_position_target(self, symbol, entry_signal_id):
+            self.resolve_calls.append((str(symbol), str(entry_signal_id)))
+            # Outlives the read's own timeout, so the task stays tracked in the
+            # pass's pending set (a shielded read cannot reclaim the thread).
+            await asyncio.sleep(2.0)
+            return None
+
+    adapter = HangingResolverAdapter(
+        positions=[_position_row(101, 10.0), _position_row(102, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    monkeypatch.setattr(broker_reconciliation_module, "BROKER_READ_TIMEOUT_SECONDS", 0.05)
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [_deployment()], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    # One lookup, not one per lot: the second lot's budget check read the
+    # pending set and reported the cause it saw.
+    assert len(adapter.resolve_calls) == 1
+    causes = {
+        f.detail.get("budget_cause")
+        for f in report.position_findings
+        if f.kind == "position_attribution_unreadable"
+        and f.detail.get("reason") == "resolver_budget_exhausted"
+    }
+    assert causes == {"read_in_flight"}
+    # Fail closed: the budget-skipped lot stays unverified rather than passing.
+    assert report.ok is False
+    assert any(
+        f.kind == "position_attribution_unreadable"
+        for f in report.position_findings
+    )
+
+    # Let the orphaned read finish so the loop closes cleanly.
+    asyncio.run(asyncio.sleep(2.2))
 
 
 def test_persisted_id_from_another_symbol_is_not_trusted(
@@ -4423,6 +4486,95 @@ def test_per_position_defensive_branches_fail_closed(isolated_db, tmp_path, monk
     assert findings[0].detail["reason"] == "read_in_flight"
     assert "still in flight" in findings[0].detail["error"]
     assert findings[0].detail["account_id"] == ACCOUNT_ID
+
+
+def test_a_position_qty_at_the_tolerance_is_not_a_mismatch(
+    isolated_db, tmp_path, monkeypatch
+) -> None:
+    """The tolerance comparison is strict: a drift EQUAL to the configured
+    tolerance is inside it, only a drift beyond it is a finding. ``>`` versus
+    ``>=`` is the difference between a book that pages and one that does not,
+    and it is the same reading the net-per-symbol check uses."""
+    from live_runner import broker_reconciliation
+    from live_runner.broker_reconciliation import (
+        BrokerReconciliationConfig,
+        BrokerStateSnapshot,
+    )
+
+    class PrecisionAdapter(FakeHedgedAdapter):
+        def position_qty_tolerance(self, symbol: str) -> float:
+            # A tolerance and a drift both exactly representable in binary
+            # floating point, so the boundary is a REAL equality and not a
+            # 0.010000000000000009 accident of the encoding.
+            return 0.5
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    config = BrokerReconciliationConfig()
+    manager = _manager(tmp_path, [])
+    signal_id = _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
+    )
+
+    async def per_position(adapter, snapshot):
+        findings, _verified = await manager._position_findings(
+            account_id=ACCOUNT_ID,
+            adapter=adapter,
+            snapshot=snapshot,
+            config=config,
+            pending=set(),
+        )
+        return findings
+
+    adapter = PrecisionAdapter(
+        positions=[_position_row(101, 10.0)], orders=[], stops_supported=False
+    )
+    one_lot = {
+        "deployment_id": DEPLOYMENT_ID,
+        "symbol": "AAPL",
+        "signal_id": signal_id,
+        "action": "buy",
+        "qty": 10.0,
+    }
+    # The module imported the helper directly, so its own binding is what the
+    # pass reads.
+    monkeypatch.setattr(
+        broker_reconciliation,
+        "list_live_account_open_position_lots",
+        lambda account_id: [dict(one_lot)],
+    )
+
+    # Exactly at the tolerance: within it, so not a finding.
+    findings = asyncio.run(
+        per_position(adapter, BrokerStateSnapshot(positions=(_position_row(101, 10.5),)))
+    )
+    assert [f.kind for f in findings] == []
+
+    # A hair beyond it: a finding.
+    findings = asyncio.run(
+        per_position(
+            adapter, BrokerStateSnapshot(positions=(_position_row(101, 10.75),))
+        )
+    )
+    mismatch = [f for f in findings if f.kind == "position_lot_qty_mismatch"]
+    assert len(mismatch) == 1
+    assert mismatch[0].detail["ledger_qty"] == pytest.approx(10.0)
+    assert mismatch[0].detail["broker_qty"] == pytest.approx(10.75)
+    assert mismatch[0].detail["qty_tolerance"] == pytest.approx(0.5)
+
+
+def test_list_live_broker_position_attributions_requires_an_account_id(
+    isolated_db,
+) -> None:
+    """The attribution query is scoped by account: an empty id must raise
+    rather than broaden the filter, which would return EVERY account's
+    recorded positions and cross-attribute one account's lots onto another's
+    fills."""
+    from shared.database import list_live_broker_position_attributions
+
+    for account_id in ("", "   ", None):
+        with pytest.raises(ValueError, match="account id"):
+            list_live_broker_position_attributions(account_id)
 
 
 def test_list_live_broker_position_attributions(isolated_db) -> None:
