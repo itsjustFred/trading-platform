@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -733,7 +734,10 @@ def test_entry_without_stop_loss_gets_fallback_broker_stop(tmp_path: Path) -> No
     assert signal.metadata["internal_stop_source"] == "fallback_pct"
 
 
-@pytest.mark.parametrize("bad_close", [True, float("inf"), float("-inf")])
+@pytest.mark.parametrize(
+    "bad_close",
+    [True, False, np.bool_(True), float("inf"), float("-inf"), float("nan"), "abc"],
+)
 def test_unusable_bar_close_never_becomes_an_entry_price(
     tmp_path: Path, bad_close: Any
 ) -> None:

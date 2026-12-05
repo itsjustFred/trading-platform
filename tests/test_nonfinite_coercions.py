@@ -349,9 +349,14 @@ def test_stop_distance_rule_is_single_sourced_across_engines(
         # Every non-raising input must resolve to the same distance the
         # shared rule yields: the usable value itself, or "absent" (None)
         # for missing/NaN/non-positive cells — not just the 2.5 case.
-        # ``type() is float`` keeps ``pd.NA == 2.5`` (which returns ``pd.NA``,
-        # not a bool) out of the comparison.
-        expected = 2.5 if type(value) is float and value == 2.5 else None
+        # ``isinstance`` keeps ``pd.NA == 2.5`` (which returns ``pd.NA``,
+        # not a bool) out of the comparison; bools never reach this branch
+        # (they raise above) and ``np.bool_`` is not an int/float instance.
+        expected = (
+            float(value)
+            if isinstance(value, (int, float)) and float(value) == 2.5
+            else None
+        )
         assert engine_distance == expected, (
             f"stop_distance={value!r}: resolved distance "
             f"{engine_distance!r}"
@@ -424,7 +429,7 @@ def test_native_engine_nan_sizing_stop_hint_is_absent() -> None:
     assert len(engine.pending_orders) == 1
 
 
-@pytest.mark.parametrize("bad", [True, np.bool_(True)])
+@pytest.mark.parametrize("bad", [True, False, np.bool_(True), np.bool_(False)])
 def test_native_engine_boolean_bar_close_is_refused(bad: object) -> None:
     """``entry_price = float(row["close"])`` used to turn ``True`` into a
     1.0-priced order — a valid positive float to every downstream check."""
