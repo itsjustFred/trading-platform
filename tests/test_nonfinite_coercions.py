@@ -338,12 +338,16 @@ def _engine_with_atr_column():
     return engine
 
 
-def test_native_engine_zero_stop_distance_does_not_arm_atr_fallback() -> None:
-    """``stop_distance=0.0`` is "no distance", not "absent": the ATR-column
-    fallback must stay off exactly like the pre-#601 ``is None`` gate —
-    only a missing/NaN cell arms it (pre-mortem on #601)."""
+@pytest.mark.parametrize("zero_cell", [0.0, "0.0", -1.0])
+def test_native_engine_nonpositive_stop_distance_does_not_arm_atr_fallback(
+    zero_cell: object,
+) -> None:
+    """A *present* ``<= 0`` ``stop_distance`` is "no distance", not "absent":
+    the ATR-column fallback must stay off exactly like the pre-#601
+    ``is not None`` gate — only a missing/NaN cell arms it, and the raw and
+    parsed reads must agree on every spelling (pre-mortem on #601)."""
     engine = _engine_with_atr_column()
-    engine._create_order(_signal_row(stop_distance=0.0, atr=2.0), 0, "LONG")
+    engine._create_order(_signal_row(stop_distance=zero_cell, atr=2.0), 0, "LONG")
     assert getattr(engine.pending_orders[0], "_atr_sizing_distance", None) is None
 
 
@@ -589,7 +593,9 @@ def test_optional_distance_callers_are_pinned() -> None:
 
     root = Path(__file__).resolve().parent.parent
     pattern = re.compile(r"optional_distance\(")
+    absence_pattern = re.compile(r"optional_distance_absence\(")
     callers = set()
+    absence_callers = set()
     for path in root.rglob("*.py"):
         if "__pycache__" in path.parts or path.name == Path(__file__).name:
             continue
@@ -599,12 +605,19 @@ def test_optional_distance_callers_are_pinned() -> None:
             continue
         if "def optional_distance" in text and "shared/money.py" in str(path):
             continue
+        rel = path.relative_to(root).as_posix()
         if pattern.search(text):
-            callers.add(path.relative_to(root).as_posix())
+            callers.add(rel)
+        if absence_pattern.search(text):
+            absence_callers.add(rel)
     assert callers == {
         "risk/engine.py",
         "runner/engine_pkg/trading_engine.py",
     }
+    # The (distance, absent) variant exists only for the ATR-fallback gate;
+    # pin its caller so the two-verdict rule cannot leak to a field that
+    # only needs the distance.
+    assert absence_callers == {"runner/engine_pkg/trading_engine.py"}
 
 
 def test_usable_cap_number_callers_are_pinned() -> None:

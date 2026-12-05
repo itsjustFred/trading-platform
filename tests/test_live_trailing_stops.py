@@ -489,6 +489,25 @@ def test_market_data_failure_is_surfaced_and_leaves_the_stop(live: _Live, surfac
     assert "no 1m market data" in surfaced[0][1]["error"]
 
 
+def test_all_unusable_bar_closes_count_as_a_trailing_failure(
+    live: _Live, surfaced
+) -> None:
+    """Every candidate closed bar unusable is a data failure, not "no new
+    bars": the pass must surface through the outage path instead of
+    reporting healthy and letting the stop drift from the market
+    (pre-mortem on #601)."""
+
+    async def _bad_bars(symbol, *, timeframe, limit=200):
+        return _bars([True, True, True])
+
+    live.adapter.get_market_data = _bad_bars  # type: ignore[method-assign]
+
+    live.tick(LiveTrailingStopManager(), T0 + 5 * MINUTE)
+
+    assert live.client.replace_calls == []
+    assert surfaced and "unusable closes" in surfaced[0][1]["error"]
+
+
 @pytest.mark.parametrize("bad_timeframe", ["2h", "mn1"])
 def test_unrecognised_signal_config_timeframe_is_surfaced_not_silent(
     live: _Live, surfaced, bad_timeframe: str

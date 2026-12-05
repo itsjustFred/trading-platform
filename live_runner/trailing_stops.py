@@ -749,6 +749,15 @@ class LiveTrailingStopManager:
         newest_seen = bars[-1][0] if bars else trail.last_bar_time
         awaiting_bar = self._is_awaiting_bar(newest_seen, moment, bar_seconds)
         if not bars:
+            if unusable:
+                # Every candidate closed bar was unusable: that is a data
+                # failure, not "no new bars" — count it through the outage /
+                # give-up path instead of reporting a healthy pass, or the
+                # stop would silently stop following the market
+                # (pre-mortem on #601).
+                raise _TrailingFailure(
+                    f"{len(unusable)} closed bar(s) had unusable closes"
+                )
             # The data was served: a failure run (and a give-up) is over.
             self._resume(trail.outage, context)
             return awaiting_bar

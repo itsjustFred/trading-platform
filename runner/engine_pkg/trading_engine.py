@@ -74,7 +74,11 @@ from shared.models import (
     TradeExit,
     normalize_direction_value,
 )
-from shared.money import is_bool_value, optional_distance
+from shared.money import (
+    is_bool_value,
+    optional_distance,
+    optional_distance_absence,
+)
 from shared.strategy_registry import engine_dead_signal_keys
 
 logger = logging.getLogger(__name__)
@@ -2121,21 +2125,17 @@ class TradeEngine:
                 continue
             sizing_only_stop = candidate
             break
-        stop_distance = self._entry_signal_distance(row, "stop_distance")
         stop_distance_raw = self._entry_signal_raw(row, "stop_distance")
-        # The ATR fallback arms only when the cell is truly absent —
-        # missing, or a spelling that parses to NaN ("nan", Decimal("NaN")):
-        # ``_entry_signal_raw`` only filters ``pd.isna`` cells, while
-        # ``optional_distance`` normalizes every NaN spelling to absent, and
-        # the pre-#601 ``stop_distance is None`` gate armed on exactly that
-        # set. A *present* ``<= 0`` distance is the documented "no distance"
-        # idiom: it suppresses the fallback (never arms it) exactly like
-        # the old ``is not None`` check did — deriving absence from the
-        # parsed value instead would conflate the two and re-arm it
-        # (pre-mortem on #601, twice). ``float()`` cannot raise here:
-        # ``optional_distance`` already parsed every surviving raw value.
-        stop_distance_absent = stop_distance_raw is None or (
-            stop_distance is None and math.isnan(float(stop_distance_raw))
+        # One parse yields both verdicts (``optional_distance_absence``):
+        # the ATR fallback arms only when the cell is truly absent —
+        # missing, or a spelling that parses to NaN ("nan", Decimal("NaN")) —
+        # exactly the set the pre-#601 ``stop_distance is None`` gate armed
+        # on. A *present* ``<= 0`` distance is the documented "no distance"
+        # idiom: it suppresses the fallback, never arms it — deriving
+        # absence from the parsed value would conflate the two and re-arm
+        # it (pre-mortem on #601, three times).
+        stop_distance, stop_distance_absent = optional_distance_absence(
+            stop_distance_raw, field="stop_distance"
         )
         take_profit = float(tp_levels[0]["price"]) if tp_levels else None
         # #525: a pending order's creation-time size is only an estimate —

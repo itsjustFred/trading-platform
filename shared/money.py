@@ -95,6 +95,34 @@ def parse_optional(value: Any) -> float | None:
     return parse_money(value)
 
 
+def optional_distance_absence(value: Any, *, field: str) -> tuple[float | None, bool]:
+    """``(distance, absent)`` — one parse, both verdicts (#601).
+
+    ``absent`` is True only when the cell is missing (``None``) or parses
+    to NaN — the spellings ``float()`` reads as NaN, like ``"nan"`` or
+    ``Decimal("NaN")``. A *present* ``<= 0`` distance parses to
+    ``(None, False)``: "no distance" for sizing, but NOT absent — callers
+    that gate a fallback on cell absence (the native engine's ATR sizing
+    distance) must not conflate the two, and must not re-parse the raw
+    cell to find out (pre-mortem on #601).
+    """
+    if value is None:
+        return None, True
+    if is_bool_value(value):
+        raise MoneyParseError(f"{field} must not be a boolean ({value!r})")
+    try:
+        distance = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise MoneyParseError(f"{field} must be numeric") from exc
+    if math.isnan(distance):
+        return None, True
+    if not math.isfinite(distance):
+        raise MoneyParseError(f"{field} must be finite")
+    if distance <= 0:
+        return None, False
+    return distance, False
+
+
 def optional_distance(value: Any, *, field: str) -> float | None:
     """A positive-finite distance, or ``None`` when the field carries none.
 
@@ -112,18 +140,4 @@ def optional_distance(value: Any, *, field: str) -> float | None:
     unparseable spelling or an infinite value refuses: ``float(True)`` is
     ``1.0`` and ``inf`` poisons every comparison downstream.
     """
-    if value is None:
-        return None
-    if is_bool_value(value):
-        raise MoneyParseError(f"{field} must not be a boolean ({value!r})")
-    try:
-        distance = float(value)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise MoneyParseError(f"{field} must be numeric") from exc
-    if math.isnan(distance):
-        return None
-    if not math.isfinite(distance):
-        raise MoneyParseError(f"{field} must be finite")
-    if distance <= 0:
-        return None
-    return distance
+    return optional_distance_absence(value, field=field)[0]
