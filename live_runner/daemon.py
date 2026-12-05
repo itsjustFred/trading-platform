@@ -2149,7 +2149,7 @@ def _broker_position_qty(position: Mapping[str, object], row_index: int) -> floa
     raw = position.get("qty")
     if raw is None:
         raise _unreadable("states no qty", raw)
-    if isinstance(raw, bool):
+    if is_bool_value(raw):
         raise _unreadable(f"has a boolean qty ({raw!r})", raw)
     try:
         # `raw` is broker JSON of unknown type: a TypeError/ValueError here is the

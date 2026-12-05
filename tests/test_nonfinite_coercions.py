@@ -533,3 +533,32 @@ def test_resolve_account_balance_accepts_normal_values() -> None:
         assert await daemon._resolve_account_balance(adapter, 900.0) == 900.0
 
     asyncio.run(_go())
+
+
+def test_optional_distance_callers_are_pinned() -> None:
+    """``shared.money.optional_distance`` encodes "present but ``<= 0`` is
+    absent" — right for ``stop_distance``-style distances, wrong for a
+    field where non-positive is invalid data. Every caller must be listed
+    here so a new field cannot inherit the distance rule silently
+    (pre-mortem on #601)."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    pattern = re.compile(r"optional_distance\(")
+    callers = set()
+    for path in root.rglob("*.py"):
+        if "__pycache__" in path.parts or path.name == Path(__file__).name:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if "def optional_distance" in text and "shared/money.py" in str(path):
+            continue
+        if pattern.search(text):
+            callers.add(path.relative_to(root).as_posix())
+    assert callers == {
+        "risk/engine.py",
+        "runner/engine_pkg/trading_engine.py",
+    }

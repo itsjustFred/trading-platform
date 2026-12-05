@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+import numpy as np
 import pytest
 
 from live_runner.base_adapter import BaseLiveAdapter, LiveQuote, is_order_not_submitted
@@ -2087,6 +2088,11 @@ def test_count_open_broker_positions_ignores_readable_flat_rows():
         float("inf"),
         float("-inf"),
         True,
+        # ``np.bool_(False)`` coerces to ``0.0`` — without ``is_bool_value``
+        # the row reads as flat and the entry gates see an empty book
+        # (pre-mortem on #601).
+        np.bool_(True),
+        np.bool_(False),
         Decimal("sNaN"),
         10**400,
     ],

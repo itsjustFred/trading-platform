@@ -1857,6 +1857,12 @@ class TradeEngine:
         Mirrors the level discipline of ``_extract_levels``: a boolean is
         never a price, NaN means "no level on this bar", and anything else
         unreadable fails loudly rather than silently degrading the order.
+
+        The absent marker differs from ``optional_distance`` on purpose:
+        a *price* is strictly positive, so ``<= 0`` is invalid data and
+        refuses, while a *distance* legitimately bottoms out at ``0.0``
+        (zero-ATR bars) and ``<= 0`` is the documented "no distance" idiom
+        — see ``_entry_signal_distance`` and ``shared.money`` (#601).
         """
         value = cls._entry_signal_raw(row, key)
         if value is None:

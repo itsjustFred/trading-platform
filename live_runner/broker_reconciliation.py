@@ -61,6 +61,7 @@ from shared.database import (
 from shared.logging import get_logger
 from shared.lot_grid import floor_qty_to_step
 from shared.models import LiveDeploymentConfig
+from shared.money import is_bool_value
 
 logger = get_logger("live-runner")
 
@@ -490,7 +491,7 @@ def _parse_positions(rows: Iterable[Mapping[str, Any]]) -> tuple[dict[str, float
         if not symbol:
             return {}, "position row has no symbol"
         raw_qty = row.get("qty")
-        if raw_qty is None or isinstance(raw_qty, bool):
+        if raw_qty is None or is_bool_value(raw_qty):
             return {}, f"position {symbol} has no readable qty"
         try:
             qty = float(raw_qty)
