@@ -20,6 +20,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import viewer.main as viewer_app_module  # noqa: E402
+import viewer.routers.backtests
 
 
 @pytest.fixture
@@ -27,7 +28,7 @@ def results_dir(monkeypatch, tmp_path) -> Path:
     """Point the matrix results dir at an isolated tmp tree with a sibling secret."""
     root = tmp_path / "matrix_runner"
     root.mkdir()
-    monkeypatch.setattr(viewer_app_module, "MATRIX_RESULTS_DIR", root)
+    monkeypatch.setattr(viewer.routers.backtests, "MATRIX_RESULTS_DIR", root)
     (tmp_path / "secret.csv").write_bytes(b"secret\n")
     (root / "matrix_matrix.csv").write_bytes(b"ok\n")
     return root
@@ -68,25 +69,25 @@ def _check_then_swap(monkeypatch, swap, *, after: str = "_matrix_result_path") -
     renamed between two of them would have been followed. This reproduces that
     window at ``after``.
     """
-    original = getattr(viewer_app_module, after)
+    original = getattr(viewer.routers.backtests, after)
 
     def wrapper(*args, **kwargs):
         result = original(*args, **kwargs)
         swap()
         return result
 
-    monkeypatch.setattr(viewer_app_module, after, wrapper)
+    monkeypatch.setattr(viewer.routers.backtests, after, wrapper)
 
 
 def _assert_rejected(filename: str) -> None:
     with pytest.raises(HTTPException) as excinfo:
-        viewer_app_module._matrix_result_path(filename)
+        viewer.routers.backtests._matrix_result_path(filename)
     assert excinfo.value.status_code == 400
     assert excinfo.value.detail == "Invalid matrix filename"
 
 
 def test_plain_filename_resolves_inside_results_dir(results_dir):
-    path = viewer_app_module._matrix_result_path("matrix_matrix.csv")
+    path = viewer.routers.backtests._matrix_result_path("matrix_matrix.csv")
 
     assert path.is_relative_to(results_dir.resolve())
     assert path.name == "matrix_matrix.csv"
@@ -98,7 +99,7 @@ def test_plain_filename_resolves_inside_results_dir(results_dir):
 
 
 def test_surrounding_whitespace_is_stripped(results_dir):
-    path = viewer_app_module._matrix_result_path("  matrix_matrix.csv  ")
+    path = viewer.routers.backtests._matrix_result_path("  matrix_matrix.csv  ")
 
     assert path.name == "matrix_matrix.csv"
 
@@ -111,9 +112,9 @@ def test_returned_path_is_resolved_through_a_symlinked_results_dir(
     (real / "matrix_matrix.csv").write_bytes(b"ok\n")
     linked = tmp_path / "linked_results"
     _symlink_or_skip(linked, real, target_is_directory=True)
-    monkeypatch.setattr(viewer_app_module, "MATRIX_RESULTS_DIR", linked)
+    monkeypatch.setattr(viewer.routers.backtests, "MATRIX_RESULTS_DIR", linked)
 
-    path = viewer_app_module._matrix_result_path("matrix_matrix.csv")
+    path = viewer.routers.backtests._matrix_result_path("matrix_matrix.csv")
 
     assert path == real / "matrix_matrix.csv"
     assert path == path.resolve()
@@ -225,7 +226,7 @@ def test_symlinked_directory_outside_results_dir_is_rejected(results_dir, tmp_pa
 def test_symlink_that_stays_inside_results_dir_is_accepted(results_dir):
     _symlink_or_skip(results_dir / "alias.csv", results_dir / "matrix_matrix.csv")
 
-    path = viewer_app_module._matrix_result_path("alias.csv")
+    path = viewer.routers.backtests._matrix_result_path("alias.csv")
 
     assert path.is_relative_to(results_dir.resolve())
 
@@ -386,7 +387,7 @@ def test_directory_component_swapped_in_after_the_check_is_not_served(
     _check_then_swap(monkeypatch, swap)
 
     with pytest.raises(HTTPException) as excinfo:
-        viewer_app_module._checked_matrix_result(
+        viewer.routers.backtests._checked_matrix_result(
             "sub/matrix_matrix.csv", not_found_detail="Matrix CSV not found"
         )
 

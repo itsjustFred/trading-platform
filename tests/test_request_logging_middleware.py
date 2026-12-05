@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import viewer.main as viewer_main_module
+import viewer.http_helpers
 
 
 class _CaptureHandler(logging.Handler):
@@ -39,7 +40,7 @@ def test_request_middleware_logs_non_api_request(
     # static dir) exists; point STATIC_DIR at a deterministic fixture so the
     # test does not depend on whether frontend/dist happens to be built.
     (tmp_path / "index.html").write_text("<html></html>", encoding="utf-8")
-    monkeypatch.setattr(viewer_main_module, "STATIC_DIR", tmp_path)
+    monkeypatch.setattr(viewer.http_helpers, "STATIC_DIR", tmp_path)
     client = TestClient(viewer_main_module.app)
 
     response = client.get("/strategies")
@@ -60,7 +61,7 @@ def test_request_middleware_logs_500_with_traceback(_capture_viewer_logs: _Captu
     def _raise() -> list[dict[str, str]]:
         raise RuntimeError("kaboom")
 
-    monkeypatch.setattr(viewer_main_module, "_cached_strategies_payload", _raise)
+    monkeypatch.setattr(viewer.http_helpers, "_cached_strategies_payload", _raise)
     with pytest.raises(RuntimeError, match="kaboom"):
         client.get("/api/strategies")
 

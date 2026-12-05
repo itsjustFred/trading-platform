@@ -26,6 +26,9 @@ from typing import Any, Iterator
 import pytest
 from fastapi.testclient import TestClient
 
+import viewer.http_helpers as vh
+import viewer.routers.live as vrl
+import viewer.routers.services as vrs
 from live_runner import daemon
 from live_runner import promotion as live_promotion
 from live_runner.base_adapter import BaseLiveAdapter
@@ -346,7 +349,7 @@ def _discovery(monkeypatch: pytest.MonkeyPatch, viewer, accounts: Any) -> None:
             raise accounts
         return accounts
 
-    monkeypatch.setattr(viewer, "_cached_live_accounts_payload", _payload)
+    monkeypatch.setattr(vh, "_cached_live_accounts_payload", _payload)
 
 
 @pytest.mark.parametrize(
@@ -374,12 +377,11 @@ def test_viewer_broker_reported_demo_flag_fails_closed(
 def test_viewer_broker_verdict_is_fresh_not_the_30s_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     """A broker that reclassifies the account must be seen at once, not after the cache TTL."""
     import viewer.live_control as live_control
-    import viewer.main as viewer
 
     answers = [[{"id": "a", "is_demo": True, "is_demo_asserted": True}]]
-    monkeypatch.setattr(viewer, "_discover_live_accounts_payload", lambda: answers[0])
+    monkeypatch.setattr(vh, "_discover_live_accounts_payload", lambda: answers[0])
     # Warm the 30 s discovery cache with the account as demo.
-    viewer._cached_live_accounts_payload(force_refresh=True)
+    vh._cached_live_accounts_payload(force_refresh=True)
 
     answers[0] = [{"id": "a", "is_demo": False, "is_demo_asserted": True}]
     assert asyncio.run(live_control.broker_reported_demo_flag("a")) is False
@@ -394,18 +396,17 @@ def _top_n(
 ):
     import viewer.main as viewer
 
-    monkeypatch.setattr(viewer, "_seed_default_live_accounts", lambda: None)
     account: dict[str, Any] = {"id": "ct-1", "broker": "ctrader"}
     if is_demo is not None:
         account.update(is_demo=is_demo, is_demo_asserted=True)
     _discovery(monkeypatch, viewer, [account])
     monkeypatch.setattr(
-        viewer,
+        vh,
         "list_live_accounts",
         lambda: [LiveAccountConfig(id="ct-1", broker="ctrader", name="cTrader")],
     )
     monkeypatch.setattr(
-        viewer,
+        vh,
         "list_backtest_metadata_rows",
         lambda: [
             {
@@ -423,7 +424,7 @@ def _top_n(
         ],
     )
     created: list[Any] = []
-    monkeypatch.setattr(viewer, "create_live_deployment", lambda d: created.append(d) or d)
+    monkeypatch.setattr(vrl, "create_live_deployment", lambda d: created.append(d) or d)
     response = TestClient(viewer.app).post(
         "/api/live/deployments/ctrader/top5",
         json={"dry_run": dry_run, "activate": activate},
@@ -509,11 +510,11 @@ def _viewer_log_records(viewer: ModuleType) -> Iterator[list[logging.LogRecord]]
             records.append(record)
 
     handler = _Capture()
-    viewer.logger.addHandler(handler)
+    vh.logger.addHandler(handler)
     try:
         yield records
     finally:
-        viewer.logger.removeHandler(handler)
+        vh.logger.removeHandler(handler)
 
 
 def test_viewer_top_n_pause_on_real_money_is_logged_with_the_reason(
@@ -582,10 +583,9 @@ def _create(
     import viewer.main as viewer
     from shared.models import Service, ServiceStatus, ServiceType
 
-    monkeypatch.setattr(viewer, "_seed_default_live_accounts", lambda: None)
     _discovery(monkeypatch, viewer, discovery)
     monkeypatch.setattr(
-        viewer,
+        vrs,
         "list_services",
         lambda *args, **kwargs: [
             Service(
@@ -602,7 +602,7 @@ def _create(
         ],
     )
     monkeypatch.setattr(
-        viewer,
+        vrl,
         "_ensure_live_account_for_deployment",
         lambda account_id: {
             "id": account_id,
@@ -613,7 +613,7 @@ def _create(
         },
     )
     created: list[Any] = []
-    monkeypatch.setattr(viewer, "create_live_deployment", lambda d: created.append(d) or d)
+    monkeypatch.setattr(vrl, "create_live_deployment", lambda d: created.append(d) or d)
     response = TestClient(viewer.app).post(
         "/api/live/deployments",
         json={
@@ -698,7 +698,7 @@ def _activate(monkeypatch: pytest.MonkeyPatch, did: str, *, broker_confirms_demo
         broker_calls.append(account_id)
         return broker_confirms_demo
 
-    monkeypatch.setattr(viewer, "_reverify_account_against_broker", _reverify)
+    monkeypatch.setattr(vrl, "_reverify_account_against_broker", _reverify)
     response = TestClient(viewer.app).put(
         f"/api/live/deployments/{did}/status",
         json={"status": "ACTIVE", "confirmation": {"confirmed_deployment_id": did}},

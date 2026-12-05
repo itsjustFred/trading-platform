@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+import viewer.http_helpers
 
 
 def _read(path: str) -> str:
@@ -53,10 +54,10 @@ def test_legacy_hook_injection_is_explicit_not_import_time():
 
     before = legacy._create_task_record
     viewer_main.install_legacy_task_hooks()
-    assert legacy._create_task_record is viewer_main._create_task_record
-    assert legacy._get_task is viewer_main._get_task
-    assert legacy._update_task_fields is viewer_main._update_task_fields
-    assert legacy._mark_task_finished is viewer_main._mark_task_finished
+    assert legacy._create_task_record is viewer.http_helpers._create_task_record
+    assert legacy._get_task is viewer.http_helpers._get_task
+    assert legacy._update_task_fields is viewer.http_helpers._update_task_fields
+    assert legacy._mark_task_finished is viewer.http_helpers._mark_task_finished
 
 
 def test_agent_task_runner_does_not_redirect_process_global_streams():

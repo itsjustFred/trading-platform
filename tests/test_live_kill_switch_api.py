@@ -15,6 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import viewer.main as viewer_main_module
+import viewer.routers.live
 from shared.database import (
     list_live_control_audit,
     read_live_kill_switch_scopes,
@@ -86,8 +87,10 @@ def test_a_failed_history_read_is_marked_not_fatal(client, monkeypatch) -> None:
     def _unreadable(scope: str) -> None:
         raise OSError("database is unavailable")
 
+    import viewer.live_control as live_control_module
+
     monkeypatch.setattr(
-        viewer_main_module, "get_live_kill_switch_state", _unreadable
+        live_control_module, "get_live_kill_switch_state", _unreadable
     )
 
     response = client.get("/api/live/kill-switch")
@@ -248,7 +251,7 @@ def test_a_failed_halt_write_is_audited_not_silent(client, monkeypatch) -> None:
     def _broken(*args: object, **kwargs: object) -> None:
         raise OSError("database is unavailable")
 
-    monkeypatch.setattr(viewer_main_module, "set_live_kill_switch", _broken)
+    monkeypatch.setattr(viewer.routers.live, "set_live_kill_switch", _broken)
 
     with TestClient(viewer_main_module.app, raise_server_exceptions=False) as raw:
         response = _halt(raw, scope=ACCOUNT, mode="entries")
@@ -267,7 +270,7 @@ def test_a_failed_resume_write_is_audited_not_silent(client, monkeypatch) -> Non
     def _broken(*args: object, **kwargs: object) -> None:
         raise OSError("database is unavailable")
 
-    monkeypatch.setattr(viewer_main_module, "clear_live_kill_switch", _broken)
+    monkeypatch.setattr(viewer.routers.live, "clear_live_kill_switch", _broken)
 
     with TestClient(viewer_main_module.app, raise_server_exceptions=False) as raw:
         response = raw.post(
