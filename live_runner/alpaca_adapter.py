@@ -3790,6 +3790,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         accepted cancel reads back ``canceled``/``pending_cancel`` - and a leg
         that resumes next session on a now-flat symbol is the sweeps' job,
         where ``_SWEEP_GONE_LEG_STATUSES`` keeps it resting.
+
+        The listing itself is account-wide (``_list_open_orders`` carries no
+        symbol), so *this* set is what scopes the answer: it is the only
+        filter on the ids, and the caller's intersection with the plan is
+        what keeps another symbol's orders from holding this exit open.
         """
         orders = await self._listed_working_orders(client, {symbol})
         ids: set[str] = set()

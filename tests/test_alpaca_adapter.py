@@ -5092,19 +5092,25 @@ def test_a_leg_under_a_parent_that_has_not_filled_is_not_resting() -> None:
     assert legs == []
 
 
-def test_working_ids_for_symbol_excludes_terminal_parents_and_legs() -> None:
+@pytest.mark.parametrize("status", sorted(_TERMINAL_ORDER_STATUSES))
+def test_working_ids_for_symbol_excludes_terminal_parents_and_legs(status: str) -> None:
     """The post-cancel re-read names only items that can still work.
 
     ``_working_ids_for_symbol`` feeds the exit plan's bounded cancel wait; a
     filled parent or a settled sibling leg is not "still working" just because
-    it shares a listing with a live leg (#606 review nit).
+    it shares a listing with a live leg (#606 review nit). Parametrized over
+    the whole general terminal set: a filter spelled as a subset -
+    ``replaced`` is the one a hardcoded list drops - holds the exit open on an
+    order the plan never cancelled, and the live leg is asserted visible so
+    the test cannot pass by excluding everything.
     """
     client = _BracketPositionClient(positions=[_FakePosition("AAPL", 10.0)])
-    client.parent.legs[1].status = "canceled"
+    client.parent.legs[1].status = status
 
     ids = asyncio.run(_adapter(client)._working_ids_for_symbol(client, "AAPL"))
 
-    assert ids == {"tp-leg"}
+    assert "sl-leg" not in ids
+    assert "tp-leg" in ids
 
 
 def test_the_exits_cancel_readers_agree_on_the_terminal_boundary() -> None:
@@ -5163,6 +5169,51 @@ def test_the_resting_boundary_names_every_alpaca_status() -> None:
     assert frozenset(_SWEEP_GONE_LEG_STATUSES) | frozenset(
         _NON_TERMINAL_LEG_STATUSES
     ) == {status.value for status in OrderStatus}
+
+
+def test_the_held_leg_scan_is_scoped_to_the_symbols_asked_for() -> None:
+    """The ``status=all`` held-leg scan reads only the symbols it was given.
+
+    Both sweeps hand this scan a symbol set - the flatten its position's, the
+    orphan sweep ``None`` because account-wide is its whole job - and the
+    scan's 20-page budget is what bounds a mature account's history. An
+    unscoped scan spends that budget on other symbols' orders and then fails
+    the sweep closed on a page it never needed, so the scope is pinned rather
+    than left to the API filter (#606 mutation survivors).
+    """
+    aapl_stop = _FakeOrder(
+        "aapl-stop", "AAPL", "sell", order_type="stop", status="held", qty=1.0
+    )
+    msft_stop = _FakeOrder(
+        "msft-stop", "MSFT", "sell", order_type="stop", status="held", qty=1.0
+    )
+    aapl_parent = _FakeOrder(
+        "aapl-parent",
+        "AAPL",
+        "buy",
+        order_type="market",
+        status="filled",
+        legs=[aapl_stop],
+    )
+    msft_parent = _FakeOrder(
+        "msft-parent",
+        "MSFT",
+        "buy",
+        order_type="market",
+        status="filled",
+        legs=[msft_stop],
+    )
+    client = _FakeTradingClient(
+        parents=[aapl_parent, msft_parent],
+        positions=[_FakePosition("AAPL", 10.0)],
+    )
+    adapter = _adapter(client)
+
+    parents = asyncio.run(adapter._list_filled_parents_with_held_legs(client, {"AAPL"}))
+    legs = asyncio.run(adapter._list_resting_legs(client, symbols={"AAPL"}))
+
+    assert [order.id for order in parents] == ["aapl-parent"]
+    assert [leg.leg.id for leg in legs] == ["aapl-stop"]
 
 
 def test_the_sweep_gone_set_never_names_a_working_order() -> None:
