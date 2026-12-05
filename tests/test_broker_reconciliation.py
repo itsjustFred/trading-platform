@@ -3579,6 +3579,8 @@ def test_a_skipped_pass_serves_position_check_verified_false(
         manager, [deployment], {ACCOUNT_ID: hedged_without_resolver}
     )[ACCOUNT_ID]
     assert skipped.position_findings == ()
+    # `ok` is a deliberate choice too: the net floor reconciled, which is what
+    # `ok` reports. PINNED so the skipped-pass green cannot change implicitly.
     assert skipped.ok is True
     assert skipped.position_check_verified is False
     assert skipped.to_dict()["position_check_verified"] is False

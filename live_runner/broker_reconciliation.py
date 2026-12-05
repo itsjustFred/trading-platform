@@ -1366,6 +1366,7 @@ class BrokerReconciliationManager:
         phase_deadline = asyncio.get_running_loop().time() + (
             POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS
         )
+        phase_started = asyncio.get_running_loop().time()
         loop_now = asyncio.get_running_loop().time
 
         def remaining_phase_seconds(default: float) -> float:
@@ -1690,8 +1691,10 @@ class BrokerReconciliationManager:
         # tracked in ``pending`` (a still-running read skips the rest, a hung
         # one fails the NEXT pass closed instead of stacking threads). A lot
         # the budget cannot reach is unverified, never silently resolved.
-        loop = asyncio.get_running_loop()
-        resolver_deadline = loop.time() + POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS
+        # The SAME deadline the account-type and ledger reads spent from: a
+        # second, independent window here would let one account spend twice the
+        # bound, and accounts reconcile sequentially.
+        resolver_deadline = phase_deadline
         resolver_lookups = 0
         claims_via_persisted = 0
         claims_via_resolver = 0
@@ -1736,7 +1739,7 @@ class BrokerReconciliationManager:
                 position_id = persisted[0]
             else:
                 resolved_via = RESOLVED_VIA_RESOLVER
-                resolver_budget_left = resolver_deadline - loop.time()
+                resolver_budget_left = resolver_deadline - loop_now()
                 if (
                     resolver_lookups >= MAX_POSITION_RESOLVER_LOOKUPS
                     or resolver_budget_left <= 0
@@ -2007,6 +2010,9 @@ class BrokerReconciliationManager:
                     "claims_via_persisted_id": claims_via_persisted,
                     "claims_via_opener_resolver": claims_via_resolver,
                     "position_findings": len(findings),
+                    "phase_seconds": round(
+                        asyncio.get_running_loop().time() - phase_started, 3
+                    ),
                     "verified": True,
                 }
             },

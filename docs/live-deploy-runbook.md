@@ -863,10 +863,13 @@ true` on its own means this pass found drift and nothing more, and a pass
 logs its shape (open lots, attribution rows, resolver lookups, findings) at
 INFO so a growing ledger is visible.
 
-The opener resolver may read a position's order list at the broker, so one
-pass makes at most 10 resolver calls - one call can read several positions'
-order lists of that symbol, each bounded by its own broker timeout and the
-phase's 60s deadline. Lots the budget cannot reach are reported as
+The whole per-position phase - the account-type read, both ledger reads and the
+resolver lookups - shares ONE deadline, so one account cannot spend twice the
+bound while later accounts' halts wait behind it; the pass's INFO line records
+the phase's elapsed seconds. Within it the opener resolver may read a
+position's order list at the broker, so one pass makes at most 10 resolver
+calls - one call can read several positions' order lists of that symbol, each
+bounded by its own broker timeout and the phase's shared deadline. Lots the budget cannot reach are reported as
 `position_attribution_unreadable` - named by symbol and signal id - rather
 than silently passing, and the report returns to clean once the legacy lots
 close. The pass's INFO line records how many claims were answered by a
