@@ -2725,6 +2725,35 @@ def test_pending_filling_between_the_cap_reads_still_counts(isolated_db):
     assert adapter.submitted_signal is None
 
 
+def test_same_side_pending_replace_at_the_account_cap_is_refused(
+    isolated_db,
+):
+    """#562 documented divergence, pinned: the account cap counts the resting
+    pending the incoming same-side signal would supersede — the gate has no
+    supersede information, only the account's resting book — so a replace at
+    the cap is REFUSED. That is over-refusal (the stale pending keeps its
+    slot and the next pass retires it), never under-counting; the internal
+    runner's per-symbol cap still subtracts exactly those pendings, so the
+    re-signal is emitted and the gate refuses it. Pinned so the asymmetry
+    between the two caps is a visible contract rather than an accident."""
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=1)
+    _seed_account_deployments(database, deployment)
+    working = {_persist_pending_entry(database, str(deployment.id))}
+    adapter = _PositionsAdapter(working=working)
+
+    with pytest.raises(PositionLimitError) as excinfo:
+        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert excinfo.value.scope == "account"
+    # The one slot is the resting pending the replaced order would vacate.
+    assert excinfo.value.count == 1
+    assert excinfo.value.limit == 1
+    assert adapter.submitted_signal is None
+
+
 def test_a_deployment_the_listing_misses_still_counts_its_pendings(
     isolated_db, monkeypatch
 ):

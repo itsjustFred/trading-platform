@@ -712,7 +712,12 @@ class EntryGate:
         if rounded_level != spec.level:
             self._metadata[PENDING_ENTRY_LEVEL_KEY] = rounded_level
         # The stored spec carries the rounded level: it is the single
-        # source of truth for the resting trigger downstream.
+        # source of truth for the resting trigger downstream. No step after
+        # ``_step_stop_loss_take_profit_guard`` may move it again — that guard
+        # is the ONLY check that a resting order's SL/TP sit on the correct
+        # side of its level (pendings skip the deviation gate's side check),
+        # so a post-guard level change would rest a bracket that fills into an
+        # immediate stop-out (#562 pre-mortem).
         self._pending_spec = replace(spec, level=rounded_level)
 
     def _step_stop_loss_take_profit_guard(self) -> None:

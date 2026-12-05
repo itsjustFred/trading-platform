@@ -189,10 +189,12 @@ refused whether or not its level is already crossed), and crypto stays
 refused under the #241
 split. Lifecycle mirrors the engine: a new pending entry supersedes every
 resting pending for the symbol and a MARKET entry cancels only opposite-side
-pendings — the runner cancels the superseded refs BEFORE submitting the new
-order (the engine retires only once the superseding order exists; live
-chooses no-coexistence over keeping a stale pending through a refused
-submit), skips the new entry when the cancel cannot be proven complete, and
+pendings — the runner cancels the superseded refs INSIDE the submission
+section, immediately before ``adapter.submit_order`` and after every
+validation and halt re-check (the engine retires only once the superseding
+order exists; live chooses no-coexistence over keeping a stale pending
+through a refused submit), skips the new entry when the cancel cannot be
+proven complete, and
 sweeps expiry on every evaluation pass — wall-clock expiry even without a
 new bar. Documented divergences from the engine: on session-bound symbols
 a bar-count expiry is converted on the NOMINAL bar grid, approximating
