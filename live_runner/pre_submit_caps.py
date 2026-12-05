@@ -379,11 +379,13 @@ async def safe_max_leverage(adapter: BaseLiveAdapter, symbol: str) -> float | No
 
 
 def _usable_cap_number(value: Any) -> float | None:
-    """A present broker/setting figure as a usable positive-or-zero float.
+    """A present broker/setting figure as a usable non-negative float.
 
     ``None`` covers every unusable reading — boolean (``float(True)`` is
-    ``1.0``), unparseable, non-finite or out of range — so callers degrade
-    through their documented fallback; the caller logs the raw value.
+    ``1.0``), unparseable, non-finite, negative or out of range — so
+    callers degrade through their documented fallback; the caller logs
+    the raw value. Callers still enforce their own ``<= 0``/``< 0`` rule
+    on top (a zero leverage or step is unusable even though it parses).
     """
     if is_bool_value(value):
         return None
@@ -391,7 +393,7 @@ def _usable_cap_number(value: Any) -> float | None:
         number = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
-    return number if math.isfinite(number) else None
+    return number if math.isfinite(number) and number >= 0 else None
 
 
 async def _safe_used_margin(adapter: BaseLiveAdapter) -> float | None:
