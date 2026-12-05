@@ -742,6 +742,80 @@ def _stamp_cell_provenance(
         )
 
 
+def _finalize_cell_artifact(
+    backtest_result: BacktestResult,
+    request: CellRequest,
+    routing: dict[str, bool],
+    *,
+    start_date: str,
+    end_date: str,
+) -> dict[str, Any]:
+    """Stamp identity/provenance, attach equity and stats, persist the artifact.
+
+    Returns the cell identity the grid row reports.
+    """
+    backtest_result.meta.id = build_run_id(request.strategy, request.symbol, request.timeframe)
+    if not request.keep_indicators:
+        backtest_result.indicators = []
+    # Stamp the identity AFTER the run (and after any auto-download above) so
+    # it describes the data this artifact was actually computed from.
+    identity = _cell_identity(request, start_date, end_date)
+    meta_data = (
+        backtest_result.meta.data
+        if isinstance(backtest_result.meta.data, dict)
+        else {}
+    )
+    backtest_result.meta.data = {**meta_data, GRID_IDENTITY_KEY: identity}
+    _stamp_cell_provenance(
+        backtest_result,
+        request.engine,
+        pin_fallback=bool(routing.get("pin_fallback")),
+        spec_inexpressible=bool(routing.get("spec_inexpressible")),
+    )
+    # ``attach_daily_equity`` is NOT idempotent: a second pass feeds the
+    # curve the first pass adopted (calendar fill or reconciled engine
+    # daily) back in as the engine curve, which diverges whenever that
+    # curve fails the density gate. A routed cell already had it applied
+    # inside ``run_job`` before ``result.json`` was written. Every attach
+    # path stamps ``meta.data["equity_frequency"]`` and no engine sets it,
+    # so deriving the skip from the artifact — not a routing flag — stays
+    # correct even if ``run_job``'s post-processing order ever changes.
+    # ``merge_canonical_stats`` IS idempotent (canonical keys always win
+    # over a fresh recompute) and must run on both paths: for a routed
+    # cell it recomputes stats after the ``execution_context`` strip
+    # above removed the venue inputs the legacy artifact never carried.
+    cell_meta = (
+        backtest_result.meta.data
+        if isinstance(backtest_result.meta.data, dict)
+        else {}
+    )
+    if "equity_frequency" not in cell_meta:
+        attach_daily_equity(backtest_result, start=start_date, end=end_date)
+    merge_canonical_stats(backtest_result)
+    # Save to the exact path the cell record reports (result["output"]), so the
+    # persisted artifact and the grid row can never diverge.
+    backtest_result.save(output_path_for(request.output_dir, backtest_result.meta.id))
+    if request.save_sqlite:
+        try:
+            save_result_to_sqlite(backtest_result)
+        except Exception as exc:  # except-kind: best-effort - SQLite persist is best-effort
+            logger.warning("Could not persist grid cell to SQLite: %s", exc, exc_info=True)
+    return identity
+
+
+def _resolve_cell_dates(request: CellRequest, normalized_timeframe: str) -> tuple[str, str]:
+    """The cell's start/end, filling a missing bound from the stored data."""
+    start_date = request.start
+    end_date = request.end
+    if not start_date or not end_date:
+        detected_start, detected_end = _detect_date_range(
+            request.symbol, normalized_timeframe, request.data_dir
+        )
+        start_date = start_date or detected_start
+        end_date = end_date or detected_end
+    return start_date, end_date
+
+
 def _run_backtest_in_process_body(
     request: CellRequest, routing: dict[str, bool] | None = None
 ) -> dict[str, Any]:
@@ -760,8 +834,6 @@ def _run_backtest_in_process_body(
     symbol = request.symbol
     timeframe = request.timeframe
     data_dir = request.data_dir
-    keep_indicators = request.keep_indicators
-    save_sqlite = request.save_sqlite
     intrabar_resolution = request.intrabar_resolution
     strategy_type = detect_strategy_type(Path(strategy).resolve())
     if strategy_type == StrategyType.SIGNAL_PROCESSOR:
@@ -770,12 +842,7 @@ def _run_backtest_in_process_body(
         )
 
     normalized_timeframe = normalize_timeframe_value(timeframe)
-    start_date = request.start
-    end_date = request.end
-    if not start_date or not end_date:
-        detected_start, detected_end = _detect_date_range(symbol, normalized_timeframe, data_dir)
-        start_date = start_date or detected_start
-        end_date = end_date or detected_end
+    start_date, end_date = _resolve_cell_dates(request, normalized_timeframe)
 
     downloaded = ensure_backtest_data(
         symbols=[symbol],
@@ -828,52 +895,13 @@ def _run_backtest_in_process_body(
             start_date=start_date,
             end_date=end_date,
         )
-    backtest_result.meta.id = build_run_id(strategy, symbol, timeframe)
-    if not keep_indicators:
-        backtest_result.indicators = []
-    # Stamp the identity AFTER the run (and after any auto-download above) so
-    # it describes the data this artifact was actually computed from.
-    identity = _cell_identity(request, start_date, end_date)
-    meta_data = (
-        backtest_result.meta.data
-        if isinstance(backtest_result.meta.data, dict)
-        else {}
-    )
-    backtest_result.meta.data = {**meta_data, GRID_IDENTITY_KEY: identity}
-    _stamp_cell_provenance(
+    identity = _finalize_cell_artifact(
         backtest_result,
-        request.engine,
-        pin_fallback=pin_fallback,
-        spec_inexpressible=spec_inexpressible,
+        request,
+        routing,
+        start_date=start_date,
+        end_date=end_date,
     )
-    # ``attach_daily_equity`` is NOT idempotent: a second pass feeds the
-    # curve the first pass adopted (calendar fill or reconciled engine
-    # daily) back in as the engine curve, which diverges whenever that
-    # curve fails the density gate. A routed cell already had it applied
-    # inside ``run_job`` before ``result.json`` was written. Every attach
-    # path stamps ``meta.data["equity_frequency"]`` and no engine sets it,
-    # so deriving the skip from the artifact — not a routing flag — stays
-    # correct even if ``run_job``'s post-processing order ever changes.
-    # ``merge_canonical_stats`` IS idempotent (canonical keys always win
-    # over a fresh recompute) and must run on both paths: for a routed
-    # cell it recomputes stats after the ``execution_context`` strip
-    # above removed the venue inputs the legacy artifact never carried.
-    cell_meta = (
-        backtest_result.meta.data
-        if isinstance(backtest_result.meta.data, dict)
-        else {}
-    )
-    if "equity_frequency" not in cell_meta:
-        attach_daily_equity(backtest_result, start=start_date, end=end_date)
-    merge_canonical_stats(backtest_result)
-    # Save to the exact path the cell record reports (result["output"]), so the
-    # persisted artifact and the grid row can never diverge.
-    backtest_result.save(output_path_for(request.output_dir, backtest_result.meta.id))
-    if save_sqlite:
-        try:
-            save_result_to_sqlite(backtest_result)
-        except Exception as exc:  # except-kind: best-effort - SQLite persist is best-effort
-            logger.warning("Could not persist grid cell to SQLite: %s", exc, exc_info=True)
 
     return {
         "grid_identity": identity["fingerprint"],
