@@ -5782,6 +5782,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         waits for Alpaca to settle accepted cancels, on top of its order
         reads and cancels. Replaces and trailing amendments queued behind a
         sweep wait that long out.
+
+        The worst case scales with the number of symbols: a kill-switch
+        FLATTEN or STOPPED enforcement holds the *account* order-placement
+        lock - which every one of those per-symbol sweeps runs inside - for
+        the whole pass, so N stuck symbols means N verify windows back to
+        back. Other waiters on that lock time out at
+        ``ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`` (120 s), refuse rather than
+        size or submit on a stale read, and are retried next tick (#574).
         """
         loop = asyncio.get_running_loop()
         state = getattr(self, "_order_book_lock_state", None)
