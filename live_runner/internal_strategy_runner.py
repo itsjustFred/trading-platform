@@ -919,10 +919,16 @@ class InternalStrategyRunner:
         if not refs:
             return
         try:
-            async with _mutation_gate_or_admit(self._mutation_gate) as may_mutate:
-                if not may_mutate:
-                    return
-                async with account_order_placement(str(deployment.account_id)):
+            # The account lock is outermost so the gate verdict is read after
+            # the last blocking wait, immediately before the broker call: a
+            # shutdown requested while queued on the lock must still refuse
+            # the cancel, not slip through on a verdict taken before the wait.
+            async with account_order_placement(str(deployment.account_id)):
+                async with _mutation_gate_or_admit(
+                    self._mutation_gate
+                ) as may_mutate:
+                    if not may_mutate:
+                        return
                     outcome = await adapter.cancel_orders(refs, symbol=symbol)
         except Exception as exc:  # except-kind: money-decision
             logger.exception(
