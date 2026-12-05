@@ -1469,6 +1469,45 @@ def test_flatten_abandons_when_the_cancel_stays_listed_past_the_verify_window(
     assert client.submitted == []
 
 
+def test_the_verify_window_itself_covers_papers_settle_lag(monkeypatch) -> None:
+    """Pin the window's size, not just its shape (#569, #574).
+
+    Every other test here shrinks ``_CANCEL_VERIFY_INTERVAL_SECONDS`` to
+    0.001, so "tuning" either constant down would bring the #569 regression
+    back with green CI. This one keeps the production constants and records
+    the sleeps a never-settling book actually waits through: the window must
+    stay >= ~2.5x the ~1.0 s paper lag, read exactly
+    ``_CANCEL_VERIFY_ATTEMPTS`` times, and never sleep after the last read.
+    """
+    sleeps: list[float] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    reads = 0
+
+    async def _never_clears() -> list[object]:
+        nonlocal reads
+        reads += 1
+        return [object()]
+
+    monkeypatch.setattr(alpaca_module.asyncio, "sleep", _record_sleep)
+
+    orders, cleared = asyncio.run(
+        alpaca_module._reread_book_until_clear(
+            _never_clears, lambda book: bool(book)
+        )
+    )
+
+    assert cleared is False
+    assert orders
+    assert reads == alpaca_module._CANCEL_VERIFY_ATTEMPTS
+    # One interval between reads and none after the last: the total wait is
+    # (attempts - 1) x interval and must keep covering the observed ~1.0 s.
+    assert sleeps == [alpaca_module._CANCEL_VERIFY_INTERVAL_SECONDS] * (reads - 1)
+    assert sum(sleeps) >= 2.5
+
+
 def test_flatten_succeeds_when_the_close_fills_inside_the_verify_window(
     monkeypatch,
 ) -> None:
@@ -1869,14 +1908,15 @@ def test_the_orphan_sweep_verifies_the_cancels_it_sent(monkeypatch) -> None:
     # The held leg is only visible under its filled parent, so the verification
     # cannot be an open-orders re-read: it has to be the whole working book.
     # The bounded verify re-reads it, so there is one ``status=all`` listing
-    # before the cancels plus one per verify poll.
+    # before the cancels plus exactly one per verify poll - a never-settling
+    # book polls the full ``_CANCEL_VERIFY_ATTEMPTS`` window (#574).
     verified_with = [
         request
         for request in client.order_filters
         if str(getattr(getattr(request, "status", None), "value", "open")).lower()
         == "all"
     ]
-    assert len(verified_with) > 2
+    assert len(verified_with) == 1 + alpaca_module._CANCEL_VERIFY_ATTEMPTS
     assert verified_with[-1].nested is True
 
 
