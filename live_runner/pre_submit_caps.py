@@ -95,7 +95,7 @@ from live_runner.exit_signals import is_exit_order, round_exit_qty_down
 from risk.live import entry_gate_settings, resolve_live_levels
 from shared.logging import get_logger
 from shared.models import LiveDeploymentConfig, LiveSignal
-from shared.money import MoneyParseError, is_bool_value
+from shared.money import MoneyParseError, is_bool_value, parse_money
 
 if TYPE_CHECKING:
     from risk.config import RiskConfig
@@ -459,15 +459,16 @@ def _adapter_qty_step(adapter: BaseLiveAdapter, symbol: str) -> float | None:
 
 
 def _broker_number(value: Any, field: str) -> float:
-    """One broker-supplied figure as a float; ``is_bool_value`` refuses first.
+    """One broker-supplied figure as a float; ``parse_money`` refuses first.
 
     (#601) ``float(True)`` is ``1.0`` — a boolean pip value or equity used to
     pass the finite checks and compute caps on fabricated figures (a $1
     pip_value understates notional ~1000x and lifts the leverage ceiling).
     """
-    if is_bool_value(value):
-        raise MoneyParseError(f"{field} must be a number, got {value!r}")
-    return float(value)
+    try:
+        return parse_money(value)
+    except MoneyParseError as exc:
+        raise MoneyParseError(f"{field} must be a number, got {value!r}") from exc
 
 
 async def _verify_broker_facts(

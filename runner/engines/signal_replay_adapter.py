@@ -32,7 +32,7 @@ from shared.models import (
     Trade,
     TradeExit,
 )
-from shared.money import is_bool_value, parse_money
+from shared.money import MoneyParseError, parse_money, parse_optional
 from shared.trailing import (
     REPLAY_SUPPORTED_TRAILING_MODES,
     TRAILING_SL_CONFIG_METADATA_KEY,
@@ -61,27 +61,29 @@ def _to_timestamp(value: Any) -> pd.Timestamp:
     return pd.Timestamp(ts)
 
 
+def _positive_price_or_refuse(parsed: float | None, value: Any, field: str) -> float | None:
+    """The ``> 0`` half of the payload price rule, shared by both helpers."""
+    if parsed is not None and parsed <= 0:
+        raise ValueError(f"{field} must be finite and > 0, got {value!r}")
+    return parsed
+
+
 def _to_optional_price(value: Any, field: str) -> float | None:
     """An optional payload price level: ``None`` only when the field is absent.
 
-    # (#601) a present-but-unusable level refuses — NaN used to map to "absent"
+    (#601) a present-but-unusable level refuses — NaN used to map to "absent"
     (a guessed fallback stop downstream), ``float(True)`` became ``1.0``,
     and ``inf`` slipped past ``pd.isna``. A present level must be a finite
     price ``> 0``; both callers (``stop_loss``/``take_profit``) are prices,
     so the positivity check lives here rather than being re-guarded per
-    call site (code-review on #601).
+    call site (code-review on #601). The bool/parse/finite discipline is
+    ``shared.money.parse_optional``; only the ``> 0`` price rule is local.
     """
-    if value is None:
-        return None
-    if is_bool_value(value):
-        raise ValueError(f"{field} must be finite and > 0, got {value!r}")
     try:
-        numeric = float(value)
-    except (TypeError, ValueError, OverflowError) as exc:
+        parsed = parse_optional(value)
+    except MoneyParseError as exc:
         raise ValueError(f"{field} must be finite and > 0, got {value!r}") from exc
-    if not math.isfinite(numeric) or numeric <= 0:
-        raise ValueError(f"{field} must be finite and > 0")
-    return numeric
+    return _positive_price_or_refuse(parsed, value, field)
 
 
 def _to_required_price(value: Any, field: str) -> float:
@@ -91,15 +93,13 @@ def _to_required_price(value: Any, field: str) -> float:
     non-finite or unparseable value raises naming the field; there is no
     "absent" for a required price.
     """
-    if is_bool_value(value):
-        raise ValueError(f"{field} must be finite and > 0, got {value!r}")
     try:
-        price = float(value)
-    except (TypeError, ValueError, OverflowError) as exc:
+        parsed = parse_money(value)
+    except MoneyParseError as exc:
         raise ValueError(f"{field} must be finite and > 0, got {value!r}") from exc
-    if not math.isfinite(price) or price <= 0:
-        raise ValueError(f"{field} must be finite and > 0")
-    return price
+    result = _positive_price_or_refuse(parsed, value, field)
+    assert result is not None  # parse_money never returns None
+    return result
 
 
 def _coerce_action(value: Any) -> str:

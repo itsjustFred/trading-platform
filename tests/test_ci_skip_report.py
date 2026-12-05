@@ -1216,20 +1216,10 @@ def test_every_must_not_skip_pattern_matches_a_real_module() -> None:
         for path in tests_dir.rglob("test_*.py")
         if "__pycache__" not in path.parts
     }
-    # Pre-existing prefixes that match no module on this base (family
-    # guards for suites not present here). Anything else matching no
-    # module is a silently escaped guard and must fail here.
-    # ``test_credential``'s suite was consolidated into
-    # ``test_accounts_env`` by #600 — that successor is already guarded
-    # by its own ``^tests\.test_accounts_env`` pattern.
-    known_dead = {
-        r"^tests\.test_cross_engine",
-        r"^tests\.test_replay_supertrend",
-        r"^tests\.test_credential",
-    }
+    # A pattern matching no module on disk is a silently escaped guard —
+    # dead family prefixes are deleted from MUST_NOT_SKIP_PATTERNS rather
+    # than allowlisted (review on #601).
     for pattern in MUST_NOT_SKIP_PATTERNS:
-        if pattern.pattern in known_dead:
-            continue
         assert any(
             pattern.search(module) for module in modules
         ), f"{pattern.pattern} matches no test module"
