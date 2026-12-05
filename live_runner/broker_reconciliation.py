@@ -673,6 +673,24 @@ def _finding_signature(findings: list[ReconciliationFinding]) -> str:
     )
 
 
+#: Position-finding classes that never count as drift for the streak: the
+#: ambiguity and unreadable classes and the degraded-mode reasons. They are
+#: named explicitly, because ``reason`` is also DESCRIPTIVE on a genuinely
+#: drifted finding - ``position_lot_missing`` names a persisted id that points
+#: at another symbol's position, which is real attribution drift, not a degraded
+#: mode, and "has a reason" is not the filter.
+_NOT_DRIFT_KINDS = frozenset(
+    {"position_attribution_ambiguous", "position_attribution_unreadable"}
+)
+_NOT_DRIFT_REASONS = frozenset(
+    {
+        "resolver_budget_exhausted",
+        "read_in_flight",
+        "position_row_unreadable",
+    }
+)
+
+
 def _confirmed_position_drift(
     findings: list[ReconciliationFinding],
     position_findings: list[ReconciliationFinding],
@@ -698,12 +716,8 @@ def _confirmed_position_drift(
     drift_classes = [
         finding
         for finding in position_findings
-        if finding.detail.get("reason") is None
-        and finding.kind
-        not in {
-            "position_attribution_ambiguous",
-            "position_attribution_unreadable",
-        }
+        if finding.kind not in _NOT_DRIFT_KINDS
+        and finding.detail.get("reason") not in _NOT_DRIFT_REASONS
     ]
     return bool(findings) or bool(drift_classes)
 
@@ -1151,7 +1165,9 @@ class BrokerReconciliationManager:
         # went out, and whether the last pass verified that account at all
         # (a wedged read makes it unverified, which is a distinct operator
         # story from drift).
-        self._position_mismatch_paged_at: dict[str, float] = {}
+        # account -> digest -> the instant that set last paged, so a genuinely
+        # different finding set pages at once while a repeating one is bounded.
+        self._position_mismatch_paged_at: dict[str, dict[str, float]] = {}
         # The report-only per-position phase's in-flight reads, kept apart from
         # ``_pending_reads`` on purpose: a hung order-list read there must not
         # make the NET pass unreadable and count a streak that halts entries
@@ -2342,7 +2358,9 @@ class BrokerReconciliationManager:
                 self._position_finding_unchanged_since[account_id] = loop_now
             if changed or re_page:
                 page_now = asyncio.get_running_loop().time()
-                last_page = self._position_mismatch_paged_at.get(account_id)
+                last_page = self._position_mismatch_paged_at.setdefault(
+                    account_id, {}
+                ).get(signature)
                 rate_limited = (
                     changed
                     and last_page is not None
@@ -2367,7 +2385,9 @@ class BrokerReconciliationManager:
                         },
                     )
                 else:
-                    self._position_mismatch_paged_at[account_id] = page_now
+                    self._position_mismatch_paged_at.setdefault(
+                        account_id, {}
+                    )[signature] = page_now
                     logger.error(
                         "Broker reconciliation found per-position mismatches",
                     extra={

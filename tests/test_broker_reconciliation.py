@@ -2239,11 +2239,11 @@ def test_position_findings_alert_on_change_not_every_pass(
 def test_a_changed_set_inside_the_page_window_logs_info(
     isolated_db, tmp_path, caplog, monkeypatch
 ) -> None:
-    """A structurally oscillating finding set (the mid-pass fill race, a read
-    that sometimes misses its deadline) presents a new digest every pass; the
-    per-account page window bounds that to one page per interval, with the new
-    set carried in the INFO line and the served report instead of flooding the
-    ops channel."""
+    """The page gate is keyed (account, digest): a genuinely DIFFERENT finding
+    set pages at once, and a repeating set is bounded to one page per account
+    per window - the bound that stops an oscillating set from flooding the ops
+    channel, with the repeated set carried in the INFO line and the served
+    report."""
     import live_runner.broker_reconciliation as broker_reconciliation_module
 
     database, _engine, _data_dir = isolated_db
@@ -2283,7 +2283,21 @@ def test_a_changed_set_inside_the_page_window_logs_info(
         )
         assert len(alerts()) == 1
 
-        # A different set inside the window: logged, not paged.
+        # A genuinely different set inside the window pages at once: the gate
+        # is keyed (account, digest), so new drift is never delayed by an older
+        # set on the same account.
+        caplog.clear()
+        _reconcile(
+            manager,
+            deployments,
+            {ACCOUNT_ID: FakeHedgedAdapter(
+                positions=deploy_2, orders=[], stops_supported=False
+            )},
+        )
+        assert len(alerts()) == 1
+        assert alerts()[-1].levelname == "ERROR"
+
+        # The SAME set again inside the window is the bound: logged, not paged.
         caplog.clear()
         _reconcile(
             manager,
@@ -2296,15 +2310,13 @@ def test_a_changed_set_inside_the_page_window_logs_info(
         windowed = [
             record
             for record in caplog.records
-            if record.getMessage().startswith(
-                "Broker reconciliation per-position findings changed within"
+            if record.getMessage() == (
+                "Broker reconciliation per-position findings unchanged"
             )
         ]
         assert windowed
-        assert windowed[-1].levelname == "INFO"
-        assert windowed[-1].data["findings_changed"] is True
 
-        # Outside the window the page goes out again.
+        # Outside the window the same set pages again.
         monkeypatch.setattr(
             broker_reconciliation_module, "POSITION_MISMATCH_MIN_PAGE_SECONDS", 0.0
         )
@@ -3377,6 +3389,16 @@ def test_confirmed_position_drift_filters_the_degraded_classes() -> None:
     assert _confirmed_position_drift([], [drift]) is True
     assert _confirmed_position_drift([], [budget, drift]) is True
     assert _confirmed_position_drift([], [budget, ambiguous, in_flight]) is False
+    # A descriptive `reason` on a genuinely drifted lot (a persisted id naming
+    # another symbol's position) must NOT exclude it: only the named degraded
+    # classes are dropped, and "has a reason" is not the filter.
+    symbol_mismatch = _finding(
+        "position_lot_missing",
+        account_id="a",
+        reason="recorded position 101 is open on MSFT, not AAPL",
+    )
+    assert _confirmed_position_drift([], [symbol_mismatch]) is True
+    assert _confirmed_position_drift([], [drift, symbol_mismatch]) is True
 
 
 def test_a_stalled_pass_reports_whether_the_book_was_verified(
