@@ -930,8 +930,9 @@ bounded by its own broker timeout and the phase's shared deadline. Lots the budg
 `position_attribution_unreadable` - named by symbol and signal id - rather
 than silently passing, and the report returns to clean once the legacy lots
 close. An open position that may belong to such an unverified lot is reported
-with a `reason` (`resolver_budget_exhausted` or `resolver_no_match` when one
-candidate explains it, `unverified_attribution` when several do) and
+with a `reason` (`resolver_budget_exhausted`, `resolver_no_match` or
+`resolver_unreadable` when one candidate explains it,
+`unverified_attribution` when several do) and
 `possible_owner_signal_ids`, so it cannot
 be read as a phantom orphan an operator would close. The pass's INFO line records how many claims were answered by a
 persisted `broker_position_id` versus by the opener resolver, so a green book
@@ -950,10 +951,14 @@ it. Two broker rows for one position id are reported as
 from the pass.
 
 The per-position pass runs outside the account order-placement lock and may
-run concurrently with a live fill. Both ledger reads are issued right after
-the broker snapshot - before compare, the terminal-order lookups and the
-halt machine - so the race window is the snapshot read itself rather than
-the whole slow phase; a finding on a book that is filling
+run concurrently with a live fill. On an account already proven hedged, both
+ledger reads are issued right after the broker snapshot - before compare,
+the terminal-order lookups and the halt machine - so the race window is the
+snapshot read itself rather than the whole slow phase; the first pass (and
+any account whose type is not yet proven) reads them inside the phase,
+after the account-type check, and the ahead-of-the-snapshot prefetch runs
+only on an account an earlier pass already proved hedged. A finding on a
+book that is filling
 mid-pass is a lead to verify, never an action.
 
 `position_lot_qty_mismatch` compares the ledger's own residual attribution
