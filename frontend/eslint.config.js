@@ -21,6 +21,21 @@ export default defineConfig([
     },
   },
   {
+    // Destructive actions confirm through components/ConfirmDialog (built on
+    // the shared Modal), never the browser's blocking window.confirm.
+    files: ['src/**/*.{ts,tsx}'],
+    rules: {
+      'no-restricted-globals': [
+        'error',
+        { name: 'confirm', message: 'Use components/ConfirmDialog instead of window.confirm.' },
+      ],
+      'no-restricted-properties': [
+        'error',
+        { object: 'window', property: 'confirm', message: 'Use components/ConfirmDialog instead of window.confirm.' },
+      ],
+    },
+  },
+  {
     // `react-hooks/incompatible-library` only reports APIs that the React
     // Compiler's inferred memoization must not wrap; the compiler bails out of
     // such a component instead of miscompiling it. This project does not run the

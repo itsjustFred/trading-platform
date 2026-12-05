@@ -12,7 +12,9 @@ import {
 } from "../api/client";
 import { StatCard } from "../components/StatCard";
 import { TradeTable, type TradeTableRow } from "../components/TradeTable";
+import { describeError } from "../lib/errorMessage";
 import { sharpeTone } from "../lib/statFormat";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { RenameModal } from "../components/RenameModal";
 import { OptimizeModal } from "../components/OptimizeModal";
 import { ArrowLeft, ArrowUpRight, PencilLine, Target } from "lucide-react";
@@ -44,7 +46,6 @@ import type {
 import { requireMetricScale } from "../api/metricScale";
 import { formatPValue, pValueColor } from "../utils/stats";
 import { useToast } from "../components/toastContext";
-import { describeError } from "../lib/errorMessage";
 
 const BENCHMARK_SYMBOLS = ["SPY", "QQQ", "IWM", "DIA", "GLD", "TLT", "XAUUSD"];
 const TRADE_PAGE_SIZE = 100;
@@ -161,6 +162,7 @@ export function BacktestDetailPage() {
   const [savingRename, setSavingRename] = useState(false);
   const [renameError, setRenameError] = useState("");
   const [deleting, setDeleting] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 
   useEffect(() => {
     if (!id) return;
@@ -178,7 +180,7 @@ export function BacktestDetailPage() {
         setLoading(false);
       })
       .catch((err) => {
-        setError(err.message || String(err));
+        setError(describeError(err, String(err)));
         setLoading(false);
       });
   }, [id]);
@@ -193,7 +195,7 @@ export function BacktestDetailPage() {
         setHasMoreTrades((rows || []).length >= TRADE_PAGE_SIZE);
       })
       .catch((err) => {
-        setError(err.message || String(err));
+        setError(describeError(err, String(err)));
       })
       .finally(() => {
         setTradesLoading(false);
@@ -254,8 +256,6 @@ export function BacktestDetailPage() {
 
   const handleDelete = async () => {
     if (!id || deleting) return;
-    const confirmed = window.confirm("Delete this backtest?");
-    if (!confirmed) return;
     setDeleting(true);
     try {
       await deleteBacktest(id);
@@ -265,6 +265,7 @@ export function BacktestDetailPage() {
       const message = describeError(error_, "Could not delete backtest");
       showToast(message, "error");
       setDeleting(false);
+      setConfirmDeleteOpen(false);
     }
   };
 
@@ -580,7 +581,7 @@ export function BacktestDetailPage() {
         <div style={{ display: "flex", gap: "10px", flexWrap: "wrap" }}>
           <button
             type="button"
-            onClick={() => void handleDelete()}
+            onClick={() => setConfirmDeleteOpen(true)}
             disabled={deleting}
             style={{
               display: "inline-flex",
@@ -1097,6 +1098,16 @@ export function BacktestDetailPage() {
           ""
         }
         parameters={info?.parameters || {}}
+      />
+      <ConfirmDialog
+        open={confirmDeleteOpen}
+        onClose={() => setConfirmDeleteOpen(false)}
+        onConfirm={() => void handleDelete()}
+        title="Delete backtest?"
+        message="Delete this backtest?"
+        confirmLabel="Delete"
+        busy={deleting}
+        busyLabel="Deleting..."
       />
     </div>
   );

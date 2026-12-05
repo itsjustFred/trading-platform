@@ -494,3 +494,37 @@ test("resume confirms through the dialog and echoes the scope", async () => {
   assert.equal(call.confirmedScope, "acc-1");
 });
 
+
+// ── failure surfacing ────────────────────────────────────────────────────────
+
+test("a failed halt surfaces the server's error message", async () => {
+  await renderPanel({ accounts: [ACCOUNT] });
+  globalThis.__ksApiResponder = () => {
+    throw new Error("daemon refused the halt");
+  };
+
+  await click(findButton("acc-1", "Halt entries"));
+
+  const errorToast = (globalThis.__ksToasts ?? []).find(
+    (toast) => toast.tone === "error",
+  );
+  assert.ok(errorToast, "expected an error toast for the failed halt");
+  assert.match(errorToast.message, /daemon refused the halt/);
+});
+
+test("a failed halt with an empty Error still shows the fallback", async () => {
+  await renderPanel({ accounts: [ACCOUNT] });
+  globalThis.__ksApiResponder = () => {
+    // new Error("") is a real Error with an empty message: describeError must
+    // not surface the blank string and fall through to the generic text.
+    throw new Error("");
+  };
+
+  await click(findButton("acc-1", "Halt entries"));
+
+  const errorToast = (globalThis.__ksToasts ?? []).find(
+    (toast) => toast.tone === "error",
+  );
+  assert.ok(errorToast, "expected an error toast for the failed halt");
+  assert.equal(errorToast.message, "Failed to write the kill switch halt");
+});
