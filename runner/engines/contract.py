@@ -549,13 +549,28 @@ BROKER_VOLUME_REFUSALS_KEY = "broker_volume_refusals"
 #: ``len(symbols) > 1``) — consumers must ``.get()`` it.
 BROKER_VOLUME_DROPPED_KEY = "broker_volume_dropped"
 
-#: ``TradeEngine`` publishes the loss-breaker episode count and the number
-#: of entry signals the ``rules.loss_breaker`` breaker refused (#431) on
-#: ``result.stats``; ``NativeAdapter`` sums both across symbols like the
-#: broker-volume counters. Present only when a ``loss_breaker`` rule is
-#: configured, so rule-free runs keep byte-identical stats.
+#: ``TradeEngine`` publishes the number of NEW breaker latches and the
+#: number of entry signals the ``rules.loss_breaker`` breaker refused
+#: (#431) on ``result.stats``; ``NativeAdapter`` sums both across symbols
+#: like the broker-volume counters. Present only when a ``loss_breaker``
+#: rule is configured, so rule-free runs keep byte-identical stats.
+#:
+#: ``LOSS_BREAKER_TRIPS_KEY`` counts LATCH KINDS, not episodes: one
+#: observation that breaches both the daily and the drawdown limit raises
+#: it by 2 (``test_both_breakers_can_trip_on_one_observation`` pins the
+#: arithmetic), so a sweep comparing it across runs reads latch events.
 LOSS_BREAKER_TRIPS_KEY = "loss_breaker_trips"
 LOSS_BREAKER_REFUSED_ENTRIES_KEY = "loss_breaker_refused_entries"
+
+#: Stats keys each configured rule MUST publish (``NativeAdapter`` refuses
+#: a run whose engine result lacks them, so a rule that publishes nothing
+#: cannot pass the declared-support gate silently). A rule added to
+#: ``supported_rule_names`` must be listed here — the check is
+#: table-driven, not per-rule ``if`` blocks.
+RULE_STAT_KEYS: dict[str, tuple[str, ...]] = {
+    "broker_volume": (BROKER_VOLUME_REFUSALS_KEY,),
+    "loss_breaker": (LOSS_BREAKER_TRIPS_KEY, LOSS_BREAKER_REFUSED_ENTRIES_KEY),
+}
 
 
 # ─── Stats key set (F5) ─────────────────────────────────────────────────────

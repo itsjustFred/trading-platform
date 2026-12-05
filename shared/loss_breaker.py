@@ -125,6 +125,10 @@ def observe_loss_breaker_series(
     zero-equity poll creates no baseline) and the backtest engine skips
     the observation and fails its entry gate closed — so this function
     never stores a non-positive baseline and does not re-check.
+
+    ``state`` is MUTATED IN PLACE and returned (the DB row path builds a
+    private ``LossBreakerSeries`` from the row's columns first, so a
+    caller must not hand this an object it shares with anyone else).
     """
     equity_value = float(equity)
     if not math.isfinite(equity_value):

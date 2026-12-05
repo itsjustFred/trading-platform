@@ -478,7 +478,26 @@ def expand_jobs(spec: JobSpec) -> list[JobSpec]:
     Order: params sets (outermost), then symbols, then timeframes. Identical
     ``(symbol, timeframe, params)`` combinations are collapsed so a repeated
     entry can never produce two jobs writing the same output directory.
+
+    ``model_copy`` runs no validators, so the spec-level
+    ``rules.loss_breaker`` single-symbol refusal cannot fire on the jobs
+    built here — this seam checks it itself. Today it only ever NARROWS
+    ``symbols`` to one entry (so the check is defence in depth); it is
+    here so a future edit that widens a copy's ``symbols`` — a
+    shared-equity replay reusing this seam to emit multi-symbol jobs, say
+    — cannot silently hand each engine its own per-symbol breaker against
+    the full ``initial_capital`` (the portfolio under-trip #431/#603
+    tracks).
     """
+    if spec.rules is not None and spec.rules.loss_breaker is not None:
+        if len(spec.symbols) != 1:
+            raise ValueError(
+                "rules.loss_breaker requires a single-symbol run: the "
+                "per-symbol jobs each measure the breaker against the full "
+                "initial_capital on their own equity curve, which "
+                "under-trips on a portfolio — an account-level breaker on "
+                "the shared-equity replay is #603"
+            )
     jobs: list[JobSpec] = []
     seen: set[str] = set()
     for params in spec.param_sets:

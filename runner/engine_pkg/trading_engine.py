@@ -4157,7 +4157,7 @@ class TradeEngine:
         self.equity_curve.append(
             EquityPoint(time=self._to_iso(row["timestamp"]), equity=round(float(self.equity), 2))
         )
-        self._observe_loss_breaker(row, i)
+        self._observe_loss_breaker(row, i, curve_point_appended=True)
 
     def _mark_to_market_equity(self, row: pd.Series) -> float:
         """Mark-to-market equity at ``row``'s close.
@@ -4188,7 +4188,7 @@ class TradeEngine:
         if self._loss_breaker_limits is None:
             return
         self.equity = self._mark_to_market_equity(row)
-        self._observe_loss_breaker(row, i)
+        self._observe_loss_breaker(row, i, curve_point_appended=False)
 
     def _loss_breaker_refuses_entry(self) -> bool:
         """Whether ``rules.loss_breaker`` refuses a NEW entry right now.
@@ -4220,7 +4220,9 @@ class TradeEngine:
             return True
         return bool(loss_breaker_breached_kinds(state, limits))
 
-    def _observe_loss_breaker(self, row: pd.Series, i: int) -> None:
+    def _observe_loss_breaker(
+        self, row: pd.Series, i: int, *, curve_point_appended: bool
+    ) -> None:
         """Advance the ``rules.loss_breaker`` series on this bar's close.
 
         Live observes the breaker on every balance poll and latches inside
@@ -4288,37 +4290,51 @@ class TradeEngine:
             # curve (and on the run's last bar the terminal equity and
             # every curve-derived stat in ``stats.json``) reports the
             # pre-flatten mark instead of the post-flatten equity.
-            self._refresh_loss_breaker_curve_point(row)
+            self._refresh_loss_breaker_curve_point(
+                row, curve_point_appended=curve_point_appended
+            )
 
-    def _refresh_loss_breaker_curve_point(self, row: pd.Series) -> None:
+    def _refresh_loss_breaker_curve_point(
+        self, row: pd.Series, *, curve_point_appended: bool
+    ) -> None:
         """Re-mark this bar's equity point after a flatten closed positions.
 
-        A no-op when the last curve point is not this bar's — the flatten
-        ran on the bar's pre-entry observation, so ``_update_equity``
-        still appends the post-flatten point itself. The no-op is checked
-        LOUDLY: it rests on one curve point per bar with unique bar
-        timestamps, and a silent miss would leave the curve (and on the
-        run's last bar the terminal equity and every curve-derived stat)
-        reporting the pre-flatten mark.
+        ``curve_point_appended`` says which observation ran: ``True`` for
+        the end-of-bar one, where this bar's point is already in the curve
+        and MUST be the last one (a miss is a broken invariant, so it is
+        an ERROR); ``False`` for the pre-entry one, where the point is
+        still to come and the last point is legitimately the previous
+        bar's (INFO — ``_update_equity`` appends the post-flatten point
+        itself).
         """
+        bar_time = self._to_iso(row["timestamp"])
         if not self.equity_curve:
             logger.error(
-                "Loss breaker flatten on %s has no equity point to refresh"
-                " at %s — the curve keeps the pre-flatten mark",
+                "Loss breaker flatten on %s at %s has no equity point to "
+                "refresh — the curve keeps the pre-flatten mark",
                 self.symbol,
-                self._to_iso(row["timestamp"]),
+                bar_time,
             )
             return
         point = self.equity_curve[-1]
-        if point.time != self._to_iso(row["timestamp"]):
-            logger.error(
-                "Loss breaker flatten on %s at %s cannot refresh curve point "
-                "%s — expected one point per bar with a unique bar "
-                "timestamp; the curve keeps the pre-flatten mark",
-                self.symbol,
-                self._to_iso(row["timestamp"]),
-                point.time,
-            )
+        if point.time != bar_time:
+            if curve_point_appended:
+                logger.error(
+                    "Loss breaker flatten on %s at %s cannot refresh curve "
+                    "point %s — expected one point per bar with a unique "
+                    "bar timestamp; the curve keeps the pre-flatten mark",
+                    self.symbol,
+                    bar_time,
+                    point.time,
+                )
+            else:
+                logger.info(
+                    "Loss breaker flatten on %s at %s precedes its equity "
+                    "point — _update_equity appends the post-flatten mark "
+                    "below",
+                    self.symbol,
+                    bar_time,
+                )
             return
         self.equity = self._mark_to_market_equity(row)
         point.equity = round(float(self.equity), 2)

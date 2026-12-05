@@ -111,6 +111,38 @@ def load_ohlcv(
     return df if not df.empty else None
 
 
+#: Why ``rules.loss_breaker`` is single-symbol only (#431, follow-up
+#: #603): each symbol's engine runs the breaker on its OWN standalone
+#: equity curve against the FULL ``initial_capital`` — a per-symbol
+#: approximation of what is really a per-ACCOUNT limit (prop-firm
+#: daily/total rules bind the account, and live gates per account). On a
+#: portfolio the approximation under-trips: three symbols each down 2 %
+#: is a 6 % account loss with no trip. Until the breaker is evaluated on
+#: the shared-equity replay, a ruled multi-symbol run is a config error,
+#: not a silently optimistic backtest.
+LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE = (
+    "rules.loss_breaker requires a single-symbol run: the per-symbol "
+    "engines each measure the breaker against the full initial_capital "
+    "on their own equity curve, which under-trips on a portfolio — an "
+    "account-level breaker on the shared-equity replay is #603"
+)
+
+
+def _loss_breaker_needs_single_symbol(config: BacktestConfig) -> bool:
+    """Whether ``config`` carries a ruled ``loss_breaker`` over one symbol.
+
+    One predicate, THREE seams, so the refusal cannot be missed by the
+    one a caller happens to use: the job spec (``runner.job.JobSpec``,
+    which is what the API/CLI/optimisation paths build), this adapter's
+    ``validate_config`` (``run_job``'s pre-run seam) and ``run()``.
+    """
+    rules_config = getattr(config, "rules", None)
+    return (
+        getattr(rules_config, "loss_breaker", None) is not None
+        and len(config.symbols) > 1
+    )
+
+
 def _is_finer(candidate: str, base: str) -> bool:
     try:
         return TIMEFRAME_ORDER.index(candidate) < TIMEFRAME_ORDER.index(base)
@@ -155,6 +187,11 @@ class NativeAdapter(EngineAdapter):
     def validate_config(self, config: BacktestConfig) -> list[str]:
         errors = super().validate_config(config)
         errors.extend(native_parameter_errors(config.parameters))
+        # Same refusal ``run()`` raises, at the seam ``run_job`` validates
+        # on: a validate-only caller must not get a ruled multi-symbol
+        # config that ``run()`` would refuse after work has been done.
+        if _loss_breaker_needs_single_symbol(config):
+            errors.append(LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE)
         return errors
 
     def run(
@@ -163,27 +200,9 @@ class NativeAdapter(EngineAdapter):
         strategy_path: str,
         progress_callback: ProgressCallback | None = None,
     ) -> BacktestResult:
+        if _loss_breaker_needs_single_symbol(config):
+            raise ValueError(LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE)
         rules_config = getattr(config, "rules", None)
-        if (
-            getattr(rules_config, "loss_breaker", None) is not None
-            and len(config.symbols) > 1
-        ):
-            # #431 follow-up: each symbol's engine runs the breaker on its
-            # OWN standalone equity curve against the FULL initial_capital —
-            # a per-symbol approximation of what is really a per-ACCOUNT
-            # limit (prop-firm daily/total rules bind the account, and live
-            # gates per account). On a portfolio the approximation
-            # under-trips: three symbols each down 2 % is a 6 % account
-            # loss with no trip. Until the breaker is evaluated on the
-            # shared-equity replay, a multi-symbol ruled run is a config
-            # error, not a silently optimistic backtest.
-            raise ValueError(
-                "rules.loss_breaker requires a single-symbol run: the "
-                "per-symbol engines each measure the breaker against the "
-                "full initial_capital on their own equity curve, which "
-                "under-trips on a portfolio — an account-level breaker on "
-                "the shared-equity replay is #603"
-            )
         require_generated_strategy_approval(strategy_path)
         signal_key_errors = native_unsupported_signal_key_errors(strategy_path)
         if signal_key_errors:
@@ -348,23 +367,15 @@ class NativeAdapter(EngineAdapter):
                     'meta.data["rules"] — refusing to report a ruled run '
                     "as rule-clean"
                 )
-            if "broker_volume" in configured_rule_names and (
-                contract.BROKER_VOLUME_REFUSALS_KEY not in symbol_stats
-            ):
-                raise RuntimeError(
-                    f"rules.broker_volume is configured but {symbol}'s "
-                    f"engine result lacks "
-                    f"{contract.BROKER_VOLUME_REFUSALS_KEY} — refusing to "
-                    "report an all-skip run as rule-clean"
-                )
-            if "loss_breaker" in configured_rule_names:
-                for key in (
-                    contract.LOSS_BREAKER_TRIPS_KEY,
-                    contract.LOSS_BREAKER_REFUSED_ENTRIES_KEY,
-                ):
+            # Per-rule table, not per-rule ``if`` blocks: a rule added to
+            # ``supported_rule_names`` must also list its stats keys here,
+            # so a rule that publishes nothing (or only meta) fails loudly
+            # instead of passing the declared-support gate silently.
+            for rule_name in sorted(configured_rule_names):
+                for key in contract.RULE_STAT_KEYS.get(rule_name, ()):
                     if key not in symbol_stats:
                         raise RuntimeError(
-                            f"rules.loss_breaker is configured but "
+                            f"rules.{rule_name} is configured but "
                             f"{symbol}'s engine result lacks {key} — "
                             "refusing to report a ruled run as rule-clean"
                         )

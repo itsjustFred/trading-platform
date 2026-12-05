@@ -122,10 +122,11 @@ class LossBreakerRule(BaseModel):
       close (``exit_reason="loss_breaker"``) and resting entry orders are
       cancelled. Default ``False`` keeps live semantics exactly.
 
-    Single-symbol runs only, refused at both boundaries that can carry a
-    rule: the job spec (``runner.job.JobSpec``, so nothing expands into
-    one-symbol jobs first) and ``NativeAdapter.run`` for a run built
-    directly. Each engine would otherwise measure the breaker on its own
+    Single-symbol runs only, refused at every seam that can carry a rule:
+    the job spec (``runner.job.JobSpec``, so nothing expands into
+    one-symbol jobs first, and ``expand_jobs`` re-checks the copies it
+    builds), ``NativeAdapter.validate_config`` (``run_job``'s pre-run
+    seam) and ``NativeAdapter.run`` for a run built directly. Each engine would otherwise measure the breaker on its own
     equity curve against the full capital, which under-trips on a
     portfolio (an account-level breaker on the shared-equity replay is
     tracked as #603).
