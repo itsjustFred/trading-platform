@@ -917,6 +917,32 @@ def _report_conflict_enforce_failure(
         )
 
 
+async def _run_conflict_halt_enforcement() -> (
+    tuple[list[dict[str, Any]] | None, str | None]
+):
+    """One bounded pass of ``enforce_broker_order_conflict_halts``.
+
+    Returns ``(halted, None)`` on success - ``halted`` the rows the pass
+    re-paused - or ``(None, error)`` on failure or timeout, so the loop can
+    count and report it without a nested try. ``CancelledError`` propagates:
+    a cancelled loop must stay a cancellation, never a reported failure.
+    """
+    try:
+        halted = await asyncio.wait_for(
+            asyncio.to_thread(enforce_broker_order_conflict_halts),
+            timeout=CONFLICT_ENFORCE_TIMEOUT_SECONDS,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # except-kind: loop-survival
+        return None, (
+            f"timed out after {CONFLICT_ENFORCE_TIMEOUT_SECONDS}s"
+            if isinstance(exc, TimeoutError)
+            else str(exc)
+        )
+    return halted, None
+
+
 async def sync_services_loop(
     scheduler: ServiceScheduler,
     *,
@@ -934,25 +960,12 @@ async def sync_services_loop(
         # reload raised before this point would skip the re-halt entirely, and a warning
         # about a failed service sync is not something anyone reads as "a deployment
         # with an untracked broker order went back to trading".
-        try:
-            halted = await asyncio.wait_for(
-                asyncio.to_thread(enforce_broker_order_conflict_halts),
-                timeout=CONFLICT_ENFORCE_TIMEOUT_SECONDS,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # except-kind: loop-survival
+        halted, error = await _run_conflict_halt_enforcement()
+        if error is not None:
             # The halt is the safety property. Failing to write it must be loud, and it
             # must not stop this loop from going on to keep the services in sync.
             consecutive_enforce_failures += 1
-            _report_conflict_enforce_failure(
-                consecutive_enforce_failures,
-                (
-                    f"timed out after {CONFLICT_ENFORCE_TIMEOUT_SECONDS}s"
-                    if isinstance(exc, TimeoutError)
-                    else str(exc)
-                ),
-            )
+            _report_conflict_enforce_failure(consecutive_enforce_failures, error)
         else:
             consecutive_enforce_failures = 0
             if halted:

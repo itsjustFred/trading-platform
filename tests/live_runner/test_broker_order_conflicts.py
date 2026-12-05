@@ -498,10 +498,9 @@ def test_a_hung_conflict_enforcement_is_bounded_and_the_tick_continues(
     threading.Timer(0.3, release.set).start()
     monkeypatch.setattr(supervisor.asyncio, "sleep", _cancel_sleep_after(1))
 
+    loop = supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
     with pytest.raises(asyncio.CancelledError):
-        asyncio.run(
-            supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
-        )
+        asyncio.run(loop)
 
     assert started.is_set()
     assert synced == [[]], "a timed-out enforcement must not freeze the tick"
@@ -542,10 +541,9 @@ def test_persistent_enforcement_failures_escalate_once_then_back_off(
         supervisor.asyncio, "sleep", _cancel_sleep_after(threshold + 3)
     )
 
+    loop = supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
     with pytest.raises(asyncio.CancelledError):
-        asyncio.run(
-            supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
-        )
+        asyncio.run(loop)
 
     records = [
         record
@@ -602,10 +600,9 @@ def test_enforcement_alerts_resume_after_a_successful_tick(
         supervisor.asyncio, "sleep", _cancel_sleep_after(threshold + 4)
     )
 
+    loop = supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
     with pytest.raises(asyncio.CancelledError):
-        asyncio.run(
-            supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
-        )
+        asyncio.run(loop)
 
     errors = [
         record

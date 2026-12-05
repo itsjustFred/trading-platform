@@ -2723,15 +2723,23 @@ def test_successful_entry_cancel_emits_no_uncancelled_error(
     ]
 
 
+@pytest.mark.parametrize("admit", [True, False], ids=["admitted", "refused"])
 def test_entry_order_cancel_runs_inside_the_mutation_gate(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    admit: bool,
 ) -> None:
     """The pre-exit cancel of still-working entry orders is a broker mutation:
     it must sit inside the shutdown ledger gate for the whole broker call, so
     the drain waits for it instead of cancelling mid-request. Before the fix
     the call ran under only the account placement lock and a shutdown could
-    cut the cancel out from under the broker."""
+    cut the cancel out from under the broker.
+
+    ``admitted`` pins the ordering (gate entered, then ``cancel_orders``, then
+    gate exited); ``refused`` pins that a shutdown-requested gate verdict
+    skips the cancel entirely - the exit itself still goes out through the
+    submission chokepoint's own gate, the cancel is best-effort by contract.
+    """
     import contextlib
 
     import live_runner.internal_strategy_runner as runner_mod
@@ -2742,7 +2750,7 @@ def test_entry_order_cancel_runs_inside_the_mutation_gate(
     @contextlib.asynccontextmanager
     async def _gate():
         events.append("gate-enter")
-        yield True
+        yield admit
         events.append("gate-exit")
 
     class _RecordingCancelAdapter(FakeAdapter):
@@ -2771,56 +2779,12 @@ def test_entry_order_cancel_runs_inside_the_mutation_gate(
         )
     )
 
-    assert events == ["gate-enter", "cancel_orders", "gate-exit"]
-
-
-def test_entry_order_cancel_is_skipped_when_the_gate_refuses(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Once shutdown was requested the gate refuses new broker mutations: the
-    cancel must not be sent (it would hit connections being torn down), and
-    the exit itself still goes out - the cancel is best-effort by contract."""
-    import contextlib
-
-    import live_runner.internal_strategy_runner as runner_mod
-    from live_runner.base_adapter import ControlOutcome
-
-    events: list[str] = []
-
-    @contextlib.asynccontextmanager
-    async def _gate():
-        events.append("gate-enter")
-        yield False
-        events.append("gate-exit")
-
-    class _RecordingCancelAdapter(FakeAdapter):
-        async def cancel_orders(self, order_refs, *, symbol):
-            events.append("cancel_orders")
-            return ControlOutcome(completed=1)
-
-    monkeypatch.setattr(
-        runner_mod,
-        "list_live_deployment_unfilled_entry_order_refs",
-        lambda deployment_id, symbol=None: {"sig-open"},
+    expected = (
+        ["gate-enter", "cancel_orders", "gate-exit"]
+        if admit
+        else ["gate-enter", "gate-exit"]
     )
-    path = _strategy_file(tmp_path, META)
-    _sent, submit = _collect()
-    runner = _runner(
-        submit,
-        path=path,
-        module=_module_with(_exit_only_strategy),
-        mutation_gate=_gate,
-    )
-    deployment = _deployment()
-
-    asyncio.run(
-        runner._cancel_working_entry_orders(
-            _RecordingCancelAdapter(), deployment, "AAPL"
-        )
-    )
-
-    assert events == ["gate-enter", "gate-exit"]
+    assert events == expected
 
 
 class _CTraderFakeAdapter(FakeAdapter):
