@@ -60,6 +60,9 @@ def _size(signal: LiveSignal, deployment: LiveDeploymentConfig, **kwargs: Any) -
 
 @dataclass
 class _Broker(BaseLiveAdapter):
+
+    async def disconnect(self) -> None:
+        return None
     positions: list[dict[str, Any]] = field(default_factory=list)
     submitted: list[tuple[LiveSignal, float | None]] = field(default_factory=list)
 

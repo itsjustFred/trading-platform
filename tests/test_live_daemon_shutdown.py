@@ -2346,3 +2346,161 @@ def test_the_exit_codes_are_the_values_the_service_manager_sees() -> None:
     # sees a crash start reporting anything else.
     assert EXIT_CRASH == 1
     assert EXIT_CRASH != EXIT_OK
+
+
+# ─── the loop_tasks roster: every broker mutation sits on the shutdown ledger ───
+#
+# ``_run_daemon_locked`` builds ``loop_tasks`` from eight loop factories. The
+# shutdown drain only knows about broker work that registered on the ledger
+# (``ShutdownCoordinator.begin_submission`` via ``daemon._broker_mutation`` or
+# the submission chokepoint's ``_begin_submission``): a loop that mutates a
+# broker order outside it can be cancelled mid-request and the daemon can
+# never say whether the broker applied it. This test runs the real roster
+# wiring with every loop stubbed by a recorder and asserts the classification:
+
+#   * loops that take a ``mutation_gate`` must receive ``daemon._broker_mutation``
+#     itself, and entering that gate inside the run must move the injected
+#     coordinator's in-flight count (the ledger the drain waits on);
+#   * ``sync_deployments_loop`` takes no gate parameter - its broker mutations
+#     (STOPPED enforcement, the kill-switch sweep, submissions) register on the
+#     ledger inside the loop - pinned by source so a refactor cannot drop it
+#     silently;
+#   * the remaining loops are read-only (balances, service sync, commission
+#     backfill, broker reconciliation) and must not grow a gate they do not
+#     need.
+
+
+def test_the_loop_roster_puts_every_broker_mutation_on_the_shutdown_ledger(
+    isolated_db_sandbox: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inspect
+
+    _database, _, _ = isolated_db_sandbox
+    _db_core.init_db()
+    coordinator = _new_coordinator()
+    captured: dict[str, dict[str, Any]] = {}
+    ledger: dict[str, dict[str, Any]] = {}
+
+    def _recorder(name: str) -> Any:
+        def _spy(*args: Any, **kwargs: Any) -> Any:
+            captured[name] = dict(kwargs)
+            # ``run_trailing_stops_loop`` takes no gate parameter: the daemon
+            # hands ``_broker_mutation`` to the ``LiveTrailingStopManager`` it
+            # constructs, so the gate under test lives on that first argument.
+            gate = kwargs.get("mutation_gate")
+            if gate is None and args:
+                gate = getattr(args[0], "_mutation_gate", None)
+
+            async def _coro() -> None:
+                if gate is None:
+                    return
+                async with gate() as may_mutate:
+                    ledger[name] = {
+                        "may_mutate": may_mutate,
+                        "inflight": coordinator.inflight,
+                    }
+
+            return _coro()
+
+        return _spy
+
+    class _Scheduler:
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+    def _no_thread_call(*_args: Any, **_kwargs: Any) -> list[Any]:
+        return []
+
+    def _balance_poller(*_args: Any, **_kwargs: Any) -> Any:
+        captured["balance_poller"] = {}
+
+        async def _coro() -> None:
+            return None
+
+        return asyncio.ensure_future(_coro())
+
+    monkeypatch.setattr(daemon, "_recover_failed_services", _no_thread_call)
+    monkeypatch.setattr(daemon, "ServiceScheduler", _Scheduler)
+    monkeypatch.setattr(
+        daemon, "sync_deployments_loop", _recorder("sync_deployments_loop")
+    )
+    monkeypatch.setattr(
+        supervisor, "sync_services_loop", _recorder("sync_services_loop")
+    )
+    monkeypatch.setattr(daemon, "_start_balance_poller", _balance_poller)
+    monkeypatch.setattr(
+        daemon, "run_trailing_stops_loop", _recorder("run_trailing_stops_loop")
+    )
+    monkeypatch.setattr(
+        daemon, "_backfill_commissions_loop", _recorder("_backfill_commissions_loop")
+    )
+    monkeypatch.setattr(
+        daemon,
+        "run_broker_reconciliation_loop",
+        _recorder("run_broker_reconciliation_loop"),
+    )
+    monkeypatch.setattr(
+        daemon, "run_internal_strategy_loop", _recorder("run_internal_strategy_loop")
+    )
+    monkeypatch.setattr(
+        daemon,
+        "run_protective_stop_maintenance_loop",
+        _recorder("run_protective_stop_maintenance_loop"),
+    )
+
+    code = asyncio.run(_run_daemon(coordinator))
+
+    assert code == EXIT_OK
+    assert set(captured) == {
+        "sync_deployments_loop",
+        "sync_services_loop",
+        "balance_poller",
+        "run_trailing_stops_loop",
+        "_backfill_commissions_loop",
+        "run_broker_reconciliation_loop",
+        "run_internal_strategy_loop",
+        "run_protective_stop_maintenance_loop",
+    }
+
+    # Every loop whose work can mutate a broker order was handed the daemon's
+    # ledger gate itself - not a look-alike - and the gate really registers on
+    # the coordinator this run drains. The trailing loop's gate rides on the
+    # ``LiveTrailingStopManager`` it is constructed with, so it is checked
+    # through ``ledger`` (the probe entered it) rather than ``captured``.
+    for name in (
+        "run_trailing_stops_loop",
+        "run_internal_strategy_loop",
+        "run_protective_stop_maintenance_loop",
+    ):
+        assert ledger[name]["may_mutate"] is True, name
+        assert ledger[name]["inflight"] >= 1, (
+            f"{name}: the gate did not register in-flight broker work"
+        )
+    assert (
+        captured["run_internal_strategy_loop"].get("mutation_gate")
+        is daemon._broker_mutation
+    )
+    assert (
+        captured["run_protective_stop_maintenance_loop"].get("mutation_gate")
+        is daemon._broker_mutation
+    )
+
+    # The deployment sync registers inside the loop instead of taking a gate:
+    # its STOPPED enforcement and kill-switch sweep must keep routing through
+    # ``_broker_mutation``.
+    assert "_broker_mutation" in inspect.getsource(daemon.sync_deployments_loop)
+    assert "_broker_mutation" in inspect.getsource(daemon._enforce_stopped_deployments)
+    assert "mutation_gate" not in captured["sync_deployments_loop"]
+
+    # Read-only loops take no gate; none of them may grow broker mutations
+    # without also joining this roster's gated set above.
+    for name in (
+        "sync_services_loop",
+        "balance_poller",
+        "_backfill_commissions_loop",
+        "run_broker_reconciliation_loop",
+    ):
+        assert "mutation_gate" not in captured[name], name

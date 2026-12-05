@@ -2201,6 +2201,9 @@ def test_base_adapter_backfill_is_a_no_op():
     from live_runner.base_adapter import BaseLiveAdapter
 
     class _Minimal(BaseLiveAdapter):
+
+        async def disconnect(self) -> None:
+            return None
         async def connect(self):  # pragma: no cover
             return None
 

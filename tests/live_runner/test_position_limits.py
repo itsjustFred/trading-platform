@@ -102,6 +102,9 @@ def _positions(*qtys: float) -> list[dict[str, Any]]:
 class _Adapter(BaseLiveAdapter):
     """Flat-ish broker double with configurable positions and attribution."""
 
+    async def disconnect(self) -> None:
+        return None
+
     demo = True
 
     positions: list[dict[str, Any]] = field(default_factory=list)

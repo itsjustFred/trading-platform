@@ -448,6 +448,9 @@ def test_unknown_deployment_status_is_fail_closed():
 
 @dataclass
 class _PositionsAdapter(BaseLiveAdapter):
+
+    async def disconnect(self) -> None:
+        return None
     positions: list[dict[str, Any]] = field(default_factory=list)
     submitted_signal: LiveSignal | None = None
     submitted_qty: float | None = None
