@@ -890,6 +890,55 @@ def test_netted_stop_refuses_a_sibling_whose_symbols_changed_between_reads(
     assert blocked, "the refusal must be logged under its own alert"
 
 
+def test_netted_stop_refuses_when_the_sibling_set_reread_fails(
+    isolated_db_sandbox, monkeypatch, caplog
+) -> None:
+    """An unreadable second account-row read refuses the whole sweep.
+
+    ``_sibling_set_changed`` re-reads the account's deployment rows after
+    the symbol split's own reads. When that read raises, the sweep cannot
+    prove the sibling set it split against is still the live one, so it
+    refuses - nothing closed, nothing stamped - exactly like a changed
+    set. This pins the ``except`` branch: regressing it to ``False`` would
+    flatten on a split it never re-verified.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database, symbols=["MSFT"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    _entry_signal(database, SIBLING_ID, symbol="MSFT", broker_order_id="BRK-B-1")
+    adapter = _NettedAdapter()
+
+    real_rows = database.list_live_deployments_for_account
+    reads: list[str] = []
+
+    def _rows(account_id):
+        reads.append(account_id)
+        if len(reads) > 1:
+            # The first read (``_stopped_shared_account_stop``) succeeds;
+            # the re-read inside the plan fails.
+            raise RuntimeError("second account read failed")
+        return real_rows(account_id)
+
+    monkeypatch.setattr(daemon, "list_live_deployments_for_account", _rows)
+
+    with caplog.at_level("WARNING"):
+        ledger = _enforce_shared(database, adapter)
+
+    assert len(reads) >= 2, "the plan must re-read the account's rows"
+    assert adapter.flattened_symbols == []
+    assert "flatten_symbols" not in adapter.calls
+    assert ledger == set()
+    assert not _stamped(database)
+    blocked = [
+        record
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert")
+        == "stopped_netted_sibling_set_changed"
+    ]
+    assert blocked, "the refusal must be logged under its own alert"
+
+
 def test_netted_stop_refuses_a_spread_betting_account(
     isolated_db_sandbox, caplog
 ) -> None:
