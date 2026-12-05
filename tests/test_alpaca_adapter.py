@@ -1570,6 +1570,78 @@ def test_the_verify_window_itself_covers_papers_settle_lag() -> None:
     assert sum(sleeps) >= 3.0
 
 
+def test_the_verify_window_returns_cleared_once_the_book_clears() -> None:
+    """The window ends the moment the thing it waits for is gone.
+
+    ``cleared`` is the only signal a caller gets that the wait ended early,
+    and the sweep holding the account order lock for its whole length is what
+    a reader of that flag can stop - so the flag, not just the last listing,
+    has to be right. Reads stop at the first clear: a window that kept
+    polling after the book cleared would hold the lock for reasons nobody
+    asked for, and one that never claimed the clear would report a bounded
+    failure for a book that is already quiet.
+    """
+    sleeps: list[float] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    reads = 0
+
+    async def _clears_on_the_second_read() -> list[object]:
+        nonlocal reads
+        reads += 1
+        return [] if reads > 1 else [object()]
+
+    orders, cleared = asyncio.run(
+        alpaca_module._reread_book_until_clear(
+            _clears_on_the_second_read,
+            lambda book: bool(book),
+            sleep=_record_sleep,
+        )
+    )
+
+    assert cleared is True
+    assert orders == []
+    assert reads == 2
+    assert sleeps == [alpaca_module._CANCEL_VERIFY_INTERVAL_SECONDS]
+
+
+def test_the_verify_window_waits_on_its_predicate_not_on_an_empty_book() -> None:
+    """What ends the window is the sweep's predicate, not the book being empty.
+
+    The orphan sweep passes a predicate about the orders *it cancelled* and
+    keeps whatever else works on the book, so a book that is non-empty long
+    after those cancels settled must still end the wait - and a book left
+    holding nothing but an unsettled cancelled leg must keep it. A check on
+    the listing's emptiness does neither.
+    """
+    sleeps: list[float] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    reads = 0
+
+    async def _cancelled_leg_leaves_an_unrelated_order_behind() -> list[object]:
+        nonlocal reads
+        reads += 1
+        return ["unrelated"] if reads > 1 else ["cancelled-leg"]
+
+    orders, cleared = asyncio.run(
+        alpaca_module._reread_book_until_clear(
+            _cancelled_leg_leaves_an_unrelated_order_behind,
+            lambda book: "cancelled-leg" in book,
+            sleep=_record_sleep,
+        )
+    )
+
+    assert cleared is True
+    assert orders == ["unrelated"]
+    assert reads == 2
+    assert sleeps == [alpaca_module._CANCEL_VERIFY_INTERVAL_SECONDS]
+
+
 def test_flatten_succeeds_when_the_close_fills_inside_the_verify_window(
     monkeypatch,
 ) -> None:
@@ -4867,6 +4939,25 @@ def test_a_leg_in_a_terminal_status_no_longer_rests(status: str) -> None:
     client = _BracketPositionClient(positions=[_FakePosition("AAPL", 10.0)])
     for leg in client.parent.legs:
         leg.status = status
+
+    legs = asyncio.run(_adapter(client)._list_resting_legs(client, symbols=None))
+
+    assert legs == []
+
+
+def test_a_leg_under_a_parent_that_has_not_filled_is_not_resting() -> None:
+    """Only a filled parent's leg protects a position that exists.
+
+    A leg of a pending entry belongs to that entry: amending or cancelling it
+    would leave the entry with no protection while the log says the stop was
+    placed. The resting predicate is about the parent having filled, not only
+    about the leg being non-terminal, so the ``filled`` guard has to stay
+    load-bearing.
+    """
+    client = _BracketPositionClient(positions=[_FakePosition("AAPL", 10.0)])
+    client.parent.status = "new"
+    for leg in client.parent.legs:
+        leg.status = "new"
 
     legs = asyncio.run(_adapter(client)._list_resting_legs(client, symbols=None))
 
