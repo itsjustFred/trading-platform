@@ -280,7 +280,15 @@ def test_missing_reasons_explain_every_null_stat(monkeypatch):
     payload = live_stats.live_account_stats_payload("acc-reasons")
 
     reasons = payload["missing_reasons"]
-    for key in ("total_pnl", "total_trades", "winning_trades", "losing_trades", "win_rate", "net_pnl"):
+    null_keys = (
+        "total_pnl",
+        "total_trades",
+        "winning_trades",
+        "losing_trades",
+        "win_rate",
+        "net_pnl",
+    )
+    for key in null_keys:
         assert key in reasons, f"{key} is null but has no missing reason"
         assert reasons[key]
 
