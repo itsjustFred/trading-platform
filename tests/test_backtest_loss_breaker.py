@@ -6,9 +6,10 @@ mark-to-market (realized + unrealized), the daily breaker measures the drop
 from the start-of-day equity (last equity observed before the UTC day
 boundary) and re-bases/clears at the UTC rollover, the drawdown breaker
 measures from the peak equity ever observed and never resets inside a run,
-and a breach refuses NEW entries only — exits and already-resting orders
-are never touched. No ``rules`` section reproduces today's results
-byte-identically.
+a breach refuses NEW entries only — exits are never blocked, and a NEW
+latch cancels working pending entry orders (live's #562 semantics) while
+positions stay open unless ``flatten_on_trip`` is set. No ``rules``
+section reproduces today's results byte-identically.
 """
 
 import pandas as pd
@@ -288,12 +289,17 @@ def test_exits_are_never_blocked_by_the_breaker():
     assert all(t.exits[-1].reason == "signal" for t in result.trades)
 
 
-def test_resting_pending_entry_still_fills_after_the_trip():
-    # Live does not cancel orders already at the broker: a stop entry
-    # resting when the breaker trips still fills — it is not a NEW entry.
+def test_resting_pending_entry_is_cancelled_on_the_trip():
+    # Live cancels the deployment's working pending entries when a breaker
+    # trips (#562 ``_cancel_pending_entries_for_tripped_loss_breakers``)
+    # and on PAUSED: a stop entry resting when the breaker trips must NOT
+    # fill afterwards — it would open the exposure the trip froze. The
+    # cancellation counts under ``pending_entry_orders.cancelled``; the
+    # already-open positions stay (no flatten).
     closes = [100.0] * 6 + [99.0, 98.0, 97.0] + [96.0] * 20 + [100.0] * 13
     highs = [c + 0.2 for c in closes]
-    # Bar 26 spikes through the 105 buy stop.
+    # Bar 26 would spike through the 105 buy stop — if the order were
+    # still resting it would fill there.
     highs[26] = 107.0
     lows = [c - 0.2 for c in closes]
 
@@ -316,15 +322,17 @@ def test_resting_pending_entry_still_fills_after_the_trip():
     ).run(_frame(closes, highs=highs, lows=lows), strategy_fn)
     # The market entries lose and trip the daily breaker at the bar-9
     # close; the stop order was submitted at bar 3 — BEFORE the trip —
-    # and fills on bar 26: live parity, already-working orders are not
-    # cancelled.
+    # and is cancelled by the latch, so the bar-26 spike never fills it.
     assert result.stats[LOSS_BREAKER_TRIPS_KEY] >= 1
-    stop_trades = [
+    assert result.stats["pending_entry_orders"]["cancelled"] == 1
+    assert not [
         t
         for t in result.trades
         if (t.meta.get("entry_fill") or {}).get("order_type") == "stop"
     ]
-    assert len(stop_trades) == 1
+    # The three pre-trip positions are untouched: they exit at end of data.
+    assert len(result.trades) == 3
+    assert all(t.exits[-1].reason == "end_of_data" for t in result.trades)
 
 
 def test_unreadable_equity_fails_closed():

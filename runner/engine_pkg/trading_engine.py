@@ -4266,8 +4266,40 @@ class TradeEngine:
             "+".join(newly_latched),
             self.symbol,
         )
+        # Live cancels the deployment's working pending entries when a
+        # breaker trips (#562: ``_cancel_pending_entries_for_tripped_
+        # loss_breakers``) and on PAUSED — a resting order left working
+        # would open the exposure the trip just froze. Positions are
+        # untouched; only ``flatten_on_trip`` closes them.
+        self._cancel_working_pending_entries()
         if self._loss_breaker_flatten:
             self._flatten_for_loss_breaker(row, i)
+
+    def _cancel_working_pending_entries(self) -> None:
+        """Drop every resting pending entry order, counted as ``cancelled``.
+
+        Called on a NEW breaker latch: live's trip handler cancels working
+        pending entries (#562), so orders resting — including ones created
+        on the latch bar itself — must not fill afterwards. MARKET orders
+        are not pending entries and stay: like live's already-filled
+        orders they become positions the latch does not close (only
+        ``flatten_on_trip`` does).
+        """
+        if not self.pending_orders:
+            return
+        keep = [
+            order for order in self.pending_orders if not is_pending_entry(order)
+        ]
+        cancelled = len(self.pending_orders) - len(keep)
+        if cancelled:
+            self._pending_entry_stats["cancelled"] += cancelled
+            logger.info(
+                "Loss breaker cancelled %d resting pending entr%s on %s",
+                cancelled,
+                "y" if cancelled == 1 else "ies",
+                self.symbol,
+            )
+        self.pending_orders[:] = keep
 
     def _flatten_for_loss_breaker(self, row: pd.Series, i: int) -> None:
         """Prop-firm flatten: close every position, drop every entry order.
