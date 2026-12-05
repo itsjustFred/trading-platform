@@ -3,8 +3,9 @@
 Maintainer decision (2026-12-03): "two limits — one per deployment, one per
 account". ``max_positions`` stays the ACCOUNT-wide cap: it counts every open
 broker position, exactly as before. The new ``max_deployment_positions``
-setting is the PER-DEPLOYMENT cap: it counts only positions attributable to
-this deployment.
+setting is the PER-DEPLOYMENT cap: it counts this deployment's positions -
+the attributed ones plus every position attribution cannot classify on a
+shared hedged book, the account count everywhere else.
 
 Attribution rules pinned here:
 
@@ -25,10 +26,12 @@ Attribution rules pinned here:
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -1067,3 +1070,96 @@ def test_account_cap_matches_the_risk_config_it_backstops(
 
     account, _deployment_cap = deployment_position_limits(settings)
     assert account == RiskConfig.from_settings(settings).max_positions
+
+
+# ── the cap's single enforcement site ────────────────────────────────────────
+
+
+def _dotted_call_name(node: ast.Call) -> str:
+    """``a.b.c(...)`` as ``a.b.c``, or the trailing call on any other expression."""
+    parts: list[str] = []
+    current: ast.AST = node.func
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        parts.append(current.id)
+    parts.reverse()
+    return ".".join(parts)
+
+
+def _live_engine_calls() -> list[tuple[str, int]]:
+    """Every ``calculate_position_size`` call under ``live_runner/``.
+
+    The risk engine is reachable from the runner and the backtest engines too;
+    those are out of scope because no live order can be sized through them.
+    """
+    root = Path(__file__).resolve().parents[2] / "live_runner"
+    found: list[tuple[str, int]] = []
+    for path in sorted(root.rglob("*.py")):
+        found.extend(
+            (path.name, node.lineno)
+            for node in ast.walk(ast.parse(path.read_text()))
+            if isinstance(node, ast.Call)
+            and _dotted_call_name(node).endswith("calculate_position_size")
+        )
+    return found
+
+
+def test_the_deployment_cap_has_one_enforcement_site() -> None:
+    """``_check_position_caps`` is the only place the new cap can be enforced.
+
+    ``max_positions`` has a second line of defence: the engine's own
+    ``position_limit`` check refuses a zero-size order for a caller that
+    bypasses the live sizing chokepoint, and
+    ``test_account_cap_matches_the_risk_config_it_backstops`` pins the parity.
+    ``max_deployment_positions`` has no engine equivalent, so a second live
+    entry path - a fill-reverse, a viewer-placed order, another chokepoint -
+    that sized through ``RiskEngine.calculate_position_size`` directly would
+    enforce the account cap and silently skip this one, with no log and no
+    status naming the skipped rule.
+
+    This scan fails the moment that shape appears: exactly one live call site
+    for the engine, inside ``size_live_signal_for_submission``, with the cap
+    check ahead of it. A path that legitimately needs to size an order has to
+    route through that function, which is what keeps the cap unconditional
+    rather than remembered at each site.
+    """
+    engine_calls = _live_engine_calls()
+    assert engine_calls, (
+        "no live path sizes an order any more, so the caps are unchecked"
+    )
+
+    daemon_source = Path(__file__).resolve().parents[2] / "live_runner" / "daemon.py"
+    module = ast.parse(daemon_source.read_text())
+    sizing_function = None
+    for node in ast.walk(module):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            if node.name == "size_live_signal_for_submission":
+                assert sizing_function is None, "the chokepoint is defined twice"
+                sizing_function = node
+    assert sizing_function is not None, "size_live_signal_for_submission is gone"
+
+    engine_lines = [
+        node.lineno
+        for node in ast.walk(sizing_function)
+        if isinstance(node, ast.Call)
+        and _dotted_call_name(node).endswith("calculate_position_size")
+    ]
+    assert engine_lines == [line for _, line in engine_calls], (
+        "a live path sizes an order outside size_live_signal_for_submission, "
+        "so max_deployment_positions is unchecked there: "
+        f"{engine_calls} against {engine_lines}"
+    )
+
+    cap_lines = [
+        node.lineno
+        for node in ast.walk(sizing_function)
+        if isinstance(node, ast.Call)
+        and _dotted_call_name(node).endswith("_check_position_caps")
+    ]
+    assert len(cap_lines) == 1
+    assert cap_lines[0] < engine_lines[0], (
+        "the engine sizes the order before the caps are checked, so a cap "
+        "refusal cannot stop it"
+    )
