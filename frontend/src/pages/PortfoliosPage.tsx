@@ -40,7 +40,7 @@ import {
   formatMaintenanceDeletionResult,
   reconcileMaintenanceSelection,
 } from "../lib/maintenanceDeletion";
-import { psrTone } from "../lib/statFormat";
+import { psrTone, sharpeTone } from "../lib/statFormat";
 import { formatPValue, pValueColor } from "../utils/stats";
 
 let componentIdCounter = 0;
@@ -194,8 +194,7 @@ const PortfolioCard = memo(function PortfolioCard({
               Sharpe (higher = better){" "}
               <b
                 style={{
-                  color:
-                    portfolio.sharpe >= 1 ? "#3fb950" : "var(--color-text)",
+                  color: sharpeTone(portfolio.sharpe) ?? "var(--color-text)",
                 }}
               >
                 {Number(portfolio.sharpe).toFixed(2)}

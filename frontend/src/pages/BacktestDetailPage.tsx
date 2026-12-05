@@ -13,7 +13,7 @@ import {
 import { StatCard } from "../components/StatCard";
 import { TradeTable, type TradeTableRow } from "../components/TradeTable";
 import { describeError } from "../lib/errorMessage";
-import { sharpeTone } from "../lib/statFormat";
+import { psrTone, sharpeTone } from "../lib/statFormat";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { RenameModal } from "../components/RenameModal";
 import { OptimizeModal } from "../components/OptimizeModal";
@@ -748,15 +748,7 @@ export function BacktestDetailPage() {
             value={stats.psr}
             format="percent"
             percentScale={requireMetricScale("backtest_stats", "psr")}
-            color={
-              stats.psr == null
-                ? undefined
-                : stats.psr > 0.95
-                  ? "#3fb950"
-                  : stats.psr > 0.5
-                    ? "#d29922"
-                    : "#f85149"
-            }
+            color={psrTone(stats.psr) ?? "var(--color-text-muted)"}
           />
           <StatCard
             label="p-Value (lower = better)"

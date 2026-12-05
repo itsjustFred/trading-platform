@@ -39,7 +39,8 @@ const dangerButtonStyle: React.CSSProperties = {
 /**
  * The one confirmation dialog for destructive actions (delete, purge,
  * flatten-adjacent operations). Built on the shared Modal so every confirm
- * looks and behaves the same; `window.confirm` is banned by ESLint.
+ * looks and behaves the same; `window.confirm`/`window.alert` (and the
+ * `globalThis.` spellings) are banned by ESLint.
  */
 export function ConfirmDialog({
   open,

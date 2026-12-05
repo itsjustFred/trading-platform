@@ -29,6 +29,7 @@ import { describeError } from "../lib/errorMessage";
 import {
   UNAVAILABLE_STAT_TEXT,
   formatRatioStat,
+  psrTone,
   sharpeTone,
   isUnavailableStatValue,
 } from "../lib/statFormat";
@@ -556,15 +557,7 @@ export function PortfolioDetailPage() {
           value={stats.psr}
           format="percent"
           percentScale={requireMetricScale("portfolio_combined_stats", "psr")}
-          color={
-            stats.psr == null
-              ? undefined
-              : Number(stats.psr) > 0.95
-                ? "#3fb950"
-                : Number(stats.psr) > 0.5
-                  ? "#d29922"
-                  : "#f85149"
-          }
+          color={psrTone(stats.psr) ?? "var(--color-text-muted)"}
         />
         <StatCard
           label="p-Value (lower = better)"
