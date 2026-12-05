@@ -29,7 +29,6 @@ from live_runner.alpaca_adapter import (
 from live_runner.base_adapter import ProtectiveStop, is_order_not_submitted
 from shared.models import LiveSignal
 from shared.money import MoneyParseError
-from tests.fakes.alpaca import _TERMINAL_ORDER_STATUSES as _FAKE_TERMINAL_ORDER_STATUSES
 
 
 @dataclass
@@ -69,7 +68,10 @@ _TERMINAL_ORDER_STATUSES = {"filled", "canceled", "expired", "rejected", "done_f
 #: mirror of the boundary ``live_runner.alpaca_adapter`` defines (see
 #: ``test_the_resting_boundary_is_the_adapters_terminal_set``, which fails when
 #: either copy is edited alone). Written out rather than derived from the
-#: production set, so adding a status *there* has to be decided here too.
+#: production set, so adding a status *there* has to be decided here too. The
+#: shared broker fake carries its own copy; that one is tied back to the
+#: adapter's in ``tests/fakes/test_alpaca.py``, where a contract test is
+#: allowed to import the fakes.
 _NON_TERMINAL_LEG_STATUSES = frozenset(
     {
         "accepted",
@@ -4853,16 +4855,15 @@ def test_a_leg_in_a_terminal_status_no_longer_rests(status: str) -> None:
 def test_the_resting_boundary_is_the_adapters_terminal_set() -> None:
     """The three copies of the boundary cannot drift apart unnoticed.
 
-    The adapter, this file and the shared Alpaca fake each carry the terminal
-    set as a literal. A set edited in one place only makes the fake's book (and
-    this file's mirror) describe a broker production no longer agrees with, and
-    a real divergence would land green - so the copies are tied to the
-    adapter's, which is the one the sweeps load.
+    This file mirrors the adapter's terminal set as a literal, so editing
+    only one of the two would make this file's mirror describe a broker
+    production no longer agrees with, and the divergence would land green.
+    The shared Alpaca fake's copy is tied back in
+    ``tests/fakes/test_alpaca.py``, where a contract test may import the
+    fakes - a module outside ``tests/fakes`` that does so loses its
+    money-path gating.
     """
     assert frozenset(_TERMINAL_ORDER_STATUSES) == alpaca_module._TERMINAL_ORDER_STATUSES
-    assert frozenset(_FAKE_TERMINAL_ORDER_STATUSES) == (
-        alpaca_module._TERMINAL_ORDER_STATUSES
-    )
 
 
 def test_reconcile_reprotect_orders_uses_and_advances_the_watermark(

@@ -24,6 +24,7 @@ from alpaca.trading.requests import (
 )
 
 from tests.fakes.alpaca import (
+    _TERMINAL_ORDER_STATUSES,
     ALPACA_DEFAULT_PAGE_SIZE,
     FakeAlpacaTradingClient,
     FakeTradingStream,
@@ -266,6 +267,21 @@ def test_status_open_hides_terminal_orders_and_status_all_keeps_them() -> None:
     assert filled.id in {order.id for order in all_page}
     assert filled.id not in {order.id for order in open_page}
     assert working.id not in {order.id for order in open_page}
+
+
+def test_the_fakes_terminal_set_is_the_adapters() -> None:
+    """The fake's book and the adapter's sweeps agree on what stopped working.
+
+    ``_TERMINAL_ORDER_STATUSES`` decides which orders this fake's open listing
+    hides, and the same spelling in ``live_runner.alpaca_adapter`` decides
+    which orders the flatten and orphan sweep may treat as gone - including
+    which bracket legs still rest. A copy edited on one side only makes the
+    fake model a broker production no longer agrees with, and a real
+    divergence would land green, so the copies are tied together.
+    """
+    import live_runner.alpaca_adapter as alpaca_module
+
+    assert frozenset(_TERMINAL_ORDER_STATUSES) == alpaca_module._TERMINAL_ORDER_STATUSES
 
 
 def test_a_status_all_listing_pages_and_lands_every_order_once() -> None:
