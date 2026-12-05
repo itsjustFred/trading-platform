@@ -271,29 +271,29 @@ TRADES_JSON_GLOB = "*.trades.json"
 
 
 def _sqlite_db_path(*, require_exists: bool) -> Path:
-    """Resolve the SQLite file backing the active engine, refusing unsafe URLs."""
-    from shared.db.core import get_engine, sqlite_url_file
+    """Resolve the SQLite file backing the active engine, refusing unsafe URLs.
 
-    engine = get_engine()
-    url = str(engine.url)
-    dialect_name = getattr(getattr(engine, "dialect", None), "name", "")
-    if dialect_name != "sqlite":
-        raise SystemExit(f"Refusing unsafe database engine: URL {url!r} is not SQLite")
-    raw_file = sqlite_url_file(url)
-    if not raw_file or raw_file == ":memory:":
-        raise SystemExit(
-            f"Refusing unsafe database engine: SQLite URL {url!r} names no database file"
-        )
-    path = Path(raw_file)
-    if not path.is_absolute():
-        raise SystemExit(
-            "Refusing unsafe database engine: SQLite URL "
-            f"{url!r} resolves to a path that is not absolute: {path}"
-        )
+    Goes through ``shared.db.core.database_file_for_url`` - the same resolver
+    the daemon's lock, preflight and backup paths use - so the ``file:`` URI
+    rules, the ``make_url`` parity check and the ``realpath`` canonicalisation
+    (a symlinked database selects the file the engine really opens) cannot
+    drift between the tools that must agree on one file.
+    """
+    from shared.db.core import (
+        DatabaseFileUnresolvableError,
+        database_file_for_url,
+        get_engine,
+    )
+
+    url = str(get_engine().url)
+    try:
+        path = database_file_for_url(url)
+    except DatabaseFileUnresolvableError as exc:
+        raise SystemExit(f"Refusing unsafe database engine: {exc}") from exc
     if require_exists and not path.exists():
         raise SystemExit(
             "Refusing unsafe database engine: SQLite database file "
-            f"{path} does not exist (URL {url!r})"
+            f"{path} does not exist"
         )
     return path
 

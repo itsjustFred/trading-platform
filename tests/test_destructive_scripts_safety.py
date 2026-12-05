@@ -98,7 +98,29 @@ def test_existing_db_path_prefers_absolute_engine_url(monkeypatch, tmp_path):
     engine = _db_core.create_engine(f"sqlite:///{db_file.as_posix()}")
     monkeypatch.setattr(_db_core, "ENGINE", engine)
 
-    assert script._existing_db_path() == db_file
+    assert script._existing_db_path() == db_file.resolve()
+    engine.dispose()
+
+
+def test_existing_db_path_resolves_a_symlinked_database(monkeypatch, tmp_path):
+    """The script resolves through ``database_file_for_url``, so a symlinked
+    ``DATABASE_URL`` file selects the same real path the daemon's lock does."""
+    from scripts import regenerate_backtests as script
+    from shared.db.core import database_file_for_url
+
+    target = tmp_path / "real" / "backtests.db"
+    target.parent.mkdir()
+    target.touch()
+    link = tmp_path / "link.db"
+    link.symlink_to(target)
+
+    engine = _db_core.create_engine(f"sqlite:///{link.as_posix()}")
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
+
+    assert script._existing_db_path() == database_file_for_url(
+        f"sqlite:///{link.as_posix()}"
+    )
+    assert script._existing_db_path() == target.resolve()
     engine.dispose()
 
 
@@ -188,30 +210,42 @@ def test_existing_db_path_refuses_non_sqlite_engine_url(monkeypatch):
     )
     monkeypatch.setattr(_db_core, "ENGINE", engine)
 
-    with pytest.raises(SystemExit, match="not SQLite"):
+    with pytest.raises(SystemExit, match="not a SQLite"):
         script._existing_db_path()
 
 
-@pytest.mark.parametrize("url", ["sqlite://", "sqlite:///:memory:"])
-def test_existing_db_path_refuses_sqlite_url_without_file(monkeypatch, url):
+@pytest.mark.parametrize(
+    ("url", "match"),
+    [
+        ("sqlite://", "no SQLite file path"),
+        ("sqlite:///:memory:", "in-memory SQLite database"),
+    ],
+)
+def test_existing_db_path_refuses_sqlite_url_without_file(monkeypatch, url, match):
     from scripts import regenerate_backtests as script
 
     engine = _db_core.create_engine(url)
     monkeypatch.setattr(_db_core, "ENGINE", engine)
 
-    with pytest.raises(SystemExit, match="no database file"):
+    with pytest.raises(SystemExit, match=match):
         script._existing_db_path()
     engine.dispose()
 
 
-def test_existing_db_path_refuses_relative_sqlite_url(monkeypatch):
+def test_existing_db_path_resolves_a_relative_sqlite_url_like_the_engine(
+    monkeypatch, tmp_path
+):
+    """``database_file_for_url`` resolves a relative path against the cwd,
+    exactly where the engine opens it - the script must name that file, not
+    refuse it."""
     from scripts import regenerate_backtests as script
 
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "relative.db").touch()
     engine = _db_core.create_engine("sqlite:///relative.db")
     monkeypatch.setattr(_db_core, "ENGINE", engine)
 
-    with pytest.raises(SystemExit, match="not absolute"):
-        script._existing_db_path()
+    assert script._existing_db_path() == (tmp_path / "relative.db").resolve()
     engine.dispose()
 
 
@@ -258,7 +292,7 @@ def test_regenerate_refuses_non_sqlite_engine_before_backup_or_purge(
         lambda *_args: pytest.fail("JSON purge must not run for a non-SQLite engine"),
     )
 
-    with pytest.raises(SystemExit, match="not SQLite"):
+    with pytest.raises(SystemExit, match="not a SQLite"):
         script.regenerate(
             dry_run=False,
             assume_yes=True,
