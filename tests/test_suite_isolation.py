@@ -31,6 +31,7 @@ import dotenv
 import pytest
 
 import tests.conftest as suite_conftest
+from shared.db import core as _db_core
 from tests.conftest import (
     ISOLATED_ACCOUNTS_ENV,
     ISOLATED_DOTENV_FILE,
@@ -101,8 +102,8 @@ def test_env_log_dir_is_the_conftest_session_dir() -> None:
 
 def test_platform_constants_resolve_outside_the_repo_data_and_log_dirs() -> None:
     import shared.constants as constants
-    import shared.database as database
     import shared.logging as shared_logging
+    import viewer.http_helpers as viewer_http_helpers
     import viewer.main as viewer
 
     for name, path in (
@@ -111,9 +112,10 @@ def test_platform_constants_resolve_outside_the_repo_data_and_log_dirs() -> None
         ("constants.LOG_DIR", constants.LOG_DIR),
         ("shared.logging.LOG_DIR", shared_logging.LOG_DIR),
         ("viewer.LOG_DIR", viewer.LOG_DIR),
-        ("viewer.TASK_LOGS_DIR", viewer.TASK_LOGS_DIR),
-        ("database.DATA_DIR", database.DATA_DIR),
-        ("database.DB_PATH", database.DB_PATH),
+        ("viewer.http_helpers.LOG_DIR", viewer_http_helpers.LOG_DIR),
+        ("viewer.TASK_LOGS_DIR", viewer_http_helpers.TASK_LOGS_DIR),
+        ("_db_core.DATA_DIR", _db_core.DATA_DIR),
+        ("_db_core.DB_PATH", _db_core.DB_PATH),
     ):
         assert not _is_under(Path(path), REPO_DATA_DIR), f"{name} points into the repo data dir"
         assert not _is_under(Path(path), REPO_LOG_DIR), f"{name} points into the repo log dir"

@@ -12,6 +12,7 @@ import math
 
 import numpy as np
 import pandas as pd
+import viewer.routers.backtests
 
 
 def _frame() -> pd.DataFrame:
@@ -62,7 +63,7 @@ def test_slice_replay_ohlcv_resets_index_for_downstream_consumers():
     df = _frame()
     # Force the keep path (default logic keeps everything for short frames).
     keep = np.array([True, False, False, False, False, True])
-    sliced = df.iloc[viewer_main.np.flatnonzero(keep)]
+    sliced = df.iloc[viewer.routers.backtests.np.flatnonzero(keep)]
 
     assert list(sliced.index) != [0, 1], "slice must not present labels as positions"
 
@@ -79,7 +80,7 @@ def test_slice_replay_ohlcv_resets_index_for_downstream_consumers():
             "exit_time": big["timestamp"].iloc[17].isoformat(),
         },
     ]
-    replay_df = viewer_main._slice_replay_ohlcv(big, payloads)
+    replay_df = viewer.routers.backtests._slice_replay_ohlcv(big, payloads)
     assert isinstance(replay_df, pd.DataFrame)
     assert list(replay_df.index) == list(range(len(replay_df))), (
         "replay slice must carry a contiguous positional index"

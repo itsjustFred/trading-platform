@@ -62,7 +62,11 @@ def test_lifespan_shutdown_does_not_block_on_inflight_prewarm(monkeypatch):
     ):
         monkeypatch.setattr(viewer_main, name, _noop_async)
     monkeypatch.setattr(viewer_main, "install_legacy_task_hooks", lambda: None)
-    monkeypatch.setattr(viewer_main, "_resume_interrupted_tasks", lambda: None)
+    from viewer.tasks import recovery as recovery_module
+
+    monkeypatch.setattr(
+        recovery_module, "resume_interrupted_tasks", lambda: None
+    )
 
     started = time.monotonic()
     with fastapi_testclient.TestClient(viewer_main.app):

@@ -10,10 +10,9 @@ plain ``from viewer.state import _X`` would freeze the value at import
 time, and ``viewer.main`` no longer carries these names.
 Tests that rebind these names patch ``viewer.state`` directly.
 
-The live-stream broker resolves its ``viewer.main`` collaborators
-(``_queue_live_ws_message``, ``_live_ws_error_detail``) lazily via ``_main()``
-so monkeypatching ``viewer.main`` keeps propagating, exactly as it did before
-the move.
+The live-stream broker resolves its collaborators
+(``_queue_live_ws_message``, ``_live_ws_error_detail``) lazily through
+``viewer.http_helpers`` so monkeypatching that module keeps propagating.
 """
 
 from __future__ import annotations
@@ -33,16 +32,15 @@ from typing import Any
 from shared.logging import redact_text, redact_value
 
 
-def _main() -> Any:
-    """The ``viewer.main`` module, resolved lazily to avoid an import cycle.
+def _helpers() -> Any:
+    """``viewer.http_helpers`` resolved lazily — it imports this module.
 
-    Must return the live module on every call — never cache the result or
-    resolved collaborators — so monkeypatches on ``viewer.main`` keep
-    propagating exactly as they did before the move.
+    Must return the live module on every call so monkeypatches on
+    ``viewer.http_helpers`` keep propagating into this module.
     """
-    import viewer.main
+    import viewer.http_helpers
 
-    return viewer.main
+    return viewer.http_helpers
 
 
 _JSON_MIGRATION_STATUS_LOCK = threading.Lock()
@@ -253,7 +251,7 @@ class _LiveStreamBroker:
     ) -> None:
         subscribers = tuple(state.subscribers)
         for queue in subscribers:
-            await _main()._queue_live_ws_message(queue, payload)
+            await _helpers()._queue_live_ws_message(queue, payload)
 
     async def _run_topic(self, state: _LiveStreamTopicState) -> None:
         while True:
@@ -266,7 +264,7 @@ class _LiveStreamBroker:
                     {
                         "type": "error",
                         "topic": state.topic,
-                        "error": _main()._live_ws_error_detail(exc),
+                        "error": _helpers()._live_ws_error_detail(exc),
                         "ts": time.time(),
                     },
                 )

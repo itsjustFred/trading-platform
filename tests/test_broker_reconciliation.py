@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+import viewer.routers.live
 from live_runner.base_adapter import BrokerOrderView, ProtectiveStop
 from live_runner.broker_reconciliation import (
     MAX_POSITION_RESOLVER_LOOKUPS,
@@ -353,10 +354,8 @@ def test_load_reconciliation_report_reads_written_payload(tmp_path) -> None:
 
 
 def test_reconciliation_endpoint_returns_read_only_report(viewer_client, monkeypatch) -> None:
-    import viewer.main as viewer_main
-
     payload = {"generated_at": "now", "accounts": {ACCOUNT_ID: {"ok": True}}}
-    monkeypatch.setattr(viewer_main, "load_reconciliation_report", lambda: payload)
+    monkeypatch.setattr(viewer.routers.live, "load_reconciliation_report", lambda: payload)
     response = viewer_client.get("/api/live/reconciliation")
     assert response.status_code == 200
     assert response.json() == payload
