@@ -2712,7 +2712,10 @@ def test_unchanged_position_findings_never_page(
     manager = _manager(tmp_path, [])
 
     backend = _CountingBackend()
-    sink = alerts.AlertSink(backend, dedup_seconds=0.0)
+    # A short but real dedup window: the re-page must reach the sink AFTER that
+    # window, which is the production shape (the cadence is an hour, the sink's
+    # window is minutes) shrunk to test scale.
+    sink = alerts.AlertSink(backend, dedup_seconds=0.2)
     installed = alerts.install_alert_sink(
         sink=sink,
         env={"OPS_ALERT_WEBHOOK_URL": "https://example.invalid/hook"},
@@ -2726,10 +2729,11 @@ def test_unchanged_position_findings_never_page(
         assert backend.sent[0]["alert"] == "broker_reconciliation_position_mismatch"
 
         # Unchanged passes log a marker-less INFO: the sink's level floor drops
-        # it, so nothing new was delivered.
+        # it, so nothing new was delivered - and the same digest inside the
+        # sink's dedup window would be suppressed even if it were carried.
         for _ in range(3):
             _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
-        time.sleep(0.3)
+        time.sleep(0.25)
         assert backend.sent == [backend.sent[0]]
 
         # A set nobody acts on still re-pages once the wall-clock cadence
@@ -2898,6 +2902,36 @@ def test_finding_signature_is_stable_across_identical_findings() -> None:
     assert _finding_signature([base]) == _finding_signature([same])
     assert _finding_signature([base]) != _finding_signature([other])
     assert _finding_signature([base]) != _finding_signature([base, same])
+
+    # A dust quantity drift (a partial fill) is a value change, not a new
+    # finding set: the same structural finding with a different broker_qty has
+    # the same signature, so it does not re-page or bypass the sink's dedup.
+    drifted = _finding(
+        "position_lot_qty_mismatch",
+        account_id="acct-1",
+        deployment_id="dep-1",
+        symbol="AAPL",
+        signal_id="sig-1",
+        broker_position_id=101,
+        broker_qty=9.9999,
+        ledger_qty=10.0,
+        qty_tolerance=1e-9,
+    )
+    dusted = _finding(
+        "position_lot_qty_mismatch",
+        account_id="acct-1",
+        deployment_id="dep-1",
+        symbol="AAPL",
+        signal_id="sig-1",
+        broker_position_id=101,
+        broker_qty=9.9998,
+        ledger_qty=10.0,
+        qty_tolerance=1e-9,
+    )
+    assert _finding_signature([drifted]) == _finding_signature([dusted])
+    # The drifted values are still IN the finding detail (the report carries
+    # them); only the signature ignores them.
+    assert drifted.detail["broker_qty"] == 9.9999
 
 
 def test_budget_only_position_findings_stay_out_of_the_streak(

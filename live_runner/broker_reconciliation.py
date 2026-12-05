@@ -593,13 +593,21 @@ def _position_qty_tolerance_for(
     )
 
 
-#: Detail keys left out of the finding-set signature. ``error`` carries
-#: exception text, which can vary between passes even for the same failure
-#: (an elapsed time, a timestamp, a correlation id) - hashing it would make an
-#: unchanged set read as CHANGED on every pass and flood the alert channel. Any
-#: future detail key whose value can vary between two identical passes belongs
-#: here.
-_FINDING_SIGNATURE_EXCLUDED_DETAIL_KEYS = frozenset({"error"})
+#: Detail keys left out of the finding-set signature - the values that move
+#: between two structurally identical passes:
+#: * ``error`` carries exception text, which can vary even for the same failure
+#:   (an elapsed time, a timestamp, a correlation id);
+#: * ``broker_qty`` / ``ledger_qty`` / ``lot_qty`` are quantities that drift by
+#:   a dust amount on a partial fill, and ``qty_tolerance`` is configuration -
+#:   hashing those would make an unchanged finding set read as CHANGED on every
+#:   pass (immediate re-page, and a fresh digest that bypasses the sink's dedup
+#:   window entirely).
+#: The signature is the set's IDENTITY (kind plus ids, symbol, reason,
+#: budget_cause). Any future detail key whose value can vary between two
+#: identical passes belongs here.
+_FINDING_SIGNATURE_EXCLUDED_DETAIL_KEYS = frozenset(
+    {"error", "broker_qty", "ledger_qty", "lot_qty", "qty_tolerance"}
+)
 
 
 def _finding_signature(findings: list[ReconciliationFinding]) -> str:
