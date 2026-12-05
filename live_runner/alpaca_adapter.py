@@ -730,7 +730,7 @@ async def _reread_exit_order_until_terminal(
 
 
 async def _reread_book_until_clear(
-    read: Any, still_listed: Any
+    read: Any, still_listed: Any, *, sleep: Any = asyncio.sleep
 ) -> tuple[list[Any], bool]:
     """Re-read a broker listing until ``still_listed`` clears or the bound ends.
 
@@ -742,7 +742,10 @@ async def _reread_book_until_clear(
     (#569) and an accepted close's fill unlisted for ~3 s (#591), so the
     first re-read alone still shows what the sweep just acted on. Returns
     ``(orders, cleared)`` - the last listing either way, and whether
-    ``still_listed`` came back empty inside the window.
+    ``still_listed`` came back empty inside the window. ``sleep`` is
+    injected so a test can record the waits without patching
+    ``asyncio.sleep`` process-wide, the way
+    ``_maybe_clear_exit_marker_on_full_fill`` takes its own.
     """
     orders: list[Any] = []
     for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
@@ -750,7 +753,7 @@ async def _reread_book_until_clear(
         if not still_listed(orders):
             return orders, True
         if attempt + 1 < _CANCEL_VERIFY_ATTEMPTS:
-            await asyncio.sleep(_CANCEL_VERIFY_INTERVAL_SECONDS)
+            await sleep(_CANCEL_VERIFY_INTERVAL_SECONDS)
     return orders, False
 
 

@@ -1481,7 +1481,7 @@ def test_flatten_abandons_when_the_cancel_stays_listed_past_the_verify_window(
     assert client.submitted == []
 
 
-def test_the_verify_window_itself_covers_papers_settle_lag(monkeypatch) -> None:
+def test_the_verify_window_itself_covers_papers_settle_lag() -> None:
     """Pin the window's size, not just its shape (#569, #574).
 
     Every other test here shrinks ``_CANCEL_VERIFY_INTERVAL_SECONDS`` to
@@ -1490,6 +1490,11 @@ def test_the_verify_window_itself_covers_papers_settle_lag(monkeypatch) -> None:
     the sleeps a never-settling book actually waits through: the window must
     stay >= ~2.5x the ~1.0 s paper lag, read exactly
     ``_CANCEL_VERIFY_ATTEMPTS`` times, and never sleep after the last read.
+
+    The recorder is passed in rather than monkeypatched over
+    ``asyncio.sleep``: a process-wide patch would also silence the waits of
+    any other coroutine alive in this worker, and these numbers are the
+    whole point of the test.
     """
     sleeps: list[float] = []
 
@@ -1503,11 +1508,9 @@ def test_the_verify_window_itself_covers_papers_settle_lag(monkeypatch) -> None:
         reads += 1
         return [object()]
 
-    monkeypatch.setattr(alpaca_module.asyncio, "sleep", _record_sleep)
-
     orders, cleared = asyncio.run(
         alpaca_module._reread_book_until_clear(
-            _never_clears, lambda book: bool(book)
+            _never_clears, lambda book: bool(book), sleep=_record_sleep
         )
     )
 
