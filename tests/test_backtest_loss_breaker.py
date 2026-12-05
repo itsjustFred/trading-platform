@@ -642,6 +642,110 @@ def test_stats_published_even_when_rule_never_trips():
     assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 0
 
 
+def test_configured_rule_set_is_published_verbatim_for_round_trip():
+    # ``meta.data["rules_config"]`` carries the CONFIGURED rule set so a
+    # consumer (the optimizer's trial runtime) can rebuild it through
+    # ``BacktestRuleSet`` — the resolved ``rules`` grids carry provenance
+    # keys the models forbid. Published only when a rule is configured.
+    result = _run_decline(
+        {0},
+        rules={
+            "loss_breaker": {
+                "daily_loss_fraction": 0.07,
+                "flatten_on_trip": True,
+            }
+        },
+    )
+    assert result.meta.data["rules_config"] == {
+        "loss_breaker": {
+            "enabled": True,
+            "daily_loss_fraction": pytest.approx(0.07),
+            "max_drawdown_fraction": pytest.approx(0.20),
+            "flatten_on_trip": True,
+        }
+    }
+    # A rule-free run — and an empty ``rules`` section — publish nothing.
+    assert "rules_config" not in _run_decline({0}).meta.data
+    assert "rules_config" not in _run_decline({0}, rules={}).meta.data
+
+
+def test_drawdown_then_daily_latches_count_one_trip_each():
+    # ``loss_breaker_trips`` counts NEW latches, not breached kinds: once
+    # the drawdown latch is set, every later observation still reports
+    # the drawdown kind as breached, so a later daily latch must add
+    # exactly one — counting ``breached`` instead of ``newly_latched``
+    # would count the held drawdown latch a second time.
+    day = 24
+    closes = [100.0] * day
+    # A ~1.4/day bleed for 29 days: each day's loss stays far under the
+    # 5 % daily limit while the cumulative drop passes 20 % drawdown
+    # (one 500-unit LONG from bar 0: equity ≈ 500·close + 50000).
+    for d in range(1, 30):
+        closes += [100.0 - 1.4 * d] * day
+    # The last day gaps down ~15: a >5 % daily loss landing on top of
+    # the already-latched drawdown.
+    for k in range(day):
+        closes.append(59.4 - 15.0 * (k + 1) / day)
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        out = pd.DataFrame(index=df.index)
+        out["entries"] = False
+        out["exits"] = False
+        out["direction"] = "LONG"
+        out.loc[0, "entries"] = True
+        return out
+
+    result = _engine(
+        rules={
+            "loss_breaker": {
+                "daily_loss_fraction": 0.05,
+                "max_drawdown_fraction": 0.20,
+            }
+        }
+    ).run(_frame(closes), strategy_fn)
+    # Drawdown latches mid-bleed (day 29), daily latches on the final
+    # day's breach — two NEW latches total, not three.
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 2
+
+
+def test_validate_config_refuses_a_ruled_multi_symbol_run():
+    # ``NativeAdapter.validate_config`` is the pre-run seam ``run_job``
+    # calls — the same single-symbol refusal ``run()`` raises must be
+    # reported there too, or a validate-only caller gets a config ``run``
+    # would refuse after work has been done.
+    from runner.engines.native_adapter import LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE
+    from runner.engines.native_adapter import NativeAdapter
+    from tests.builders import make_backtest_config
+
+    config = make_backtest_config(
+        strategy_name="two_symbol_decline",
+        symbols=["AAA", "BBB"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-03",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    errors = NativeAdapter().validate_config(config)
+    assert LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE in errors
+    # A single-symbol ruled config — and a rule-free multi-symbol one —
+    # produce no such error.
+    single = make_backtest_config(
+        strategy_name="one_symbol",
+        symbols=["AAA"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-03",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    assert LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE not in NativeAdapter().validate_config(
+        single
+    )
+
+
 # ─── Engine that cannot apply rules ──────────────────────────────────────────
 
 
@@ -925,6 +1029,53 @@ def test_multi_symbol_run_without_loss_breaker_still_runs(tmp_path):
     )
     result = NativeAdapter().run(config, str(strategy_path))
     assert len(result.trades) == 2
+
+
+def test_adapter_publishes_the_configured_rule_set_verbatim(tmp_path):
+    # ``meta.data["rules_config"]`` on the ADAPTER result is what the
+    # optimizer's base artifact carries — the per-symbol ``rules`` grids
+    # hold resolved provenance keys that cannot round-trip through
+    # ``BacktestRuleSet``, so the configured set must be published
+    # separately, verbatim, only when a rule is configured.
+    from runner.engines.native_adapter import NativeAdapter
+    from shared import ohlcv_store
+    from tests.builders import make_backtest_config
+
+    frame = _frame(DECLINE_TO_90)
+    ohlcv_store.write_frame(
+        tmp_path, "test_source", "AAA", "1h", frame, asset_class="forex"
+    )
+    strategy_path = tmp_path / "one_symbol_entry.py"
+    strategy_path.write_text(_SINGLE_SYMBOL_ENTRY_STRATEGY)
+    config = make_backtest_config(
+        strategy_name="one_symbol_entry",
+        symbols=["AAA"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-03",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        max_leverage=10.0,
+        parameters={"fees": "zero", "slippage": "none"},
+        rules={
+            "loss_breaker": {
+                "daily_loss_fraction": 0.05,
+                "flatten_on_trip": True,
+            }
+        },
+        data_dir=str(tmp_path),
+    )
+    result = NativeAdapter().run(config, str(strategy_path))
+    assert result.meta.data["rules_config"] == {
+        "loss_breaker": {
+            "enabled": True,
+            "daily_loss_fraction": pytest.approx(0.05),
+            "max_drawdown_fraction": pytest.approx(0.20),
+            "flatten_on_trip": True,
+        }
+    }
+    # The resolved per-symbol grid is still published alongside it.
+    assert "loss_breaker" in result.meta.data["rules"]
 
 
 def test_adapter_refuses_a_ruled_run_whose_engine_did_not_publish_counters(
