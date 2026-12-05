@@ -598,7 +598,7 @@ def test_safe_used_margin_refuses_boolean(bad: object) -> None:
 # ── daemon: account balance resolution ───────────────────────────────────────
 
 
-@pytest.mark.parametrize("bad", [True, np.bool_(True), NAN, INF, NINF, "abc"])
+@pytest.mark.parametrize("bad", [True, np.bool_(True), NAN, INF, NINF, "abc", -1.0])
 def test_resolve_account_balance_refuses_unusable_equity(
     bad: object,
 ) -> None:
@@ -618,7 +618,7 @@ def test_resolve_account_balance_refuses_boolean_override(
         _resolve_balance(adapter, bad)
 
 
-@pytest.mark.parametrize("bad", [NAN, INF, NINF, "abc"])
+@pytest.mark.parametrize("bad", [NAN, INF, NINF, "abc", -1.0])
 def test_resolve_account_balance_refuses_unusable_override(
     bad: object,
 ) -> None:

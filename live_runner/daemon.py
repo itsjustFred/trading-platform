@@ -2220,8 +2220,12 @@ async def _resolve_account_balance(
     # the override path (which returned the raw value untouched).
     if account_balance is None:
         _, equity = await adapter.get_balance()
-        return coerce_setting_float(equity, field_name="account_balance")
-    return coerce_setting_float(account_balance, field_name="account_balance")
+        return coerce_setting_float(
+            equity, field_name="account_balance", minimum=0.0
+        )
+    return coerce_setting_float(
+        account_balance, field_name="account_balance", minimum=0.0
+    )
 
 
 #: Metadata keys an ENTRY order must never carry to the adapter: the raw
