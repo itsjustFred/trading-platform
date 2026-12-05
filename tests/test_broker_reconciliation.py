@@ -2777,6 +2777,95 @@ def test_a_stalled_read_does_not_brick_the_phase(
     assert recovered.position_findings
 
 
+def test_a_failed_ledger_read_serves_verified_false(isolated_db, tmp_path) -> None:
+    """A ledger read that failed mapped no lot, so the pass verified nothing:
+    the flag must not live off the previous pass's True, or a ledger wedge
+    would serve a green verification while nothing was checked."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
+    )
+
+    deployment = _deployment()
+    healthy = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    assert (
+        _reconcile(manager, [deployment], {ACCOUNT_ID: healthy})[ACCOUNT_ID]
+        .position_check_verified
+        is True
+    )
+
+    from live_runner import broker_reconciliation as broker_reconciliation_module
+
+    def unreadable_ledger(account_id: str):
+        raise RuntimeError("database is down")
+
+    import unittest.mock
+
+    with unittest.mock.patch.object(
+        broker_reconciliation_module,
+        "list_live_account_open_position_lots",
+        unreadable_ledger,
+    ):
+        failed = _reconcile(manager, [deployment], {ACCOUNT_ID: healthy})[ACCOUNT_ID]
+
+    assert [f.kind for f in failed.position_findings] == [
+        "position_attribution_unreadable"
+    ]
+    assert failed.position_check_verified is False
+
+
+def test_finding_signature_values_are_stable_across_processes() -> None:
+    """Nothing in a finding detail may be hash-ordered: a set, a dict keyed by a
+    UUID or any value whose ``str`` depends on PYTHONHASHSEED would make the
+    signature differ between processes (or passes) for the same finding set, so
+    the digest's contract is pinned here."""
+    from live_runner.broker_reconciliation import _finding_signature
+
+    findings = [
+        _finding("position_lot_missing", account_id="a", signal_id="s1"),
+        _finding(
+            "position_lot_qty_mismatch",
+            account_id="a",
+            deployment_id="d1",
+            symbol="AAPL",
+            signal_id="s1",
+            broker_qty=10.0,
+            ledger_qty=10.0,
+            qty_tolerance=1e-9,
+        ),
+        _finding(
+            "position_cross_attribution",
+            account_id="a",
+            deployment_ids=["d1", "d2"],
+            signal_ids=["s1", "s2"],
+            reasons=["multiple_lots", "persisted_multiple_deployments"],
+        ),
+        _finding(
+            "position_attribution_unreadable",
+            account_id="a",
+            error="ledger read failed: took 0.812s",
+            reason="resolver_budget_exhausted",
+            budget_cause="lookup_cap",
+        ),
+    ]
+    for finding in findings:
+        for value in finding.detail.values():
+            assert not isinstance(value, (set, frozenset)), value
+            assert not isinstance(value, dict), value
+
+    first = _finding_signature(findings)
+    assert first == _finding_signature(list(findings))
+    # The JSON round trip the sink and the report perform is stable too.
+    assert json.loads(first) == json.loads(json.dumps(json.loads(first)))
+
+
 def test_a_hung_account_type_read_cannot_stall_the_loop(
     isolated_db, tmp_path, caplog, monkeypatch
 ) -> None:

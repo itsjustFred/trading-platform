@@ -686,6 +686,14 @@ def _confirmed_position_drift(
     healthy legacy book past the resolver cap, or a wedged read, is a degraded
     mode, not drift, and must never refuse entries while the net floor is clean.
     An inline ``or`` at the call site would skip exactly that filter.
+
+    The remaining classes are the drift classes, and they include the mid-pass
+    fill race this module's docstring calls "a lead to verify, never an
+    action": a lot whose resolver read answered from a slightly newer book can
+    read as missing. Whoever folds this into the streak must first mark those
+    findings (a ``reason``) or require the identical set for
+    ``consecutive_mismatches`` passes, so a book that is merely filling cannot
+    refuse entries.
     """
     drift_classes = [
         finding
@@ -1537,6 +1545,9 @@ class BrokerReconciliationManager:
                 pending,
             )
         except Exception as exc:  # except-kind: money-decision
+            # A read that failed mapped no lot, so nothing was verified: the
+            # flag must not live off the previous pass's True.
+            self._position_verified[account_id] = False
             return [
                 _finding(
                     "position_attribution_unreadable",
@@ -2035,6 +2046,7 @@ class BrokerReconciliationManager:
                         pending=position_pending,
                     )
                 except Exception as exc:  # except-kind: money-decision
+                    self._position_verified[account_id] = False
                     if self._page_due(
                         "broker_reconciliation_position_check_failed",
                         account_id,
