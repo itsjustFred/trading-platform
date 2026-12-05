@@ -95,7 +95,7 @@ from live_runner.exit_signals import is_exit_order, round_exit_qty_down
 from risk.live import entry_gate_settings, resolve_live_levels
 from shared.logging import get_logger
 from shared.models import LiveDeploymentConfig, LiveSignal
-from shared.money import is_bool_value
+from shared.money import MoneyParseError, is_bool_value
 
 if TYPE_CHECKING:
     from risk.config import RiskConfig
@@ -461,7 +461,7 @@ def _broker_number(value: Any, field: str) -> float:
     pip_value understates notional ~1000x and lifts the leverage ceiling).
     """
     if is_bool_value(value):
-        raise ValueError(f"{field} must be a number, got {value!r}")
+        raise MoneyParseError(f"{field} must be a number, got {value!r}")
     return float(value)
 
 

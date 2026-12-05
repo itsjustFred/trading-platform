@@ -98,10 +98,11 @@ def optional_distance(value: Any, *, field: str) -> float | None:
     """A positive-finite distance, or ``None`` when the field carries none.
 
     The single absent-vs-refuse rule for ``stop_distance``-style fields,
-    shared by ``risk.engine._optional_stop_distance`` and
+    shared by ``risk.engine._fallback_stop_distance`` and
     ``TradeEngine._entry_signal_distance`` so the live sizing path and the
     native backtest can never drift apart on the same signal's distance
-    (#601).
+    (#601). Raises ``MoneyParseError`` — a ``ValueError`` — like
+    :func:`parse_money`.
 
     Absent means ``None``, NaN or ``<= 0`` — the long-standing ``> 0``-gate
     "no distance" idiom every sizing branch shares, and shipped strategies
@@ -113,15 +114,15 @@ def optional_distance(value: Any, *, field: str) -> float | None:
     if value is None:
         return None
     if is_bool_value(value):
-        raise ValueError(f"{field} must not be a boolean ({value!r})")
+        raise MoneyParseError(f"{field} must not be a boolean ({value!r})")
     try:
         distance = float(value)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"{field} must be numeric") from exc
+        raise MoneyParseError(f"{field} must be numeric") from exc
     if math.isnan(distance):
         return None
     if not math.isfinite(distance):
-        raise ValueError(f"{field} must be finite")
+        raise MoneyParseError(f"{field} must be finite")
     if distance <= 0:
         return None
     return distance

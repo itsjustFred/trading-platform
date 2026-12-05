@@ -994,8 +994,19 @@ class InternalStrategyRunner:
             try:
                 # (#601) a boolean is not a quantity — ``float(False)`` is
                 # ``0.0``, which would read a malformed row as flat and let a
-                # duplicate entry through. Unreadable counts as held.
+                # duplicate entry through. Unreadable counts as held, and
+                # says so once per symbol like every other unreadable row.
                 if is_bool_value(qty):
+                    self._report_once(
+                        deployment_id,
+                        f"broker_position_qty:{symbol}",
+                        "Broker position qty is a boolean; counting the "
+                        "position as held so no duplicate entry fires",
+                        level="warning",
+                        deployment_id=deployment_id,
+                        symbol=symbol,
+                        qty=repr(qty),
+                    )
                     qty_value = float("inf")
                 elif qty is not None:
                     qty_value = abs(float(qty))

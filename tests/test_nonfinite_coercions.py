@@ -54,6 +54,16 @@ def test_is_bool_value_covers_arrow_backed_dtype() -> None:
     assert not is_bool_value("true")
 
 
+def test_is_bool_value_rejects_lookalike_dtype_names() -> None:
+    """The dtype-name gate is exact ``bool``/``boolean`` plus the
+    ``bool[...]`` bracket form — a dtype merely *named* like a bool must
+    not be swept into the money-path refusal set (pre-mortem minor)."""
+    lookalike = SimpleNamespace(dtype=SimpleNamespace(name="boolish"))
+    assert not is_bool_value(lookalike)
+    arrow_bool = SimpleNamespace(dtype=SimpleNamespace(name="bool[pyarrow]"))
+    assert is_bool_value(arrow_bool)
+
+
 def _trade_signal(**metadata) -> TradeSignal:
     return TradeSignal(
         action="buy",
@@ -271,6 +281,43 @@ def test_native_engine_nan_stop_distance_is_absent() -> None:
     engine = _native_engine()
     engine._create_order(_signal_row(stop_distance=NAN), 0, "LONG")
     assert len(engine.pending_orders) == 1
+
+
+@pytest.mark.parametrize(
+    "value", [None, NAN, 0.0, -1.0, 2.5, INF, NINF, True, np.bool_(True), "abc"]
+)
+def test_stop_distance_rule_is_single_sourced_across_engines(
+    value: object,
+) -> None:
+    """``shared.money.optional_distance`` is the one absent-vs-refuse rule:
+    the risk engine's ``fallback_stop`` and the native engine's
+    ``_entry_signal_distance`` must reach the same verdict on the same
+    input — they already drifted once inside this PR (pre-mortem BLOCK)."""
+    from runner.engine import TradeEngine
+
+    engine_raised = False
+    try:
+        engine_distance = TradeEngine._entry_signal_distance(
+            _signal_row(stop_distance=value), "stop_distance"
+        )
+    except ValueError:
+        engine_raised = True
+        engine_distance = None
+
+    risk_raised = False
+    try:
+        RiskEngine().fallback_stop(
+            action="buy", entry_price=100.0, stop_distance=value
+        )
+    except ValueError:
+        risk_raised = True
+
+    assert engine_raised == risk_raised, (
+        f"stop_distance={value!r}: engine raised={engine_raised}, "
+        f"risk raised={risk_raised}"
+    )
+    if not engine_raised and value == 2.5:
+        assert engine_distance == pytest.approx(2.5)
 
 
 @pytest.mark.parametrize(
