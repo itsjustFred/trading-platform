@@ -1013,14 +1013,6 @@ def test_a_close_fill_for_an_entry_owned_order_id_takes_the_broker_close_path(
     assert _reconciliation_flags(database) == []
 
 
-class _ClosePositionReq:
-    pass
-
-
-class _ExecutionEventPayload:
-    pass
-
-
 def _exit_submit_signal() -> LiveSignal:
     return LiveSignal(
         deployment_id=DEP_ENTRY,
@@ -1046,8 +1038,9 @@ def _close_submit_adapter(database, position_orders: dict[int, list[Any]] | None
     adapter._connected = True
     adapter._authenticated = True
     adapter._position_ids_by_symbol["AAPL"] = (POSITION_ID,)
-    adapter._ProtoOAClosePositionReq = _ClosePositionReq
-    adapter._ProtoOAExecutionEvent = _ExecutionEventPayload
+    _m, _mm = _ctrader_messages()
+    adapter._ProtoOAClosePositionReq = _m.ProtoOAClosePositionReq
+    adapter._ProtoOAExecutionEvent = _m.ProtoOAExecutionEvent
     return adapter
 
 
@@ -1095,8 +1088,14 @@ def test_a_successful_close_submit_clears_the_pending_mark(database) -> None:
         database, position_orders={POSITION_ID: [_entry_order(entry_id)]}
     )
 
+    _m, mm = _ctrader_messages()
+
     async def accept(request: Any) -> Any:
-        return SimpleNamespace(orderId=CLOSE_ORDER_ID)
+        return _event(
+            _closing_order(),
+            None,
+            execution_type=int(mm.ProtoOAExecutionType.ORDER_ACCEPTED),
+        )
 
     adapter._submit_new_order_request = accept  # type: ignore[assignment]
     order_id = asyncio.run(adapter.submit_order(_exit_submit_signal(), qty=10.0))
@@ -1134,8 +1133,14 @@ def test_a_failed_order_id_persist_rolls_back_the_order_map(
         database, position_orders={POSITION_ID: [_entry_order(entry_id)]}
     )
 
+    _m, mm = _ctrader_messages()
+
     async def accept(request: Any) -> Any:
-        return SimpleNamespace(orderId=CLOSE_ORDER_ID)
+        return _event(
+            _closing_order(),
+            None,
+            execution_type=int(mm.ProtoOAExecutionType.ORDER_ACCEPTED),
+        )
 
     adapter._submit_new_order_request = accept  # type: ignore[assignment]
     monkeypatch.setattr(
@@ -3757,8 +3762,9 @@ def _teardown_combined_adapter(database, entry_id):
     adapter._connected = True
     adapter._authenticated = True
     adapter._position_ids_by_symbol["AAPL"] = (POSITION_ID,)
-    adapter._ProtoOAClosePositionReq = _ClosePositionReq
-    adapter._ProtoOAExecutionEvent = _ExecutionEventPayload
+    _m, _mm = _ctrader_messages()
+    adapter._ProtoOAClosePositionReq = _m.ProtoOAClosePositionReq
+    adapter._ProtoOAExecutionEvent = _m.ProtoOAExecutionEvent
     return adapter
 
 
@@ -3801,9 +3807,10 @@ def _run_teardown_during_inflight_close(database, *, stream_first: bool):
     adapter = _teardown_combined_adapter(database, entry_id)
     fake_send = adapter._send_request_with_refresh_retry
     sent = []
+    _m, _mm = _ctrader_messages()
 
     async def routed(request, *, timeout_seconds=10, _depth=0):
-        if isinstance(request, _ClosePositionReq):
+        if isinstance(request, _m.ProtoOAClosePositionReq):
             return await _Real._send_request(
                 adapter, request, timeout_seconds=timeout_seconds
             )
