@@ -1003,14 +1003,21 @@ What counts as "this deployment's" depends on the book:
 - Netted books, unproven account types, and accounts with a single
   deployment: positions cannot be split per deployment, so the account count
   IS the deployment count.
-- A proven-hedged account shared by several deployments: only positions
-  whose opening orders resolve exclusively to this deployment's entry
-  signals count (`resolve_owned_positions`, the same exclusive-opener rule
-  the scoped STOPPED sweep uses). Unattributed/manual positions count
-  against the account cap only. The owned/unresolved/foreign split is logged
-  on every entry that pays for attribution, at WARNING when any position
-  could not be classified - such a position understates this deployment's cap,
-  so an operator who set `max_deployment_positions` should be able to see it.
+- A proven-hedged account shared by several deployments: positions whose
+  opening orders resolve exclusively to this deployment's entry signals
+  count (`resolve_owned_positions`, the same exclusive-opener rule the
+  scoped STOPPED sweep uses), and so does every position the resolution
+  leaves `unresolved` — one that cannot be proven foreign may be this
+  deployment's own (a per-position broker read failure, an opener outside
+  the order window, or an opener shared with anything else all land there),
+  so charging it to the account cap only would let a configured
+  `max_deployment_positions` be exceeded on a degraded broker read. Only
+  positions provably foreign count against the account cap alone. The
+  owned/unresolved/foreign split and the count charged to the deployment
+  cap are logged on every entry that pays for attribution, at WARNING when
+  any position could not be classified — a genuinely manual position on the
+  shared book over-refuses this deployment's entries, which is the safe
+  direction and is named so the operator can see it.
 - Attribution that cannot be read — the adapter lacks
   `resolve_owned_positions`, the read fails, or it outruns the 30 s bound the
   other broker reads use — refuses the entry with `DeploymentAttributionError`

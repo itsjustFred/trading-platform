@@ -181,8 +181,10 @@ class DeploymentPositionLimits(NamedTuple):
     ``account`` is the account-wide cap (``max_positions``): it counts every
     open broker position on the account, whoever opened it - manual trades
     and sibling deployments included. ``deployment`` is the per-deployment
-    cap (``max_deployment_positions``): it counts only positions attributable
-    to this deployment. An unset deployment cap resolves to the account cap,
+    cap (``max_deployment_positions``): it counts this deployment's positions -
+    on a shared hedged book the attributed count plus every position
+    attribution cannot classify (fail closed, #422), everywhere else the
+    account count. An unset deployment cap resolves to the account cap,
     so a deployment that never sets it keeps the pre-#422 behaviour
     bit-for-bit: the deployment cap can never bind before the account cap.
     """

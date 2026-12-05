@@ -10,10 +10,12 @@ Attribution rules pinned here:
 
 * Netted books and single-deployment accounts: every open position counts as
   the deployment's (the account count IS the deployment count).
-* A proven-hedged account shared by several deployments: only positions
-  whose opening orders resolve exclusively to this deployment's entry
-  signals count (``resolve_owned_positions``). Unattributed/manual positions
-  count against the account cap only.
+* A proven-hedged account shared by several deployments: positions whose
+  opening orders resolve exclusively to this deployment's entry signals
+  count (``resolve_owned_positions``), and so does every UNRESOLVED position
+  - one that cannot be proven foreign may be this deployment's own, so it is
+  charged to the deployment cap fail-closed. Only positions provably foreign
+  count against the account cap alone.
 * Attribution that cannot be read refuses the entry, like
   ``UnreadableBrokerPositionQtyError``.
 * Unset ``max_deployment_positions`` resolves to ``max_positions``, so every
@@ -345,11 +347,14 @@ def _shared_hedged(
     )
 
 
-def test_only_attributed_positions_count_against_the_deployment_cap(
+def test_owned_and_unresolved_positions_count_against_the_deployment_cap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """On a shared hedged account the deployment cap counts only positions
-    whose openers resolve exclusively to this deployment's entry signals."""
+    """On a shared hedged account the deployment cap counts this
+    deployment's attributed positions AND every position attribution could
+    not classify - an unresolved one may be its own. The foreign position
+    is the control: provably not this deployment's, it does not count, so
+    the measured 2 (not 3) proves the foreign bucket stayed out."""
     deployment = _deployment(max_positions=10, max_deployment_positions=1)
     adapter = _shared_hedged(
         monkeypatch,
@@ -363,24 +368,25 @@ def test_only_attributed_positions_count_against_the_deployment_cap(
         _prepare(adapter, deployment)
 
     assert excinfo.value.scope == "deployment"
-    assert excinfo.value.count == 1
+    assert excinfo.value.count == 2
     assert excinfo.value.limit == 1
     assert adapter.resolve_calls == [{"entry-signal-1"}]
     assert adapter.submitted == []
 
 
-def test_sibling_positions_do_not_consume_the_deployment_budget(
+def test_foreign_positions_do_not_consume_the_deployment_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Positions provably foreign to this deployment (and unattributed manual
-    ones) count against the account cap only - the entry still goes out."""
+    """Positions provably foreign to this deployment count against the
+    account cap only - the entry still goes out. Unresolved positions are
+    NOT in this fixture on purpose: they are charged fail-closed, pinned by
+    ``test_unresolved_position_counts_against_the_deployment_cap``."""
     deployment = _deployment(max_positions=10, max_deployment_positions=1)
     adapter = _shared_hedged(
         monkeypatch,
         deployment,
         owned=(),
         foreign=(101,),
-        unresolved=("position-id:102:no-opening-order",),
     )
 
     _, qty = _prepare(adapter, deployment)
@@ -388,30 +394,39 @@ def test_sibling_positions_do_not_consume_the_deployment_budget(
     assert qty > 0
 
 
-def test_unresolved_position_leaves_the_account_cap_the_real_bound(
+def test_unresolved_position_counts_against_the_deployment_cap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The documented consequence of the unresolved rule, pinned explicitly.
-
-    A position the adapter cannot classify as owned-or-foreign understates this
-    deployment's cap by exactly itself, so the account cap - which counts every
-    open position - is the bound that still holds. On the same book the entry
-    goes out while the deployment cap is loose and is refused once the account
-    cap is full."""
+    """Fail closed: a position attribution cannot classify may be this
+    deployment's own - ``unresolved`` also collects per-position broker read
+    failures and openers outside the order window, not just provably manual
+    positions - so it is charged to the deployment cap too. Under-counting a
+    configured risk limit on a degraded broker read is the fail-open
+    direction; the cost is a spurious refusal while a genuinely manual
+    position sits on the shared book, which is the safe direction and is
+    WARNING-logged."""
     shared_book = dict(owned=(), foreign=(101,), unresolved=(
         "position-id:102:no-opening-order",
     ))
 
-    open_deployment = _deployment(max_positions=10, max_deployment_positions=1)
-    _, qty = _prepare(
-        _shared_hedged(monkeypatch, open_deployment, **shared_book), open_deployment
-    )
-    assert qty > 0
-
-    full_account = _deployment(max_positions=3, max_deployment_positions=1)
-    full_adapter = _shared_hedged(monkeypatch, full_account, **shared_book)
+    # Deployment cap 1: the unclassifiable position may be this deployment's
+    # own, so it consumes the whole budget and the entry is refused even
+    # though nothing is provably owned.
+    tight = _deployment(max_positions=10, max_deployment_positions=1)
     with pytest.raises(daemon.PositionLimitError) as excinfo:
-        _prepare(full_adapter, full_account)
+        _prepare(_shared_hedged(monkeypatch, tight, **shared_book), tight)
+
+    assert excinfo.value.scope == "deployment"
+    assert excinfo.value.count == 1
+    assert excinfo.value.limit == 1
+
+    # Deployment cap 2: the unclassifiable position fits, and the account
+    # cap - which counts every open position - is still the bound that
+    # holds once the book is full.
+    loose = _deployment(max_positions=3, max_deployment_positions=2)
+    full_adapter = _shared_hedged(monkeypatch, loose, **shared_book)
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _prepare(full_adapter, loose)
 
     assert excinfo.value.scope == "account"
     assert excinfo.value.count == 3
@@ -422,11 +437,12 @@ def test_unresolved_attribution_is_logged_not_silently_dropped(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An unresolved position is charged to the account cap only, so this
-    deployment's cap is understated by it. That is a documented choice, not a
-    rounding detail: the split is logged, at WARNING, whenever attribution
-    cannot classify every open position."""
-    deployment = _deployment(max_positions=10, max_deployment_positions=1)
+    """An unresolved position is charged to the deployment cap fail-closed,
+    so this deployment's cap is never understated by it. The split is still
+    logged, at WARNING, whenever attribution cannot classify every open
+    position - the over-count is a documented choice, not a rounding
+    detail."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=2)
     adapter = _shared_hedged(
         monkeypatch,
         deployment,
@@ -766,7 +782,9 @@ def test_attribution_accounts_for_every_open_position(
     ``owned + unresolved + foreign`` is the account count the caps are both
     measured against, so a position can neither be double-counted nor vanish:
     a silent gap here would widen the difference between this deployment's cap
-    and its real count of open positions."""
+    and its real count of open positions. The count CHARGED to the deployment
+    cap is ``owned + unresolved`` - unresolved fails closed, foreign stays
+    out."""
     deployment = _deployment(max_positions=10, max_deployment_positions=3)
     adapter = _shared_hedged(
         monkeypatch,
@@ -793,6 +811,7 @@ def test_attribution_accounts_for_every_open_position(
         == logged["account_positions"]
         == 3
     )
+    assert logged["deployment_positions"] == 2
 
 def test_attribution_runs_under_the_account_order_placement_lock(
     monkeypatch: pytest.MonkeyPatch,

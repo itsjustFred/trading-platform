@@ -88,9 +88,11 @@ by `risk/live.py::deployment_position_limits`. `max_positions` is the
 account-wide cap — every open broker position counts, whoever opened it. The
 optional `max_deployment_positions` is the per-deployment cap: on netted or
 single-deployment accounts the account count is the deployment count; on a
-proven-hedged account shared by several deployments only positions whose
+proven-hedged account shared by several deployments positions whose
 openers resolve exclusively to this deployment's entry signals count, and
-unattributed/manual positions count against the account cap only. Unreadable
+so does every position attribution leaves unresolved (it may be this
+deployment's own — fail closed); only positions provably foreign count
+against the account cap alone. Unreadable
 attribution refuses the entry (`DeploymentAttributionError`), like
 `UnreadableBrokerPositionQtyError`. A cap refusal raises
 `PositionLimitError` naming the scope (`account`/`deployment`), the count and
