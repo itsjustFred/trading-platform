@@ -163,6 +163,27 @@ class NativeAdapter(EngineAdapter):
         strategy_path: str,
         progress_callback: ProgressCallback | None = None,
     ) -> BacktestResult:
+        rules_config = getattr(config, "rules", None)
+        if (
+            getattr(rules_config, "loss_breaker", None) is not None
+            and len(config.symbols) > 1
+        ):
+            # #431 follow-up: each symbol's engine runs the breaker on its
+            # OWN standalone equity curve against the FULL initial_capital —
+            # a per-symbol approximation of what is really a per-ACCOUNT
+            # limit (prop-firm daily/total rules bind the account, and live
+            # gates per account). On a portfolio the approximation
+            # under-trips: three symbols each down 2 % is a 6 % account
+            # loss with no trip. Until the breaker is evaluated on the
+            # shared-equity replay, a multi-symbol ruled run is a config
+            # error, not a silently optimistic backtest.
+            raise ValueError(
+                "rules.loss_breaker requires a single-symbol run: the "
+                "per-symbol engines each measure the breaker against the "
+                "full initial_capital on their own equity curve, which "
+                "under-trips on a portfolio — an account-level breaker on "
+                "the shared-equity replay is follow-up work on #431"
+            )
         require_generated_strategy_approval(strategy_path)
         signal_key_errors = native_unsupported_signal_key_errors(strategy_path)
         if signal_key_errors:
@@ -210,7 +231,9 @@ class NativeAdapter(EngineAdapter):
         pending_entry_fill_bar_fallback = 0
         # #431: broker_volume refusals and loss_breaker counters, summed
         # across symbols like the pending-entry counters so multi-symbol
-        # runs report the totals.
+        # runs report the totals. (``loss_breaker`` is refused above on
+        # multi-symbol runs today — the sum stays correct for the
+        # single-symbol case and for the account-level follow-up.)
         broker_volume_refusals = 0
         loss_breaker_trips = 0
         loss_breaker_refused_entries = 0
@@ -218,7 +241,6 @@ class NativeAdapter(EngineAdapter):
         # configured rule — remember which rules are configured so a
         # symbol whose result lacks them fails loudly below instead of
         # silently reporting a ruled run as rule-clean.
-        rules_config = getattr(config, "rules", None)
         configured_rule_names = (
             {
                 name

@@ -522,7 +522,7 @@ def test_flatten_drops_resting_entry_orders():
     ]
 
 
-_TWO_SYMBOL_ENTRY_STRATEGY = '''
+_SINGLE_SYMBOL_ENTRY_STRATEGY = '''
 import pandas as pd
 
 def generate_signals(df, params):
@@ -530,40 +530,24 @@ def generate_signals(df, params):
     out["entries"] = False
     out["exits"] = False
     out["direction"] = "LONG"
-    # Three entries build the trip; one more lands inside the latch and must
-    # be refused by every symbol's engine.
     for i in (0, 1, 2, 3, 20):
         out.loc[i, "entries"] = True
     return out
 '''
 
 
-def test_multi_symbol_run_sums_loss_breaker_counters(tmp_path):
-    # The per-symbol engines each run their own series; the run reports the
-    # summed trips/refusals once, like the broker-volume counters. A summed
-    # counter of zero on a run that tripped both symbols would read as a
-    # clean run.
+def test_multi_symbol_loss_breaker_rule_is_refused():
+    # Each symbol's engine measures the breaker on its OWN equity curve
+    # against the FULL initial_capital, so on a portfolio the per-symbol
+    # approximation under-trips — three symbols each down 2 % is a 6 %
+    # account loss with no trip, while live's limits bind per account.
+    # Until an account-level breaker on the shared-equity replay exists
+    # (follow-up on #431), the adapter refuses the ruled multi-symbol run
+    # as a config error rather than report an optimistic backtest as live
+    # parity. The refusal fires before any data is loaded, so no OHLCV
+    # fixtures are needed here.
     from runner.engines.native_adapter import NativeAdapter
-    from shared import ohlcv_store
     from tests.builders import make_backtest_config
-
-    stamps = pd.date_range("2024-01-01", periods=len(DECLINE_TO_90), freq="h", tz="UTC")
-    frame = pd.DataFrame(
-        {
-            "timestamp": stamps,
-            "open": list(DECLINE_TO_90),
-            "high": [c + 0.2 for c in DECLINE_TO_90],
-            "low": [c - 0.2 for c in DECLINE_TO_90],
-            "close": list(DECLINE_TO_90),
-            "volume": [1000.0] * len(DECLINE_TO_90),
-        }
-    )
-    for symbol in ("AAA", "BBB"):
-        ohlcv_store.write_frame(
-            tmp_path, "test_source", symbol, "1h", frame, asset_class="forex"
-        )
-    strategy_path = tmp_path / "two_symbol_decline.py"
-    strategy_path.write_text(_TWO_SYMBOL_ENTRY_STRATEGY)
 
     config = make_backtest_config(
         strategy_name="two_symbol_decline",
@@ -573,43 +557,52 @@ def test_multi_symbol_run_sums_loss_breaker_counters(tmp_path):
         end_date="2024-01-03",
         initial_capital=100_000.0,
         risk_per_trade_pct=0.01,
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    adapter = NativeAdapter()
+    with pytest.raises(ValueError, match=r"loss_breaker.*single-symbol"):
+        adapter.run(config, "unused_strategy.py")
+
+
+def test_multi_symbol_run_without_loss_breaker_still_runs(tmp_path):
+    # The refusal is scoped to ``rules.loss_breaker``: a multi-symbol run
+    # with no rules (or only ``broker_volume``) keeps working — the
+    # per-symbol engines are correct there because no account-level limit
+    # is being approximated.
+    from runner.engines.native_adapter import NativeAdapter
+    from shared import ohlcv_store
+    from tests.builders import make_backtest_config
+
+    frame = _frame(DECLINE_TO_90)
+    for symbol in ("AAA", "BBB"):
+        ohlcv_store.write_frame(
+            tmp_path, "test_source", symbol, "1h", frame, asset_class="forex"
+        )
+    strategy_path = tmp_path / "two_symbol_flat.py"
+    strategy_path.write_text(
+        "import pandas as pd\n\n"
+        "def generate_signals(df, params):\n"
+        "    out = pd.DataFrame(index=df.index)\n"
+        "    out['entries'] = False\n"
+        "    out['exits'] = False\n"
+        "    out['direction'] = 'LONG'\n"
+        "    out.loc[0, 'entries'] = True\n"
+        "    return out\n"
+    )
+    config = make_backtest_config(
+        strategy_name="two_symbol_flat",
+        symbols=["AAA", "BBB"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-03",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
         max_leverage=10.0,
         parameters={"fees": "zero", "slippage": "none"},
-        # Only the daily leg trips: the equity ends 20 % under the open, so a
-        # default 20 % drawdown limit would latch both kinds on the same
-        # observation and halve what this test says about aggregation.
-        rules={
-            "loss_breaker": {
-                "daily_loss_fraction": 0.05,
-                "max_drawdown_fraction": 0.50,
-            }
-        },
         data_dir=str(tmp_path),
     )
     result = NativeAdapter().run(config, str(strategy_path))
-    # The same scenario single-symbol: each symbol's engine must report the
-    # same counters the run sums.
-    single = _engine(
-        rules={
-            "loss_breaker": {
-                "daily_loss_fraction": 0.05,
-                "max_drawdown_fraction": 0.50,
-            }
-        }
-    )
-    single_result = single.run(
-        _frame(DECLINE_TO_90), _strategy({0, 1, 2, 3, 20})
-    )
-    assert single_result.stats[LOSS_BREAKER_TRIPS_KEY] == 1
-    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 2 * single_result.stats[
-        LOSS_BREAKER_TRIPS_KEY
-    ]
-    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 2 * single_result.stats[
-        LOSS_BREAKER_REFUSED_ENTRIES_KEY
-    ]
-    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] > 0
-    limits = result.meta.data["rules"]["loss_breaker"]
-    assert set(limits) == {"AAA", "BBB"}
+    assert len(result.trades) == 2
 
 
 def test_adapter_refuses_a_ruled_run_whose_engine_did_not_publish_counters(
@@ -638,7 +631,7 @@ def test_adapter_refuses_a_ruled_run_whose_engine_did_not_publish_counters(
         tmp_path, "test_source", "AAA", "1h", frame, asset_class="forex"
     )
     strategy_path = tmp_path / "one_symbol_entry.py"
-    strategy_path.write_text(_TWO_SYMBOL_ENTRY_STRATEGY)
+    strategy_path.write_text(_SINGLE_SYMBOL_ENTRY_STRATEGY)
 
     class _StubEngine:
         def __init__(self, *args, **kwargs):
