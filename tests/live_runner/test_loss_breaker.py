@@ -33,6 +33,7 @@ from live_runner.loss_breaker import (
     refuse_entry_if_loss_breaker_tripped,
 )
 from shared.database import (
+    _loss_breaker_utc_day,
     get_latest_live_balance,
     get_live_loss_breaker_state,
     list_live_loss_breaker_states,
@@ -272,6 +273,21 @@ def test_daily_latch_holds_even_if_equity_recovers_same_day():
         _gate(
             deployment, equity=99_000.0, now=DAY1 + timedelta(hours=1), env_values=NO_ENV
         )
+
+
+def test_the_observed_day_key_follows_utc_not_the_stamps_offset():
+    # ``_loss_breaker_utc_day`` is the live side's one use of the shared day
+    # key, and the daily reset boundary hangs off it: a stamp in a non-UTC
+    # zone must land on the UTC day, not on its own wall-clock date. Inlining
+    # a local ``.date()`` here passes every UTC-aware test and silently moves
+    # the reset boundary.
+    eastern = timezone(timedelta(hours=-5))
+    assert (
+        _loss_breaker_utc_day(datetime(2026, 11, 20, 23, 0, tzinfo=eastern))
+        == "2026-11-21"
+    )
+    assert _loss_breaker_utc_day(DAY1) == "2026-11-20"
+    assert _loss_breaker_utc_day(DAY2) == "2026-11-21"
 
 
 def test_daily_breaker_resets_at_utc_day_boundary():
@@ -533,6 +549,10 @@ def test_nonpositive_stored_baseline_refuses_entries():
             deployment, equity=100_000.0, now=DAY1, env_values=NO_ENV
         )
     assert excinfo.value.state_unreadable is True
+    # The refusal names the baseline, not a raw arithmetic error: the guard
+    # diagnoses the corrupt row, instead of relying on the fail-closed
+    # handler to catch whatever the division below it would raise.
+    assert "non-positive equity baseline" in str(excinfo.value)
 
 
 # ─── Alert path ────────────────────────────────────────────────────────────────
@@ -1565,6 +1585,30 @@ def test_poll_observes_equity_not_balance():
     latest = get_latest_live_balance(account_id)
     assert latest.balance == pytest.approx(100_000.0)
     assert latest.equity == pytest.approx(94_000.0)
+
+
+def test_a_non_finite_observation_is_refused_at_the_db_boundary():
+    # The write boundary's own finite check: a NaN/inf equity or anchor must
+    # be refused there, not stored. A stored NaN would read back as a
+    # non-latching, non-breaching baseline (``NaN >= limit`` is False) and
+    # quietly disarm the breaker for that scope.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            observe_live_loss_breaker(
+                account_loss_breaker_scope("acc-nonfinite"),
+                "acc-nonfinite",
+                bad,
+                DAY1,
+            )
+    with pytest.raises(ValueError):
+        observe_live_loss_breaker(
+            deployment_loss_breaker_scope(str(uuid4())),
+            "acc-nonfinite",
+            100_000.0,
+            DAY1,
+            equity_anchor=bad,
+        )
+    assert list_live_loss_breaker_states("acc-nonfinite") == []
 
 
 def test_zero_equity_poll_writes_no_baseline_row():

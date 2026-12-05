@@ -768,6 +768,40 @@ def test_frozen_engine_refuses_a_loss_breaker_rule_set():
         build_backtest_config(request, engine=LeanAdapter())
 
 
+def test_an_engine_that_claims_rules_but_forgets_one_is_refused():
+    # The coarse ``supports_rules`` flag is not enough: an engine that claims
+    # rules and lists only part of the rule set would apply nothing for the
+    # rule it forgot, silently. The per-rule gate refuses it — pinned here
+    # with an engine that passes the coarse flag and declares nothing, so
+    # the two gates cannot collapse into one again.
+    from runner.engines.base import EngineAdapter
+    from runner.run_request import EngineRunRequest, build_backtest_config
+
+    class _HalfDeclaredAdapter(EngineAdapter):
+        @property
+        def name(self) -> str:
+            return "half_declared"
+
+        # Must never run: the gate below refuses the config first.
+        def run(self, config, strategy_path, progress_callback=None):
+            raise AssertionError("a half-declared engine must never run")
+
+        supports_rules = True
+        supported_rule_names = frozenset()
+
+    request = EngineRunRequest(
+        engine_name="half_declared",
+        strategy_name="t",
+        symbols=("EURUSD",),
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-02",
+        rules={"loss_breaker": {}},
+    )
+    with pytest.raises(ValueError, match="does not implement backtest rule"):
+        build_backtest_config(request, engine=_HalfDeclaredAdapter())
+
+
 # ─── Hardening: equity recovery, flatten's cancelled orders, aggregation ────
 
 
@@ -794,6 +828,31 @@ def test_unusable_equity_clears_on_the_next_usable_bar():
     assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 0
     assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 1
     assert len(result.trades) == 2
+
+
+def test_an_unusable_baseline_never_latches_and_the_gate_fails_closed():
+    # A baseline that can no longer measure a loss (``day_start_equity`` or
+    # ``peak_equity`` <= 0 — a corrupt or legacy row) must neither latch a
+    # breach nor divide by zero on it, and the entry gate must read it as
+    # "all clear is impossible": it refuses. ``run`` cannot build such a
+    # series (``_observe_loss_breaker`` skips non-positive equity, so every
+    # real baseline is positive), so the guards are pinned directly — the
+    # same unreadable-state contract live enforces by raising.
+    from shared.loss_breaker import LossBreakerSeries
+
+    engine = _engine(rules={"loss_breaker": {"daily_loss_fraction": 0.05}})
+    row = _frame([100.0] * 4).iloc[0]
+    engine._loss_breaker_series = LossBreakerSeries(
+        utc_day="2024-01-01",
+        day_start_equity=0.0,
+        peak_equity=0.0,
+        last_equity=100.0,
+    )
+    engine._observe_loss_breaker(row, 0, curve_point_appended=False)
+    assert engine._loss_breaker_series.daily_breached is False
+    assert engine._loss_breaker_series.drawdown_breached is False
+    assert engine._loss_breaker_trips == 0
+    assert engine._loss_breaker_refuses_entry() is True
 
 
 def test_flatten_drops_resting_entry_orders():
@@ -1169,3 +1228,75 @@ def test_adapter_refuses_a_ruled_run_whose_engine_did_not_publish_counters(
     adapter = native_adapter.NativeAdapter()
     with pytest.raises(RuntimeError, match="loss_breaker"):
         adapter.run(config, str(strategy_path))
+
+
+def test_adapter_refuses_a_ruled_run_that_publishes_only_some_counters(
+    tmp_path, monkeypatch
+):
+    # HALF the counter set is as unusable as none of it: a run that reports
+    # ``loss_breaker_trips`` but never ``loss_breaker_refused_entries``
+    # reads as a breaker that never refused an entry, so the guard keys off
+    # the whole declared table, not off "did anything arrive".
+    from types import SimpleNamespace
+
+    import runner.engines.native_adapter as native_adapter
+    from shared import ohlcv_store
+    from tests.builders import make_backtest_config
+
+    frame_stamps = pd.date_range("2024-01-01", periods=40, freq="h", tz="UTC")
+    frame = pd.DataFrame(
+        {
+            "timestamp": frame_stamps,
+            "open": [100.0] * 40,
+            "high": [100.2] * 40,
+            "low": [99.8] * 40,
+            "close": [100.0] * 40,
+            "volume": [1000.0] * 40,
+        }
+    )
+    ohlcv_store.write_frame(
+        tmp_path, "test_source", "AAA", "1h", frame, asset_class="forex"
+    )
+    strategy_path = tmp_path / "one_symbol_entry.py"
+    strategy_path.write_text(_SINGLE_SYMBOL_ENTRY_STRATEGY)
+
+    class _HalfPublishingEngine:
+        def __init__(self, *args, **kwargs):
+            self.slippage_model = SimpleNamespace(describe=lambda: {})
+
+        def run(self, data, strategy_fn):
+            return SimpleNamespace(
+                stats={"total_trades": 0, "loss_breaker_trips": 3},
+                meta=SimpleNamespace(
+                    data={
+                        "rules": {
+                            "loss_breaker": {
+                                "AAA": {
+                                    "enabled": True,
+                                    "daily_loss_fraction": 0.05,
+                                    "max_drawdown_fraction": 0.20,
+                                    "flatten_on_trip": False,
+                                }
+                            }
+                        }
+                    }
+                ),
+                trades=[],
+                drawings=[],
+            )
+
+    monkeypatch.setattr(native_adapter, "TradeEngine", _HalfPublishingEngine)
+    config = make_backtest_config(
+        strategy_name="one_symbol_entry",
+        symbols=["AAA"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-03",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        parameters={"fees": "zero", "slippage": "none"},
+        rules={"loss_breaker": {"daily_loss_fraction": 0.20}},
+        data_dir=str(tmp_path),
+    )
+    with pytest.raises(RuntimeError, match="loss_breaker"):
+        native_adapter.NativeAdapter().run(config, str(strategy_path))
