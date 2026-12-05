@@ -153,7 +153,7 @@ def _stockkit_route_env() -> dict[str, str]:
         from live_runner.accounts_env import load as load_accounts_env_values
 
         return load_accounts_env_values(DEFAULT_ACCOUNTS_ENV)
-    except Exception as exc:
+    except Exception as exc:  # except-kind: money-decision - falls back to static table, logged
         logger.warning(
             "Could not load the accounts env for StockKit route validation; "
             "falling back to the static route table: %s",
@@ -478,7 +478,7 @@ def claim_live_deployment_submission(
                 extra={"data": {"deployment_id": normalized_id, "token": normalized_token}},
             )
             return False
-        except Exception:
+        except Exception:  # except-kind: propagate - rollback then re-raise; nothing is swallowed
             session.rollback()
             raise
 
@@ -745,7 +745,7 @@ def update_live_deployment_account(
             session.add(record)
             session.commit()
             session.refresh(record)
-        except Exception:
+        except Exception:  # except-kind: propagate - rollback then re-raise; nothing is swallowed
             session.rollback()
             raise
     return record.to_live_deployment()
@@ -812,7 +812,7 @@ def delete_live_deployment(deployment_id: str) -> bool:
             # caller gets the same typed refusal rather than a driver exception.
             session.rollback()
             raise LiveDeploymentInUseError(normalized_id) from exc
-        except Exception:
+        except Exception:  # except-kind: propagate - rollback then re-raise; nothing is swallowed
             session.rollback()
             raise
     return True

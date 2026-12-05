@@ -532,7 +532,7 @@ def save_live_execution(execution: LiveExecution) -> bool:
                 # via NULL — derive it deterministically from the fill.
                 record.dedupe_key = _auto_execution_dedupe_key(execution)
             return _insert_live_execution_locked(session, record)
-        except Exception:
+        except Exception:  # except-kind: propagate - rollback then re-raise; nothing is swallowed
             session.rollback()
             raise
 
@@ -713,7 +713,7 @@ def save_live_execution_up_to_cumulative(
                 session.rollback()
                 return 0.0
             return persisted_qty
-        except Exception:
+        except Exception:  # except-kind: propagate - rollback then re-raise; nothing is swallowed
             session.rollback()
             raise
 
@@ -920,7 +920,7 @@ def apply_live_execution_commissions(account_id: str, commissions: Mapping[str, 
                 execution.commission = updates[str(execution.id)]
                 session.add(execution)
             session.commit()
-        except Exception:
+        except Exception:  # except-kind: propagate - rollback then re-raise; nothing is swallowed
             session.rollback()
             raise
     return len(updates)
@@ -1419,7 +1419,7 @@ def record_live_broker_side_close_fill(
                 session.rollback()
                 return 0.0
             session.commit()
-        except Exception:
+        except Exception:  # except-kind: propagate - rollback then re-raise; nothing is swallowed
             session.rollback()
             raise
     return quantity

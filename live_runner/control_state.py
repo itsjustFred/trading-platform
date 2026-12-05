@@ -232,7 +232,7 @@ def live_deployment_entries_halted(deployment_id: str) -> bool:
     """
     try:
         deployment = get_live_deployment(str(deployment_id or "").strip())
-    except Exception:
+    except Exception:  # except-kind: money-decision - read failure fails closed as halted
         return True
     if deployment is None:
         return False
@@ -250,7 +250,7 @@ def live_deployment_entries_halt_marker(deployment_id: str) -> Mapping[str, Any]
     """
     try:
         deployment = get_live_deployment(str(deployment_id or "").strip())
-    except Exception:
+    except Exception:  # except-kind: money-decision - unreadable marker reads as absent
         return None
     if deployment is None:
         return None
@@ -400,7 +400,7 @@ def _kill_switch_scope_is_unknown_account(scope: str) -> bool:
 
     try:
         known = {str(account.id) for account in accounts_store.list_live_accounts()}
-    except Exception as exc:
+    except Exception as exc:  # except-kind: money-decision - halt written; read must not disarm
         logger.warning(
             "Could not verify the kill switch account scope %s; writing the halt anyway",
             scope,
@@ -517,7 +517,7 @@ def set_live_kill_switch(
                 record.cleared_by = None
             session.commit()
             session.refresh(record)
-        except Exception:
+        except Exception:  # except-kind: propagate - rollback then re-raise; nothing is swallowed
             session.rollback()
             raise
         return record.to_state()
@@ -549,7 +549,7 @@ def clear_live_kill_switch(
             record.cleared_by = actor_name
             session.add(record)
             session.commit()
-        except Exception:
+        except Exception:  # except-kind: propagate - rollback then re-raise; nothing is swallowed
             session.rollback()
             raise
     return True
@@ -641,7 +641,8 @@ def record_live_control_audit(
                 )
             )
             session.commit()
-    except Exception as exc:  # pragma: no cover - defensive
+    except Exception as exc:  # pragma: no cover - defensive  # except-kind: money-decision
+        # Audit persistence failure is logged; the audited change already committed and stands.
         logger.error(
             "Could not write the live control audit record; the change itself stands",
             extra={"data": {"action": payload["action"], "error": repr(exc)}},
@@ -899,7 +900,7 @@ def _observe_live_loss_breaker_row(
             session.commit()
             session.refresh(row)
             return row.to_record()
-        except Exception:
+        except Exception:  # except-kind: propagate - rollback then re-raise; nothing is swallowed
             session.rollback()
             raise
 
@@ -1166,7 +1167,7 @@ def reanchor_live_loss_breaker_deployment(
             session.commit()
             session.refresh(row)
             return row.to_record()
-        except Exception:
+        except Exception:  # except-kind: propagate - rollback then re-raise; nothing is swallowed
             session.rollback()
             raise
 
