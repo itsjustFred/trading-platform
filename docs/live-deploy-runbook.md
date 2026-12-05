@@ -1820,6 +1820,15 @@ not warned at.
   an `INFO` summary naming the deployments it re-halted. An already-halted
   deployment logs nothing (re-writing it would move `updated_at` every pass), and
   a halt that cannot be written is its own `ERROR` alert.
+- The re-halt pass itself is bounded and backing off
+  (`live_runner/daemon_supervisor.py::CONFLICT_ENFORCE_TIMEOUT_SECONDS`,
+  `CONFLICT_ENFORCE_ALERT_THRESHOLD`): one wedged enforcement call is
+  abandoned after 30 s rather than pinning an executor worker, a failed pass
+  alerts `ERROR` on each of the first 3 consecutive ticks, escalates once at
+  `CRITICAL`, then continues at `INFO` until a success resets the count. Both
+  are compile-time safety bounds - deliberately not runtime-tunable - so
+  changing the paging sensitivity means a code change and a deploy, not a
+  config edit.
 
 **`PAUSED` still allows exits** (maintainer decision, #126). A pause blocks new
 entries and still dispatches exit-only signals, matching the `PAUSED` row of the
