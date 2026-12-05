@@ -2934,6 +2934,30 @@ def test_finding_signature_is_stable_across_identical_findings() -> None:
     assert drifted.detail["broker_qty"] == 9.9999
 
 
+@pytest.mark.parametrize(
+    "action,expected",
+    [
+        ("buy", 10.0),
+        ("sell", -10.0),
+        ("buy", 10.0),
+        ("sell", -10.0),
+        ("hold", None),
+        ("", None),
+        ("short", None),
+    ],
+)
+def test_lot_side_sign(action, expected) -> None:
+    """The lot's signed ledger quantity, with an underivable side (an unknown
+    action, an unparseable quantity) failing closed to ``None`` so the
+    comparison cannot be made and the lot is reported, never silently matched."""
+    from live_runner.broker_reconciliation import _lot_side_sign
+
+    # The caller normalises the stored action (lower/strip) before deriving the
+    # sign; the derivation itself is exact-case.
+    assert _lot_side_sign(10.0, action.strip().lower()) == expected
+    assert _lot_side_sign(None, action) is None
+
+
 def test_budget_only_position_findings_stay_out_of_the_streak(
     isolated_db, tmp_path
 ) -> None:

@@ -593,6 +593,22 @@ def _position_qty_tolerance_for(
     )
 
 
+def _lot_side_sign(lot_qty: float | None, action: str) -> float | None:
+    """The signed ledger quantity one lot must match at the broker.
+
+    ``None`` when the side cannot be derived - an unparseable quantity, or an
+    action outside ``buy``/``sell`` - which is the fail-closed answer: the
+    comparison cannot be made, so the lot is reported, never silently matched.
+    """
+    if lot_qty is None:
+        return None
+    if action == "buy":
+        return lot_qty
+    if action == "sell":
+        return -lot_qty
+    return None
+
+
 #: Detail keys left out of the finding-set signature - the values that move
 #: between two structurally identical passes:
 #: * ``error`` carries exception text, which can vary even for the same failure
@@ -639,8 +655,11 @@ def _net_drift(findings: list[ReconciliationFinding]) -> bool:
 
     Per-position findings (#422 step 5) are report-only and deliberately absent
     here; folding them in is the PR's advertised one-line policy change and a
-    deliberate, reviewable edit of THIS function (after the budget and
-    unreadable classes are filtered out), never an ``or`` at the call site.
+    deliberate, reviewable edit of THIS function - as a FILTERED helper
+    (``_confirmed_position_drift``, dropping the ambiguity, budget and unreadable
+    classes) with its own test, never an inline ``or`` that would halt a healthy
+    legacy book past the resolver cap, and never an edit of only one of the two
+    call sites that read this value.
     """
     return bool(findings)
 
@@ -1674,13 +1693,7 @@ class BrokerReconciliationManager:
             else:
                 claims_via_resolver += 1
             broker_qty = self._position_row_qty(position_row)
-            expected_qty: float | None = None
-            if lot_qty is not None:
-                expected_qty = (
-                    lot_qty
-                    if action == "buy"
-                    else (-lot_qty if action == "sell" else None)
-                )
+            expected_qty = _lot_side_sign(lot_qty, action)
             tolerance = tolerance_for(symbol)
             if (
                 expected_qty is None
@@ -2108,6 +2121,7 @@ class BrokerReconciliationManager:
             self._position_finding_signatures.pop(account_id, None)
             self._position_finding_repeats.pop(account_id, None)
             self._position_finding_unchanged_since.pop(account_id, None)
+            self._account_type_unreadable_paged_at.pop(account_id, None)
             if streak == 0 and account_id in self._reports:
                 logger.info(
                     "Broker reconciliation recovered",
@@ -2161,6 +2175,7 @@ class BrokerReconciliationManager:
                 self._position_finding_signatures.pop(account_id, None)
                 self._position_finding_repeats.pop(account_id, None)
                 self._position_finding_unchanged_since.pop(account_id, None)
+                self._account_type_unreadable_paged_at.pop(account_id, None)
                 for reads in (self._pending_reads, self._position_pending_reads):
                     if all(task.done() for task in reads.get(account_id, ())):
                         reads.pop(account_id, None)
@@ -2203,6 +2218,7 @@ class BrokerReconciliationManager:
             self._position_finding_signatures.pop(account_id, None)
             self._position_finding_repeats.pop(account_id, None)
             self._position_finding_unchanged_since.pop(account_id, None)
+            self._account_type_unreadable_paged_at.pop(account_id, None)
         self.write_report()
         return reports
 
