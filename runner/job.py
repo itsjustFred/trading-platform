@@ -547,7 +547,11 @@ def manifest_sha256(data_root: str | Path, source: str) -> str:
     a price correction — hashes the same and passes the pin;
     ``run_job`` additionally fingerprints the dataset files it reads
     (``_dataset_content_pin``) and refuses to persist when they changed
-    mid-run.
+    mid-run. That fingerprint is STAT-BASED (``mtime_ns`` + size), not a
+    content hash — best-effort drift detection: a rewrite preserving
+    both stat fields (``copystat``/``rsync -a``) is NOT detected. A
+    per-byte hash was rejected: it would double the dataset read I/O on
+    every cell of a grid.
     """
     path = ohlcv_store.manifest_path(data_root, source)
     try:
@@ -591,11 +595,14 @@ def _dataset_content_pin(
     file); it cannot see an in-place rewrite that keeps that shape —
     e.g. the downloader's ``keep="last"`` re-file of an already-covered
     window. Comparing this fingerprint before and after ``engine.run``
-    catches exactly that: any rewrite bumps ``mtime_ns`` (and usually
+    catches the common case: any rewrite bumps ``mtime_ns`` (and usually
     ``size``), so a dataset that changed mid-run fails the re-verify
-    instead of persisting trades computed on drifted data. A file that
-    cannot be stat'ed fingerprints as ``None`` — disappearance is itself
-    a change signal.
+    instead of persisting trades computed on drifted data. This is
+    STAT-BASED best-effort detection, NOT a content hash — a rewrite
+    engineered to preserve ``mtime_ns`` and ``size`` (``copystat``,
+    ``rsync -a``) passes; hashing bytes was rejected for doubling the
+    dataset read I/O per cell. A file that cannot be stat'ed
+    fingerprints as ``None`` — disappearance is itself a change signal.
     """
     pin: dict[str, tuple[int, int] | None] = {}
     candidates = [timeframe]
@@ -905,7 +912,8 @@ def _annotate_result(
     # for a content hash.
     result.meta.data["job_spec"]["manifest_sha_scope"] = (
         "manifest declaration only (row counts, bounds, columns); "
-        "not a file-content hash"
+        "not a file-content hash — drift detection is a stat-based "
+        "(mtime+size) best-effort fingerprint, not byte-identical proof"
     )
 
 

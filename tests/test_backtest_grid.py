@@ -86,6 +86,10 @@ def test_run_backtest_grid_runs_all_cells_with_same_risk(monkeypatch, tmp_path):
     assert summary["requested"] == 4
     assert summary["ok"] == 4
     assert summary["failed"] == 0
+    # Mocked rows carry no routing markers — both unpinned-cell counts
+    # are present and zero.
+    assert summary["pin_fallback_cells"] == 0
+    assert summary["spec_inexpressible_cells"] == 0
     assert [call["risk_pct"] for call in calls] == [0.01, 0.01, 0.01, 0.01]
     assert (output_dir / "grid_matrix.csv").exists()
     assert (output_dir / "grid_summary.json").exists()

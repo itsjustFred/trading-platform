@@ -122,7 +122,7 @@ def _cell_data_pin(
     """
     try:
         entry = ohlcv_store.find_dataset(root, symbol, timeframe)
-    except (ValueError, OSError):
+    except Exception:  # noqa: BLE001  # except-kind: expressibility-gate - any store fault means inexpressible
         return None
     if entry is None:
         return None
@@ -138,7 +138,7 @@ def _cell_data_pin(
     # An empty frame is not a refusal (the engine reports no-data itself).
     try:
         two_sided = _frame_has_two_sided_prices(entry, range_start, range_end)
-    except (ValueError, OSError):
+    except Exception:  # noqa: BLE001  # except-kind: expressibility-gate - any read fault means inexpressible
         return None
     if not two_sided:
         return None
@@ -207,7 +207,7 @@ def _pinned_source_matches_legacy(
                 pinned_entry, range_start, range_end
             ):
                 return False
-    except (ValueError, OSError):
+    except Exception:  # noqa: BLE001  # except-kind: expressibility-gate - any store fault means inexpressible
         return False
     return True
 

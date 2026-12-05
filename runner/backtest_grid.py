@@ -622,6 +622,7 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
     )
     backtest_result: BacktestResult | None = None
     pin_fallback = False
+    spec_inexpressible = spec is None
     if spec is not None:
         # run_job writes its own artifact layout into a scratch dir; the
         # cell contract below re-persists the SAME BacktestResult at the
@@ -767,6 +768,11 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
         # never expressible carry no marker — they are legacy by design,
         # not degraded.
         **({"pin_fallback": True} if pin_fallback else {}),
+        # Routing provenance: the spec could not express this cell at
+        # all, so it ran unpinned by definition. Mutually exclusive with
+        # ``pin_fallback``. Only in-process cells are marked — the
+        # subprocess path never attempts the spec.
+        **({"spec_inexpressible": True} if spec_inexpressible else {}),
     }
 
 
@@ -1101,6 +1107,23 @@ def run_backtest_grid(
     summary["pin_fallback_cells"] = sum(
         1 for row in rows if row.get("pin_fallback")
     )
+    # Cells the spec could not express at all — unpinned legacy path by
+    # definition (in-process cells only; the subprocess path never
+    # attempts the spec, and failed cells report status=failed already).
+    # A nonzero count means the grid published "ok" rows without the #556
+    # pin guarantee.
+    summary["spec_inexpressible_cells"] = sum(
+        1 for row in rows if row.get("spec_inexpressible")
+    )
+    if summary["spec_inexpressible_cells"]:
+        # An unpinned grid must be loud, not just countable.
+        logger.warning(
+            "backtest_grid: %d/%d in-process cells are "
+            "spec-inexpressible and ran unpinned (legacy path — no "
+            "manifest pin, no bid_ask enforcement)",
+            summary["spec_inexpressible_cells"],
+            summary["requested"],
+        )
     summary["matrix_csv"] = str(write_matrix_csv(output_dir, rows))
 
     summary_path = output_dir / "grid_summary.json"

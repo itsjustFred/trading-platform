@@ -168,11 +168,48 @@ def test_cell_job_spec_none_for_non_native_engine(store, engine_name):
     assert cell_job_spec(**_cell_kwargs(data_root, engine_name=engine_name)) is None
 
 
+def test_cell_job_spec_none_on_unexpected_store_error(store, monkeypatch):
+    """The expressibility probes are best-effort: ANY exception from
+    ``find_dataset``/``read_frame`` (not just ``ValueError``/``OSError``)
+    must return ``None`` so the cell keeps its legacy path — an
+    unexpected store error leaking past the gate would crash the cell
+    instead of letting the legacy path produce its own error."""
+    data_root, _sha = store
+
+    def _boom_find(*args, **kwargs):
+        raise RuntimeError("unexpected store fault")
+
+    monkeypatch.setattr(job_grid.ohlcv_store, "find_dataset", _boom_find)
+    assert cell_job_spec(**_cell_kwargs(data_root)) is None
+
+    monkeypatch.undo()
+
+    def _boom_read(*args, **kwargs):
+        raise RuntimeError("unexpected read fault")
+
+    monkeypatch.setattr(job_grid.ohlcv_store, "read_frame", _boom_read)
+    assert cell_job_spec(**_cell_kwargs(data_root)) is None
+
+
 def test_job_expressible_engines_cover_native_adapter_name():
     """``_JOB_EXPRESSIBLE_ENGINES`` is a stringly contract with the engine
     registry — pin the native adapter's ``.name`` so a rename can't
     silently route (or unroute) every grid cell."""
     assert get_engine("native").name in job_grid._JOB_EXPRESSIBLE_ENGINES
+
+
+def test_job_expressible_engines_set_is_pinned():
+    """Every member of ``_JOB_EXPRESSIBLE_ENGINES`` needs its own
+    routed-vs-legacy differential (the ``native`` one lives in this
+    file) — adding an engine without one must update this pin
+    deliberately. ``"platform"`` is the ``JobSpec.engine`` literal that
+    ``runner.job._ENGINE_REGISTRY_NAMES`` maps to the native adapter."""
+    import runner.job as job_module
+
+    assert job_grid._JOB_EXPRESSIBLE_ENGINES == frozenset(
+        {"native", "platform"}
+    )
+    assert job_module._ENGINE_REGISTRY_NAMES["platform"] == "native"
 
 
 def test_cell_job_spec_none_for_unresolvable_strategy(store):
@@ -526,10 +563,14 @@ def test_grid_cell_payload_matches_legacy(monkeypatch):
     routed = grid_tester_module._run_grid_cell(engine, strategy_path, **kwargs)
     assert routed["status"] == "success", routed
     assert len(stats_calls) == 1
+    assert "spec_inexpressible" not in routed
 
     monkeypatch.setattr(grid_tester_module, "cell_job_spec", lambda **kw: None)
     legacy = grid_tester_module._run_grid_cell(engine, strategy_path, **kwargs)
 
+    # ``spec_inexpressible`` is routing provenance, not market data — the
+    # forced-legacy cell carries it, the routed one does not.
+    assert legacy.pop("spec_inexpressible") is True
     assert routed == legacy
 
 
@@ -573,11 +614,16 @@ def test_matrix_cell_payloads_match_legacy(monkeypatch, tmp_path):
     routed_cell = routed["results"]["JGRIDMX"]["1h"]
     assert routed_cell["status"] == "success", routed_cell
     assert len(stats_calls) == 1
+    assert routed["spec_inexpressible_cells"] == 0
+    assert "spec_inexpressible" not in routed_cell
 
     monkeypatch.setattr(matrix_module, "cell_job_spec", lambda **kw: None)
     legacy = _run_grid()
     legacy_cell = legacy["results"]["JGRIDMX"]["1h"]
 
+    # ``spec_inexpressible`` is routing provenance, not market data.
+    assert legacy["spec_inexpressible_cells"] == 1
+    assert legacy_cell.pop("spec_inexpressible") is True
     assert routed_cell == legacy_cell
 
 
@@ -630,13 +676,19 @@ def test_run_strategy_grid_routes_expressible_cell_through_run_job(
     assert calls[0].data.source == "jobgrid_src"
     assert result["status"] == "error"
     assert "All 1 grid cells failed" in result["message"]
+    # The cell errored inside run_job (fee-less spec) — it was
+    # expressible, so no unpinned-cell marker or count.
+    assert result["results"]["JGRID"]["1h"].get("spec_inexpressible") is None
 
 
 def test_run_strategy_grid_keeps_legacy_path_for_other_engines(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, caplog
 ):
     """Non-native engines are not spec-expressible: ``run_job`` is never
-    called and the injected engine still receives the cell."""
+    called and the injected engine still receives the cell. The grid
+    counts and warns about the unpinned cells — an unpinned grid must
+    be loud, not just survivable."""
+    import logging
     from types import SimpleNamespace
 
     import runner.grid_tester as grid_tester_module
@@ -671,17 +723,25 @@ def test_run_strategy_grid_keeps_legacy_path_for_other_engines(
 
     monkeypatch.setattr(grid_tester_module, "run_cell_job", _no_run_cell_job)
 
-    result = grid_tester_module.run_strategy_grid(
-        strategy_slug="example_sma",
-        symbols=["JGRID2"],
-        timeframes=["1h"],
-        start="2024-01-01",
-        end="2024-03-31",
-        engine_name="fake_engine",
-    )
+    with caplog.at_level(logging.WARNING, logger="runner.grid_tester"):
+        result = grid_tester_module.run_strategy_grid(
+            strategy_slug="example_sma",
+            symbols=["JGRID2"],
+            timeframes=["1h"],
+            start="2024-01-01",
+            end="2024-03-31",
+            engine_name="fake_engine",
+        )
 
     assert engine.calls == 1
     assert result["status"] == "error"
+    # The all-error early return carries the matrix but not the payload
+    # counts — the WARNING still fired for the unpinned cell.
+    assert any(
+        "spec-inexpressible" in record.getMessage()
+        and record.levelno == logging.WARNING
+        for record in caplog.records
+    )
 
 
 def test_grid_cell_falls_back_to_legacy_on_manifest_mismatch(
@@ -1296,6 +1356,44 @@ def test_backtest_grid_cell_falls_back_for_non_native_engine(
     assert "fake engine marker" in record["error"]
     # ``cell_job_spec`` returned None — the cell was never pin-eligible,
     # so it is legacy by design and carries no degradation marker.
+    # (``spec_inexpressible`` is only stamped on completed cells — a
+    # failed cell's record is built by the error path, which has no
+    # spec outcome to report.)
+    assert "pin_fallback" not in record
+    assert "spec_inexpressible" not in record
+
+
+def test_backtest_grid_cell_marks_spec_inexpressible(
+    store, tmp_path, monkeypatch
+):
+    """A cell the spec cannot express runs the legacy path AND carries
+    the ``spec_inexpressible`` provenance flag — the grid summary counts
+    it, so an unpinned grid is visible, not just survivable."""
+    import runner.backtest_grid as bg
+
+    data_root, _sha = store
+    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: {})
+    monkeypatch.setattr(bg, "cell_job_spec", lambda **kw: None)
+
+    strategy_path = str(rjob.resolve_strategy_path("example_sma"))
+    request = bg.CellRequest(
+        strategy=strategy_path,
+        symbol="PARITY",
+        timeframe="1h",
+        start="2024-01-01",
+        end="2024-06-30",
+        engine="native",
+        capital=100_000.0,
+        risk_pct=0.01,
+        params={"fees": "zero"},
+        output_dir=tmp_path / "cells",
+        data_dir=str(data_root),
+        save_sqlite=False,
+    )
+    record = bg.run_one_backtest_in_process(request)
+
+    assert record["status"] == "ok", record.get("error")
+    assert record["spec_inexpressible"] is True
     assert "pin_fallback" not in record
 
 

@@ -107,6 +107,8 @@ def run_strategy_grid(
                 progress_callback(progress, msg)
 
             # Try to run backtest
+            pin_fallback = False
+            spec_inexpressible = False
             try:
                 # Expressible cells run through the job-spec entry point
                 # (#556); inexpressible ones keep the direct engine path.
@@ -121,7 +123,7 @@ def run_strategy_grid(
                     risk_per_trade_pct=risk_per_trade_pct,
                 )
                 job_result = None
-                pin_fallback = False
+                spec_inexpressible = spec is None
                 if spec is not None:
                     try:
                         job_result = run_cell_job(spec)
@@ -197,13 +199,45 @@ def run_strategy_grid(
                 # Never-expressible cells carry no marker.
                 if pin_fallback:
                     cell["pin_fallback"] = True
+                # Routing provenance: the spec could not express this
+                # cell at all, so it ran unpinned by definition.
+                # Mutually exclusive with ``pin_fallback``.
+                if spec_inexpressible:
+                    cell["spec_inexpressible"] = True
                 results_matrix[symbol][timeframe] = cell
             except Exception as e:  # except-kind: loop-survival - error recorded in output
                 logger.exception("Matrix cell failed: %s/%s", symbol, timeframe)
-                results_matrix[symbol][timeframe] = {
+                error_cell: dict[str, Any] = {
                     "status": "error",
                     "error": str(e),
                 }
+                # Keep the routing markers on error rows too — a degraded
+                # or inexpressible cell that then fails must still count
+                # as unpinned.
+                if pin_fallback:
+                    error_cell["pin_fallback"] = True
+                if spec_inexpressible:
+                    error_cell["spec_inexpressible"] = True
+                results_matrix[symbol][timeframe] = error_cell
+
+    inexpressible = sum(
+        1
+        for cells in results_matrix.values()
+        for cell in cells.values()
+        if cell.get("spec_inexpressible")
+    )
+    if inexpressible:
+        # An unpinned grid must be loud, not just countable: these cells
+        # published "ok" rows with no manifest pin and no bid_ask
+        # enforcement — by design for inexpressible engines/datasets,
+        # degraded when the cause is unpinnable data.
+        logger.warning(
+            "backtest_matrix: %d/%d cells are spec-inexpressible and ran "
+            "unpinned (legacy path — no manifest pin, no bid_ask "
+            "enforcement)",
+            inexpressible,
+            len(symbols) * len(timeframes),
+        )
 
     # Save grid results
     GRID_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -228,6 +262,15 @@ def run_strategy_grid(
             for cells in results_matrix.values()
             for cell in cells.values()
             if cell.get("pin_fallback")
+        ),
+        # Cells the spec could not express at all — they ran the
+        # unpinned legacy path by definition; a nonzero count means the
+        # grid published "ok" rows without the #556 pin guarantee.
+        "spec_inexpressible_cells": sum(
+            1
+            for cells in results_matrix.values()
+            for cell in cells.values()
+            if cell.get("spec_inexpressible")
         ),
     }
 
@@ -727,6 +770,11 @@ def run_backtest_matrix(
         # failure — see ``backtest_grid``'s ``pin_fallback_cells``.
         "pin_fallback_cells": sum(
             1 for row in all_rows if row.get("pin_fallback")
+        ),
+        # Cells the spec could not express at all — unpinned legacy path
+        # by definition.
+        "spec_inexpressible_cells": sum(
+            1 for row in all_rows if row.get("spec_inexpressible")
         ),
         "daily_equity_rows": len(all_daily_rows),
         "matrix_csv": str(matrix_csv),

@@ -57,6 +57,7 @@ def _run_grid_cell(
 ) -> dict[str, Any]:
     """Run a single grid cell and classify it as success / no_trades / error."""
     pin_fallback = False
+    spec_inexpressible = False
     try:
         require_generated_strategy_approval(strategy_path)
         # Expressible cells run through the job-spec entry point (#556):
@@ -75,6 +76,7 @@ def _run_grid_cell(
             capital=capital,
             risk_per_trade_pct=risk_per_trade_pct,
         )
+        spec_inexpressible = spec is None
         job_result = None
         if spec is not None:
             try:
@@ -124,7 +126,14 @@ def _run_grid_cell(
                 raise ValueError("; ".join(errors))
         result = engine.run(config, strategy_path)
     except Exception as exc:  # noqa: BLE001  # except-kind: loop-survival - cell error row
-        return {"status": "error", "error": str(exc)}
+        cell = {"status": "error", "error": str(exc)}
+        # Keep the routing markers on error rows too — a degraded or
+        # inexpressible cell that then fails must still count as unpinned.
+        if pin_fallback:
+            cell["pin_fallback"] = True
+        if spec_inexpressible:
+            cell["spec_inexpressible"] = True
+        return cell
 
     cell = _cell_from_stats(
         result.stats if result.stats else {},
@@ -136,6 +145,12 @@ def _run_grid_cell(
     # no marker — they are legacy by design, not degraded.
     if pin_fallback:
         cell["pin_fallback"] = True
+    # Routing provenance, not market data: the spec could not express
+    # this cell at all (designed-legacy engine/dataset, or data the pin
+    # cannot cover), so it ran unpinned by definition. Mutually exclusive
+    # with ``pin_fallback``.
+    if spec_inexpressible:
+        cell["spec_inexpressible"] = True
     return cell
 
 
@@ -238,6 +253,16 @@ def _grid_payload(
             for cell in cells.values()
             if cell.get("pin_fallback")
         ),
+        # Cells the spec could not express at all — designed-legacy
+        # engines/datasets or data the pin cannot cover. They ran the
+        # unpinned legacy path by definition; a nonzero count means the
+        # grid published "ok" rows without the #556 pin guarantee.
+        "spec_inexpressible_cells": sum(
+            1
+            for cells in results_matrix.values()
+            for cell in cells.values()
+            if cell.get("spec_inexpressible")
+        ),
     }
 
 
@@ -303,6 +328,25 @@ def run_strategy_grid(
                 capital=capital,
                 risk_per_trade_pct=risk_per_trade_pct,
             )
+
+    inexpressible = sum(
+        1
+        for cells in results_matrix.values()
+        for cell in cells.values()
+        if cell.get("spec_inexpressible")
+    )
+    if inexpressible:
+        # An unpinned grid must be loud, not just countable: these cells
+        # published "ok" rows with no manifest pin and no bid_ask
+        # enforcement — by design for inexpressible engines/datasets,
+        # degraded when the cause is unpinnable data.
+        logger.warning(
+            "grid_tester: %d/%d cells are spec-inexpressible and ran "
+            "unpinned (legacy path — no manifest pin, no bid_ask "
+            "enforcement)",
+            inexpressible,
+            total_runs,
+        )
 
     # A grid where every cell failed is a failed run, not a completed one:
     # never persist a successful-looking artifact for it (Decision Record).
