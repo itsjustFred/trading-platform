@@ -2700,6 +2700,36 @@ def test_pending_filling_between_the_cap_reads_still_counts(isolated_db):
     assert adapter.submitted_signal is None
 
 
+def test_a_deployment_the_listing_misses_still_counts_its_pendings(
+    isolated_db, monkeypatch
+):
+    """#562 fail-closed pin: the current deployment is UNIONED into the
+    account's pending count, so a ledger race that drops it from
+    ``list_live_deployments_for_account`` cannot drop its resting pendings out
+    of the account caps."""
+    from live_runner import daemon
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=1)
+    _seed_account_deployments(database, deployment)
+    working = {_persist_pending_entry(database, str(deployment.id))}
+
+    # The listing answers for the account but omits this deployment.
+    monkeypatch.setattr(
+        daemon, "list_live_deployments_for_account", lambda _account: []
+    )
+    adapter = _PositionsAdapter(working=working)
+
+    with pytest.raises(PositionLimitError) as excinfo:
+        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count == 1
+    assert excinfo.value.limit == 1
+    assert adapter.submitted_signal is None
+
+
 def test_stopped_siblings_working_pending_still_counts(isolated_db):
     """#562: ``list_live_deployments_for_account`` has no status filter on
     purpose - a STOPPED deployment's uncancelled pending can still fill, so

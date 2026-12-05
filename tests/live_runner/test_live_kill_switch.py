@@ -848,6 +848,38 @@ def test_a_pending_cancel_is_not_a_completed_sweep(isolated_db_sandbox, account)
     assert "close_all_positions" in adapter.calls
 
 
+def test_a_partial_pending_sweep_still_reports_attempted(
+    isolated_db_sandbox, account
+) -> None:
+    """One symbol group failing must not make the sweep look unattempted.
+
+    ``attempted`` is what stops the next sweep from re-running the whole
+    narrowing: a sweep that cancelled every other symbol's pendings and failed
+    on one still tried, so the failure is escalated rather than repeated as if
+    nothing had happened."""
+    from live_runner.kill_switch import sweep_pending_entry_cancels
+
+    class _OneGroupFails(_SweepAdapter):
+        async def cancel_orders(self, order_refs, *, symbol) -> ControlOutcome:
+            self.calls.append(f"cancel_orders:{symbol}")
+            if symbol == "EURUSD":
+                raise RuntimeError("broker refused the cancel")
+            return ControlOutcome(completed=len(order_refs))
+
+    adapter = _OneGroupFails()
+
+    attempted, clean = asyncio.run(
+        sweep_pending_entry_cancels(
+            ACCOUNT, adapter, {"AAPL": {"a1"}, "EURUSD": {"e1"}}
+        )
+    )
+
+    assert attempted is True
+    # The refused group keeps the sweep unmet, so the halt stays enforced.
+    assert clean is False
+    assert "cancel_orders:AAPL" in adapter.calls
+
+
 def test_a_pending_cancel_warns_first_and_escalates_like_stopped(
     isolated_db_sandbox, account, caplog
 ) -> None:

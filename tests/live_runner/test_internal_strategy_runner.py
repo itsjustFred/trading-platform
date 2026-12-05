@@ -4125,6 +4125,46 @@ def test_pending_entry_expiry_time_cancels_resting_order(
     assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
 
 
+def test_pending_entry_expiry_instant_cancels_the_resting_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The expiry boundary is INCLUSIVE.
+
+    A pass whose clock reads exactly the expiry instant cancels the resting
+    order: an exclusive boundary (``now > expiry``) would leave it working for
+    one more tick, which is exposure the deployment asked to retire."""
+    from datetime import datetime, timezone
+
+    def flat_strategy(df: pd.DataFrame, params: dict[str, Any]):
+        return (
+            pd.Series(False, index=df.index),
+            pd.Series(False, index=df.index),
+            {},
+            [],
+        )
+
+    expiry = datetime(2020, 1, 1, 0, 0, tzinfo=timezone.utc)
+    resting = _pending_order(
+        metadata={
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_time": "2020-01-01T00:00:00+00:00",
+        }
+    )
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(flat_strategy))
+
+    asyncio.run(
+        runner.run_once([_deployment()], {"acct-1": adapter}, now=expiry)
+    )
+
+    assert sent == []
+    assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
+
+
 def test_pending_entry_expiry_bars_cancels_after_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
