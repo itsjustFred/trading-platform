@@ -563,6 +563,14 @@ def test_persistent_enforcement_failures_escalate_once_then_back_off(
         "only the first ``threshold`` ticks and the one escalation carry the "
         "alert key; the backed-off ticks must not re-page"
     )
+    backed_off = [
+        r for r in caplog.records if "still failing" in r.getMessage()
+    ]
+    assert backed_off, "the persisted outage must stay in the journal"
+    assert all(r.levelno == logging.INFO for r in backed_off), (
+        "backed-off ticks log at INFO - visible at the usual production "
+        "level without re-paging every tick"
+    )
 
 
 def test_enforcement_alerts_resume_after_a_successful_tick(
@@ -654,5 +662,55 @@ def test_conflict_enforcement_bounds_stay_within_the_tick_budget() -> None:
     first failures rather than never."""
     import live_runner.daemon_supervisor as supervisor
 
+    # Pinned, not just bounded: the value is the paging contract - 3 ticks is
+    # ~3 minutes of failures before the single escalation. Drift to 1 pages
+    # on a transient blip; drift to 999 silences a real outage for hours.
+    assert supervisor.CONFLICT_ENFORCE_ALERT_THRESHOLD == 3
     assert 0 < supervisor.CONFLICT_ENFORCE_TIMEOUT_SECONDS <= 60
-    assert supervisor.CONFLICT_ENFORCE_ALERT_THRESHOLD >= 1
+
+
+def test_cancelling_the_loop_during_enforcement_propagates(
+    monkeypatch,
+) -> None:
+    """A shutdown landing while the enforcement ``to_thread`` call is in
+    flight must stay a cancellation: ``CancelledError`` propagates out of
+    ``_run_conflict_halt_enforcement`` and out of the loop - it is never
+    reported as an enforcement failure."""
+    import threading
+
+    import live_runner.daemon_supervisor as supervisor
+
+    release = threading.Event()
+    started = threading.Event()
+
+    def _hang() -> list[dict]:
+        started.set()
+        release.wait(30)
+        return []
+
+    monkeypatch.setattr(
+        supervisor, "enforce_broker_order_conflict_halts", _hang
+    )
+    # Long enough that the timeout cannot fire first; the cancel is the only
+    # thing that ends the wait.
+    monkeypatch.setattr(supervisor, "CONFLICT_ENFORCE_TIMEOUT_SECONDS", 30.0)
+    monkeypatch.setattr(supervisor, "list_services", lambda **_kwargs: [])
+
+    class _Scheduler:
+        async def sync_services(self, _services) -> None:
+            return None
+
+    async def _drive() -> None:
+        task = asyncio.create_task(
+            supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
+        )
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        release.set()
+        # If a regression swallowed the cancellation the task would keep
+        # looping; bound the await so that fails instead of hanging.
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=10)
+
+    asyncio.run(_drive())
