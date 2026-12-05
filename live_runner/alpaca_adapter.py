@@ -784,7 +784,13 @@ async def _reread_book_until_clear(
     ``asyncio.sleep`` process-wide, the way
     ``_maybe_clear_exit_marker_on_full_fill`` takes its own. Its default is
     resolved at import, so a patch applied to ``asyncio.sleep`` later does
-    not reach this window - the recorder is the supported way to observe it.
+    not reach this window - the recorder is the supported way to observe
+    it. In tests that means WRONG ``with patch("asyncio.sleep", rec)``, which
+    measures nothing here and leaves the real window in place, and RIGHT
+    ``await _reread_book_until_clear(read, predicate, sleep=rec)``, which
+    records every interval. The import-time binding is deliberate for that
+    same reason: a test able to patch the shared module would be able to
+    change how long a live flatten holds the account order lock.
     """
     orders: list[Any] = []
     for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
