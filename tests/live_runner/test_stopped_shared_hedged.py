@@ -505,10 +505,20 @@ def test_shared_account_refusal_alerts_again_on_a_new_stopped_episode(
     assert len(errors) == 2
 
 
-def test_unproven_account_type_takes_the_netted_symbol_path(
+def test_an_unreadable_account_type_refuses_rather_than_nets(
     isolated_db_sandbox, caplog
 ) -> None:
-    """An unreadable account type fails closed into the same per-symbol sweep."""
+    """An unreadable account type is not proof the account nets positions.
+
+    cTrader exposes the account type, and it is the only proof of
+    per-position ownership: a hedged account read as anything else nets the
+    sweep, and the netted sweep closes every position on an exclusive
+    symbol - a sibling's separate hedged position on it included. The
+    adapter's 60 s negative cache after a broker outage is exactly how an
+    otherwise-provable account reads unreadable, so the sweep refuses
+    instead. Only an adapter whose broker exposes no account type at all
+    (Alpaca holds one netted position per symbol) may skip this refusal.
+    """
     database, _, _ = isolated_db_sandbox
     _seed(database)
     _add_sibling(database, symbols=["AAPL"])
@@ -522,6 +532,8 @@ def test_unproven_account_type_takes_the_netted_symbol_path(
 
     assert not _stamped(database)
     assert adapter.flattened_symbols == []
+    assert adapter.cancel_refs == [], "nothing may be cancelled or closed"
+    assert adapter.closed_ids == []
     errors = [
         record
         for record in caplog.records
@@ -529,9 +541,29 @@ def test_unproven_account_type_takes_the_netted_symbol_path(
         and record.data.get("alert") == "stopped_shared_account_refused"
     ]
     assert len(errors) == 1
-    # The refusal names the shared symbol, not the account type: unreadable
-    # and 'netted' take the same per-symbol path now.
-    assert errors[0].data["symbols"] == ["AAPL"]
+    assert "account type" in errors[0].data["reason"]
+
+
+def test_a_proven_netted_account_type_takes_the_per_symbol_sweep(
+    isolated_db_sandbox,
+) -> None:
+    """A proven netted account keeps the per-symbol sweep it is entitled to.
+
+    The complement of the unreadable case: ``netted`` is a proven answer,
+    so the sweep still runs and flattens the exclusive symbol.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database, symbols=["MSFT"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    _entry_signal(database, SIBLING_ID, symbol="MSFT", broker_order_id="BRK-B-1")
+    adapter = _ScopedAdapter(account_kind="netted")
+
+    ledger = _enforce_shared(database, adapter)
+
+    assert adapter.flattened_symbols == [frozenset({"AAPL"})]
+    assert ledger == {DEPLOYMENT_ID}
+    assert _stamped(database)
 
 
 def test_a_shared_account_without_scoped_capability_refuses(

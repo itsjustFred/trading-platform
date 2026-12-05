@@ -798,3 +798,117 @@ def test_an_unreadable_account_row_read_refuses_only_that_deployment(
     ]
     assert len(refusals) == 1
     assert "database is locked" in refusals[0].data["reason"]
+
+
+def test_netted_stop_refuses_a_hedged_account_whose_type_read_failed(
+    isolated_db_sandbox, caplog
+) -> None:
+    """An unreadable ``account_type`` on a hedging broker is not "proven netted".
+
+    A hedged cTrader account runs the scoped sweep, which names this
+    deployment's own positions. Read as anything else - including as
+    unreadable, which the adapter negatively caches for 60 s after a broker
+    outage - the sweep nets instead, and the netted sweep closes *every*
+    position on an exclusive symbol, a sibling's separate hedged position on
+    it included. The account type is the only proof of per-position
+    ownership, so a read that could not be made refuses the deployment: an
+    adapter whose broker exposes no account type at all (Alpaca: one netted
+    position per symbol) is the case that may still net.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database, symbols=["MSFT"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    _entry_signal(database, SIBLING_ID, symbol="MSFT", broker_order_id="BRK-B-1")
+    adapter = _NettedAdapter(account_kind=None)
+
+    with caplog.at_level("WARNING"):
+        ledger = _enforce_shared(database, adapter)
+
+    assert adapter.flattened_symbols == []
+    assert "flatten_symbols" not in adapter.calls
+    assert ledger == set()
+    assert not _stamped(database)
+    refusals = _refusals(caplog)
+    assert len(refusals) == 1
+    assert "account type" in refusals[0].data["reason"]
+
+
+def test_netted_stop_refuses_a_sibling_resumed_between_the_reads(
+    isolated_db_sandbox, monkeypatch, caplog
+) -> None:
+    """A resume that lands between the two reads refuses the whole sweep.
+
+    The account rows are read once, inside the account order-placement lock,
+    and the sibling symbols come from a second read of the same table. A
+    control-plane resume landing in that window leaves a sibling this sweep
+    counts as stopped - so its live exposure is in neither the sibling list
+    nor its symbol set, and the sweep flattens it as "exclusive". The plan
+    re-reads the rows and refuses when the set of trading siblings moved.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database, symbols=["MSFT"])
+    stopped_sibling = "44444444-4444-4444-4444-444444444444"
+    with database.get_session() as session:
+        session.add(
+            database.LiveDeploymentModel(
+                id=stopped_sibling,
+                strategy_name="sibling-two",
+                account_id=ACCOUNT_ID,
+                symbols_json=["AAPL"],
+                timeframe="1h",
+                status="STOPPED",
+            )
+        )
+        session.commit()
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    _entry_signal(database, SIBLING_ID, symbol="MSFT", broker_order_id="BRK-B-1")
+    _entry_signal(
+        database, stopped_sibling, symbol="AAPL", broker_order_id="BRK-C-1"
+    )
+    adapter = _NettedAdapter()
+
+    real_rows = database.list_live_deployments_for_account
+    reads: list[list[LiveDeploymentConfig]] = []
+
+    def _rows(account_id):
+        rows = real_rows(account_id)
+        if reads:
+            # The second read sees the resume the first one could not: the
+            # stopped sibling is trading again and still holds AAPL.
+            rows = [
+                (
+                    row.model_copy(update={"status": "ACTIVE"})
+                    if str(row.id) == stopped_sibling
+                    else row
+                )
+                for row in rows
+            ]
+        reads.append(rows)
+        return rows
+
+    monkeypatch.setattr(daemon, "list_live_deployments_for_account", _rows)
+
+    # The tick's snapshot was read while the third deployment was still
+    # stopped, so this tick sweeps only the deployment under test.
+    deployments = [
+        row
+        for row in database.list_live_deployments()
+        if str(row.id) == DEPLOYMENT_ID
+    ]
+    with caplog.at_level("WARNING"):
+        ledger = _enforce_shared(database, adapter, deployments=deployments)
+
+    assert len(reads) >= 2, "the plan must re-read the account's rows"
+    assert adapter.flattened_symbols == []
+    assert "flatten_symbols" not in adapter.calls
+    assert ledger == set()
+    assert not _stamped(database)
+    blocked = [
+        record
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert")
+        == "stopped_netted_sibling_set_changed"
+    ]
+    assert blocked, "the refusal must be logged under its own alert"

@@ -4388,6 +4388,10 @@ async def _stopped_shared_account_stop(
     rather than raised: an exception here would leave
     ``_enforce_stopped_deployments`` and skip the kill switch and the
     remaining STOPPED deployments for the tick.
+
+    A hedged-capable adapter whose account type could not be read is refused
+    here rather than netted: the account type is the only proof of
+    per-position ownership, and the netted sweep cannot honour it.
     """
     try:
         account_rows = await asyncio.to_thread(
@@ -4416,6 +4420,24 @@ async def _stopped_shared_account_stop(
         if supported:
             return _SharedAccountStop(scoped=True)
         return _SharedAccountStop(refusal_reason=reason)
+    if account_type is None and adapter_implements(
+        adapter, BaseLiveAdapter.account_type
+    ):
+        # The broker exposes the account type and this read could not prove
+        # it - a broker outage (cTrader negatively caches the failure for
+        # 60 s) or a type this build does not know. "Not proven hedged" is
+        # not "proven netted": a hedged account netted this way runs
+        # ``flatten_symbols``, which closes EVERY position on an exclusive
+        # symbol, a sibling's separate hedged position on it included.
+        # Refuse instead. An adapter whose broker exposes no account type
+        # at all is not this case: Alpaca holds one net position per
+        # symbol, so there is no second position to close by mistake.
+        return _SharedAccountStop(
+            refusal_reason=(
+                "account type unreadable, so per-position ownership cannot "
+                "be proven"
+            )
+        )
     if adapter_implements(adapter, BaseLiveAdapter.flatten_symbols):
         return _SharedAccountStop(netted=True, siblings=siblings)
     return _SharedAccountStop(refusal_reason="adapter cannot flatten_symbols")
@@ -4668,11 +4690,18 @@ class _NettedStopPlan:
     own sweep is flattening the same book. ``has_unattributed_signals``
     marks own signal rows whose blank symbol cannot be mapped, so their
     refs can never be cancelled by symbol: they block the stamp.
+    ``sibling_set_changed`` marks the race this plan can still see: the
+    account rows it split against were read one query earlier, and a resume
+    that landed in between leaves a sibling this sweep counts as stopped -
+    so its live exposure is in neither the sibling list nor the symbol set,
+    and reads "exclusive". The whole sweep is refused then, and retried on
+    the next tick.
     """
 
     exclusive_symbols: frozenset[str]
     shared_symbols: frozenset[str]
     has_unattributed_signals: bool
+    sibling_set_changed: bool = False
 
 
 async def _stopped_netted_symbol_plan(
@@ -4731,11 +4760,47 @@ async def _stopped_netted_symbol_plan(
     else:
         shared_symbols = own_symbols & sibling_symbols
     exclusive_symbols = own_symbols - shared_symbols
+    sibling_set_changed = await _sibling_set_changed(deployment, siblings)
     return _NettedStopPlan(
         exclusive_symbols=frozenset(exclusive_symbols),
         shared_symbols=frozenset(shared_symbols),
         has_unattributed_signals=deployment_id in unattributed_ids,
+        sibling_set_changed=sibling_set_changed,
     )
+
+
+async def _sibling_set_changed(
+    deployment: LiveDeploymentConfig,
+    siblings: Sequence[LiveDeploymentConfig],
+) -> bool:
+    """Whether the account's trading-deployment set moved under the sweep.
+
+    ``siblings`` came from one account-row read and the symbol split that
+    follows is a second read of the same table. A control-plane resume - a
+    status write that takes no broker lock - landing between them leaves a
+    sibling this sweep still counts as stopped, so its live exposure is in
+    neither the sibling list nor the symbol set and the sweep flattens it
+    as "exclusive". Re-reading the rows costs one query and answers the
+    question the split silently assumed.
+
+    ``True`` (refuse) also covers a read that raises: without the rows the
+    sweep cannot prove the set is the one it split against, and the caller
+    already treats this plan's own exceptions as the same fail-closed
+    answer.
+    """
+    try:
+        account_rows = await asyncio.to_thread(
+            list_live_deployments_for_account, str(deployment.account_id)
+        )
+    except Exception:  # except-kind: money-decision
+        return True
+    fresh = {
+        str(row.id)
+        for row in account_rows
+        if str(row.id) != str(deployment.id)
+        and _normalize_deployment_status(row.status) != "STOPPED"
+    }
+    return fresh != {str(other.id) for other in siblings}
 
 
 async def _cancel_stopped_deployment_orders(
@@ -5153,6 +5218,21 @@ async def _enforce_one_stopped_deployment_netted(
         return False
     if plan.shared_symbols:
         _log_netted_shared_refusal(deployment, plan.shared_symbols)
+    if plan.sibling_set_changed:
+        # The split itself is not trustworthy: a sibling resumed between the
+        # two reads this plan is built from is in neither the sibling list
+        # nor the symbol set, so "exclusive" can name its live exposure.
+        # Refuse the whole sweep before anything is touched - one tick's
+        # delay rather than a sibling's position closed with the sweep
+        # reporting complete.
+        _log_scoped_stop_blocked(
+            deployment,
+            "stopped_netted_sibling_set_changed",
+            "The account's trading deployments changed while the netting "
+            "STOPPED sweep was deciding which symbols are exclusive; "
+            "refusing to touch anything this pass and retrying",
+        )
+        return False
 
     flattened, flatten_error = await _flatten_exclusive_symbols(
         deployment, adapter, plan
@@ -5235,7 +5315,10 @@ def _netted_sweep_blocked(
     symbol, and a flatten that was not complete - including one that raised
     or one the adapter cannot perform at all. Folded into one predicate so
     the sweep reads as a question about its own outcome instead of a chain
-    of conditions any caller has to re-derive.
+    of conditions any caller has to re-derive. The fourth reason - the
+    account's trading-deployment set moving between the two reads the
+    symbol split is built from - is checked before anything is closed,
+    because a split that moved cannot be flattened in part.
     """
     return (
         bool(plan.shared_symbols)
