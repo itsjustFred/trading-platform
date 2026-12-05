@@ -517,7 +517,9 @@ export interface BacktestStats {
   max_drawdown_pct: number | null;
   max_drawdown_duration: string;
   win_rate: number;
-  profit_factor: number;
+  // null when the run has trades but no losers (or the producer recorded it
+  // unmeasured); the card renders an em dash, never a red "0.00".
+  profit_factor: number | null;
   total_trades: number;
   avg_trade_pnl: number | null;
   total_return: number | null;
@@ -533,6 +535,8 @@ export interface BacktestStats {
   // #132: equity reached zero; return ratios above are null by definition.
   ruined?: boolean;
   ruin_time?: string | null;
+  /** Why each unmeasured figure is missing, keyed by payload field name. */
+  missing_reasons?: Record<string, string>;
   [key: string]: unknown;
 }
 
@@ -839,6 +843,8 @@ export interface LiveAccountStats {
   commission_unknown_count?: number;
   net_pnl?: number | null;
   net_pnl_complete?: boolean;
+  /** Why each null stat is missing, keyed by payload field name (G22). */
+  missing_reasons?: Record<string, string>;
   current_balance: number;
   current_equity: number;
   max_drawdown: number;
@@ -1018,6 +1024,8 @@ export interface BacktestListItem {
   psr?: number | null;
   p_value?: number | null;
   win_rate?: number | null;
+  /** #132: the run's equity hit zero, so its return metrics are undefined. */
+  ruined?: boolean;
   equity_mini?: number[];
 }
 
@@ -1034,6 +1042,8 @@ export interface BacktestMetadataItem {
   max_drawdown: number | null;
   trade_count: number;
   win_rate: number | null;
+  /** #132: the run's equity hit zero, so its return metrics are undefined. */
+  ruined?: boolean;
   start_date: string;
   end_date: string;
   created_at: string;

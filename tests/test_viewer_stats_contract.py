@@ -652,6 +652,63 @@ def test_stats_payload_total_return_present_null_stays_null():
     assert payload["total_return"] is None
 
 
+def test_stats_payload_missing_reasons_explain_null_stats():
+    """Every null stat carries why it is missing (G22 value-or-reason)."""
+    from viewer import core
+
+    result = _result(_trades())
+    result.stats = {
+        "total_pnl": 0.0,
+        "total_return": 0.0,
+        "cagr": None,
+        "max_drawdown_pct": 0.0,
+        "sharpe_ratio": None,
+        "sortino_ratio": None,
+        "calmar_ratio": None,
+        "psr": None,
+        "p_value": None,
+        "undefined_metrics": [
+            "cagr",
+            "sharpe_ratio",
+            "sortino_ratio",
+            "calmar_ratio",
+            "psr",
+            "p_value",
+        ],
+    }
+
+    payload = core._stats_payload_from_result(result)
+    reasons = payload["missing_reasons"]
+
+    for key in ("sharpe", "sortino", "calmar", "cagr", "psr", "p_value"):
+        assert reasons[key] == "the engine could not compute this metric"
+    # Measured stats get no reason.
+    assert "net_profit" not in reasons
+    assert "win_rate" not in reasons
+
+
+def test_stats_payload_missing_reasons_name_the_ruin():
+    from viewer import core
+
+    result = _result(_trades())
+    result.stats = {
+        "total_pnl": 0.0,
+        "total_return": None,
+        "cagr": None,
+        "max_drawdown_pct": 0.0,
+        "sharpe_ratio": None,
+        "psr": None,
+        "ruined": True,
+        "undefined_metrics": ["sharpe_ratio", "psr", "total_return"],
+    }
+
+    payload = core._stats_payload_from_result(result)
+    reasons = payload["missing_reasons"]
+
+    assert "ruined run" in reasons["sharpe"]
+    assert "ruined run" in reasons["total_return"]
+
+
 def test_stats_payload_total_return_falls_back_only_when_key_absent():
     """The net/capital fallback still serves artifacts without the key."""
     from viewer import core

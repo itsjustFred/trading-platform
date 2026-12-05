@@ -1728,7 +1728,60 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
     # for "not computed". Legacy artifacts predate the flag and read as not ruined.
     stats["ruined"] = bool(raw.get("ruined", False))
     stats["ruin_time"] = raw.get("ruin_time")
+    stats["missing_reasons"] = _stats_missing_reasons(raw, stats)
     return stats
+
+
+# Payload key -> the producer metric name ``undefined_metrics`` uses for it.
+_STATS_PAYLOAD_TO_METRIC = {
+    "sharpe": "sharpe_ratio",
+    "sortino": "sortino_ratio",
+    "calmar": "calmar_ratio",
+    "cagr": "cagr",
+    "max_drawdown_pct": "max_drawdown_pct",
+    "psr": "psr",
+    "p_value": "p_value",
+    "total_return": "total_return",
+    "net_profit": "total_pnl",
+    "net_profit_pct": "total_pnl",
+    "avg_trade_pnl": "total_pnl",
+}
+
+
+def _stats_missing_reasons(raw: dict, stats: dict) -> dict[str, str]:
+    """Why each null stat in the payload is missing (G22).
+
+    A null alone says "unknown"; the reason says *why*, so the client can
+    show it on the tile instead of a bare dash. The causes mirror the ones
+    the payload already encodes: a ruined run, a metric the producer named
+    in ``undefined_metrics``, or an explicitly recorded null.
+    """
+    reasons: dict[str, str] = {}
+    undefined = raw.get("undefined_metrics")
+    undefined_metrics = (
+        {str(item) for item in undefined}
+        if isinstance(undefined, (list, tuple, set))
+        else set()
+    )
+    ruined = bool(raw.get("ruined", False))
+    for payload_key, metric_key in _STATS_PAYLOAD_TO_METRIC.items():
+        if payload_key not in stats or stats[payload_key] is not None:
+            continue
+        if ruined:
+            reasons[payload_key] = (
+                "ruined run: equity reached zero, so this metric is undefined"
+            )
+        elif metric_key in undefined_metrics:
+            reasons[payload_key] = "the engine could not compute this metric"
+        elif (
+            payload_key == "total_return"
+            and "total_return" in raw
+            and raw.get("total_return") is None
+        ):
+            reasons[payload_key] = "recorded as unmeasured"
+        else:
+            reasons[payload_key] = "not measured"
+    return reasons
 
 
 def _detect_indicators(strategy_file: str) -> list[dict]:
