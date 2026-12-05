@@ -1742,6 +1742,9 @@ _STATS_PAYLOAD_TO_METRIC = {
     "psr": "psr",
     "p_value": "p_value",
     "total_return": "total_return",
+    # net_profit/net_profit_pct/avg_trade_pnl all derive from the same PnL
+    # basis, so they share total_pnl's reason rather than inventing a weaker
+    # generic one.
     "net_profit": "total_pnl",
     "net_profit_pct": "total_pnl",
     "avg_trade_pnl": "total_pnl",

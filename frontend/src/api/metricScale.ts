@@ -249,17 +249,6 @@ export function toPercentPointsForKey(
   return toPercentPoints(value, requireMetricScale(payload, key));
 }
 
-/** Normalize a win rate that may arrive as a fraction or percent points. */
-export function normalizeWinRate(
-  value: number | null | undefined,
-): number | null {
-  if (value == null || !Number.isFinite(value)) return null;
-  if (value > 1 && value <= 100) return value / 100;
-  if (value < 0) return 0;
-  if (value > 1) return 1;
-  return value;
-}
-
 /**
  * Win rate for the live payloads, in percent points.
  *

@@ -15,14 +15,20 @@ test("metric scale contract converts fractions and points explicitly", async () 
   assert.equal(toPercentPoints(Number.NaN, "points"), null);
 });
 
-test("normalizeWinRate accepts both scales without double conversion", async () => {
-  const { normalizeWinRate } = await import("../src/api/metricScale.ts");
+test("the declared payload scales convert fractions and points explicitly", async () => {
+  const { toPercentPointsForKey } = await import("../src/api/metricScale.ts");
 
-  assert.equal(normalizeWinRate(0.55), 0.55);
-  assert.equal(normalizeWinRate(55), 0.55);
-  assert.equal(normalizeWinRate(-1), 0);
-  assert.equal(normalizeWinRate(150), 1);
-  assert.equal(normalizeWinRate(null), null);
+  // backtest_list serves canonical stats: win_rate is a fraction there and
+  // percent points in backtest_stats. Sorting/filtering only needs the
+  // declared scale, never a magnitude guess.
+  assert.equal(
+    toPercentPointsForKey("backtest_list", "win_rate", 0.625),
+    62.5,
+  );
+  assert.equal(
+    toPercentPointsForKey("backtest_stats", "win_rate", 62.5),
+    62.5,
+  );
 });
 
 test("formatPercentPoints renders signed percent strings", async () => {
@@ -155,7 +161,7 @@ test("every payload declares every key, and every cell is a decision", async () 
       );
     }
     // A key no payload emits cannot be held to a unit, so it must not be
-    // declared. tests/test_metric_scale_contract.py enforces the backend half.
+    // declared.
     assert.equal(
       Object.hasOwn(table, "total_return_raw"),
       false,
