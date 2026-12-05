@@ -868,7 +868,14 @@ These findings page the ops alert channel with
 `alert=broker_reconciliation_position_mismatch` when the account's finding set
 CHANGES - the alert carries a digest of the set's stable identity fields, so a
 failing read whose message carries an elapsed time or timestamp does not read
-as a change every pass. A second deployment's drift pages at the next page
+as a change every pass.
+`live_runner/broker_reconciliation.py::_FINDING_SIGNATURE_EXCLUDED_DETAIL_KEYS`
+names those fields' exclusions - exception text, the quantities that drift by a
+dust amount on a partial fill, the configured tolerance, and `budget_cause`
+(which resolver bound - the lookup cap, the phase deadline, or a read of this
+pass still in flight - tripped first is a per-pass accident): every one of them
+stays in the finding detail the report serves, but none of them may move the
+digest, or an unchanged set reads as changed and pages at every interval. A second deployment's drift pages at the next page
 window edge (one page per account per
 `live_runner/broker_reconciliation.py::POSITION_MISMATCH_MIN_PAGE_SECONDS`) and is
 logged at INFO with `findings_changed: true` until then; a structurally
