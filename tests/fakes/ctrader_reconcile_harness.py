@@ -177,14 +177,7 @@ async def _entry_then_close(
     broker.advance(1.0)
     positions = list(broker.positions)
     assert len(positions) == 1, f"expected one position, got {positions}"
-    position_id = positions[0]
-    # The fake keeps the entry order's proto.positionId at 0; the real broker
-    # reports the opener under the position, so bind it here.
-    for record in broker.orders.values():
-        proto = getattr(record, "proto", record)
-        if str(getattr(proto, "clientOrderId", "") or "") == str(signal.id):
-            proto.positionId = position_id
-    return str(signal.id), position_id
+    return str(signal.id), positions[0]
 
 
 def _signal(*, timestamp: datetime, stop_loss: float = 1.05, take_profit: float = 1.20) -> Any:
