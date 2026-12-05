@@ -57,6 +57,12 @@ from runner.engines.contract import (
     resolve_same_bar_exit,
     usable_exit_price,
 )
+from runner.engines.rules import (
+    BrokerVolumeGrid,
+    BrokerVolumeRule,
+    InstrumentVolumeSpec,
+    instrument_volume_spec,
+)
 from runner.fees import resolve_fee_model
 from runner.slippage import EXTERNAL_SPREAD_PARAMS, resolve_slippage_model
 from shared.lot_grid import floor_qty_to_step
@@ -127,6 +133,36 @@ def _configured_risk_amount(parameters: dict[str, Any]) -> float:
     if raw is None:
         raw = parameters.get("Fixed_Risk_Amount")
     return _sizing_value("fixed_risk_amount", raw, 0.0)
+
+
+def _declared_contract_value(parameters: dict[str, Any]) -> float | None:
+    """``tick_value / tick_size`` when fixed-risk sizing declares the pair.
+
+    This ratio is the engine's unit contract: the account-currency value
+    of a 1.0 price move per sizing unit (the ``pip_value`` the sizing
+    calls consume), while the pct path pins ``pip_value = 1.0`` — so it
+    is exactly the factor converting a grid denominated in fixed-risk
+    units (lots under the MT5 convention, i.e. the spec's
+    ``units_per_lot``) into the pct path's base units. ``None`` when the
+    run cannot size through the fixed-risk branch (no positive
+    ``fixed_risk_amount``, or the pair undeclared), in which case both
+    paths share the base-unit contract and no conversion applies. An
+    unusable raw value yields ``None`` too — the sizing path itself
+    refuses it later with the proper ``_sizing_value`` diagnostic.
+    """
+    if _configured_risk_amount(parameters) <= 0:
+        return None
+    tick_value = parameters.get("tick_value")
+    tick_size = parameters.get("tick_size")
+    if tick_value is None or tick_size is None:
+        return None
+    try:
+        denominator = float(tick_size)
+        if not denominator:
+            return None
+        return float(tick_value) / denominator
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _require_finite(name: str, value: float) -> float:
@@ -392,6 +428,22 @@ class TradeEngine:
         # immediately - it carries the realized (possibly clamped) risk
         # amount and the rejection reason that would otherwise be discarded.
         self._last_sizing: SizedOrder | None = None
+        # #431: the ``broker_volume`` rule set resolves once per engine —
+        # ``None`` keeps every sizing path byte-identical to the pre-rule
+        # behaviour. ``_broker_volume_refusals`` counts entries the rule
+        # refused (mode ``"refuse"``) and is published on
+        # ``result.stats["broker_volume_refusals"]``.
+        self._broker_volume_pct_grid: BrokerVolumeGrid | None = None
+        self._broker_volume_unit_ambiguous = False
+        self._broker_volume = self._resolve_broker_volume_rule()
+        self._broker_volume_refusals = 0
+        # The grid the most recent ``_calculate_position_size`` applied, in
+        # that call's quantity unit (``_broker_volume`` on the fixed-risk
+        # branch, ``_broker_volume_pct_grid`` on the pct path, ``None`` when no
+        # rule bound or the size was refused/rejected). Order creators copy
+        # it onto ``order.applied_volume_grid`` so the fill-time quantity —
+        # not a later sizing call — decides the stamped grid.
+        self._last_volume_grid: BrokerVolumeGrid | None = None
 
     def _emit_progress(self, percent: float, message: str) -> None:
         if self._progress_callback is None:
@@ -868,6 +920,332 @@ class TradeEngine:
             sized is not None and sized.risk_amount < declared
         )
 
+    def _resolve_broker_volume_rule(self) -> BrokerVolumeGrid | None:
+        """Resolve ``rules.broker_volume`` into a concrete grid for this run.
+
+        #431: per field the precedence is rule override -> symbol-typical
+        instrument spec -> the strategy's ``min_lot``/``lot_step`` sizing
+        parameter (the last only reached for symbols no spec covers). The
+        spec binds only on lot-denominated runs — it is suppressed below
+        otherwise. A rule that resolves to no minimum AND no step is a
+        config error — it would claim a broker grid it cannot name.
+        ``None`` (no rule configured) leaves every sizing path untouched.
+        """
+        rules = getattr(self.config, "rules", None)
+        rule = getattr(rules, "broker_volume", None)
+        if rule is None:
+            return None
+        params = self.config.parameters or {}
+        spec = instrument_volume_spec(self.symbol)
+        spec_units_per_lot = spec.units_per_lot if spec is not None else None
+        # The spec table is denominated in MT5 LOTS. It binds only when the
+        # run's fixed-risk sizing actually produces lots — a declared
+        # ``tick_value``/``tick_size`` pair whose ``tick_value / tick_size``
+        # equals the symbol's ``units_per_lot`` (the MT5 tick convention).
+        # The quantity-units bridge (``tick_size == tick_value == point``,
+        # ``tools/mt5_ci/contract_specs``) declares the same keys but sizes
+        # in base units — ``pip_value == 1.0`` there — so the table fails
+        # closed for it exactly like the pct path and the undeclared
+        # default pair.
+        pip_value = _declared_contract_value(params)
+        spec_suppressed = False
+        if spec is not None and not (
+            pip_value is not None
+            and math.isclose(pip_value, spec.units_per_lot, rel_tol=1e-9)
+        ):
+            logger.warning(
+                "rules.broker_volume: MT5 spec table suppressed for %s "
+                "— declared contract value %s does not match the spec's "
+                "units_per_lot %s, so the run is not lot-denominated; "
+                "explicit min_volume/volume_step overrides or strategy "
+                "lot params are required",
+                self.symbol,
+                pip_value,
+                spec.units_per_lot,
+            )
+            spec = None
+            spec_suppressed = True
+        sources: list[str] = []
+        field_sources: dict[str, str] = {}
+        min_volume, volume_step = self._broker_volume_fields(
+            rule, params, spec, sources, field_sources
+        )
+        self._validate_broker_volume_grid(
+            rule,
+            min_volume,
+            volume_step,
+            spec_suppressed=spec_suppressed,
+            params=params,
+        )
+        # Provenance is part of the contract: two ruled runs must be
+        # comparable, so the resolved grid and where each field came from
+        # is logged for every ruled engine.
+        logger.info(
+            "rules.broker_volume resolved for %s: mode=%s min_volume=%.6g "
+            "volume_step=%.6g (%s)",
+            self.symbol,
+            rule.mode,
+            min_volume,
+            volume_step,
+            ", ".join(sources),
+        )
+        grid = BrokerVolumeGrid(
+            mode=rule.mode,
+            min_volume=min_volume,
+            volume_step=volume_step,
+            sources=field_sources,
+        )
+        # The pct-sizing path works in base units (``pip_value = 1.0``)
+        # while the fixed-risk branch works in the declared tick
+        # convention — ``pip_value`` base units per grid unit. The rule
+        # grid is denominated in the fixed-risk unit, so the pct path
+        # applies the ``pip_value``-converted copy; with no declared pair
+        # (or the 1.0/1.0 units bridge) the factor is 1 and both grids
+        # coincide.
+        conv = (
+            pip_value
+            if pip_value is not None
+            and math.isfinite(pip_value)
+            and pip_value > 0
+            else 1.0
+        )
+        unit_ambiguous = math.isclose(
+            conv, 1.0, rel_tol=1e-12, abs_tol=1e-12
+        ) and (
+            spec_units_per_lot is None
+            or not math.isclose(spec_units_per_lot, 1.0, rel_tol=1e-12)
+        )
+        if unit_ambiguous:
+            # ``conv`` is 1, so the resolved grid — whatever its source —
+            # applies verbatim in BASE units on every sizing path. On a
+            # symbol whose lot differs from one base unit (every spec
+            # symbol but the 1.0-unit index CFDs, and every unlisted
+            # symbol whose convention is unknown), overrides or
+            # ``min_lot``/``lot_step`` params written in the lot
+            # convention (0.01) then enforce ~lot-size× too little while
+            # the result still claims the broker grid. Warn: the values
+            # may be intentional base units, but the ambiguity must be
+            # visible. ``units_per_lot == 1`` symbols are exempt — lot
+            # and base unit coincide there, so nothing is ambiguous.
+            logger.warning(
+                "rules.broker_volume: %s is not lot-denominated — the "
+                "resolved grid (min_volume=%.6g, volume_step=%.6g) "
+                "applies VERBATIM in base units on every sizing path; "
+                "values written in the lot convention (e.g. 0.01) are "
+                "interpreted as base units here and enforce far less "
+                "than the broker minimum. Express the grid in base "
+                "units or declare tick_value/tick_size so the lot "
+                "grid converts",
+                self.symbol,
+                min_volume,
+                volume_step,
+            )
+        # Published into ``meta.data["rules"]`` below so a consumer of
+        # ``result.json`` — not only the log — can see the applied grid
+        # may be lot-convention values enforced verbatim in base units.
+        self._broker_volume_unit_ambiguous = unit_ambiguous
+        self._broker_volume_pct_grid = (
+            BrokerVolumeGrid(
+                mode=grid.mode,
+                min_volume=grid.min_volume * conv,
+                volume_step=grid.volume_step * conv,
+                sources=dict(grid.sources),
+            )
+            if not math.isclose(conv, 1.0, rel_tol=1e-12, abs_tol=1e-12)
+            else grid
+        )
+        return grid
+
+    def _broker_volume_fields(
+        self,
+        rule: BrokerVolumeRule,
+        params: dict[str, Any],
+        spec: InstrumentVolumeSpec | None,
+        sources: list[str],
+        field_sources: dict[str, str],
+    ) -> tuple[float, float]:
+        """Resolve ``(min_volume, volume_step)`` for ``rule`` (#431).
+
+        Per field the precedence is rule override -> symbol-typical
+        instrument spec -> the strategy's ``min_lot``/``lot_step`` sizing
+        parameter (the last only reached for symbols no spec covers);
+        ``spec`` arrives already suppressed when the run is not
+        lot-denominated. Provenance is appended to ``sources`` and
+        recorded per field in ``field_sources``.
+        """
+        values: list[float] = []
+        for field_name, override, spec_value, param_name in (
+            (
+                "min_volume",
+                rule.min_volume,
+                spec.min_volume if spec is not None else None,
+                "min_lot",
+            ),
+            (
+                "volume_step",
+                rule.volume_step,
+                spec.volume_step if spec is not None else None,
+                "lot_step",
+            ),
+        ):
+            values.append(
+                self._broker_volume_field(
+                    override=override,
+                    spec_value=spec_value,
+                    param_name=param_name,
+                    field_name=field_name,
+                    params=params,
+                    sources=sources,
+                    field_sources=field_sources,
+                )
+            )
+        return values[0], values[1]
+
+    def _broker_volume_field(
+        self,
+        *,
+        override: float | None,
+        spec_value: float | None,
+        param_name: str,
+        field_name: str,
+        params: dict[str, Any],
+        sources: list[str],
+        field_sources: dict[str, str],
+    ) -> float:
+        """One ``broker_volume`` grid field under the precedence chain."""
+        if override is not None:
+            sources.append(f"{field_name}=override")
+            field_sources[field_name] = "override"
+            return float(override)
+        if spec_value is not None:
+            shadowed = ""
+            if params.get(param_name) is not None:
+                # The spec outranks the strategy's own declared grid —
+                # surface it in the warning AND the resolution log: a
+                # silent shadow would size the run on a grid the
+                # strategy's broker does not use. The shadowed value is
+                # display-only — the spec wins, so a malformed
+                # ``min_lot``/``lot_step`` must not be validated (and
+                # crash a run that never uses it) just to be logged.
+                shadowed_raw = params.get(param_name)
+                try:
+                    shadowed_text = f"{float(shadowed_raw):.6g}"
+                except (TypeError, ValueError):
+                    shadowed_text = repr(shadowed_raw)
+                logger.warning(
+                    "rules.broker_volume: the MT5 spec table overrides "
+                    "the strategy's declared %s=%s for %s",
+                    param_name,
+                    shadowed_text,
+                    self.symbol,
+                )
+                shadowed = f"(shadows {param_name}={shadowed_text})"
+            sources.append(f"{field_name}=spec{shadowed}")
+            field_sources[field_name] = "spec"
+            return float(spec_value)
+        sources.append(f"{field_name}=param:{param_name}")
+        field_sources[field_name] = f"param:{param_name}"
+        return _sizing_value(param_name, params.get(param_name), 0.0)
+
+    def _validate_broker_volume_grid(
+        self,
+        rule: BrokerVolumeRule,
+        min_volume: float,
+        volume_step: float,
+        *,
+        spec_suppressed: bool,
+        params: dict[str, Any],
+    ) -> None:
+        """Fail-closed checks on a resolved ``broker_volume`` grid (#431)."""
+        if min_volume <= 0 or volume_step <= 0:
+            hint = (
+                "set min_volume/volume_step on the rule or the strategy's "
+                "min_lot/lot_step parameters"
+            )
+            if spec_suppressed:
+                hint += (
+                    " — the MT5 spec table only applies to lot-denominated "
+                    "sizing (fixed_risk_amount with declared "
+                    "tick_value/tick_size)"
+                )
+            else:
+                hint += (
+                    ", or run an MT5-verified symbol "
+                    "(EURUSD, USATECH.IDX, USA500.IDX)"
+                )
+            raise ValueError(
+                "rules.broker_volume resolves an incomplete broker volume "
+                f"grid for {self.symbol!r}: got min_volume={min_volume}, "
+                f"volume_step={volume_step} — {hint}"
+            )
+        if rule.mode == "round_up":
+            # ``round_up`` books ``min_volume`` itself as a quantity, so it
+            # must sit on the step grid — a minimum that is not a whole
+            # multiple of the step (e.g. 0.15 on 0.1) would publish a
+            # volume the broker's own grid cannot express. ``refuse``
+            # never books the minimum (it only compares ``volume < min``)
+            # and is exempt.
+            grid_ratio = min_volume / volume_step
+            if not math.isclose(
+                grid_ratio, round(grid_ratio), rel_tol=1e-9, abs_tol=1e-9
+            ):
+                raise ValueError(
+                    "rules.broker_volume mode='round_up' requires "
+                    f"min_volume to be a whole multiple of volume_step "
+                    f"for {self.symbol!r}: got min_volume={min_volume}, "
+                    f"volume_step={volume_step}"
+                )
+        # A strategy ``max_lot`` below the broker step floors to 0 on the
+        # rule's grid on the fixed-risk path, which zeroes every sized
+        # entry there — warn at resolution rather than let the
+        # contradictory config surface as all-skips.
+        max_lot = _sizing_value("max_lot", params.get("max_lot"), 0.0)
+        if 0 < max_lot < volume_step:
+            logger.warning(
+                "rules.broker_volume: strategy max_lot %.6g is below the "
+                "broker volume_step %.6g for %s — only the fixed-risk "
+                "path reads max_lot, where it floors to 0 on the rule's "
+                "grid and every sized entry will be skipped",
+                max_lot,
+                volume_step,
+                self.symbol,
+            )
+
+    def _broker_volume_refuse(
+        self, shares: float, direction: str, *, min_volume: float | None = None
+    ) -> float:
+        """Count and log a ``broker_volume`` refusal, returning size 0 (#431).
+
+        Live parity (``mode: "refuse"``): a post-cap volume below the
+        broker minimum produces no trade — never an upscale beyond the
+        risk budget. The count lands on
+        ``result.stats["broker_volume_refusals"]``. ``min_volume`` lets
+        the pct path name its base-unit minimum; the fixed-risk path
+        defaults to the resolved grid's.
+        """
+        if self._broker_volume is None:
+            # ``assert`` would be compiled out under ``python -O`` — this
+            # is the last line of defense for a refusal path that must
+            # never run without a resolved grid.
+            raise RuntimeError(
+                "broker_volume refusal counted with no resolved rule"
+            )
+        self._broker_volume_refusals += 1
+        effective_min = (
+            self._broker_volume.min_volume
+            if min_volume is None
+            else min_volume
+        )
+        logger.warning(
+            "Refusing %s %s entry: final (post-cap) volume %.6g is below "
+            "the broker minimum %.6g (rules.broker_volume mode=refuse)",
+            self.symbol,
+            direction,
+            shares,
+            effective_min,
+        )
+        return 0.0
+
     def _calculate_position_size(
         self,
         *,
@@ -877,6 +1255,7 @@ class TradeEngine:
         take_profit_price: float | None = None,
         stop_distance: float | None = None,
         exclude_order: Order | None = None,
+        creation_estimate: bool = False,
     ) -> float:
         self._last_sizing = None
         # #347: two different denominators now. The per-position exposure cap
@@ -923,6 +1302,18 @@ class TradeEngine:
         # idiom and keeps falling through unchanged.
         risk_amount = _configured_risk_amount(self.config.parameters)
 
+        # #431: the ``broker_volume`` rule does not apply to an order's
+        # creation-time estimate — EVERY order type (MARKET included) is
+        # re-sized at the fill price, and the rule binds there, so
+        # flooring/raising/counting on the estimate would diverge from
+        # live, which sizes once at the fill. The pct path applies the
+        # base-unit copy of the grid (converted by ``pip_value`` at
+        # resolution); the fixed-risk branch applies the grid in its own
+        # sizing unit.
+        volume_rule = None if creation_estimate else self._broker_volume
+        pct_rule = None if creation_estimate else self._broker_volume_pct_grid
+        self._last_volume_grid = None
+
         if risk_amount > 0 and stop_loss_price is not None:
             # #170: the tick pair and the broker grid only apply to the
             # fixed-risk conversion, so they stay with their branch -- but
@@ -939,9 +1330,34 @@ class TradeEngine:
             tick_size = _sizing_value(
                 "tick_size", self.config.parameters.get("tick_size"), 1.0, positive=True
             )
-            lot_step = _sizing_value("lot_step", self.config.parameters.get("lot_step"), 0.0)
-            min_lot = _sizing_value("min_lot", self.config.parameters.get("min_lot"), 0.0)
             max_lot = _sizing_value("max_lot", self.config.parameters.get("max_lot"), 0.0)
+            # #431 ``broker_volume`` rule: the resolved broker grid replaces
+            # the strategy lot metadata for the volume floor and minimum on
+            # this run (`max_lot` is untouched — the rule sets no ceiling).
+            # ``refuse`` mode never raises a sub-minimum size — the
+            # entry is refused below, like live; ``round_up`` keeps the
+            # legacy raise-to-minimum. When the rule binds, ``min_lot``/
+            # ``lot_step`` are never read — resolving them through
+            # ``_sizing_value`` anyway would validate (and could crash on)
+            # a shadowed value the run does not use. The same holds for a
+            # creation-time ESTIMATE under a configured rule: the estimate
+            # is raw (unfloored, unraised, unrefused) — the fill re-size
+            # applies the grid — so it must not read the shadowed strategy
+            # params either, or a strategy grid coarser than the rule's
+            # would floor the estimate to zero and silently skip order
+            # creation.
+            if volume_rule is not None:
+                lot_step = volume_rule.volume_step
+                min_lot = volume_rule.min_volume
+            elif creation_estimate and self._broker_volume is not None:
+                lot_step = 0.0
+                min_lot = 0.0
+            else:
+                lot_step = _sizing_value("lot_step", self.config.parameters.get("lot_step"), 0.0)
+                min_lot = _sizing_value("min_lot", self.config.parameters.get("min_lot"), 0.0)
+            refuse_volume = (
+                volume_rule is not None and volume_rule.mode == "refuse"
+            )
             # MT5 parity: when the strategy provides an explicit stop distance
             # (e.g. ATR-based, as the MT5 EA computes lots from the ATR
             # distance at order time), size from it directly instead of
@@ -1024,9 +1440,18 @@ class TradeEngine:
                 shares = (accepted_risk / risk_distance) * (
                     tick_size / tick_value
                 )
+                raw_shares = shares
                 if lot_step > 0:
                     shares = _floor_to_lot_grid(shares, lot_step)
-                if min_lot > 0:
+                # #431 refusal attribution: a positive risk-accepted size
+                # the broker grid floored to 0 IS a broker-volume refusal;
+                # a zero produced later by ``max_lot`` or the
+                # leverage/exposure caps is a ceiling/margin rejection —
+                # live never reaches its volume check for those.
+                grid_zeroed = raw_shares > 0 and shares <= 0
+                # #431: ``refuse`` mode skips the raise — a sub-minimum size
+                # flows to the post-cap check, which refuses and counts it.
+                if min_lot > 0 and not refuse_volume:
                     shares = max(shares, min_lot)
                 # Size the two skip WARNINGs below report as "before caps":
                 # the raw conversion, floored to the grid and raised to
@@ -1080,8 +1505,29 @@ class TradeEngine:
                 # exceeds, and raising it to `min_lot` would push the size
                 # above the cap that just reduced it -- skip it instead.
                 if min_lot > 0 and shares < min_lot:
-                    if lot_step > 0 and math.isclose(shares, min_lot, rel_tol=1e-9):
+                    # #431 ``refuse`` compares exactly like live
+                    # (``volume < min_volume``): no snap band — a cap-
+                    # reduced volume an ulp below the minimum is refused,
+                    # not traded at the minimum above the cap.
+                    if (
+                        lot_step > 0
+                        and not refuse_volume
+                        and math.isclose(shares, min_lot, rel_tol=1e-9)
+                    ):
                         shares = min_lot
+                    elif refuse_volume:
+                        # #431 live parity: the final (post-cap) volume is
+                        # below the broker minimum — refuse and count it,
+                        # but only a real sub-minimum volume: a positive
+                        # post-cap size, or a positive risk-accepted size
+                        # the broker grid itself floored to 0
+                        # (``grid_zeroed``). A zero the leverage/exposure
+                        # caps or a sub-step ``max_lot`` produced is a
+                        # margin/ceiling rejection — live never reaches its
+                        # volume check for those — so it is NOT counted and
+                        # falls through to the zero-size warning below.
+                        if shares > 0 or grid_zeroed:
+                            return self._broker_volume_refuse(shares, direction)
                     else:
                         logger.warning(
                             "Skipping order: fixed-risk size %.6g is below min_lot %.6g after caps "
@@ -1112,6 +1558,7 @@ class TradeEngine:
                         lot_step,
                     )
                     return 0.0
+                self._last_volume_grid = volume_rule
                 return max(shares, 0.0)
 
         if self._risk_enabled:
@@ -1169,6 +1616,19 @@ class TradeEngine:
                 max_total_exposure=estimate_max_exposure,
             )
             self._last_sizing = sized_order
+            if (
+                sized_order.decision is None
+                or not sized_order.decision.accepted
+                or sized_order.position_size <= 0
+            ):
+                # Same gate as the fixed-risk branch: a RiskEngine
+                # rejection (missing_stop, max_positions, …) or a
+                # non-positive size returns 0 BEFORE the broker-volume
+                # rule — otherwise ``round_up`` would resurrect a rejected
+                # entry at the broker minimum and ``refuse`` would count a
+                # rejection as a volume refusal, neither of which live
+                # does (live refuses on the risk reason first).
+                return 0.0
             shares = float(sized_order.position_size)
         else:
             # C1 (owner decision): HARD ERROR without explicit sizing —
@@ -1182,13 +1642,82 @@ class TradeEngine:
         # F21 (D2): the per-position notional cap stays denominated in
         # realized sizing cash; #347: the leverage/margin cap is free margin.
         # The grid is resolved -- and thereby validated (#170) -- here for the
-        # risk-engine path; the fixed-risk branch resolved it above.
-        return self._apply_notional_caps(
+        # risk-engine path; the fixed-risk branch resolved it above. When
+        # the ``broker_volume`` rule binds, the strategy ``lot_step`` is
+        # shadowed and never read — skip its validation like the
+        # fixed-risk branch does for ``min_lot``/``lot_step``. A
+        # creation-time estimate under a configured rule likewise stays
+        # raw: it must not read the shadowed ``lot_step`` (a strategy grid
+        # coarser than the rule's would floor the estimate to zero and
+        # silently skip order creation before the fill re-size runs).
+        if pct_rule is not None:
+            # #431 ``broker_volume`` rule on the pct path: the resolved
+            # broker grid — expressed in base units via ``pip_value`` —
+            # replaces the strategy lot_step for the notional caps' grid
+            # flooring. ``round_up`` raises a sub-minimum size BEFORE the
+            # caps so they still bind — the same order the fixed-risk
+            # branch applies; ``refuse`` is checked AFTER them on the
+            # final volume, like live's submitted-volume check.
+            lot_step = pct_rule.volume_step
+            if pct_rule.volume_step > 0:
+                shares = _floor_to_lot_grid(shares, pct_rule.volume_step)
+            if pct_rule.mode == "round_up" and pct_rule.min_volume > 0:
+                shares = max(shares, pct_rule.min_volume)
+        elif creation_estimate and self._broker_volume is not None:
+            # Creation estimate under a configured rule: raw, unfloored —
+            # the fill re-size applies the grid; never read the shadowed
+            # strategy ``lot_step``.
+            lot_step = 0.0
+        else:
+            lot_step = _sizing_value("lot_step", self.config.parameters.get("lot_step"), 0.0)
+        capped = self._apply_notional_caps(
             shares,
             entry_price=float(entry_price),
             exposure_limit=exposure_limit,
-            lot_step=_sizing_value("lot_step", self.config.parameters.get("lot_step"), 0.0),
+            lot_step=lot_step,
         )
+        if pct_rule is not None:
+            # Post-cap the size can sit off the broker grid again (a cap
+            # that bound is a raw equity/price ratio): re-floor the
+            # cap-reduced volume to the broker grid (an uncapped size may
+            # legitimately sit off-grid — e.g. round_up raised it to an
+            # off-grid minimum — and must stay untouched), then apply the
+            # minimum to the final volume — ``refuse`` counts and skips
+            # it, ``round_up`` skips rather than raise above the cap.
+            if capped < shares and lot_step > 0:
+                capped = _floor_to_lot_grid(capped, lot_step)
+            if pct_rule.min_volume > 0 and capped < pct_rule.min_volume:
+                if (
+                    lot_step > 0
+                    and pct_rule.mode != "refuse"
+                    and math.isclose(
+                        capped, pct_rule.min_volume, rel_tol=1e-9
+                    )
+                ):
+                    capped = pct_rule.min_volume
+                elif pct_rule.mode == "refuse":
+                    # Count only a real sub-minimum volume: a positive
+                    # post-cap size below the minimum, or a positive
+                    # risk-accepted size the broker grid floored to 0
+                    # (``shares <= 0`` pre-cap). A zero the
+                    # leverage/exposure caps produced is a margin
+                    # rejection — live never reaches its volume check —
+                    # so it is skipped without a refusal count.
+                    if capped > 0 or shares <= 0:
+                        return self._broker_volume_refuse(
+                            capped, direction, min_volume=pct_rule.min_volume
+                        )
+                    return 0.0
+                else:
+                    logger.warning(
+                        "Skipping order: size %.6g is below the broker "
+                        "minimum %.6g after caps",
+                        capped,
+                        pct_rule.min_volume,
+                    )
+                    return 0.0
+        self._last_volume_grid = pct_rule
+        return capped
 
     @staticmethod
     def _to_iso(value: Any) -> str:
@@ -1626,6 +2155,13 @@ class TradeEngine:
             direction=direction,
             take_profit_price=take_profit,
             stop_distance=stop_distance,
+            # Every creation-time size is an estimate — MARKET and pending
+            # orders are ALL re-sized at the fill price, where
+            # ``rules.broker_volume`` binds (and counts refusals). The rule
+            # must not bind or count on the estimate: a signal-close size
+            # below the minimum can clear it at the fill price, and live
+            # never sees the estimate at all.
+            creation_estimate=True,
         )
         if qty <= 0:
             # #347: a zero size is usually the free-margin leverage clamp
@@ -1671,6 +2207,7 @@ class TradeEngine:
         order._sizing_stop_loss = exposure_stop
         order._sizing_only_stop = stop_loss is None and sizing_only_stop is not None
         order._atr_sizing_distance = atr_distance
+        order.applied_volume_grid = self._last_volume_grid
         # A-M4 (D5): fixed-amount sizing is absolute-$ (not equity
         # proportional) only while the declared amount fits the exposure
         # budget unclamped — a clamp-bound quantity is a function of the
@@ -1684,9 +2221,9 @@ class TradeEngine:
         )
         # F21 (D2): the realized-cash basis this quantity was computed from. It
         # travels with the order because the quantity that survives to the fill
-        # is not always recomputed there — a MARKET order whose only stop is the
-        # sizing fallback keeps its creation-time estimate (D4), so re-reading
-        # the ledger at fill time could record a basis the quantity never saw.
+        # is recomputed there from the fill price — the fill re-size records
+        # the basis it actually used, so this creation-time value is only the
+        # estimate's provenance until then.
         order._sizing_equity = float(self._sizing_equity)
         # #525: an entry signal supersedes resting pendings only once the
         # new order is actually created — a signal that fails validation or
@@ -1741,6 +2278,30 @@ class TradeEngine:
             # protocol sized this position with; the aggregate-exposure sum
             # prefers it over re-measuring |entry - stop|.
             position_meta["sizing_risk_per_unit"] = float(sizing_risk_per_unit)
+        # #431: stamp the broker-volume grid the surviving quantity was
+        # sized against, in the quantity's own unit, so the multi-symbol
+        # shared-equity replay can re-floor the re-scaled volume instead of
+        # publishing an off-grid size. Recorded on the order at each
+        # sizing call — the last one wins, matching the quantity that
+        # actually reached the fill.
+        applied_volume_grid = order.applied_volume_grid
+        if self._broker_volume is not None and applied_volume_grid is None:
+            # Every fill re-sizes through ``_calculate_position_size``,
+            # which stamps the applied grid on the order — a ruled
+            # position reaching here without one means a sizing/fill path
+            # bypassed the stamp, and the shared-equity replay could not
+            # re-floor its volume. Fail loudly instead.
+            raise RuntimeError(
+                f"{self.symbol}: ruled engine opened a position without "
+                "an applied_volume_grid stamp — a sizing path bypassed "
+                "the broker_volume grid recording"
+            )
+        if applied_volume_grid is not None:
+            position_meta["broker_volume"] = {
+                "mode": applied_volume_grid.mode,
+                "min_volume": applied_volume_grid.min_volume,
+                "volume_step": applied_volume_grid.volume_step,
+            }
         # A-M4 (D5): transient proportionality flag from _create_order
         # (fixed-amount sizing must not be re-scaled by the shared replay).
         position_meta["equity_proportional_sizing"] = bool(
@@ -2277,6 +2838,7 @@ class TradeEngine:
                         stop_distance=order.stop_distance,
                         exclude_order=order,
                     )
+                    order.applied_volume_grid = self._last_volume_grid
                     # F21 (D2): the quantity was just recomputed from the
                     # fill-time ledger, so that is now the basis to record.
                     order._sizing_equity = float(self._sizing_equity)
@@ -2351,6 +2913,7 @@ class TradeEngine:
                             stop_distance=order.stop_distance,
                             exclude_order=order,
                         )
+                        order.applied_volume_grid = self._last_volume_grid
                         # F21 (D2): same as the LIMIT/STOP re-size above — the
                         # surviving quantity is the fill-time one, so the
                         # fill-time basis is the one to record.
@@ -2404,6 +2967,7 @@ class TradeEngine:
                             stop_distance=order.stop_distance,
                             exclude_order=order,
                         )
+                        order.applied_volume_grid = self._last_volume_grid
                         # F21 (D2): same as the re-size paths above — the
                         # surviving quantity is the fill-time one, so the
                         # fill-time basis is the one to record.
@@ -3617,6 +4181,39 @@ class TradeEngine:
         result.stats[contract.PENDING_ENTRY_FILL_BAR_FALLBACK_KEY] = (
             self._pending_entry_fill_bar_fallbacks
         )
+        # #431: entries the ``broker_volume`` rule refused (mode
+        # ``"refuse"``). Published only when the rule is configured so a
+        # rule-free run's stats stay byte-identical to before the field
+        # existed (golden fixtures pin that).
+        if self._broker_volume is not None:
+            result.stats[contract.BROKER_VOLUME_REFUSALS_KEY] = (
+                self._broker_volume_refusals
+            )
+            # #431/S-6: the resolved grid and its per-field provenance
+            # belong to the result, not only the log — two ruled runs are
+            # comparable from ``meta.data["rules"]`` alone. Keyed by
+            # symbol so the multi-symbol adapter can merge per-engine
+            # entries; published only under a configured rule, keeping
+            # rule-free results byte-identical.
+            entry = {
+                "mode": self._broker_volume.mode,
+                "min_volume": self._broker_volume.min_volume,
+                "volume_step": self._broker_volume.volume_step,
+                "sources": dict(self._broker_volume.sources),
+            }
+            if self._broker_volume_pct_grid is not self._broker_volume:
+                # Lot-denominated run: the pct-sizing path applies the
+                # pip_value-converted copy of the same grid — publish it
+                # so the result states both units' grids.
+                entry["pct_min_volume"] = self._broker_volume_pct_grid.min_volume
+                entry["pct_volume_step"] = (
+                    self._broker_volume_pct_grid.volume_step
+                )
+            if self._broker_volume_unit_ambiguous:
+                entry["unit_ambiguous"] = True
+            result.meta.data["rules"] = {
+                "broker_volume": {self.symbol: entry}
+            }
         return result
 
     def _resolve_two_sided_slippage(self, frame: pd.DataFrame) -> None:

@@ -5,7 +5,7 @@ from textwrap import dedent
 
 import pytest
 
-from live_runner.credential_env import parse_bool_env
+from live_runner.accounts_env import parse_bool_env
 from live_runner.preflight import _resolve_ctrader_credentials, run_live_preflight
 
 _CTRADER_CREDENTIALS = {
@@ -895,7 +895,7 @@ def test_live_preflight_unreadable_accounts_env_reports_failure_not_crash(
     environment; preflight must not raise an unhandled OSError traceback just
     because the YAML parse now reads the same file.
     """
-    import live_runner.accounts_env as credential_env
+    import live_runner.accounts_env as accounts_env
 
     config_path = _write_config(
         tmp_path / "live_deployments.yaml",
@@ -911,15 +911,15 @@ def test_live_preflight_unreadable_accounts_env_reports_failure_not_crash(
             timeframe: 1h
         """,
     )
-    accounts_env = tmp_path / ".accounts.env"
-    accounts_env.write_text("ALPACA_API_KEY=file-key\n", encoding="utf-8")
+    accounts_env_path = tmp_path / ".accounts.env"
+    accounts_env_path.write_text("ALPACA_API_KEY=file-key\n", encoding="utf-8")
 
     def _deny(_path: object) -> dict[str, str]:
         raise PermissionError(13, "Permission denied")
 
-    monkeypatch.setattr(credential_env, "dotenv_values", _deny)
+    monkeypatch.setattr(accounts_env, "dotenv_values", _deny)
 
-    result = run_live_preflight(config_path, accounts_env_path=accounts_env)
+    result = run_live_preflight(config_path, accounts_env_path=accounts_env_path)
 
     assert result.ok is False
     assert any("Missing Alpaca credentials" in e for e in result.accounts[0].errors)
@@ -929,7 +929,7 @@ def test_live_preflight_unreadable_accounts_env_warns_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The accounts env file is read once per preflight, so its read warning is logged once."""
-    import live_runner.accounts_env as credential_env
+    import live_runner.accounts_env as accounts_env
 
     config_path = _write_config(
         tmp_path / "live_deployments.yaml",
@@ -945,8 +945,8 @@ def test_live_preflight_unreadable_accounts_env_warns_once(
             timeframe: 1h
         """,
     )
-    accounts_env = tmp_path / ".accounts.env"
-    accounts_env.write_text("ALPACA_API_KEY=file-key\n", encoding="utf-8")
+    accounts_env_path = tmp_path / ".accounts.env"
+    accounts_env_path.write_text("ALPACA_API_KEY=file-key\n", encoding="utf-8")
     warnings: list[str] = []
 
     class _Recorder:
@@ -956,10 +956,10 @@ def test_live_preflight_unreadable_accounts_env_warns_once(
     def _deny(_path: object) -> dict[str, str]:
         raise PermissionError(13, "Permission denied")
 
-    monkeypatch.setattr(credential_env, "dotenv_values", _deny)
-    monkeypatch.setattr(credential_env, "logger", _Recorder())
+    monkeypatch.setattr(accounts_env, "dotenv_values", _deny)
+    monkeypatch.setattr(accounts_env, "logger", _Recorder())
 
-    run_live_preflight(config_path, accounts_env_path=accounts_env)
+    run_live_preflight(config_path, accounts_env_path=accounts_env_path)
 
     assert warnings == ["Could not read accounts env file; continuing with process env only"]
 

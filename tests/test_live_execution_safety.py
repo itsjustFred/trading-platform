@@ -1321,14 +1321,14 @@ def _unresolved_grace_clock() -> list[float]:
 
     Returns the mutable ``[now]`` so a test can fast-forward past the
     60 s / 2-observation window between ``prepare_exit_intent_order`` calls.
+    Only the clock is patched - the grace keeps the runtime's own
+    ``max_gap_seconds`` and the per-observation bound the daemon passes,
+    so the cadence-derived gap bound is exercised (#551).
     """
-    from live_runner.ledger.flag_grace import UnresolvedFlagGrace
     from live_runner.runtime import current_runtime
 
     now = [1_000.0]
-    current_runtime().unresolved_flag_grace = UnresolvedFlagGrace(
-        clock=lambda: now[0]
-    )
+    current_runtime().unresolved_flag_grace._clock = lambda: now[0]
     return now
 
 
@@ -1490,17 +1490,23 @@ def test_hedged_targeted_unresolved_flag_waits_for_a_sustained_condition(
     assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
 
 
-def test_hedged_targeted_unresolved_flags_despite_per_bar_gap(
-    monkeypatch, live_runner_logs
-):
-    """#422 review: the daemon observes the refusal once per bar, so on any
-    timeframe above M1 consecutive observations are minutes apart. The
-    grace must not treat that gap as a new episode: the 2nd refused bar
-    ≥60 s after the first writes exactly one ``lot_position_unresolved``
-    flag."""
+def _targeted_unresolved_refusal_rig(
+    monkeypatch, *, timeframe: str = "1h", signal_config: dict | None = None
+) -> tuple[list[dict[str, Any]], list[float], Any, LiveDeploymentConfig]:
+    """Shared rig for the targeted-unresolved grace tests (#422/#551):
+    captured flags, the grace clock, an ``attempt`` callable that runs one
+    refused ``prepare_exit_intent_order`` for entry-a on EURUSD, and the
+    deployment."""
     flags = _hedged_reconciliation_flags(monkeypatch)
     now = _unresolved_grace_clock()
     deployment = _deployment()
+    updates: dict[str, Any] = {}
+    if timeframe != "1h":
+        updates["timeframe"] = timeframe
+    if signal_config is not None:
+        updates["signal_config"] = signal_config
+    if updates:
+        deployment = deployment.model_copy(update=updates)
     deployment_id = str(deployment.id)
     adapter = _HedgedAdapter(
         [{"symbol": "EURUSD", "qty": 3.0, "position_id": 11}],
@@ -1520,6 +1526,21 @@ def test_hedged_targeted_unresolved_flags_despite_per_bar_gap(
             lots=lots,
         )
 
+    return flags, now, attempt, deployment
+
+
+def test_hedged_targeted_unresolved_flags_despite_per_bar_gap(
+    monkeypatch, live_runner_logs
+):
+    """#422 review: the daemon observes the refusal once per bar, so on any
+    timeframe above M1 consecutive observations are minutes apart. The
+    grace must not treat that gap as a new episode: the 2nd refused bar
+    ≥60 s after the first writes exactly one ``lot_position_unresolved``
+    flag."""
+    flags, now, attempt, _deployment_config = _targeted_unresolved_refusal_rig(
+        monkeypatch
+    )
+
     attempt()
     assert flags == []
 
@@ -1529,6 +1550,150 @@ def test_hedged_targeted_unresolved_flags_despite_per_bar_gap(
 
     assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
     assert len(_lot_position_unresolved_alerts(live_runner_logs)) == 2
+
+
+def test_hedged_targeted_unresolved_flags_across_a_weekly_bar_gap(
+    monkeypatch, live_runner_logs
+):
+    """#551: the gap bound is cadence-aware - a ``1w`` deployment's refused
+    bars are ~7 days apart, far beyond any flat day-scale bound, and must
+    still count as one episode: the 2nd refused bar writes the flag."""
+    flags, now, attempt, _deployment_config = _targeted_unresolved_refusal_rig(
+        monkeypatch, timeframe="1w"
+    )
+
+    attempt()
+    assert flags == []
+
+    # One weekly bar plus slack: inside the deployment's own bound, so the
+    # episode continues and the flag lands.
+    now[0] += 8 * 24 * 60 * 60
+    attempt()
+
+    assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
+
+
+def test_hedged_targeted_unresolved_stale_refusal_restarts_the_grace(
+    monkeypatch, live_runner_logs
+):
+    """#551: the daemon's grace bounds the gap between observations by the
+    deployment's own cadence. A refusal stale by more than that - e.g. the
+    lot unresolved, then dark across a long broker read outage, then
+    unresolved again - is a new episode, not a continuation: the next
+    refusal blocks and alerts but writes no flag until the condition
+    persists for another full window."""
+    import live_runner.daemon as daemon_mod
+
+    flags, now, attempt, deployment = _targeted_unresolved_refusal_rig(
+        monkeypatch
+    )
+    gap_bound = daemon_mod._lot_unresolved_gap_bound_seconds(deployment)
+
+    attempt()
+    assert flags == []
+
+    # A refusal beyond the deployment's gap bound is a new episode:
+    # blocked and alerted, but no durable flag on this observation.
+    now[0] += gap_bound + 1.0
+    attempt()
+    assert flags == []
+
+    # The restarted episode earns the flag after 60 s of consecutive
+    # refused bars.
+    now[0] += 60.0
+    attempt()
+    assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
+
+
+def test_hedged_targeted_unresolved_flags_across_a_market_closure_gap(
+    monkeypatch, live_runner_logs
+):
+    """#551: the market-closure margin must actually cover a weekend - on a
+    1h deployment refused bars ~3 days apart (Friday to Monday) still
+    count as one episode, so the flag lands on the Monday refusal."""
+    flags, now, attempt, _deployment_config = _targeted_unresolved_refusal_rig(
+        monkeypatch
+    )
+
+    attempt()
+    assert flags == []
+
+    now[0] += 3 * 24 * 60 * 60
+    attempt()
+
+    assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
+
+
+def test_daemon_unresolved_grace_fallback_restarts_a_stale_gap():
+    """#551: the runtime grace's instance bound - the market-closure margin
+    - is the fallback for any ``observe`` call that omits the
+    per-observation override. A gap beyond it restarts the episode even
+    with no override passed, so a stale first observation cannot pair
+    with a fresh one."""
+    from live_runner.runtime import (
+        LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS,
+        current_runtime,
+    )
+
+    grace = current_runtime().unresolved_flag_grace
+    now = _unresolved_grace_clock()
+    key = ("acct", "EURUSD", "dep", "sig")
+
+    assert grace.observe(key) is False
+
+    now[0] += LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS + 1.0
+    # Beyond the fallback this observation is a first pass again, not a
+    # flag-eligible continuation.
+    assert grace.observe(key) is False
+
+    now[0] += 60.0
+    assert grace.observe(key) is True
+
+
+def test_lot_unresolved_gap_bound_is_finite_for_every_execution_timeframe():
+    """#551: the daemon's per-observation gap bound must never collapse to
+    the instance fallback for a recognised execution timeframe - every
+    label in ``VALID_TIMEFRAMES`` yields a finite bound - while a
+    store-only label like ``mn1`` (unknown cadence) disables the reset
+    entirely."""
+    import math
+
+    from live_runner.daemon import _lot_unresolved_gap_bound_seconds
+    from live_runner.runtime import LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS
+    from shared.models import VALID_TIMEFRAMES
+
+    deployment = _deployment()
+    for timeframe in VALID_TIMEFRAMES:
+        bound = _lot_unresolved_gap_bound_seconds(
+            deployment.model_copy(update={"timeframe": timeframe})
+        )
+        assert math.isfinite(bound), timeframe
+        assert bound >= LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS, timeframe
+
+    assert _lot_unresolved_gap_bound_seconds(
+        deployment.model_copy(update={"timeframe": "mn1"})
+    ) == float("inf")
+
+
+def test_hedged_targeted_unresolved_unknown_cadence_never_resets(
+    monkeypatch, live_runner_logs
+):
+    """#551: a deployment whose signal timeframe has no fixed bar length
+    (``mn1`` is a store timeframe but not an execution one) has an unknown
+    observation cadence that could exceed any flat bound, so the gap check
+    is disabled for it rather than narrowed below its spacing: refused
+    bars weeks apart still count as one episode and the flag lands."""
+    flags, now, attempt, _deployment_config = _targeted_unresolved_refusal_rig(
+        monkeypatch, signal_config={"timeframe": "mn1"}
+    )
+
+    attempt()
+    assert flags == []
+
+    now[0] += 20 * 24 * 60 * 60
+    attempt()
+
+    assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
 
 
 def test_hedged_untargeted_exit_never_falls_back_to_the_single_symbol_row(
@@ -2253,7 +2418,7 @@ def test_ctrader_direct_persistence_strips_raw_broker_volume_keys(monkeypatch):
     monkeypatch.setattr(
         adapter,
         "_build_new_order_request",
-        lambda _signal, *, symbol_id, volume: object(),
+        lambda _signal, *, symbol_id, volume, label=None: object(),
     )
 
     with pytest.raises(_PersistenceCaptured):
@@ -2285,6 +2450,13 @@ def test_ctrader_fill_quantities_are_persisted_in_qty_units(monkeypatch):
         module,
         "find_live_signal_id_by_broker_order_id",
         lambda account_id, order_id: str(uuid4()),
+    )
+    # The pipeline is under test, not attribution: the resolved signal id
+    # names no persisted row, so #429's account guard would flag it foreign.
+    monkeypatch.setattr(
+        module,
+        "get_live_signal_account_id",
+        lambda _sid: adapter.account_config_id,
     )
     saved: list[LiveExecution] = []
     monkeypatch.setattr(module, "save_live_execution", lambda e: saved.append(e) or True)
@@ -2327,6 +2499,13 @@ def test_ctrader_sparse_deal_uses_order_executed_volume(monkeypatch):
         return execution.filled_qty
 
     monkeypatch.setattr(module, "save_live_execution_up_to_cumulative", _capture)
+    # The fill pipeline is under test, not attribution: this UUID names no
+    # persisted signal, so #429's account guard would flag it foreign.
+    monkeypatch.setattr(
+        module,
+        "get_live_signal_account_id",
+        lambda _sid: adapter.account_config_id,
+    )
 
     event = SimpleNamespace(
         executionType=1,
@@ -3429,6 +3608,9 @@ def test_alpaca_partial_fill_persists_event_qty_not_cumulative(monkeypatch):
     # The fill pipeline is under test, not attribution: this UUID names no
     # persisted signal, so the stream's unknown-signal guard would flag it.
     monkeypatch.setattr(module, "get_live_signal_metadata", lambda _sid: {})
+    monkeypatch.setattr(
+        module, "get_live_signal_account_id", lambda _sid: adapter.account_id
+    )
 
     signal_id = str(uuid4())
     update = SimpleNamespace(
@@ -3510,6 +3692,9 @@ def test_alpaca_delayed_stream_fill_is_reported_as_duplicate(monkeypatch):
     # The fill pipeline is under test, not attribution: this UUID names no
     # persisted signal, so the stream's unknown-signal guard would flag it.
     monkeypatch.setattr(module, "get_live_signal_metadata", lambda _sid: {})
+    monkeypatch.setattr(
+        module, "get_live_signal_account_id", lambda _sid: adapter.account_id
+    )
     update = SimpleNamespace(
         event="fill",
         qty="1",
@@ -4031,7 +4216,7 @@ def test_ctrader_discord_redelivery_uses_canonical_signal_without_resubmitting(m
     monkeypatch.setattr(
         adapter,
         "_build_new_order_request",
-        lambda _signal, *, symbol_id, volume: object(),
+        lambda _signal, *, symbol_id, volume, label=None: object(),
     )
 
     async def _unexpected_send(*_args, **_kwargs):
@@ -4992,6 +5177,40 @@ def test_ctrader_new_order_request_fails_closed_on_an_unusable_volume(volume) ->
 
     with pytest.raises(ValueError, match="volume"):
         adapter._build_new_order_request(signal, symbol_id=7, volume=volume)
+
+
+def test_ctrader_new_order_request_carries_the_deployment_label() -> None:
+    """#422: the wire request carries ``label`` - the deployment tag - and a
+    label longer than the broker's 100-char limit is truncated, never sent
+    oversized."""
+    _module, adapter = _make_ctrader_request_builder_adapter()
+    signal = LiveSignal(
+        deployment_id="dep-1",
+        symbol="EURUSD",
+        action="buy",
+        theoretical_price=1.1,
+        timestamp=datetime.now(timezone.utc),
+        metadata={"qty": 1.0, "stop_loss": 1.05, "take_profit": 1.2},
+    )
+    volume = _submit_resolved_volume(adapter, signal)
+
+    request = adapter._build_new_order_request(
+        signal, symbol_id=7, volume=volume, label="dep12345-grid-scalper"
+    )
+    assert request.label == "dep12345-grid-scalper"
+
+    oversized = adapter._build_new_order_request(
+        signal, symbol_id=7, volume=volume, label="x" * 150
+    )
+    assert oversized.label == "x" * 100
+
+    unsafe = adapter._build_new_order_request(
+        signal, symbol_id=7, volume=volume, label="bad label!"
+    )
+    assert unsafe.label == "bad_label_"
+
+    unlabeled = adapter._build_new_order_request(signal, symbol_id=7, volume=volume)
+    assert getattr(unlabeled, "label", "") in ("", None)
 
 
 @pytest.mark.parametrize(
@@ -7008,7 +7227,9 @@ def test_ctrader_broker_write_failure_is_not_marked_as_not_submitted(
     monkeypatch.setattr(adapter, "_validate_pre_persistence", lambda _signal: None)
     monkeypatch.setattr(adapter, "_resolve_order_volume", lambda _signal: 1.0)
     monkeypatch.setattr(
-        adapter, "_build_new_order_request", lambda signal, *, symbol_id, volume: object()
+        adapter,
+        "_build_new_order_request",
+        lambda signal, *, symbol_id, volume, label=None: object(),
     )
 
     async def _resolve_symbol_id(_symbol: str) -> int:

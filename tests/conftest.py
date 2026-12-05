@@ -4,6 +4,7 @@ import atexit
 import contextlib
 import importlib
 import ipaddress
+import json
 import logging
 import os
 import secrets
@@ -348,8 +349,42 @@ else:
 if _child_markers_are_genuine(os.environ):
     _handed_data_dirs = os.environ.get(REAL_DATA_DIRS_ENV_VAR)
     if _handed_data_dirs:
-        _REAL_DATA_DIRS = frozenset(
-            Path(entry) for entry in _handed_data_dirs.split(os.pathsep) if entry
+        # Union, not replace: the variable is environment a test can edit after
+        # sandboxed_env() returned, so a narrowed handoff must not be able to
+        # drop roots this process resolved for itself (#563). The encoding is
+        # JSON, not os.pathsep: a root may itself contain the separator.
+        # The value must decode to a non-empty list of path strings:
+        # json.loads also accepts a bare string or an object, and iterating
+        # one would turn the real roots into garbage and leave the real store
+        # unguarded silently; an empty list claims the parent resolved no
+        # roots at all, which sandboxed_env() can never write.
+        # This runs inside the child's sitecustomize, where Python's site module
+        # only prints an exception and starts the child anyway - unguarded. So a
+        # malformed handoff exits the child outright instead of raising - and
+        # the report is best-effort, because a closed stderr must not be the
+        # thing that re-opens the guard.
+        try:
+            _handed_roots = json.loads(_handed_data_dirs)
+        except Exception as _exc:
+            _handed_roots = _exc
+        if (
+            not isinstance(_handed_roots, list)
+            or not _handed_roots
+            or not all(isinstance(entry, str) and entry for entry in _handed_roots)
+        ):
+            try:
+                sys.stderr.write(
+                    f"{REAL_DATA_DIRS_ENV_VAR} must be the JSON list of path "
+                    f"strings sandboxed_env() writes, got "
+                    f"{type(_handed_roots).__name__}; refusing to run this "
+                    "child with its data-dir guard unknown\n"
+                )
+                sys.stderr.flush()
+            except Exception:
+                pass
+            os._exit(70)
+        _REAL_DATA_DIRS = _REAL_DATA_DIRS | frozenset(
+            Path(entry) for entry in _handed_roots
         )
 TEST_DATA_DIR = _SESSION_ROOT / "data"
 TEST_LOG_DIR = _SESSION_ROOT / "logs"
@@ -731,7 +766,9 @@ def sandboxed_env(
     env[CHILD_NONCE_ENV_VAR] = _CHILD_NONCE
     # The real DATA_DIRs as *this* process resolved them - in a child, the set it
     # adopted from its own parent, so the roots propagate unchanged down the tree.
-    env[REAL_DATA_DIRS_ENV_VAR] = os.pathsep.join(str(root) for root in _REAL_DATA_DIRS)
+    # JSON, not os.pathsep: a root path may itself contain the separator (#563).
+    # Sorted, so the encoding is deterministic; consumers still treat it as a set.
+    env[REAL_DATA_DIRS_ENV_VAR] = json.dumps(sorted(str(root) for root in _REAL_DATA_DIRS))
     if shares_sandbox:
         # The sharing flag is what makes the child inherit this session's directories instead
         # of building its own. The xdist identity belongs to the worker xdist started, never
@@ -1117,7 +1154,6 @@ dotenv.load_dotenv = _redirected_load_dotenv
 # before collection: patching one module's attribute leaves the others reading the real file.
 _ACCOUNTS_ENV_DEFINERS: tuple[tuple[str, str], ...] = (
     ("live_runner.accounts_env", "DEFAULT_ACCOUNTS_ENV"),
-    ("live_runner.credential_env", "DEFAULT_ACCOUNTS_ENV"),
     ("live_runner.account_discovery", "DEFAULT_ACCOUNTS_ENV"),
     ("live_runner.ctrader_adapter", "DEFAULT_ACCOUNTS_ENV"),
     ("live_runner.daemon", "DEFAULT_ACCOUNTS_ENV"),
