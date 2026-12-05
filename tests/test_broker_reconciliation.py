@@ -3001,6 +3001,68 @@ def test_unreadable_position_rows_are_reported(isolated_db, tmp_path) -> None:
     assert "1 broker position row(s) could not be read" in unreadable[0].detail["error"]
 
 
+def test_an_unparseable_attribution_row_bounds_the_damage(
+    isolated_db, tmp_path, monkeypatch
+) -> None:
+    """The ledger read is a contract seam: the pass parses what the DB helper
+    hands it instead of assuming its ``broker_position_id`` is always an int.
+    A helper that ever returns a row this loop cannot parse is a ledger
+    disagreeing with itself, and the guard trades that for a counted skip -
+    which keeps every other lot verified. Letting the parse raise instead
+    would fail the account's whole per-position phase (its outer handler
+    reports one unreadable finding and verifies nothing), so the counted skip
+    is the smaller failure. The shape line carries the count."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    signal_id = _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+        position_targets={signal_id: 101},
+    )
+    manager = _manager(tmp_path, [])
+
+    from live_runner import broker_reconciliation as broker_reconciliation_module
+
+    def seam_drift(account_id: str):
+        return [
+            {
+                "signal_id": signal_id,
+                "deployment_id": DEPLOYMENT_ID,
+                # A row the current helper contract cannot produce: what
+                # reaches the loop if that contract is ever relaxed.
+                "broker_position_id": "not-a-position-id",
+            }
+        ]
+
+    monkeypatch.setattr(
+        broker_reconciliation_module,
+        "list_live_broker_position_attributions",
+        seam_drift,
+    )
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    dropped = [
+        f
+        for f in report.position_findings
+        if "attribution" in f.detail.get("error", "")
+    ]
+    assert len(dropped) == 1
+    assert "could not be parsed and were dropped" in dropped[0].detail["error"]
+    # The lot lost no verification: with no usable persisted answer it took the
+    # resolver, which answered, so it is not reported as drift.
+    assert adapter.resolve_calls == [("AAPL", signal_id)]
+    assert report.position_check_verified is True
+    assert [f.kind for f in report.position_findings] == [
+        "position_attribution_unreadable"
+    ]
+
+
 def test_a_hung_account_type_read_cannot_stall_the_loop(
     isolated_db, tmp_path, caplog, monkeypatch
 ) -> None:
@@ -3314,6 +3376,71 @@ def test_finding_signature_is_stable_across_identical_findings() -> None:
     # The drifted values are still IN the finding detail (the report carries
     # them); only the signature ignores them.
     assert drifted.detail["broker_qty"] == 9.9999
+
+
+def test_budget_cause_does_not_move_the_finding_signature() -> None:
+    """``budget_cause`` names WHICH resolver bound tripped, and which one trips
+    first is a per-pass accident: with the same lots unresolved, one pass runs
+    out of lookups, the next hits the phase deadline, and a third waits on a read
+    that has not landed. Hashing that diagnostic would flip "changed" for an
+    unchanged set - an immediate re-page every pass (rate-limited to the page
+    window) plus a fresh digest that bypasses the sink's dedup - which is the
+    bounded-cadence fatigue the signature exists to avoid. The operator still
+    sees the cause in the finding detail; only the identity ignores it."""
+    from live_runner.broker_reconciliation import _finding_signature
+
+    capped = _finding(
+        "position_attribution_unreadable",
+        account_id="acct-1",
+        deployment_id="dep-1",
+        symbol="AAPL",
+        signal_id="sig-1",
+        lot_qty=10.0,
+        error=(
+            "resolver budget exhausted for AAPL lot sig-1: at most 10 opener "
+            "resolver lookups or 60s per pass; this lot stays unverified"
+        ),
+        reason="resolver_budget_exhausted",
+        budget_cause="lookup_cap",
+    )
+    deadlined = _finding(
+        "position_attribution_unreadable",
+        account_id="acct-1",
+        deployment_id="dep-1",
+        symbol="AAPL",
+        signal_id="sig-1",
+        lot_qty=10.0,
+        error=(
+            "resolver budget exhausted for AAPL lot sig-1: at most 10 opener "
+            "resolver lookups or 60s per pass; this lot stays unverified"
+        ),
+        reason="resolver_budget_exhausted",
+        budget_cause="phase_deadline",
+    )
+    waiting = _finding(
+        "position_attribution_unreadable",
+        account_id="acct-1",
+        deployment_id="dep-1",
+        symbol="AAPL",
+        signal_id="sig-1",
+        lot_qty=10.0,
+        error=(
+            "resolver budget exhausted for AAPL lot sig-1: at most 10 opener "
+            "resolver lookups or 60s per pass; this lot stays unverified"
+        ),
+        reason="resolver_budget_exhausted",
+        budget_cause="read_in_flight",
+    )
+
+    assert _finding_signature([capped]) == _finding_signature([deadlined])
+    assert _finding_signature([capped]) == _finding_signature([waiting])
+    # Every cause is still in the detail the report serves, so an operator can
+    # tell a lookup cap from a wedged read from the served finding set.
+    assert {f.detail["budget_cause"] for f in (capped, deadlined, waiting)} == {
+        "lookup_cap",
+        "phase_deadline",
+        "read_in_flight",
+    }
 
 
 @pytest.mark.parametrize(
