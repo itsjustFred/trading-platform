@@ -124,6 +124,13 @@ def _parse_time_to_ts(time_str: str | int) -> float:
     return 0.0
 
 
+def _point_time_iso(timestamp: Any) -> str:
+    """ISO-8601 UTC rendering of an equity-point timestamp (epoch or ISO)."""
+    return datetime.fromtimestamp(
+        _parse_time_to_ts(timestamp), tz=timezone.utc
+    ).isoformat()
+
+
 def _split_equity_curves_by_time(
     curves: list[list[StrategyEquityPoint]],
     train_months: int | None,
@@ -201,6 +208,8 @@ def _equity_points_from_result(
     start_ts = _parse_time_to_ts(start_date) if start_date else None
     end_ts = _parse_time_to_ts(end_date) if end_date else None
     if end_ts is not None and "T" not in str(end_date) and ":" not in str(end_date):
+        # A date-only end_date is inclusive: nudge to end-of-day minus 1µs
+        # so timestamps on that day pass the <= check.
         end_ts += 86_400.0 - 1e-6
     for point in result.equity_curve:
         time_ts = _parse_time_to_ts(point.time)
@@ -607,6 +616,7 @@ def _build_optimization_result(
     test_end: str | None = None,
     oos_daily_observations: int = 0,
     min_oos_daily_observations: int = MIN_OOS_DAILY_OBSERVATIONS,
+    equity_window: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Build the persisted result and its output path."""
     now = datetime.now(timezone.utc)
@@ -640,6 +650,8 @@ def _build_optimization_result(
         "target_met": bool(sharpe >= target_sharpe),
         "target_shortfall": max(0.0, float(target_sharpe) - float(sharpe)),
     }
+    if equity_window:
+        result["equity_window"] = equity_window
 
     oos_sharpe, oos_max_drawdown = oos_metrics
     # #87: oos_status is always persisted — missing OOS must be
@@ -768,8 +780,6 @@ def _optimize_portfolio_curves(
     progress_callback: Callable[[float, str], None] | None,
     train_months: int | None,
     test_months: int | None,
-    start_date: str | None,
-    end_date: str | None,
     train_start: str | None,
     train_end: str | None,
     test_start: str | None,
@@ -816,10 +826,8 @@ def _optimize_portfolio_curves(
     # Overlap alignment validation: warn if insufficient common timestamps
     n_points = equity_matrix.shape[0]
     n_strategies = equity_matrix.shape[1]
-    _record_portfolio_timestamps(
-        curves_to_optimize,
-        _common_timestamps(curves_to_optimize, require_overlap=True),
-    )
+    fit_timestamps = _common_timestamps(curves_to_optimize, require_overlap=True)
+    _record_portfolio_timestamps(curves_to_optimize, fit_timestamps)
     if n_points < 10:
         return {
             "status": "error",
@@ -867,6 +875,15 @@ def _optimize_portfolio_curves(
         min_daily_observations=min_oos_daily_observations,
     )
     oos_equity_curve = _build_oos_equity_curve(test_curves, best_weights)
+    # The months arguments are relative to each curve's own span, so the
+    # persisted artifact records the window the search actually used.
+    equity_window: dict[str, str] = {}
+    if fit_timestamps:
+        equity_window["fit_first"] = _point_time_iso(min(fit_timestamps))
+        equity_window["fit_last"] = _point_time_iso(max(fit_timestamps))
+    if oos_timestamps:
+        equity_window["oos_first"] = _point_time_iso(min(oos_timestamps))
+        equity_window["oos_last"] = _point_time_iso(max(oos_timestamps))
     result, output_path = _build_optimization_result(
         component_ids,
         best_weights,
@@ -885,6 +902,7 @@ def _optimize_portfolio_curves(
         test_end=test_end,
         oos_daily_observations=oos_daily_observations,
         min_oos_daily_observations=min_oos_daily_observations,
+        equity_window=equity_window,
     )
     if result_extra:
         result.update(result_extra)
@@ -927,8 +945,10 @@ def optimize_portfolio_allocation(
     """
     if start_date or end_date:
         curve_loaders = [
-            lambda backtest_id=backtest_id: _load_strategy_equity(
-                backtest_id, start_date=start_date, end_date=end_date
+            lambda backtest_id=backtest_id, sd=start_date, ed=end_date: (
+                _load_strategy_equity(
+                    backtest_id, start_date=sd, end_date=ed
+                )
             )
             for backtest_id in backtest_ids
         ]
@@ -945,8 +965,6 @@ def optimize_portfolio_allocation(
         progress_callback=progress_callback,
         train_months=train_months,
         test_months=test_months,
-        start_date=start_date,
-        end_date=end_date,
         train_start=train_start,
         train_end=train_end,
         test_start=test_start,
@@ -999,8 +1017,8 @@ def optimize_portfolio_job_specs(
     )
     component_ids = [job.directory.name for job in job_results]
     curve_loaders = [
-        lambda job=job: _load_job_result_equity(
-            job, start_date=start_date, end_date=end_date
+        lambda job=job, sd=start_date, ed=end_date: _load_job_result_equity(
+            job, start_date=sd, end_date=ed
         )
         for job in job_results
     ]
@@ -1012,8 +1030,6 @@ def optimize_portfolio_job_specs(
         progress_callback=progress_callback,
         train_months=train_months,
         test_months=test_months,
-        start_date=start_date,
-        end_date=end_date,
         train_start=train_start,
         train_end=train_end,
         test_start=test_start,

@@ -831,6 +831,47 @@ class TestIssue87Guards:
         assert "oos_sharpe" not in result
 
 
+def test_optimization_result_records_actual_equity_window(monkeypatch, tmp_path) -> None:
+    """The persisted result records the equity window the weight search
+    actually used: ``train_months``/``test_months`` are relative to the
+    curve's own span, so the artifact carries the measured first/last
+    timestamps instead of only the requested months."""
+    from datetime import datetime, timezone
+
+    import runner.portfolio_optimizer as po_module
+
+    seconds_per_day = 86_400
+    base_ts = 1_700_000_000
+
+    def _curve(slope: float) -> list[StrategyEquityPoint]:
+        return [
+            StrategyEquityPoint(
+                time=base_ts + i * seconds_per_day,
+                equity=100_000.0 + i * slope,
+            )
+            for i in range(400)
+        ]
+
+    curves = {"a": _curve(10.0), "b": _curve(5.0)}
+    monkeypatch.setattr(
+        po_module, "_load_strategy_equity", lambda bt_id: curves[bt_id]
+    )
+    monkeypatch.setattr(po_module, "OPTIMIZATIONS_DIR", tmp_path / "optimizations")
+
+    result = optimize_portfolio_allocation(["a", "b"], n_trials=2, test_months=3)
+
+    def _iso(ts: int) -> str:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+    window = result["equity_window"]
+    # 400 daily points; test_months=3 claims the last ~90 days, so the fit
+    # window ends where the OOS window begins.
+    assert window["fit_first"] == _iso(base_ts)
+    assert window["fit_last"] == _iso(base_ts + 308 * seconds_per_day)
+    assert window["oos_first"] == _iso(base_ts + 309 * seconds_per_day)
+    assert window["oos_last"] == _iso(base_ts + 399 * seconds_per_day)
+
+
 def test_load_strategy_equity_surfaces_load_errors(monkeypatch) -> None:
     """C3: load errors surface with the id instead of decaying to []."""
     import runner.portfolio_optimizer as po_module

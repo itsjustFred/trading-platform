@@ -190,6 +190,68 @@ def test_symbols_mode_expands_by_default(store):
     assert [job.symbols for job in expand_jobs(spec)] == [["PARITY"], ["PARITY2"]]
 
 
+def test_symbols_mode_together_normalizes_symbol_order(store):
+    """``together`` sorts the basket: [B, A] and [A, B] are the same job —
+    the dedupe marker and output digest must not fork on list order (#556)."""
+    _data_root, sha = store
+    spec_ba = _spec(sha, symbols=["PARITY2", "PARITY"], symbols_mode="together")
+    spec_ab = _spec(sha, symbols=["PARITY", "PARITY2"], symbols_mode="together")
+
+    assert spec_ba.symbols == ["PARITY", "PARITY2"]
+    assert spec_ab.symbols == ["PARITY", "PARITY2"]
+    assert rjob._canonical_job_payload(expand_jobs(spec_ba)[0]) == (
+        rjob._canonical_job_payload(expand_jobs(spec_ab)[0])
+    )
+
+
+@pytest.mark.parametrize(
+    "cap",
+    [
+        {"fixed_risk_max_total_exposure": 0.5},
+        {"fixed_risk_max_positions": 2},
+    ],
+)
+def test_symbols_mode_together_multi_symbol_refuses_fixed_risk_caps(store, cap):
+    """Each basket member gets its own engine and RiskEngine; the
+    shared-equity replay re-scales quantities but never re-imposes an
+    aggregate ceiling, so a multi-symbol ``together`` job would silently
+    exceed the declared cap. Refuse until an account-level cap exists."""
+    _data_root, sha = store
+    with pytest.raises(ValidationError, match="fixed_risk"):
+        _spec(
+            sha,
+            symbols=["PARITY", "PARITY2"],
+            symbols_mode="together",
+            **cap,
+        )
+
+
+def test_symbols_mode_together_single_symbol_allows_fixed_risk_caps(store):
+    """One symbol means one engine: the cap is exact, not per-symbol."""
+    _data_root, sha = store
+    spec = _spec(
+        sha,
+        symbols=["PARITY"],
+        symbols_mode="together",
+        fixed_risk_max_total_exposure=0.5,
+        fixed_risk_max_positions=2,
+    )
+    assert spec.fixed_risk_max_total_exposure == 0.5
+    assert spec.fixed_risk_max_positions == 2
+
+
+def test_expand_mode_multi_symbol_allows_fixed_risk_caps(store):
+    """Expand mode runs one single-symbol job per spec job — the cap applies
+    to the only engine in each job, so the combination stays legal."""
+    _data_root, sha = store
+    spec = _spec(
+        sha,
+        symbols=["PARITY", "PARITY2"],
+        fixed_risk_max_positions=2,
+    )
+    assert len(expand_jobs(spec)) == 2
+
+
 @pytest.mark.parametrize(
     "overrides",
     [

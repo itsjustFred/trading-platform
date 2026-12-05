@@ -27,7 +27,10 @@ strategy: intraday_volatility_breakout   # registered strategy only (see below)
 engine: platform                          # platform | mt5
 params: {lookback: 20}                    # mapping, or a LIST of mappings
 symbols: [EURUSD, XAUUSD]
-symbols_mode: expand                        # expand (default) | together
+# omit symbols_mode or set "expand" → matrix default (one job per symbol);
+# "together" → all symbols inside ONE job (portfolio strategies, #556).
+# "expand" normalizes to None and stays out of the canonical payload, so
+# existing job digests remain stable.
 timeframes: [M15, H1]                     # platform, alias or file-token spellings
 range: {from: 2022-01-01, to: 2025-12-31} # inclusive dates, from <= to
 data: {source: dukascopy, manifest_sha: <64-hex sha256>}
@@ -47,8 +50,8 @@ Optional execution fields (all default to the `runner.cli run` defaults):
 | `allow_fallback_stop` | risk-engine guard passthrough (`true` default when unset) |
 | `reject_missing_stop` | risk-engine guard passthrough (`false` default when unset) |
 | `require_explicit_column_roles` | column-role guard passthrough (`false` default when unset) |
-| `fixed_risk_max_total_exposure` | aggregate open-risk ceiling for fixed-risk sizing (fraction of equity) |
-| `fixed_risk_max_positions` | max concurrent positions for fixed-risk sizing |
+| `fixed_risk_max_total_exposure` | open-risk ceiling for fixed-risk sizing (fraction of equity); refused with `symbols_mode: together` + multiple symbols |
+| `fixed_risk_max_positions` | max concurrent positions for fixed-risk sizing; same `together` refusal |
 | `fees` | `"zero"` or `{rate, flat_per_trade}` — the #84 mandatory cost declaration |
 | `slippage`, `slippage_bps`, `slippage_default_bps` | the #130 fill-price model params |
 | `rules` | optional rule-set section — see "Rule sets" below (#431) |
@@ -72,6 +75,15 @@ Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
 - `symbols`/`timeframes` are non-empty lists; entries are normalized
   (symbols uppercased, timeframes resolved to the execution vocabulary —
   `M15`→`15m`, `H1`→`1h`; store-only `mn1` is refused) and deduplicated.
+  With `symbols_mode: together` the basket is additionally **sorted**, so
+  `[B, A]` and `[A, B]` are the same job (same dedupe key and output
+  digest).
+- `symbols_mode: together` with **more than one symbol refuses**
+  `fixed_risk_max_total_exposure`/`fixed_risk_max_positions`: each symbol
+  runs its own engine and `RiskEngine`, and the shared-equity replay
+  re-scales quantities without re-imposing an aggregate cap, so the
+  declared ceiling would apply per symbol rather than to the basket. Use
+  expand mode or drop the caps until an account-level cap exists (#556).
 - `strategy` must resolve to a **registered strategy under `strategies/`**:
   a registry slug/alias or the `strategies/<slug>/<slug>.py` folder
   convention. Arbitrary `.py` paths are refused — spec content must never

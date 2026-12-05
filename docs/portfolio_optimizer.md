@@ -37,7 +37,10 @@ Engine-Lauf handeln (z. B. Risk-Parity), setzt der Spec
 `symbols_mode: together` — siehe `docs/backtest_job_spec.md`. Die
 Gewichtung wird nach dem Job-Verzeichnisnamen
 (`<strategy>__<SYMBOLS>__<TF>__<digest>`) gekennzeichnet; `job_out_dir`
-und `job_directories` landen im Result-JSON.
+und `job_directories` landen im Result-JSON. Das Result-JSON trägt außerdem
+`equity_window` mit den tatsächlich verwendeten `fit_*`/`oos_*`
+Zeitstempeln — `train_months`/`test_months` sind relativ zur Curve-Spanne,
+nicht absolute Datenfenster.
 
 ## Datenquellen
 
