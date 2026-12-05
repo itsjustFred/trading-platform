@@ -46,7 +46,7 @@ from shared.constants import DATA_DIR
 from shared.database import save_result_to_sqlite
 from shared.logging import get_logger
 from shared.models import BacktestResult, StrategyType
-from shared.paths import safe_join
+from shared.paths import PathContainmentError, safe_join
 from shared.strategy_registry import (
     DEFAULT_STRATEGIES_DIR,
     detect_strategy_type,
@@ -292,6 +292,18 @@ def run_spec_backtest(
             "viewer job dispatch requires a spec that expands to exactly "
             f"one job; this spec expands to {len(expand_jobs(spec))}"
         )
+    out_dir = Path(backtests_dir) if backtests_dir else BACKTESTS_DIR
+    # S8707: --backtests-dir is CLI-influenced; confine the artifact
+    # directory to the data root this run reads so a crafted value cannot
+    # make the child mkdir/write outside the store it was pointed at.
+    data_root = Path(data_dir) if str(data_dir or "").strip() else DATA_DIR
+    try:
+        out_dir = safe_join(
+            data_root, out_dir.expanduser().resolve(), allow_absolute=True
+        )
+    except PathContainmentError as exc:
+        raise ValueError(f"backtests dir escapes data root: {out_dir}") from exc
+
     work_dir = Path(tempfile.mkdtemp(prefix="runner-job-viewer-"))
     progress = _progress_stdout_line if progress_stdout else None
     job_result = run_job(
@@ -306,7 +318,6 @@ def run_spec_backtest(
     # Same persisted-artifact rule as ``runner.cli cmd_run``: indicator
     # arrays never reach the viewer's trades.json.
     result.indicators = []
-    out_dir = Path(backtests_dir) if backtests_dir else BACKTESTS_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     safe_name = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in name) or "backtest"

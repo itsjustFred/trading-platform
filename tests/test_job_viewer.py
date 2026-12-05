@@ -538,6 +538,31 @@ def test_run_spec_backtest_rejects_multi_job_spec(store, tmp_path):
         )
 
 
+def test_run_spec_backtest_rejects_backtests_dir_outside_data_root(store, tmp_path):
+    """S8707: a crafted ``--backtests-dir`` cannot make the child mkdir/write
+    outside the data root the run reads."""
+    import runner.job_viewer as job_viewer
+    from runner.job_viewer import viewer_job_spec
+
+    data_root, _sha = store
+    spec = viewer_job_spec(
+        _request(parameters={**_VIEWER_PARAMS, "fee_rate": 0.001}),
+        data_dir=data_root,
+    )
+    assert spec is not None
+    spec_path = _write_spec_file(spec, tmp_path / "job.json")
+
+    with pytest.raises(ValueError, match="escapes data root"):
+        job_viewer.run_spec_backtest(
+            spec_path,
+            name="example_sma",
+            data_dir=data_root,
+            backtests_dir=tmp_path.parent / "outside_backtests",
+            strategies_dir=DEFAULT_STRATEGIES_DIR,
+            progress_stdout=False,
+        )
+
+
 def test_job_viewer_main_cli(store, tmp_path, monkeypatch, capsys):
     import runner.job_viewer as job_viewer
     from runner.job_viewer import viewer_job_spec
