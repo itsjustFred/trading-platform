@@ -13,6 +13,7 @@ import pytest
 from live_runner.base_adapter import BrokerOrderView, ProtectiveStop
 from live_runner.broker_reconciliation import (
     MAX_POSITION_RESOLVER_LOOKUPS,
+    POSITION_READ_IN_FLIGHT_MAX_PASSES,
     AccountReconciliationReport,
     BrokerReconciliationManager,
     _finding,
@@ -2576,6 +2577,10 @@ def test_unreadable_account_type_logs_and_keeps_the_per_symbol_check(
 
     assert report.position_findings == ()
     assert report.ok is True
+    # ... but NOT verified-clean: a skipped per-position check reads False so a
+    # broker outage cannot serve a green report, even while `ok` stays True by
+    # the documented report-only scope.
+    assert report.position_check_verified is False
     assert any(
         getattr(record, "data", {}).get("alert")
         == "broker_reconciliation_account_type_unreadable"
@@ -2723,6 +2728,55 @@ def test_a_hung_resolver_read_never_makes_the_net_pass_unreadable(
     assert report.position_findings[0].detail["reason"] == "read_in_flight"
 
 
+def test_a_stalled_read_does_not_brick_the_phase(
+    isolated_db, tmp_path
+) -> None:
+    """A read whose worker thread never returns skips the phase a bounded number
+    of passes, then the stale task set is dropped and the book is re-verified:
+    a permanently unverified account is a silent failure, not an acceptable
+    steady state."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    async def run_with_a_stalled_read():
+        still_running: set[asyncio.Task] = {
+            asyncio.ensure_future(asyncio.Event().wait())
+        }
+        manager._position_pending_reads[ACCOUNT_ID] = still_running
+        try:
+            return await manager.reconcile_once([deployment], {ACCOUNT_ID: adapter})
+        finally:
+            for task in still_running:
+                task.cancel()
+
+    for _ in range(POSITION_READ_IN_FLIGHT_MAX_PASSES):
+        skipped = asyncio.run(run_with_a_stalled_read())[ACCOUNT_ID]
+        assert [f.detail.get("reason") for f in skipped.position_findings] == [
+            "read_in_flight"
+        ]
+
+    # The bound is reached: the phase drops the dead read and runs again - the
+    # book is verified (and this lot legitimately has no position), no longer
+    # skipped for a read that will never return.
+    recovered = asyncio.run(run_with_a_stalled_read())[ACCOUNT_ID]
+    assert recovered.position_check_verified is True
+    assert "read_in_flight" not in {
+        f.detail.get("reason") for f in recovered.position_findings
+    }
+    assert recovered.position_findings
+
+
 def test_a_hung_account_type_read_cannot_stall_the_loop(
     isolated_db, tmp_path, caplog, monkeypatch
 ) -> None:
@@ -2762,6 +2816,10 @@ def test_a_hung_account_type_read_cannot_stall_the_loop(
     assert report.findings == ()
     assert report.position_findings == ()
     assert report.ok is True
+    # ... but NOT verified-clean: a skipped per-position check reads False so a
+    # broker outage cannot serve a green report, even while `ok` stays True by
+    # the documented report-only scope.
+    assert report.position_check_verified is False
     assert any(
         getattr(record, "data", {}).get("alert")
         == "broker_reconciliation_account_type_unreadable"

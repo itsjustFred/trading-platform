@@ -117,6 +117,12 @@ POSITION_FINDING_REPAGE_SECONDS = 3600.0
 #: reconciliation interval a genuinely new drift still pages within a minute.
 #: One page per hour while unchanged stays the cadence for a stable set.
 POSITION_MISMATCH_MIN_PAGE_SECONDS = 60.0
+#: Consecutive passes a per-position read may stay in flight before the stale
+#: task set is dropped and the book re-verified. A worker thread the timeout
+#: could not reclaim would otherwise brick the per-position check for that
+#: account permanently - a silent failure - so the phase forgets the dead read
+#: after this many skips and reads again.
+POSITION_READ_IN_FLIGHT_MAX_PASSES = 3
 #: Minimum gap between two per-pass marker pages for one account: the skipped-pass
 #: warnings (an unreadable account type, an adapter without the resolver) are
 #: bounded by the cTrader adapter's own 60 s negative cache, so one page per
@@ -1127,6 +1133,9 @@ class BrokerReconciliationManager:
         # warning on a per-pass schedule needs its own gate: one page per
         # window per account, or a per-pass marker is a flood.
         self._alert_paged_at: dict[str, float] = {}
+        # Consecutive passes this account's per-position phase was skipped for a
+        # read still in flight; see POSITION_READ_IN_FLIGHT_MAX_PASSES.
+        self._position_in_flight_passes: dict[str, int] = {}
         # Last monotonic instant each account's per-position mismatch page
         # went out, and whether the last pass verified that account at all
         # (a wedged read makes it unverified, which is a distinct operator
@@ -1340,28 +1349,50 @@ class BrokerReconciliationManager:
             # guard at the top one more read would be issued per pass, stacking
             # threads on the shared executor until the read's own internal
             # timeout lands and delaying every later account's net pass.
-            self._position_verified[account_id] = False
-            logger.info(
-                "Broker reconciliation per-position pass could not verify",
-                extra={
-                    "data": {
-                        "account_id": account_id,
-                        "verified": False,
-                        "reason": "read_in_flight",
-                    }
-                },
-            )
-            return [
-                _finding(
-                    "position_attribution_unreadable",
-                    account_id=account_id,
-                    error=(
-                        "a read of this account's per-position phase is still "
-                        "in flight; the check is unverified"
-                    ),
-                    reason="read_in_flight",
+            #
+            # A task whose thread never returns would brick the phase forever,
+            # so after POSITION_READ_IN_FLIGHT_MAX_PASSES consecutive skips the
+            # stale tasks are dropped and the book is re-verified from scratch:
+            # the reads are bounded, a permanently unverified account is a
+            # silent failure, and a dropped task cannot strand a NEW read.
+            in_flight = self._position_in_flight_passes.get(account_id, 0) + 1
+            self._position_in_flight_passes[account_id] = in_flight
+            if in_flight > POSITION_READ_IN_FLIGHT_MAX_PASSES:
+                pending.clear()
+                self._position_in_flight_passes.pop(account_id, None)
+                logger.info(
+                    "Broker reconciliation dropped a stalled per-position read",
+                    extra={
+                        "data": {
+                            "account_id": account_id,
+                            "in_flight_passes": in_flight,
+                        }
+                    },
                 )
-            ]
+            else:
+                self._position_verified[account_id] = False
+                logger.info(
+                    "Broker reconciliation per-position pass could not verify",
+                    extra={
+                        "data": {
+                            "account_id": account_id,
+                            "verified": False,
+                            "reason": "read_in_flight",
+                            "in_flight_passes": in_flight,
+                        }
+                    },
+                )
+                return [
+                    _finding(
+                        "position_attribution_unreadable",
+                        account_id=account_id,
+                        error=(
+                            "a read of this account's per-position phase is still "
+                            "in flight; the check is unverified"
+                        ),
+                        reason="read_in_flight",
+                    )
+                ]
         if not snapshot.readable:
             # The whole account is unreadable, so nothing was verified.
             self._position_verified[account_id] = False
@@ -1437,11 +1468,20 @@ class BrokerReconciliationManager:
                         }
                     },
                 )
-            else:
-                # netted, spread_betting and adapters that cannot report an
-                # account type at all have nothing to verify, so the flag reads
-                # as verified rather than inheriting the previous pass's value.
+            elif account_type is not None:
+                # netted / spread_betting: documented per-symbol-only scope, so
+                # there is nothing to verify and the flag reads as verified
+                # rather than inheriting the previous pass's value.
                 self._position_verified[account_id] = True
+            elif not adapter_implements(adapter, BaseLiveAdapter.account_type):
+                # Alpaca and every adapter without the concept of an account
+                # type cannot tell us it is hedging, so there is nothing to
+                # verify and the flag reads as verified.
+                self._position_verified[account_id] = True
+            # The remaining case - an adapter that CAN report the type and
+            # returned None - was handled above: the flag is already False and
+            # the warning already paged. Falling through here is exactly the
+            # overwrite that served a verified-clean report for a skipped pass.
             return []
         if not adapter_implements(
             adapter, BaseLiveAdapter.resolve_exit_position_target
@@ -1911,6 +1951,7 @@ class BrokerReconciliationManager:
             },
         )
         self._position_verified[account_id] = True
+        self._position_in_flight_passes.pop(account_id, None)
         return findings
 
     async def reconcile_account(
@@ -1994,8 +2035,13 @@ class BrokerReconciliationManager:
                         pending=position_pending,
                     )
                 except Exception as exc:  # except-kind: money-decision
-                    logger.warning(
-                        "Broker reconciliation per-position check failed",
+                    if self._page_due(
+                        "broker_reconciliation_position_check_failed",
+                        account_id,
+                        POSITION_SKIP_RELOG_SECONDS,
+                    ):
+                        logger.warning(
+                            "Broker reconciliation per-position check failed",
                         extra={
                             "data": {
                                 "alert": "broker_reconciliation_position_check_failed",
@@ -2012,6 +2058,11 @@ class BrokerReconciliationManager:
                         )
                     ]
 
+        # NOTE for the advertised policy change: it lands as
+        # ``_confirmed_position_drift(findings, position_findings)`` feeding
+        # the SAME ``net_drift`` value the streak, ``should_halt`` and the
+        # release all read - never an edit of one predicate only, or halt and
+        # release stop moving together.
         # ``net_drift`` is the ONE drift-derived value the whole halt state
         # machine reads: the streak counts it, ``should_halt`` carries the
         # term itself and the release is its negation. Per-position findings
@@ -2258,6 +2309,7 @@ class BrokerReconciliationManager:
             self._position_finding_repeats.pop(account_id, None)
             self._position_finding_unchanged_since.pop(account_id, None)
             self._position_mismatch_paged_at.pop(account_id, None)
+            self._position_in_flight_passes.pop(account_id, None)
             if streak == 0 and account_id in self._reports:
                 logger.info(
                     "Broker reconciliation recovered",
@@ -2318,6 +2370,7 @@ class BrokerReconciliationManager:
                     if not key.endswith(f"|{account_id}")
                 }
                 self._position_mismatch_paged_at.pop(account_id, None)
+                self._position_in_flight_passes.pop(account_id, None)
                 self._position_verified.pop(account_id, None)
                 for reads in (self._pending_reads, self._position_pending_reads):
                     if all(task.done() for task in reads.get(account_id, ())):
@@ -2367,6 +2420,7 @@ class BrokerReconciliationManager:
                 if not key.endswith(f"|{account_id}")
             }
             self._position_mismatch_paged_at.pop(account_id, None)
+            self._position_in_flight_passes.pop(account_id, None)
             self._position_verified.pop(account_id, None)
         self.write_report()
         return reports

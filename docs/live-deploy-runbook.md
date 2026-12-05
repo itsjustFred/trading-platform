@@ -852,7 +852,9 @@ type), `alert=broker_reconciliation_position_check_unsupported` (an adapter
 that cannot resolve exit position targets; only cTrader runs the pass today,
 and it implements the resolver) or
 `alert=broker_reconciliation_account_type_unknown` (a type this build does not
-know, with the observed value). Each marker is gated to one page per account
+know, with the observed value), or
+`alert=broker_reconciliation_position_check_failed` (the check itself raised).
+Each marker is gated to one page per account
 per `live_runner/broker_reconciliation.py::POSITION_SKIP_RELOG_SECONDS`, which
 matches the cTrader adapter's own 60 s negative cache for an unreadable read. The halt-bearing report fields stay
 `consecutive_mismatches` and `entries_halted_deployment_ids`; `mismatches:
