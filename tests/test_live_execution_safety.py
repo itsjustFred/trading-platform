@@ -2266,8 +2266,9 @@ def test_submit_order_with_risk_rejects_zero_size_when_budget_exhausted():
         ]
     )
 
+    submission = submit_order_with_risk(adapter, deployment, _live_signal(deployment))
     with pytest.raises(ValueError, match="zero-size"):
-        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+        asyncio.run(submission)
 
     assert adapter.submitted_signal is None
 
