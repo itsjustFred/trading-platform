@@ -2157,6 +2157,225 @@ def test_run_cell_job_forwards_data_root_to_run_job(monkeypatch):
     assert captured["strategies_dir"] == "/tmp/strat"
 
 
+# ─── run_job pin defenses (mutation survivors closed) ────────────────────────
+
+
+def test_run_cell_job_requires_an_explicit_data_root(monkeypatch):
+    """``data_root`` is a REQUIRED keyword, not a defaulted convenience:
+    a caller that pinned store A must name the root it runs. Omitting it
+    fails at the call (``TypeError``) or at the pin (``JobSpecError``) —
+    never a silent run against the default store, whose manifest the
+    spec's pin never proved."""
+    monkeypatch.setattr(job_grid, "run_job", lambda *a, **k: None)
+    spec = rjob.JobSpec.model_validate(
+        {
+            "version": 1,
+            "strategy": "demo",
+            "engine": "platform",
+            "params": {},
+            "symbols": ["AAPL"],
+            "timeframes": ["1d"],
+            "range": {"from": "2024-01-01", "to": "2024-01-05"},
+            "data": {"source": "yfinance", "manifest_sha": "0" * 64},
+            "fills": "bid_ask",
+        }
+    )
+    with pytest.raises((TypeError, rjob.JobSpecError)):
+        run_cell_job(spec)
+
+
+def test_run_job_fails_closed_on_store_fault_during_content_pin(
+    store, tmp_path, monkeypatch
+):
+    """A store fault while fingerprinting the dataset files fails the run
+    (``JobSpecError``) — silently skipping the fingerprint would disable
+    the post-run drift re-verify, which is how a faulty store publishes
+    results the content pin never proved."""
+    data_root, _sha = store
+    spec = cell_job_spec(**_cell_kwargs(data_root))
+    assert spec is not None
+    real_find = ohlcv_store.find_dataset
+    calls = 0
+
+    def _fault_after_base(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise OSError("store fault mid-fingerprint")
+        return real_find(*args, **kwargs)
+
+    monkeypatch.setattr(rjob.ohlcv_store, "find_dataset", _fault_after_base)
+    with pytest.raises(rjob.JobSpecError, match="cannot resolve OHLCV dataset"):
+        rjob.run_job(spec, tmp_path / "out", data_dir=data_root)
+
+
+def test_run_job_refuses_intrabar_frame_under_a_foreign_source(tmp_path):
+    """The content pin covers the intrabar frame too: when the intrabar
+    dataset resolves (unfiltered, as the engine will read it) to a source
+    other than the pinned one, the engine may load files the pin never
+    fingerprinted — refuse (``ManifestMismatchError``) instead of leaving
+    that frame unverified."""
+    ohlcv_store.write_frame(
+        tmp_path, "testsrc", "PARITY", "1h", _two_sided_frame(900),
+        asset_class="equities",
+    )
+    # The intrabar copy lives under a foreign source but carries the pinned
+    # source's name as its asset class, so ``find_dataset``'s source filter
+    # fuzzy-matches it (source OR asset class OR region) and hands back an
+    # entry whose files the pinned manifest never covered.
+    ohlcv_store.write_frame(
+        tmp_path, "othersrc", "PARITY", "15m", _two_sided_frame(900),
+        asset_class="testsrc",
+    )
+    spec = rjob.JobSpec.model_validate(
+        {
+            "version": 1,
+            "strategy": "example_sma",
+            "engine": "platform",
+            "params": {},
+            "symbols": ["PARITY"],
+            "timeframes": ["1h"],
+            "range": {"from": "2024-01-01", "to": "2024-03-31"},
+            "modeling_resolution": "15m",
+            "data": {
+                "source": "testsrc",
+                "manifest_sha": rjob.manifest_sha256(tmp_path, "testsrc"),
+                "root": str(tmp_path),
+            },
+            "fills": "bid_ask",
+        }
+    )
+    with pytest.raises(rjob.ManifestMismatchError, match="not pinned source"):
+        rjob.run_job(spec, tmp_path / "out", data_dir=tmp_path)
+
+
+def test_run_job_refuses_single_price_frame_under_fills_bid_ask(
+    single_price_store,
+):
+    """``fills: bid_ask`` is enforced INSIDE ``run_job``, not only by the
+    ``cell_job_spec`` probe: a direct ``run_job`` caller must still be
+    refused before engine work — a bid_ask-labelled result published on
+    single-price fills is the exact defect this guard exists for."""
+    root = single_price_store
+    spec = rjob.JobSpec.model_validate(
+        {
+            "version": 1,
+            "strategy": "example_sma",
+            "engine": "platform",
+            "params": {},
+            "symbols": ["PARITY"],
+            "timeframes": ["1h"],
+            "range": {"from": "2024-01-01", "to": "2024-03-31"},
+            "data": {
+                "source": "testsrc",
+                "manifest_sha": rjob.manifest_sha256(root, "testsrc"),
+                "root": str(root),
+            },
+            "fills": "bid_ask",
+        }
+    )
+    with pytest.raises(rjob.ManifestMismatchError, match="two-sided frame"):
+        rjob.run_job(spec, root / "out", data_dir=root)
+
+
+def test_run_job_fails_when_dataset_rewrites_mid_run(
+    store, tmp_path, monkeypatch
+):
+    """The post-run re-verify catches an in-place rewrite the manifest pin
+    cannot see (a sibling cell's re-compaction keeps the manifest
+    declaration identical while changing the file): fail loudly instead of
+    persisting trades computed on data that changed under the engine."""
+    data_root, _sha = store
+    spec = cell_job_spec(**_cell_kwargs(data_root))
+    assert spec is not None
+    real_read = ohlcv_store.read_frame
+    rewritten = False
+
+    def _rewrite_once(entry, **kwargs):
+        nonlocal rewritten
+        if not rewritten:
+            rewritten = True
+            for path in list(entry.segments) or [entry.path]:
+                path.write_bytes(path.read_bytes())
+        return real_read(entry, **kwargs)
+
+    monkeypatch.setattr(rjob.ohlcv_store, "read_frame", _rewrite_once)
+    with pytest.raises(
+        rjob.ManifestMismatchError, match="content changed during the run"
+    ):
+        rjob.run_job(spec, tmp_path / "out", data_dir=data_root)
+
+
+def test_dataset_content_pin_fingerprints_the_read_files(store):
+    """The content pin must actually fingerprint the files the engine
+    reads — a pin that silently returns nothing makes the before/after
+    compare vacuous (``{} == {}``) and re-opens the in-place-rewrite hole
+    the re-verify exists for."""
+    data_root, _sha = store
+    pin = rjob._dataset_content_pin(
+        data_root, "PARITY", "1h", "testsrc"
+    )
+    assert pin, "content pin came back empty for a stored dataset"
+    for path, stat_pair in pin.items():
+        assert path.startswith(str(data_root))
+        # ``(mtime_ns, size)`` per segment; ``None`` only for unstattable
+        # files, which never happens for a just-written store.
+        assert stat_pair is not None
+        mtime_ns, size = stat_pair
+        assert mtime_ns > 0 and size > 0
+
+
+def test_matrix_grid_warns_on_spec_inexpressible_cells(
+    monkeypatch, tmp_path, caplog
+):
+    """``backtest_matrix`` logs the inexpressible-cell count at WARNING —
+    the same loud-degradation contract ``grid_tester`` pins. A silent count
+    would let a whole quick grid drift onto the unpinned legacy path
+    unnoticed."""
+    import logging
+
+    import runner.backtest_matrix as matrix_module
+
+    _write_data_dir_store("JGRIDMXW")
+
+    class FakeEngine:
+        name = "native"
+
+        def __init__(self):
+            self.calls = 0
+
+        def run(self, config, strategy_path, progress_callback=None):
+            self.calls += 1
+            return SimpleNamespace(stats={"total_trades": 0}, trades=[])
+
+    engine = FakeEngine()
+    monkeypatch.setattr(matrix_module, "cell_job_spec", lambda **kw: None)
+    monkeypatch.setattr(matrix_module, "get_engine", lambda name: engine)
+    monkeypatch.setattr(
+        matrix_module, "GRID_RESULTS_DIR", tmp_path / "grid_results"
+    )
+    monkeypatch.setattr(matrix_module, "save_grid_result", lambda **kw: None)
+
+    with caplog.at_level(logging.INFO, logger="runner.matrix"):
+        result = matrix_module.run_strategy_grid(
+            strategy_slug="example_sma",
+            symbols=["JGRIDMXW"],
+            timeframes=["1h"],
+            start="2024-01-01",
+            end="2024-03-31",
+            engine_name="native",
+        )
+
+    assert engine.calls == 1
+    cell = result["results"]["JGRIDMXW"]["1h"]
+    assert cell["spec_inexpressible"] is True
+    assert any(
+        "spec-inexpressible" in record.getMessage()
+        and record.levelno == logging.WARNING
+        for record in caplog.records
+    )
+
+
 # ─── Persisted artifact parity: legacy vs job path ────────────────────────────
 
 #: ``meta.data`` keys ``runner.job._annotate_result``/``_record_price_basis``
