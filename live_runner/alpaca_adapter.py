@@ -3777,6 +3777,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         ids: set[str] = set()
         for order in orders:
             for item in (order, *_order_legs(order)):
+                if _order_status(item) in _TERMINAL_ORDER_STATUSES:
+                    continue
                 order_id = _control_order_id(_order_attr(item, "id"))
                 if order_id is not None:
                     ids.add(order_id)

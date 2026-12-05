@@ -5081,6 +5081,21 @@ def test_a_leg_under_a_parent_that_has_not_filled_is_not_resting() -> None:
     assert legs == []
 
 
+def test_working_ids_for_symbol_excludes_terminal_parents_and_legs() -> None:
+    """The post-cancel re-read names only items that can still work.
+
+    ``_working_ids_for_symbol`` feeds the exit plan's bounded cancel wait; a
+    filled parent or a settled sibling leg is not "still working" just because
+    it shares a listing with a live leg (#606 review nit).
+    """
+    client = _BracketPositionClient(positions=[_FakePosition("AAPL", 10.0)])
+    client.parent.legs[1].status = "canceled"
+
+    ids = asyncio.run(_adapter(client)._working_ids_for_symbol(client, "AAPL"))
+
+    assert ids == {"tp-leg"}
+
+
 def test_the_sweep_boundaries_match_the_adapter() -> None:
     """The status-boundary copies cannot drift apart unnoticed.
 
