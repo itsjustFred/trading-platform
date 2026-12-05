@@ -334,6 +334,21 @@ def test_executable_key_gate_reads_module_local_set():
         viewer.http_helpers._RECOVERY_EXECUTABLE_KEYS = original
 
 
+def test_executable_key_gate_follows_owner_set(monkeypatch):
+    """The gate reads ``viewer.tasks.recovery.RECOVERY_EXECUTABLE_KEYS``.
+
+    Companion to the decoy swap above: patching the owner set through a
+    guarded ``monkeypatch.setattr`` does move the gate, so the safety check
+    keeps a live mutator under ``tests/live_patch_guard.py`` coverage.
+    """
+    from viewer.tasks import recovery
+
+    monkeypatch.setattr(recovery, "RECOVERY_EXECUTABLE_KEYS", {"totallynewkey"})
+
+    assert recovery.is_executable_recovery_key("totallynewkey") is True
+    assert recovery.is_executable_recovery_key("command") is False
+
+
 def test_every_helpers_lookup_resolves_on_http_helpers():
     """Every ``_helpers().<name>`` lookup must resolve on ``viewer.http_helpers``.
 
