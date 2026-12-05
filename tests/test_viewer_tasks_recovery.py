@@ -312,22 +312,26 @@ def test_helpers_lookup_resolves_at_call_time(monkeypatch):
     assert recovery.parse_recovery_spec({"task_spec": _data_spec()}, "data") is None
 
 
-def test_executable_key_gate_reads_module_local_set(monkeypatch):
-    """Patching ``viewer.http_helpers._RECOVERY_EXECUTABLE_KEYS`` must not widen the gate.
+def test_executable_key_gate_reads_module_local_set():
+    """Swapping ``viewer.http_helpers._RECOVERY_EXECUTABLE_KEYS`` must not widen the gate.
 
     ``is_executable_recovery_key`` deliberately reads the module-local set so
     the safety gate cannot be desynced through the ``viewer.http_helpers``
-    alias.
+    alias. The swap uses direct assignment on purpose: the alias is dead by
+    design (nothing reads it), so a ``monkeypatch.setattr`` would be flagged
+    by ``tests/live_patch_guard.py`` - and the point of the test is that the
+    patch cannot take effect either way.
     """
     import viewer.http_helpers
     from viewer.tasks import recovery
 
-    monkeypatch.setattr(
-        viewer.http_helpers, "_RECOVERY_EXECUTABLE_KEYS", {"totallynewkey"}
-    )
-
-    assert recovery.is_executable_recovery_key("command") is True
-    assert recovery.is_executable_recovery_key("totally_new_key") is False
+    original = viewer.http_helpers._RECOVERY_EXECUTABLE_KEYS
+    viewer.http_helpers._RECOVERY_EXECUTABLE_KEYS = {"totallynewkey"}
+    try:
+        assert recovery.is_executable_recovery_key("command") is True
+        assert recovery.is_executable_recovery_key("totally_new_key") is False
+    finally:
+        viewer.http_helpers._RECOVERY_EXECUTABLE_KEYS = original
 
 
 def test_every_helpers_lookup_resolves_on_http_helpers():

@@ -948,7 +948,6 @@ def test_resample_rejects_source_path_outside_data_dir(security_client, tmp_path
 def test_resample_accepts_source_path_inside_data_dir(
     security_client, tmp_path, monkeypatch
 ):
-    from viewer import core as legacy_module
 
     source = tmp_path / "ohlcv" / "dukascopy" / "forex" / "EURUSD" / "1h.parquet"
     _make_parquet(source)
@@ -960,8 +959,6 @@ def test_resample_accepts_source_path_inside_data_dir(
         started["cmd"] = list(cmd)
         return {"task_id": task_id, "status": "starting"}
 
-    monkeypatch.setattr(legacy_module, "_start_data_task", fake_start)
-    monkeypatch.setattr(viewer.http_helpers, "_start_data_task", legacy_module._start_data_task)
     monkeypatch.setattr(viewer.http_helpers, "_LEGACY_START_DATA_TASK", fake_start)
 
     response = security_client.post(

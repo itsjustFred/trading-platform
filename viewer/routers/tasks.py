@@ -9,7 +9,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 
 from viewer import http_helpers as _vh
-from viewer.routers.backtests import run_backtest
+from viewer.routers import backtests as _backtests_router
 
 router = APIRouter()
 
@@ -58,7 +58,7 @@ def _restart_interrupted_task(task_id: str) -> dict[str, Any]:
             _vh._mark_task_manual_required(record, task_id, raw_config, str(exc))
             return _task_action_payload(task_id)
         try:
-            restarted = _vh._run_backtest_sync(run_backtest, request_payload)
+            restarted = _vh._run_backtest_sync(_backtests_router.run_backtest, request_payload)
         except Exception as exc:
             _vh._mark_task_manual_required(
                 record,

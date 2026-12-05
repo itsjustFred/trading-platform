@@ -186,7 +186,6 @@ def test_viewer_main_keeps_live_stats_as_module_attribute_and_loader_binding():
     """Pin the two patch seams the module split relies on."""
     import shared.database
     import viewer.live_stats
-    import viewer.main as viewer_main_module
 
     assert viewer.live_stats is viewer.live_stats
     assert (

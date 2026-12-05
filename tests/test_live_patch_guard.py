@@ -110,6 +110,56 @@ def test_scan_file_counts_module_attribute_reads(tmp_path: Path) -> None:
     assert "live_runner.daemon._corge" in attribute_reads
 
 
+def test_scan_file_rewrites_module_attribute_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``owner.alias.attr`` reads resolve to the alias target's owner.
+
+    The viewer split binds sibling modules as attributes
+    (``http_helpers.legacy_viewer`` IS ``viewer.core``), so
+    ``_vh.legacy_viewer._load_ohlcv_df`` must record a read of
+    ``viewer.core._load_ohlcv_df`` - not of the alias path, which no patch
+    ever targets.
+    """
+    import tests.live_patch_guard as guard
+
+    monkeypatch.setattr(
+        guard,
+        "_MODULE_ATTR_ALIASES",
+        {"viewer.http_helpers.legacy_viewer": "viewer.core"},
+    )
+    source = tmp_path / "probe_alias_reader.py"
+    source.write_text(
+        "import viewer.http_helpers as _vh\n"
+        "def f():\n"
+        "    return _vh.legacy_viewer._load_ohlcv_df\n",
+        encoding="utf-8",
+    )
+    attribute_reads, _nested, _opaque = _scan_file(source)
+    assert "viewer.core._load_ohlcv_df" in attribute_reads
+    assert "viewer.http_helpers.legacy_viewer._load_ohlcv_df" not in attribute_reads
+
+
+def test_scan_file_counts_module_getter_calls(tmp_path: Path) -> None:
+    """``_helpers()._foo`` reads ``_foo`` on the module the getter returns.
+
+    The split's lazy getters (``_helpers()``, ``_live_router()``) exist so
+    monkeypatches keep propagating; a call-result attribute read is a real
+    read of the returned module's namespace.
+    """
+    source = tmp_path / "probe_getter_reader.py"
+    source.write_text(
+        "import viewer.http_helpers\n"
+        "def _helpers():\n"
+        "    return viewer.http_helpers\n"
+        "def f():\n"
+        "    return _helpers()._contains_executable_command\n",
+        encoding="utf-8",
+    )
+    attribute_reads, _nested, _opaque = _scan_file(source)
+    assert "viewer.http_helpers._contains_executable_command" in attribute_reads
+
+
 def test_recorded_patch_string_and_module_forms() -> None:
     module = types.ModuleType("live_runner.daemon")
     assert _recorded_patch("live_runner.daemon._foo", object(), _OMITTED_SENTINEL) == (

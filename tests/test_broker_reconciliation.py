@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+import viewer.routers.live
 from live_runner.base_adapter import BrokerOrderView, ProtectiveStop
 from live_runner.broker_reconciliation import (
     BrokerReconciliationManager,
@@ -31,7 +32,6 @@ from shared.models import LiveDeploymentConfig, LiveExecution
 from tests.builders import make_live_deployment, make_live_signal
 from tests.conftest import seed_live_deployments
 from tests.helpers.adapter import FakeLiveAdapter
-import viewer.routers.live
 
 ACCOUNT_ID = "acct-recon"
 DEPLOYMENT_ID = str(uuid4())
@@ -347,7 +347,6 @@ def test_load_reconciliation_report_reads_written_payload(tmp_path) -> None:
 
 
 def test_reconciliation_endpoint_returns_read_only_report(viewer_client, monkeypatch) -> None:
-    import viewer.main as viewer_main
 
     payload = {"generated_at": "now", "accounts": {ACCOUNT_ID: {"ok": True}}}
     monkeypatch.setattr(viewer.routers.live, "load_reconciliation_report", lambda: payload)
