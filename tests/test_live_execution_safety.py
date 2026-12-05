@@ -2117,8 +2117,11 @@ def _seed_account_deployments(database: Any, *deployments: LiveDeploymentConfig)
 def test_working_pending_entries_count_against_max_positions(isolated_db):
     """``max_positions: 2`` with two resting pendings refuses BOTH a third
     pending and a market entry: each working pending is one committed slot."""
-    from live_runner.daemon import PositionLimitError, prepare_order_with_risk
-    from live_runner.daemon import submit_order_with_risk
+    from live_runner.daemon import (
+        PositionLimitError,
+        prepare_order_with_risk,
+        submit_order_with_risk,
+    )
 
     database = isolated_db
     deployment = _deployment(max_positions=2)
