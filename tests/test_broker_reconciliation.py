@@ -3269,8 +3269,8 @@ def test_a_changed_finding_set_survives_the_dedup_window(
         while len(backend.sent) < 2 and time.monotonic() < deadline:
             time.sleep(0.01)
         assert len(backend.sent) == 2
-        assert backend.sent[0]["data"]["findings_digest"] != (
-            backend.sent[1]["data"]["findings_digest"]
+        assert backend.sent[0]["data"][alerts.FINDINGS_DIGEST_KEY] != (
+            backend.sent[1]["data"][alerts.FINDINGS_DIGEST_KEY]
         )
     finally:
         alerts._reset_for_tests()
@@ -3897,6 +3897,54 @@ def test_an_unreadable_broker_pass_serves_position_check_verified_false(
     assert unreadable.position_findings == ()
     assert unreadable.unreadable is True
     assert unreadable.position_check_verified is False
+
+
+def test_an_unreadable_position_row_fails_the_account_not_just_the_pass(
+    isolated_db, tmp_path, caplog
+) -> None:
+    """One broker row this build cannot read (an adapter edit returning objects
+    instead of dicts) never leaves the account reading verified-clean. The
+    NET view cannot read such a row either, so ``compare_account_state`` fails
+    closed first and the account serves ``ok: false`` and
+    ``position_check_verified: false`` - the per-position phase never runs on a
+    snapshot the net pass already refused. The row branch inside the per-position
+    pass is the second guard, reached only by driving the pass directly (see
+    ``test_unreadable_position_rows_are_reported``): an account-level pass can
+    never serve a green verification while a position row went unexamined."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
+    )
+
+    deployment = _deployment()
+    broken_row = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0), object()],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    with caplog.at_level("INFO"):
+        report = _reconcile(manager, [deployment], {ACCOUNT_ID: broken_row})[
+            ACCOUNT_ID
+        ]
+
+    # The account is unreadable, not green: the net pass refused the snapshot,
+    # so no pass - per-symbol or per-position - verified this book.
+    assert report.unreadable is True
+    assert report.ok is False
+    assert report.mismatches is True
+    assert report.position_findings == ()
+    assert report.position_check_verified is False
+    assert any(
+        f.kind == "broker_state_unreadable" for f in report.findings
+    )
+    assert any(
+        getattr(record, "data", {}).get("alert")
+        == "broker_reconciliation_compare_failed"
+        for record in caplog.records
+    )
 
 
 def test_the_written_report_survives_a_non_json_detail(isolated_db, tmp_path) -> None:
