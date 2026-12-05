@@ -223,7 +223,7 @@ def _payload(**overrides) -> dict:
 @pytest.mark.parametrize("field", ["stop_loss", "take_profit"])
 @pytest.mark.parametrize("bad", BAD_POSITIVE)
 def test_replay_payload_level_is_refused(field: str, bad: object) -> None:
-    """``_to_optional_float`` used to map NaN to "absent" (a guessed fallback
+    """``_to_optional_price`` used to map NaN to "absent" (a guessed fallback
     stop) and ``float(True)`` to 1.0 — both now refuse the payload."""
     payload = _payload(**{field: bad})
     with pytest.raises(ValueError):

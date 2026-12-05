@@ -62,7 +62,10 @@ class RiskEngine:
                 )
             try:
                 atr_value = float(atr)
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, ArithmeticError) as exc:
+                # ArithmeticError covers OverflowError (``float(10**400)``)
+                # and DecimalException — same tuple as the shared money
+                # parsers (pre-mortem on #601).
                 raise ValueError(
                     f"ATR value {atr!r} is not a number; refusing to size "
                     "on an uninterpretable stop distance."

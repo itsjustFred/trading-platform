@@ -61,7 +61,7 @@ def _to_timestamp(value: Any) -> pd.Timestamp:
     return pd.Timestamp(ts)
 
 
-def _to_optional_float(value: Any, field: str) -> float | None:
+def _to_optional_price(value: Any, field: str) -> float | None:
     """An optional payload price level: ``None`` only when the field is absent.
 
     # (#601) a present-but-unusable level refuses — NaN used to map to "absent"
@@ -87,7 +87,7 @@ def _to_optional_float(value: Any, field: str) -> float | None:
 def _to_required_price(value: Any, field: str) -> float:
     """A required positive-finite payload price (``entry_price``).
 
-    Same refusal discipline as ``_to_optional_float`` — (#601) a boolean,
+    Same refusal discipline as ``_to_optional_price`` — (#601) a boolean,
     non-finite or unparseable value raises naming the field; there is no
     "absent" for a required price.
     """
@@ -142,8 +142,8 @@ class ReplaySignal:
         action = _coerce_action(payload.get("action"))
         entry_price = _to_required_price(payload.get("entry_price"), "entry_price")
 
-        stop_loss = _to_optional_float(payload.get("stop_loss"), "stop_loss")
-        take_profit = _to_optional_float(payload.get("take_profit"), "take_profit")
+        stop_loss = _to_optional_price(payload.get("stop_loss"), "stop_loss")
+        take_profit = _to_optional_price(payload.get("take_profit"), "take_profit")
 
         return cls(
             timestamp=timestamp,

@@ -736,7 +736,10 @@ def test_entry_without_stop_loss_gets_fallback_broker_stop(tmp_path: Path) -> No
 
 @pytest.mark.parametrize(
     "bad_close",
-    [True, False, np.bool_(True), float("inf"), float("-inf"), float("nan"), "abc"],
+    [
+        True, False, np.bool_(True), float("inf"), float("-inf"),
+        float("nan"), "abc", 10**400,
+    ],
 )
 def test_unusable_bar_close_never_becomes_an_entry_price(
     tmp_path: Path, bad_close: Any

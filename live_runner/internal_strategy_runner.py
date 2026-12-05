@@ -1530,7 +1530,11 @@ class InternalStrategyRunner:
                     and math.isfinite(close_price)
                     and close_price > 0
                 )
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, ArithmeticError):
+                # ArithmeticError covers OverflowError: ``float(10**400)``
+                # and unparsable Decimals raise it, not ValueError — same
+                # tuple as ``daemon._broker_position_qty`` (pre-mortem on
+                # #601).
                 usable_close = False
             if not usable_close:
                 # (#601) ``float(True)`` is ``1.0`` and ``inf`` passed the

@@ -382,10 +382,10 @@ def _usable_cap_number(value: Any) -> float | None:
     """A present broker/setting figure as a usable non-negative float.
 
     ``None`` covers every unusable reading — boolean (``float(True)`` is
-    ``1.0``), unparseable, non-finite, negative or out of range — so
-    callers degrade through their documented fallback; the caller logs
-    the raw value. Callers still enforce their own ``<= 0``/``< 0`` rule
-    on top (a zero leverage or step is unusable even though it parses).
+    ``1.0``), unparseable, non-finite or negative — so callers degrade
+    through their documented fallback; the caller logs the raw value.
+    Callers' remaining ``<= 0``/``< 0`` checks only ever see zero: a
+    negative never reaches them (code-review on #601).
     """
     if is_bool_value(value):
         return None
