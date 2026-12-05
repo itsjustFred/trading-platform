@@ -449,6 +449,7 @@ def _stub_the_daemons_loops(monkeypatch: Any, adapter: _StreamAdapterStub) -> No
     runs. Everything else is idle, so the ``gather`` ends on the first task - the one that matters.
     """
     from live_runner import daemon
+    from live_runner import daemon_supervisor
 
     async def _sync_loop(
         active_adapters: dict[str, Any],
@@ -467,7 +468,7 @@ def _stub_the_daemons_loops(monkeypatch: Any, adapter: _StreamAdapterStub) -> No
     monkeypatch.setattr(daemon, "_recover_failed_services", _no_thread_call)
     monkeypatch.setattr(daemon, "ServiceScheduler", _FakeScheduler)
     monkeypatch.setattr(daemon, "sync_deployments_loop", _sync_loop)
-    monkeypatch.setattr(daemon, "sync_services_loop", _idle_loop)
+    monkeypatch.setattr(daemon_supervisor, "sync_services_loop", _idle_loop)
     monkeypatch.setattr(daemon, "_poll_balances", _idle_loop)
     monkeypatch.setattr(daemon, "run_trailing_stops_loop", _idle_loop)
     monkeypatch.setattr(daemon, "_backfill_commissions_loop", _idle_loop)

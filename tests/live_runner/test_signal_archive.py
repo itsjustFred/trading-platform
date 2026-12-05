@@ -13,6 +13,7 @@ import pandas as pd
 import pytest
 
 import live_runner.daemon as daemon
+import live_runner.daemon_supervisor as daemon_supervisor
 import live_runner.signal_archive as sa
 from live_runner.signal_archive import (
     SignalArchive,
@@ -568,7 +569,7 @@ def test_run_daemon_shutdown_flushes_signal_archive(
     monkeypatch.setattr(daemon, "ServiceScheduler", _Scheduler)
     monkeypatch.setattr(daemon, "LiveTrailingStopManager", lambda **_kwargs: object())
     monkeypatch.setattr(daemon, "sync_deployments_loop", _sync_loop)
-    monkeypatch.setattr(daemon, "sync_services_loop", _noop_loop)
+    monkeypatch.setattr(daemon_supervisor, "sync_services_loop", _noop_loop)
     monkeypatch.setattr(daemon, "_poll_balances", _noop_loop)
     monkeypatch.setattr(daemon, "run_trailing_stops_loop", _noop_loop)
     monkeypatch.setattr(daemon, "_backfill_commissions_loop", _noop_loop)

@@ -2143,6 +2143,7 @@ def test_run_daemon_creates_and_cancels_internal_strategy_task(
     long-running task: created with the deployment snapshot and cancelled
     (awaited) on shutdown."""
     import live_runner.daemon as daemon
+    import live_runner.daemon_supervisor as daemon_supervisor
 
     events: list[str] = []
 
@@ -2175,7 +2176,7 @@ def test_run_daemon_creates_and_cancels_internal_strategy_task(
     monkeypatch.setattr(daemon, "ServiceScheduler", lambda: _Scheduler())
     monkeypatch.setattr(daemon, "LiveTrailingStopManager", lambda **_kwargs: object())
     monkeypatch.setattr(daemon, "sync_deployments_loop", _boom)
-    monkeypatch.setattr(daemon, "sync_services_loop", _noop)
+    monkeypatch.setattr(daemon_supervisor, "sync_services_loop", _noop)
     monkeypatch.setattr(daemon, "_poll_balances", _noop)
     monkeypatch.setattr(daemon, "run_trailing_stops_loop", _noop)
     monkeypatch.setattr(daemon, "_backfill_commissions_loop", _noop)

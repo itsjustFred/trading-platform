@@ -35,6 +35,7 @@ if __name__ == "__main__":
     raise SystemExit(_daemon_cli_main(sys.argv[1:]))
 
 
+import live_runner.daemon_supervisor as daemon_supervisor
 from live_runner.account_order_lock import (
     AccountOrderLockTimeoutError,
     account_lock_held_by_current_task,
@@ -91,7 +92,6 @@ from live_runner.daemon_supervisor import (
     require_verifiable_worker_join,
     shutdown_cleanup,
     supervise_loop_tasks,
-    sync_services_loop,
     validate_shutdown_budgets,
 )
 from live_runner.deployment_policy import (
@@ -6531,7 +6531,11 @@ async def _run_daemon_locked(
                 name="deployment-sync-loop",
             )
             service_sync_task = asyncio.create_task(
-                sync_services_loop(scheduler),
+                # Read through the owning module, not this module's import
+                # binding: tests stub the loop on ``daemon_supervisor``, and a
+                # re-imported name here would let a stale patch run the real
+                # 60 s tick.
+                daemon_supervisor.sync_services_loop(scheduler),
                 name="service-sync-loop",
             )
             balance_task = _start_balance_poller(active_adapters, deployment_snapshot)
