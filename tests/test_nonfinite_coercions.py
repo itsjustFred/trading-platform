@@ -550,6 +550,20 @@ def test_new_closed_bars_trails_past_a_bad_close() -> None:
     assert [raw for _, raw in unusable] == ["abc"]
 
 
+# ── broker reconciliation: persisted signal qty metadata ────────────────────
+
+
+@pytest.mark.parametrize("bad", [True, np.bool_(True), np.bool_(False)])
+def test_requested_qty_metadata_refuses_numpy_bool(bad: object) -> None:
+    """``_positive_qty_metadata_value`` used ``isinstance(raw, bool)`` —
+    ``np.bool_`` slipped through and ``float(np.True_)`` became a real 1.0
+    qty expectation during reconciliation (code-review on #601)."""
+    from live_runner.broker_reconciliation import _requested_qty
+
+    assert _requested_qty({"qty": bad}) is None
+    assert _requested_qty({"explicit_qty": bad, "qty": 2.0}) == 2.0
+
+
 # ── pre-submit caps / balance: broker leverage & margin ──────────────────────
 
 
