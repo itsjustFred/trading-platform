@@ -1839,6 +1839,42 @@ def test_a_status_less_orphan_leg_rests_and_is_named_in_failed() -> None:
     assert any("sl-leg" in item for item in outcome.failed)
 
 
+@pytest.mark.parametrize("status", ["canceled", "expired", "rejected"])
+def test_a_refused_cancel_is_excused_for_an_order_that_left_without_executing(
+    status: str,
+) -> None:
+    """The excusal itself, in every spelling that earns it.
+
+    The tests beside this one pin what the excusal must *refuse* - a fill, a
+    part fill, an unreadable status. This one pins what it must accept, so a
+    narrowed ``_GONE_WITHOUT_EXECUTING`` cannot quietly turn every real
+    bracket's second cancel into a sweep failure (and, in the flatten, into a
+    restored second stop beside the live one). The broker's OCO takes the
+    sibling with the cancelled leg, so the second cancel of the pair is
+    refused for an order that already left without executing (#606 mutation
+    survivor).
+    """
+    client = _BracketPositionClient(positions=[], take_profit_filled=True)
+    real_cancel = client.cancel_order_by_id
+
+    def _refuse_a_cancel_the_broker_already_took(order_id: str) -> None:
+        if order_id == "sl-leg":
+            # The sibling the take profit took with it: the broker refuses the
+            # cancel and leaves the order in the state it died in.
+            client.history["sl-leg"].status = status
+            raise RuntimeError(f"422: order is {status}")
+        real_cancel(order_id)
+
+    client.cancel_order_by_id = (  # type: ignore[method-assign]
+        _refuse_a_cancel_the_broker_already_took
+    )
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert outcome.complete is True
+    assert outcome.failed == ()
+
+
 def test_a_refused_cancel_is_not_excused_for_an_order_that_filled() -> None:
     """The excusal is for an order that left *without* executing.
 
@@ -5252,6 +5288,14 @@ def test_the_sweep_gone_set_never_names_a_working_order() -> None:
     this file's mirror, so the production boundary is what is checked.
     """
     assert not alpaca_module._SWEEP_GONE_LEG_STATUSES & frozenset(
+        alpaca_module._ALPACA_WORKING_ORDER_STATUSES
+    )
+    # The reconciliation boundary is the same story in the other direction: an
+    # order cannot be both "accounted for" (a missing-order mismatch is not a
+    # failure) and "working" (still reserving quantity), or ``order_state``
+    # answers one question two ways and the reconcile's answer depends on the
+    # order the two sets are spelled in.
+    assert not alpaca_module._ALPACA_ACCOUNTED_ORDER_STATUSES & frozenset(
         alpaca_module._ALPACA_WORKING_ORDER_STATUSES
     )
 
