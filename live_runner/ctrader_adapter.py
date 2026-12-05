@@ -1603,6 +1603,13 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         # position's volume has moved since the fetch (#382 maintainer
         # decision - a netted book's opener set only grows).
         self._position_volumes: dict[int, int] = {}
+        # Broker ``tradeData.openTimestamp`` (ms) per open position id,
+        # refreshed by the same reads that write ``_position_volumes``. The
+        # exit-target resolver anchors each position's order-list window at
+        # it: the broker-default "recent" list can miss a months-old opener,
+        # which reads as no-opening-order - a false ``position_lot_missing``
+        # on the reconciliation pass for exactly the oldest legacy lots.
+        self._position_open_ms: dict[int, int] = {}
         # #382: position id -> (monotonic timestamp, order list, volume at
         # fetch) for the exit-target resolver. A per-lot exit fan-out would
         # otherwise spend one broker round trip per open position *per exit*
@@ -2923,7 +2930,10 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         """
         matches: list[int] = []
         for position_id in position_ids:
-            orders = await self._position_orders_for_exit_target(position_id)
+            orders = await self._position_orders_for_exit_target(
+                position_id,
+                order_window=self._order_window_for_position_id(position_id),
+            )
             if orders is None:
                 raise ValueError(
                     f"cTrader position {position_id} order list is unreadable; "
@@ -3006,6 +3016,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         }
         observed_position_ids: dict[str, list[int]] = {}
         observed_volumes: dict[int, int] = {}
+        observed_open_ms: dict[int, int] = {}
         row_unreadable: dict[int, int | None] = {}
         for position in positions:
             try:
@@ -3030,11 +3041,14 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 row["position_id"]
             )
             observed_volumes[row["position_id"]] = row["volume"]
+            if row["open_ms"] is not None:
+                observed_open_ms[row["position_id"]] = row["open_ms"]
         self._position_ids_by_symbol = {
             symbol: tuple(position_ids)
             for symbol, position_ids in observed_position_ids.items()
         }
         self._position_volumes = observed_volumes
+        self._position_open_ms = observed_open_ms
         owned_ids: list[int] = []
         unresolved: list[str] = []
         foreign_ids: list[int] = []
@@ -3156,22 +3170,51 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             if trade_data is not None
             else None
         )
+        position_id = self._positive_int(getattr(position, "positionId", None))
+        return self._order_window_for_open_ms(position_id, open_ms)
+
+    def _order_window_for_position_id(
+        self, position_id: int
+    ) -> tuple[int, int] | None:
+        """The explicit order window for a book-map position id.
+
+        Same anchor as :meth:`_position_order_window`, read from the
+        ``_position_open_ms`` map the last position refresh wrote: the
+        exit-target resolver only holds position ids, not the raw position
+        objects, so the timestamp has to travel with the book maps.
+        """
+        return self._order_window_for_open_ms(
+            position_id, self._position_open_ms.get(position_id)
+        )
+
+    def _order_window_for_open_ms(
+        self, position_id: int | None, open_ms: int | None
+    ) -> tuple[int, int] | None:
+        """``(from, to)`` ms bounds anchored at ``open_ms``, or ``None``.
+
+        ``None`` when the timestamp cannot be read - the fetch then falls
+        back to the broker default, exactly as before, with the same
+        warn-once-per-position behaviour.
+        """
         if open_ms is None or open_ms <= 0:
-            position_id = self._positive_int(
-                getattr(position, "positionId", None)
-            )
-            if position_id is None or position_id not in self._unreadable_open_ts_warned:
+            if (
+                position_id is None
+                or position_id not in self._unreadable_open_ts_warned
+            ):
                 if position_id is not None:
                     self._unreadable_open_ts_warned.add(position_id)
                 logger.warning(
                     "cTrader position %s has no readable tradeData.openTimestamp; "
                     "its order list falls back to the broker default window - a "
                     "missed opener leaves the position unresolved",
-                    getattr(position, "positionId", "?"),
+                    position_id if position_id is not None else "?",
                 )
             return None
         now_ms = int(time.time() * 1000)
-        return (max(0, int(open_ms) - BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS), now_ms)
+        return (
+            max(0, int(open_ms) - BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS),
+            now_ms,
+        )
 
     def _requested_exit_position_id(self, metadata: Mapping[str, Any]) -> int | None:
         raw_position_id = metadata.get("position_id")
@@ -4351,6 +4394,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         self._pending_close_positions.clear()
         self._position_ids_by_symbol.clear()
         self._position_volumes.clear()
+        self._position_open_ms.clear()
         self._position_orders_cache.clear()
         # #80: props and order-symbol mappings are session state — a
         # reconnect must re-fetch broker props, never trade on stale scales,
@@ -7013,6 +7057,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         }
         surviving_ids: dict[str, list[int]] = {}
         surviving_volumes: dict[int, int] = {}
+        surviving_open_ms: dict[int, int] = {}
         for position in book_positions:
             position_id = self._positive_int(getattr(position, "positionId", 0))
             if position_id is None or position_id in closed_ids:
@@ -7036,10 +7081,13 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 continue
             surviving_ids.setdefault(row["symbol"], []).append(row["position_id"])
             surviving_volumes[row["position_id"]] = row["volume"]
+            if row["open_ms"] is not None:
+                surviving_open_ms[row["position_id"]] = row["open_ms"]
         self._position_ids_by_symbol = {
             symbol: tuple(ids) for symbol, ids in surviving_ids.items()
         }
         self._position_volumes = surviving_volumes
+        self._position_open_ms = surviving_open_ms
         # Only this sweep's own closes are evicted: the orders cache has its
         # own staleness guard, and evicting ids merely absent from this
         # snapshot could drop entries for positions a truncated read omitted
@@ -7070,8 +7118,10 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         payload: list[dict[str, Any]] = []
         observed_position_ids: dict[str, list[int]] = {}
         observed_volumes: dict[int, int] = {}
+        observed_open_ms: dict[int, int] = {}
         self._position_ids_by_symbol = {}
         self._position_volumes = observed_volumes
+        self._position_open_ms = observed_open_ms
         for position in open_positions:
             row = self._position_row(position, symbol_id_to_name)
             if row is None:
@@ -7082,6 +7132,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     row["position_id"]
                 )
                 observed_volumes[row["position_id"]] = row["volume"]
+                if row["open_ms"] is not None:
+                    observed_open_ms[row["position_id"]] = row["open_ms"]
         self._position_ids_by_symbol = {
             symbol: tuple(position_ids)
             for symbol, position_ids in observed_position_ids.items()
@@ -7120,6 +7172,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             else None
         )
         position_id = int(getattr(position, "positionId", 0) or 0)
+        open_ms = CTraderLiveAdapter._positive_int(
+            getattr(trade_data, "openTimestamp", 0)
+        )
         row: dict[str, Any] = {
             "symbol": normalized_symbol,
             "qty": qty,
@@ -7139,6 +7194,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             "symbol": normalized_symbol,
             "position_id": position_id if position_id > 0 else 0,
             "volume": int(volume),
+            "open_ms": open_ms,
         }
 
     async def _persist_execution_event(self, event: Any) -> None:

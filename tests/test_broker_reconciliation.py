@@ -1909,11 +1909,44 @@ def test_persisted_position_id_skips_the_order_list_read(isolated_db, tmp_path) 
 
 
 def test_hedged_lot_without_a_position_is_a_finding(isolated_db, tmp_path) -> None:
-    """No persisted id and the opener resolver proves no open position:
-    the lot is missing its position even though the symbol nets out."""
+    """No persisted id, no open position on the symbol at all and the opener
+    resolver proves no match: the lot is missing its position even though the
+    symbol nets out."""
     database, _engine, _data_dir = isolated_db
     _seed_db(database)
     _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[],
+        orders=[],
+        stops_supported=False,
+        position_targets={},
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    kinds = {finding.kind for finding in report.position_findings}
+    assert "position_lot_missing" in kinds
+    assert report.ok is False
+
+
+def test_a_resolver_none_on_a_symbol_with_open_positions_is_degraded(
+    isolated_db, tmp_path
+) -> None:
+    """A legacy lot (no persisted ``broker_position_id``) whose symbol still
+    shows open positions but whose opener resolver answers ``None`` is
+    UNVERIFIED, not missing: the broker's default order window can miss a
+    months-old opener, so ``None`` is not proof the position is gone. The
+    pass reports a degraded ``position_attribution_unreadable`` and the
+    matching orphan names the lot as a possible owner instead of an
+    unqualified phantom an operator would close."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    legacy_signal_id = _entry_signal(
         DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
     )
 
@@ -1929,7 +1962,23 @@ def test_hedged_lot_without_a_position_is_a_finding(isolated_db, tmp_path) -> No
     report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
 
     kinds = {finding.kind for finding in report.position_findings}
-    assert "position_lot_missing" in kinds
+    assert "position_lot_missing" not in kinds
+    degraded = [
+        f
+        for f in report.position_findings
+        if f.kind == "position_attribution_unreadable"
+    ]
+    assert len(degraded) == 1
+    assert degraded[0].detail["reason"] == "resolver_no_match"
+    assert degraded[0].detail["signal_id"] == legacy_signal_id
+    orphan = [
+        f
+        for f in report.position_findings
+        if f.kind == "position_without_ledger_lot"
+    ]
+    assert len(orphan) == 1
+    assert orphan[0].detail["reason"] == "resolver_no_match"
+    assert orphan[0].detail["possible_owner_signal_ids"] == [legacy_signal_id]
     assert report.ok is False
 
 
@@ -1965,21 +2014,33 @@ def test_position_resolver_reads_are_bounded_and_fail_closed(isolated_db, tmp_pa
     database, _engine, _data_dir = isolated_db
     _seed_db(database)
     legacy_lots = MAX_POSITION_RESOLVER_LOOKUPS + 2
-    for index in range(legacy_lots):
+    legacy_signals = [
         _entry_signal(
             DEPLOYMENT_ID,
             qty=10.0,
             broker_order_id=f"ord-{index}",
             position_id=None,
         )
+        for index in range(legacy_lots)
+    ]
 
     deployment = _deployment()
+    # The pass spends its budget in its own (symbol, deployment, signal id)
+    # order, so the resolvable set is built in that order: the first
+    # MAX_POSITION_RESOLVER_LOOKUPS lots resolve to their positions and only
+    # the tail past the cap stays unverified.
+    ordered_signals = sorted(legacy_signals)
     adapter = FakeHedgedAdapter(
         positions=[
             _position_row(100 + index, 10.0) for index in range(legacy_lots)
         ],
         orders=[],
         stops_supported=False,
+        position_targets={
+            signal_id: 100 + index
+            for index, signal_id in enumerate(ordered_signals)
+            if index < MAX_POSITION_RESOLVER_LOOKUPS
+        },
     )
     manager = _manager(tmp_path, [])
 
@@ -4262,8 +4323,11 @@ def test_anonymous_position_rows_are_findings(isolated_db, tmp_path) -> None:
 def test_non_positive_resolver_answer_leaves_the_lot_missing(
     isolated_db, tmp_path
 ) -> None:
-    """The resolver answering 0 (or a negative id) names no position: the lot
-    is missing one rather than claiming a position id that cannot exist."""
+    """The resolver answering 0 (or a negative id) names no position: on a
+    symbol with no open positions the lot is missing one rather than claiming
+    a position id that cannot exist. (On a symbol that still shows open
+    positions the same unusable answer degrades to ``resolver_no_match`` -
+    see ``test_a_resolver_none_on_a_symbol_with_open_positions_is_degraded``.)"""
     database, _engine, _data_dir = isolated_db
     _seed_db(database)
     signal_id = _entry_signal(
@@ -4272,7 +4336,7 @@ def test_non_positive_resolver_answer_leaves_the_lot_missing(
 
     deployment = _deployment()
     adapter = FakeHedgedAdapter(
-        positions=[_position_row(101, 10.0)],
+        positions=[],
         orders=[],
         stops_supported=False,
         position_targets={signal_id: 0},

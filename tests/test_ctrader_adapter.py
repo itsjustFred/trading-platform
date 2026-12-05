@@ -5497,6 +5497,98 @@ def test_position_orders_cache_does_not_pin_unreadable_reads(monkeypatch) -> Non
     assert 10 not in adapter._position_orders_cache
 
 
+def test_resolve_exit_position_target_reads_orders_in_the_open_window(
+    monkeypatch,
+) -> None:
+    """The resolver's order-list read is anchored at the position's own
+    ``tradeData.openTimestamp`` (the ``_position_open_ms`` book map), the same
+    window ``resolve_owned_positions`` computes: the broker-default "recent"
+    list can miss a months-old opener, which reads as no-opening-order - a
+    false ``position_lot_missing`` on the reconciliation pass for exactly the
+    oldest legacy lots."""
+    import uuid as _uuid
+
+    from live_runner.reconciliation.ctrader_scan import (
+        BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
+    )
+
+    wanted = str(_uuid.uuid4())
+    open_ms = 1_700_000_000_000
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (10,)}
+    adapter._position_open_ms[10] = open_ms
+    calls: list[tuple[int, object]] = []
+
+    async def _orders(position_id: int, *, order_window=None):
+        calls.append((int(position_id), order_window))
+        return object()
+
+    async def _openers(orders):
+        return {wanted}
+
+    monkeypatch.setattr(adapter, "_position_orders_for_exit_target", _orders)
+    monkeypatch.setattr(adapter, "_position_opener_identities", _openers)
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", wanted)) == 10
+    assert len(calls) == 1
+    position_id, window = calls[0]
+    assert position_id == 10
+    assert window is not None
+    assert window[0] == open_ms - BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS
+    assert window[1] >= window[0]
+
+
+def test_resolve_exit_position_target_without_open_ms_keeps_default_window(
+    monkeypatch,
+) -> None:
+    """A position whose open timestamp the book map never recorded falls
+    back to the broker-default window (``None``), exactly as before."""
+    import uuid as _uuid
+
+    wanted = str(_uuid.uuid4())
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (10,)}
+    calls: list[object] = []
+
+    async def _orders(position_id: int, *, order_window=None):
+        calls.append(order_window)
+        return object()
+
+    async def _openers(orders):
+        return {wanted}
+
+    monkeypatch.setattr(adapter, "_position_orders_for_exit_target", _orders)
+    monkeypatch.setattr(adapter, "_position_opener_identities", _openers)
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", wanted)) == 10
+    assert calls == [None]
+
+
+def test_get_positions_records_open_timestamps_for_the_resolver_window() -> None:
+    """``get_positions`` carries each position's ``tradeData.openTimestamp``
+    into ``_position_open_ms`` so the exit-target resolver can anchor its
+    order window; an unreadable timestamp is simply absent."""
+    adapter = _positions_adapter(
+        [
+            _open_position(position_id=7, volume=5000),
+            _open_position(position_id=8, volume=5000),
+        ]
+    )
+    positions = adapter._fetch_open_positions
+
+    async def _fetch():
+        book = await positions()
+        book[0].tradeData.openTimestamp = 1_700_000_000_000
+        book[1].tradeData.openTimestamp = "junk"
+        return book
+
+    adapter._fetch_open_positions = _fetch
+
+    asyncio.run(adapter.get_positions())
+
+    assert adapter._position_open_ms == {7: 1_700_000_000_000}
+
+
 def test_account_type_maps_proto_values_and_caches(monkeypatch) -> None:
     adapter = CTraderLiveAdapter(
         app_id="app",

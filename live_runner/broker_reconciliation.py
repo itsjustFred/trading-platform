@@ -725,6 +725,7 @@ _NOT_DRIFT_KINDS = frozenset(
 _NOT_DRIFT_REASONS = frozenset(
     {
         "resolver_budget_exhausted",
+        "resolver_no_match",
         "read_in_flight",
         "position_row_unreadable",
     }
@@ -1715,6 +1716,15 @@ class BrokerReconciliationManager:
 
         findings: list[ReconciliationFinding] = []
         claims: dict[int, list[dict[str, Any]]] = {}
+        # Symbols with at least one open broker position this pass: a
+        # resolver ``None`` on one of them is not proof the lot's position is
+        # gone (the broker-default order window can miss a months-old
+        # opener), so it degrades to unreadable rather than reading as
+        # missing.
+        open_position_symbols = {
+            str(row.get("symbol") or "").strip().upper()
+            for row in (*positions_by_id.values(), *anonymous_rows)
+        }
         if unreadable_rows:
             findings.append(
                 _finding(
@@ -1768,10 +1778,12 @@ class BrokerReconciliationManager:
         resolver_lookups = 0
         claims_via_persisted = 0
         claims_via_resolver = 0
-        # Lots the budget could not verify, with the signed quantity the pass
-        # would have compared: their broker positions must not read as phantom
-        # orphans an operator would close.
-        budget_skipped_lots: list[dict[str, Any]] = []
+        # Lots the pass could not verify - the budget could not reach them,
+        # or the resolver answered ``None`` on a symbol that still shows open
+        # positions - with the signed quantity and the degraded reason the
+        # pass would have compared: their broker positions must not read as
+        # phantom orphans an operator would close.
+        unverified_lots: list[dict[str, Any]] = []
         ordered_lots = sorted(
             lots,
             key=lambda lot: (
@@ -1841,11 +1853,12 @@ class BrokerReconciliationManager:
                             ),
                         )
                     )
-                    budget_skipped_lots.append(
+                    unverified_lots.append(
                         {
                             "symbol": symbol,
                             "expected_signed_qty": _lot_side_sign(lot_qty, action),
                             "signal_id": signal_id,
+                            "reason": "resolver_budget_exhausted",
                         }
                     )
                     continue
@@ -1870,30 +1883,59 @@ class BrokerReconciliationManager:
                         )
                     )
                     continue
-                if resolved is None:
-                    findings.append(
-                        _finding(
-                            "position_lot_missing",
-                            **base_detail,
-                            broker_position_id=None,
-                            resolved_via=resolved_via,
+                resolved_position_id: int | None = None
+                if resolved is not None:
+                    try:
+                        resolved_position_id = int(resolved)
+                    except (TypeError, ValueError):
+                        resolved_position_id = 0
+                if resolved_position_id is None or resolved_position_id <= 0:
+                    if symbol in open_position_symbols:
+                        # The resolver's ``None`` is a refusal, not proof: on a
+                        # symbol that still shows open positions the lot's
+                        # position may simply be one whose opener the
+                        # broker-default order window truncated (a legacy lot
+                        # is exactly the oldest position on the book). Report
+                        # the lot as unverified and let the matching orphan
+                        # name it as a possible owner, like a budget-skipped
+                        # lot - never an unqualified "missing" plus a phantom
+                        # orphan an operator would close.
+                        findings.append(
+                            _finding(
+                                "position_attribution_unreadable",
+                                **base_detail,
+                                broker_position_id=None,
+                                resolved_via=resolved_via,
+                                error=(
+                                    f"opener resolver found no position for "
+                                    f"{symbol} lot {signal_id} while the "
+                                    "symbol still shows open positions; the "
+                                    "lot stays unverified"
+                                ),
+                                reason="resolver_no_match",
+                            )
                         )
-                    )
-                    continue
-                try:
-                    position_id = int(resolved)
-                except (TypeError, ValueError):
-                    position_id = 0
-                if position_id <= 0:
-                    findings.append(
-                        _finding(
-                            "position_lot_missing",
-                            **base_detail,
-                            broker_position_id=None,
-                            resolved_via=resolved_via,
+                        unverified_lots.append(
+                            {
+                                "symbol": symbol,
+                                "expected_signed_qty": _lot_side_sign(
+                                    lot_qty, action
+                                ),
+                                "signal_id": signal_id,
+                                "reason": "resolver_no_match",
+                            }
                         )
-                    )
+                    else:
+                        findings.append(
+                            _finding(
+                                "position_lot_missing",
+                                **base_detail,
+                                broker_position_id=None,
+                                resolved_via=resolved_via,
+                            )
+                        )
                     continue
+                position_id = resolved_position_id
             position_row = positions_by_id.get(position_id)
             if position_row is None:
                 findings.append(
@@ -2029,13 +2071,13 @@ class BrokerReconciliationManager:
             position_row = positions_by_id[position_id]
             position_symbol = str(position_row.get("symbol") or "").strip().upper()
             broker_qty = self._position_row_qty(position_row)
-            # A lot the resolver budget never verified could be this position's
+            # A lot the pass never verified could be this position's
             # owner: reporting it as an unclaimed orphan unattributed to any
             # deployment is how an operator closes a position the platform
-            # still tracks, so the budget candidates name the possibility.
-            skipped_owners = [
-                skipped["signal_id"]
-                for skipped in budget_skipped_lots
+            # still tracks, so the unverified candidates name the possibility.
+            owner_candidates = [
+                skipped
+                for skipped in unverified_lots
                 if skipped["symbol"] == position_symbol
                 and skipped["expected_signed_qty"] is not None
                 and broker_qty is not None
@@ -2049,10 +2091,20 @@ class BrokerReconciliationManager:
                 <= tolerance_for(position_symbol)
             ]
             detail: dict[str, Any] = {}
-            if skipped_owners:
+            if owner_candidates:
+                owner_reasons = sorted(
+                    {str(candidate["reason"]) for candidate in owner_candidates}
+                )
                 detail = {
-                    "reason": "resolver_budget_exhausted",
-                    "possible_owner_signal_ids": skipped_owners,
+                    "reason": (
+                        owner_reasons[0]
+                        if len(owner_reasons) == 1
+                        else "unverified_attribution"
+                    ),
+                    "possible_owner_signal_ids": sorted(
+                        str(candidate["signal_id"])
+                        for candidate in owner_candidates
+                    ),
                 }
             findings.append(
                 _finding(
