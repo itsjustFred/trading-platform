@@ -180,7 +180,7 @@ def test_serialize_live_deployment_payload_truncates_conflict_list():
 
 
 def test_serialize_live_deployment_payload_surfaces_entries_halt():
-    from shared.database import ENTRIES_HALT_SETTINGS_KEY
+    from live_runner.deployments_store import ENTRIES_HALT_SETTINGS_KEY
     from viewer.live_control import serialize_live_deployment_payload
 
     deployment = _deployment(
@@ -314,7 +314,7 @@ def test_pause_non_demo_deployments_leaves_demo_and_paused_rows_untouched():
 
 def test_drain_live_deployment_submissions_reports_drain_states(monkeypatch):
     import viewer.main as viewer_main_module
-    from shared.database import LiveDeploymentSubmissionClaim
+    from live_runner.deployments_store import LiveDeploymentSubmissionClaim
     from viewer.live_control import (
         LiveSubmissionDrainOutcome,
         drain_live_deployment_submissions,

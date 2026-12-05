@@ -27,10 +27,10 @@ from typing import TYPE_CHECKING, Any
 from fastapi import HTTPException, Request
 from pydantic import BaseModel
 
-from shared.database import LIVE_SUBMISSION_DRAIN_BUDGET_SECONDS
+from live_runner.deployments_store import LIVE_SUBMISSION_DRAIN_BUDGET_SECONDS
 
 if TYPE_CHECKING:
-    from shared.database import LiveDeploymentSubmissionClaim
+    from live_runner.deployments_store import LiveDeploymentSubmissionClaim
     from shared.models import LiveControlConfirmation, LiveDeploymentConfig
 
 

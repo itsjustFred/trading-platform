@@ -732,7 +732,7 @@ def test_viewer_activation_refusal_is_audited_without_broker_contact(
     assert broker_calls == []
     assert database_module.get_live_deployment(did).status == "PAUSED"
 
-    from shared.database import list_live_control_audit
+    from live_runner.control_state import list_live_control_audit
 
     [entry] = [
         item

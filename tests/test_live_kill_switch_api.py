@@ -15,7 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import viewer.main as viewer_main_module
-from shared.database import (
+from live_runner.control_state import (
     list_live_control_audit,
     read_live_kill_switch_scopes,
 )

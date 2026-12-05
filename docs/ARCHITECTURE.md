@@ -17,8 +17,12 @@ Map of the top-level packages. Detail lives in the linked docs; decisions in
   owner: engine/session/migrations and the store ORM tables in `db/`
   (`db/core.py`, `db/models.py`), backtest/portfolio/grid storage in
   `backtest_store.py`, background-task/evidence storage in `tasks_store.py`,
-  and the live ledger/control state in `database.py`; constants (`DATA_DIR`,
-  timeframes), money/fill-key/lot-grid helpers, logging, Sentry, indicators.
+  live/service ORM tables in `db/live_models.py`, service storage in
+  `services_store.py`; constants (`DATA_DIR`, timeframes), money/fill-key/
+  lot-grid helpers, logging, Sentry, indicators. The live ledger, control
+  state, deployments and accounts live under `live_runner/`
+  (`ledger/store.py`, `control_state.py`, `deployments_store.py`,
+  `accounts_store.py`).
   Largest and most depended-on package.
 - `data_tools/` — OHLCV data: `catalog_builder.py`, `validate.py`,
   `resample.py`, `auto_download.py`, `dolthub_manager.py`,
@@ -57,7 +61,7 @@ strategy source -> runner/cli.py -> engine adapter -> shared.models.BacktestResu
 ```
 
 Live signals flow the other direction: `signal_bots/`/`live_runner/signal_sources/`
--> `live_runner/daemon.py` -> broker adapter -> ledger in `shared/database.py`.
+-> `live_runner/daemon.py` -> broker adapter -> ledger in `live_runner/ledger/store.py`.
 
 ## Strategy layout
 

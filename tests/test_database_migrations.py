@@ -11,10 +11,11 @@ import pytest
 from sqlalchemy import func, text
 from sqlmodel import select
 
+from live_runner.ledger.store import save_live_signal
 from shared.backtest_store import migrate_json_to_sqlite
-from shared.database import LiveSignalModel, save_live_signal
 from shared.db import core as _db_core
 from shared.db.core import _normalize_optional_id, get_session
+from shared.db.live_models import LiveSignalModel
 from shared.db.models import BacktestRecord, EquityPoint, TradeRecord
 from shared.models import (
     BacktestMeta,
@@ -321,7 +322,7 @@ def test_conflicting_broker_order_id_is_persisted_and_reported(
     isolated_db, signal_parent, caplog
 ) -> None:
     """Issue #126: a conflicting id is recorded on the signal, not only logged."""
-    from shared.database import list_live_signal_broker_order_conflicts
+    from live_runner.ledger.store import list_live_signal_broker_order_conflicts
 
     first_id, _ = save_live_signal(
         _make_live_signal(discord_message_id="ord-3", broker_order_id="BRK-AAA")
@@ -361,7 +362,7 @@ def _haltable_deployments(database, deployment_ids) -> None:
     starting state the production conflict arrives in.
     """
     seed_live_deployments(database, deployment_ids)
-    from shared.database import update_live_deployment_status
+    from live_runner.deployments_store import update_live_deployment_status
 
     for deployment_id in deployment_ids:
         update_live_deployment_status(deployment_id, "ACTIVE")
@@ -384,7 +385,7 @@ def test_conflicting_broker_order_id_halts_the_affected_deployment(
     """
     database, _engine, _data_dir, _backtests_dir = isolated_db
     _haltable_deployments(database, [CONFLICT_DEPLOYMENT, OTHER_DEPLOYMENT])
-    from shared.database import list_live_signal_broker_order_conflicts
+    from live_runner.ledger.store import list_live_signal_broker_order_conflicts
 
     save_live_signal(
         _make_live_signal(
@@ -423,10 +424,8 @@ def test_conflicting_broker_order_id_keeps_a_stopped_deployment_stopped(
     """
     database, _engine, _data_dir, _backtests_dir = isolated_db
     _haltable_deployments(database, [CONFLICT_DEPLOYMENT])
-    from shared.database import (
-        mark_live_deployment_stopped_enforced,
-        update_live_deployment_status,
-    )
+    from live_runner.control_state import mark_live_deployment_stopped_enforced
+    from live_runner.deployments_store import update_live_deployment_status
 
     update_live_deployment_status(CONFLICT_DEPLOYMENT, "STOPPED")
     assert mark_live_deployment_stopped_enforced(CONFLICT_DEPLOYMENT) is True
@@ -512,7 +511,7 @@ def test_deployments_with_broker_order_conflicts_groups_by_deployment(isolated_d
     """One query answers "which deployments are halted for a conflict and why"."""
     database, _engine, _data_dir, _backtests_dir = isolated_db
     _haltable_deployments(database, [CONFLICT_DEPLOYMENT, OTHER_DEPLOYMENT])
-    from shared.database import deployments_with_broker_order_conflicts
+    from live_runner.ledger.store import deployments_with_broker_order_conflicts
 
     save_live_signal(
         _make_live_signal(
@@ -552,7 +551,7 @@ def test_deployments_with_broker_order_conflicts_groups_by_deployment(isolated_d
 def test_matching_or_missing_broker_order_id_records_no_conflict(
     isolated_db, signal_parent
 ) -> None:
-    from shared.database import list_live_signal_broker_order_conflicts
+    from live_runner.ledger.store import list_live_signal_broker_order_conflicts
 
     save_live_signal(_make_live_signal(discord_message_id="ord-4", broker_order_id="BRK-1"))
     save_live_signal(_make_live_signal(discord_message_id="ord-4", broker_order_id="BRK-1"))
@@ -581,7 +580,7 @@ def test_conflict_merge_does_not_drop_ids_committed_by_another_writer(
     isolated_db, signal_parent
 ) -> None:
     """Read-modify-write race: a writer holding a stale copy must merge, not overwrite."""
-    from shared.database import (
+    from live_runner.ledger.store import (
         _reconcile_existing_live_signal,
         list_live_signal_broker_order_conflicts,
     )
@@ -615,7 +614,7 @@ def test_malformed_stored_conflict_value_is_ignored_not_iterated(
     isolated_db, signal_parent, stored
 ) -> None:
     """A non-list value under the reserved key must not crash redelivery or leak fake ids."""
-    from shared.database import list_live_signal_broker_order_conflicts
+    from live_runner.ledger.store import list_live_signal_broker_order_conflicts
 
     first_id, _ = save_live_signal(
         _make_live_signal(discord_message_id="ord-7", broker_order_id="BRK-AAA")
@@ -642,7 +641,7 @@ def test_conflict_query_skips_a_malformed_row_and_keeps_valid_ones(
     isolated_db, signal_parent, stored
 ) -> None:
     """One row with a non-list value under the key must not break the whole report."""
-    from shared.database import list_live_signal_broker_order_conflicts
+    from live_runner.ledger.store import list_live_signal_broker_order_conflicts
 
     save_live_signal(_make_live_signal(discord_message_id="ord-ok", broker_order_id="BRK-AAA"))
     save_live_signal(_make_live_signal(discord_message_id="ord-ok", broker_order_id="BRK-CCC"))
@@ -662,7 +661,7 @@ def test_conflict_query_skips_a_malformed_row_and_keeps_valid_ones(
 
 def test_producer_cannot_preseed_the_conflict_ledger(isolated_db, signal_parent) -> None:
     """The reserved key is written only by the conflict ledger, never by producer metadata."""
-    from shared.database import list_live_signal_broker_order_conflicts
+    from live_runner.ledger.store import list_live_signal_broker_order_conflicts
 
     forged = _make_live_signal(discord_message_id="ord-8", broker_order_id="BRK-AAA")
     forged.metadata["conflicting_broker_order_ids"] = ["BRK-FORGED"]
@@ -683,7 +682,7 @@ def test_conflict_query_applies_limit_and_newest_first_before_truncating(
     isolated_db, signal_parent
 ) -> None:
     """The cap must count only conflicted signals, newest first, and must bound the scan."""
-    from shared.database import list_live_signal_broker_order_conflicts
+    from live_runner.ledger.store import list_live_signal_broker_order_conflicts
 
     base = datetime(2026, 11, 1, tzinfo=timezone.utc)
     for day in range(4):
@@ -734,7 +733,7 @@ def test_concurrent_loser_records_its_conflicting_broker_order_id(
     isolated_db, signal_parent
 ) -> None:
     """Loser of the unique-constraint race must not drop a differing broker id silently."""
-    from shared.database import list_live_signal_broker_order_conflicts
+    from live_runner.ledger.store import list_live_signal_broker_order_conflicts
 
     database, _engine, _data_dir, _bt = isolated_db
     winner_id, _ = save_live_signal(
@@ -1243,7 +1242,7 @@ def test_backfill_does_not_lose_an_id_when_another_writer_backfilled_first(
     isolated_db, signal_parent
 ) -> None:
     """Two redeliveries with different ids on an empty tracked id: neither id may vanish."""
-    from shared.database import (
+    from live_runner.ledger.store import (
         _reconcile_existing_live_signal,
         list_live_signal_broker_order_conflicts,
     )
@@ -1277,7 +1276,7 @@ def test_backfill_does_not_lose_an_id_when_another_writer_backfilled_first(
 def test_backfill_with_the_id_another_writer_already_stored_is_a_plain_duplicate(
     isolated_db, signal_parent
 ) -> None:
-    from shared.database import _reconcile_existing_live_signal
+    from live_runner.ledger.store import _reconcile_existing_live_signal
 
     first_id, _ = save_live_signal(
         _make_live_signal(discord_message_id="ord-bf-2", broker_order_id="")
@@ -1308,7 +1307,7 @@ def test_reconcile_takes_write_lock_before_re_reading(isolated_db, signal_parent
     """
     from sqlalchemy import event
 
-    from shared.database import _reconcile_existing_live_signal
+    from live_runner.ledger.store import _reconcile_existing_live_signal
     from shared.db.core import get_engine
 
     first_id, _ = save_live_signal(
@@ -1346,7 +1345,7 @@ def test_reconcile_takes_write_lock_before_re_reading(isolated_db, signal_parent
 
 def test_blank_broker_id_redelivery_never_records_a_conflict(isolated_db, signal_parent) -> None:
     """A blank id means no id: it must not be recorded as a conflict, even against a tracked id."""
-    from shared.database import list_live_signal_broker_order_conflicts
+    from live_runner.ledger.store import list_live_signal_broker_order_conflicts
 
     signal_id, _ = save_live_signal(
         _make_live_signal(discord_message_id="ord-blank-1", broker_order_id="BRK-1")
@@ -1365,7 +1364,7 @@ def test_both_duplicate_skip_paths_log_the_one_shared_line(isolated_db, signal_p
     They share a helper so the two paths cannot drift; attaching to the module logger is needed
     because the trading loggers set ``propagate = False`` and caplog would see nothing.
     """
-    from shared.database import _reconcile_existing_live_signal
+    from live_runner.ledger.store import _reconcile_existing_live_signal
     from shared.db.core import logger as db_logger
 
     messages: list[str] = []

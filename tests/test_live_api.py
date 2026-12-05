@@ -8,9 +8,11 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 import shared.backtest_store as _backtest_store
+from live_runner.accounts_store import ensure_live_account
 from live_runner.broker_order_conflicts import CONFLICT_SCAN_LIMIT
 from shared.db import core as _db_core
 from shared.db import models as _db_models
+from shared.db.live_models import LiveAccountModel
 from shared.models import (
     LiveAccount,
     LiveAccountConfig,
@@ -638,7 +640,7 @@ def test_arming_a_deployment_with_an_unresolved_conflict_is_refused(
 
     # A duplicate delivery carrying a different broker order id: the conflict is
     # recorded on the signal and the deployment is halted by the same transaction.
-    from shared.database import save_live_signal
+    from live_runner.ledger.store import save_live_signal
     from shared.models import LiveSignal
 
     _signal = LiveSignal(
@@ -686,7 +688,7 @@ def test_arming_a_deployment_with_an_unresolved_conflict_is_refused(
     assert broker_round_trips == []
 
     # The refusal is audited like every other refused live control.
-    from shared.database import list_live_control_audit
+    from live_runner.control_state import list_live_control_audit
 
     entries = [
         entry
@@ -737,7 +739,7 @@ def test_resolving_on_a_missing_deployment_is_a_404_and_is_audited(
     )
 
     assert response.status_code == 404, response.text
-    from shared.database import list_live_control_audit
+    from live_runner.control_state import list_live_control_audit
 
     entries = [
         entry
@@ -762,7 +764,7 @@ def test_resolving_reports_a_submission_lease_taken_before_the_call(
     from datetime import timedelta
 
     import viewer.main as viewer_main_module
-    from shared.database import LiveDeploymentSubmissionClaim
+    from live_runner.deployments_store import LiveDeploymentSubmissionClaim
 
     deployment_id = "55555555-5555-5555-5555-555555555555"
     monkeypatch.setattr(
@@ -2011,7 +2013,7 @@ def test_get_live_accounts_still_creates_unknown_accounts(isolated_db, monkeypat
     Persistence exists so an account seen in discovery can be picked as a
     deployment target, and the guarded re-point only accepts a stored account.
     """
-    database = isolated_db[0]
+    _database = isolated_db[0]
 
     _call_get_live_accounts(
         monkeypatch,
@@ -2019,7 +2021,7 @@ def test_get_live_accounts_still_creates_unknown_accounts(isolated_db, monkeypat
     )
 
     with _db_core.get_session() as session:
-        row = session.get(database.LiveAccountModel, "acc-new")
+        row = session.get(LiveAccountModel, "acc-new")
         assert row is not None
         assert row.broker == "alpaca"
         assert row.name == "new"
@@ -2033,8 +2035,8 @@ def test_discovery_does_not_erase_a_stored_identity(isolated_db, monkeypatch) ->
     ``None`` over the stored value would unarm a deployment that is still trading,
     and no later read could put the identity back.
     """
-    database = isolated_db[0]
-    database.ensure_live_account(
+    _database = isolated_db[0]
+    ensure_live_account(
         "acc-keep",
         "ctrader",
         name="keep",
@@ -2049,7 +2051,7 @@ def test_discovery_does_not_erase_a_stored_identity(isolated_db, monkeypatch) ->
     )
 
     with _db_core.get_session() as session:
-        row = session.get(database.LiveAccountModel, "acc-keep")
+        row = session.get(LiveAccountModel, "acc-keep")
         assert row.name == "renamed", "the observed field should still be updated"
         assert row.ctid == "ctid-keep"
         assert row.broker_login == "login-keep"
@@ -2167,7 +2169,7 @@ def test_arming_an_internal_source_deployment_is_refused_by_the_api(
 
     # The refusal is on the audit record, so "who tried to arm this" is
     # answerable after the fact.
-    from shared.database import list_live_control_audit
+    from live_runner.control_state import list_live_control_audit
 
     entries = [
         entry
@@ -2225,7 +2227,9 @@ def test_a_submission_claim_expires_while_the_first_submit_is_still_running(
     # first claim here uses a short TTL and the second a long one. A fake clock
     # moves the lease past its TTL without a real sleep.
     now = [_db_core._utcnow_naive()]
-    monkeypatch.setattr(database_module, "_utcnow_naive", lambda: now[0])
+    import live_runner.deployments_store as _deployments_store
+
+    monkeypatch.setattr(_deployments_store, "_utcnow_naive", lambda: now[0])
     first = database_module.claim_live_deployment_submission(
         deployment_id, "token-first", ttl_seconds=0.3
     )
@@ -2577,7 +2581,7 @@ def test_an_omitted_confirmation_reports_428_precondition_required(
     # A skipped confirmation is a live-control attempt like any other and must
     # land on the audit trail: this is how "something tried to arm this" is
     # answerable after the fact.
-    from shared.database import list_live_control_audit
+    from live_runner.control_state import list_live_control_audit
 
     entries = [
         entry
@@ -2630,7 +2634,7 @@ def test_a_refused_repoint_is_audited(isolated_db_sandbox):
 
     assert response.status_code == 400, response.text
 
-    from shared.database import list_live_control_audit
+    from live_runner.control_state import list_live_control_audit
 
     entries = [
         entry
@@ -3236,7 +3240,7 @@ def test_a_repoint_of_an_active_deployment_is_refused(isolated_db_sandbox, monke
         "an ACTIVE re-point must be refused before spending a broker round-trip"
     )
 
-    from shared.database import list_live_control_audit
+    from live_runner.control_state import list_live_control_audit
 
     entries = [
         entry
@@ -3273,7 +3277,7 @@ def test_a_repoint_is_refused_when_the_broker_cannot_confirm_the_target(
     assert "demo account" in response.json()["detail"]
     assert database_module.get_live_deployment(did).account_id == "acc-old"
 
-    from shared.database import list_live_control_audit
+    from live_runner.control_state import list_live_control_audit
 
     entries = [
         entry
@@ -3364,7 +3368,7 @@ def test_an_acknowledged_expired_lease_allows_the_repoint_and_is_audited(
     # it would make every later control read the outcome as unknown forever.
     assert database_module.list_live_deployment_submission_claims(did) == []
 
-    from shared.database import list_live_control_audit
+    from live_runner.control_state import list_live_control_audit
 
     entries = [
         entry
