@@ -295,7 +295,14 @@ def cell_job_spec(
                     "from": range_start.isoformat(),
                     "to": range_end.isoformat(),
                 },
-                "data": {"source": source, "manifest_sha": manifest_sha},
+                # ``root`` records the store the pin was taken against;
+                # ``run_job`` refuses the spec if it is run against a
+                # different root, so pin-root and run-root cannot diverge.
+                "data": {
+                    "source": source,
+                    "manifest_sha": manifest_sha,
+                    "root": str(root),
+                },
                 "fills": "bid_ask",
                 "initial_capital": float(capital),
                 "risk_per_trade_pct": risk_per_trade_pct,

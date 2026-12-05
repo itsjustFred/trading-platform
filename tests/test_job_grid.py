@@ -88,6 +88,9 @@ def test_cell_job_spec_builds_pinned_single_job_spec(store):
     assert spec.range.end.isoformat() == "2024-06-30"
     assert spec.data.source == "testsrc"
     assert spec.data.manifest_sha == sha
+    # The pin records the store it was taken against so ``run_job`` can
+    # refuse a mismatched run root.
+    assert Path(spec.data.root).resolve() == data_root.resolve()
     assert spec.fills == "bid_ask"
     assert spec.initial_capital == 100_000.0
     assert spec.risk_per_trade_pct == 0.01
@@ -1416,6 +1419,24 @@ def test_backtest_grid_cell_marks_spec_inexpressible(
     assert artifact.meta.data["spec_inexpressible"] is True
 
 
+def test_run_job_refuses_spec_pinned_against_a_different_data_root(
+    store, tmp_path
+):
+    """Pin-root and run-root are one contract: a spec pinned against
+    store A must not run against store B — that would publish "ok"
+    results on data the manifest pin never proved. The refusal is a
+    ``JobSpecError`` (loud cell failure), NOT ``ManifestMismatchError``
+    (which grid cells degrade to the unpinned legacy path on)."""
+    data_root, _sha = store
+    spec = cell_job_spec(**_cell_kwargs(data_root))
+    assert spec is not None
+    other_root = tmp_path / "other-store"
+    other_root.mkdir()
+
+    with pytest.raises(rjob.JobSpecError, match=r"spec\.data\.root"):
+        rjob.run_job(spec, tmp_path / "out", data_dir=other_root)
+
+
 def test_run_cell_job_forwards_data_root_to_run_job(monkeypatch):
     """``run_cell_job`` shares ``cell_job_spec``'s ``data_root`` name so a
     caller cannot pin store A and silently run store B: whatever root the
@@ -1604,7 +1625,7 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
     # Routing-provenance stamps are cell-runner metadata, not market data:
     # the forced-legacy run is spec-inexpressible by construction while
     # the routed run is pinned, so the markers legitimately differ.
-    for marker in ("pin_fallback", "spec_inexpressible"):
+    for marker in ("pin_fallback", "spec_inexpressible", "subprocess_unpinned"):
         legacy_data.pop(marker, None)
         job_data.pop(marker, None)
     assert legacy_meta == job_meta
@@ -1636,7 +1657,7 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
     ) = job_sqlite
     assert legacy_trades == job_trades
     assert legacy_equity == job_equity
-    for marker in ("pin_fallback", "spec_inexpressible"):
+    for marker in ("pin_fallback", "spec_inexpressible", "subprocess_unpinned"):
         legacy_row_data.pop(marker, None)
         job_row_data.pop(marker, None)
     for key, value in legacy_row_data.items():

@@ -433,11 +433,15 @@ def _init_cell_result(request: CellRequest) -> dict[str, Any]:
                 backtest_result.save(path)
                 result.update(read_backtest_stats(path))
                 # Routing provenance lives on the artifact (``pin_fallback``
-                # is stamped by the cell body, ``spec_inexpressible`` by
-                # both cell bodies and the subprocess stamp) — copy it onto
-                # the reused row or a resumed grid would report zero
+                # and ``spec_inexpressible`` are stamped by the cell body,
+                # ``subprocess_unpinned`` by the subprocess stamp) — copy it
+                # onto the reused row or a resumed grid would report zero
                 # unpinned cells for artifacts that ran unpinned.
-                for marker in ("pin_fallback", "spec_inexpressible"):
+                for marker in (
+                    "pin_fallback",
+                    "spec_inexpressible",
+                    "subprocess_unpinned",
+                ):
                     if existing_meta.get(marker):
                         result[marker] = True
                 result.update(
@@ -793,10 +797,12 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
         # never expressible carry no marker — they are legacy by design,
         # not degraded.
         **({"pin_fallback": True} if pin_fallback else {}),
-        # Routing provenance: the cell ran without a manifest pin —
-        # either the spec could not express it at all, or the subprocess
-        # path never attempted one. Mutually exclusive with
-        # ``pin_fallback`` (a spec WAS built and its pin failed).
+        # Routing provenance: the spec could not express this cell at
+        # all, so it ran unpinned by definition. Mutually exclusive with
+        # ``pin_fallback`` (a spec WAS built and its pin failed) and with
+        # ``subprocess_unpinned`` (the subprocess path never attempts a
+        # spec — a distinct marker so --subprocess grids do not inflate
+        # this count).
         **({"spec_inexpressible": True} if spec_inexpressible else {}),
     }
 
@@ -924,13 +930,14 @@ def run_one_backtest(
             # stamps it here. An unstamped artifact is a cell the next
             # --resume must refuse, so it is a failed cell, not a slow one.
             # The subprocess path never attempts ``cell_job_spec`` — every
-            # subprocess cell ran without a manifest pin, so it carries the
-            # same ``spec_inexpressible`` marker an in-process cell whose
-            # spec returned None carries; the grid summary counts it and a
-            # later --resume rebuilds the marker from the artifact.
+            # subprocess cell ran without a manifest pin BY REQUESTED MODE,
+            # so it carries ``subprocess_unpinned`` (not
+            # ``spec_inexpressible``, which stays meaningful as "the spec
+            # could not express this cell"); the grid summary counts it
+            # and a later --resume rebuilds the marker from the artifact.
             identity = _cell_identity(request, resolved_start, resolved_end)
             if not _stamp_cell_identity(
-                path, identity, extra_meta={"spec_inexpressible": True}
+                path, identity, extra_meta={"subprocess_unpinned": True}
             ):
                 result["status"] = "failed"
                 result["error"] = (
@@ -940,7 +947,7 @@ def run_one_backtest(
                 return result
             result.update(read_backtest_stats(path))
             result["grid_identity"] = identity["fingerprint"]
-            result["spec_inexpressible"] = True
+            result["subprocess_unpinned"] = True
             result["status"] = "ok"
         else:
             result["status"] = "failed"
@@ -982,6 +989,7 @@ def write_matrix_csv(output_dir: Path, rows: list[dict[str, Any]]) -> Path:
         "grid_identity",
         "pin_fallback",
         "spec_inexpressible",
+        "subprocess_unpinned",
         "output",
         "error",
     ]
@@ -1143,12 +1151,17 @@ def run_backtest_grid(
         1 for row in rows if row.get("pin_fallback")
     )
     # Cells the spec could not express at all — unpinned legacy path by
-    # definition (in-process cells only; the subprocess path never
-    # attempts the spec, and failed cells report status=failed already).
-    # A nonzero count means the grid published "ok" rows without the #556
-    # pin guarantee.
+    # definition (in-process cells only; failed cells report
+    # status=failed already). A nonzero count means the grid published
+    # "ok" rows without the #556 pin guarantee.
     summary["spec_inexpressible_cells"] = sum(
         1 for row in rows if row.get("spec_inexpressible")
+    )
+    # ``--subprocess`` cells never attempt the spec — unpinned by the
+    # requested mode, counted separately so they cannot mask (or be
+    # masked by) genuinely inexpressible in-process cells.
+    summary["subprocess_unpinned_cells"] = sum(
+        1 for row in rows if row.get("subprocess_unpinned")
     )
     if summary["spec_inexpressible_cells"]:
         # An unpinned grid must be loud, not just countable.
@@ -1157,6 +1170,13 @@ def run_backtest_grid(
             "spec-inexpressible and ran unpinned (legacy path — no "
             "manifest pin, no bid_ask enforcement)",
             summary["spec_inexpressible_cells"],
+            summary["requested"],
+        )
+    if summary["subprocess_unpinned_cells"]:
+        logger.info(
+            "backtest_grid: %d/%d cells ran via --subprocess without a "
+            "manifest pin (requested mode — no pin, no bid_ask enforcement)",
+            summary["subprocess_unpinned_cells"],
             summary["requested"],
         )
     summary["matrix_csv"] = str(write_matrix_csv(output_dir, rows))

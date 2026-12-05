@@ -200,12 +200,19 @@ class JobDateRange(BaseModel):
 
 
 class JobData(BaseModel):
-    """The pinned OHLCV store selection: source plus manifest content hash."""
+    """The pinned OHLCV store selection: source plus manifest content hash.
+
+    ``root`` records the data root the pin was taken against (empty means
+    "unspecified — legacy specs"). ``run_job`` refuses a spec whose pin
+    root does not resolve to the same store it was asked to read, so a
+    caller cannot pin store A and run store B.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     source: str = Field(min_length=1)
     manifest_sha: str
+    root: str = ""
 
     @field_validator("source")
     @classmethod
@@ -963,6 +970,19 @@ def run_job(
         )
 
     data_root = Path(data_dir) if str(data_dir or "").strip() else DATA_DIR
+    pinned_root = str(job.data.root or "").strip()
+    if pinned_root and Path(pinned_root).resolve() != data_root.resolve():
+        # The manifest pin was taken against a different store than the
+        # one this run would read — running anyway would publish "ok"
+        # results on data the pin never proved. JobSpecError, NOT
+        # ManifestMismatchError: this is a caller bug, and grid cells
+        # degrade to the unpinned legacy path on the latter — exactly the
+        # silent divergence the pin exists to prevent.
+        raise JobSpecError(
+            f"spec.data.root {pinned_root!r} does not resolve to the data "
+            f"root {data_root} this run uses — the manifest pin covers a "
+            "different store; refusing to run"
+        )
     verify_manifest_pin(data_root, job.data.source, job.data.manifest_sha)
 
     # Fail before the engine loads bars when the pinned manifest declares no
