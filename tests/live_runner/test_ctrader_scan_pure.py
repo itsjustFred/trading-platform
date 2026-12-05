@@ -268,12 +268,15 @@ def test_pending_ranges_result_sorted_newest_first() -> None:
 
 # ─── broker_close_deal_retry_ranges ──────────────────────────────────────────
 
+def _ts(deal: Any) -> int:
+    return scan.resolve_execution_timestamp_ms(order=None, deal=deal)
+
 
 def test_deal_retry_ranges_timestamped_deal_gets_margin_window() -> None:
     ts = 1_700_000_000_000
     deal = _deal(executionTimestamp=ts, utcLastUpdateTimestamp=0)
     assert scan.broker_close_deal_retry_ranges(
-        [deal], {}, floor_ms=FLOOR, now_ms=NOW
+        [deal], {}, _ts, floor_ms=FLOOR, now_ms=NOW
     ) == [[ts - RETRY_MARGIN_MS, ts + RETRY_MARGIN_MS]]
 
 
@@ -284,6 +287,7 @@ def test_deal_retry_ranges_falls_back_to_scan_window_then_band() -> None:
     ranges = scan.broker_close_deal_retry_ranges(
         [untimestamped, unknown],
         {id(untimestamped): scan_window},
+        _ts,
         floor_ms=FLOOR,
         now_ms=NOW,
     )
@@ -294,7 +298,8 @@ def test_deal_retry_ranges_falls_back_to_scan_window_then_band() -> None:
 
 def test_deal_retry_ranges_empty_subset() -> None:
     assert (
-        scan.broker_close_deal_retry_ranges([], {}, floor_ms=FLOOR, now_ms=NOW) == []
+        scan.broker_close_deal_retry_ranges([], {}, _ts, floor_ms=FLOOR, now_ms=NOW)
+        == []
     )
 
 

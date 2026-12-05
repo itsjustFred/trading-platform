@@ -39,7 +39,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -437,6 +437,7 @@ def broker_close_scan_pending_ranges(
 def broker_close_deal_retry_ranges(
     deal_subset: list[Any],
     deal_scan_ranges: dict[int, list[int]],
+    resolve_timestamp_ms: Callable[[Any], int],
     *,
     floor_ms: int,
     now_ms: int,
@@ -447,6 +448,9 @@ def broker_close_deal_retry_ranges(
     transient flag retry uses; one without falls back to the scan window
     that returned it (a superset, at most one extra deal-list request),
     and finally to the whole scanned band rather than being lost.
+    ``resolve_timestamp_ms`` is the caller's deal-timestamp reader - the
+    mixin passes ``self._resolve_execution_timestamp_ms`` so the adapter
+    member stays the single dispatch point (#539 pre-mortem).
 
     ``deal_scan_ranges`` is keyed by ``id(deal)``, so every deal in
     ``deal_subset`` must still be alive when this runs - the reconcile
@@ -455,7 +459,7 @@ def broker_close_deal_retry_ranges(
     """
     ranges: list[list[int]] = []
     for deal in deal_subset:
-        timestamp_ms = resolve_execution_timestamp_ms(order=None, deal=deal)
+        timestamp_ms = resolve_timestamp_ms(deal)
         if timestamp_ms > 0:
             ranges.append(
                 [
@@ -2179,6 +2183,9 @@ class CTraderBrokerCloseScan:
         return broker_close_deal_retry_ranges(
             deal_subset,
             deal_scan_ranges,
+            lambda deal: self._resolve_execution_timestamp_ms(
+                order=None, deal=deal
+            ),
             floor_ms=floor_ms,
             now_ms=now_ms,
         )
