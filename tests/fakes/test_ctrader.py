@@ -1453,3 +1453,188 @@ def test_flatten_symbols_reports_a_post_close_order_whose_symbol_cannot_be_resol
         """
     ).format(repo=str(repo))
     _run_adapter_script(code, repo)
+
+
+def test_flatten_symbols_reports_a_position_that_arrives_during_the_closes() -> None:
+    """The position half of ``flatten_symbols`` is re-read after the closes.
+
+    cTrader's close has no second half to catch a position the broker never
+    closed, and ``cancel_open_orders`` carries no symbol scope, so the
+    symbol-flatten sweep reads the surviving book itself. This sweep's own
+    closed ids are evicted from that read - so what it can still report is a
+    position that was NOT there when the pre-close snapshot was taken: here a
+    sibling deployment opens one on the wanted symbol during the close
+    round-trips. Reporting it keeps the deployment unstamped; dropping the
+    post-close read from ``failed`` lets a position nobody verified read as
+    flat. Same subprocess constraint as the other adapter scenarios.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    code = textwrap.dedent(
+        """
+        import asyncio
+        import sys
+
+        sys.path.insert(0, {repo!r})
+        from tests.fakes.ctrader import (
+            FakeCTraderBroker,
+            FakeCTraderSymbol,
+            fake_ctrader_transport,
+        )
+        from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+        class SiblingOpensDuringTheCloseBroker(FakeCTraderBroker):
+            \"\"\"A sibling opens EURUSD while this sweep's close is in flight.\"\"\"
+
+            def _req_ClosePositionReq(self, request):
+                self._open_position(
+                    position_id=600001,
+                    symbol_name="EURUSD",
+                    symbol_id=1,
+                    side=1,
+                    volume=10_000,
+                    price=1.1,
+                )
+                return super()._req_ClosePositionReq(request)
+
+        broker = SiblingOpensDuringTheCloseBroker(
+            account_id=46736452,
+            symbols=[FakeCTraderSymbol.fx("EURUSD", 1)],
+            mark_prices={{"EURUSD": 1.1}},
+            positions=[
+                {{
+                    "symbol": "EURUSD",
+                    "position_id": 500001,
+                    "side": 1,
+                    "volume": 50_000,
+                    "entry_price": 1.1,
+                }}
+            ],
+        )
+        with fake_ctrader_transport(broker) as (b, client):
+            adapter = CTraderLiveAdapter(
+                app_id="app",
+                app_secret="secret",
+                access_token="token",
+                account_id="46736452",
+                demo=True,
+                connect_max_attempts=1,
+                connect_timeout_seconds=10,
+            )
+
+            async def main():
+                await adapter.connect()
+                outcome = await adapter.flatten_symbols(["EURUSD"])
+                assert not outcome.complete, outcome.describe()
+                assert any(
+                    item.startswith("EURUSD:still-open:600001")
+                    for item in outcome.failed
+                ), outcome.failed
+                # The sweep's own position is the one it closed; the arrival
+                # is still open, and this sweep did not claim to flatten it.
+                broker.advance(1.0)
+                positions = await adapter.get_positions()
+                assert [p["position_id"] for p in positions] == [600001], positions
+                await adapter.disconnect()
+
+            asyncio.run(main())
+        print("ok")
+        """
+    ).format(repo=str(repo))
+    _run_adapter_script(code, repo)
+
+
+def test_flatten_symbols_leaves_a_foreign_symbols_working_order_alone() -> None:
+    """The cancel half cancels only the wanted symbol's orders.
+
+    The netted shared-account sweep names a stopped deployment's exclusive
+    symbols, and its cancel half shares ``_cancel_working_detached_orders``
+    with the account-wide sweep. Scoping that shared helper to ``wanted`` is
+    the only thing stopping this sweep from cancelling a sibling's resting
+    order on a symbol it was never asked to touch - a cancelled limit is an
+    order the sibling has to replace by hand. Same subprocess constraint as
+    the other adapter scenarios.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    code = textwrap.dedent(
+        """
+        import asyncio
+        import sys
+        from types import SimpleNamespace
+
+        sys.path.insert(0, {repo!r})
+        from tests.fakes.ctrader import (
+            FakeCTraderBroker,
+            FakeCTraderSymbol,
+            fake_ctrader_transport,
+            _ORDER_TYPE_LIMIT,
+        )
+        from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+        broker = FakeCTraderBroker(
+            account_id=46736452,
+            symbols=[
+                FakeCTraderSymbol.fx("EURUSD", 1),
+                FakeCTraderSymbol.fx("GBPUSD", 2),
+            ],
+            mark_prices={{"EURUSD": 1.1, "GBPUSD": 1.3}},
+            positions=[
+                {{
+                    "symbol": "EURUSD",
+                    "position_id": 500001,
+                    "side": 1,
+                    "volume": 50_000,
+                    "entry_price": 1.1,
+                }}
+            ],
+        )
+        with fake_ctrader_transport(broker) as (b, client):
+            adapter = CTraderLiveAdapter(
+                app_id="app",
+                app_secret="secret",
+                access_token="token",
+                account_id="46736452",
+                demo=True,
+                connect_max_attempts=1,
+                connect_timeout_seconds=10,
+            )
+
+            async def main():
+                await adapter.connect()
+                # A sibling's resting limit on GBPUSD, far from the mark so it
+                # stays working: nothing in this sweep names GBPUSD.
+                spec = FakeCTraderSymbol.fx("GBPUSD", 2)
+                req = SimpleNamespace(
+                    symbolId=spec.symbol_id,
+                    volume=10_000,
+                    orderType=_ORDER_TYPE_LIMIT,
+                    limitPrice=1.05,
+                    tradeSide=1,
+                )
+                foreign = broker._accept_order(req, spec)
+                foreign_id = int(foreign.proto.orderId)
+
+                outcome = await adapter.flatten_symbols(["EURUSD"])
+                assert outcome.failed == (), outcome.describe()
+                assert outcome.unknown == (), outcome.describe()
+                broker.advance(1.0)
+                assert await adapter.get_positions() == []
+
+                # The only order still working is the sibling's: the sweep's
+                # own cancels settled, and nothing it did touched GBPUSD.
+                survivor = broker.orders[foreign_id]
+                assert int(survivor.proto.orderStatus) == 1, (
+                    "a foreign symbol's resting order must survive the sweep"
+                )
+                still_working = [
+                    int(order.proto.orderId)
+                    for order in broker.orders.values()
+                    if int(order.proto.orderStatus) == 1
+                ]
+                assert still_working == [foreign_id], still_working
+                await adapter.disconnect()
+
+            asyncio.run(main())
+        print("ok")
+        """
+    ).format(repo=str(repo))
+    _run_adapter_script(code, repo)
