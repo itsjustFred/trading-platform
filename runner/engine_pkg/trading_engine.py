@@ -4141,17 +4141,58 @@ class TradeEngine:
         )
         self._observe_loss_breaker(row, i)
 
+    def _mark_to_market_equity(self, row: pd.Series) -> float:
+        """Mark-to-market equity at ``row``'s close.
+
+        The same basis ``_update_equity`` reports (realized + unrealized
+        at the close) without its mfe/mae bookkeeping or equity-curve
+        append — used for the pre-entry breaker observation. Keep the
+        unrealized sum in lockstep with ``_update_equity``.
+        """
+        close_price = float(row["close"])
+        unrealized = 0.0
+        for position in self.positions:
+            if position.direction == "LONG":
+                unrealized += (
+                    close_price - position.entry_price
+                ) * position.remaining_qty
+            else:
+                unrealized += (
+                    position.entry_price - close_price
+                ) * position.remaining_qty
+        return self.config.initial_capital + self._realized_pnl + unrealized
+
+    def _observe_loss_breaker_mark(self, row: pd.Series, i: int) -> None:
+        """Pre-entry mark-to-market observation for ``rules.loss_breaker``.
+
+        Live's entry gate reads the freshest broker equity; observing the
+        current bar's mark-to-market BEFORE entry processing makes the
+        gate at least as strict as live at bar close — an entry signal on
+        the bar where equity first breaches is refused, not just entries
+        from the next bar. ``self.equity`` is updated to the same mark so
+        the gate's fail-closed read sees the freshest equity like live's;
+        ``_update_equity`` recomputes it (and appends the curve point) at
+        end of bar as before.
+        """
+        if self._loss_breaker_limits is None:
+            return
+        self.equity = self._mark_to_market_equity(row)
+        self._observe_loss_breaker(row, i)
+
     def _loss_breaker_refuses_entry(self) -> bool:
         """Whether ``rules.loss_breaker`` refuses a NEW entry right now.
 
         Live's entry gate observes the freshest equity then evaluates; the
-        backtest evaluates the series observed through the previous bar's
-        close — the entry bar's own equity is not yet observed when its
-        signal is processed (the documented bar-granularity approximation).
-        A latched kind refuses even after equity recovered: the daily
-        latch holds until the UTC rollover observation, the drawdown latch
-        for the rest of the run. An unusable equity or baseline fails
-        closed, exactly like live's ``state_unreadable``.
+        backtest evaluates the series observed through the current bar's
+        pre-entry mark-to-market — the entry bar's own close IS observed
+        before its signal is processed. What stays approximate is
+        intrabar: live polls inside the bar, so a loss that develops and
+        recovers within one bar is never seen (the approximation can be
+        lenient there). A latched kind refuses even after equity
+        recovered: the daily latch holds until the UTC rollover
+        observation, the drawdown latch for the rest of the run. An
+        unusable equity or baseline fails closed, exactly like live's
+        ``state_unreadable``.
         """
         limits = self._loss_breaker_limits
         if limits is None or not limits.enabled:
@@ -4556,6 +4597,11 @@ class TradeEngine:
             self._check_stops(row, i, next_time)
             # The parked signal exit (if any) was consumed at this bar's open.
             self._pending_signal_exit = False
+            # #431: observe the current bar's mark-to-market BEFORE entry
+            # processing — live's gate reads the freshest equity, so the
+            # breaker must see this bar's close-marked equity before
+            # resting fills and new entries are decided on it.
+            self._observe_loss_breaker_mark(row, i)
             self._fill_pending_orders(row, i, next_time)
             # A-H1: the fill bar itself can trade through the fresh stop/TP.
             # Positions opened above fill at this bar's open and were never

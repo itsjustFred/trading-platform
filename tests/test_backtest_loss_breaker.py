@@ -152,19 +152,21 @@ def test_daily_breaker_trips_and_halts_entries_until_utc_rollover():
     # Four pre-trip entries (bars 0-3, 500 units each once filled) lose
     # 2000 qty * (96-100) = -8000 by the flat-96 stretch: equity 92000 is
     # 8 % under the 100000 day-start — over the 5 % daily limit. The latch
-    # holds through bar 24 (first 2024-01-02 bar: the gate still sees the
-    # old day's latch) and the UTC rollover re-bases day-start to the last
-    # pre-boundary equity, so entries resume at bar 25.
+    # holds through bar 23; the pre-entry observation on bar 24 (the first
+    # 2024-01-02 bar) re-bases day-start to the last pre-boundary equity
+    # and clears the daily latch BEFORE that bar's entry is decided, so
+    # entries resume at bar 24 — live's rollover poll would clear the
+    # latch before the same entry too.
     entry_bars = {0, 1, 2, 3} | set(range(10, 30))
     result = _run_decline(
         entry_bars,
         rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
     )
     assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 1
-    # Entry signals on bars 10..24 are refused: 15 refused entries.
-    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 15
-    # The four pre-trip positions plus ONE post-reset entry (bar 25 fills
-    # at bar 26; later entries hit max_positions=5, not the breaker).
+    # Entry signals on bars 10..23 are refused: 14 refused entries.
+    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 14
+    # The four pre-trip positions plus ONE post-reset entry (bar 24 fills
+    # at bar 25; later entries hit max_positions=5, not the breaker).
     assert len(result.trades) == 5
     post_reset = [
         t for t in result.trades if t.entry_time >= "2024-01-02"
@@ -174,14 +176,35 @@ def test_daily_breaker_trips_and_halts_entries_until_utc_rollover():
 
 def test_daily_breaker_refuses_every_entry_while_latched():
     # Three pre-trip entries build the losing position; every entry
-    # signal inside the latch window is refused — none may trade.
+    # signal inside the latch window is refused — none may trade. The
+    # UTC rollover clears the daily latch on bar 24's pre-entry
+    # observation, so bars 24+ are outside the window.
     entry_bars = {0, 1, 2} | set(range(10, 25))
     result = _run_decline(
         entry_bars,
         rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
     )
     assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 1
-    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 15
+    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 14
+    assert len(result.trades) == 4
+
+
+def test_entry_on_the_trip_bar_itself_is_refused():
+    # The breaker observes the current bar's mark-to-market BEFORE entry
+    # processing: an entry signal on the bar where equity first breaches
+    # is refused, not just entries from the next bar. Live's gate reads
+    # the freshest equity — the old previous-bar-close gate let one more
+    # entry through than live would on exactly this bar.
+    #
+    # Bar 9's close (96) is the first bar under the 5 % daily limit
+    # (equity 94000 vs 100000 day-start); its entry signal must refuse.
+    result = _run_decline(
+        {0, 1, 2, 9},
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 1
+    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 1
+    # Only the three pre-trip entries traded.
     assert len(result.trades) == 3
 
 

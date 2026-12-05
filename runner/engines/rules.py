@@ -106,17 +106,27 @@ class LossBreakerRule(BaseModel):
       equity ever observed. The latch never resets inside a run — live
       clears it only via the operator ``reset-drawdown`` command, which a
       backtest has no equivalent of (live default 0.20).
-    - A breach refuses NEW entries only — exits are never blocked and
-      resting orders already submitted still fill, the same PAUSED
-      semantics live has. Entries are gated on the breaker state observed
-      through the previous bar's close: the entry bar's own equity is not
-      yet observed when its signal is processed, and live's entry gate
-      reads the freshest equity — this is the documented bar-granularity
-      approximation.
+    - A breach refuses NEW entries only — exits are never blocked. On a
+      NEW latch every working pending entry order is cancelled (live
+      does the same once #562 lands: resting pending entries are
+      cancelled on a breaker trip and on PAUSED) while positions stay
+      open. Entries are gated on the breaker state observed through the
+      CURRENT bar's pre-entry mark-to-market — the entry bar's own
+      close-marked equity is observed before its signal is processed,
+      matching live's freshest-equity read at bar close. What stays
+      approximate is intrabar: live polls inside the bar, so a loss
+      that develops and recovers within one bar is never seen — the
+      approximation can be lenient there.
     - ``flatten_on_trip`` is the prop-firm extension live does not have:
       on a NEW breach latch every open position is closed at that bar's
       close (``exit_reason="loss_breaker"``) and resting entry orders are
       cancelled. Default ``False`` keeps live semantics exactly.
+
+    Single-symbol runs only: ``NativeAdapter`` refuses the rule on a
+    multi-symbol config — each engine would measure the breaker on its
+    own equity curve against the full capital, which under-trips on a
+    portfolio (an account-level breaker on the shared-equity replay is
+    follow-up work on #431).
 
     ``enabled: false`` observes but never refuses — the stats keys are
     still published so a ruled run always reports its counters.
