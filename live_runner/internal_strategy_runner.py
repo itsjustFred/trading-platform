@@ -999,7 +999,7 @@ class InternalStrategyRunner:
                 if is_bool_value(qty):
                     self._report_once(
                         deployment_id,
-                        f"broker_position_qty:{symbol}",
+                        f"broker_position_qty:{symbol}:{int(datetime.now(timezone.utc).timestamp() // 900)}",
                         "Broker position qty is a boolean; counting the "
                         "position as held so no duplicate entry fires",
                         level="warning",
@@ -1016,7 +1016,7 @@ class InternalStrategyRunner:
                     # branches (pre-mortem on #601).
                     self._report_once(
                         deployment_id,
-                        f"broker_position_qty:{symbol}",
+                        f"broker_position_qty:{symbol}:{int(datetime.now(timezone.utc).timestamp() // 900)}",
                         "Broker position row states no qty; counting the "
                         "position as held so no duplicate entry fires",
                         level="warning",
@@ -1535,7 +1535,7 @@ class InternalStrategyRunner:
                 # broker-side protective stop still guards it.
                 self._report_once(
                     state_key[0],
-                    f"unusable_close:{state_key[1]}:{_iso(close_time)}",
+                    f"unusable_close:{state_key[1]}:{int(close_time.timestamp() // 900)}",
                     "Internal strategy bar has an unusable close; the bar's "
                     "entry and exit signals are skipped",
                     deployment_id=state_key[0],

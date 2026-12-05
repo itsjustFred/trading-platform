@@ -652,3 +652,13 @@ def test_usable_cap_number_callers_are_pinned() -> None:
         if pattern.search(section) and "def _usable_cap_number" not in section.split("\n", 1)[0]
     }
     assert calling == {"safe_max_leverage", "_safe_used_margin", "_adapter_qty_step"}
+
+
+def test_caller_fraction_limit_accepts_inf_as_uncapped() -> None:
+    """``_caller_fraction_limit`` deliberately keeps ``+inf`` as the
+    documented "uncapped" value while ``_finite_number`` refuses it —
+    pin the asymmetry so a "unify the helpers" edit cannot silently turn
+    an uncapped limit into a refusal (pre-mortem on #601)."""
+    assert RiskEngine._caller_fraction_limit(math.inf, "max_notional") == math.inf
+    with pytest.raises(ValueError):
+        RiskEngine._finite_number(math.inf, "market_price")
