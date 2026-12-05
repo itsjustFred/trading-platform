@@ -3082,6 +3082,75 @@ def test_entry_cancel_waits_on_the_account_lock(
     assert cancelled == [({"sig-open"}, "AAPL")]
 
 
+def test_entry_cancel_gate_verdict_is_read_after_the_account_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A shutdown requested while the cancel queues on the account lock must
+    still refuse it: the gate verdict is read after the lock is held, so it
+    cannot go stale across the wait. With the gate outside the lock the
+    admit would be taken before the queue and the cancel would slip through
+    while the drain is already closing connections."""
+    import contextlib
+    import logging
+
+    import live_runner.internal_strategy_runner as runner_mod
+    from live_runner.account_order_lock import account_order_placement
+    from live_runner.base_adapter import ControlOutcome
+
+    events: list[str] = []
+    admitted = True
+
+    @contextlib.asynccontextmanager
+    async def _gate():
+        events.append("gate-enter")
+        yield admitted
+        events.append("gate-exit")
+
+    class _RecordingCancelAdapter(FakeAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            events.append("cancel_orders")
+            return ControlOutcome(completed=1)
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_order_refs",
+        lambda deployment_id, symbol=None: {"sig-open"},
+    )
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(
+        submit,
+        path=path,
+        module=_module_with(_exit_only_strategy),
+        mutation_gate=_gate,
+    )
+    deployment = _deployment()
+    adapter = _RecordingCancelAdapter()
+
+    async def scenario() -> None:
+        nonlocal admitted
+        async with account_order_placement(str(deployment.account_id)):
+            task = asyncio.create_task(
+                runner._cancel_working_entry_orders(adapter, deployment, "AAPL")
+            )
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            # Still queued on the lock: the gate must not have been entered
+            # yet - its verdict has to be read after the wait, not before.
+            assert events == []
+            admitted = False  # shutdown lands during the lock wait
+        await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(scenario())
+
+    assert events == ["gate-enter", "gate-exit"]
+    skipped = [
+        r for r in caplog.records if "skipped cancelling" in r.getMessage()
+    ]
+    assert len(skipped) == 1
+    assert skipped[0].levelno == logging.WARNING
+
+
 class _PositionMappingAdapter(FakeAdapter):
     """FakeAdapter that can prove lot->position mapping like a hedging book.
 
