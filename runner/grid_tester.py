@@ -15,8 +15,8 @@ from uuid import uuid4
 from runner.approval_gate import require_generated_strategy_approval
 from runner.cli import get_engine
 from runner.run_request import EngineRunRequest, build_backtest_config
+from shared.backtest_store import get_grid_results
 from shared.constants import DATA_DIR
-from shared.database import get_grid_results
 from shared.strategy_registry import find_strategy_entry
 
 GRID_RESULTS_DIR = DATA_DIR / "grid_results"
@@ -183,7 +183,7 @@ def _persist_grid_result(payload: dict[str, Any]) -> None:
     output_path = GRID_RESULTS_DIR / f"{payload['id']}.json"
     output_path.write_text(json.dumps(payload, indent=2))
 
-    from shared.database import save_grid_result as _save_grid_result
+    from shared.backtest_store import save_grid_result as _save_grid_result
 
     _save_grid_result(
         grid_id=payload["id"],

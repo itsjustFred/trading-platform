@@ -61,6 +61,21 @@ from live_runner.alpaca_adapter import (
 from live_runner.market_data_stream import LiveMarketDataStreamService
 from shared import ohlcv_store
 from shared.atomic_io import write_text_atomically
+
+# Re-exported for ``_vh.<name>`` access from viewer routers.
+from shared.backtest_store import delete_backtest as delete_backtest  # noqa: F401, PLC2701
+from shared.backtest_store import delete_portfolio as delete_portfolio_record  # noqa: F401, PLC2701
+from shared.backtest_store import (
+    list_backtest_metadata_rows,
+    load_backtest_equity_preview_map,
+    load_backtest_equity_preview_points,
+    load_backtest_metadata_row,
+    load_backtest_result,
+    save_result_to_sqlite,
+)
+from shared.backtest_store import (
+    list_portfolios as list_portfolio_records,
+)
 from shared.constants import (
     DATA_DIR as RESOLVED_DATA_DIR,
 )
@@ -73,33 +88,15 @@ from shared.constants import (
 )
 from shared.database import (
     BROKER_CLOSE_SIGNAL_SOURCE,
-    delete_background_task_record,
-    get_background_task_record,
     get_live_account,
-    list_background_task_records,
-    list_backtest_metadata_rows,
     list_live_deployments_for_account,
     list_live_signal_executions_for_deployments,
     list_live_signals_for_deployments,
-    load_backtest_equity_preview_map,
-    load_backtest_equity_preview_points,
-    load_backtest_metadata_row,
-    load_backtest_result,
-    normalize_task_status,
-    save_result_to_sqlite,
-    upsert_background_task_record,
 )
-from shared.database import (
-    DB_PATH as BACKTEST_DB_PATH,
-)
-
-# Re-exported for ``_vh.<name>`` access from viewer routers.
-from shared.database import delete_backtest as delete_backtest  # noqa: F401, PLC2701
-from shared.database import delete_portfolio as delete_portfolio_record  # noqa: F401, PLC2701
 from shared.database import list_live_accounts as list_live_accounts  # noqa: F401, PLC2701
 from shared.database import list_live_deployments as list_live_deployments  # noqa: F401, PLC2701
-from shared.database import (
-    list_portfolios as list_portfolio_records,
+from shared.db.core import (
+    DB_PATH as BACKTEST_DB_PATH,
 )
 from shared.logging import (
     get_logger,
@@ -130,6 +127,13 @@ from shared.strategy_registry import (
     strategy_identifier_aliases,
     strategy_relative_file,
     strategy_slug_for_path,
+)
+from shared.tasks_store import (
+    delete_background_task_record,
+    get_background_task_record,
+    list_background_task_records,
+    normalize_task_status,
+    upsert_background_task_record,
 )
 from signal_bots.registry import get_signal_processor as get_signal_processor  # noqa: F401, PLC2701
 from viewer import (

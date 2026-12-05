@@ -39,6 +39,7 @@ import live_runner.daemon as daemon
 import viewer.http_helpers
 import viewer.routers.live
 from live_runner.base_adapter import BaseLiveAdapter, LiveQuote
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig, LiveSignal
 from tests.builders import make_live_deployment, make_live_signal
 
@@ -392,8 +393,8 @@ def test_entry_gate_settings_validator_defaults():
 
 
 def _seed_account(database, account_id: str) -> None:
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(
             database.LiveAccountModel(
                 id=account_id, broker="alpaca", name="paper", is_demo=True

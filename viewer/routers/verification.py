@@ -16,14 +16,14 @@ from fastapi import (
 from pydantic import Field as PydanticField
 from sqlmodel import SQLModel
 
-from shared.database import (
-    list_verification_evidence_records,
-    list_verification_evidence_summary,
-    upsert_verification_evidence,
-)
 from shared.models import (
     VerificationEvidenceRecord,
     VerificationEvidenceSummary,
+)
+from shared.tasks_store import (
+    list_verification_evidence_records,
+    list_verification_evidence_summary,
+    upsert_verification_evidence,
 )
 from viewer import http_helpers as _vh
 

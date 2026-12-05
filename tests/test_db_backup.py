@@ -533,10 +533,10 @@ def test_daemon_lock_path_is_the_shared_single_spelling(db_path: Path) -> None:
     """The backup probes the same lock file the daemon takes (#313, G21).
 
     ``db_backup.daemon_lock_path`` and ``daemon_supervisor.daemon_lock_path``
-    both resolve through ``shared.database.database_lock_path``: one formula,
+    both resolve through ``_db_core.database_lock_path``: one formula,
     so a rename cannot leave the restore probing a file no daemon holds.
     """
-    from shared.database import database_lock_path
+    from shared.db.core import database_lock_path
 
     assert db_backup.daemon_lock_path(db_path) == database_lock_path(db_path)
     resolved = db_path.resolve()

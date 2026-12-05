@@ -43,13 +43,11 @@ os.environ.setdefault("TRADING_DATA_DIR", str(DATA_DIR))
 LOG_DIR = RESOLVED_LOG_DIR
 os.environ.setdefault("LOG_DIR", str(LOG_DIR))
 
-from shared.database import (
-    init_db,
-    mark_background_tasks_interrupted,
-    migrate_json_to_sqlite,
-)
+from shared.backtest_store import migrate_json_to_sqlite
+from shared.db.core import init_db
 from shared.logging import ensure_log_dir, get_logger
 from shared.sentry import initialize_sentry
+from shared.tasks_store import mark_background_tasks_interrupted
 from viewer import http_helpers as _vh
 from viewer import state as _viewer_state
 from viewer.routers import (

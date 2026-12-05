@@ -10,10 +10,10 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-from shared.models import BacktestMeta, BacktestResult, Trade, TradeExit
 import viewer.http_helpers
 import viewer.routers.backtests
 import viewer.routers.portfolios
+from shared.models import BacktestMeta, BacktestResult, Trade, TradeExit
 
 
 def _trade(trade_id: int, pnl: float) -> Trade:
@@ -205,7 +205,7 @@ def test_viewer_trade_risk_uses_realized_evidence_only():
 
 
 def test_database_risk_fallback_preserves_policy_values():
-    from shared.database import _apply_backtest_trade_risk_fallbacks
+    from shared.backtest_store import _apply_backtest_trade_risk_fallbacks
 
     row = SimpleNamespace(
         meta={
@@ -221,7 +221,7 @@ def test_database_risk_fallback_preserves_policy_values():
 
 
 def test_database_risk_fallback_accepts_explicit_realized_values():
-    from shared.database import _apply_backtest_trade_risk_fallbacks
+    from shared.backtest_store import _apply_backtest_trade_risk_fallbacks
 
     row = SimpleNamespace(
         meta={
@@ -267,7 +267,6 @@ def test_core_stats_payload_preserves_zero_net_pnl_for_flat_trade():
 
 
 def test_portfolio_summary_preserves_zero_pnl_trade_count():
-    import viewer.main as viewer_app_module
 
     summary = viewer.http_helpers._portfolio_summary_from_payload(
         {
@@ -321,7 +320,6 @@ def test_backtest_summary_keeps_an_undefined_metric_absent():
     is listed as a measured result. The list payload has to carry the absence
     through to the client, which renders it as unavailable.
     """
-    import viewer.main as viewer_main_module
 
     summary = viewer.routers.backtests._backtest_summary_from_meta(
         {
@@ -350,7 +348,6 @@ def test_backtest_summary_keeps_unmeasured_total_pnl_null():
     unmeasurable; the null convention applies here too. A measured
     ``total_return`` still yields net_profit_pct when pnl is absent.
     """
-    import viewer.main as viewer_main_module
 
     unmeasured = viewer.routers.backtests._backtest_summary_from_meta(
         {
@@ -377,7 +374,7 @@ def test_backtest_summary_keeps_unmeasured_total_pnl_null():
 
 def test_undefined_metrics_are_not_published_as_zero():
     """The database layer must tell "declared undefined" from "computed as 0"."""
-    from shared.database import _stat_number_or_undefined
+    from shared.backtest_store import _stat_number_or_undefined
 
     assert _stat_number_or_undefined({"undefined_metrics": ["psr"]}, "psr", 0.0) is None
     # A producer that named the metric with a real zero keeps that zero.
@@ -394,7 +391,7 @@ def test_non_finite_stats_are_not_published_as_measurements():
     an impossibly good Sharpe. Both mean "could not compute", so they resolve to
     None like a named undefined metric - not to the caller's default.
     """
-    from shared.database import _stat_number_or_undefined
+    from shared.backtest_store import _stat_number_or_undefined
 
     for value in (float("nan"), float("inf"), float("-inf"), "n/a"):
         assert _stat_number_or_undefined({"sharpe_ratio": value}, "sharpe_ratio", 0.0) is None
@@ -443,7 +440,6 @@ def test_compare_payload_keeps_an_undefined_metric_absent(monkeypatch):
     side-by-side view then ranked a run that could not be measured. The payload
     carries null instead, and a real zero survives as zero.
     """
-    import viewer.main as viewer_main_module
 
     result = _result([])
     result.stats = {
@@ -565,7 +561,6 @@ def test_backtest_all_item_preserves_an_undefined_cagr():
     `_safe_float(meta.get("cagr"), 0.0)` made an empty or too-short run render a
     green "+0.00%" next to Sharpe/PSR/p-value that correctly read "N/A".
     """
-    import viewer.main as viewer_main_module
 
     item = viewer.routers.backtests._backtest_all_item_from_meta(
         {
@@ -585,7 +580,6 @@ def test_backtest_all_item_keeps_unmeasured_return_and_drawdown_null():
     `_safe_float(..., 0.0)` folded a null total_return / max_drawdown into a
     measured-looking 0%, so the list ranked the row as a real result.
     """
-    import viewer.main as viewer_main_module
 
     item = viewer.routers.backtests._backtest_all_item_from_meta(
         {
@@ -602,7 +596,6 @@ def test_backtest_all_item_keeps_unmeasured_return_and_drawdown_null():
 
 
 def test_backtest_all_item_keeps_measured_return_and_drawdown():
-    import viewer.main as viewer_main_module
 
     item = viewer.routers.backtests._backtest_all_item_from_meta(
         {
@@ -620,7 +613,6 @@ def test_backtest_all_item_keeps_measured_return_and_drawdown():
 
 def test_portfolio_summary_preserves_an_undefined_p_value():
     """An empty portfolio has no p-value; 1.0 is the worst measured value."""
-    import viewer.main as viewer_main_module
 
     summary = viewer.http_helpers._portfolio_summary_from_payload(
         {
@@ -651,7 +643,6 @@ def test_empty_portfolio_does_not_invent_a_worst_case_psr_or_p_value():
     """
     from datetime import datetime, timezone
 
-    import viewer.main as viewer_main_module
 
     _correlation, _equity, stats = viewer.routers.portfolios._portfolio_combined_metrics(
         [],

@@ -32,6 +32,8 @@ from shared.database import (
     entries_halt_marker_is_halted,
     get_live_kill_switch_state,
     record_live_control_audit,
+)
+from shared.db.core import (
     utcnow_naive,
 )
 from viewer import http_helpers as _vh

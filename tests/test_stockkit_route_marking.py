@@ -15,6 +15,7 @@ from uuid import uuid4
 import pytest
 
 from live_runner.stockkit_routing import validate_stockkit_deployment_route
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig
 
 CHANNEL = "100000000000000001"
@@ -120,9 +121,9 @@ def test_an_unmarked_unknown_bot_is_a_normal_discord_bot() -> None:
 
 def test_creation_rejects_a_marked_unknown_route(isolated_db) -> None:
     database, _engine, _data_dir = isolated_db
-    database.init_db()
+    _db_core.init_db()
     account_id = "acc-stockkit-121"
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveAccountModel(
                 id=account_id,

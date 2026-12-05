@@ -20,6 +20,7 @@ from shared.database import (
     list_live_control_audit,
     read_live_kill_switch_scopes,
 )
+from shared.db import core as _db_core
 
 ACCOUNT = "acc-api"
 HALT_PATH = "/api/live/kill-switch/halt"
@@ -29,7 +30,7 @@ RESUME_PATH = "/api/live/kill-switch/resume"
 @pytest.fixture
 def client(isolated_db_sandbox):
     database, _engine, _data_dir = isolated_db_sandbox
-    database.init_db()
+    _db_core.init_db()
     database.ensure_live_account(ACCOUNT, "alpaca", is_demo=True)
     with TestClient(viewer_main_module.app) as test_client:
         yield test_client

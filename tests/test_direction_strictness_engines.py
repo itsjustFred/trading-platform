@@ -9,14 +9,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import viewer.http_helpers
+import viewer.routers.backtests
 from runner.engine import TradeEngine
 from runner.engines.pynecore_adapter import _csv_trade_direction
-from shared.database import _build_backtest_trades
+from shared.backtest_store import _build_backtest_trades
 from shared.models import normalize_direction_value
 from tests.builders import make_backtest_config
 from tests.helpers import with_zero_fees
-import viewer.http_helpers
-import viewer.routers.backtests
 
 
 def _engine(tmp_path) -> TradeEngine:
@@ -117,7 +117,6 @@ def test_stored_legacy_row_with_bad_direction_raises_valueerror() -> None:
 
 def test_viewer_treats_contract_violating_stored_result_as_unavailable(monkeypatch) -> None:
     from shared.models import TradeContractError
-    from viewer import main as viewer_main
 
     def boom(_id):
         raise TradeContractError("direction must be one of ('LONG', 'SHORT'), got 'long'")
@@ -143,7 +142,6 @@ def test_contract_violating_row_never_falls_back_to_json_rewrite(monkeypatch, tm
     """A row that exists but breaks the contract must not trigger the JSON fallback,
     which would rewrite the stored rows during a read."""
     from shared.models import TradeContractError
-    from viewer import main as viewer_main
 
     (tmp_path / "legacy.trades.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr(viewer.http_helpers, "BACKTESTS_DIR", tmp_path)

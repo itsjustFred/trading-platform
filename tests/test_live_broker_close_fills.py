@@ -30,11 +30,12 @@ from uuid import UUID, uuid4
 
 import pytest
 
+import viewer.http_helpers
 from live_runner.alpaca_adapter import AlpacaLiveAdapter
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.builders import make_live_deployment, make_live_signal
 from tests.conftest import seed_live_deployments
-import viewer.http_helpers
 
 ACCOUNT = "fixture-account"
 ACCOUNT_ID = "alpaca-144"
@@ -258,7 +259,7 @@ def _entry_signal() -> LiveSignal:
 def _executions(database) -> list[tuple[str, str | None, float]]:
     import sqlite3
 
-    connection = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    connection = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         return list(
             connection.execute(
@@ -306,7 +307,7 @@ def test_the_close_signal_is_the_parents_own_deployment_and_reducing_side(databa
     assert metadata["broker_side_close"] is True
     assert metadata["broker_close_reason"] == "alpaca_bracket_stop"
     assert metadata["parent_signal_id"] == parent
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.get(database.LiveSignalModel, close_signal_id)
     assert row is not None
     assert row.deployment_id == DEP_ENTRY
@@ -788,7 +789,7 @@ def _close_execution_rows(database, parent_signal_id: str) -> list[tuple]:
     """``(filled_qty, actual_price, actual_price_observed)`` of the close signal's fills."""
     import sqlite3
 
-    connection = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    connection = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         return list(
             connection.execute(
@@ -1097,7 +1098,7 @@ def test_a_close_of_a_parent_with_no_position_sign_is_refused(database) -> None:
     refusal exists for rows that predate or bypass that validation.
     """
     parent = str(uuid4())
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveSignalModel(
                 id=parent,
@@ -1134,7 +1135,6 @@ def test_broker_close_fills_stay_out_of_the_trades_payload(database, monkeypatch
 
     A 10-share stop at 95 would otherwise render as a -950 loss and pollute slippage.
     """
-    import viewer.main as viewer_main
 
     parent = _persist_entry(database)
     database.record_live_broker_side_close_fill(**_close_fill_kwargs(database, parent))
@@ -1162,7 +1162,6 @@ def test_broker_close_rows_carry_their_own_source_and_fill_price(
     """The signals payload must not pass a broker close off as an internal
     signal at price 0.0: it gets its own source label and keeps the fill's
     ``actual_price`` for the chart marker (#144 review)."""
-    import viewer.main as viewer_main
 
     parent = _persist_entry(database)
     database.record_live_broker_side_close_fill(**_close_fill_kwargs(database, parent))

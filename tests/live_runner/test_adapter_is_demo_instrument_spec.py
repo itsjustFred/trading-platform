@@ -256,6 +256,19 @@ def test_round_exit_qty_floors_to_a_reported_step() -> None:
     )
 
 
+def test_round_exit_qty_refuses_a_boolean_step() -> None:
+    # ``float(True)`` is ``1.0`` — a boolean step would floor every exit to
+    # whole units. The exit side refuses (unlike the entry side, which
+    # degrades to "no pre-floor"): this floor IS the step application, so
+    # there is no safe degradation (pre-mortem on #601).
+    class _BoolStepAdapter(FakeLiveAdapter):
+        def exit_qty_step(self, symbol: str) -> float:
+            return True  # type: ignore[return-value]
+
+    with pytest.raises(ValueError, match="quantity step"):
+        daemon._round_exit_qty_to_adapter_step(_BoolStepAdapter(), "AAPL", 1.5)
+
+
 def test_round_exit_qty_refuses_a_step_reader_that_raises_not_implemented() -> None:
     class _BrokenStepAdapter(FakeLiveAdapter):
         def exit_qty_step(self, symbol: str) -> float:

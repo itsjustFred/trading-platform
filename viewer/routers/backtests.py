@@ -51,8 +51,10 @@ from runner.grid_identity import (
     data_staleness_reason,
     read_identity,
 )
-from shared.database import (
+from shared.backtest_store import (
     list_backtest_fingerprint_rows,
+)
+from shared.database import (
     list_live_signals_for_replay,
 )
 from viewer import http_helpers as _vh

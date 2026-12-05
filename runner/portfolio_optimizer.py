@@ -197,7 +197,7 @@ def _load_strategy_equity(
     An id with genuinely no usable points still returns [] (caller decides).
     """
     try:
-        from shared.database import load_backtest_result
+        from shared.backtest_store import load_backtest_result
 
         result = load_backtest_result(backtest_id)
     except Exception as exc:  # except-kind: propagate - wrapped in ValueError with backtest id

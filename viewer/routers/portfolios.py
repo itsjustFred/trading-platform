@@ -25,10 +25,10 @@ from fastapi import (
 from pydantic import Field as PydanticField
 from sqlmodel import SQLModel
 
-from shared.database import (
+from shared.backtest_store import (
     load_portfolio as load_portfolio_record,
 )
-from shared.database import (
+from shared.backtest_store import (
     save_portfolio as save_portfolio_record,
 )
 from shared.models import Portfolio as PortfolioModel

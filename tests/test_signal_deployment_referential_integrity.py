@@ -40,6 +40,8 @@ from uuid import uuid4
 
 import pytest
 
+from shared.db import core as _db_core
+
 REPO = Path(__file__).resolve().parents[1]
 DATABASE = REPO / "shared" / "database.py"
 SMOKE = REPO / "scripts" / "live_smoke.py"
@@ -55,9 +57,9 @@ def test_foreign_keys_are_enabled_for_every_app_connection(isolated_db_sandbox) 
     a source match cannot tell "the pragma is set" from "the pragma is set on a path nothing
     takes".
     """
-    database, _engine, _data_dir = isolated_db_sandbox
-    database.init_db()
-    with database.get_engine().connect() as connection:
+    _database, _engine, _data_dir = isolated_db_sandbox
+    _db_core.init_db()
+    with _db_core.get_engine().connect() as connection:
         enabled = connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one()
     assert enabled == 1, (
         "an app connection has foreign keys off, so every declared FK is decorative"
@@ -135,7 +137,7 @@ def test_the_smoke_helper_creates_one_paused_parent_per_account(isolated_db_sand
     database, _engine, _data_dir = isolated_db_sandbox
     from scripts.live_smoke import _ensure_ctrader_smoke_deployment
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(database.LiveAccountModel(id="44695443", broker="ctrader", name="smoke"))
         session.commit()
 
@@ -143,7 +145,7 @@ def test_the_smoke_helper_creates_one_paused_parent_per_account(isolated_db_sand
     second = _ensure_ctrader_smoke_deployment(account_id="44695443", symbol="xauusd")
 
     assert first == second, "a second smoke run created a second deployment for the same account"
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(select(database.LiveDeploymentModel)).all()
     assert len(rows) == 1, f"expected one deployment row, got {len(rows)}"
     row = rows[0]
@@ -157,7 +159,7 @@ def test_the_smoke_helper_creates_one_paused_parent_per_account(isolated_db_sand
     # signals the deployment parents.
     third = _ensure_ctrader_smoke_deployment(account_id="44695443", symbol="eurusd")
     assert third == first
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.exec(select(database.LiveDeploymentModel)).one()
     assert row.symbols_json == ["XAUUSD", "EURUSD"], row.symbols_json
 
@@ -184,7 +186,7 @@ def test_the_smoke_helper_initialises_the_database_before_querying(isolated_db_n
         "the smoke-registered row must carry its marker, or it reads as a plain account id and "
         "the operator cannot tell which tool wrote it"
     )
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         assert session.get(database.LiveAccountModel, "44695443").is_demo is True
 
     with engine.connect() as connection:
@@ -214,8 +216,8 @@ def test_the_app_cannot_delete_a_deployment_that_still_has_signals(isolated_db_s
     from datetime import datetime, timezone
 
     database, engine, _data_dir = isolated_db_sandbox
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(database.LiveAccountModel(id="acct-keep", broker="fixture", name="acct-keep"))
         session.add(
             database.LiveDeploymentModel(
@@ -227,7 +229,7 @@ def test_the_app_cannot_delete_a_deployment_that_still_has_signals(isolated_db_s
             )
         )
         session.commit()
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveSignalModel(
                 id="sig-keep",
@@ -349,13 +351,13 @@ def test_init_db_is_idempotent_on_a_fresh_database(isolated_db_sandbox) -> None:
     no-ops the second time - including the table rebuild, which must not run again just because the
     first pass rewrote `sqlite_master`.
     """
-    database, engine, _data_dir = isolated_db_sandbox
-    database.reset_initialized()
-    database.init_db()
+    _database, engine, _data_dir = isolated_db_sandbox
+    _db_core.reset_initialized()
+    _db_core.init_db()
     first = _schema_fingerprint(engine)
 
-    database.reset_initialized()
-    database.init_db()
+    _db_core.reset_initialized()
+    _db_core.init_db()
 
     assert _schema_fingerprint(engine) == first, "the second init_db() changed the schema"
     assert any(row[2] == "live_deployments" for row in _state_fks(engine)), (
@@ -380,12 +382,12 @@ def test_init_db_adopts_an_existing_smoke_parent_instead_of_failing(isolated_db_
     The signal must end up pointing at the deployment that already exists, and no second row may be
     invented for it.
     """
-    database, engine, _data_dir = isolated_db_sandbox
+    _database, engine, _data_dir = isolated_db_sandbox
     _strip_deployment_fk(engine)
     parent_id = str(uuid4())
     _seed_smoke_parent(engine, account_id="acct-1", parent_id=parent_id)
 
-    database.init_db()  # must not raise
+    _db_core.init_db()  # must not raise
 
     deployment_id, deployments, keys, violations = _state(engine)
     assert deployment_id == parent_id, (
@@ -398,11 +400,11 @@ def test_init_db_adopts_an_existing_smoke_parent_instead_of_failing(isolated_db_
 
 def test_init_db_creates_the_parent_when_none_exists(isolated_db_sandbox) -> None:
     """The other half: no parent at all, so one is created and the signal is repointed."""
-    database, engine, _data_dir = isolated_db_sandbox
+    _database, engine, _data_dir = isolated_db_sandbox
     _strip_deployment_fk(engine)
     _seed_smoke_parent(engine, account_id="acct-2", parent_id=None)
 
-    database.init_db()
+    _db_core.init_db()
 
     deployment_id, deployments, keys, violations = _state(engine)
     assert deployments == 1
@@ -422,15 +424,15 @@ def test_init_db_creates_the_parent_when_none_exists(isolated_db_sandbox) -> Non
 
 def test_init_db_is_idempotent_on_a_migrated_database(isolated_db_sandbox) -> None:
     """A second start must be a no-op: `init_db()` runs on every process start."""
-    database, engine, _data_dir = isolated_db_sandbox
+    _database, engine, _data_dir = isolated_db_sandbox
     _strip_deployment_fk(engine)
     _seed_smoke_parent(engine, account_id="acct-3", parent_id=None)
 
-    database.init_db()
+    _db_core.init_db()
     before = _state(engine)
 
-    database.reset_initialized()
-    database.init_db()
+    _db_core.reset_initialized()
+    _db_core.init_db()
     after = _state(engine)
 
     assert after == before, "the second init_db() changed the schema or the rows"
@@ -443,7 +445,7 @@ def test_init_db_still_refuses_while_a_non_smoke_orphan_remains(isolated_db_sand
     The refusal is what makes it safe to attempt the migration on a database with real orphans: it
     either lands or changes nothing, and `_schema_migration_connection` rolls the whole thing back.
     """
-    database, engine, _data_dir = isolated_db_sandbox
+    _database, engine, _data_dir = isolated_db_sandbox
     _strip_deployment_fk(engine)
     _seed_smoke_parent(engine, account_id="acct-4", parent_id=None)
     with engine.connect() as connection:
@@ -457,7 +459,7 @@ def test_init_db_still_refuses_while_a_non_smoke_orphan_remains(isolated_db_sand
         connection.commit()
 
     with pytest.raises(RuntimeError, match="foreign key violations remain") as excinfo:
-        database.init_db()
+        _db_core.init_db()
     # The operator must be able to act on the error: it names the table, the rowid, the dangling
     # deployment_id and the remedy.
     message = str(excinfo.value)
@@ -486,7 +488,7 @@ def test_the_fk_migration_is_actually_wired_into_the_schema_migration() -> None:
     The order matters: the backfill parents the smoke orphans, so the rebuild must not copy rows
     that violate the constraint it is introducing.
     """
-    from shared.database import _migrate_schema
+    from shared.db.core import _migrate_schema
 
     source = inspect.getsource(_migrate_schema)
     assert "_migrate_live_signal_deployment_fk(connection)" in source, (
@@ -538,7 +540,7 @@ class TestTheRebuildSwapsCorrectlyDespiteTheChildForeignKey:
     def test_the_rebuild_lands_while_a_child_foreign_key_exists(self, tmp_path) -> None:
         from sqlalchemy import create_engine, text
 
-        from shared.database import _migrate_live_signal_deployment_fk
+        from shared.db.core import _migrate_live_signal_deployment_fk
 
         path = self._db(tmp_path)
         engine = create_engine(f"sqlite:///{path.as_posix()}")
@@ -582,7 +584,7 @@ class TestTheRebuildSwapsCorrectlyDespiteTheChildForeignKey:
         """
         from sqlalchemy import create_engine, text
 
-        from shared.database import _migrate_live_signal_deployment_fk
+        from shared.db.core import _migrate_live_signal_deployment_fk
 
         path = self._db(tmp_path)
         engine = create_engine(f"sqlite:///{path.as_posix()}")
@@ -637,7 +639,7 @@ class TestTheRebuildSwapsCorrectlyDespiteTheChildForeignKey:
         """
         from sqlalchemy import create_engine
 
-        from shared.database import _migrate_live_signal_deployment_fk
+        from shared.db.core import _migrate_live_signal_deployment_fk
 
         path = self._db(tmp_path)
         conn = sqlite3.connect(path)
@@ -674,7 +676,7 @@ class TestTheRebuildSwapsCorrectlyDespiteTheChildForeignKey:
 
 def test_foreign_key_violation_report_is_capped(isolated_db_sandbox) -> None:
     """Many orphans must not produce an unbounded error message."""
-    database, engine, _data_dir = isolated_db_sandbox
+    _database, engine, _data_dir = isolated_db_sandbox
     _strip_deployment_fk(engine)
     with engine.connect() as connection:
         connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
@@ -688,7 +690,7 @@ def test_foreign_key_violation_report_is_capped(isolated_db_sandbox) -> None:
         connection.commit()
 
     with pytest.raises(RuntimeError) as excinfo:
-        database.init_db()
+        _db_core.init_db()
 
     message = str(excinfo.value)
     assert "15 row(s)" in message
@@ -700,7 +702,7 @@ def test_init_db_refuses_to_adopt_when_several_parents_share_the_smoke_label(
     isolated_db_sandbox,
 ) -> None:
     """`strategy_name` is not unique: adoption must not silently pick one of several."""
-    database, engine, _data_dir = isolated_db_sandbox
+    _database, engine, _data_dir = isolated_db_sandbox
     _strip_deployment_fk(engine)
     first, second = str(uuid4()), str(uuid4())
     _seed_smoke_parent(engine, account_id="acct-5", parent_id=first)
@@ -714,7 +716,7 @@ def test_init_db_refuses_to_adopt_when_several_parents_share_the_smoke_label(
         connection.commit()
 
     with pytest.raises(RuntimeError, match="share that strategy_name") as excinfo:
-        database.init_db()
+        _db_core.init_db()
     assert first in str(excinfo.value) and second in str(excinfo.value)
 
     with engine.connect() as connection:
@@ -724,7 +726,7 @@ def test_init_db_refuses_to_adopt_when_several_parents_share_the_smoke_label(
 
 
 def test_init_db_refuses_to_adopt_a_parent_of_a_different_account(isolated_db_sandbox) -> None:
-    database, engine, _data_dir = isolated_db_sandbox
+    _database, engine, _data_dir = isolated_db_sandbox
     _strip_deployment_fk(engine)
     parent_id = str(uuid4())
     _seed_smoke_parent(engine, account_id="acct-6", parent_id=parent_id)
@@ -738,7 +740,7 @@ def test_init_db_refuses_to_adopt_a_parent_of_a_different_account(isolated_db_sa
         connection.commit()
 
     with pytest.raises(RuntimeError, match="belongs to account"):
-        database.init_db()
+        _db_core.init_db()
 
 
 def test_the_smoke_helper_does_not_modify_an_existing_account_row(isolated_db_sandbox) -> None:
@@ -746,7 +748,7 @@ def test_the_smoke_helper_does_not_modify_an_existing_account_row(isolated_db_sa
     database, _engine, _data_dir = isolated_db_sandbox
     from scripts.live_smoke import _ensure_ctrader_smoke_deployment
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveAccountModel(
                 id="44695443", broker="ctrader", name="Fusion Live", is_demo=False
@@ -756,7 +758,7 @@ def test_the_smoke_helper_does_not_modify_an_existing_account_row(isolated_db_sa
 
     _ensure_ctrader_smoke_deployment(account_id="44695443", symbol="EURUSD")
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.get(database.LiveAccountModel, "44695443")
     assert row.name == "Fusion Live"
     assert row.is_demo is False
@@ -769,7 +771,7 @@ def test_the_create_only_registration_leaves_an_existing_row_alone(isolated_db_s
     window in which a row discovery inserted in between was renamed and re-flagged by the smoke.
     """
     database, _engine, _data_dir = isolated_db_sandbox
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveAccountModel(
                 id="44695443", broker="ctrader", name="Fusion Live", is_demo=False
@@ -782,7 +784,7 @@ def test_the_create_only_registration_leaves_an_existing_row_alone(isolated_db_s
     )
 
     assert registered is False
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.get(database.LiveAccountModel, "44695443")
     assert row.name == "Fusion Live"
     assert row.is_demo is False
@@ -802,7 +804,7 @@ def test_the_create_only_registration_survives_a_row_appearing_mid_registration(
     original_create = database._create_live_account_record
 
     def discovery_wins_the_race(session, account_id, broker, **kwargs):
-        with database.get_session() as other:
+        with _db_core.get_session() as other:
             other.add(
                 database.LiveAccountModel(
                     id=account_id, broker=broker, name="Fusion Live", is_demo=False
@@ -818,7 +820,7 @@ def test_the_create_only_registration_survives_a_row_appearing_mid_registration(
             "44695443", "ctrader", name="cTrader demo 44695443", ctid="44695443", is_demo=True
         )
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.get(database.LiveAccountModel, "44695443")
     assert row.name == "Fusion Live"
     assert row.is_demo is False

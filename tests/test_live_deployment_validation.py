@@ -61,7 +61,8 @@ def _seed_accounts(database) -> None:
 
 def _insert_stored(database, deployment: LiveDeploymentConfig) -> None:
     """Write the row directly, bypassing ``create_live_deployment``'s checks."""
-    from shared.database import LiveDeploymentModel, get_session, init_db
+    from shared.database import LiveDeploymentModel
+    from shared.db.core import get_session, init_db
 
     init_db()
     with get_session() as session:
@@ -252,6 +253,10 @@ CASES: dict[str, dict[str, Any]] = {
             settings={"max_entry_deviation_sl_fraction": 25}
         ),
         "refusal": "max_entry_deviation_sl_fraction",
+    },
+    "position_caps": {
+        "spec": _deployment_spec(settings={"max_deployment_positions": "many"}),
+        "refusal": "max_deployment_positions",
     },
     "pre_submit_cap": {
         "spec": _deployment_spec(

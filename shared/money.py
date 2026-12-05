@@ -19,6 +19,7 @@ import math
 from typing import Any
 
 import numpy as np
+import pandas as pd
 
 
 class MoneyParseError(ValueError):
@@ -40,14 +41,28 @@ def is_bool_value(value: Any) -> bool:
     level, quantity or distance that arrives as any of them must be refused,
     not parsed. The dtype check covers ``np.bool_``, bool ndarrays, masked
     arrays and pandas' nullable ``boolean`` dtype — every form a value lifted
-    out of a pandas cell or a ``to_numpy()`` result can arrive as. A
-    pyarrow-backed ``bool[pyarrow]`` dtype is NOT covered (its dtype name is
-    ``bool[pyarrow]``); no signal or settings path produces one today.
+    out of a pandas cell or a ``to_numpy()`` result can arrive as.
     """
     if isinstance(value, (bool, np.bool_)):
         return True
     dtype = getattr(value, "dtype", None)
-    return dtype is not None and getattr(dtype, "name", None) in ("bool", "boolean")
+    if dtype is None:
+        return False
+    # The dtype *kind* is the authority: ``"b"`` is boolean by definition,
+    # so numpy ``bool``, pandas' nullable ``boolean`` and pyarrow-backed
+    # ``bool[pyarrow]`` are all covered — including spellings a future
+    # pandas/numpy extension adds — while a dtype merely *named* like
+    # ``boolish`` (kind ``"O"``) is not swept into the refusal set
+    # (pre-mortem on #601). Dtypes without a ``kind`` fall back to the
+    # exact spellings plus the ``bool[...]`` bracket form.
+    kind = getattr(dtype, "kind", None)
+    if kind is not None:
+        return kind == "b"
+    name = getattr(dtype, "name", None)
+    if name is None:
+        return False
+    text = str(name)
+    return text in ("bool", "boolean") or text.startswith("bool[")
 
 
 def parse_money(value: Any) -> float:
@@ -81,3 +96,67 @@ def parse_optional(value: Any) -> float | None:
     if value is None:
         return None
     return parse_money(value)
+
+
+def parse_optional_distance_absence(
+    value: Any, *, field: str
+) -> tuple[float | None, bool]:
+    """``(distance, absent)`` — one parse, both verdicts (#601).
+
+    ``absent`` is True only when the cell is missing — ``None`` or a
+    pandas missing marker (``pd.NA``, ``pd.NaT``, which ``float()``
+    rejects outright) — or parses to NaN, the spellings ``float()``
+    reads as NaN like ``"nan"`` or ``Decimal("NaN")``. The ``pd.isna``
+    check mirrors ``TradeEngine._entry_signal_raw`` so both engines reach
+    the same absent verdict on the same cell (pre-mortem on #601). A
+    *present* ``<= 0`` distance parses to
+    ``(None, False)``: "no distance" for sizing, but NOT absent — callers
+    that gate a fallback on cell absence (the native engine's ATR sizing
+    distance) must not conflate the two, and must not re-parse the raw
+    cell to find out (pre-mortem on #601).
+    """
+    if value is None:
+        return None, True
+    if is_bool_value(value):
+        raise MoneyParseError(f"{field} must not be a boolean ({value!r})")
+    try:
+        if bool(pd.isna(value)):
+            return None, True
+    except (TypeError, ValueError):
+        # Array-like or otherwise uninspectable: the float() parse below
+        # fails loudly on what it cannot use, same as _entry_signal_raw.
+        pass
+    try:
+        distance = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise MoneyParseError(f"{field} must be numeric") from exc
+    if math.isnan(distance):
+        return None, True
+    if not math.isfinite(distance):
+        raise MoneyParseError(f"{field} must be finite")
+    if distance <= 0:
+        return None, False
+    return distance, False
+
+
+def parse_optional_distance(value: Any, *, field: str) -> float | None:
+    """A positive-finite distance, or ``None`` when the field carries none.
+
+    The single absent-vs-refuse rule for ``stop_distance``-style fields,
+    shared by ``risk.engine._fallback_stop_distance`` and
+    ``TradeEngine._entry_signal_distance`` so the live sizing path and the
+    native backtest can never drift apart on the same signal's distance
+    (#601). Despite the ``parse_`` prefix it is not a bare accessor: like
+    :func:`parse_money` it refuses booleans, unparseable spellings and
+    non-finite values with ``MoneyParseError`` — a ``ValueError``.
+
+    Absent means ``None``, a pandas missing marker, NaN or ``<= 0`` — the
+    long-standing ``> 0``-gate "no distance" idiom every sizing branch
+    shares, and shipped strategies legitimately emit ``0.0`` on
+    zero-ATR bars; degrading to the documented fallback there is
+    behaviour, not a guessed stop. Callers that must distinguish "cell
+    absent" from "present but ``<= 0``" use
+    :func:`parse_optional_distance_absence`, which returns both verdicts
+    from the one parse.
+    """
+    return parse_optional_distance_absence(value, field=field)[0]

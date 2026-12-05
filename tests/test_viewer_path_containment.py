@@ -1691,7 +1691,7 @@ def test_core_load_result_never_reads_outside_backtests_dir(monkeypatch, tmp_pat
 
 
 def test_main_load_result_never_reads_outside_backtests_dir(monkeypatch, tmp_path):
-    """``viewer.main._load_result`` JSON fallback is contained the same way.
+    """``viewer.http_helpers._load_result`` JSON fallback is contained the same way.
 
     The stored-row lookup is pinned to miss so the JSON fallback is what
     runs — exactly the path the bare join used to take — regardless of what
