@@ -1891,7 +1891,11 @@ class TradeEngine:
         backtest cannot drift on the same signal's distance (#601). NaN
         means "no distance on this bar"; ``0.0`` — which shipped strategies
         legitimately emit on zero-ATR bars — is the documented "no
-        distance" idiom, not a guessed stop and not a run abort.
+        distance" idiom, not a guessed stop and not a run abort. Callers
+        that also need cell *absence* (the ATR fallback gate) use the
+        two-verdict ``optional_distance_absence`` from the same module —
+        never the parsed ``None``, which conflates absent with
+        present-non-positive.
         """
         value = cls._entry_signal_raw(row, key)
         return optional_distance(value, field=key)

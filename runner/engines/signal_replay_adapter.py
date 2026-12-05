@@ -32,7 +32,7 @@ from shared.models import (
     Trade,
     TradeExit,
 )
-from shared.money import is_bool_value
+from shared.money import is_bool_value, parse_money
 from shared.trailing import (
     REPLAY_SUPPORTED_TRAILING_MODES,
     TRAILING_SL_CONFIG_METADATA_KEY,
@@ -458,7 +458,10 @@ class SignalReplayAdapter:
         )
         next_stop = self.risk_engine.apply_trailing_stop(
             synthetic_signal,
-            market_price=float(bar["close"]),
+            # (#601) ``float(bar["close"])`` turned a boolean close into a
+            # fabricated 1.0 quote before ``_finite_number`` could refuse
+            # it — parse through the shared money validator instead.
+            market_price=parse_money(bar["close"]),
         )
         if next_stop is None:
             return

@@ -55,7 +55,7 @@ import math
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, NamedTuple
 
 import pandas as pd
 
@@ -192,6 +192,14 @@ class _Outage:
         if not self.given_up:
             return False
         return self.permanent or self.next_probe_at is None or moment < self.next_probe_at
+
+
+class _ClosedBars(NamedTuple):
+    """``_new_closed_bars`` result: usable ``(open_time, close)`` bars plus
+    the ``(open_time, raw_close)`` pairs skipped as unusable (#601)."""
+
+    bars: list[tuple[datetime, float]]
+    unusable: list[tuple[datetime, Any]]
 
 
 @dataclass
@@ -724,14 +732,15 @@ class LiveTrailingStopManager:
 
         get_market_data = self._market_data_source(adapter, timeframe)
         frame = await get_market_data(symbol, timeframe=timeframe, limit=TRAILING_BAR_LOOKBACK)
-        bars, unusable = self._new_closed_bars(
+        closed = self._new_closed_bars(
             frame,
             bar_length=timedelta(seconds=bar_seconds),
             moment=moment,
             entered_at=entry["timestamp"],
             after=trail.last_bar_time,
         )
-        for bar_open_time, raw_close in unusable:
+        bars = closed.bars
+        for bar_open_time, raw_close in closed.unusable:
             if bar_open_time in trail.reported_unusable_bars:
                 continue
             trail.reported_unusable_bars.add(bar_open_time)
@@ -749,14 +758,14 @@ class LiveTrailingStopManager:
         newest_seen = bars[-1][0] if bars else trail.last_bar_time
         awaiting_bar = self._is_awaiting_bar(newest_seen, moment, bar_seconds)
         if not bars:
-            if unusable:
+            if closed.unusable:
                 # Every candidate closed bar was unusable: that is a data
                 # failure, not "no new bars" — count it through the outage /
                 # give-up path instead of reporting a healthy pass, or the
                 # stop would silently stop following the market
                 # (pre-mortem on #601).
                 raise _TrailingFailure(
-                    f"{len(unusable)} closed bar(s) had unusable closes"
+                    f"{len(closed.unusable)} closed bar(s) had unusable closes"
                 )
             # The data was served: a failure run (and a give-up) is over.
             self._resume(trail.outage, context)
@@ -1015,13 +1024,14 @@ class LiveTrailingStopManager:
         moment: datetime,
         entered_at: datetime,
         after: datetime | None,
-    ) -> tuple[list[tuple[datetime, float]], list[tuple[datetime, Any]]]:
+    ) -> _ClosedBars:
         """Closed bars to trail on, oldest first, as ``(open_time, close)``.
 
-        Returns ``(bars, unusable)``: a bar with an unusable close is skipped
-        and reported to the caller rather than failing the whole walk — one
-        corrupt bar must not stop the trail for every later bar, and must
-        not re-fail every pass while it stays the newest closed bar (#601).
+        Returns a :class:`_ClosedBars`: a bar with an unusable close is
+        skipped into ``unusable`` and reported to the caller rather than
+        failing the whole walk — one corrupt bar must not stop the trail
+        for every later bar, and must not re-fail every pass while it
+        stays the newest closed bar (#601).
 
         A bar counts once it has fully closed (``open + length <= now``) and
         only if it closed after the entry signal; bars at or before ``after``
@@ -1064,7 +1074,7 @@ class LiveTrailingStopManager:
                 unusable.append((open_time, raw_close))
                 continue
             bars.append((open_time, close))
-        return bars, unusable
+        return _ClosedBars(bars=bars, unusable=unusable)
 
     # ── failure surfacing ────────────────────────────────────────────────
 

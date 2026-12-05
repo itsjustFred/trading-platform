@@ -1511,7 +1511,7 @@ class InternalStrategyRunner:
                 # broker-side protective stop still guards it.
                 self._report_once(
                     state_key[0],
-                    f"unusable_close:{_iso(close_time)}",
+                    f"unusable_close:{state_key[1]}:{_iso(close_time)}",
                     "Internal strategy bar has an unusable close; the bar's "
                     "entry and exit signals are skipped",
                     deployment_id=state_key[0],
