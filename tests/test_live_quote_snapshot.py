@@ -777,7 +777,7 @@ def test_alpaca_stream_fill_records_order_context(monkeypatch, db) -> None:
         qty=1.0,
         side=OrderSide.BUY,
         time_in_force=TimeInForce.GTC,
-        limit_price=100.0,
+        limit_price=101.0,
         client_order_id=signal_id,
     )
     order = client.submit_order(request)

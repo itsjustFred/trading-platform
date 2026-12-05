@@ -240,15 +240,28 @@ def test_a_limit_order_rests_until_the_mark_reaches_it() -> None:
     limit it rests, and a double that filled anything on submit would hide it.
     """
     client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
-    order = client.submit_order(_buy(limit_price=105.0))
+    order = client.submit_order(_buy(limit_price=95.0))
 
     client.advance(60.0)
-    assert order.filled_qty == 0.0, "a limit above the mark does not fill"
+    assert order.filled_qty == 0.0, "a limit below the mark does not fill"
 
-    client.set_mark_price(AAPL, 105.0)
+    client.set_mark_price(AAPL, 95.0)
     client.advance(1.0)
     assert order.filled_qty == 10.0
     assert [update.event for update in client.trade_updates] == ["fill"]
+
+
+def test_a_marketable_limit_order_fills_at_the_mark_not_the_limit() -> None:
+    """A buy limit above the mark is marketable on arrival: it fills at the
+    mark (price improvement), not parked until the market rises to the limit -
+    that is stop-order semantics, not limit semantics."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    order = client.submit_order(_buy(limit_price=105.0))
+
+    client.advance(30.0)
+
+    assert order.filled_qty == 10.0
+    assert order.filled_avg_price == pytest.approx(100.0)
 
 
 # ── the listing ──────────────────────────────────────────────────────────────
@@ -256,7 +269,7 @@ def test_a_limit_order_rests_until_the_mark_reaches_it() -> None:
 
 def test_status_open_hides_terminal_orders_and_status_all_keeps_them() -> None:
     client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0, "MSFT": 100.0})
-    working = client.submit_order(_buy(limit_price=105.0))
+    working = client.submit_order(_buy(limit_price=95.0))
     filled = client.submit_order(_buy("MSFT"))
     client.advance(30.0)
     client.cancel_order_by_id(working.id)
@@ -813,7 +826,7 @@ def test_a_rejection_the_broker_makes_after_acknowledging_leaves_the_book() -> N
 
 def test_a_day_order_expires_at_the_session_end() -> None:
     client = FakeAlpacaTradingClient(mark_prices={AAPL: 1.0})
-    order = client.submit_order(_buy(qty=1.0, time_in_force=TimeInForce.DAY, limit_price=500.0))
+    order = client.submit_order(_buy(qty=1.0, time_in_force=TimeInForce.DAY, limit_price=0.5))
 
     client.advance(48 * 3600)
 
@@ -823,12 +836,12 @@ def test_a_day_order_expires_at_the_session_end() -> None:
 
 def test_a_gtc_order_survives_the_session_close() -> None:
     client = FakeAlpacaTradingClient(mark_prices={AAPL: 1.0})
-    order = client.submit_order(_buy(qty=1.0, time_in_force=TimeInForce.GTC, limit_price=500.0))
+    order = client.submit_order(_buy(qty=1.0, time_in_force=TimeInForce.GTC, limit_price=0.5))
 
     client.advance(72 * 3600)
 
     assert str(order.status.value) == "accepted", "a GTC order keeps working into the next session"
-    client.set_mark_price(AAPL, 500.0)
+    client.set_mark_price(AAPL, 0.5)
     client.advance(1.0)
     assert order.filled_qty == 1.0
 

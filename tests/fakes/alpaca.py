@@ -885,7 +885,10 @@ class FakeAlpacaTradingClient:
         mark = self._mark_price(order.symbol)
         buying = _text(order.side) == "buy"
         if order.limit_price is not None:
-            return mark >= order.limit_price if buying else mark <= order.limit_price
+            # A limit is marketable on the near side of its price: a buy
+            # fills at the limit or better (mark at/below it), a sell at the
+            # limit or better (mark at/above it).
+            return mark <= order.limit_price if buying else mark >= order.limit_price
         if order.stop_price is not None:
             return mark >= order.stop_price if buying else mark <= order.stop_price
         return False
