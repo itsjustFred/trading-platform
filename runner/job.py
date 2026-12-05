@@ -625,8 +625,14 @@ def _dataset_content_pin(
             # — before/after pins would BOTH lack it, the compare would
             # pass, and an in-place rewrite would go undetected. Only a
             # genuine miss (``entry is None``) is skippable: no dataset
-            # means no file to drift.
-            raise ManifestMismatchError(
+            # means no file to drift. ``JobSpecError``, NOT
+            # ``ManifestMismatchError``: this is a STORE fault, not a pin
+            # race — grid cells degrade to the unpinned legacy path on the
+            # latter, which would let a persistently faulty store turn
+            # every routed cell of a grid into a silent unpinned "ok".
+            # Failing the cell keeps the degradation loud (and
+            # ``_all_cells_failed``/``failed_cells`` then fails the grid).
+            raise JobSpecError(
                 f"cannot resolve OHLCV dataset for {symbol} {candidate} "
                 f"under source {source!r}: {exc}"
             ) from exc

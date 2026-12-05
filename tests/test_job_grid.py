@@ -946,6 +946,52 @@ def test_grid_cell_falls_back_to_legacy_on_manifest_mismatch(
     )
 
 
+def test_grid_cell_fails_on_store_fault_not_pin_race(monkeypatch):
+    """A ``JobSpecError`` from ``run_cell_job`` (e.g. a ``find_dataset``
+    store fault while fingerprinting the cell's datasets) is NOT a pin
+    race: the cell must error out, not fall back to the unpinned legacy
+    path — a persistently faulty store would otherwise turn every routed
+    cell of a grid into a silent unpinned "ok"."""
+    import runner.grid_tester as grid_tester_module
+
+    _write_data_dir_store("JGRIDFB2")
+
+    def _boom(spec, **kwargs):
+        raise rjob.JobSpecError("cannot resolve OHLCV dataset: store fault")
+
+    monkeypatch.setattr(grid_tester_module, "run_cell_job", _boom)
+
+    class FakeEngine:
+        name = "native"
+
+        def __init__(self):
+            self.calls = 0
+
+        def run(self, config, strategy_path, progress_callback=None):
+            self.calls += 1
+            return SimpleNamespace(stats={"total_trades": 0}, trades=[])
+
+    engine = FakeEngine()
+    strategy_path = str(rjob.resolve_strategy_path("example_sma"))
+    cell = grid_tester_module._run_grid_cell(
+        engine,
+        strategy_path,
+        strategy_slug="example_sma",
+        symbol="JGRIDFB2",
+        timeframe="1h",
+        start="2024-01-01",
+        end="2024-03-31",
+        capital=100_000.0,
+        risk_per_trade_pct=0.01,
+    )
+
+    assert cell["status"] == "error"
+    assert "pin_fallback" not in cell
+    # The legacy path is never attempted: running unpinned on a broken
+    # store is exactly what the pin exists to prevent.
+    assert engine.calls == 0
+
+
 def test_grid_payload_counts_pin_fallback_cells(
     monkeypatch, tmp_path, caplog, isolated_db
 ):

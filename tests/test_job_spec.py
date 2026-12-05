@@ -416,15 +416,19 @@ def test_dataset_content_pin_fails_closed_on_find_dataset_error(
     fault) must NOT be skipped: before and after pins would both lack
     the frame, the compare would pass, and an in-place rewrite of that
     dataset would go undetected. Fail closed like the foreign-source
-    refusal."""
+    refusal — and as ``JobSpecError``, NOT ``ManifestMismatchError``: a
+    store fault is not a pin race, and grid cells degrade to the unpinned
+    legacy path on the latter, which would let a persistently faulty
+    store turn every routed cell into a silent unpinned "ok"."""
     data_root, _sha = store
 
     def _boom(*args, **kwargs):
         raise OSError("manifest unreadable")
 
     monkeypatch.setattr(ohlcv_store, "find_dataset", _boom)
-    with pytest.raises(ManifestMismatchError, match="cannot resolve"):
+    with pytest.raises(JobSpecError, match="cannot resolve") as excinfo:
         rjob._dataset_content_pin(data_root, "PARITY", "1h", "testsrc")
+    assert not isinstance(excinfo.value, ManifestMismatchError)
 
 
 def test_run_job_foreign_source_base_raises_manifest_mismatch(
