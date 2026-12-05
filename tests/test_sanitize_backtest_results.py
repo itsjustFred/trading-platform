@@ -22,6 +22,7 @@ import pytest
 from runner.job import JobSpec, manifest_sha256, run_jobs
 from scripts.ci import sanitize_backtest_results as san
 from shared import ohlcv_store
+from shared.constants import FIXED_DURATION_TIMEFRAMES
 
 
 def _payload(
@@ -283,6 +284,17 @@ def test_sanitize_is_idempotent(tmp_path) -> None:
     assert san.sanitize_tree(tmp_path) == []
     assert result_path.read_text(encoding="utf-8") == once
     assert _read(with_curve)["daily_equity_curve"] == daily
+
+
+def test_intraday_timeframes_track_fixed_duration_constants() -> None:
+    # ``_INTRADAY_TIMEFRAMES`` is a deliberate literal copy — the module is
+    # stdlib-only — of the sub-daily half of
+    # ``shared.constants._FIXED_DURATION_TIMEFRAMES``. Pin it so a new
+    # sub-daily token fails here instead of silently dropping the daily
+    # series from public artifacts.
+    assert san._INTRADAY_TIMEFRAMES == (
+        set(FIXED_DURATION_TIMEFRAMES) - {"1d", "1w"}
+    )
 
 
 def test_sanitize_missing_root_is_a_noop(tmp_path) -> None:
