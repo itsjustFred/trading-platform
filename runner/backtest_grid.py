@@ -601,6 +601,147 @@ class CellRequest:
     max_position_pct: float | None = None
 
 
+def _run_routed_cell_spec(
+    spec: Any, data_dir: str, symbol: str, timeframe: str, routing: dict[str, bool]
+) -> BacktestResult | None:
+    """Run an expressible cell through ``run_job``; None means legacy path.
+
+    A pin race (``ManifestMismatchError``) records ``routing["pin_fallback"]``
+    and returns None; any other ``JobSpecError`` propagates and fails the cell.
+    """
+    backtest_result: BacktestResult | None = None
+    # run_job writes its own artifact layout into a scratch dir; the
+    # cell contract below re-persists the SAME BacktestResult at the
+    # grid's ``{run_id}.trades.json`` path with the identity stamp, so
+    # viewers and --resume see an identical artifact either way.
+    with tempfile.TemporaryDirectory(prefix="tp_grid_cell_") as scratch:
+        try:
+            job_result = run_job(spec, scratch, data_dir=data_dir)
+        except ManifestMismatchError as exc:
+            # A sibling cell's auto-download rewrote the manifest
+            # between this cell's pin and run_job's re-verify. The
+            # legacy path never pins, so fall through to it rather
+            # than fail a cell that would have run fine pre-#556.
+            # WARNING, not INFO: the cell record and artifact cannot
+            # distinguish a pinned from an unpinned run afterwards, so
+            # a degraded (persistently mismatching) pin must be loud.
+            logger.warning(
+                "Grid cell %s/%s fell back to the legacy path: %s",
+                symbol, timeframe, exc,
+            )
+            routing["pin_fallback"] = True
+        else:
+            backtest_result = BacktestResult.load(job_result.result_path)
+    if backtest_result is not None:
+        # The job path records ``execution_context.data_dir``/``data_source``
+        # for stats venue-calendar resolution; the legacy cell path never
+        # wrote them, so ``merge_canonical_stats`` below would annualise
+        # Sharpe/Sortino/p_value under the manifest's asset class (and
+        # broker-calendar caches) where the legacy artifact used the
+        # symbol-shape heuristics. Invariant this buys: a routed cell
+        # artifact must not carry the venue inputs the legacy artifact
+        # never wrote — #596 revisits this deliberately. The
+        # ``execution_context`` dict itself stays, but only the
+        # allowlisted non-venue keys survive
+        # (``EXECUTION_CONTEXT_CELL_KEPT_KEYS``) — a future venue
+        # input is dropped by construction rather than relying on
+        # ``VENUE_CONTEXT_KEYS`` staying complete.
+        meta_data = (
+            backtest_result.meta.data
+            if isinstance(backtest_result.meta.data, dict)
+            else {}
+        )
+        execution_context = meta_data.get("execution_context")
+        if isinstance(execution_context, dict):
+            meta_data["execution_context"] = {
+                key: value
+                for key, value in execution_context.items()
+                if key in EXECUTION_CONTEXT_CELL_KEPT_KEYS
+            }
+    return backtest_result
+
+
+def _run_legacy_cell(
+    request: CellRequest,
+    *,
+    normalized_timeframe: str,
+    start_date: str,
+    end_date: str,
+) -> BacktestResult:
+    """Run one cell on the direct engine path (spec-inexpressible or pin race)."""
+    strategy = request.strategy
+    symbol = request.symbol
+    data_dir = request.data_dir
+    intrabar_resolution = request.intrabar_resolution
+    engine_adapter = get_engine(request.engine)
+    resolved_parameters = resolve_strategy_parameters(
+        strategy, dict(request.params or {})
+    )
+    # Shared request->config builder (#556): identical mapping to the one
+    # run_job and runner.cli run use. ``signal_exit_fill`` stays unset so the
+    # builder declares the engine's default — the legacy close fill on the
+    # frozen engines, next_open on native — keeping the persisted meta
+    # truthful exactly like the inline construction did.
+    config = build_backtest_config(
+        EngineRunRequest(
+            engine_name=request.engine,
+            strategy_name=Path(strategy).stem,
+            symbols=(symbol,),
+            timeframe=normalized_timeframe,
+            start_date=start_date,
+            end_date=end_date,
+            initial_capital=request.capital,
+            risk_per_trade_pct=request.risk_pct,
+            max_position_exposure_pct=request.max_position_exposure_pct,
+            max_leverage=request.max_leverage,
+            modeling_resolution=intrabar_resolution or "open_close",
+            data_dir=data_dir,
+            parameters=resolved_parameters,
+        ),
+        engine=engine_adapter,
+    )
+    errors = engine_adapter.validate_config(config)
+    if errors:
+        raise ValueError("; ".join(errors))
+
+    return engine_adapter.run(config, strategy)
+
+
+def _stamp_cell_provenance(
+    backtest_result: BacktestResult,
+    engine: str,
+    *,
+    pin_fallback: bool,
+    spec_inexpressible: bool,
+) -> None:
+    """Stamp the routing markers and the #130 slippage note on the artifact."""
+    if pin_fallback:
+        # The cell record flag lives in the grid row; stamp the artifact
+        # too so a persisted trades.json shows on its own that the run
+        # was unpinned — no cross-referencing grid_summary.json needed.
+        backtest_result.meta.data["pin_fallback"] = True
+    if spec_inexpressible:
+        # Same provenance stamp as ``pin_fallback``: the artifact alone
+        # must show the cell ran without a manifest pin, and ``--resume``
+        # rebuilds the row marker from it.
+        backtest_result.meta.data["spec_inexpressible"] = True
+    # #130: engines outside the slippage scope record an explicit "not
+    # modeled" note on every cell artifact — the same record `runner.cli
+    # run` writes — never silence. Slippage-capable engines (native)
+    # already recorded their per-symbol models and setdefault keeps them.
+    if engine not in SLIPPAGE_CAPABLE_ENGINES:
+        backtest_result.meta.data.setdefault(
+            "slippage",
+            {
+                "models": {},
+                "note": (
+                    f"engine '{engine}' does not apply a slippage "
+                    "model (#130 scope: native + signal replay)"
+                ),
+            },
+        )
+
+
 def _run_backtest_in_process_body(
     request: CellRequest, routing: dict[str, bool] | None = None
 ) -> dict[str, Any]:
@@ -671,94 +812,22 @@ def _run_backtest_in_process_body(
         modeling_resolution=intrabar_resolution or "open_close",
         data_root=data_dir,
     )
-    backtest_result: BacktestResult | None = None
-    pin_fallback = False
     spec_inexpressible = spec is None
     if spec_inexpressible:
         routing["spec_inexpressible"] = True
-    if spec is not None:
-        # run_job writes its own artifact layout into a scratch dir; the
-        # cell contract below re-persists the SAME BacktestResult at the
-        # grid's ``{run_id}.trades.json`` path with the identity stamp, so
-        # viewers and --resume see an identical artifact either way.
-        with tempfile.TemporaryDirectory(prefix="tp_grid_cell_") as scratch:
-            try:
-                job_result = run_job(spec, scratch, data_dir=data_dir)
-            except ManifestMismatchError as exc:
-                # A sibling cell's auto-download rewrote the manifest
-                # between this cell's pin and run_job's re-verify. The
-                # legacy path never pins, so fall through to it rather
-                # than fail a cell that would have run fine pre-#556.
-                # WARNING, not INFO: the cell record and artifact cannot
-                # distinguish a pinned from an unpinned run afterwards, so
-                # a degraded (persistently mismatching) pin must be loud.
-                logger.warning(
-                    "Grid cell %s/%s fell back to the legacy path: %s",
-                    symbol, timeframe, exc,
-                )
-                pin_fallback = True
-                routing["pin_fallback"] = True
-            else:
-                backtest_result = BacktestResult.load(job_result.result_path)
-        if backtest_result is not None:
-            # The job path records ``execution_context.data_dir``/``data_source``
-            # for stats venue-calendar resolution; the legacy cell path never
-            # wrote them, so ``merge_canonical_stats`` below would annualise
-            # Sharpe/Sortino/p_value under the manifest's asset class (and
-            # broker-calendar caches) where the legacy artifact used the
-            # symbol-shape heuristics. Invariant this buys: a routed cell
-            # artifact must not carry the venue inputs the legacy artifact
-            # never wrote — #596 revisits this deliberately. The
-            # ``execution_context`` dict itself stays, but only the
-            # allowlisted non-venue keys survive
-            # (``EXECUTION_CONTEXT_CELL_KEPT_KEYS``) — a future venue
-            # input is dropped by construction rather than relying on
-            # ``VENUE_CONTEXT_KEYS`` staying complete.
-            meta_data = (
-                backtest_result.meta.data
-                if isinstance(backtest_result.meta.data, dict)
-                else {}
-            )
-            execution_context = meta_data.get("execution_context")
-            if isinstance(execution_context, dict):
-                meta_data["execution_context"] = {
-                    key: value
-                    for key, value in execution_context.items()
-                    if key in EXECUTION_CONTEXT_CELL_KEPT_KEYS
-                }
+    backtest_result = (
+        None
+        if spec is None
+        else _run_routed_cell_spec(spec, data_dir, symbol, timeframe, routing)
+    )
+    pin_fallback = bool(routing.get("pin_fallback"))
     if backtest_result is None:
-        engine_adapter = get_engine(request.engine)
-        resolved_parameters = resolve_strategy_parameters(
-            strategy, dict(request.params or {})
+        backtest_result = _run_legacy_cell(
+            request,
+            normalized_timeframe=normalized_timeframe,
+            start_date=start_date,
+            end_date=end_date,
         )
-        # Shared request->config builder (#556): identical mapping to the one
-        # run_job and runner.cli run use. ``signal_exit_fill`` stays unset so the
-        # builder declares the engine's default — the legacy close fill on the
-        # frozen engines, next_open on native — keeping the persisted meta
-        # truthful exactly like the inline construction did.
-        config = build_backtest_config(
-            EngineRunRequest(
-                engine_name=request.engine,
-                strategy_name=Path(strategy).stem,
-                symbols=(symbol,),
-                timeframe=normalized_timeframe,
-                start_date=start_date,
-                end_date=end_date,
-                initial_capital=request.capital,
-                risk_per_trade_pct=request.risk_pct,
-                max_position_exposure_pct=request.max_position_exposure_pct,
-                max_leverage=request.max_leverage,
-                modeling_resolution=intrabar_resolution or "open_close",
-                data_dir=data_dir,
-                parameters=resolved_parameters,
-            ),
-            engine=engine_adapter,
-        )
-        errors = engine_adapter.validate_config(config)
-        if errors:
-            raise ValueError("; ".join(errors))
-
-        backtest_result = engine_adapter.run(config, strategy)
     backtest_result.meta.id = build_run_id(strategy, symbol, timeframe)
     if not keep_indicators:
         backtest_result.indicators = []
@@ -771,31 +840,12 @@ def _run_backtest_in_process_body(
         else {}
     )
     backtest_result.meta.data = {**meta_data, GRID_IDENTITY_KEY: identity}
-    if pin_fallback:
-        # The cell record flag lives in the grid row; stamp the artifact
-        # too so a persisted trades.json shows on its own that the run
-        # was unpinned — no cross-referencing grid_summary.json needed.
-        backtest_result.meta.data["pin_fallback"] = True
-    if spec_inexpressible:
-        # Same provenance stamp as ``pin_fallback``: the artifact alone
-        # must show the cell ran without a manifest pin, and ``--resume``
-        # rebuilds the row marker from it.
-        backtest_result.meta.data["spec_inexpressible"] = True
-    # #130: engines outside the slippage scope record an explicit "not
-    # modeled" note on every cell artifact — the same record `runner.cli
-    # run` writes — never silence. Slippage-capable engines (native)
-    # already recorded their per-symbol models and setdefault keeps them.
-    if request.engine not in SLIPPAGE_CAPABLE_ENGINES:
-        backtest_result.meta.data.setdefault(
-            "slippage",
-            {
-                "models": {},
-                "note": (
-                    f"engine '{request.engine}' does not apply a slippage "
-                    "model (#130 scope: native + signal replay)"
-                ),
-            },
-        )
+    _stamp_cell_provenance(
+        backtest_result,
+        request.engine,
+        pin_fallback=pin_fallback,
+        spec_inexpressible=spec_inexpressible,
+    )
     # ``attach_daily_equity`` is NOT idempotent: a second pass feeds the
     # curve the first pass adopted (calendar fill or reconciled engine
     # daily) back in as the engine curve, which diverges whenever that
