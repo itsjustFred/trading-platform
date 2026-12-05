@@ -753,10 +753,17 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
             and not rel.startswith("tests/fakes/")
             and _FAKE_IMPORT.search(raw)
         ):
-            raise AssertionError(
-                f"{rel} imports the broker fakes outside tests/fakes: "
-                "its contract tests would lose money-path gating"
-            )
+            # The ban protects contract tests: one placed outside tests/fakes
+            # loses the ``fakes`` segment and could skip ungated. A file that
+            # is already money-path by its own module name (e.g. the migrated
+            # ``tests.test_live_*`` consumers) is gated either way, so the
+            # import cannot hide a contract test there.
+            module_name = rel[: -len(".py")].replace("/", ".")
+            if not is_money_path(module_name):
+                raise AssertionError(
+                    f"{rel} imports the broker fakes outside tests/fakes: "
+                    "its contract tests would lose money-path gating"
+                )
         if _is_invocation_surface(rel):
             for line in raw.splitlines():
                 line = line.strip()
