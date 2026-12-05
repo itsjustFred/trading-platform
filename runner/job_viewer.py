@@ -31,6 +31,7 @@ including today's error surface.
 from __future__ import annotations
 
 import argparse
+import shutil
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -40,7 +41,14 @@ from typing import Any
 
 from runner import job as _job
 from runner.engines._shared import frame_has_ask_side
-from runner.job import JobSpec, JobSpecError, expand_jobs, load_spec, run_job
+from runner.job import (
+    JobSpec,
+    JobSpecError,
+    emit_progress_stdout,
+    expand_jobs,
+    load_spec,
+    run_job,
+)
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
 from shared.database import save_result_to_sqlite
@@ -266,10 +274,6 @@ def viewer_job_spec(
         return None
 
 
-def _progress_stdout_line(percent: float, message: str) -> None:
-    print(f"PROGRESS:{percent:.2f}:{message}", flush=True)
-
-
 def run_spec_backtest(
     spec_path: str | Path,
     *,
@@ -305,32 +309,35 @@ def run_spec_backtest(
         raise ValueError(f"backtests dir escapes data root: {out_dir}") from exc
 
     work_dir = Path(tempfile.mkdtemp(prefix="runner-job-viewer-"))
-    progress = _progress_stdout_line if progress_stdout else None
-    job_result = run_job(
-        spec,
-        work_dir,
-        data_dir=data_dir,
-        strategies_dir=strategies_dir,
-        progress_callback=progress,
-    )
-
-    result = BacktestResult.load(job_result.result_path)
-    # Same persisted-artifact rule as ``runner.cli cmd_run``: indicator
-    # arrays never reach the viewer's trades.json.
-    result.indicators = []
-    out_dir.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    safe_name = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in name) or "backtest"
-    output_path = safe_join(out_dir, f"{safe_name}_{timestamp}.trades.json")
-    result.save(output_path)
+    progress = emit_progress_stdout if progress_stdout else None
     try:
-        save_result_to_sqlite(result)
-    except Exception as exc:  # except-kind: best-effort - SQLite persist is best-effort
-        logger.warning("Could not persist backtest to SQLite: %s", exc, exc_info=True)
-    logger.info("Saved to: %s", output_path)
-    if progress_stdout:
-        _progress_stdout_line(100.0, f"Completed - {len(result.trades)} trades found")
-    return output_path
+        job_result = run_job(
+            spec,
+            work_dir,
+            data_dir=data_dir,
+            strategies_dir=strategies_dir,
+            progress_callback=progress,
+        )
+
+        result = BacktestResult.load(job_result.result_path)
+        # Same persisted-artifact rule as ``runner.cli cmd_run``: indicator
+        # arrays never reach the viewer's trades.json.
+        result.indicators = []
+        out_dir.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        safe_name = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in name) or "backtest"
+        output_path = safe_join(out_dir, f"{safe_name}_{timestamp}.trades.json")
+        result.save(output_path)
+        try:
+            save_result_to_sqlite(result)
+        except Exception as exc:  # except-kind: best-effort - SQLite persist is best-effort
+            logger.warning("Could not persist backtest to SQLite: %s", exc, exc_info=True)
+        logger.info("Saved to: %s", output_path)
+        if progress_stdout:
+            emit_progress_stdout(100.0, f"Completed - {len(result.trades)} trades found")
+        return output_path
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def _build_parser() -> argparse.ArgumentParser:

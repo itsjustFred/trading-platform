@@ -4242,6 +4242,28 @@ def test_backtest_run_keeps_cli_fallback_for_multi_symbol_request(
     assert captured_cmd[:4] == [sys.executable, "-u", "-m", "runner.cli"]
 
 
+def test_job_spec_request_covers_every_backtest_run_request_field():
+    """#556: ``ViewerJobSpecRequest`` is a hand-copied projection of
+    ``BacktestRunRequest`` — a new payload field must be forwarded to the
+    gate or named as a decline, never silently dropped."""
+    import viewer.main as viewer_app_module
+    from runner.job_viewer import ViewerJobSpecRequest
+
+    request_fields = set(viewer_app_module.BacktestRunRequest.model_fields)
+    gate_fields = set(ViewerJobSpecRequest.__dataclass_fields__)
+    # ``strategy`` resolves to ``strategy_path`` before the gate;
+    # ``data_source`` is a gate kwarg (non-empty declines the spec path);
+    # ``intrabar_resolution`` is the legacy alias folded into
+    # ``modeling_resolution`` when the request is built.
+    documented = {"strategy", "data_source", "intrabar_resolution"}
+    assert documented <= request_fields
+    missing = request_fields - gate_fields - documented
+    assert not missing, (
+        "BacktestRunRequest fields missing from ViewerJobSpecRequest: "
+        f"{sorted(missing)}"
+    )
+
+
 def test_backtest_run_rejects_native_use_trailing_sl(viewer_client, monkeypatch, tmp_path):
     """Native backtests must refuse ``use_trailing_sl=true`` at the API edge.
 

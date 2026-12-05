@@ -133,6 +133,15 @@ class ManifestMismatchError(JobSpecError):
     """The OHLCV manifest on disk does not match the spec's pinned hash."""
 
 
+def emit_progress_stdout(percent: float, message: str) -> None:
+    """Emit one ``PROGRESS:<percent>:<message>`` line on stdout.
+
+    Shared by ``runner.cli run --progress-stdout`` and ``runner.job_viewer``
+    so the viewer's task-log parser sees one wire format (#556).
+    """
+    print(f"PROGRESS:{percent:.2f}:{message}", flush=True)
+
+
 def _normalize_spec_timeframe(value: Any) -> str:
     """Accept platform (``15m``), alias (``m15``) and file-token (``M15``) spellings.
 

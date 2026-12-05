@@ -10274,6 +10274,8 @@ async def run_backtest(payload: BacktestRunRequest) -> dict[str, Any]:
 
 
 
+    job_spec_file: str | None = None
+
     def _build_command(env: dict[str, str]) -> list[str]:
         env["PYTHONUNBUFFERED"] = "1"
         cmd = [
@@ -10322,6 +10324,7 @@ async def run_backtest(payload: BacktestRunRequest) -> dict[str, Any]:
         data, and any gate failure falls back rather than breaking
         dispatch.
         """
+        nonlocal job_spec_file
         try:
             from runner.job_viewer import ViewerJobSpecRequest, viewer_job_spec
 
@@ -10358,6 +10361,7 @@ async def run_backtest(payload: BacktestRunRequest) -> dict[str, Any]:
         )
         with spec_file:
             spec_file.write(spec.model_dump_json(by_alias=True))
+        job_spec_file = spec_file.name
         cmd = [
             sys.executable,
             "-u",
@@ -10579,6 +10583,8 @@ async def run_backtest(payload: BacktestRunRequest) -> dict[str, Any]:
                 _finish_job(task_id, status="failed", result=None, error=str(exc))
             finally:
                 _update_task_fields(task_id, process=None)
+                if job_spec_file:
+                    Path(job_spec_file).unlink(missing_ok=True)
 
     thread = threading.Thread(target=_run, daemon=True)
     _update_task_fields(task_id, thread=thread)
