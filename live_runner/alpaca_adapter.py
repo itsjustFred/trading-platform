@@ -505,7 +505,11 @@ def _order_class_text(order: Any) -> str:
 #: Statuses that mean the order can no longer work or reserve quantity. Anything
 #: else - ``new``, ``accepted``, ``partially_filled``, ``held``, ``pending_*`` -
 #: still counts as live for protection purposes (a ``pending_cancel`` order can
-#: still fill in a cancel/fill race).
+#: still fill in a cancel/fill race). The set is also the sweeps' resting-leg
+#: boundary - ``_parents_with_resting_legs`` and ``_list_resting_legs`` keep
+#: every leg whose status is *not* here - so adding a status here narrows what
+#: a flatten verifies clear and what the orphan sweep cancels, and
+#: ``tests/test_alpaca_adapter.py`` pins it status by status.
 _TERMINAL_ORDER_STATUSES = frozenset(
     {"filled", "canceled", "expired", "rejected", "done_for_day", "replaced"}
 )
@@ -5790,7 +5794,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         FLATTEN or STOPPED enforcement holds the *account* order-placement
         lock - which every one of those per-symbol sweeps runs inside - for
         the whole pass, so N stuck symbols means N verify windows back to
-        back. Other waiters on that lock time out at
+        back - about 40 stuck symbols at the current ~3 s window, which is
+        where the other waiters start timing out. They time out at
         ``ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`` (120 s), refuse rather than
         size or submit on a stale read, and are retried next tick (#574).
         """

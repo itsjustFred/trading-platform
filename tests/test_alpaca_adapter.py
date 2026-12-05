@@ -29,6 +29,7 @@ from live_runner.alpaca_adapter import (
 from live_runner.base_adapter import ProtectiveStop, is_order_not_submitted
 from shared.models import LiveSignal
 from shared.money import MoneyParseError
+from tests.fakes.alpaca import _TERMINAL_ORDER_STATUSES as _FAKE_TERMINAL_ORDER_STATUSES
 
 
 @dataclass
@@ -62,6 +63,29 @@ class _FakePosition:
 
 
 _TERMINAL_ORDER_STATUSES = {"filled", "canceled", "expired", "rejected", "done_for_day", "replaced"}
+
+#: Every other status alpaca-py can report, which is every status that still
+#: rests: the sweeps keep a leg on any non-terminal status, so this is the
+#: mirror of the boundary ``live_runner.alpaca_adapter`` defines (see
+#: ``test_the_resting_boundary_is_the_adapters_terminal_set``, which fails when
+#: either copy is edited alone). Written out rather than derived from the
+#: production set, so adding a status *there* has to be decided here too.
+_NON_TERMINAL_LEG_STATUSES = frozenset(
+    {
+        "accepted",
+        "accepted_for_bidding",
+        "calculated",
+        "held",
+        "new",
+        "partially_filled",
+        "pending_cancel",
+        "pending_new",
+        "pending_replace",
+        "pending_review",
+        "stopped",
+        "suspended",
+    }
+)
 
 
 def _status_text(order: object) -> str:
@@ -4787,6 +4811,58 @@ def test_working_book_finds_a_leg_whose_cancel_still_reads_new() -> None:
         "tp-leg",
         "sl-leg",
     }
+
+
+@pytest.mark.parametrize("status", sorted(_NON_TERMINAL_LEG_STATUSES))
+def test_a_leg_in_any_non_terminal_status_still_rests(status: str) -> None:
+    """The resting boundary itself, status by status (#574).
+
+    ``_list_resting_legs`` borrows the adapter's one terminal set, so that set
+    now decides two things: which orders the sweeps may treat as gone, and
+    which legs still reserve a position's quantity. Widening it for the first
+    - ``stopped`` and ``suspended`` are "accounted" rather than working
+    elsewhere - silently reclassifies a leg for the flatten's verify and the
+    orphan sweep alike: the verify reads clear over a leg that can still fill,
+    and the sweep skips one that can open a short on a flat position. Pin the
+    whole boundary rather than the one status paper happened to show.
+    """
+    client = _BracketPositionClient(positions=[_FakePosition("AAPL", 10.0)])
+    for leg in client.parent.legs:
+        leg.status = status
+
+    legs = asyncio.run(_adapter(client)._list_resting_legs(client, symbols=None))
+
+    assert {getattr(resting.leg, "id", None) for resting in legs} == {
+        "tp-leg",
+        "sl-leg",
+    }
+
+
+@pytest.mark.parametrize("status", sorted(_TERMINAL_ORDER_STATUSES))
+def test_a_leg_in_a_terminal_status_no_longer_rests(status: str) -> None:
+    """A terminal leg is gone from the book, in every terminal spelling."""
+    client = _BracketPositionClient(positions=[_FakePosition("AAPL", 10.0)])
+    for leg in client.parent.legs:
+        leg.status = status
+
+    legs = asyncio.run(_adapter(client)._list_resting_legs(client, symbols=None))
+
+    assert legs == []
+
+
+def test_the_resting_boundary_is_the_adapters_terminal_set() -> None:
+    """The three copies of the boundary cannot drift apart unnoticed.
+
+    The adapter, this file and the shared Alpaca fake each carry the terminal
+    set as a literal. A set edited in one place only makes the fake's book (and
+    this file's mirror) describe a broker production no longer agrees with, and
+    a real divergence would land green - so the copies are tied to the
+    adapter's, which is the one the sweeps load.
+    """
+    assert frozenset(_TERMINAL_ORDER_STATUSES) == alpaca_module._TERMINAL_ORDER_STATUSES
+    assert frozenset(_FAKE_TERMINAL_ORDER_STATUSES) == (
+        alpaca_module._TERMINAL_ORDER_STATUSES
+    )
 
 
 def test_reconcile_reprotect_orders_uses_and_advances_the_watermark(
