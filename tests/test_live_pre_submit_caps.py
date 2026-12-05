@@ -40,6 +40,7 @@ from live_runner.pre_submit_caps import (
 )
 from risk.config import RiskConfig
 from shared.database import list_live_control_audit
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig, LiveSignal
 from tests.builders import make_live_deployment, make_live_signal
 
@@ -1151,8 +1152,8 @@ def test_claim_path_submits_the_clamped_qty(monkeypatch):
 
 
 def _seed_account(database, account_id: str) -> None:
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(
             database.LiveAccountModel(
                 id=account_id, broker="alpaca", name="paper", is_demo=True

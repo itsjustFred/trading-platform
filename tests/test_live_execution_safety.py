@@ -23,13 +23,23 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import numpy as np
 import pytest
+from alpaca.trading.enums import OrderSide, OrderStatus, OrderType, TimeInForce
 
 from live_runner.base_adapter import BaseLiveAdapter, LiveQuote, is_order_not_submitted
 from risk.config import RiskConfig
 from risk.engine import RiskEngine
 from risk.models import TradeSignal
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.conftest import seed_live_deployments
+from tests.fakes import ctrader as ctrader_fakes
+from tests.fakes.alpaca import (
+    FakeAlpacaOrder,
+    FakeAlpacaPositionRow,
+    FakeAlpacaTradeUpdate,
+    FakeAlpacaTradingClient,
+)
+from tests.fakes.ctrader import FakeCTraderBroker, FakeCTraderSymbol
 from tests.helpers.adapter import FakeLiveAdapter
 
 
@@ -37,14 +47,256 @@ def _alpaca_order_id(label: str) -> str:
     return str(uuid5(NAMESPACE_URL, f"alpaca-test:{label}"))
 
 
+def _alpaca_stream_update(
+    *,
+    event: str,
+    order_id: Any,
+    client_order_id: str,
+    filled_qty: float = 0.0,
+    filled_avg_price: float | None = None,
+    qty: float | None = None,
+    price: float | None = None,
+    execution_id: str | None = None,
+    timestamp: datetime | None = None,
+    order_qty: float | None = None,
+    status: Any = OrderStatus.FILLED,
+) -> FakeAlpacaTradeUpdate:
+    """One Alpaca trade update, in the fake's broker-row shape.
+
+    ``filled_qty`` is the order's CUMULATIVE filled quantity, as alpaca-py
+    reports it; ``order_qty`` is the order's total requested quantity and
+    ``status`` its status at the moment of the update - pass
+    ``PARTIALLY_FILLED`` for ``partial_fill`` events rather than letting the
+    default stamp a lie the wire could not produce for a partial fill.
+    """
+    when = timestamp or datetime.now(timezone.utc)
+    return FakeAlpacaTradeUpdate(
+        event=event,
+        qty=qty,
+        price=price,
+        timestamp=when,
+        execution_id=execution_id,
+        order=FakeAlpacaOrder(
+            id=order_id,
+            client_order_id=client_order_id,
+            symbol="AAPL",
+            qty=filled_qty if order_qty is None else order_qty,
+            status=status,
+            filled_qty=filled_qty,
+            filled_avg_price=filled_avg_price,
+            filled_at=when,
+        ),
+    )
+
+
+def _ctrader_messages() -> tuple[Any, Any]:
+    """``(OpenApiMessages_pb2, OpenApiModelMessages_pb2)`` after type loading."""
+    ctrader_fakes._ensure_types()
+    return ctrader_fakes._m, ctrader_fakes._mm
+
+
+_CTRADER_LOOP: Any = None
+
+
+def _ctrader_loop() -> Any:
+    """One throwaway loop for ``_load_openapi_types``' ``_loop`` assert; the
+    wire is faked per-test so it never runs."""
+    global _CTRADER_LOOP
+    if _CTRADER_LOOP is None:
+        _CTRADER_LOOP = asyncio.new_event_loop()
+    return _CTRADER_LOOP
+
+
+@pytest.fixture(autouse=True)
+def _ctrader_adapter_without_reactor_pin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``_load_openapi_types`` pins the asyncio reactor to ``adapter._loop``;
+    these tests fake the wire, so the pin is stubbed out."""
+    import live_runner.ctrader_adapter as ctrader_module
+
+    monkeypatch.setattr(
+        ctrader_module, "_ensure_asyncio_twisted_reactor", lambda _loop: None
+    )
+
+
 def _make_ctrader_adapter():
-    """Bootstrap a detached cTrader adapter for unit-scoped tests."""
+    """Bootstrap a detached cTrader adapter for unit-scoped tests.
+
+    Real OpenAPI types and enums are loaded, so request builders produce the
+    same protos the broker speaks; the wire itself stays per-test.
+    """
     from live_runner import ctrader_adapter as module
 
     adapter = module.CTraderLiveAdapter(
         app_id="app", app_secret="secret", access_token="token", account_id="123",
     )
+    adapter._loop = _ctrader_loop()
+    adapter._load_openapi_types()
     return module, adapter
+
+
+def _brokered_ctrader_adapter(
+    *,
+    symbols: list[FakeCTraderSymbol] | None = None,
+    mark_prices: dict[str, float] | None = None,
+    **broker_kwargs: Any,
+) -> tuple[Any, Any, FakeCTraderBroker]:
+    """``(module, adapter, broker)``: an adapter whose wire is the shared fake.
+
+    EURUSD symbol id 1 with a 1-unit-per-qty fallback-compatible scale is the
+    default; pass ``symbols``/``mark_prices``/broker knobs to specialise.
+    """
+    module, adapter = _make_ctrader_adapter()
+    broker = FakeCTraderBroker(
+        account_id=int(adapter.ctid_trader_account_id or 123),
+        symbols=(
+            symbols
+            if symbols is not None
+            else [
+                FakeCTraderSymbol.fx(
+                    "EURUSD",
+                    1,
+                    digits=5,
+                    lot_size=100_000.0,
+                    min_volume=1,
+                    step_volume=1,
+                    max_volume=2_147_483_647,
+                )
+            ]
+        ),
+        mark_prices=(
+            mark_prices if mark_prices is not None else {"EURUSD": 1.1}
+        ),
+        **broker_kwargs,
+    )
+
+    async def _send(request: Any, **_kwargs: Any) -> Any:
+        return broker.handle(request)
+
+    adapter._send_request_with_refresh_retry = _send  # type: ignore[assignment]
+    adapter._fake_broker = broker
+    # reconcile_executions and the order paths gate on a live client and an
+    # authenticated session; without these the fake wire is never reached.
+    adapter._client = object()
+    adapter._authenticated = True
+    return module, adapter, broker
+
+
+def _ctrader_order_proto(
+    *,
+    order_id: int = 45678,
+    client_order_id: str = "",
+    symbol_id: int = 1,
+    volume: int = 0,
+    trade_side: int | None = None,
+    order_status: int | None = None,
+    open_ms: int = 0,
+    closing: bool = False,
+    position_id: int = 0,
+    executed_volume: int = 0,
+    utc_last_update_ms: int = 0,
+) -> Any:
+    """A ``ProtoOAOrder`` row for broker-book seeds and event payloads."""
+    _m, mm = _ctrader_messages()
+    order = mm.ProtoOAOrder()
+    order.orderId = order_id
+    if client_order_id:
+        order.clientOrderId = client_order_id
+    if order_status is not None:
+        order.orderStatus = order_status
+    if closing:
+        order.closingOrder = True
+    if position_id:
+        order.positionId = position_id
+    if executed_volume:
+        order.executedVolume = executed_volume
+    if utc_last_update_ms:
+        order.utcLastUpdateTimestamp = utc_last_update_ms
+    trade_data = order.tradeData
+    trade_data.symbolId = symbol_id
+    trade_data.volume = volume
+    if trade_side is not None:
+        trade_data.tradeSide = trade_side
+    trade_data.openTimestamp = open_ms
+    return order
+
+
+def _ctrader_deal_proto(
+    *,
+    deal_id: int,
+    order_id: int = 45678,
+    position_id: int = 0,
+    symbol_id: int = 1,
+    filled_volume: int = 0,
+    volume: int = 0,
+    deal_status: int | None = None,
+    execution_price: float = 1.2345,
+    execution_ms: int = 0,
+    trade_side: int | None = None,
+    commission: int = 0,
+    money_digits: int = 2,
+    closed_volume: int | None = None,
+) -> Any:
+    """A ``ProtoOADeal`` row; ``closed_volume`` marks a position close."""
+    _m, mm = _ctrader_messages()
+    deal = mm.ProtoOADeal()
+    deal.dealId = deal_id
+    deal.orderId = order_id
+    if position_id:
+        deal.positionId = position_id
+    if symbol_id:
+        deal.symbolId = symbol_id
+    deal.volume = volume
+    deal.filledVolume = filled_volume
+    if deal_status is not None:
+        deal.dealStatus = deal_status
+    deal.executionPrice = execution_price
+    deal.executionTimestamp = execution_ms
+    deal.moneyDigits = money_digits
+    deal.commission = commission
+    if trade_side is not None:
+        deal.tradeSide = trade_side
+    if closed_volume is not None:
+        deal.closePositionDetail.closedVolume = closed_volume
+    return deal
+
+
+def _ctrader_exec_event(
+    *,
+    order: Any = None,
+    deal: Any = None,
+    position: Any = None,
+    execution_type: int | None = None,
+) -> Any:
+    """A ``ProtoOAExecutionEvent`` carrying the given payloads."""
+    m, _mm = _ctrader_messages()
+    event = m.ProtoOAExecutionEvent()
+    if order is not None:
+        event.order.CopyFrom(order)
+    if deal is not None:
+        event.deal.CopyFrom(deal)
+    if position is not None:
+        event.position.CopyFrom(position)
+    if execution_type is not None:
+        event.executionType = execution_type
+    return event
+
+
+def _seed_ctrader_order(
+    broker: FakeCTraderBroker,
+    order: Any,
+    *,
+    symbol_name: str = "EURUSD",
+    symbol_id: int = 1,
+) -> int:
+    """Put a proto order row into the fake's book under its own orderId."""
+    order_id = int(order.orderId)
+    broker.orders[order_id] = ctrader_fakes._FakeOrder(
+        proto=order,
+        symbol_name=symbol_name,
+        symbol_id=symbol_id,
+        accepted_ms=int(order.tradeData.openTimestamp),
+    )
+    return order_id
 
 
 # ── Risk engine boundaries ─────────────────────────────────────────────────────
@@ -458,10 +710,8 @@ def test_alpaca_submit_order_blocks_non_positive_quantity(monkeypatch):
 
     adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
     adapter._connected = True
-    adapter._trading_client = SimpleNamespace(
-        get_account=lambda: SimpleNamespace(cash="100000", equity="100000"),
-        submit_order=lambda **_kwargs: pytest.fail("order must not reach the broker"),
-    )
+    client = FakeAlpacaTradingClient()
+    adapter._trading_client = client
     monkeypatch.setattr(module, "save_live_signal", lambda _signal: None)
 
     signal = LiveSignal(
@@ -481,6 +731,7 @@ def test_alpaca_submit_order_blocks_non_positive_quantity(monkeypatch):
     for invalid_qty in (0.0, -1.0, float("nan"), float("inf"), False, "not-a-number"):
         with pytest.raises(ValueError, match="finite and positive"):
             asyncio.run(adapter.submit_order(signal, qty=invalid_qty))
+    assert client.submissions == []
 
 
 def test_alpaca_extended_hours_entries_fail_closed():
@@ -497,8 +748,8 @@ def test_alpaca_extended_hours_entries_fail_closed():
 
     base_kwargs = dict(
         qty=1.0,
-        order_side=SimpleNamespace(BUY="buy", SELL="sell"),
-        time_in_force=SimpleNamespace(DAY="day", GTC="gtc"),
+        order_side=OrderSide,
+        time_in_force=TimeInForce,
         market_request_cls=_fail_request_cls,
         client_order_id="cid-eh",
     )
@@ -528,8 +779,8 @@ def test_alpaca_regular_market_orders_carry_bracket_legs(monkeypatch):
     from live_runner import alpaca_adapter as module
 
     adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
-    order_side = SimpleNamespace(BUY="buy", SELL="sell")
-    time_in_force = SimpleNamespace(DAY="day", GTC="gtc")
+    order_side = OrderSide
+    time_in_force = TimeInForce
 
     def _market_request_cls(**kwargs):
         return ("market", kwargs)
@@ -564,26 +815,17 @@ def test_alpaca_regular_market_orders_carry_bracket_legs(monkeypatch):
 
 
 def test_alpaca_discord_redelivery_submits_once_with_canonical_signal_id(monkeypatch):
+    """A Discord redelivery resolves to the canonical signal AND the broker
+    order it already produced: exactly one ``submit_order`` reaches the
+    broker (under the canonical id), and the redelivery's submit returns the
+    same broker order id via recovery instead of raising on the duplicate."""
     from live_runner import alpaca_adapter as module
 
     adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
     adapter._connected = True
     canonical_signal_id = str(uuid4())
-    submitted_requests: list[Any] = []
-
-    def _submit_order(*, order_data):
-        if submitted_requests:
-            pytest.fail(
-                "Discord redelivery submitted a second Alpaca order with "
-                f"client_order_id={order_data.client_order_id}"
-            )
-        submitted_requests.append(order_data)
-        return SimpleNamespace(id=_alpaca_order_id("order-1"))
-
-    adapter._trading_client = SimpleNamespace(
-        get_account=lambda: SimpleNamespace(cash="100000", equity="100000"),
-        submit_order=_submit_order,
-    )
+    client = FakeAlpacaTradingClient()
+    adapter._trading_client = client
     save_results = iter(
         [(canonical_signal_id, True), (canonical_signal_id, False)]
     )
@@ -628,17 +870,121 @@ def test_alpaca_discord_redelivery_submits_once_with_canonical_signal_id(monkeyp
         },
     )
 
-    assert asyncio.run(adapter.submit_order(first, qty=1.0)) == _alpaca_order_id("order-1")
-    with pytest.raises(RuntimeError, match="canonical signal already exists"):
-        asyncio.run(adapter.submit_order(redelivery, qty=1.0))
+    broker_order_id = asyncio.run(adapter.submit_order(first, qty=1.0))
+    # The redelivery resolves to the SAME broker order: the ledger says the
+    # canonical signal exists, and the broker's book still holds the order it
+    # accepted under that client order id, so recovery returns it instead of
+    # submitting a duplicate.
+    assert asyncio.run(adapter.submit_order(redelivery, qty=1.0)) == broker_order_id
 
-    assert len(submitted_requests) == 1
-    assert submitted_requests[0].client_order_id == canonical_signal_id
-    assert persisted_order_ids == [(canonical_signal_id, _alpaca_order_id("order-1"))]
-    assert all(
-        isinstance(submitted, datetime) and isinstance(acknowledged, datetime)
-        for submitted, acknowledged in persisted_stamps
-    ), "submit/ack stamps must be real datetimes, not swallowed kwargs"
+    assert len(client.submissions) == 1
+    assert client.submissions[0].client_order_id == canonical_signal_id
+    assert broker_order_id == client.submissions[0].id
+    assert persisted_order_ids == [
+        (canonical_signal_id, client.submissions[0].id),
+        (canonical_signal_id, client.submissions[0].id),
+    ]
+    assert isinstance(persisted_stamps[0][0], datetime)
+    assert isinstance(persisted_stamps[0][1], datetime), (
+        "submit/ack stamps must be real datetimes, not swallowed kwargs"
+    )
+
+
+def _discord_redelivery_signals(canonical_signal_id: str) -> tuple[LiveSignal, LiveSignal]:
+    first = LiveSignal(
+        id=UUID(canonical_signal_id),
+        deployment_id="dep-1",
+        symbol="AAPL",
+        action="buy",
+        theoretical_price=100.0,
+        timestamp=datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc),
+        metadata={
+            "qty": 1.0,
+            "discord_message_id": "discord-123",
+            "stop_loss": 95.0,
+            "take_profit": 110.0,
+        },
+    )
+    redelivery = LiveSignal(
+        id=uuid4(),
+        deployment_id="dep-1",
+        symbol="AAPL",
+        action="buy",
+        theoretical_price=100.0,
+        timestamp=datetime(2026, 7, 15, 10, 1, tzinfo=timezone.utc),
+        metadata={
+            "qty": 1.0, "discord_message_id": "discord-123",
+            "stop_loss": 95.0,
+            "take_profit": 110.0,
+        },
+    )
+    return first, redelivery
+
+
+def _discord_redelivery_adapter(monkeypatch, canonical_signal_id: str):
+    """Adapter + fake client wired so the first submit books and every
+    redelivery resolves to the same canonical signal id."""
+    from live_runner import alpaca_adapter as module
+
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    adapter._connected = True
+    client = FakeAlpacaTradingClient()
+    adapter._trading_client = client
+    save_results = iter(
+        [(canonical_signal_id, True), (canonical_signal_id, False)]
+    )
+    monkeypatch.setattr(module, "save_live_signal", lambda _signal: next(save_results))
+    monkeypatch.setattr(
+        module,
+        "set_live_signal_broker_order_id",
+        lambda sid, oid, **_kwargs: True,
+    )
+    return adapter, client
+
+
+def test_alpaca_redelivery_fails_closed_when_broker_recovery_fails(monkeypatch):
+    """Canonical signal exists but the broker lookup itself fails: the adapter
+    must refuse rather than risk a duplicate live order."""
+    canonical_signal_id = str(uuid4())
+    adapter, client = _discord_redelivery_adapter(monkeypatch, canonical_signal_id)
+    first, redelivery = _discord_redelivery_signals(canonical_signal_id)
+
+    assert asyncio.run(adapter.submit_order(first, qty=1.0))
+    # The redelivery asks a client whose book never saw the order: the
+    # client-id lookup misses and recovery must fail closed.
+    empty_client = FakeAlpacaTradingClient()
+    adapter._trading_client = empty_client
+
+    redelivery_submit = adapter.submit_order(redelivery, qty=1.0)
+    with pytest.raises(RuntimeError, match="broker recovery failed"):
+        asyncio.run(redelivery_submit)
+
+    assert len(client.submissions) == 1
+    assert client.submissions[0].client_order_id == canonical_signal_id
+    assert empty_client.submissions == []
+    assert empty_client.order_by_client_id_calls == [canonical_signal_id]
+
+
+def test_alpaca_redelivery_fails_closed_when_recovered_order_has_no_id(monkeypatch):
+    """A broker answer without a usable order id pins the 'without a
+    recoverable broker order id' refusal branch."""
+    canonical_signal_id = str(uuid4())
+    adapter, _client = _discord_redelivery_adapter(monkeypatch, canonical_signal_id)
+    first, redelivery = _discord_redelivery_signals(canonical_signal_id)
+
+    assert asyncio.run(adapter.submit_order(first, qty=1.0))
+    adapter._trading_client = FakeAlpacaTradingClient()
+    monkeypatch.setattr(
+        adapter._trading_client,
+        "get_order_by_client_id",
+        lambda _cid: SimpleNamespace(id=None),
+    )
+
+    redelivery_submit = adapter.submit_order(redelivery, qty=1.0)
+    with pytest.raises(RuntimeError, match="without a recoverable broker order id"):
+        asyncio.run(redelivery_submit)
+
+    assert adapter._trading_client.submissions == []
 
 
 def test_alpaca_redelivery_recovers_accepted_order_without_resubmitting(monkeypatch):
@@ -661,18 +1007,18 @@ def test_alpaca_redelivery_recovers_accepted_order_without_resubmitting(monkeypa
             "take_profit": 110.0,
         },
     )
-    submit_calls: list[Any] = []
-    lookup_calls: list[str] = []
-
-    def _lookup(client_order_id: str):
-        lookup_calls.append(client_order_id)
-        return SimpleNamespace(id=_alpaca_order_id("accepted-before-timeout"))
-
-    adapter._trading_client = SimpleNamespace(
-        get_account=lambda: SimpleNamespace(cash="100000", equity="100000"),
-        get_order_by_client_id=_lookup,
-        submit_order=lambda *, order_data: submit_calls.append(order_data),
+    accepted_order = FakeAlpacaOrder(
+        id=_alpaca_order_id("accepted-before-timeout"),
+        client_order_id=canonical_signal_id,
+        symbol="AAPL",
+        side=OrderSide.BUY,
+        qty=1.0,
+        order_type=OrderType.MARKET,
+        status=OrderStatus.ACCEPTED,
+        submitted_at=datetime.now(timezone.utc),
     )
+    client = FakeAlpacaTradingClient(orders=[accepted_order])
+    adapter._trading_client = client
     monkeypatch.setattr(
         module, "save_live_signal", lambda _signal: (canonical_signal_id, False)
     )
@@ -685,13 +1031,11 @@ def test_alpaca_redelivery_recovers_accepted_order_without_resubmitting(monkeypa
         ),
     )
 
-    assert asyncio.run(adapter.submit_order(signal, qty=1.0)) == _alpaca_order_id(
-        "accepted-before-timeout"
-    )
-    assert lookup_calls == [canonical_signal_id]
-    assert submit_calls == []
+    assert asyncio.run(adapter.submit_order(signal, qty=1.0)) == accepted_order.id
+    assert client.order_by_client_id_calls == [canonical_signal_id]
+    assert client.submissions == []
     assert persisted_order_ids == [
-        (canonical_signal_id, _alpaca_order_id("accepted-before-timeout"))
+        (canonical_signal_id, accepted_order.id)
     ]
 
 
@@ -714,14 +1058,8 @@ def test_alpaca_redelivery_uses_persisted_order_id_without_broker_call(monkeypat
         },
     )
 
-    def _forbidden(*_args, **_kwargs):
-        pytest.fail("Persisted Alpaca order id must avoid broker lookup and resubmit")
-
-    adapter._trading_client = SimpleNamespace(
-        get_account=lambda: SimpleNamespace(cash="100000", equity="100000"),
-        get_order_by_client_id=_forbidden,
-        submit_order=_forbidden,
-    )
+    client = FakeAlpacaTradingClient()
+    adapter._trading_client = client
     monkeypatch.setattr(
         module, "save_live_signal", lambda _signal: (canonical_signal_id, False)
     )
@@ -736,6 +1074,8 @@ def test_alpaca_redelivery_uses_persisted_order_id_without_broker_call(monkeypat
     assert asyncio.run(adapter.submit_order(signal, qty=1.0)) == _alpaca_order_id(
         "already-persisted"
     )
+    assert client.order_by_client_id_calls == []
+    assert client.submissions == []
 
 
 def test_alpaca_rejects_invalid_persisted_order_id_on_redelivery(monkeypatch):
@@ -743,11 +1083,8 @@ def test_alpaca_rejects_invalid_persisted_order_id_on_redelivery(monkeypatch):
 
     adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
     adapter._connected = True
-    adapter._trading_client = SimpleNamespace(
-        get_account=lambda: SimpleNamespace(cash="100000", equity="100000"),
-        get_order_by_client_id=lambda _cid: pytest.fail("invalid persisted id must stop recovery"),
-        submit_order=lambda **_kwargs: pytest.fail("duplicate order must not be submitted"),
-    )
+    client = FakeAlpacaTradingClient()
+    adapter._trading_client = client
     monkeypatch.setattr(module, "save_live_signal", lambda _signal: (str(uuid4()), False))
     monkeypatch.setattr(module, "get_live_signal_broker_order_id", lambda _sid: "0")
 
@@ -765,6 +1102,8 @@ def test_alpaca_rejects_invalid_persisted_order_id_on_redelivery(monkeypatch):
                 qty=1.0,
             )
         )
+    assert client.order_by_client_id_calls == []
+    assert client.submissions == []
 
 
 def test_alpaca_broker_order_id_persistence_failure_is_not_success(monkeypatch):
@@ -787,10 +1126,8 @@ def test_alpaca_broker_order_id_persistence_failure_is_not_success(monkeypatch):
             "take_profit": 110.0,
         },
     )
-    adapter._trading_client = SimpleNamespace(
-        get_account=lambda: SimpleNamespace(cash="100000", equity="100000"),
-        submit_order=lambda *, order_data: SimpleNamespace(id=_alpaca_order_id("order-2")),
-    )
+    client = FakeAlpacaTradingClient()
+    adapter._trading_client = client
     monkeypatch.setattr(
         module, "save_live_signal", lambda _signal: (canonical_signal_id, True)
     )
@@ -814,7 +1151,8 @@ def test_alpaca_broker_order_id_persistence_failure_is_not_success(monkeypatch):
     with pytest.raises(RuntimeError, match="Failed to persist Alpaca broker order id"):
         asyncio.run(adapter.submit_order(signal, qty=1.0))
 
-    assert persistence_calls == [(canonical_signal_id, _alpaca_order_id("order-2"))]
+    assert len(client.submissions) == 1
+    assert persistence_calls == [(canonical_signal_id, client.submissions[0].id)]
 
 
 
@@ -829,10 +1167,11 @@ def test_alpaca_rejects_missing_or_nonpositive_order_id(monkeypatch, broker_orde
 
     adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
     adapter._connected = True
-    adapter._trading_client = SimpleNamespace(
-        get_account=lambda: SimpleNamespace(cash="100000", equity="100000"),
-        submit_order=lambda **_kwargs: SimpleNamespace(id=broker_order_id),
-    )
+    client = FakeAlpacaTradingClient()
+    # The broker hands back whatever id it likes; the fake's id sequence is
+    # scripted to the unusable value under test.
+    client._next_order_id = lambda: broker_order_id
+    adapter._trading_client = client
     signal = LiveSignal(
         deployment_id="dep-1",
         symbol="AAPL",
@@ -2067,8 +2406,9 @@ def test_submit_order_with_risk_rejects_zero_size_when_budget_exhausted():
         ]
     )
 
+    submission = submit_order_with_risk(adapter, deployment, _live_signal(deployment))
     with pytest.raises(ValueError, match="zero-size"):
-        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+        asyncio.run(submission)
 
     assert adapter.submitted_signal is None
 
@@ -2852,7 +3192,7 @@ def test_ctrader_fill_quantities_are_persisted_in_qty_units(monkeypatch):
     adapter.account_config_id = "local-account-123"
     # #80: fills scale per symbol — the fake deal carries its symbolId.
     adapter._symbol_name_to_id = {"EURUSD": 1}
-    adapter._ProtoOAExecutionType = SimpleNamespace(ORDER_FILLED=1, ORDER_PARTIAL_FILL=2)
+    _m, mm = _ctrader_messages()
     monkeypatch.setattr(
         module,
         "find_live_signal_id_by_broker_order_id",
@@ -2868,19 +3208,17 @@ def test_ctrader_fill_quantities_are_persisted_in_qty_units(monkeypatch):
     saved: list[LiveExecution] = []
     monkeypatch.setattr(module, "save_live_execution", lambda e: saved.append(e) or True)
 
-    event = SimpleNamespace(
-        executionType=1,
-        order=None,
-        deal=SimpleNamespace(
-            dealId=777,
-            orderId=45678,
-            symbolId=1,
-            filledVolume=5_000_000,  # raw broker units
-            executionPrice=1.2345,
-            executionTimestamp=1700000000000,
-            commission=0.0,
+    event = _ctrader_exec_event(
+        deal=_ctrader_deal_proto(
+            deal_id=777,
+            order_id=45678,
+            symbol_id=1,
+            filled_volume=5_000_000,  # raw broker units
+            execution_price=1.2345,
+            execution_ms=1_700_000_000_000,
+            deal_status=mm.ProtoOADealStatus.FILLED,
         ),
-        HasField=lambda field: field == "deal",
+        execution_type=mm.ProtoOAExecutionType.ORDER_FILLED,
     )
 
     asyncio.run(adapter._persist_execution_event(event))
@@ -2893,7 +3231,7 @@ def test_ctrader_fill_quantities_are_persisted_in_qty_units(monkeypatch):
 def test_ctrader_sparse_deal_uses_order_executed_volume(monkeypatch):
     module, adapter = _make_ctrader_adapter()
     adapter._order_id_to_symbol[45678] = "EURUSD"
-    adapter._ProtoOAExecutionType = SimpleNamespace(ORDER_FILLED=1, ORDER_PARTIAL_FILL=2)
+    _m, mm = _ctrader_messages()
     saved: list[LiveExecution] = []
     cumulative_caps: list[float] = []
 
@@ -2914,24 +3252,23 @@ def test_ctrader_sparse_deal_uses_order_executed_volume(monkeypatch):
         lambda _sid: adapter.account_config_id,
     )
 
-    event = SimpleNamespace(
-        executionType=1,
-        order=SimpleNamespace(
-            orderId=45678,
-            clientOrderId=str(uuid4()),
-            executedVolume=5_000_000,
-            utcLastUpdateTimestamp=1700000000000,
+    event = _ctrader_exec_event(
+        order=_ctrader_order_proto(
+            order_id=45678,
+            client_order_id=str(uuid4()),
+            executed_volume=5_000_000,
+            utc_last_update_ms=1_700_000_000_000,
         ),
-        deal=SimpleNamespace(
-            dealId=778,
-            orderId=45678,
-            filledVolume=0,
+        deal=_ctrader_deal_proto(
+            deal_id=778,
+            order_id=45678,
+            symbol_id=0,  # no symbolId: the order map resolves EURUSD, as before
+            filled_volume=0,
             volume=0,
-            executionPrice=1.2345,
-            executionTimestamp=1700000000000,
-            commission=0.0,
+            execution_price=1.2345,
+            execution_ms=1_700_000_000_000,
         ),
-        HasField=lambda field: field == "order",
+        execution_type=mm.ProtoOAExecutionType.ORDER_FILLED,
     )
 
     asyncio.run(adapter._persist_execution_event(event))
@@ -2962,24 +3299,23 @@ def test_ctrader_reconciled_deals_are_persisted_in_qty_units(monkeypatch):
 
     # #80: fills scale per symbol — the fake deal carries its symbolId.
     adapter._symbol_name_to_id = {"EURUSD": 1}
-    deal = SimpleNamespace(
-        dealId=999,
-        dealStatus=1,  # FILLED
-        symbolId=1,
-        filledVolume=2_500_000,
-        executionPrice=1.2345,
-        executionTimestamp=1700000000000,
-        commission=0.0,
+    _m, mm = _ctrader_messages()
+    deal = _ctrader_deal_proto(
+        deal_id=999,
+        order_id=45678,
+        symbol_id=1,
+        filled_volume=2_500_000,
+        execution_price=1.2345,
+        execution_ms=1_700_000_000_000,
+        deal_status=mm.ProtoOADealStatus.FILLED,
     )
-    adapter._ProtoOAOrderDetailsRes = type("ProtoOAOrderDetailsRes", (), {"deal": [deal]})
-    order_details_res = adapter._ProtoOAOrderDetailsRes()
+    order_details_res = _m.ProtoOAOrderDetailsRes()
+    order_details_res.deal.add().CopyFrom(deal)
 
     async def _mock_send_request(req, *, timeout_seconds=15):
         return order_details_res
 
     adapter._send_request = _mock_send_request
-    adapter._ProtoOAOrderDetailsReq = SimpleNamespace
-    adapter._ProtoOADealStatus = SimpleNamespace(FILLED=1, PARTIALLY_FILLED=2)
 
     recovered = asyncio.run(adapter.reconcile_executions())
 
@@ -2990,17 +3326,18 @@ def test_ctrader_reconciled_deals_are_persisted_in_qty_units(monkeypatch):
 def test_ctrader_reconcile_sparse_deal_uses_order_executed_volume():
     _module, adapter = _make_ctrader_adapter()
     adapter._order_id_to_symbol[45678] = "EURUSD"
-    adapter._ProtoOADealStatus = SimpleNamespace(FILLED=1, PARTIALLY_FILLED=2)
-    deal = SimpleNamespace(
-        dealId=779,
-        dealStatus=1,
-        filledVolume=0,
+    _m, mm = _ctrader_messages()
+    deal = _ctrader_deal_proto(
+        deal_id=779,
+        order_id=45678,
+        symbol_id=0,  # no symbolId: the order map resolves EURUSD, as before
+        filled_volume=0,
         volume=0,
-        executionPrice=1.2345,
-        executionTimestamp=1700000000000,
-        commission=0.0,
+        execution_price=1.2345,
+        execution_ms=1_700_000_000_000,
+        deal_status=mm.ProtoOADealStatus.FILLED,
     )
-    order = SimpleNamespace(executedVolume=5_000_000)
+    order = _ctrader_order_proto(order_id=45678, executed_volume=5_000_000)
 
     execution = adapter._build_reconciled_execution(
         deal,
@@ -3015,48 +3352,48 @@ def test_ctrader_reconcile_sparse_deal_uses_order_executed_volume():
 
 def test_ctrader_get_positions_qty_matches_volume_contract():
     """get_positions qty must use the same unit as signal metadata qty."""
-    _module, adapter = _make_ctrader_adapter()
-    adapter._authenticated = True
+    _m, mm = _ctrader_messages()
+    _module, adapter, broker = _brokered_ctrader_adapter(
+        positions=[
+            {
+                "symbol": "EURUSD",
+                "volume": 2_500_000,
+                "side": mm.ProtoOATradeSide.BUY,
+                "entry_price": 1.1,
+                "take_profit": 1.2,
+            },
+            {
+                "symbol": "EURUSD",
+                "volume": 1_000_000,
+                "side": mm.ProtoOATradeSide.SELL,
+                "entry_price": 1.1,
+            },
+        ],
+        mark_prices={"EURUSD": 1.1},
+    )
     adapter._symbol_name_to_id = {"EURUSD": 1}
-
-    buy_position = SimpleNamespace(
-        positionStatus=1,
-        tradeData=SimpleNamespace(symbolId=1, volume=2_500_000, tradeSide=1),
-        price=1.1,
-        takeProfit=1.2,
+    adapter._connected = True
+    adapter._authenticated = True
+    # A closed position sits in the broker's book too; get_positions must skip it.
+    closed = mm.ProtoOAPosition()
+    closed.positionId = 999999
+    closed.positionStatus = mm.ProtoOAPositionStatus.POSITION_STATUS_CLOSED
+    closed.tradeData.symbolId = 1
+    closed.tradeData.volume = 500_000
+    closed.tradeData.tradeSide = mm.ProtoOATradeSide.BUY
+    broker.positions[999999] = ctrader_fakes._FakePosition(
+        proto=closed, symbol_name="EURUSD", symbol_id=1
     )
-    sell_position = SimpleNamespace(
-        positionStatus=1,
-        tradeData=SimpleNamespace(symbolId=1, volume=1_000_000, tradeSide=2),
-        price=1.1,
-    )
-    other_status = SimpleNamespace(positionStatus=2)
-
-    class _ReconcileRes:
-        position = [buy_position, sell_position, other_status]
-
-    async def _send(req, *, timeout_seconds=15):
-        return _ReconcileRes()
-
-    adapter._send_request_with_refresh_retry = _send
-    adapter._ProtoOAReconcileReq = SimpleNamespace
-    adapter._ProtoOAReconcileRes = _ReconcileRes
-    adapter._ProtoOAPositionStatus = SimpleNamespace(POSITION_STATUS_OPEN=1)
-    adapter._ProtoOATradeSide = SimpleNamespace(SELL=2)
-    adapter._raise_if_terminal_auth_failed = lambda: None
-
-    async def _noop_connect() -> None:
-        return None
-
-    adapter.connect = _noop_connect
 
     positions = asyncio.run(adapter.get_positions())
 
     assert positions == [
         {"symbol": "EURUSD", "qty": pytest.approx(2500.0), "entry_price": pytest.approx(1.1),
-         "current_price": 0.0, "unrealized_pnl": 0.0, "take_profit": 1.2},
+         "current_price": 0.0, "unrealized_pnl": 0.0, "take_profit": 1.2,
+         "position_id": 800001},
         {"symbol": "EURUSD", "qty": pytest.approx(-1000.0), "entry_price": pytest.approx(1.1),
-         "current_price": 0.0, "unrealized_pnl": 0.0, "take_profit": None},
+         "current_price": 0.0, "unrealized_pnl": 0.0, "take_profit": None,
+         "position_id": 800002},
     ]
 
 
@@ -3136,10 +3473,8 @@ def test_alpaca_invalid_action_never_persists_signal(monkeypatch):
 
     adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
     adapter._connected = True
-    adapter._trading_client = SimpleNamespace(
-        get_account=lambda: SimpleNamespace(cash="100000", equity="100000"),
-        submit_order=lambda **_kwargs: pytest.fail("order must not reach the broker"),
-    )
+    client = FakeAlpacaTradingClient()
+    adapter._trading_client = client
     monkeypatch.setattr(
         module, "save_live_signal", lambda _signal: pytest.fail("persisted before validation")
     )
@@ -3157,6 +3492,7 @@ def test_alpaca_invalid_action_never_persists_signal(monkeypatch):
     submission = adapter.submit_order(signal)
     with pytest.raises(ValueError, match=r"Unsupported (signal )?action"):
         asyncio.run(submission)
+    assert client.submissions == []
 
 
 
@@ -3167,14 +3503,14 @@ def test_alpaca_invalid_action_never_persists_signal(monkeypatch):
 def isolated_db(monkeypatch, tmp_path: Path):
     import shared.database as database
 
-    engine = database.create_engine(
+    engine = _db_core.create_engine(
         f"sqlite:///{(tmp_path / 'test.db').as_posix()}",
         connect_args={"check_same_thread": False},
     )
-    database.event.listen(engine, "connect", database._configure_sqlite_connection)
-    monkeypatch.setattr(database, "ENGINE", engine)
-    monkeypatch.setattr(database, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(database, "_DB_INITIALIZED", False)
+    _db_core.event.listen(engine, "connect", _db_core._configure_sqlite_connection)
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
+    monkeypatch.setattr(_db_core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(_db_core, "_DB_INITIALIZED", False)
     # `live_signals.deployment_id` carries a foreign key, so the synthetic ids this module writes
     # need parents like any other signal. The ids are the module's, not the code's.
     seed_live_deployments(database, ["dep-1", "dep-2", "dep-naive", "dep-aware"])
@@ -3218,7 +3554,7 @@ def test_save_live_signal_returns_canonical_discord_claim(isolated_db):
     assert database.save_live_signal(first) == (str(first.id), True)
     assert database.save_live_signal(second) == (str(first.id), False)
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(database.select(database.LiveSignalModel)).all()
     assert [row.id for row in rows] == [str(first.id)]
 
@@ -3246,7 +3582,7 @@ def test_save_live_signal_scopes_discord_claim_by_deployment(isolated_db):
     assert database.save_live_signal(first) == (str(first.id), True)
     assert database.save_live_signal(second) == (str(second.id), True)
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(
             database.select(database.LiveSignalModel).where(
                 database.LiveSignalModel.discord_message_id == discord_message_id
@@ -3260,7 +3596,7 @@ def test_save_live_signal_scopes_discord_claim_by_deployment(isolated_db):
 
 def _legacy_live_signal_table(database: Any, *, table_unique: bool = False) -> None:
     unique_clause = ", UNIQUE(discord_message_id)" if table_unique else ""
-    with database.ENGINE.begin() as connection:
+    with _db_core.ENGINE.begin() as connection:
         # Replaces whatever the fixture's `init_db()` created: these tests stage the *legacy* shape,
         # which by definition predates the deployment foreign key and the deployment-scoped indexes.
         connection.execute(database.text("DROP TABLE IF EXISTS live_signals"))
@@ -3291,7 +3627,7 @@ def _insert_legacy_live_signal(
     discord_message_id: str | None,
 ) -> None:
     metadata = {"discord_message_id": discord_message_id} if discord_message_id else {}
-    with database.ENGINE.begin() as connection:
+    with _db_core.ENGINE.begin() as connection:
         connection.execute(
             database.text(
                 "INSERT INTO live_signals (id, deployment_id, symbol, action, theoretical_price, "
@@ -3310,12 +3646,12 @@ def _insert_legacy_live_signal(
 
 
 def _run_legacy_live_signal_migration(database: Any) -> None:
-    database.SQLModel.metadata.create_all(database.ENGINE)
-    database._migrate_schema()
+    database.SQLModel.metadata.create_all(_db_core.ENGINE)
+    _db_core._migrate_schema()
 
 
 def _discord_unique_indexes(database: Any) -> dict[str, list[str]]:
-    with database.ENGINE.connect() as connection:
+    with _db_core.ENGINE.connect() as connection:
         indexes = connection.execute(database.text("PRAGMA index_list('live_signals')")).fetchall()
         result = {}
         for row in indexes:
@@ -3353,7 +3689,7 @@ def test_migration_replaces_global_discord_index_with_deployment_scope(isolated_
             "discord_message_id",
         ]
     }
-    with database.ENGINE.connect() as connection:
+    with _db_core.ENGINE.connect() as connection:
         sql = connection.execute(
             database.text(
                 "SELECT sql FROM sqlite_master WHERE type='index' "
@@ -3380,7 +3716,7 @@ def test_migration_allows_legacy_fanout_across_deployments(isolated_db):
         deployment_id="dep-2",
         discord_message_id=None,
     )
-    with database.ENGINE.begin() as connection:
+    with _db_core.ENGINE.begin() as connection:
         connection.execute(
             database.text("UPDATE live_signals SET metadata = :metadata WHERE id = 'dep-2-signal'"),
             {"metadata": json.dumps({"discord_message_id": "fanout-message"})},
@@ -3388,7 +3724,7 @@ def test_migration_allows_legacy_fanout_across_deployments(isolated_db):
 
     _run_legacy_live_signal_migration(database)
 
-    with database.ENGINE.connect() as connection:
+    with _db_core.ENGINE.connect() as connection:
         rows = connection.execute(
             database.text(
                 "SELECT deployment_id, discord_message_id FROM live_signals ORDER BY deployment_id"
@@ -3412,7 +3748,7 @@ def test_migration_fails_closed_for_duplicate_composite_claim(isolated_db):
         deployment_id="dep-1",
         discord_message_id=None,
     )
-    with database.ENGINE.begin() as connection:
+    with _db_core.ENGINE.begin() as connection:
         connection.execute(
             database.text("UPDATE live_signals SET metadata = :metadata WHERE id = 'duplicate-b'"),
             {"metadata": json.dumps({"discord_message_id": "duplicate-message"})},
@@ -3421,7 +3757,7 @@ def test_migration_fails_closed_for_duplicate_composite_claim(isolated_db):
     with pytest.raises(RuntimeError, match="No rows were deleted"):
         _run_legacy_live_signal_migration(database)
 
-    with database.ENGINE.connect() as connection:
+    with _db_core.ENGINE.connect() as connection:
         foreign_keys_enabled = int(
             connection.execute(database.text("PRAGMA foreign_keys")).scalar_one()
         )
@@ -3472,7 +3808,7 @@ def test_migration_rebuilds_table_backed_global_unique_constraint(isolated_db):
             "discord_message_id",
         ]
     }
-    with database.ENGINE.connect() as connection:
+    with _db_core.ENGINE.connect() as connection:
         rows = connection.execute(
             database.text(
                 "SELECT id, deployment_id, discord_message_id FROM live_signals "
@@ -3494,7 +3830,7 @@ def test_migration_rebuild_preserves_live_execution_foreign_key(isolated_db):
         deployment_id="dep-1",
         discord_message_id="fk-message",
     )
-    with database.ENGINE.begin() as connection:
+    with _db_core.ENGINE.begin() as connection:
         # Replaces the fixture's table: the point is a minimal legacy one whose only feature is the
         # child foreign key the rebuild must not rewrite.
         connection.execute(database.text("DROP TABLE IF EXISTS live_executions"))
@@ -3512,7 +3848,7 @@ def test_migration_rebuild_preserves_live_execution_foreign_key(isolated_db):
             )
         )
 
-    with database.ENGINE.connect() as connection:
+    with _db_core.ENGINE.connect() as connection:
         foreign_keys_before = int(
             connection.execute(database.text("PRAGMA foreign_keys")).scalar_one()
         )
@@ -3520,7 +3856,7 @@ def test_migration_rebuild_preserves_live_execution_foreign_key(isolated_db):
     _run_legacy_live_signal_migration(database)
     _run_legacy_live_signal_migration(database)
 
-    with database.ENGINE.connect() as connection:
+    with _db_core.ENGINE.connect() as connection:
         foreign_keys_after = int(
             connection.execute(database.text("PRAGMA foreign_keys")).scalar_one()
         )
@@ -3550,7 +3886,7 @@ def _concurrent_discord_claims(database: Any, deployments: list[str]) -> list[tu
         )
         return database.save_live_signal(signal)
 
-    database.init_db()
+    _db_core.init_db()
     with ThreadPoolExecutor(max_workers=len(deployments)) as executor:
         return list(executor.map(persist, deployments))
 
@@ -3723,7 +4059,7 @@ def test_save_live_execution_is_durable(isolated_db):
 
     assert database.save_live_execution(execution) is True
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(database.select(database.LiveExecutionModel)).all()
     assert len(rows) == 1
     assert rows[0].filled_qty == 10.0
@@ -3748,7 +4084,7 @@ def test_save_live_execution_skips_duplicate_dedupe_key(isolated_db):
     assert database.save_live_execution(_execution()) is True
     assert database.save_live_execution(_execution()) is False
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(database.select(database.LiveExecutionModel)).all()
     assert len(rows) == 1
 
@@ -4020,25 +4356,24 @@ def test_alpaca_partial_fill_persists_event_qty_not_cumulative(monkeypatch):
     )
 
     signal_id = str(uuid4())
-    update = SimpleNamespace(
+    update = _alpaca_stream_update(
         event="partial_fill",
-        qty="100",  # per-event quantity
-        price="50.0",
-        timestamp=datetime.now(timezone.utc),
+        qty=100.0,  # per-event quantity
+        price=50.0,
         execution_id="exec-9",
-        order=SimpleNamespace(
-            client_order_id=signal_id,
-            id=_alpaca_order_id("partial-fill"),
-            filled_qty="3500",  # cumulative - must NOT be persisted
-            filled_avg_price="49.9",
-            commission=None,
-        ),
+        order_id=_alpaca_order_id("partial-fill"),
+        client_order_id=signal_id,
+        filled_qty=3500.0,  # cumulative - must NOT be persisted
+        filled_avg_price=49.9,
+        order_qty=3600.0,  # the order's requested qty, distinct from cumulative
+        status=OrderStatus.PARTIALLY_FILLED,
     )
 
     asyncio.run(adapter._on_trade_update(update))
 
     assert len(saved) == 1
     assert saved[0][0].filled_qty == 100.0
+    assert saved[0][0].requested_qty == 3600.0
     assert saved[0][0].dedupe_key == "alpaca:exec:exec-9"
     assert saved[0][0].broker_order_id == _alpaca_order_id("partial-fill")
     assert saved[0][1] == 3500.0
@@ -4051,19 +4386,15 @@ def test_alpaca_stream_rejects_missing_or_nonpositive_order_id(
     from live_runner import alpaca_adapter as module
 
     adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
-    update = SimpleNamespace(
+    update = _alpaca_stream_update(
         event="fill",
-        qty="1",
-        price="50.0",
-        timestamp=datetime.now(timezone.utc),
+        qty=1.0,
+        price=50.0,
         execution_id="exec-invalid-id",
-        order=SimpleNamespace(
-            client_order_id=str(uuid4()),
-            id=broker_order_id,
-            filled_qty="1",
-            filled_avg_price="50.0",
-            commission=None,
-        ),
+        order_id=broker_order_id,
+        client_order_id=str(uuid4()),
+        filled_qty=1.0,
+        filled_avg_price=50.0,
     )
     monkeypatch.setattr(
         module,
@@ -4102,19 +4433,15 @@ def test_alpaca_delayed_stream_fill_is_reported_as_duplicate(monkeypatch):
     monkeypatch.setattr(
         module, "get_live_signal_account_id", lambda _sid: adapter.account_id
     )
-    update = SimpleNamespace(
+    update = _alpaca_stream_update(
         event="fill",
-        qty="1",
-        price="50.0",
-        timestamp=datetime.now(timezone.utc),
+        qty=1.0,
+        price=50.0,
         execution_id="exec-delayed",
-        order=SimpleNamespace(
-            client_order_id=str(uuid4()),
-            id=_alpaca_order_id("delayed"),
-            filled_qty="3",
-            filled_avg_price="50.0",
-            commission=None,
-        ),
+        order_id=_alpaca_order_id("delayed"),
+        client_order_id=str(uuid4()),
+        filled_qty=3.0,
+        filled_avg_price=50.0,
     )
 
     asyncio.run(adapter._on_trade_update(update))
@@ -4137,16 +4464,14 @@ def test_alpaca_partial_fill_without_event_qty_is_skipped(monkeypatch):
     saved: list[LiveExecution] = []
     monkeypatch.setattr(module, "save_live_execution", lambda e: saved.append(e) or True)
 
-    update = SimpleNamespace(
+    update = _alpaca_stream_update(
         event="partial_fill",
-        timestamp=datetime.now(timezone.utc),
-        order=SimpleNamespace(
-            client_order_id=str(uuid4()),
-            id=_alpaca_order_id("no-event-qty"),
-            filled_qty="3500",
-            filled_avg_price="49.9",
-            commission=None,
-        ),
+        order_id=_alpaca_order_id("no-event-qty"),
+        client_order_id=str(uuid4()),
+        filled_qty=3500.0,
+        filled_avg_price=49.9,
+        order_qty=3600.0,
+        status=OrderStatus.PARTIALLY_FILLED,
     )
 
     asyncio.run(adapter._on_trade_update(update))
@@ -4168,6 +4493,15 @@ def test_alpaca_reconcile_backfills_missing_fill(monkeypatch):
         lambda account_id, limit: queried.append((account_id, limit)) or [signal_id],
     )
     monkeypatch.setattr(module, "get_live_signal_filled_qty", lambda _signal_id: 0.0)
+    # The broker order id is persisted, so the reconcile fetches the parent
+    # with ``GetOrderByIdRequest(nested=True)`` - the only read that reports
+    # a bracket's legs (#144). The flat ``get_order_by_id`` would return the
+    # parent legless and a silent switch to it must fail here.
+    monkeypatch.setattr(
+        module,
+        "get_live_signal_broker_order_id",
+        lambda _sid: _alpaca_order_id("reconcile-fill"),
+    )
     saved: list[tuple[LiveExecution, float]] = []
     save_kwargs: list[dict] = []
     monkeypatch.setattr(
@@ -4178,20 +4512,32 @@ def test_alpaca_reconcile_backfills_missing_fill(monkeypatch):
         ),
     )
 
-    _client = SimpleNamespace(
-        get_order_by_client_id=lambda _cid: SimpleNamespace(
-            id=_alpaca_order_id("reconcile-fill"),
-            filled_qty="25",
-            filled_avg_price="101.5",
-            filled_at=datetime.now(timezone.utc),
-        )
+    client = FakeAlpacaTradingClient(
+        orders=[
+            FakeAlpacaOrder(
+                id=_alpaca_order_id("reconcile-fill"),
+                client_order_id=signal_id,
+                symbol="AAPL",
+                side=OrderSide.BUY,
+                qty=25.0,
+                order_type=OrderType.MARKET,
+                status=OrderStatus.FILLED,
+                submitted_at=datetime.now(timezone.utc),
+                filled_at=datetime.now(timezone.utc),
+                filled_qty=25.0,
+                filled_avg_price=101.5,
+            )
+        ]
     )
-    adapter._trading_client = _client
+    adapter._trading_client = client
 
     recovered = asyncio.run(adapter.reconcile_executions())
 
     assert recovered == 1
     assert queried == [("alpaca-acc-1", 200)]
+    (order_id, request), = client.order_by_id_calls
+    assert order_id == _alpaca_order_id("reconcile-fill")
+    assert request.nested is True
     assert saved[0][0].filled_qty == 25.0
     assert saved[0][0].broker_order_id == _alpaca_order_id("reconcile-fill")
     assert saved[0][0].dedupe_key == (
@@ -4239,21 +4585,30 @@ def test_alpaca_reconcile_pages_past_candidate_limit(monkeypatch):
         "save_live_execution_up_to_cumulative",
         lambda execution, _cap, **_kwargs: execution.filled_qty,
     )
-    broker_queries: list[str] = []
-    adapter._trading_client = SimpleNamespace(
-        get_order_by_client_id=lambda signal_id: broker_queries.append(signal_id)
-        or SimpleNamespace(
-            id=_alpaca_order_id(signal_id),
-            filled_qty="1",
-            filled_avg_price="200",
-            filled_at=datetime.now(timezone.utc),
-        )
+    client = FakeAlpacaTradingClient(
+        orders=[
+            FakeAlpacaOrder(
+                id=_alpaca_order_id(signal_id),
+                client_order_id=signal_id,
+                symbol="AAPL",
+                side=OrderSide.BUY,
+                qty=1.0,
+                order_type=OrderType.MARKET,
+                status=OrderStatus.FILLED,
+                submitted_at=datetime.now(timezone.utc),
+                filled_at=datetime.now(timezone.utc),
+                filled_qty=1.0,
+                filled_avg_price=200.0,
+            )
+            for signal_id in signal_ids
+        ]
     )
+    adapter._trading_client = client
 
     recovered = asyncio.run(adapter.reconcile_executions(max_signals=2))
 
     assert recovered == 5
-    assert broker_queries == signal_ids
+    assert client.order_by_client_id_calls == signal_ids
     assert queried == [
         ("alpaca-acc-1", 2, None),
         ("alpaca-acc-1", 2, cursors[signal_ids[1]]),
@@ -4287,13 +4642,22 @@ def test_alpaca_reconcile_backfills_only_missing_partial_fill_delta(monkeypatch)
             saved.append((e, cumulative)) or save_kwargs.append(kwargs) or e.filled_qty
         ),
     )
-    adapter._trading_client = SimpleNamespace(
-        get_order_by_client_id=lambda _cid: SimpleNamespace(
-            id=_alpaca_order_id("partial-recovery"),
-            filled_qty="3",
-            filled_avg_price="101.5",
-            filled_at=datetime.now(timezone.utc),
-        )
+    adapter._trading_client = FakeAlpacaTradingClient(
+        orders=[
+            FakeAlpacaOrder(
+                id=_alpaca_order_id("partial-recovery"),
+                client_order_id=signal_id,
+                symbol="AAPL",
+                side=OrderSide.BUY,
+                qty=3.0,
+                order_type=OrderType.MARKET,
+                status=OrderStatus.FILLED,
+                submitted_at=datetime.now(timezone.utc),
+                filled_at=datetime.now(timezone.utc),
+                filled_qty=3.0,
+                filled_avg_price=101.5,
+            )
+        ]
     )
 
     recovered = asyncio.run(adapter.reconcile_executions())
@@ -4329,13 +4693,22 @@ def test_alpaca_reconcile_skips_non_positive_partial_fill_delta(
     )
     saved: list[LiveExecution] = []
     monkeypatch.setattr(module, "save_live_execution", lambda e: saved.append(e) or True)
-    adapter._trading_client = SimpleNamespace(
-        get_order_by_client_id=lambda _cid: SimpleNamespace(
-            id=_alpaca_order_id("no-delta"),
-            filled_qty="3",
-            filled_avg_price="101.5",
-            filled_at=datetime.now(timezone.utc),
-        )
+    adapter._trading_client = FakeAlpacaTradingClient(
+        orders=[
+            FakeAlpacaOrder(
+                id=_alpaca_order_id("no-delta"),
+                client_order_id=signal_id,
+                symbol="AAPL",
+                side=OrderSide.BUY,
+                qty=3.0,
+                order_type=OrderType.MARKET,
+                status=OrderStatus.FILLED,
+                submitted_at=datetime.now(timezone.utc),
+                filled_at=datetime.now(timezone.utc),
+                filled_qty=3.0,
+                filled_avg_price=101.5,
+            )
+        ]
     )
 
     recovered = asyncio.run(adapter.reconcile_executions())
@@ -4350,18 +4723,16 @@ def test_alpaca_reconcile_skips_non_positive_partial_fill_delta(
 def test_ctrader_fill_fallback_lookup_uses_canonical_account_scope(monkeypatch):
     module, adapter = _make_ctrader_adapter()
     adapter.account_config_id = "local-account-123"
-    adapter._ProtoOAExecutionType = SimpleNamespace(ORDER_FILLED=1, ORDER_PARTIAL_FILL=2)
+    _m, mm = _ctrader_messages()
     queried: list[tuple[str, str]] = []
     monkeypatch.setattr(
         module,
         "find_live_signal_id_by_broker_order_id",
         lambda account_id, order_id: queried.append((account_id, order_id)) or None,
     )
-    event = SimpleNamespace(
-        executionType=1,
-        order=SimpleNamespace(orderId=45678, clientOrderId=""),
-        deal=None,
-        HasField=lambda field: field == "order",
+    event = _ctrader_exec_event(
+        order=_ctrader_order_proto(order_id=45678),
+        execution_type=mm.ProtoOAExecutionType.ORDER_FILLED,
     )
 
     with pytest.raises(ValueError, match="could not be mapped"):
@@ -4393,32 +4764,38 @@ def test_ctrader_reconcile_backfills_missing_fill(monkeypatch):
     saved: list[LiveExecution] = []
     monkeypatch.setattr(module, "save_live_execution", lambda e: saved.append(e) or True)
 
-    # Mock _send_request to return a reconciled order with deals
-    # #80: fills scale per symbol — the fake deal carries its symbolId.
+    # The broker's book holds the order and its fill; OrderDetails answers
+    # both, exactly as the real API does for a known order id.
     adapter._symbol_name_to_id = {"EURUSD": 1}
-    deal = SimpleNamespace(
-        dealId=999,
-        dealStatus=1,  # FILLED
-        symbolId=1,
-        filledVolume=5_000_000,
-        executionPrice=1.2345,
-        executionTimestamp=1700000000000,
-        commission=0.0,
+    _m, mm = _ctrader_messages()
+    broker = FakeCTraderBroker(
+        account_id=123,
+        symbols=[FakeCTraderSymbol.fx("EURUSD", 1)],
+        mark_prices={"EURUSD": 1.1},
     )
-    # Create the response object using the adapter's response class so isinstance() works
-    # We need to mock the Protobuf types that are loaded by _load_openapi_types
-    # Since _load_openapi_types requires a running event loop and Twisted reactor,
-    # we mock the specific types needed for the reconcile logic.
-    adapter._ProtoOAOrderDetailsRes = type("ProtoOAOrderDetailsRes", (), {"deal": [deal]})
-    # Mock _send_request to return the details response
-    order_details_res = adapter._ProtoOAOrderDetailsRes()
+    _seed_ctrader_order(
+        broker,
+        _ctrader_order_proto(order_id=45678, symbol_id=1),
+        symbol_name="EURUSD",
+        symbol_id=1,
+    )
+    broker.deals.append(
+        _ctrader_deal_proto(
+            deal_id=999,
+            order_id=45678,
+            symbol_id=1,
+            filled_volume=5_000_000,
+            execution_price=1.2345,
+            execution_ms=1_700_000_000_000,
+            deal_status=mm.ProtoOADealStatus.FILLED,
+        )
+    )
 
-    async def _mock_send_request(req, *, timeout_seconds=15):
-        return order_details_res
+    async def _send(request: Any, **_kwargs: Any) -> Any:
+        return broker.handle(request)
 
-    adapter._send_request = _mock_send_request
-    adapter._ProtoOAOrderDetailsReq = SimpleNamespace
-    adapter._ProtoOADealStatus = SimpleNamespace(FILLED=1, PARTIALLY_FILLED=2)
+    adapter._send_request_with_refresh_retry = _send  # type: ignore[assignment]
+    adapter._send_request = _send  # type: ignore[assignment]
 
     recovered = asyncio.run(adapter.reconcile_executions())
 
@@ -4464,24 +4841,20 @@ def test_ctrader_reconcile_pages_past_candidate_limit(monkeypatch):
         module, "get_live_signal_broker_order_id", lambda signal_id: order_ids[signal_id]
     )
 
-    class _OrderDetailsReq:
-        def __init__(self) -> None:
-            self.ctidTraderAccountId = 0
-            self.orderId = 0
-
-    class _OrderDetailsRes:
-        deal = []
-
+    _m, _mm = _ctrader_messages()
+    broker = FakeCTraderBroker(
+        account_id=123,
+        symbols=[FakeCTraderSymbol.fx("EURUSD", 1)],
+        mark_prices={"EURUSD": 1.1},
+    )
     requested_order_ids: list[int] = []
 
-    async def _send(request, *, timeout_seconds=15):
-        requested_order_ids.append(request.orderId)
-        return _OrderDetailsRes()
+    async def _send(request: Any, **_kwargs: Any) -> Any:
+        if isinstance(request, _m.ProtoOAOrderDetailsReq):
+            requested_order_ids.append(request.orderId)
+        return broker.handle(request)
 
-    adapter._send_request_with_refresh_retry = _send
-    adapter._ProtoOAOrderDetailsReq = _OrderDetailsReq
-    adapter._ProtoOAOrderDetailsRes = _OrderDetailsRes
-    adapter._ProtoOADealStatus = SimpleNamespace(FILLED=1, PARTIALLY_FILLED=2)
+    adapter._send_request_with_refresh_retry = _send  # type: ignore[assignment]
 
     recovered = asyncio.run(adapter.reconcile_executions(max_signals=2))
 
@@ -4523,69 +4896,76 @@ def test_ctrader_reconcile_recovers_accepted_order_before_local_id_persistence(m
     saved: list[LiveExecution] = []
     monkeypatch.setattr(module, "save_live_execution", lambda e: saved.append(e) or True)
 
-    class _OrderListReq:
-        def __init__(self) -> None:
-            self.ctidTraderAccountId = 0
-            self.fromTimestamp = 0
-            self.toTimestamp = 0
-
-    class _OrderDetailsReq:
-        def __init__(self) -> None:
-            self.ctidTraderAccountId = 0
-            self.orderId = 0
-
-    class _OrderListRes:
-        def __init__(self) -> None:
-            self.order = [SimpleNamespace(orderId=45678, clientOrderId=signal_id)]
-            self.hasMore = False
-
+    # The broker's book holds the accepted order inside the recovery window
+    # and its fill deal; OrderList/OrderDetails answer them like the real API.
     # #80: fills scale per symbol — the fake deal carries its symbolId.
     adapter._symbol_name_to_id = {"EURUSD": 1}
-    deal = SimpleNamespace(
-        dealId=999,
-        dealStatus=1,
-        symbolId=1,
-        filledVolume=5000,
-        executionPrice=1.2345,
-        executionTimestamp=1700000000000,
-        commission=0.0,
+    _m, mm = _ctrader_messages()
+    open_ms = int(signal_timestamp.timestamp() * 1000)
+    broker = FakeCTraderBroker(
+        account_id=123,
+        symbols=[FakeCTraderSymbol.fx("EURUSD", 1)],
+        mark_prices={"EURUSD": 1.1},
+    )
+    _seed_ctrader_order(
+        broker,
+        _ctrader_order_proto(
+            order_id=45678,
+            client_order_id=signal_id,
+            symbol_id=1,
+            trade_side=mm.ProtoOATradeSide.BUY,
+            order_status=mm.ProtoOAOrderStatus.ORDER_STATUS_ACCEPTED,
+            volume=5000,
+            open_ms=open_ms,
+        ),
+        symbol_name="EURUSD",
+        symbol_id=1,
+    )
+    broker.deals.append(
+        _ctrader_deal_proto(
+            deal_id=999,
+            order_id=45678,
+            symbol_id=1,
+            filled_volume=5000,
+            execution_price=1.2345,
+            execution_ms=open_ms,
+            deal_status=mm.ProtoOADealStatus.FILLED,
+        )
     )
 
-    class _OrderDetailsRes:
-        def __init__(self) -> None:
-            self.deal = [deal]
+    requests: list[Any] = []
 
-    requests: list[object] = []
-
-    async def _send(request, *, timeout_seconds=15):
+    async def _send(request: Any, **_kwargs: Any) -> Any:
         requests.append(request)
-        if isinstance(request, _OrderListReq):
-            return _OrderListRes()
-        if isinstance(request, _OrderDetailsReq):
-            return _OrderDetailsRes()
-        raise AssertionError(f"Unexpected request: {type(request).__name__}")
+        return broker.handle(request)
 
-    adapter._send_request_with_refresh_retry = _send
-    adapter._ProtoOAOrderListReq = _OrderListReq
-    adapter._ProtoOAOrderListRes = _OrderListRes
-    adapter._ProtoOAOrderDetailsReq = _OrderDetailsReq
-    adapter._ProtoOAOrderDetailsRes = _OrderDetailsRes
-    adapter._ProtoOADealStatus = SimpleNamespace(FILLED=1, PARTIALLY_FILLED=2)
+    adapter._send_request_with_refresh_retry = _send  # type: ignore[assignment]
 
     recovered = asyncio.run(adapter.reconcile_executions())
 
     assert recovered == 1
     assert persisted_order_ids == [(signal_id, "45678")]
     assert adapter._order_id_to_signal_id == {45678: signal_id}
-    assert len(requests) == 2
-    lookup = requests[0]
-    assert isinstance(lookup, _OrderListReq)
+    order_requests = [
+        request
+        for request in requests
+        if isinstance(request, (_m.ProtoOAOrderListReq, _m.ProtoOAOrderDetailsReq))
+    ]
+    assert len(order_requests) == 2
+    lookup = order_requests[0]
+    assert isinstance(lookup, _m.ProtoOAOrderListReq)
     assert lookup.ctidTraderAccountId == 123
     assert lookup.fromTimestamp < int(signal_timestamp.timestamp() * 1000)
     assert lookup.toTimestamp > int(signal_timestamp.timestamp() * 1000)
     assert saved[0].signal_id == UUID(signal_id)
     assert saved[0].broker_order_id == "45678"
     assert saved[0].dedupe_key == "ctrader:deal:999"
+    # The old _send double refused any unexpected request type; keep that
+    # guarantee explicit now that the fake answers every real request.
+    assert not any(
+        isinstance(request, (_m.ProtoOANewOrderReq, _m.ProtoOAClosePositionReq))
+        for request in requests
+    ), "reconcile must never submit or close orders"
 
 
 def test_ctrader_discord_redelivery_uses_canonical_signal_without_resubmitting(monkeypatch):
@@ -4702,44 +5082,36 @@ def test_ctrader_redelivery_recovers_accepted_order_without_resubmitting(monkeyp
         ),
     )
 
-    class _OrderListReq:
-        def __init__(self) -> None:
-            self.ctidTraderAccountId = 0
-            self.fromTimestamp = 0
-            self.toTimestamp = 0
+    # The broker's book holds the accepted order inside the recovery window;
+    # OrderList answers it like the real API, and any NewOrderReq is a bug.
+    _m, mm = _ctrader_messages()
+    open_ms = int(signal.timestamp.timestamp() * 1000)
+    broker = FakeCTraderBroker(
+        account_id=123,
+        symbols=[FakeCTraderSymbol.fx("EURUSD", 1)],
+        mark_prices={"EURUSD": 1.1},
+    )
+    _seed_ctrader_order(
+        broker,
+        _ctrader_order_proto(
+            order_id=45678,
+            client_order_id=str(signal.id),
+            symbol_id=1,
+            trade_side=mm.ProtoOATradeSide.BUY,
+            order_status=mm.ProtoOAOrderStatus.ORDER_STATUS_ACCEPTED,
+            volume=1000,
+            open_ms=open_ms,
+        ),
+        symbol_name="EURUSD",
+        symbol_id=1,
+    )
 
-    class _OrderListRes:
-        def __init__(self) -> None:
-            self.order = [
-                SimpleNamespace(orderId=45678, clientOrderId=str(signal.id))
-            ]
-            self.hasMore = False
-
-    class _NewOrderReq:
-        def __init__(self) -> None:
-            self.ctidTraderAccountId = 0
-            self.symbolId = 0
-            self.orderType = 0
-            self.tradeSide = 0
-            self.volume = 0
-            self.timeInForce = 0
-            self.clientOrderId = ""
-
-    async def _send(request, *, timeout_seconds=15):
-        if isinstance(request, _OrderListReq):
-            return _OrderListRes()
-        if isinstance(request, _NewOrderReq):
+    async def _send(request: Any, **_kwargs: Any) -> Any:
+        if isinstance(request, _m.ProtoOANewOrderReq):
             raise AssertionError("redelivery submitted a duplicate broker order")
-        raise AssertionError(f"Unexpected request: {type(request).__name__}")
+        return broker.handle(request)
 
-    adapter._send_request_with_refresh_retry = _send
-    adapter._ProtoOAOrderListReq = _OrderListReq
-    adapter._ProtoOAOrderListRes = _OrderListRes
-    adapter._ProtoOANewOrderReq = _NewOrderReq
-    adapter._ProtoOAOrderErrorEvent = type("_OrderError", (), {})
-    adapter._ProtoOAOrderType = SimpleNamespace(MARKET=1)
-    adapter._ProtoOATradeSide = SimpleNamespace(BUY=1, SELL=2)
-    adapter._ProtoOATimeInForce = SimpleNamespace(IMMEDIATE_OR_CANCEL=1)
+    adapter._send_request_with_refresh_retry = _send  # type: ignore[assignment]
 
     broker_order_id = asyncio.run(adapter.submit_order(signal, qty=1.0))
 
@@ -4773,32 +5145,16 @@ def test_ctrader_submit_order_fails_closed_when_broker_id_is_missing(monkeypatch
     monkeypatch.setattr(module, "save_live_signal", lambda _signal: (str(signal.id), True))
     monkeypatch.setattr(module, "get_live_signal_timestamp", lambda _sid: None)
 
-    class _NewOrderReq:
-        def __init__(self) -> None:
-            self.ctidTraderAccountId = 0
-            self.symbolId = 0
-            self.orderType = 0
-            self.tradeSide = 0
-            self.volume = 0
-            self.timeInForce = 0
-            self.clientOrderId = ""
-            self.stopLoss = 0
-            self.takeProfit = 0
+    _m, mm = _ctrader_messages()
 
-    class _IdLessResponse:
-        orderId = 0  # absent/unusable id
+    async def _send(request: Any, **_kwargs: Any) -> Any:
+        assert isinstance(request, _m.ProtoOANewOrderReq)
+        # An ack event that carries no order and no deal: no usable order id.
+        return _ctrader_exec_event(
+            execution_type=mm.ProtoOAExecutionType.ORDER_ACCEPTED
+        )
 
-    async def _send(request, *, timeout_seconds=20, _depth=0):
-        assert isinstance(request, _NewOrderReq)
-        return _IdLessResponse()
-
-    adapter._send_request_with_refresh_retry = _send
-    adapter._ProtoOANewOrderReq = _NewOrderReq
-    adapter._ProtoOAExecutionEvent = type("_ExecutionEvent", (), {})
-    adapter._ProtoOAOrderErrorEvent = type("_OrderError", (), {})
-    adapter._ProtoOAOrderType = SimpleNamespace(MARKET=1)
-    adapter._ProtoOATradeSide = SimpleNamespace(BUY=1, SELL=2)
-    adapter._ProtoOATimeInForce = SimpleNamespace(IMMEDIATE_OR_CANCEL=1)
+    adapter._send_request_with_refresh_retry = _send  # type: ignore[assignment]
 
     with pytest.raises(RuntimeError, match="no usable order id"):
         asyncio.run(adapter.submit_order(signal, qty=1.0))
@@ -4841,32 +5197,18 @@ def test_ctrader_submit_order_with_id_persists_and_returns_id(monkeypatch):
         ),
     )
 
-    class _NewOrderReq:
-        def __init__(self) -> None:
-            self.ctidTraderAccountId = 0
-            self.symbolId = 0
-            self.orderType = 0
-            self.tradeSide = 0
-            self.volume = 0
-            self.timeInForce = 0
-            self.clientOrderId = ""
-            self.stopLoss = 0
-            self.takeProfit = 0
+    _m, mm = _ctrader_messages()
 
-    class _AcceptedOrderRes:
-        orderId = 45678
+    async def _send(request: Any, **_kwargs: Any) -> Any:
+        assert isinstance(request, _m.ProtoOANewOrderReq)
+        return _ctrader_exec_event(
+            order=_ctrader_order_proto(
+                order_id=45678, client_order_id=str(signal.id)
+            ),
+            execution_type=mm.ProtoOAExecutionType.ORDER_ACCEPTED,
+        )
 
-    async def _send(request, *, timeout_seconds=20, _depth=0):
-        assert isinstance(request, _NewOrderReq)
-        return _AcceptedOrderRes()
-
-    adapter._send_request_with_refresh_retry = _send
-    adapter._ProtoOANewOrderReq = _NewOrderReq
-    adapter._ProtoOAExecutionEvent = type("_ExecutionEvent", (), {})
-    adapter._ProtoOAOrderErrorEvent = type("_OrderError", (), {})
-    adapter._ProtoOAOrderType = SimpleNamespace(MARKET=1)
-    adapter._ProtoOATradeSide = SimpleNamespace(BUY=1, SELL=2)
-    adapter._ProtoOATimeInForce = SimpleNamespace(IMMEDIATE_OR_CANCEL=1)
+    adapter._send_request_with_refresh_retry = _send  # type: ignore[assignment]
 
     broker_order_id = asyncio.run(adapter.submit_order(signal, qty=1.0))
 
@@ -4908,22 +5250,6 @@ def test_ctrader_request_build_refusal_persists_no_signal_row(monkeypatch):
     # Whole broker volume units, as the resolver always returns.
     monkeypatch.setattr(adapter, "_resolve_order_volume", lambda _signal: 1)
 
-    class _NewOrderReq:
-        def __init__(self) -> None:
-            self.ctidTraderAccountId = 0
-            self.symbolId = 0
-            self.orderType = 0
-            self.tradeSide = 0
-            self.volume = 0
-            self.timeInForce = 0
-            self.clientOrderId = ""
-            self.relativeStopLoss = 0
-
-    adapter._ProtoOANewOrderReq = _NewOrderReq
-    adapter._ProtoOAOrderType = SimpleNamespace(MARKET=1)
-    adapter._ProtoOATradeSide = SimpleNamespace(BUY=1, SELL=2)
-    adapter._ProtoOATimeInForce = SimpleNamespace(IMMEDIATE_OR_CANCEL=1)
-
     with pytest.raises(ValueError, match="without"):
         asyncio.run(adapter.submit_order(signal, qty=1.0))
 
@@ -4960,32 +5286,18 @@ def test_ctrader_accepted_order_fails_closed_when_local_id_persistence_fails(mon
         lambda _sid, _order_id, *, submitted_at=None, acknowledged_at=None: False,
     )
 
-    class _NewOrderReq:
-        def __init__(self) -> None:
-            self.ctidTraderAccountId = 0
-            self.symbolId = 0
-            self.orderType = 0
-            self.tradeSide = 0
-            self.volume = 0
-            self.timeInForce = 0
-            self.clientOrderId = ""
-            self.stopLoss = 0
-            self.takeProfit = 0
+    _m, mm = _ctrader_messages()
 
-    class _AcceptedOrderRes:
-        orderId = 45678
+    async def _send(request: Any, **_kwargs: Any) -> Any:
+        assert isinstance(request, _m.ProtoOANewOrderReq)
+        return _ctrader_exec_event(
+            order=_ctrader_order_proto(
+                order_id=45678, client_order_id=str(signal.id)
+            ),
+            execution_type=mm.ProtoOAExecutionType.ORDER_ACCEPTED,
+        )
 
-    async def _send(request, *, timeout_seconds=20, _depth=0):
-        assert isinstance(request, _NewOrderReq)
-        return _AcceptedOrderRes()
-
-    adapter._send_request_with_refresh_retry = _send
-    adapter._ProtoOANewOrderReq = _NewOrderReq
-    adapter._ProtoOAExecutionEvent = type("_ExecutionEvent", (), {})
-    adapter._ProtoOAOrderErrorEvent = type("_OrderError", (), {})
-    adapter._ProtoOAOrderType = SimpleNamespace(MARKET=1)
-    adapter._ProtoOATradeSide = SimpleNamespace(BUY=1, SELL=2)
-    adapter._ProtoOATimeInForce = SimpleNamespace(IMMEDIATE_OR_CANCEL=1)
+    adapter._send_request_with_refresh_retry = _send  # type: ignore[assignment]
 
     with pytest.raises(RuntimeError, match="persist cTrader broker order id"):
         asyncio.run(adapter.submit_order(signal, qty=1.0))
@@ -4993,44 +5305,43 @@ def test_ctrader_accepted_order_fails_closed_when_local_id_persistence_fails(mon
     assert adapter._order_id_to_signal_id == {}
 
 
+def _seed_recovery_orders(
+    broker: FakeCTraderBroker,
+    specs: list[tuple[int, str, bool]],
+) -> None:
+    """Seed ``(order_id, client_order_id, closing)`` rows inside the window."""
+    open_ms = int(datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    for order_id, client_order_id, closing in specs:
+        _seed_ctrader_order(
+            broker,
+            _ctrader_order_proto(
+                order_id=order_id,
+                client_order_id=client_order_id,
+                closing=closing,
+                open_ms=open_ms,
+            ),
+            symbol_name="EURUSD",
+            symbol_id=1,
+        )
+
+
 @pytest.mark.parametrize(
-    ("orders", "has_more"),
+    ("order_specs", "page_size"),
     [
-        ([], False),
-        (
-            [
-                SimpleNamespace(orderId=45678, clientOrderId="signal-1"),
-                SimpleNamespace(orderId=45679, clientOrderId="signal-1"),
-            ],
-            False,
-        ),
-        ([SimpleNamespace(orderId=45678, clientOrderId="signal-1")], True),
+        # No candidates at all.
+        ([], 50),
+        # Two orders claim the same client order id: ambiguous.
+        ([(45678, "signal-1", False), (45679, "signal-1", False)], 50),
+        # One match on a truncated page: the broker has more rows unseen.
+        ([(45678, "signal-1", False), (45679, "other-signal", False)], 1),
     ],
 )
 def test_ctrader_order_recovery_fails_closed_when_match_is_not_unique(
-    orders, has_more
+    order_specs, page_size
 ):
     """Zero, duplicate, or incomplete broker results must never select an order."""
-    _module, adapter = _make_ctrader_adapter()
-
-    class _OrderListReq:
-        def __init__(self) -> None:
-            self.ctidTraderAccountId = 0
-            self.fromTimestamp = 0
-            self.toTimestamp = 0
-
-    class _OrderListRes:
-        def __init__(self) -> None:
-            self.order = orders
-            self.hasMore = has_more
-
-    async def _send(request, *, timeout_seconds=15):
-        assert isinstance(request, _OrderListReq)
-        return _OrderListRes()
-
-    adapter._send_request_with_refresh_retry = _send
-    adapter._ProtoOAOrderListReq = _OrderListReq
-    adapter._ProtoOAOrderListRes = _OrderListRes
+    _module, adapter, broker = _brokered_ctrader_adapter(page_size=page_size)
+    _seed_recovery_orders(broker, order_specs)
 
     recovered = asyncio.run(
         adapter._recover_broker_order_id(
@@ -5048,33 +5359,14 @@ def test_ctrader_order_recovery_ignores_echoing_closing_order():
     branch must exclude ``closingOrder`` matches - otherwise recovery sees two
     candidates and refuses, leaving a fill unrecoverable.
     """
-    _module, adapter = _make_ctrader_adapter()
-
-    class _OrderListReq:
-        def __init__(self) -> None:
-            self.ctidTraderAccountId = 0
-            self.fromTimestamp = 0
-            self.toTimestamp = 0
-
-    class _OrderListRes:
-        def __init__(self) -> None:
-            self.order = [
-                SimpleNamespace(
-                    orderId=45678, clientOrderId="signal-1", closingOrder=False
-                ),
-                SimpleNamespace(
-                    orderId=45679, clientOrderId="signal-1", closingOrder=True
-                ),
-            ]
-            self.hasMore = False
-
-    async def _send(request, *, timeout_seconds=15):
-        assert isinstance(request, _OrderListReq)
-        return _OrderListRes()
-
-    adapter._send_request_with_refresh_retry = _send
-    adapter._ProtoOAOrderListReq = _OrderListReq
-    adapter._ProtoOAOrderListRes = _OrderListRes
+    _module, adapter, broker = _brokered_ctrader_adapter()
+    _seed_recovery_orders(
+        broker,
+        [
+            (45678, "signal-1", False),
+            (45679, "signal-1", True),
+        ],
+    )
 
     recovered = asyncio.run(
         adapter._recover_broker_order_id(
@@ -5092,30 +5384,8 @@ def test_ctrader_order_recovery_recovers_lone_closing_order():
     ``closingOrder``; dropping it outright would make a recoverable signal
     unrecoverable, so closing orders stay eligible as a fallback.
     """
-    _module, adapter = _make_ctrader_adapter()
-
-    class _OrderListReq:
-        def __init__(self) -> None:
-            self.ctidTraderAccountId = 0
-            self.fromTimestamp = 0
-            self.toTimestamp = 0
-
-    class _OrderListRes:
-        def __init__(self) -> None:
-            self.order = [
-                SimpleNamespace(
-                    orderId=45679, clientOrderId="signal-1", closingOrder=True
-                ),
-            ]
-            self.hasMore = False
-
-    async def _send(request, *, timeout_seconds=15):
-        assert isinstance(request, _OrderListReq)
-        return _OrderListRes()
-
-    adapter._send_request_with_refresh_retry = _send
-    adapter._ProtoOAOrderListReq = _OrderListReq
-    adapter._ProtoOAOrderListRes = _OrderListRes
+    _module, adapter, broker = _brokered_ctrader_adapter()
+    _seed_recovery_orders(broker, [(45679, "signal-1", True)])
 
     recovered = asyncio.run(
         adapter._recover_broker_order_id(
@@ -5128,33 +5398,14 @@ def test_ctrader_order_recovery_recovers_lone_closing_order():
 
 def test_ctrader_order_recovery_refuses_two_non_closing_matches():
     """Two non-closing matches are still ambiguous and must refuse recovery."""
-    _module, adapter = _make_ctrader_adapter()
-
-    class _OrderListReq:
-        def __init__(self) -> None:
-            self.ctidTraderAccountId = 0
-            self.fromTimestamp = 0
-            self.toTimestamp = 0
-
-    class _OrderListRes:
-        def __init__(self) -> None:
-            self.order = [
-                SimpleNamespace(
-                    orderId=45678, clientOrderId="signal-1", closingOrder=False
-                ),
-                SimpleNamespace(
-                    orderId=45679, clientOrderId="signal-1", closingOrder=False
-                ),
-            ]
-            self.hasMore = False
-
-    async def _send(request, *, timeout_seconds=15):
-        assert isinstance(request, _OrderListReq)
-        return _OrderListRes()
-
-    adapter._send_request_with_refresh_retry = _send
-    adapter._ProtoOAOrderListReq = _OrderListReq
-    adapter._ProtoOAOrderListRes = _OrderListRes
+    _module, adapter, broker = _brokered_ctrader_adapter()
+    _seed_recovery_orders(
+        broker,
+        [
+            (45678, "signal-1", False),
+            (45679, "signal-1", False),
+        ],
+    )
 
     recovered = asyncio.run(
         adapter._recover_broker_order_id(
@@ -5167,17 +5418,18 @@ def test_ctrader_order_recovery_refuses_two_non_closing_matches():
 
 def test_ctrader_reconcile_skips_signals_without_broker_order_id(monkeypatch):
     """cTrader reconcile must skip signals that have no broker_order_id persisted."""
-    module, adapter = _make_ctrader_adapter()
-    adapter._client = object()
-    adapter._authenticated = True
+    module, adapter, broker = _brokered_ctrader_adapter()
     signal_id = str(uuid4())
+    looked_up: list[str] = []
 
     monkeypatch.setattr(
         module, "list_live_signal_ids_for_reconciliation", lambda _account_id, _limit: [signal_id]
     )
     # Return empty string for broker_order_id -> signal never reached broker
     monkeypatch.setattr(
-        module, "get_live_signal_broker_order_id", lambda _sid: ""
+        module,
+        "get_live_signal_broker_order_id",
+        lambda sid: looked_up.append(sid) or "",
     )
     monkeypatch.setattr(module, "get_live_signal_timestamp", lambda _sid: None)
     saved: list[LiveExecution] = []
@@ -5187,14 +5439,20 @@ def test_ctrader_reconcile_skips_signals_without_broker_order_id(monkeypatch):
 
     assert recovered == 0
     assert saved == []
+    assert looked_up == [signal_id], (
+        "reconcile returned before the per-signal pass; the skip was never exercised"
+    )
+    _m, _mm = _ctrader_messages()
+    assert not any(
+        isinstance(request, _m.ProtoOAOrderDetailsReq) for request in broker.requests
+    ), "a signal with no broker_order_id must not reach the order-details fetch"
 
 
 def test_ctrader_reconcile_skips_non_numeric_broker_order_ids(monkeypatch):
     """cTrader reconcile must skip Alpaca-style UUID broker_order_ids (non-numeric)."""
-    module, adapter = _make_ctrader_adapter()
-    adapter._client = object()
-    adapter._authenticated = True
+    module, adapter, broker = _brokered_ctrader_adapter()
     signal_id = str(uuid4())
+    looked_up: list[str] = []
 
     monkeypatch.setattr(
         module, "list_live_signal_ids_for_reconciliation", lambda _account_id, _limit: [signal_id]
@@ -5203,7 +5461,7 @@ def test_ctrader_reconcile_skips_non_numeric_broker_order_ids(monkeypatch):
     monkeypatch.setattr(
         module,
         "get_live_signal_broker_order_id",
-        lambda _sid: "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+        lambda sid: looked_up.append(sid) or "f47ac10b-58cc-4372-a567-0e02b2c3d479",
     )
     saved: list[LiveExecution] = []
     monkeypatch.setattr(module, "save_live_execution", lambda e: saved.append(e) or True)
@@ -5212,6 +5470,13 @@ def test_ctrader_reconcile_skips_non_numeric_broker_order_ids(monkeypatch):
 
     assert recovered == 0
     assert saved == []
+    assert looked_up == [signal_id], (
+        "reconcile returned before the per-signal pass; the skip was never exercised"
+    )
+    _m, _mm = _ctrader_messages()
+    assert not any(
+        isinstance(request, _m.ProtoOAOrderDetailsReq) for request in broker.requests
+    ), "a non-numeric broker_order_id must not reach the order-details fetch"
 
 
 # ── Service restart semantics ──────────────────────────────────────────────────
@@ -5296,31 +5561,14 @@ def _seed_ctrader_fixture_scale(adapter, symbol: str = "AAPL") -> None:
 
 
 def _make_ctrader_request_builder_adapter():
-    """Return (module, adapter) with cTrader proto stubs for _build_new_order_request."""
+    """Return (module, adapter) for ``_build_new_order_request`` tests.
+
+    The adapter already carries the real OpenAPI types, so the request it
+    builds IS the wire proto - ``HasField`` presence on the optional
+    ``relativeStopLoss``/``relativeTakeProfit`` fields is the broker truth.
+    """
     module, adapter = _make_ctrader_adapter()
     _seed_ctrader_fixture_scale(adapter)
-
-    class _NewOrderReq:
-        def __init__(self) -> None:
-            self.ctidTraderAccountId = 0
-            self.symbolId = 0
-            self.orderType = 0
-            self.tradeSide = 0
-            self.volume = 0
-            self.timeInForce = 0
-            self.clientOrderId = ""
-            self.stopLoss = 0
-            self.takeProfit = 0
-
-        def HasField(self, name: str) -> bool:
-            # Proto-presence double: relativeStopLoss/relativeTakeProfit are
-            # deliberately absent from __init__ so presence tracks assignment.
-            return name in self.__dict__
-
-    adapter._ProtoOANewOrderReq = _NewOrderReq
-    adapter._ProtoOAOrderType = SimpleNamespace(MARKET=1)
-    adapter._ProtoOATradeSide = SimpleNamespace(BUY=1, SELL=2)
-    adapter._ProtoOATimeInForce = SimpleNamespace(IMMEDIATE_OR_CANCEL=1)
     return module, adapter
 
 
@@ -5339,20 +5587,15 @@ def test_alpaca_rejects_unknown_signal_action_instead_of_selling():
 
     adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
     adapter._connected = True
-
-    def _forbidden(*_args, **_kwargs):
-        pytest.fail("unknown action must not reach the broker as a SELL order")
-
     adapter.get_balance = lambda: asyncio.sleep(0, (100_000.0, 100_000.0))
-    adapter._trading_client = SimpleNamespace(
-        get_account=lambda: SimpleNamespace(cash="100000", equity="100000"),
-        submit_order=_forbidden,
-    )
+    client = FakeAlpacaTradingClient()
+    adapter._trading_client = client
 
     bad_signal = _live_signal_with_action("close")
     submission = adapter.submit_order(bad_signal)
     with pytest.raises(ValueError, match=r"[Uu]nsupported .*action 'close'"):
         asyncio.run(submission)
+    assert client.submissions == []
 
 
 def test_alpaca_build_order_request_rejects_unknown_signal_action():
@@ -5365,8 +5608,8 @@ def test_alpaca_build_order_request_rejects_unknown_signal_action():
     builder = adapter._build_order_request
     kwargs = dict(
         qty=1.0,
-        order_side=SimpleNamespace(BUY="buy", SELL="sell"),
-        time_in_force=SimpleNamespace(DAY="day", GTC="gtc"),
+        order_side=OrderSide,
+        time_in_force=TimeInForce,
         market_request_cls=lambda **kw: ("market", kw),
         client_order_id="cid-unknown-action",
     )
@@ -5381,18 +5624,6 @@ def test_ctrader_rejects_unknown_signal_action_instead_of_selling():
     adapter._authenticated = True
     adapter._symbol_name_to_id = {"AAPL": 1}
 
-    class _NewOrderReq:
-        def __init__(self) -> None:
-            self.ctidTraderAccountId = 0
-            self.symbolId = 0
-            self.orderType = 0
-            self.tradeSide = 0
-            self.volume = 0
-            self.timeInForce = 0
-            self.clientOrderId = ""
-            self.stopLoss = 0
-            self.takeProfit = 0
-
     async def _forbidden_send(request, *, timeout_seconds=20, _depth=0):
         raise AssertionError(
             f"unknown action submitted a broker order: {type(request).__name__}"
@@ -5404,10 +5635,6 @@ def test_ctrader_rejects_unknown_signal_action_instead_of_selling():
         return 10_000.0, 10_000.0
 
     adapter.get_balance = _balance
-    adapter._ProtoOANewOrderReq = _NewOrderReq
-    adapter._ProtoOAOrderType = SimpleNamespace(MARKET=1)
-    adapter._ProtoOATradeSide = SimpleNamespace(BUY=1, SELL=2)
-    adapter._ProtoOATimeInForce = SimpleNamespace(IMMEDIATE_OR_CANCEL=1)
 
     bad_signal = _live_signal_with_action("close")
     submission = adapter.submit_order(bad_signal)
@@ -5875,8 +6102,8 @@ def test_alpaca_build_order_request_carries_bracket_legs():
     request = adapter._build_order_request(
         signal,
         qty=2.0,
-        order_side=SimpleNamespace(BUY="buy", SELL="sell"),
-        time_in_force=SimpleNamespace(DAY="day", GTC="gtc"),
+        order_side=OrderSide,
+        time_in_force=TimeInForce,
         market_request_cls=lambda **kwargs: ("market", kwargs),
         client_order_id="cid-bracket",
     )
@@ -6183,8 +6410,8 @@ def test_alpaca_exit_only_orders_bypass_entry_sl_tp_guard():
     request = adapter._build_order_request(
         signal,
         qty=3.0,
-        order_side=SimpleNamespace(BUY="buy", SELL="sell"),
-        time_in_force=SimpleNamespace(DAY="day", GTC="gtc"),
+        order_side=OrderSide,
+        time_in_force=TimeInForce,
         market_request_cls=lambda **kwargs: ("market", kwargs),
         client_order_id="cid-exit",
     )
@@ -6292,7 +6519,6 @@ def test_ctrader_submit_exit_only_uses_broker_position_request(monkeypatch) -> N
     module, adapter = _make_ctrader_adapter()
     adapter._connected = True
     adapter._authenticated = True
-    adapter._ProtoOAExecutionEvent = type("ProtoOAExecutionEvent", (), {})
     adapter._symbol_name_to_id = {"EURUSD": 1}
     adapter._position_ids_by_symbol["EURUSD"] = (77,)
     signal_id = str(uuid4())
@@ -6306,19 +6532,16 @@ def test_ctrader_submit_exit_only_uses_broker_position_request(monkeypatch) -> N
         metadata={"qty": 3.0, "risk_sizing_mode": "exit_only"},
     )
 
-    class _CloseReq:
-        def __init__(self) -> None:
-            self.ctidTraderAccountId = 0
-            self.positionId = 0
-            self.volume = 0
-
-    adapter._ProtoOAClosePositionReq = _CloseReq
+    _m, mm = _ctrader_messages()
     requests: list[Any] = []
     saved_signals: list[LiveSignal] = []
 
     async def _submit(request):
         requests.append(request)
-        return SimpleNamespace(orderId=901)
+        return _ctrader_exec_event(
+            order=_ctrader_order_proto(order_id=901),
+            execution_type=mm.ProtoOAExecutionType.ORDER_ACCEPTED,
+        )
 
     monkeypatch.setattr(module, "get_live_signal_broker_order_id", lambda _sid: "")
     monkeypatch.setattr(module, "get_live_signal_timestamp", lambda _sid: None)
@@ -6975,8 +7198,8 @@ def test_unbounded_tp_policy_builds_stop_only_requests() -> None:
     alpaca._build_order_request(
         signal,
         qty=1.0,
-        order_side=SimpleNamespace(BUY="buy", SELL="sell"),
-        time_in_force=SimpleNamespace(DAY="day", GTC="gtc"),
+        order_side=OrderSide,
+        time_in_force=TimeInForce,
         market_request_cls=_market_request_cls,
         client_order_id="cid-unbounded",
     )
@@ -7237,19 +7460,14 @@ def test_ctrader_adapter_treats_incoming_qty_as_binding(monkeypatch) -> None:
         lambda _sid, _oid, *, submitted_at=None, acknowledged_at=None: True,
     )
     volumes: list[int] = []
-
-    class _Req:
-        def __init__(self) -> None:
-            self.volume = 0
-
-    adapter._ProtoOANewOrderReq = _Req
-    adapter._ProtoOAOrderType = SimpleNamespace(MARKET=1)
-    adapter._ProtoOATradeSide = SimpleNamespace(BUY=1, SELL=2)
-    adapter._ProtoOATimeInForce = SimpleNamespace(IMMEDIATE_OR_CANCEL=1)
+    _m, mm = _ctrader_messages()
 
     async def _send(request, **_kwargs):
         volumes.append(request.volume)
-        return SimpleNamespace(orderId=777)
+        return _ctrader_exec_event(
+            order=_ctrader_order_proto(order_id=777),
+            execution_type=mm.ProtoOAExecutionType.ORDER_ACCEPTED,
+        )
 
     adapter._submit_new_order_request = _send
     adapter._extract_order_id_from_payload = lambda _payload: 777
@@ -7285,22 +7503,36 @@ def _ctrader_submit_harness(monkeypatch):
         lambda _sid, _oid, *, submitted_at=None, acknowledged_at=None: True,
     )
 
-    class _Req:
-        def __init__(self) -> None:
-            self.volume = 0
-
-    adapter._ProtoOANewOrderReq = _Req
-    adapter._ProtoOAOrderType = SimpleNamespace(MARKET=1)
-    adapter._ProtoOATradeSide = SimpleNamespace(BUY=1, SELL=2)
-    adapter._ProtoOATimeInForce = SimpleNamespace(IMMEDIATE_OR_CANCEL=1)
+    _m, mm = _ctrader_messages()
 
     async def _send(request, **_kwargs):
         volumes.append(request.volume)
-        return SimpleNamespace(orderId=777)
+        return _ctrader_exec_event(
+            order=_ctrader_order_proto(order_id=777),
+            execution_type=mm.ProtoOAExecutionType.ORDER_ACCEPTED,
+        )
 
     adapter._submit_new_order_request = _send
     adapter._extract_order_id_from_payload = lambda _payload: 777
     return module, adapter, saved, volumes
+
+
+def _recording_close_request_builder(adapter, close_volumes: list[int]):
+    """A ``_build_close_position_request`` stand-in returning the real proto.
+
+    Records the resolved broker volume and stamps ``positionId``/``volume``
+    on a genuine ``ProtoOAClosePositionReq`` so the submit path sees the wire
+    shape a broker would (``isinstance`` close-request checks included).
+    """
+
+    def _build(*, position_id: int, volume: int):
+        close_volumes.append(volume)
+        request = adapter._ProtoOAClosePositionReq()
+        request.positionId = position_id
+        request.volume = volume
+        return request
+
+    return _build
 
 
 def test_ctrader_submit_persists_the_normalized_qty_it_sends(monkeypatch) -> None:
@@ -7342,11 +7574,11 @@ def test_ctrader_exit_submit_persists_the_floored_qty_it_sends(monkeypatch) -> N
     adapter._position_ids_by_symbol = {"EURUSD": (7,)}
     close_volumes: list[int] = []
 
-    def _close_request(*, position_id: int, volume: int):
-        close_volumes.append(volume)
-        return SimpleNamespace(volume=volume)
-
-    monkeypatch.setattr(adapter, "_build_close_position_request", _close_request)
+    monkeypatch.setattr(
+        adapter,
+        "_build_close_position_request",
+        _recording_close_request_builder(adapter, close_volumes),
+    )
     signal = LiveSignal(
         deployment_id="dep-1",
         symbol="EURUSD",
@@ -7468,7 +7700,7 @@ def test_ctrader_exit_submit_refuses_when_qty_normalization_is_not_idempotent(
     monkeypatch.setattr(
         adapter,
         "_build_close_position_request",
-        lambda *, position_id, volume: SimpleNamespace(volume=volume),
+        _recording_close_request_builder(adapter, []),
     )
     signal = LiveSignal(
         deployment_id="dep-1",
@@ -7546,11 +7778,11 @@ def test_ctrader_exit_submit_resolves_order_volume_once_and_sends_that_volume(
     adapter._position_ids_by_symbol = {"EURUSD": (7,)}
     close_volumes: list[int] = []
 
-    def _close_request(*, position_id: int, volume: int):
-        close_volumes.append(volume)
-        return SimpleNamespace(volume=volume)
-
-    monkeypatch.setattr(adapter, "_build_close_position_request", _close_request)
+    monkeypatch.setattr(
+        adapter,
+        "_build_close_position_request",
+        _recording_close_request_builder(adapter, close_volumes),
+    )
     seen_qty: list[float] = []
     _ctrader_volume_resolution_spy(adapter, monkeypatch, seen_qty)
     signal = LiveSignal(
@@ -7590,11 +7822,11 @@ def test_ctrader_exit_submit_keeps_the_resolved_close_volume_when_the_scale_move
     adapter._position_ids_by_symbol = {"EURUSD": (7,)}
     close_volumes: list[int] = []
 
-    def _close_request(*, position_id: int, volume: int):
-        close_volumes.append(volume)
-        return SimpleNamespace(volume=volume)
-
-    monkeypatch.setattr(adapter, "_build_close_position_request", _close_request)
+    monkeypatch.setattr(
+        adapter,
+        "_build_close_position_request",
+        _recording_close_request_builder(adapter, close_volumes),
+    )
 
     async def _refresh_then_resolve(symbol: str) -> int:
         # A concurrent reconnect/props refresh lands during the submit's await:
@@ -8072,27 +8304,23 @@ def test_ctrader_sub_unit_qty_with_unit_step_is_refused_not_upsized() -> None:
 
 
 def test_ctrader_close_all_sends_full_unfloored_position_volume() -> None:
-    from types import SimpleNamespace
-
     _module, adapter = _make_ctrader_adapter()
     _load_eurusd_demo_props(adapter, step_volume=100_000)
     sent: list[tuple[int, int]] = []
+    _m, mm = _ctrader_messages()
 
     async def _fetch():
         # 1_234_567 is off the step grid: a close must still send it whole.
-        return [
-            SimpleNamespace(positionId=7, tradeData=SimpleNamespace(volume=1_234_567))
-        ]
-
-    class _Req:
-        pass
+        position = mm.ProtoOAPosition()
+        position.positionId = 7
+        position.tradeData.volume = 1_234_567
+        return [position]
 
     async def _send(request, *, timeout_seconds=15):
         sent.append((request.positionId, request.volume))
-        return SimpleNamespace()
+        return _ctrader_exec_event()
 
     adapter._fetch_open_positions = _fetch
-    adapter._ProtoOAClosePositionReq = _Req
     adapter.ctid_trader_account_id = 1
     adapter._send_request_with_refresh_retry = _send
     adapter._raise_for_refused_control_response = lambda _r: None
@@ -8112,25 +8340,14 @@ def test_ctrader_close_all_sends_full_unfloored_position_volume() -> None:
 # With qty 7 and SL/TP 347.75 / 369.04 the same bracket was accepted.
 
 
-def _alpaca_bracket_adapter(monkeypatch):
+def _alpaca_bracket_adapter(monkeypatch, **broker_kwargs):
     from live_runner import alpaca_adapter as module
 
     adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
     adapter._connected = True
-    submitted: list[Any] = []
+    client = FakeAlpacaTradingClient(**broker_kwargs)
+    adapter._trading_client = client
     saved: list[LiveSignal] = []
-
-    def _submit_order(*, order_data):
-        submitted.append(order_data)
-        return SimpleNamespace(id=_alpaca_order_id("bracket-1"))
-
-    adapter._trading_client = SimpleNamespace(
-        get_account=lambda: SimpleNamespace(cash="100000", equity="100000"),
-        submit_order=_submit_order,
-        # The real client always lists orders; the exit path (#145) reads the
-        # working book to find protection that reserves the position's shares.
-        get_orders=lambda filter=None: [],  # noqa: A002 - mirrors alpaca-py
-    )
 
     def _save(signal):
         saved.append(signal)
@@ -8142,7 +8359,7 @@ def _alpaca_bracket_adapter(monkeypatch):
         "set_live_signal_broker_order_id",
         lambda sid, oid, *, submitted_at=None, acknowledged_at=None: True,
     )
-    return adapter, submitted, saved
+    return adapter, client, saved
 
 
 def _alpaca_entry(action: str, price: float, sl: float, tp: float) -> LiveSignal:
@@ -8157,12 +8374,12 @@ def _alpaca_entry(action: str, price: float, sl: float, tp: float) -> LiveSignal
 
 
 def test_alpaca_bracket_entry_floors_qty_and_rounds_levels_toward_entry(monkeypatch):
-    adapter, submitted, saved = _alpaca_bracket_adapter(monkeypatch)
+    adapter, client, saved = _alpaca_bracket_adapter(monkeypatch)
     signal = _alpaca_entry("buy", 354.85, 347.75300000000004, 369.04400000000004)
 
     asyncio.run(adapter.submit_order(signal, qty=7.045195857404557))
 
-    request = submitted[0]
+    request = client.submission_requests[0]
     assert float(request.qty) == 7.0
     # Buy: the stop rounds UP (toward the entry, less risk than sized), the
     # target rounds DOWN (never beyond the requested level).
@@ -8176,60 +8393,65 @@ def test_alpaca_bracket_entry_floors_qty_and_rounds_levels_toward_entry(monkeypa
 
 
 def test_alpaca_short_bracket_entry_rounds_levels_toward_entry(monkeypatch):
-    adapter, submitted, _saved = _alpaca_bracket_adapter(monkeypatch)
+    # A long-only account can sell only what it holds: seed the position the
+    # bracket entry is exiting, or the broker refuses the short at submit.
+    adapter, client, _saved = _alpaca_bracket_adapter(
+        monkeypatch,
+        positions=[FakeAlpacaPositionRow(symbol="AAPL", qty="10", avg_entry_price="100")],
+    )
     signal = _alpaca_entry("sell", 100.0, 102.0049, 95.0051)
 
     asyncio.run(adapter.submit_order(signal, qty=3.9))
 
-    request = submitted[0]
+    request = client.submission_requests[0]
     assert float(request.qty) == 3.0
     assert float(request.stop_loss.stop_price) == 102.0
     assert float(request.take_profit.limit_price) == 95.01
 
 
 def test_alpaca_sub_dollar_bracket_uses_four_decimal_tick(monkeypatch):
-    adapter, submitted, saved = _alpaca_bracket_adapter(monkeypatch)
+    adapter, client, saved = _alpaca_bracket_adapter(monkeypatch)
     signal = _alpaca_entry("buy", 0.5, 0.480012345, 0.540098765)
 
     asyncio.run(adapter.submit_order(signal, qty=1000.4))
 
-    request = submitted[0]
+    request = client.submission_requests[0]
     assert saved[0].metadata["explicit_qty"] == 1000.0
     assert float(request.stop_loss.stop_price) == 0.4801
     assert float(request.take_profit.limit_price) == 0.5400
 
 
 def test_alpaca_bracket_entry_below_one_share_is_refused_before_persistence(monkeypatch):
-    adapter, submitted, saved = _alpaca_bracket_adapter(monkeypatch)
+    adapter, client, saved = _alpaca_bracket_adapter(monkeypatch)
     signal = _alpaca_entry("buy", 354.85, 347.75, 369.04)
 
     submission = adapter.submit_order(signal, qty=0.7)
     with pytest.raises(ValueError, match="below one whole share"):
         asyncio.run(submission)
 
-    assert submitted == []
+    assert client.submission_requests == []
     assert saved == []
 
 
 def test_alpaca_bracket_level_within_one_tick_of_entry_is_refused(monkeypatch):
-    adapter, submitted, saved = _alpaca_bracket_adapter(monkeypatch)
+    adapter, client, saved = _alpaca_bracket_adapter(monkeypatch)
     signal = _alpaca_entry("buy", 100.0, 99.996, 110.0)
 
     submission = adapter.submit_order(signal, qty=5.0)
     with pytest.raises(ValueError, match="within one tick"):
         asyncio.run(submission)
 
-    assert submitted == []
+    assert client.submission_requests == []
     assert saved == []
 
 
 def test_alpaca_whole_share_on_grid_entry_is_unchanged(monkeypatch):
-    adapter, submitted, _saved = _alpaca_bracket_adapter(monkeypatch)
+    adapter, client, _saved = _alpaca_bracket_adapter(monkeypatch)
     signal = _alpaca_entry("buy", 354.85, 347.75, 369.04)
 
     asyncio.run(adapter.submit_order(signal, qty=7.0))
 
-    request = submitted[0]
+    request = client.submission_requests[0]
     assert float(request.qty) == 7.0
     assert float(request.stop_loss.stop_price) == 347.75
     assert float(request.take_profit.limit_price) == 369.04
@@ -8250,14 +8472,14 @@ def test_alpaca_bracket_level_on_wrong_side_is_refused_before_persistence(
 ):
     # A wrong-side leg is an instantly marketable order (or a broker 422 after the
     # signal row was saved, which wedges redelivery); refuse it before either.
-    adapter, submitted, saved = _alpaca_bracket_adapter(monkeypatch)
+    adapter, client, saved = _alpaca_bracket_adapter(monkeypatch)
     signal = _alpaca_entry(action, 100.0, stop, take)
 
     submission = adapter.submit_order(signal, qty=5.0)
     with pytest.raises(ValueError, match="wrong side of the entry"):
         asyncio.run(submission)
 
-    assert submitted == []
+    assert client.submission_requests == []
     assert saved == []
 
 
@@ -8273,19 +8495,19 @@ def test_alpaca_bracket_level_on_wrong_side_is_refused_before_persistence(
 )
 def test_alpaca_missing_or_invalid_sl_tp_is_refused_before_persistence(monkeypatch, metadata):
     # Refusing after save_live_signal would wedge redelivery (B-8).
-    adapter, submitted, saved = _alpaca_bracket_adapter(monkeypatch)
+    adapter, client, saved = _alpaca_bracket_adapter(monkeypatch)
     signal = _alpaca_entry("buy", 100.0, 95.0, 110.0).model_copy(update={"metadata": metadata})
 
     submission = adapter.submit_order(signal, qty=5.0)
     with pytest.raises(ValueError):
         asyncio.run(submission)
 
-    assert submitted == []
+    assert client.submission_requests == []
     assert saved == []
 
 
 def test_alpaca_extended_hours_bracket_is_refused_before_persistence(monkeypatch):
-    adapter, submitted, saved = _alpaca_bracket_adapter(monkeypatch)
+    adapter, client, saved = _alpaca_bracket_adapter(monkeypatch)
     signal = _alpaca_entry("buy", 100.0, 95.0, 110.0)
     signal = signal.model_copy(update={"metadata": {**signal.metadata, "extended_hours": True}})
 
@@ -8293,21 +8515,21 @@ def test_alpaca_extended_hours_bracket_is_refused_before_persistence(monkeypatch
     with pytest.raises(ValueError, match="Extended-hours"):
         asyncio.run(submission)
 
-    assert submitted == []
+    assert client.submission_requests == []
     assert saved == []
 
 
 @pytest.mark.parametrize("symbol", ["BTC/USD", "ETHUSD", "BTC-USD", "ETH-USDT"])
 def test_alpaca_crypto_bracket_entry_is_refused_before_persistence(monkeypatch, symbol):
     # Alpaca crypto has no bracket/OTO orders; refuse instead of a post-persist 422.
-    adapter, submitted, saved = _alpaca_bracket_adapter(monkeypatch)
+    adapter, client, saved = _alpaca_bracket_adapter(monkeypatch)
     signal = _alpaca_entry("buy", 3000.0, 2900.0, 3200.0).model_copy(update={"symbol": symbol})
 
     submission = adapter.submit_order(signal, qty=11.4)
     with pytest.raises(ValueError, match="crypto"):
         asyncio.run(submission)
 
-    assert submitted == []
+    assert client.submission_requests == []
     assert saved == []
 
 
@@ -8315,19 +8537,19 @@ def test_alpaca_crypto_bracket_entry_is_refused_before_persistence(monkeypatch, 
 def test_alpaca_unclassifiable_bracket_entry_is_refused_before_persistence(monkeypatch, symbol):
     # Fail closed: only a provable US equity may reach a BRACKET submit. A non-CRYPTO_QUOTES
     # hyphen pair (BTC-EUR) or an option must not persist and then 422 at the broker (B-8).
-    adapter, submitted, saved = _alpaca_bracket_adapter(monkeypatch)
+    adapter, client, saved = _alpaca_bracket_adapter(monkeypatch)
     signal = _alpaca_entry("buy", 3000.0, 2900.0, 3200.0).model_copy(update={"symbol": symbol})
 
     submission = adapter.submit_order(signal, qty=11.4)
     with pytest.raises(ValueError, match="US equity"):
         asyncio.run(submission)
 
-    assert submitted == []
+    assert client.submission_requests == []
     assert saved == []
 
 
 def test_alpaca_unbounded_tp_entry_rounds_stop_and_submits_stop_only_oto(monkeypatch):
-    adapter, submitted, saved = _alpaca_bracket_adapter(monkeypatch)
+    adapter, client, saved = _alpaca_bracket_adapter(monkeypatch)
     signal = _alpaca_entry("buy", 100.0, 95.003, 110.0).model_copy(
         update={
             "metadata": {
@@ -8339,7 +8561,7 @@ def test_alpaca_unbounded_tp_entry_rounds_stop_and_submits_stop_only_oto(monkeyp
 
     asyncio.run(adapter.submit_order(signal, qty=2.7))
 
-    request = submitted[0]
+    request = client.submission_requests[0]
     assert str(getattr(request.order_class, "value", request.order_class)).lower() == "oto"
     assert float(request.qty) == 2.0
     assert float(request.stop_loss.stop_price) == 95.01
@@ -8352,7 +8574,10 @@ def test_alpaca_unbounded_tp_entry_rounds_stop_and_submits_stop_only_oto(monkeyp
 def test_alpaca_exit_only_entry_passes_through_normalization_unchanged(monkeypatch):
     from live_runner.base_adapter import EXIT_ONLY_RISK_SIZING_MODE
 
-    adapter, submitted, saved = _alpaca_bracket_adapter(monkeypatch)
+    adapter, client, saved = _alpaca_bracket_adapter(
+        monkeypatch,
+        positions=[FakeAlpacaPositionRow(symbol="AAPL", qty="10", avg_entry_price="100")],
+    )
 
     async def _positions():
         return [{"symbol": "AAPL", "qty": "10"}]
@@ -8364,7 +8589,7 @@ def test_alpaca_exit_only_entry_passes_through_normalization_unchanged(monkeypat
 
     asyncio.run(adapter.submit_order(signal, qty=3.9))
 
-    request = submitted[0]
+    request = client.submission_requests[0]
     assert float(request.qty) == 3.9
     assert getattr(request, "stop_loss", None) is None
     assert saved[0].metadata == {"risk_sizing_mode": EXIT_ONLY_RISK_SIZING_MODE}

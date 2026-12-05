@@ -98,6 +98,22 @@ from runner.grid_identity import data_staleness_reason, read_identity
 from runner.promotion_gate import (
     StrategyNotPromotedError,  # noqa: F401 - resolved via viewer.main by viewer.live_control
 )
+from shared.backtest_store import (
+    delete_backtest,
+    list_backtest_fingerprint_rows,
+    list_backtest_ids,  # noqa: F401 - monkeypatch target for the shared viewer_client fixture
+    list_backtest_metadata_rows,
+    load_backtest_equity_preview_map,
+    load_backtest_equity_preview_points,
+    load_backtest_metadata_row,
+    load_backtest_result,
+    migrate_json_to_sqlite,
+    save_result_to_sqlite,
+)
+from shared.backtest_store import delete_portfolio as delete_portfolio_record
+from shared.backtest_store import list_portfolios as list_portfolio_records
+from shared.backtest_store import load_portfolio as load_portfolio_record
+from shared.backtest_store import save_portfolio as save_portfolio_record
 from shared.database import (
     BROKER_CLOSE_SIGNAL_SOURCE,
     ENTRIES_HALT_SETTINGS_KEY,  # noqa: F401 - resolved via viewer.main by viewer.live_control
@@ -106,24 +122,16 @@ from shared.database import (
     clear_live_kill_switch,
     create_live_deployment,
     create_service,
-    delete_background_task_record,
-    delete_backtest,
     delete_live_deployment,
     delete_service,
     deployments_with_broker_order_conflicts,
     ensure_live_account,  # noqa: F401 - resolved via viewer.main by viewer.live_control
     entries_halt_marker_is_halted,  # noqa: F401 - resolved via viewer.main by viewer.live_control
-    get_background_task_record,
     get_latest_live_balances,
     get_live_account,
     get_live_deployment,
     get_live_kill_switch_state,  # noqa: F401 - resolved via viewer.main by viewer.live_control
     get_service,
-    init_db,
-    list_background_task_records,
-    list_backtest_fingerprint_rows,
-    list_backtest_ids,  # noqa: F401 - monkeypatch target for the shared viewer_client fixture
-    list_backtest_metadata_rows,
     list_live_accounts,
     list_live_balances,
     list_live_control_audit,
@@ -134,41 +142,16 @@ from shared.database import (
     list_live_signals_for_deployments,
     list_live_signals_for_replay,
     list_services,
-    list_verification_evidence_records,
-    list_verification_evidence_summary,
-    load_backtest_equity_preview_map,
-    load_backtest_equity_preview_points,
-    load_backtest_metadata_row,
-    load_backtest_result,
-    mark_background_tasks_interrupted,
-    migrate_json_to_sqlite,
-    normalize_task_status,
     record_live_control_audit,  # noqa: F401 - resolved via viewer.main by viewer.live_control
-    save_result_to_sqlite,
     set_live_kill_switch,
     update_live_deployment_account,
     update_live_deployment_status,
     update_service_status,
-    upsert_background_task_record,
     upsert_live_accounts,
-    upsert_verification_evidence,
-    utcnow_naive,  # noqa: F401 - resolved via viewer.main by viewer.live_control
 )
-from shared.database import (
-    DB_PATH as BACKTEST_DB_PATH,
-)
-from shared.database import (
-    delete_portfolio as delete_portfolio_record,
-)
-from shared.database import (
-    list_portfolios as list_portfolio_records,
-)
-from shared.database import (
-    load_portfolio as load_portfolio_record,
-)
-from shared.database import (
-    save_portfolio as save_portfolio_record,
-)
+from shared.db.core import DB_PATH as BACKTEST_DB_PATH
+from shared.db.core import init_db
+from shared.db.core import utcnow_naive  # noqa: F401 - resolved via viewer.main by viewer.live_control
 from shared.logging import ensure_log_dir, get_logger, redact_text, redact_value
 from shared.models import (
     BacktestResult,
@@ -190,6 +173,17 @@ from shared.models import (
 )
 from shared.paths import PathContainmentError, safe_join
 from shared.sentry import initialize_sentry
+from shared.tasks_store import (
+    delete_background_task_record,
+    get_background_task_record,
+    list_background_task_records,
+    list_verification_evidence_records,
+    list_verification_evidence_summary,
+    mark_background_tasks_interrupted,
+    normalize_task_status,
+    upsert_background_task_record,
+    upsert_verification_evidence,
+)
 from signal_bots.registry import get_signal_processor, list_signal_processor_options
 
 try:

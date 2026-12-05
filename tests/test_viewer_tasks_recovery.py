@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import pytest
 
+import shared.tasks_store as _tasks_store
+
 
 def _data_spec(**overrides):
     spec = {
@@ -247,10 +249,9 @@ def test_backtest_request_rejects_non_finite_sizing_fields():
 
 def test_recovery_executable_keys_match_database_scrubber():
     """The two executable-command key sets must stay identical."""
-    from shared import database
     from viewer.tasks import recovery
 
-    assert recovery.RECOVERY_EXECUTABLE_KEYS == set(database._EXECUTABLE_COMMAND_KEYS)
+    assert recovery.RECOVERY_EXECUTABLE_KEYS == set(_tasks_store._EXECUTABLE_COMMAND_KEYS)
 
 
 def test_mark_task_manual_required_strips_key_variants_from_task(monkeypatch):

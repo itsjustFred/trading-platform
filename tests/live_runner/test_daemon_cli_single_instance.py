@@ -29,6 +29,7 @@ from typing import Any
 import pytest
 
 from live_runner import daemon_cli
+from shared.db import core as _db_core
 from shared.single_instance import (
     SingleInstanceError,
     SingleInstanceLock,
@@ -66,8 +67,9 @@ def _spy_on_migrations(monkeypatch: Any) -> list[str]:
 
         return _record
 
+    monkeypatch.setattr(_db_core, "init_db", _spy("init_db"))
     monkeypatch.setattr(database, "init_db", _spy("init_db"))
-    monkeypatch.setattr(database, "_migrate_schema", _spy("_migrate_schema"))
+    monkeypatch.setattr(_db_core, "_migrate_schema", _spy("_migrate_schema"))
     monkeypatch.setattr(database.SQLModel.metadata, "create_all", _spy("metadata.create_all"))
     return calls
 
@@ -736,7 +738,7 @@ class TestLockPath:
         """A non-SQLite URL has no file the lock can sit beside; guessing DATA_DIR
         would exclude a daemon trading that other database (G21: fail closed)."""
         from live_runner import daemon
-        from shared.database import DatabaseFileUnresolvableError
+        from shared.db.core import DatabaseFileUnresolvableError
 
         monkeypatch.setenv("DATABASE_URL", "postgresql://user:pw@localhost/trading")
 
@@ -834,7 +836,7 @@ class TestLockPath:
         """``file:memdb1?mode=memory&cache=shared&uri=true`` is an in-memory database: it has
         no file to sit beside, so the daemon refuses to start rather than lock a guess (G21)."""
         from live_runner import daemon
-        from shared.database import DatabaseFileUnresolvableError
+        from shared.db.core import DatabaseFileUnresolvableError
 
         monkeypatch.setenv(
             "DATABASE_URL", "sqlite:///file:memdb1?mode=memory&cache=shared&uri=true"
@@ -854,7 +856,7 @@ class TestLockPath:
         is not trading. The daemon refuses to start instead (G21).
         """
         from live_runner import daemon
-        from shared.database import DatabaseFileUnresolvableError
+        from shared.db.core import DatabaseFileUnresolvableError
 
         monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
 
