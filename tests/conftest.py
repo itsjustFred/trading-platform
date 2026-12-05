@@ -1932,23 +1932,22 @@ def _playwright_browser_launchable(browser_name: str) -> tuple[bool, str]:
         return False, str(exc)
 
 
-@pytest.fixture
-def viewer_client(monkeypatch, tmp_path, viewer_app):
-    """Shared viewer TestClient with DATA_DIR-scoped storage paths."""
-    from fastapi.testclient import TestClient as _TestClient
+def patch_viewer_dir_constants(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Patch every viewer dir constant on the module that binds it.
 
-    import viewer.core
+    Dir constants are bound per-module after the S07 router split: shared
+    ones live in ``viewer.http_helpers`` (read via ``_vh.<name>``), the
+    optimizations router keeps its own ``OPTIMIZATIONS_DIR`` alias, and the
+    legacy copies stay on ``viewer.core``. Patch exactly the names each
+    module binds — a missing attribute must fail loudly, not be skipped.
+    ``viewer.core`` gets no ``LOG_DIR`` patch: core reads it only at import
+    to compute ``LOGS_DIR`` (``LOGS_DIR = LOG_DIR``), so ``LOGS_DIR`` is the
+    live patch there.
+    """
+    import viewer.core as legacy_module
     import viewer.http_helpers
-    import viewer.main as viewer_app_module
     import viewer.routers.optimizations
 
-    legacy_module = viewer.core
-
-    # Dir constants are bound per-module after the S07 router split: shared
-    # ones live in ``viewer.http_helpers`` (read via ``_vh.<name>``), the
-    # optimizations router keeps its own ``OPTIMIZATIONS_DIR`` alias, and the
-    # legacy copies stay on ``viewer.core``. Patch exactly the names each
-    # module binds — a missing attribute must fail loudly, not be skipped.
     dir_values = {
         "DATA_DIR": tmp_path,
         "BACKTESTS_DIR": tmp_path / "backtests",
@@ -1964,15 +1963,21 @@ def viewer_client(monkeypatch, tmp_path, viewer_app):
             ("DATA_DIR", "BACKTESTS_DIR", "LOG_DIR", "TASK_LOGS_DIR", "PORTFOLIOS_DIR"),
         ),
         (viewer.routers.optimizations, ("OPTIMIZATIONS_DIR",)),
-        (
-            legacy_module,
-            # LOG_DIR is read only at import on core (LOGS_DIR = LOG_DIR);
-            # the live patch there is LOGS_DIR.
-            tuple(name for name in dir_values if name != "LOG_DIR"),
-        ),
+        (legacy_module, tuple(name for name in dir_values if name != "LOG_DIR")),
     ):
         for name in names:
             monkeypatch.setattr(module, name, dir_values[name])
+
+
+@pytest.fixture
+def viewer_client(monkeypatch, tmp_path, viewer_app):
+    """Shared viewer TestClient with DATA_DIR-scoped storage paths."""
+    from fastapi.testclient import TestClient as _TestClient
+
+    import viewer.http_helpers
+    import viewer.main as viewer_app_module
+
+    patch_viewer_dir_constants(monkeypatch, tmp_path)
 
     monkeypatch.setattr(viewer.http_helpers, "load_backtest_result", lambda _backtest_id: None)
     monkeypatch.setattr(viewer.http_helpers, "save_result_to_sqlite", lambda _result: None)

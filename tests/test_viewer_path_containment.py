@@ -80,39 +80,10 @@ def security_client(monkeypatch, tmp_path) -> TestClient:
     """Viewer client with DATA_DIR pointed at an isolated tmp tree."""
     import viewer.http_helpers
     import viewer.main as viewer_app_module
-    import viewer.routers.optimizations
     import viewer.state as state_module
-    from viewer import core as legacy_module
+    from tests.conftest import patch_viewer_dir_constants
 
-    # Dir constants are bound per-module after the S07 router split: shared
-    # ones live in ``viewer.http_helpers`` (read via ``_vh.<name>``), the
-    # optimizations router keeps its own ``OPTIMIZATIONS_DIR`` alias, and the
-    # legacy copies stay on ``viewer.core``. Patch exactly the names each
-    # module binds — a missing attribute must fail loudly, not be skipped.
-    dir_values = {
-        "DATA_DIR": tmp_path,
-        "BACKTESTS_DIR": tmp_path / "backtests",
-        "LOG_DIR": tmp_path / "logs",
-        "LOGS_DIR": tmp_path / "logs",
-        "TASK_LOGS_DIR": tmp_path / "logs" / "tasks",
-        "OPTIMIZATIONS_DIR": tmp_path / "optimizations",
-        "PORTFOLIOS_DIR": tmp_path / "portfolios",
-    }
-    for module, names in (
-        (
-            viewer.http_helpers,
-            ("DATA_DIR", "BACKTESTS_DIR", "LOG_DIR", "TASK_LOGS_DIR", "PORTFOLIOS_DIR"),
-        ),
-        (viewer.routers.optimizations, ("OPTIMIZATIONS_DIR",)),
-        (
-            legacy_module,
-            # LOG_DIR is read only at import on core (LOGS_DIR = LOG_DIR);
-            # the live patch there is LOGS_DIR.
-            tuple(name for name in dir_values if name != "LOG_DIR"),
-        ),
-    ):
-        for name in names:
-            monkeypatch.setattr(module, name, dir_values[name])
+    patch_viewer_dir_constants(monkeypatch, tmp_path)
 
     viewer.http_helpers.DATA_TASKS.clear()
     state_module._COALESCED_CLEANUP_PENDING.clear()
