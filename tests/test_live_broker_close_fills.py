@@ -29,6 +29,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from alpaca.trading.enums import OrderClass, OrderSide, OrderStatus, OrderType
 
 import viewer.http_helpers
 from live_runner.alpaca_adapter import AlpacaLiveAdapter
@@ -36,6 +37,12 @@ from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.builders import make_live_deployment, make_live_signal
 from tests.conftest import seed_live_deployments
+from tests.fakes.alpaca import (
+    FakeAlpacaOrder,
+    FakeAlpacaPositionRow,
+    FakeAlpacaTradeUpdate,
+    FakeAlpacaTradingClient,
+)
 
 ACCOUNT = "fixture-account"
 ACCOUNT_ID = "alpaca-144"
@@ -95,78 +102,92 @@ def _persist_entry(
     return signal_id
 
 
-def _leg(*, order_id: str = STOP_LEG_ID, side: str = "sell", order_type: str = "stop",
-         filled_qty: float = 10.0, status: str = "filled") -> SimpleNamespace:
+_ORDER_SIDES = {"buy": OrderSide.BUY, "sell": OrderSide.SELL}
+_ORDER_TYPES = {
+    "market": OrderType.MARKET,
+    "limit": OrderType.LIMIT,
+    "stop": OrderType.STOP,
+}
+_ORDER_STATUSES = {
+    "new": OrderStatus.NEW,
+    "held": OrderStatus.HELD,
+    "filled": OrderStatus.FILLED,
+    "partially_filled": OrderStatus.PARTIALLY_FILLED,
+    "canceled": OrderStatus.CANCELED,
+}
+
+
+def _leg(
+    *,
+    order_id: str = STOP_LEG_ID,
+    side: str = "sell",
+    order_type: str = "stop",
+    filled_qty: float = 10.0,
+    status: str = "filled",
+    client_order_id: str | None = None,
+    order_class: Any = OrderClass.SIMPLE,
+    stop_price: float | None = None,
+    limit_price: float | None = None,
+) -> FakeAlpacaOrder:
     """A bracket leg as Alpaca reports it nested in the parent order."""
-    return SimpleNamespace(
+    return FakeAlpacaOrder(
         id=order_id,
-        client_order_id=f"leg-client-{order_id}",
+        client_order_id=client_order_id or f"leg-client-{order_id}",
         symbol="AAPL",
-        side=side,
-        order_type=order_type,
+        side=_ORDER_SIDES[side],
+        order_type=_ORDER_TYPES[order_type],
+        order_class=order_class,
         qty=filled_qty,
-        status=status,
+        status=_ORDER_STATUSES[status],
+        stop_price=stop_price,
+        limit_price=limit_price,
         filled_qty=filled_qty,
         filled_avg_price=95.0,
         filled_at=T1,
-        updated_at=T1,
+        submitted_at=T0,
+        parent_order_id=PARENT_ORDER_ID,
     )
 
 
-def _parent_order(*, legs: list[SimpleNamespace] | None = None) -> SimpleNamespace:
-    return SimpleNamespace(
-        id=PARENT_ORDER_ID,
-        client_order_id="",  # reconciled by client id, so the field is not echoed back
+def _parent_order(
+    *,
+    legs: list[FakeAlpacaOrder] | None = None,
+    client_order_id: str = "",
+    order_id: str = PARENT_ORDER_ID,
+) -> FakeAlpacaOrder:
+    return FakeAlpacaOrder(
+        id=order_id,
+        client_order_id=client_order_id,  # reconciled by client id, so the field is not echoed back
         symbol="AAPL",
-        side="buy",
-        order_type="market",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
         qty=10.0,
-        status="filled",
+        status=OrderStatus.FILLED,
         filled_qty=10.0,
         filled_avg_price=100.0,
         filled_at=T0,
-        updated_at=T0,
+        submitted_at=T0,
         legs=list(legs or []),
     )
 
 
-class _FakeTradingClient:
-    """The order lookups reconciliation uses, recording how the parent was asked for.
-
-    ``orders_by_client_id`` maps a signal id (the order's ``client_order_id``) to the
-    order object; ``get_order_by_id`` resolves the same orders by their broker ``id``
-    and records the filter it was given, so a test can assert the nested-legs request.
-    """
-
-    def __init__(self, orders_by_client_id: dict[str, Any]) -> None:
-        self._orders = dict(orders_by_client_id)
-        self.get_order_by_id_calls: list[tuple[str, Any]] = []
-        self.get_order_by_client_id_calls: list[str] = []
-
-    def _by_broker_id(self, order_id: str) -> Any:
-        for order in self._orders.values():
-            if str(getattr(order, "id", "")) == str(order_id):
-                return order
-        raise KeyError(order_id)
-
-    def get_order_by_client_id(self, client_order_id: str) -> Any:
-        self.get_order_by_client_id_calls.append(client_order_id)
-        return self._orders[client_order_id]
-
-    def get_order_by_id(self, order_id: Any, filter: Any = None) -> Any:
-        self.get_order_by_id_calls.append((str(order_id), filter))
-        return self._by_broker_id(str(order_id))
-
-
 def _alpaca_adapter(
-    orders_by_client_id: dict[str, Any] | None = None, *, client: Any | None = None
+    orders: list[FakeAlpacaOrder] | dict[str, FakeAlpacaOrder] | None = None,
+    *,
+    client: Any | None = None,
 ) -> AlpacaLiveAdapter:
+    """An adapter whose trading client is the shared fake.
+
+    ``orders`` seeds the fake's book; a ``{signal_id: order}`` mapping is
+    accepted for the call sites that read as "this signal's order" - only the
+    order objects reach the book.
+    """
+    if isinstance(orders, dict):
+        orders = list(orders.values())
     adapter = AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True, account_id=ACCOUNT)
     adapter._connected = True
     adapter._trading_client = (
-        client
-        if client is not None
-        else _FakeTradingClient(orders_by_client_id or {})
+        client if client is not None else FakeAlpacaTradingClient(orders=orders or [])
     )
     return adapter
 
@@ -181,7 +202,8 @@ def _leg_fill_update(
     client_order_id: str | None = None,
     side: str = "sell",
     price: float = 95.0,
-) -> SimpleNamespace:
+    order_type: str = "stop",
+) -> FakeAlpacaTradeUpdate:
     """A trade update for a bracket leg's fill.
 
     ``client_order_id`` is what the broker puts on the leg order: Alpaca gives a child order its
@@ -191,26 +213,24 @@ def _leg_fill_update(
     which differs from the event's own ``qty`` on every partial fill.
     """
     cumulative = qty if cumulative is None else cumulative
-    return SimpleNamespace(
+    return FakeAlpacaTradeUpdate(
         event=event,
         qty=qty,
         price=price,
-        fill_price=price,
         timestamp=T1,
         execution_id=execution_id,
-        order=SimpleNamespace(
+        order=FakeAlpacaOrder(
             id=leg_id,
             client_order_id=client_order_id if client_order_id is not None else f"leg-{leg_id}",
             symbol="AAPL",
-            side=side,
-            order_type="stop",
+            side=_ORDER_SIDES[side],
+            order_type=_ORDER_TYPES[order_type],
             qty=qty,
-            status="filled",
+            status=OrderStatus.FILLED,
             filled_qty=cumulative,
             filled_avg_price=price,
             filled_at=T1,
-            updated_at=T1,
-            commission=None,
+            submitted_at=T0,
         ),
     )
 
@@ -502,19 +522,16 @@ def test_a_submitted_bracket_teaches_the_adapter_its_legs(database, monkeypatch)
     monkeypatch.setattr(
         alpaca_module, "set_live_signal_broker_order_id", lambda *_a, **_k: True
     )
-    adapter = _alpaca_adapter(
-        client=SimpleNamespace(
-            submit_order=lambda order_data: _parent_order(legs=[_leg(), _leg(
-                order_id="99999999-8888-4777-8666-555555555555", order_type="limit"
-            )])
-        )
-    )
+    client = FakeAlpacaTradingClient()
+    adapter = _alpaca_adapter(client=client)
 
-    assert asyncio.run(adapter.submit_order(_entry_signal(), qty=1.0)) == PARENT_ORDER_ID
+    order_id = asyncio.run(adapter.submit_order(_entry_signal(), qty=1.0))
 
+    parent = client.submissions[0]
+    assert order_id == parent.id
+    assert len(parent.legs) == 2
     assert adapter._bracket_leg_order_id_to_signal_id == {
-        STOP_LEG_ID: canonical_signal_id,
-        "99999999-8888-4777-8666-555555555555": canonical_signal_id,
+        leg.id: canonical_signal_id for leg in parent.legs
     }
 
 
@@ -811,15 +828,15 @@ def test_reconcile_fetches_the_parent_with_nested_legs(database) -> None:
     fills are dropped again.
     """
     parent = _persist_entry(database)
-    client = _FakeTradingClient({parent: _parent_order(legs=[_leg()])})
+    client = FakeAlpacaTradingClient(orders=[_parent_order(legs=[_leg()])])
     adapter = _alpaca_adapter(client=client)
 
     assert asyncio.run(adapter.reconcile_executions()) >= 1
 
-    (order_id, request), = client.get_order_by_id_calls
+    (order_id, request), = client.order_by_id_calls
     assert order_id == PARENT_ORDER_ID
     assert request.nested is True
-    assert client.get_order_by_client_id_calls == []
+    assert client.order_by_client_id_calls == []
     assert adapter._bracket_leg_order_id_to_signal_id[STOP_LEG_ID] == parent
     assert _ledger(database, DEP_ENTRY) == pytest.approx(0.0)
 
@@ -838,13 +855,15 @@ def test_reconcile_falls_back_to_the_client_id_fetch_without_a_stored_order_id(
     )
     signal_id, created = database.save_live_signal(signal)
     assert created
-    client = _FakeTradingClient({signal_id: _parent_order()})
+    client = FakeAlpacaTradingClient(
+        orders=[_parent_order(client_order_id=signal_id)]
+    )
     adapter = _alpaca_adapter(client=client)
 
     assert asyncio.run(adapter.reconcile_executions()) >= 1
 
-    assert client.get_order_by_id_calls == []
-    assert client.get_order_by_client_id_calls == [signal_id]
+    assert client.order_by_id_calls == []
+    assert client.order_by_client_id_calls == [signal_id]
 
 
 def test_a_trailed_stop_fill_reduces_the_ledger(database) -> None:
@@ -861,7 +880,15 @@ def test_a_trailed_stop_fill_reduces_the_ledger(database) -> None:
     asyncio.run(adapter.reconcile_executions())
     assert adapter._bracket_leg_order_id_to_signal_id[STOP_LEG_ID] == parent
 
-    replaced = SimpleNamespace(id=TRAIL_LEG_ID, stop_price=96.5)
+    replaced = FakeAlpacaOrder(
+        id=TRAIL_LEG_ID,
+        client_order_id="",
+        symbol="AAPL",
+        side=OrderSide.SELL,
+        order_type=OrderType.STOP,
+        stop_price=96.5,
+        submitted_at=T1,
+    )
     adapter._trading_client.replace_order_by_id = (
         lambda order_id, order_data: replaced
     )
@@ -886,8 +913,8 @@ def test_a_trailed_stop_fill_reduces_the_ledger(database) -> None:
 def test_a_leg_still_open_at_connect_is_learned_and_its_later_fill_books(database) -> None:
     """The restart case: the leg was working when the adapter connected, fills later."""
     parent = _persist_entry(database)
-    client = _FakeTradingClient(
-        {parent: _parent_order(legs=[_leg(filled_qty=0.0, status="held")])}
+    client = FakeAlpacaTradingClient(
+        orders=[_parent_order(legs=[_leg(filled_qty=0.0, status="held")])]
     )
     adapter = _alpaca_adapter(client=client)
 
@@ -1226,39 +1253,41 @@ def _reprotect_leg(
     stop_price: float = 190.0,
     limit_price: float | None = None,
     client_order_id: str | None = None,
-) -> SimpleNamespace:
+) -> FakeAlpacaOrder:
     """The stop leg of a re-placed OCO, as Alpaca nests it.
 
     Alpaca gives each leg its own UUID-shaped ``client_order_id`` - it does
     NOT inherit the parent's ``-reprotect`` id, which is why leg fills rely
     on the broker-order-id map.
     """
-    return SimpleNamespace(
+    return FakeAlpacaOrder(
         id=order_id,
         client_order_id=client_order_id or str(uuid4()),
         symbol="AAPL",
-        side=side,
-        order_type=order_type,
+        side=_ORDER_SIDES[side],
+        order_type=_ORDER_TYPES[order_type],
+        order_class=OrderClass.SIMPLE,
         qty=6.0,
-        status=status,
+        status=_ORDER_STATUSES[status],
         stop_price=stop_price,
         limit_price=limit_price,
         filled_qty=filled_qty,
         filled_avg_price=95.0 if filled_qty else None,
         filled_at=T1 if filled_qty else None,
-        updated_at=T1,
+        submitted_at=T0,
+        parent_order_id=REPROTECT_PARENT_ID,
     )
 
 
 def _reprotect_order(
     *,
     client_order_id: str,
-    legs: list[SimpleNamespace] | None = None,
+    legs: list[FakeAlpacaOrder] | None = None,
     order_id: str = REPROTECT_PARENT_ID,
     status: str = "new",
     filled_qty: float = 0.0,
-    order_class: str | None = None,
-) -> SimpleNamespace:
+    order_class: Any = None,
+) -> FakeAlpacaOrder:
     """A re-placed protection order in Alpaca's real shape.
 
     An ``oco`` parent IS the take-profit: a ``limit`` order carrying
@@ -1266,23 +1295,25 @@ def _reprotect_order(
     is a plain stop or take-profit with ``order_class="simple"``.
     """
     is_oco = legs is not None
-    return SimpleNamespace(
+    return FakeAlpacaOrder(
         id=order_id,
         client_order_id=client_order_id,
         symbol="AAPL",
-        side="sell",
-        order_type="limit",
+        side=OrderSide.SELL,
+        order_type=OrderType.LIMIT,
         order_class=(
-            order_class if order_class is not None else ("oco" if is_oco else "simple")
+            order_class
+            if order_class is not None
+            else (OrderClass.OCO if is_oco else OrderClass.SIMPLE)
         ),
         qty=6.0,
-        status=status,
+        status=_ORDER_STATUSES[status],
         limit_price=210.0 if is_oco else None,
         legs=list(legs or []),
         filled_qty=filled_qty,
         filled_avg_price=95.0 if filled_qty else None,
         filled_at=T1 if filled_qty else None,
-        updated_at=T1,
+        submitted_at=T0,
     )
 
 
@@ -1293,48 +1324,28 @@ def _reprotect_fill_update(
     qty: float = 6.0,
     order_type: str = "stop",
     side: str = "sell",
-) -> SimpleNamespace:
+) -> FakeAlpacaTradeUpdate:
     """A trade update for a fill of re-placed exit protection."""
-    return SimpleNamespace(
+    return FakeAlpacaTradeUpdate(
         event="fill",
         qty=qty,
         price=95.0,
-        fill_price=95.0,
         timestamp=T1,
         execution_id="exec-reprotect-1",
-        order=SimpleNamespace(
+        order=FakeAlpacaOrder(
             id=order_id,
             client_order_id=client_order_id,
             symbol="AAPL",
-            side=side,
-            order_type=order_type,
+            side=_ORDER_SIDES[side],
+            order_type=_ORDER_TYPES[order_type],
             qty=qty,
-            status="filled",
+            status=OrderStatus.FILLED,
             filled_qty=qty,
             filled_avg_price=95.0,
             filled_at=T1,
-            updated_at=T1,
-            commission=None,
+            submitted_at=T0,
         ),
     )
-
-
-class _ReprotectOrdersClient:
-    """``get_orders`` returning a fixed order page; order lookups raise."""
-
-    def __init__(self, orders: list[Any]) -> None:
-        self._orders = list(orders)
-        self.get_orders_calls: list[Any] = []
-
-    def get_orders(self, *, filter: Any = None) -> list[Any]:
-        self.get_orders_calls.append(filter)
-        return list(self._orders)
-
-    def get_order_by_id(self, *_a: Any, **_k: Any) -> Any:
-        raise KeyError("not found")
-
-    def get_order_by_client_id(self, *_a: Any, **_k: Any) -> Any:
-        raise KeyError("not found")
 
 
 def _reconciliation_flags(database) -> list[dict[str, Any]]:
@@ -1390,7 +1401,7 @@ def test_a_reconciled_reprotect_leg_fill_reduces_the_entry_ledger_once(database)
         status="filled",
         filled_qty=6.0,
     )
-    client = _ReprotectOrdersClient([oco])
+    client = FakeAlpacaTradingClient(orders=[oco])
     adapter = _alpaca_adapter(client=client)
 
     asyncio.run(adapter.reconcile_executions())
@@ -1425,7 +1436,7 @@ def test_a_reconciled_reprotect_stop_leg_fill_reduces_the_entry_ledger_once(data
             ),
         ],
     )
-    client = _ReprotectOrdersClient([oco])
+    client = FakeAlpacaTradingClient(orders=[oco])
     adapter = _alpaca_adapter(client=client)
 
     asyncio.run(adapter.reconcile_executions())
@@ -1452,11 +1463,11 @@ def test_a_lone_reprotect_order_fill_is_booked_and_reconciled(database) -> None:
         client_order_id=coid, order_id=REPROTECT_LONE_ID, legs=None
     )
     # The order itself filled: mark it filled for the reconcile leg.
-    lone.status = "filled"
+    lone.status = OrderStatus.FILLED
     lone.filled_qty = 6.0
     lone.filled_avg_price = 95.0
     lone.filled_at = T1
-    adapter = _alpaca_adapter(client=_ReprotectOrdersClient([lone]))
+    adapter = _alpaca_adapter(client=FakeAlpacaTradingClient(orders=[lone]))
 
     asyncio.run(adapter.reconcile_executions())
 
@@ -1477,13 +1488,15 @@ def test_placing_reprotect_protection_registers_its_legs(database) -> None:
     parent = _persist_entry(database)
     exit_id = _persist_exit_signal(database)
     adapter = _alpaca_adapter()
-    oco = _reprotect_order(
-        client_order_id=f"{parent}-reprotect-{exit_id}",
-        legs=[
-            _reprotect_leg(order_id=REPROTECT_SL_LEG_ID),
+    # Re-protection sells against the remainder's position: the fake refuses
+    # a sell the book cannot cover, so seed the position it protects.
+    client = FakeAlpacaTradingClient(
+        positions=[
+            FakeAlpacaPositionRow(symbol="AAPL", qty=10.0, avg_entry_price=95.0)
         ],
+        # Between the stop (190) and the take profit (210): both legs rest.
+        mark_prices={"AAPL": 200.0},
     )
-    client = SimpleNamespace(submit_order=lambda order_data: oco)
     plan = {
         "symbol": "AAPL",
         "side": "sell",
@@ -1500,9 +1513,11 @@ def test_placing_reprotect_protection_registers_its_legs(database) -> None:
     )
 
     assert placed is True
+    oco = client.submissions[0]
+    assert len(oco.legs) == 1, "an OCO nests only its stop leg; the parent IS the TP"
     assert adapter._bracket_leg_order_id_to_signal_id == {
-        REPROTECT_PARENT_ID: parent,
-        REPROTECT_SL_LEG_ID: parent,
+        oco.id: parent,
+        oco.legs[0].id: parent,
     }
 
 
@@ -1512,13 +1527,13 @@ def test_placing_a_lone_reprotect_stop_registers_the_order_id(database) -> None:
     parent = _persist_entry(database)
     exit_id = _persist_exit_signal(database)
     adapter = _alpaca_adapter()
-    lone = _reprotect_order(
-        client_order_id=f"{parent}-reprotect-{exit_id}",
-        order_id=REPROTECT_LONE_ID,
-        legs=None,
+    client = FakeAlpacaTradingClient(
+        positions=[
+            FakeAlpacaPositionRow(symbol="AAPL", qty=10.0, avg_entry_price=95.0)
+        ],
+        # Between the stop (190) and the take profit (210): both legs rest.
+        mark_prices={"AAPL": 200.0},
     )
-    lone.order_class = "simple"
-    client = SimpleNamespace(submit_order=lambda order_data: lone)
     plan = {
         "symbol": "AAPL",
         "side": "sell",
@@ -1535,7 +1550,7 @@ def test_placing_a_lone_reprotect_stop_registers_the_order_id(database) -> None:
     )
 
     assert adapter._bracket_leg_order_id_to_signal_id == {
-        REPROTECT_LONE_ID: parent
+        client.submissions[0].id: parent
     }
 
 
@@ -1611,7 +1626,7 @@ def test_a_registered_reprotect_leg_fill_with_a_uuid_client_order_id_is_booked(
     adapter = _alpaca_adapter()
     asyncio.run(
         adapter._register_reprotect_attribution(
-            SimpleNamespace(),
+            FakeAlpacaTradingClient(),
             {"entry_signal_id": parent},
             _reprotect_order(
                 client_order_id=f"{parent}-reprotect-{exit_id}",
@@ -1685,7 +1700,7 @@ def test_an_unreadable_leg_quantity_skips_only_that_signal(database, caplog) -> 
     good_order = _parent_order(legs=[_leg(order_id=LEG_B_ID)])
     good_order.id = ORDER_B_ID
     adapter = _alpaca_adapter(
-        client=_FakeTradingClient({parent_bad: bad_order, parent_good: good_order})
+        client=FakeAlpacaTradingClient(orders=[bad_order, good_order])
     )
 
     with caplog.at_level(logging.WARNING):
@@ -1750,28 +1765,26 @@ def _signal_fill_update(
     order_id: str,
     side: str = "buy",
     order_type: str = "market",
-) -> SimpleNamespace:
+) -> FakeAlpacaTradeUpdate:
     """A plain order fill trade update, as the stream delivers it."""
-    return SimpleNamespace(
+    return FakeAlpacaTradeUpdate(
         event="fill",
         qty=1.0,
         price=100.0,
-        fill_price=100.0,
         timestamp=T1,
         execution_id="exec-foreign-1",
-        order=SimpleNamespace(
+        order=FakeAlpacaOrder(
             id=order_id,
             client_order_id=client_order_id,
             symbol="AAPL",
-            side=side,
-            order_type=order_type,
+            side=_ORDER_SIDES[side],
+            order_type=_ORDER_TYPES[order_type],
             qty=1.0,
-            status="filled",
+            status=OrderStatus.FILLED,
             filled_qty=1.0,
             filled_avg_price=100.0,
             filled_at=T1,
-            updated_at=T1,
-            commission=None,
+            submitted_at=T0,
         ),
     )
 
