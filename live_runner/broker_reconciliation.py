@@ -1149,7 +1149,6 @@ class BrokerReconciliationManager:
         # (a wedged read makes it unverified, which is a distinct operator
         # story from drift).
         self._position_mismatch_paged_at: dict[str, float] = {}
-        self._position_verified: dict[str, bool] = {}
         # The report-only per-position phase's in-flight reads, kept apart from
         # ``_pending_reads`` on purpose: a hung order-list read there must not
         # make the NET pass unreadable and count a streak that halts entries
@@ -1336,7 +1335,7 @@ class BrokerReconciliationManager:
         snapshot: BrokerStateSnapshot,
         config: BrokerReconciliationConfig,
         pending: set[asyncio.Task[Any]],
-    ) -> list[ReconciliationFinding]:
+    ) -> tuple[list[ReconciliationFinding], bool]:
         """Per-deployment, per-position check on proven-hedged accounts (#422).
 
         The net-per-symbol floor cannot see a same-side position attributed
@@ -1350,6 +1349,14 @@ class BrokerReconciliationManager:
         feed the entry-halt streak - the floor keeps that blast radius.
         Netted accounts, unreadable account types and adapters without the
         resolver keep the per-symbol check only.
+
+        Returns the findings AND whether THIS pass actually verified the book: a
+        local value, never a cross-pass cache, so an account whose check did not
+        run cannot read verified-clean off the previous pass. ``True`` also means
+        "nothing to verify" (netted, unproven, Alpaca); ``False`` covers every
+        path that ran but could not verify - an unreadable snapshot or account
+        type, an unknown type, an adapter without the resolver, a read that
+        failed or is still in flight.
         """
         # One deadline for the WHOLE phase - the account-type read and both
         # ledger reads share it - because accounts reconcile sequentially in
@@ -1392,7 +1399,6 @@ class BrokerReconciliationManager:
                     },
                 )
             else:
-                self._position_verified[account_id] = False
                 logger.info(
                     "Broker reconciliation per-position pass could not verify",
                     extra={
@@ -1404,21 +1410,24 @@ class BrokerReconciliationManager:
                         }
                     },
                 )
-                return [
-                    _finding(
-                        "position_attribution_unreadable",
-                        account_id=account_id,
-                        error=(
-                            "a read of this account's per-position phase is still "
-                            "in flight; the check is unverified"
-                        ),
-                        reason="read_in_flight",
-                    )
-                ]
+                return (
+                    [
+                        _finding(
+                            "position_attribution_unreadable",
+                            account_id=account_id,
+                            error=(
+                                "a read of this account's per-position phase is still "
+                                "in flight; the check is unverified"
+                            ),
+                            reason="read_in_flight",
+                        )
+                    ],
+                    False,
+                )
+
         if not snapshot.readable:
             # The whole account is unreadable, so nothing was verified.
-            self._position_verified[account_id] = False
-            return []
+            return [], False
         try:
             # A broker read like any other: bounded by its own timeout and
             # tracked in the report-only phase's in-flight set. An unshielded
@@ -1445,7 +1454,6 @@ class BrokerReconciliationManager:
             # unreported for the adapter's whole negative-cache window with no
             # trace. Alpaca and every adapter without the concept of an account
             # type stay silent - they are not in a degraded mode.
-            self._position_verified[account_id] = False
             if self._page_due(
                 "broker_reconciliation_account_type_unreadable",
                 account_id,
@@ -1463,6 +1471,7 @@ class BrokerReconciliationManager:
                         }
                     },
                 )
+            return [], False
         if account_type != HEDGED_ACCOUNT_TYPE:
             if (
                 account_type is not None
@@ -1473,7 +1482,6 @@ class BrokerReconciliationManager:
                 # drifted - an adapter edit, a new broker variant - and the
                 # pass would silently stop running on accounts it should
                 # cover, so the observed value is logged instead.
-                self._position_verified[account_id] = False
                 if self._page_due(
                     "broker_reconciliation_account_type_unknown",
                     account_id,
@@ -1492,21 +1500,21 @@ class BrokerReconciliationManager:
                         }
                     },
                 )
+                return [], False
             elif account_type is not None:
                 # netted / spread_betting: documented per-symbol-only scope, so
-                # there is nothing to verify and the flag reads as verified
-                # rather than inheriting the previous pass's value.
-                self._position_verified[account_id] = True
+                # nothing to verify and THIS pass verified.
+                ...
             elif not adapter_implements(adapter, BaseLiveAdapter.account_type):
                 # Alpaca and every adapter without the concept of an account
-                # type cannot tell us it is hedging, so there is nothing to
-                # verify and the flag reads as verified.
-                self._position_verified[account_id] = True
+                # type cannot tell us it is hedging, so nothing to verify and
+                # THIS pass verified.
+                ...
             # The remaining case - an adapter that CAN report the type and
-            # returned None - was handled above: the flag is already False and
-            # the warning already paged. Falling through here is exactly the
-            # overwrite that served a verified-clean report for a skipped pass.
-            return []
+            # returned None - returned unverified above, which is exactly the
+            # overwrite that once served a verified-clean report for a skipped
+            # pass.
+            return [], True
         if not adapter_implements(
             adapter, BaseLiveAdapter.resolve_exit_position_target
         ):
@@ -1517,7 +1525,6 @@ class BrokerReconciliationManager:
             # silently green - cross-attribution and volume drift would go
             # unreported on that account with no trace at all. Only cTrader
             # reaches this today; it implements the resolver.
-            self._position_verified[account_id] = False
             if self._page_due(
                 "broker_reconciliation_position_check_unsupported",
                 account_id,
@@ -1535,7 +1542,7 @@ class BrokerReconciliationManager:
                     }
                 },
             )
-            return []
+            return [], False
         try:
             # Database reads, bounded like the broker ones: a blocked
             # query (lock contention, a scan on a grown ledger) must not hang
@@ -1561,16 +1568,14 @@ class BrokerReconciliationManager:
                 pending,
             )
         except Exception as exc:  # except-kind: money-decision
-            # A read that failed mapped no lot, so nothing was verified: the
-            # flag must not live off the previous pass's True.
-            self._position_verified[account_id] = False
+            # A read that failed mapped no lot, so nothing was verified.
             return [
                 _finding(
                     "position_attribution_unreadable",
                     account_id=account_id,
                     error=f"ledger read failed: {exc}",
                 )
-            ]
+            ], False
 
         persisted_by_signal: dict[str, set[int]] = {}
         deployments_by_position: dict[int, set[str]] = {}
@@ -2006,9 +2011,8 @@ class BrokerReconciliationManager:
                 }
             },
         )
-        self._position_verified[account_id] = True
         self._position_in_flight_passes.pop(account_id, None)
-        return findings
+        return findings, True
 
     async def reconcile_account(
         self,
@@ -2021,6 +2025,8 @@ class BrokerReconciliationManager:
         generated_at = _utcnow()
         resume_failures: list[str] = []
         position_findings: list[ReconciliationFinding] = []
+        # Local to THIS pass: the served flag is never read off a previous one.
+        position_verified = True
         if adapter is None:
             findings = [
                 _finding("broker_state_unreadable", account_id=account_id, error="no adapter")
@@ -2081,41 +2087,6 @@ class BrokerReconciliationManager:
             findings = await self._resolve_terminal_missing_orders(
                 account_id, adapter, findings, summary, pending
             )
-            if not any(f.kind == "broker_state_unreadable" for f in findings):
-                try:
-                    position_findings = await self._position_findings(
-                        account_id=account_id,
-                        adapter=adapter,
-                        snapshot=snapshot,
-                        config=config,
-                        pending=position_pending,
-                    )
-                except Exception as exc:  # except-kind: money-decision
-                    self._position_verified[account_id] = False
-                    if self._page_due(
-                        "broker_reconciliation_position_check_failed",
-                        account_id,
-                        POSITION_SKIP_RELOG_SECONDS,
-                    ):
-                        logger.warning(
-                            "Broker reconciliation per-position check failed",
-                        extra={
-                            "data": {
-                                "alert": "broker_reconciliation_position_check_failed",
-                                "account_id": account_id,
-                                "error": str(exc),
-                            }
-                        },
-                    )
-                    position_findings = [
-                        _finding(
-                            "position_attribution_unreadable",
-                            account_id=account_id,
-                            error=f"position check failed: {exc}",
-                        )
-                    ]
-
-        # NOTE for the advertised policy change: it lands as
         # ``_confirmed_position_drift(findings, position_findings)`` feeding
         # the SAME ``net_drift`` value the streak, ``should_halt`` and the
         # release all read - never an edit of one predicate only, or halt and
@@ -2223,11 +2194,55 @@ class BrokerReconciliationManager:
                         },
                     )
 
-        if any(f.kind == "broker_state_unreadable" for f in findings):
-            # The whole account was unreadable, so the per-position phase never
-            # ran: a stale True would serve a green verification for an account
-            # nothing verified.
-            self._position_verified[account_id] = False
+        # The report-only per-position phase runs AFTER the halt machine it can
+        # never gate: a legacy book spending the phase's full minute must not delay
+        # a net-drifting account's entry halt (and its audit trail), and with
+        # accounts reconciled sequentially every later account's halt decision waits
+        # behind this one.
+
+        if adapter is None or any(
+            f.kind == "broker_state_unreadable" for f in findings
+        ):
+            # No adapter, or the whole account was unreadable: the per-position
+            # phase never ran, so nothing was verified this pass.
+            position_findings, position_verified = [], False
+        else:
+            try:
+                position_findings, position_verified = await (
+                    self._position_findings(
+                        account_id=account_id,
+                        adapter=adapter,
+                        snapshot=snapshot,
+                        config=config,
+                        pending=position_pending,
+                    )
+                )
+            except Exception as exc:  # except-kind: money-decision
+                if self._page_due(
+                    "broker_reconciliation_position_check_failed",
+                    account_id,
+                    POSITION_SKIP_RELOG_SECONDS,
+                ):
+                    logger.warning(
+                        "Broker reconciliation per-position check failed",
+                    extra={
+                        "data": {
+                            "alert": "broker_reconciliation_position_check_failed",
+                            "account_id": account_id,
+                            "error": str(exc),
+                        }
+                    },
+                )
+                position_findings = [
+                    _finding(
+                        "position_attribution_unreadable",
+                        account_id=account_id,
+                        error=f"position check failed: {exc}",
+                    )
+                ]
+                # The check raised, so nothing was verified this pass.
+                position_verified = False
+
         if net_drift:
             log = logger.error if streak >= config.consecutive_mismatches else logger.warning
             log(
@@ -2376,7 +2391,7 @@ class BrokerReconciliationManager:
         report = AccountReconciliationReport(
             account_id=account_id,
             generated_at=generated_at,
-            position_check_verified=self._position_verified.get(account_id, True),
+            position_check_verified=position_verified,
             ok=(
                 not net_drift
                 and not position_findings
@@ -2428,7 +2443,6 @@ class BrokerReconciliationManager:
                 }
                 self._position_mismatch_paged_at.pop(account_id, None)
                 self._position_in_flight_passes.pop(account_id, None)
-                self._position_verified.pop(account_id, None)
                 for reads in (self._pending_reads, self._position_pending_reads):
                     if all(task.done() for task in reads.get(account_id, ())):
                         reads.pop(account_id, None)
@@ -2478,7 +2492,6 @@ class BrokerReconciliationManager:
             }
             self._position_mismatch_paged_at.pop(account_id, None)
             self._position_in_flight_passes.pop(account_id, None)
-            self._position_verified.pop(account_id, None)
         self.write_report()
         return reports
 

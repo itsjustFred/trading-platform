@@ -793,7 +793,8 @@ for them; flatten or adopt them at the broker before relying on a clean
 report.
 
 On a **proven-hedging cTrader account** (`account_type()` reports `hedged`)
-the reconciler additionally runs a per-deployment, per-position pass (#422):
+the reconciler additionally runs a per-deployment, per-position pass (#422),
+after the halt machine (so its reads can never delay an entry halt):
 the net-per-symbol check above stays the floor, and on top of it every open
 ledger lot must map to exactly one open broker position. A lot resolves its
 position through the `broker_position_id` its entry fills persisted (#577),

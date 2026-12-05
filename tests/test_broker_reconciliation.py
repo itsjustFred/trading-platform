@@ -2895,7 +2895,7 @@ def test_unreadable_position_rows_are_reported(isolated_db, tmp_path) -> None:
         )
     )
 
-    findings = asyncio.run(
+    findings, _verified = asyncio.run(
         manager._position_findings(
             account_id=ACCOUNT_ID,
             adapter=adapter,
@@ -3327,7 +3327,7 @@ def test_a_stalled_pass_reports_whether_the_book_was_verified(
     with caplog.at_level("INFO"):
         _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
 
-    assert manager._position_verified[ACCOUNT_ID] is True
+    assert manager._reports[ACCOUNT_ID].position_check_verified is True
     shapes = [
         record
         for record in caplog.records
@@ -3356,7 +3356,7 @@ def test_a_stalled_pass_reports_whether_the_book_was_verified(
         caplog.clear()
         asyncio.run(run_with_a_wedged_read())
 
-    assert manager._position_verified[ACCOUNT_ID] is False
+    assert manager._reports[ACCOUNT_ID].position_check_verified is False
     stalled = [
         record
         for record in caplog.records
@@ -3952,13 +3952,14 @@ def test_per_position_defensive_branches_fail_closed(isolated_db, tmp_path, monk
     manager = _manager(tmp_path, [])
 
     async def per_position(adapter, snapshot, *, pending=None):
-        return await manager._position_findings(
+        findings, _verified = await manager._position_findings(
             account_id=ACCOUNT_ID,
             adapter=adapter,
             snapshot=snapshot,
             config=config,
             pending=set() if pending is None else pending,
         )
+        return findings
 
     hedged = FakeHedgedAdapter(
         positions=[_position_row(101, 10.0)], orders=[], stops_supported=False
@@ -4092,13 +4093,14 @@ def test_per_position_defensive_branches_fail_closed(isolated_db, tmp_path, monk
             asyncio.ensure_future(asyncio.Event().wait())
         }
         try:
-            return await manager._position_findings(
+            findings, _verified = await manager._position_findings(
                 account_id=ACCOUNT_ID,
                 adapter=hedged,
                 snapshot=snapshot,
                 config=config,
                 pending=still_running,
             )
+            return findings
         finally:
             for task in still_running:
                 task.cancel()
