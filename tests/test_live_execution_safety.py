@@ -942,8 +942,9 @@ def test_alpaca_redelivery_fails_closed_when_broker_recovery_fails(monkeypatch):
     empty_client = FakeAlpacaTradingClient()
     adapter._trading_client = empty_client
 
+    redelivery_submit = adapter.submit_order(redelivery, qty=1.0)
     with pytest.raises(RuntimeError, match="broker recovery failed"):
-        asyncio.run(adapter.submit_order(redelivery, qty=1.0))
+        asyncio.run(redelivery_submit)
 
     assert len(client.submissions) == 1
     assert client.submissions[0].client_order_id == canonical_signal_id
@@ -966,8 +967,9 @@ def test_alpaca_redelivery_fails_closed_when_recovered_order_has_no_id(monkeypat
         lambda _cid: SimpleNamespace(id=None),
     )
 
+    redelivery_submit = adapter.submit_order(redelivery, qty=1.0)
     with pytest.raises(RuntimeError, match="without a recoverable broker order id"):
-        asyncio.run(adapter.submit_order(redelivery, qty=1.0))
+        asyncio.run(redelivery_submit)
 
     assert adapter._trading_client.submissions == []
 

@@ -426,7 +426,8 @@ def test_a_stop_limit_bracket_leg_waits_for_its_stop() -> None:
     client.advance(30.0)
     assert order.filled_qty == 10.0
     stop = order.legs[0]
-    assert stop.stop_price == 95.0 and stop.limit_price == 94.0
+    assert stop.stop_price == 95.0
+    assert stop.limit_price == 94.0
 
     client.advance(60.0)
     assert str(stop.status.value) != "filled", (
