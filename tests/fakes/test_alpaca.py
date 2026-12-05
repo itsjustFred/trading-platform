@@ -504,6 +504,19 @@ def test_a_submit_response_carries_the_bracket_legs_nested() -> None:
     assert {leg.id for leg in order.legs}.isdisjoint({order.id})
 
 
+def test_submissions_and_submission_requests_stay_in_lockstep() -> None:
+    """``submissions`` (book rows) and ``submission_requests`` (raw payloads)
+    are appended on the same path; a divergence would let a "exactly one
+    submit reached the broker" assertion pass against a disagreeing book."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    _bracket(client)
+    client.submit_order(_buy(qty=1.0, client_order_id="plain-1"))
+
+    assert len(client.submissions) == len(client.submission_requests) == 2
+    assert client.submission_requests[0].take_profit.limit_price == 110.0
+    assert client.submission_requests[0].stop_loss.stop_price == 95.0
+
+
 def test_legs_are_held_until_the_parent_fills_and_then_go_working() -> None:
     """On the parent fill the take-profit leg goes working; the stop stays held.
 

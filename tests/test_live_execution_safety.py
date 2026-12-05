@@ -55,8 +55,17 @@ def _alpaca_stream_update(
     price: float | None = None,
     execution_id: str | None = None,
     timestamp: datetime | None = None,
+    order_qty: float | None = None,
+    status: Any = OrderStatus.FILLED,
 ) -> FakeAlpacaTradeUpdate:
-    """One Alpaca trade update, in the fake's broker-row shape."""
+    """One Alpaca trade update, in the fake's broker-row shape.
+
+    ``filled_qty`` is the order's CUMULATIVE filled quantity, as alpaca-py
+    reports it; ``order_qty`` is the order's total requested quantity and
+    ``status`` its status at the moment of the update - pass
+    ``PARTIALLY_FILLED`` for ``partial_fill`` events rather than letting the
+    default stamp a lie the wire could not produce for a partial fill.
+    """
     when = timestamp or datetime.now(timezone.utc)
     return FakeAlpacaTradeUpdate(
         event=event,
@@ -68,8 +77,8 @@ def _alpaca_stream_update(
             id=order_id,
             client_order_id=client_order_id,
             symbol="AAPL",
-            qty=filled_qty,
-            status=OrderStatus.FILLED,
+            qty=filled_qty if order_qty is None else order_qty,
+            status=status,
             filled_qty=filled_qty,
             filled_avg_price=filled_avg_price,
             filled_at=when,
@@ -3842,12 +3851,15 @@ def test_alpaca_partial_fill_persists_event_qty_not_cumulative(monkeypatch):
         client_order_id=signal_id,
         filled_qty=3500.0,  # cumulative - must NOT be persisted
         filled_avg_price=49.9,
+        order_qty=3600.0,  # the order's requested qty, distinct from cumulative
+        status=OrderStatus.PARTIALLY_FILLED,
     )
 
     asyncio.run(adapter._on_trade_update(update))
 
     assert len(saved) == 1
     assert saved[0][0].filled_qty == 100.0
+    assert saved[0][0].requested_qty == 3600.0
     assert saved[0][0].dedupe_key == "alpaca:exec:exec-9"
     assert saved[0][0].broker_order_id == _alpaca_order_id("partial-fill")
     assert saved[0][1] == 3500.0
@@ -3944,6 +3956,8 @@ def test_alpaca_partial_fill_without_event_qty_is_skipped(monkeypatch):
         client_order_id=str(uuid4()),
         filled_qty=3500.0,
         filled_avg_price=49.9,
+        order_qty=3600.0,
+        status=OrderStatus.PARTIALLY_FILLED,
     )
 
     asyncio.run(adapter._on_trade_update(update))
@@ -3965,6 +3979,15 @@ def test_alpaca_reconcile_backfills_missing_fill(monkeypatch):
         lambda account_id, limit: queried.append((account_id, limit)) or [signal_id],
     )
     monkeypatch.setattr(module, "get_live_signal_filled_qty", lambda _signal_id: 0.0)
+    # The broker order id is persisted, so the reconcile fetches the parent
+    # with ``GetOrderByIdRequest(nested=True)`` - the only read that reports
+    # a bracket's legs (#144). The flat ``get_order_by_id`` would return the
+    # parent legless and a silent switch to it must fail here.
+    monkeypatch.setattr(
+        module,
+        "get_live_signal_broker_order_id",
+        lambda _sid: _alpaca_order_id("reconcile-fill"),
+    )
     saved: list[tuple[LiveExecution, float]] = []
     save_kwargs: list[dict] = []
     monkeypatch.setattr(
@@ -3975,7 +3998,7 @@ def test_alpaca_reconcile_backfills_missing_fill(monkeypatch):
         ),
     )
 
-    adapter._trading_client = FakeAlpacaTradingClient(
+    client = FakeAlpacaTradingClient(
         orders=[
             FakeAlpacaOrder(
                 id=_alpaca_order_id("reconcile-fill"),
@@ -3992,11 +4015,15 @@ def test_alpaca_reconcile_backfills_missing_fill(monkeypatch):
             )
         ]
     )
+    adapter._trading_client = client
 
     recovered = asyncio.run(adapter.reconcile_executions())
 
     assert recovered == 1
     assert queried == [("alpaca-acc-1", 200)]
+    (order_id, request), = client.order_by_id_calls
+    assert order_id == _alpaca_order_id("reconcile-fill")
+    assert request.nested is True
     assert saved[0][0].filled_qty == 25.0
     assert saved[0][0].broker_order_id == _alpaca_order_id("reconcile-fill")
     assert saved[0][0].dedupe_key == (
