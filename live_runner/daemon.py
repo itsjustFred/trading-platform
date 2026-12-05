@@ -37,6 +37,7 @@ if __name__ == "__main__":
 
 from live_runner.account_order_lock import (
     AccountOrderLockTimeoutError,
+    account_lock_held_by_current_task,
     account_order_lock,
     account_order_placement,
 )
@@ -200,6 +201,7 @@ from risk import (
     effective_max_notional_per_trade,
 )
 from risk.live import (
+    deployment_position_limits,
     entry_deviation_sl_fraction,
     entry_gate_settings,
     resolve_live_levels,
@@ -691,6 +693,199 @@ def _validate_signal_age_before_wait(
         )
 
 
+#: Bound on one attribution read, which costs a broker round-trip per open
+#: position. Its own name, not the pre-submit caps' constant, so that a future
+#: divergence between the two budgets is a one-line change at a named site
+#: instead of an edit to a shared constant that silently re-tunes both. The
+#: value is derived from the pre-submit caps' budget today, so there is one
+#: number to tune while they agree.
+ATTRIBUTION_FETCH_TIMEOUT_SECONDS = PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS
+
+#: The per-deployment count was measured by attribution on a shared hedged
+#: book: positions whose openers resolve exclusively to this deployment's
+#: entry signals, plus every position the resolution leaves unresolved
+#: (fail closed - an unclassifiable position may be this deployment's own).
+ATTRIBUTED_BASIS = "attributed"
+#: The book cannot be split per deployment, so the ACCOUNT count was used as
+#: this deployment's count. The number is the cap's measurement either way;
+#: the basis only says which rule produced it, so a refusal cannot describe a
+#: sibling's or a manual position as this deployment's own.
+ACCOUNT_COUNT_BASIS = "account_count"
+#: No count was measured at all, so no rule produced one. Returned beside a
+#: ``None`` count, where the caps have nothing to check - a value that must
+#: never be mistaken for either of the two rules above, because a refusal
+#: built on it would describe positions that were never counted.
+UNKNOWN_BASIS = "unknown"
+
+
+#: Which setting each cap scope reads. Keyed by the exhaustive scope Literal, so
+#: a new scope (or a misspelled one) fails type-checking instead of silently
+#: falling back to one of the two keys and misnaming which limit bound.
+_CAP_KEYS: dict[str, str] = {
+    "account": "max_positions",
+    "deployment": "max_deployment_positions",
+}
+
+
+class PositionLimitError(ValueError):
+    """An open-position cap refused a live entry (#422).
+
+    ``scope`` names which cap bound: ``"account"`` is ``max_positions`` -
+    every open broker position on the account, whoever opened it - and
+    ``"deployment"`` is ``max_deployment_positions`` - this deployment's
+    positions. ``count`` and ``limit`` carry the measured count and the cap
+    so the refusal says exactly what was full, and ``basis`` says which rule
+    measured the deployment count, because on a book that cannot be split per
+    deployment that count is the account count.
+    """
+
+    def __init__(
+        self,
+        *,
+        scope: Literal["account", "deployment"],
+        count: int,
+        limit: int,
+        account_id: str,
+        deployment_id: str,
+        symbol: str,
+        basis: str = ATTRIBUTED_BASIS,
+    ) -> None:
+        self.scope = scope
+        self.count = count
+        self.limit = limit
+        self.account_id = account_id
+        self.deployment_id = deployment_id
+        self.symbol = symbol
+        self.basis = basis
+        cap_key = _CAP_KEYS[scope]
+        if scope == "account":
+            what = "open broker positions on the account"
+        elif basis == ACCOUNT_COUNT_BASIS:
+            what = (
+                "open broker positions on the account, counted as this "
+                "deployment's because the book cannot be split per deployment"
+            )
+        else:
+            what = (
+                "open positions attributable to this deployment, plus any "
+                "that could not be classified as foreign to it"
+            )
+        super().__init__(
+            f"Refusing live entry for {symbol!r}: {count} {what} meets the "
+            f"{scope} position cap {cap_key}={limit} "
+            f"(account '{account_id}', deployment '{deployment_id}')"
+        )
+
+
+def _check_position_caps(
+    signal: LiveSignal,
+    deployment: LiveDeploymentConfig,
+    *,
+    current_positions: int | None,
+    deployment_positions: int | None,
+    deployment_positions_basis: str | None,
+) -> None:
+    """Refuse the entry when either open-position cap is full (#422).
+
+    Split out of :func:`size_live_signal_for_submission` so sizing stays
+    about sizing: the two caps, their counting rules and the pair of counts
+    they need are one named unit. ``max_positions`` is the ACCOUNT-wide cap -
+    every open broker position counts, whoever opened it; the risk engine's
+    own position_limit check stays as the backstop for callers that bypass
+    this function. ``max_deployment_positions`` counts THIS deployment's
+    positions - attributed ones plus every unclassifiable one on a shared
+    hedged book (fail closed), the account count everywhere else, which is
+    why ``deployment_positions_basis`` travels with the count into the
+    refusal.
+    """
+    trusted_positions = (
+        coerce_setting_int(
+            current_positions, field_name="current_positions", minimum=0
+        )
+        if current_positions is not None
+        else 0
+    )
+    limits = deployment_position_limits(deployment.settings)
+    if current_positions is not None and trusted_positions >= limits.account:
+        raise PositionLimitError(
+            scope="account",
+            count=trusted_positions,
+            limit=limits.account,
+            account_id=deployment.account_id,
+            deployment_id=str(deployment.id),
+            symbol=signal.symbol,
+        )
+    if current_positions is None and deployment_positions is not None:
+        # The other direction, so the pair cannot be satisfied with half of it:
+        # a caller that measured this deployment's share but not the account's
+        # would leave ``max_positions`` unchecked while looking complete.
+        raise ValueError(
+            "current_positions is required when deployment_positions is "
+            "supplied: the account-wide cap measures every open position, and "
+            "a one-sided count would leave it unchecked"
+        )
+    trusted_deployment_positions: int | None = None
+    if deployment_positions is not None:
+        trusted_deployment_positions = coerce_setting_int(
+            deployment_positions,
+            field_name="deployment_positions",
+            minimum=0,
+        )
+    elif current_positions is not None and limits.deployment < limits.account:
+        # The deployment cap is configured to bind below the account cap, so the
+        # account count alone cannot measure it. Substituting the account count
+        # would be right on a netted book and wrong on a shared hedged one,
+        # where it charges siblings' and manual positions to this deployment and
+        # refuses its entries while it holds none of its own; skipping the check
+        # would leave the configured cap silently unenforced. Neither is
+        # guessable here - the book shape is a broker read - so the omission is
+        # refused loudly instead of being resolved into one of the two wrong
+        # answers.
+        #
+        # Keyed off the CAP rather than off the count, deliberately: a
+        # count-keyed branch is "unreachable" on the production path (the gate
+        # always passes both counts), and an unreachable branch is exactly the
+        # one a later edit drops. A cap-keyed one is a contract every caller of
+        # the public sizing function has to satisfy whatever the count is, so
+        # it fails loudly the day a caller forgets instead of silently skipping
+        # a configured cap.
+        raise ValueError(
+            "deployment_positions is required when max_deployment_positions "
+            "is below max_positions: this deployment's own open-position count "
+            "cannot be derived from the account count, which on a book that can "
+            "be split per deployment also counts its siblings' positions"
+        )
+    if deployment_positions is not None and deployment_positions_basis not in (
+        ATTRIBUTED_BASIS,
+        ACCOUNT_COUNT_BASIS,
+    ):
+        # One contract, checked once: a supplied count travels with the rule
+        # that measured it. The wording of a deployment-scope refusal is the only
+        # operator-facing statement of which rule applied, so it cannot be
+        # defaulted - describing an account count as "attributable to this
+        # deployment" sends the operator hunting positions it does not own.
+        raise ValueError(
+            f"deployment_positions_basis is required when deployment_positions "
+            f"is supplied and must be {ATTRIBUTED_BASIS!r} or "
+            f"{ACCOUNT_COUNT_BASIS!r}, got {deployment_positions_basis!r}"
+        )
+    if trusted_deployment_positions is not None and (
+        trusted_deployment_positions >= limits.deployment
+    ):
+        # The count is supplied and the measuring rule validated above, so the
+        # basis is a known literal here.
+        basis = deployment_positions_basis or ATTRIBUTED_BASIS
+        raise PositionLimitError(
+            scope="deployment",
+            count=trusted_deployment_positions,
+            limit=limits.deployment,
+            account_id=deployment.account_id,
+            deployment_id=str(deployment.id),
+            symbol=signal.symbol,
+            basis=basis,
+        )
+
+
 def size_live_signal_for_submission(
     signal: LiveSignal,
     deployment: LiveDeploymentConfig,
@@ -699,6 +894,8 @@ def size_live_signal_for_submission(
     current_exposure: float = 0.0,
     pip_value: float | None = None,
     current_positions: int | None = None,
+    deployment_positions: int | None = None,
+    deployment_positions_basis: str | None = None,
     broker_max_leverage: float | None = None,
 ) -> LiveSignal:
     """Size a live entry with the deployment's risk config.
@@ -717,6 +914,23 @@ def size_live_signal_for_submission(
         current_positions: Open-position count from the broker. ``None`` when
             the broker cannot report positions; the payload's
             ``current_positions`` is never used in its place.
+        deployment_positions: Open positions charged to THIS deployment
+            (#422), from ``_deployment_open_positions_count`` - attributed
+            plus unclassifiable on a shared hedged book. ``None`` only
+            when the account count itself is unknown - then the per-deployment
+            cap is unchecked, exactly like the account cap is when
+            ``current_positions`` is ``None``. Otherwise it always carries a
+            count to check: the attributed-plus-unresolved one on a shared
+            hedged book, and the account count everywhere else, so the cap
+            still binds there.
+        deployment_positions_basis: How that count was measured
+            (:data:`ATTRIBUTED_BASIS` or :data:`ACCOUNT_COUNT_BASIS`). Required
+            whenever a deployment-scope refusal can be raised, because the
+            wording IS the operator-facing statement of which rule measured the
+            count: describing an account count as "attributable to this
+            deployment" sends the operator hunting positions it does not own.
+            A caller that omits it while supplying a count that binds the
+            deployment cap is refused rather than worded by default.
         broker_max_leverage: The broker's maximum leverage for the account and
             symbol (#240), already resolved by the caller (``None``/unusable
             fails closed to 1x). It bounds ``max_notional_per_trade`` above 1:
@@ -738,6 +952,13 @@ def size_live_signal_for_submission(
             current_positions, field_name="current_positions", minimum=0
         )
         metadata["current_positions"] = trusted_positions
+    _check_position_caps(
+        signal,
+        deployment,
+        current_positions=current_positions,
+        deployment_positions=deployment_positions,
+        deployment_positions_basis=deployment_positions_basis,
+    )
     resolved_timeframe = (
         str(metadata.get("timeframe") or deployment.timeframe).strip() or deployment.timeframe
     )
@@ -2098,6 +2319,17 @@ class UnreadableBrokerPositionQtyError(ValueError):
         }
 
 
+class DeploymentAttributionError(RuntimeError):
+    """The per-deployment open-position count could not be read (#422).
+
+    Raised when a proven-hedged account shared by several deployments needs
+    position attribution for ``max_deployment_positions`` and the adapter
+    cannot provide it: no ``resolve_owned_positions`` capability, or the
+    read itself failed. The entry is refused rather than sized on a guess -
+    the same fail-closed rule as :class:`UnreadableBrokerPositionQtyError`.
+    """
+
+
 def _broker_position_qty(position: Mapping[str, object], row_index: int) -> float:
     """The quantity one broker position row states; a bad value raises (#263).
 
@@ -2194,6 +2426,222 @@ async def _broker_exposure_estimate(
     return open_positions_count, broker_exposure
 
 
+async def _deployment_open_positions_count(
+    adapter: BaseLiveAdapter,
+    deployment: LiveDeploymentConfig,
+    *,
+    account_positions_count: int | None,
+) -> tuple[int | None, str]:
+    """This deployment's open-position count and how it was measured (#422).
+
+    The count is ``None`` when the account count itself is unknown (the adapter
+    cannot report positions): the caps then have nothing to check, exactly
+    as before. The basis is :data:`ACCOUNT_COUNT_BASIS` whenever the account
+    count stood in for this deployment's, and :data:`ATTRIBUTED_BASIS` once
+    ``resolve_owned_positions`` ran. Otherwise:
+
+    * ``max_deployment_positions`` unset or >= ``max_positions``: the
+      deployment cap resolves to the account cap, so it can never bind before
+      it and the account count is a safe answer - no attribution machinery
+      runs, which is the old behaviour bit-for-bit for every deployment that
+      never sets the new key.
+    * Netted or unproven account type: positions cannot be split per
+      deployment, so the account count IS the deployment's count.
+    * Proven-hedged account with a single deployment: same - the account
+      count is the deployment count, no attribution call is made.
+    * Proven-hedged account shared by several deployments: only positions
+      whose opening orders resolve exclusively to this deployment's entry
+      signals count (``resolve_owned_positions``, the same exclusive-opener
+      rule the scoped STOPPED sweep uses), and so does every position the
+      resolution leaves ``unresolved``: one that cannot be proven foreign may
+      be this deployment's own, so charging it to the account cap only would
+      let a configured cap be exceeded on a degraded broker read. Only
+      positions provably foreign count against the account cap alone.
+      Attribution that cannot be read - no capability or a failed read -
+      raises :class:`DeploymentAttributionError`: the entry is refused rather
+      than sized on a guess.
+
+    ``resolve_owned_positions`` reads and rewrites the adapter's position maps,
+    so the adapter contract requires the caller to hold the account's
+    order-placement lock for the whole call - exactly like the scoped STOPPED
+    sweep, which takes the lock around its resolve+close. This function
+    deliberately does NOT take it: ``account_order_lock`` is a plain
+    non-reentrant ``asyncio.Lock`` per account, and both production callers
+    (``_prepare_claim_and_submit_signal_locked`` and ``submit_order_with_risk``,
+    via ``prepare_order_with_risk``) already hold it, so acquiring here would
+    deadlock until the bounded wait expires. A new call site must hold the
+    lock instead.
+
+    Both counts are read inside that one account section, like the account
+    count beside them: the post-claim last-moment re-check re-reads the quote,
+    pip value and equity but not the book, so a broker-side fill inside the
+    section can still move either count before the order goes out. That
+    residual race is the same one the account cap has always carried, and
+    reconciliation is its backstop.
+    """
+    limits = deployment_position_limits(deployment.settings)
+    if account_positions_count is None:
+        if limits.deployment < limits.account:
+            # The account count is unknown and the deployment cap is configured
+            # to bind, so the cap that matters most here is the one that cannot
+            # be measured. Name it: a configured risk limit that silently has
+            # nothing to check is exactly the shape every other unreadable
+            # broker state on this path refuses for.
+            logger.warning(
+                "The account's open-position count is unreadable, so neither "
+                "position cap can be measured and both are skipped for this "
+                "entry (deployment %s, account %s); a deployment whose adapter "
+                "cannot report positions has no position caps at all",
+                str(deployment.id),
+                deployment.account_id,
+                extra={
+                    "data": {
+                        "deployment_id": str(deployment.id),
+                        "account_id": deployment.account_id,
+                        "account_cap": limits.account,
+                        "deployment_cap": limits.deployment,
+                    }
+                },
+            )
+        return None, UNKNOWN_BASIS
+    if limits.deployment >= limits.account:
+        return account_positions_count, ACCOUNT_COUNT_BASIS
+    if not await _adapter_proven_hedged(adapter):
+        return account_positions_count, ACCOUNT_COUNT_BASIS
+    try:
+        siblings = await asyncio.to_thread(
+            list_live_deployments_for_account, deployment.account_id
+        )
+    except Exception as exc:  # except-kind: money-decision
+        raise DeploymentAttributionError(
+            f"Could not list the deployments sharing account "
+            f"'{deployment.account_id}'; the per-deployment position cap "
+            "cannot be measured."
+        ) from exc
+    others = [
+        row for row in siblings if str(row.id) != str(deployment.id)
+    ]
+    if not others:
+        return account_positions_count, ACCOUNT_COUNT_BASIS
+    if not adapter_implements(adapter, BaseLiveAdapter.resolve_owned_positions):
+        # The sibling rows are named: "the book is shared" is only actionable if
+        # an operator can see which row makes it shared, and a retired or
+        # quarantined row is exactly the one nobody thinks to look at.
+        sibling_ids = ", ".join(
+            f"{row.strategy_name or row.id} ({row.id}, {row.status})"
+            for row in others
+        )
+        raise DeploymentAttributionError(
+            f"Account '{deployment.account_id}' is a proven hedging book shared "
+            f"by {len(others) + 1} deployments ({sibling_ids}) and adapter "
+            f"'{type(adapter).__name__}' cannot attribute positions to entry "
+            "signals; the per-deployment position cap cannot be measured."
+        )
+    # The precondition the prose above states, made executable: this call rewrites
+    # the adapter's position maps, so it belongs inside the account's
+    # order-placement section. It cannot take the lock itself (both production
+    # callers already hold it, and the lock is non-reentrant), so it checks owner
+    # identity - not merely ``asyncio.Lock.locked()``, which a sibling's section
+    # satisfies - and an unlocked caller is refused loudly here instead of
+    # silently racing that sibling's exit resolver against a half-rewritten map.
+    if not account_lock_held_by_current_task(deployment.account_id):
+        raise DeploymentAttributionError(
+            f"Position attribution for deployment '{deployment.id}' on account "
+            f"'{deployment.account_id}' ran without the account "
+            "order-placement lock held; refusing rather than reading and "
+            "rewriting the adapter's position maps outside the serialized "
+            "section."
+        )
+    try:
+        owned_signal_ids = await asyncio.to_thread(
+            list_live_deployment_entry_signal_ids, str(deployment.id)
+        )
+        resolution = await adapter.resolve_owned_positions(owned_signal_ids)
+    except Exception as exc:  # except-kind: money-decision
+        raise DeploymentAttributionError(
+            f"Position attribution failed for deployment "
+            f"'{deployment.id}' on hedged account '{deployment.account_id}': "
+            f"{exc!r}; the per-deployment position cap cannot be measured."
+        ) from exc
+    # ``resolve_owned_positions`` classifies every OPEN row while the account
+    # count skips a row that states no usable quantity, so the attributed
+    # count can come out higher - and a broker fill landing between the two
+    # reads can do the same. The deployment side deliberately does NOT clamp
+    # to the account count: an over-count only ever over-refuses, which is the
+    # fail-closed direction, while clamping could let a fill that landed
+    # between the reads slip an entry past a configured cap.
+    owned_count = len(resolution.owned_position_ids)
+    # Fail closed: ``unresolved`` is not "provably manual". It also collects
+    # per-position broker read failures, openers outside the order window and
+    # openers this deployment shares with anything else - any of which may be
+    # this deployment's own position. Charging it to the account cap only
+    # would let a configured ``max_deployment_positions`` be exceeded on a
+    # degraded broker read, so it counts against the deployment cap too. The
+    # cost is spurious refusals while a genuinely manual position sits on a
+    # shared hedged book - the safe direction, and named by the WARNING
+    # below. Only ``foreign_position_ids`` - positions whose openers ALL
+    # resolve outside this deployment's entry signals - stay out of the
+    # deployment count.
+    deployment_count = owned_count + len(resolution.unresolved)
+    if owned_count > account_positions_count:
+        # Say so, so the cap is never measured on a number no single read
+        # supports without anyone knowing.
+        logger.warning(
+            "Per-deployment position attribution reports more owned positions "
+            "than the account count: %d attributed against %d open "
+            "(deployment %s, account %s); the deployment count is NOT clamped "
+            "and may over-count, which only over-refuses",
+            owned_count,
+            account_positions_count,
+            str(deployment.id),
+            deployment.account_id,
+            extra={
+                "data": {
+                    "deployment_id": str(deployment.id),
+                    "account_id": deployment.account_id,
+                    "attributed_positions": owned_count,
+                    "account_positions": account_positions_count,
+                }
+            },
+        )
+    # The split is logged whenever attribution actually runs and escalated to
+    # WARNING when any position could not be classified: on this path the
+    # split IS the cap's measurement basis, and an operator who configured
+    # ``max_deployment_positions`` has to be able to see it without raising
+    # the log level.
+    attribution_log = (
+        logger.warning
+        if resolution.unresolved or limits.deployment < limits.account
+        else logger.info
+    )
+    attribution_log(
+        "Per-deployment position attribution for deployment %s: %d owned, "
+        "%d unresolved, %d foreign, %d charged to this deployment, against "
+        "the account cap %d and this deployment's cap %d",
+        str(deployment.id),
+        owned_count,
+        len(resolution.unresolved),
+        len(resolution.foreign_position_ids),
+        deployment_count,
+        limits.account,
+        limits.deployment,
+        extra={
+            "data": {
+                "deployment_id": str(deployment.id),
+                "account_id": deployment.account_id,
+                "owned_positions": owned_count,
+                "unresolved_positions": len(resolution.unresolved),
+                "foreign_positions": len(resolution.foreign_position_ids),
+                "deployment_positions": deployment_count,
+                "account_positions": account_positions_count,
+                "account_cap": limits.account,
+                "deployment_cap": limits.deployment,
+            }
+        },
+    )
+    return deployment_count, ATTRIBUTED_BASIS
+
+
 async def _resolve_account_balance(
     adapter: BaseLiveAdapter,
     account_balance: float | None,
@@ -2244,6 +2692,16 @@ async def prepare_order_with_risk(
     Raises :class:`UnreadableBrokerPositionQtyError` (after an operator alert)
     when a broker position row states no readable quantity (#263): the entry
     is refused rather than sized as if the account were flat.
+
+    Locking: on a shared proven-hedged book this reads and rewrites the
+    adapter's position maps (``resolve_owned_positions``), so the caller must
+    hold the account's order-placement lock (``account_order_placement``)
+    around the whole read-through-submit section - exactly as the scoped
+    STOPPED sweep does. Both production callers
+    (``_prepare_claim_and_submit_signal_locked`` and ``submit_order_with_risk``)
+    already hold it; a new caller must too, and
+    ``_deployment_open_positions_count`` deliberately does not take it, because
+    the lock is a plain non-reentrant ``asyncio.Lock`` the callers already hold.
     """
     # Runtime init (``initialize_runtime``: Sentry + ``ensure_log_dir``)
     # deliberately stays OFF this path - a logging failure here could refuse
@@ -3141,6 +3599,54 @@ async def _prepare_claim_and_submit_signal_locked(
         )
         if decision is not None:
             decision.refused("unknown_level_keys", detail=str(exc))
+        return SUBMIT_OUTCOME_REFUSED
+    except PositionLimitError as exc:
+        # #422: an open-position cap refused this entry. Which cap bound -
+        # the account-wide ``max_positions`` or this deployment's own
+        # ``max_deployment_positions`` - is in the reason and the detail.
+        logger.warning(
+            "Entry refused by the %s position cap; nothing was sent to the broker",
+            exc.scope,
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "deployment_id": str(deployment.id),
+                    "symbol": live_signal.symbol,
+                    "position_cap_scope": exc.scope,
+                    "position_cap_count": exc.count,
+                    "position_cap_limit": exc.limit,
+                    "reason": str(exc),
+                }
+            },
+        )
+        await _persist_submission_rejection(
+            deployment, live_signal, stage="prepare", exc=exc
+        )
+        if decision is not None:
+            decision.refused(f"{exc.scope}_position_cap", detail=str(exc))
+        return SUBMIT_OUTCOME_REFUSED
+    except DeploymentAttributionError as exc:
+        # #422: the per-deployment position count could not be read on a
+        # shared hedged account; the entry fails closed rather than sizing
+        # on a guess. ERROR, matching the alert the gate already emitted for
+        # this same read, so the per-refusal record and the alert agree.
+        logger.error(
+            "Entry refused: per-deployment position attribution is unreadable; "
+            "nothing was sent to the broker",
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "deployment_id": str(deployment.id),
+                    "symbol": live_signal.symbol,
+                    "reason": str(exc),
+                }
+            },
+        )
+        await _persist_submission_rejection(
+            deployment, live_signal, stage="prepare", exc=exc
+        )
+        if decision is not None:
+            decision.refused("deployment_attribution_unreadable", detail=str(exc))
         return SUBMIT_OUTCOME_REFUSED
     except Exception as exc:  # except-kind: money-decision
         if is_exit:

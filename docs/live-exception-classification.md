@@ -130,7 +130,7 @@ These broad handlers landed on main while this classification was in review, and
 | `alpaca_adapter.py` | `_cancel_already_gone` order read | money-decision | fails closed: an unreadable order is not "gone" |
 | `alpaca_adapter.py` | orphan-sweep verification read | money-decision | recorded as `failed`, retried |
 | `ctrader_adapter.py` | venue-calendar cache write | loop-survival | cache only |
-| `ctrader_adapter.py` | broker-close reconcile of an unreadable deal | money-decision | the deal is skipped, not booked |
+| `reconciliation/ctrader_scan.py` | broker-close reconcile of an unreadable deal | money-decision | the deal is skipped, not booked |
 | `daemon.py` | decision record on an escaping exception (re-raised) | loop-survival | observational |
 | `daemon.py` | signal-archive market features | loop-survival | best effort |
 | `daemon.py` | trailing-mode check at deployment load | loop-survival | signal-time gates still refuse |
