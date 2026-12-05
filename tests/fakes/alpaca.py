@@ -325,8 +325,9 @@ class FakeAlpacaTradingClient:
         self.trade_updates: list[FakeAlpacaTradeUpdate] = []
         self.submissions: list[FakeAlpacaOrder] = []
         #: The raw request objects the adapter handed to ``submit_order``, in
-        #: order - including their nested ``stop_loss``/``take_profit``/``legs``
-        #: payloads, which the book's flattened orders do not retain.
+        #: submission sequence - including their nested
+        #: ``stop_loss``/``take_profit``/``legs`` payloads, which the book's
+        #: flattened orders do not retain.
         self.submission_requests: list[Any] = []
         self.cancels: list[str] = []
         self.replacements: list[FakeAlpacaOrder] = []

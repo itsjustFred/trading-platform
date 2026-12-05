@@ -788,6 +788,10 @@ def test_alpaca_regular_market_orders_carry_bracket_legs(monkeypatch):
 
 
 def test_alpaca_discord_redelivery_submits_once_with_canonical_signal_id(monkeypatch):
+    """A Discord redelivery resolves to the canonical signal AND the broker
+    order it already produced: exactly one ``submit_order`` reaches the
+    broker (under the canonical id), and the redelivery's submit returns the
+    same broker order id via recovery instead of raising on the duplicate."""
     from live_runner import alpaca_adapter as module
 
     adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
