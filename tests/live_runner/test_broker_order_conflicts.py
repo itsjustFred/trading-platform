@@ -614,3 +614,45 @@ def test_enforcement_alerts_resume_after_a_successful_tick(
     # threshold failures, one success, one fresh failure: the fresh outage
     # alerts on its first tick, so ERROR count is threshold + 1.
     assert len(errors) == threshold + 1
+
+
+def test_sync_loop_logs_a_reasserted_halt_at_info(monkeypatch, caplog) -> None:
+    """The enforcement's ERROR is the page; the loop's re-halt record is the
+    journal line that says which deployments went back to PAUSED this tick -
+    it must stay at INFO so it is visible at the usual production level."""
+    import live_runner.daemon_supervisor as supervisor
+
+    monkeypatch.setattr(
+        supervisor,
+        "enforce_broker_order_conflict_halts",
+        lambda: [{"deployment_id": "dep-1"}],
+    )
+    monkeypatch.setattr(supervisor, "list_services", lambda **_kwargs: [])
+
+    class _Scheduler:
+        async def sync_services(self, _services) -> None:
+            return None
+
+    monkeypatch.setattr(supervisor.asyncio, "sleep", _cancel_sleep_after(1))
+
+    loop = supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(loop)
+
+    rehalts = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.INFO and "Re-halted" in record.getMessage()
+    ]
+    assert rehalts, "a re-asserted halt must leave an INFO journal record"
+
+
+def test_conflict_enforcement_bounds_stay_within_the_tick_budget() -> None:
+    """The timeout and the alert threshold are safety bounds, not tuning
+    knobs: the enforcement is a couple of SQL statements, so the bound must
+    stay far below the tick interval, and the threshold must page on the
+    first failures rather than never."""
+    import live_runner.daemon_supervisor as supervisor
+
+    assert 0 < supervisor.CONFLICT_ENFORCE_TIMEOUT_SECONDS <= 60
+    assert supervisor.CONFLICT_ENFORCE_ALERT_THRESHOLD >= 1

@@ -309,3 +309,12 @@ def test_disconnect_is_required_lifecycle_surface() -> None:
 
     with pytest.raises(TypeError):
         _MissingDisconnect()
+
+
+def test_base_disconnect_body_still_raises_not_implemented() -> None:
+    """``@abstractmethod`` stops instantiation, but a subclass that calls
+    ``super().disconnect()`` still lands on the base body - which must raise
+    ``NotImplementedError`` so the daemon counts it as a failed disconnect,
+    never a silent no-op."""
+    with pytest.raises(NotImplementedError):
+        asyncio.run(BaseLiveAdapter.disconnect(FakeLiveAdapter()))

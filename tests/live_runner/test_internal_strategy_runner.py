@@ -2787,6 +2787,47 @@ def test_entry_order_cancel_runs_inside_the_mutation_gate(
     assert events == expected
 
 
+def test_run_internal_strategy_loop_forwards_the_mutation_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The loop's default runner construction must pass the shutdown-ledger
+    gate through: dropping ``mutation_gate=`` here would leave the pre-exit
+    entry-order cancel ungated on the daemon's real path even though every
+    call-site test stays green."""
+    import live_runner.internal_strategy_runner as runner_mod
+
+    captured: dict[str, Any] = {}
+
+    class _SpyRunner:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+        async def run_once(self, *_args: Any) -> None:
+            return None
+
+    monkeypatch.setattr(runner_mod, "InternalStrategyRunner", _SpyRunner)
+
+    gate: Any = object()
+
+    async def _drive() -> None:
+        task = asyncio.create_task(
+            runner_mod.run_internal_strategy_loop(
+                current_deployments=lambda: [],
+                eligible_adapters=lambda: {},
+                submit_signal=lambda *_a, **_k: None,
+                interval_seconds=0,
+                mutation_gate=gate,
+            )
+        )
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_drive())
+    assert captured["mutation_gate"] is gate
+
+
 class _CTraderFakeAdapter(FakeAdapter):
     """Name carries 'ctrader' so ``_adapter_calendar_source`` routes it."""
 
