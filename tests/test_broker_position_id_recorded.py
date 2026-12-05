@@ -23,17 +23,23 @@ from typing import Any
 
 import pytest
 
-import shared.database as database
+from live_runner.ledger.store import save_live_execution
 from shared.db import core as _db_core
+from shared.db.live_models import (
+    LiveAccountModel,
+    LiveDeploymentModel,
+    LiveExecutionModel,
+    LiveSignalModel,
+)
 from shared.models import LiveExecution
 
 
 def _seed_deployment(deployment_id: str) -> None:
     """An account and a deployment, so a signal has a parent row to point at."""
     with _db_core.get_session() as session:
-        session.add(database.LiveAccountModel(id="acc-1", broker="ctrader", name="acc-1"))
+        session.add(LiveAccountModel(id="acc-1", broker="ctrader", name="acc-1"))
         session.add(
-            database.LiveDeploymentModel(
+            LiveDeploymentModel(
                 id=deployment_id,
                 strategy_name="position-id-probe",
                 account_id="acc-1",
@@ -49,7 +55,7 @@ def _seed_signal(dep: Any, *, broker_order_id: str = "450566f0") -> str:
     signal_id = str(uuid.uuid4())
     with _db_core.get_session() as session:
         session.add(
-            database.LiveSignalModel(
+            LiveSignalModel(
                 id=signal_id,
                 deployment_id=dep,
                 symbol="AAPL",
@@ -129,13 +135,13 @@ def test_a_broker_position_id_survives_the_round_trip(signal_id: str) -> None:
     """Written on the way in, readable on the way out - both mapping halves."""
     from sqlmodel import select
 
-    assert database.save_live_execution(
+    assert save_live_execution(
         _fill(signal_id, position_id=42, dedupe_key="ctrader:deal:26533115")
     )
     assert _rows() == [("ctrader:deal:26533115", 42)], _rows()
 
     with _db_core.get_session() as session:
-        record = session.exec(select(database.LiveExecutionModel)).one()
+        record = session.exec(select(LiveExecutionModel)).one()
     assert record.to_live_execution().broker_position_id == 42, (
         "the column is populated but the model drops the value on read"
     )
@@ -143,7 +149,7 @@ def test_a_broker_position_id_survives_the_round_trip(signal_id: str) -> None:
 
 def test_an_absent_position_id_is_stored_as_null_not_zero(signal_id: str) -> None:
     """`None` and `0` must not be conflated: `0` is the protobuf default."""
-    assert database.save_live_execution(
+    assert save_live_execution(
         _fill(signal_id, position_id=None, dedupe_key="ctrader:x:1")
     )
     assert _rows()[-1][1] is None, _rows()

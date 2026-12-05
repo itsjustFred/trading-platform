@@ -7,8 +7,8 @@ from typing import Any
 
 # Module-level name binding on purpose: tests monkeypatch
 # ``live_stats.load_live_account_stats_inputs``; inlining the call through
-# ``shared.database`` would silently detach the seam.
-from shared.database import load_live_account_stats_inputs
+# the ledger store would silently detach the seam.
+from live_runner.ledger.store import load_live_account_stats_inputs
 from shared.models import execution_price_is_usable
 from viewer.utils import safe_float, serialize_live_timestamp
 
