@@ -5935,6 +5935,42 @@ def test_reprotect_waits_for_bracket_legs_to_read_terminal(
     )
 
 
+def test_reprotect_flat_only_leg_reads_place_no_oco(monkeypatch, caplog) -> None:
+    """#562 pin: when the settled parent's nested re-reads come back FLAT -
+    no legs at all, e.g. a client or broker that cannot serve the nested
+    shape - the leg check cannot prove the bracket legs are dead, so it
+    fails closed exactly like legs that never read terminal: CRITICAL and
+    NO OCO is placed on top of protection that may still be live."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+
+    class _FlatOnlyLegsClient(_FakeTradingClient):
+        """``get_order_by_id`` never nests: every re-read is leg-less."""
+
+        def get_order_by_id(self, order_id: str, request: object = None):
+            return _legless(super().get_order_by_id(order_id, request))
+
+    client = _FlatOnlyLegsClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+
+    with caplog.at_level("CRITICAL"):
+        outcome = asyncio.run(
+            _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+        )
+
+    assert outcome.completed == 1
+    assert client.submitted == []
+    assert any(
+        record.levelname == "CRITICAL"
+        and "never read terminal" in record.getMessage()
+        for record in caplog.records
+    )
+
+
 def test_reprotect_oco_rejected_on_submit_is_critical(caplog) -> None:
     """``submit_order`` answering a terminal ``rejected`` is a failed
     placement, not protection: the filled shares are UNPROTECTED and the
