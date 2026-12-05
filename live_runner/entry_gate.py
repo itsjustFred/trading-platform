@@ -657,6 +657,10 @@ class EntryGate:
         spec = daemon.pending_entry_spec(self._metadata)
         if spec is None:
             return
+        # The level and the resolved entry are the SAME price on two sides of
+        # the gate, so the comparison is absolute: a price's scale spans
+        # 1e-5 (FX) to 1e5 (index) and a relative tolerance would either miss
+        # a real edit on the small side or excuse one on the large.
         if not math.isclose(
             spec.level, float(self._entry_price), rel_tol=0.0, abs_tol=1e-9
         ):
@@ -685,6 +689,17 @@ class EntryGate:
             action=self.signal.action,
             level=spec.level,
         )
+        # #562 code-review: a non-finite rounded trigger slips past a ``<= 0``
+        # comparison (``nan <= 0`` is False), so finiteness is checked on its
+        # own — an order that can never fire honestly is refused before it
+        # persists.
+        if not math.isfinite(rounded_level):
+            raise ValueError(
+                f"Refusing to rest {spec.order_type} pending at non-finite "
+                f"rounded level {rounded_level} "
+                f"(deployment_id={self.deployment.id}, "
+                f"symbol={self.signal.symbol}); the trigger must be finite."
+            )
         if rounded_level <= 0:
             # #562 review: a resting trigger at or below zero can never
             # fire (and brokers reject it) — refuse before it persists.

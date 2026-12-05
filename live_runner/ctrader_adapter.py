@@ -4926,6 +4926,12 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             # ``bar_open + (expiry_bars + 1)`` bars, so it rides the broker's
             # own GOOD_TILL_DATE too. Only a pending with NO expiry bound at
             # all stays a GTC order retired by the runner's sweeps.
+            # The instant is the RUNNER's clock and the broker honours ITS
+            # own: the two are assumed NTP-synced (the same assumption the
+            # quote-freshness rule makes, ``LIVE_QUOTE_FUTURE_SKEW_SECONDS``),
+            # and a skew can only make the broker retire the order earlier or
+            # later than this clock would - the runner's own wall-clock sweep
+            # is the primary enforcement either way.
             now = datetime.now(timezone.utc)
             if pending.expiry_time <= now:
                 # The order already died on the runner's clock before the

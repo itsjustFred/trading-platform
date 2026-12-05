@@ -1283,6 +1283,29 @@ def test_gate_rounds_pending_level_onto_adapter_tick(account) -> None:
     assert prepared.metadata["entry_price"] == pytest.approx(105.4)
 
 
+@pytest.mark.parametrize("rounded", [float("nan"), float("inf"), float("-inf")])
+def test_gate_rejects_pending_level_rounding_to_non_finite(
+    account, rounded: float
+) -> None:
+    """#562 code-review: a non-finite rounded trigger slips past a ``<= 0``
+    comparison (``nan <= 0`` is False and ``inf`` compares greater than
+    everything), so the guard has to name finiteness explicitly. A NaN or
+    infinite resting level would be persisted and submitted - an order that
+    can never fire honestly. The strategy level stays finite, so only the
+    rounding hook can produce it."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    adapter.round_pending_entry_level = lambda **kwargs: rounded  # type: ignore[method-assign]
+    signal = _pending_entry_signal(deployment)
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Reject)
+    assert decision.reason == "pending_entry"
+    assert isinstance(decision.exc, ValueError)
+
+
 @pytest.mark.parametrize("rounded", [0.0, -1.0])
 def test_gate_rejects_pending_level_rounding_to_nonpositive(
     account, rounded: float
