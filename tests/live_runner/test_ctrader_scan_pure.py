@@ -406,9 +406,10 @@ def test_resolve_order_cumulative_volume() -> None:
 
 
 def test_adapter_entry_points_resolve_identically_to_the_module_functions() -> None:
-    """The adapter's ``_resolve_*`` staticmethods delegate here; pin that the
-    stream path (``self._resolve_*``) and the scan path (module functions)
-    can never drift into two rules for the same payload."""
+    """The adapter's ``_resolve_*`` staticmethods delegate here and BOTH the
+    stream path and the scan dispatch through them (``self._resolve_*``), so
+    pin that the public entry point and the module function can never drift
+    into two rules for the same payload."""
     from live_runner.ctrader_adapter import CTraderLiveAdapter
 
     payloads: list[tuple[Any | None, Any | None]] = [

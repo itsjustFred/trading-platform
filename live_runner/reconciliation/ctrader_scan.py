@@ -27,11 +27,11 @@ module and ``ctrader_adapter`` - ``get_live_signal_account_id``,
 Each module binds its own reference, so ``monkeypatch.setattr`` on
 ``live_runner.ctrader_adapter.<name>`` does NOT reach the scan code; patch
 ``live_runner.reconciliation.ctrader_scan.<name>`` (or the
-``shared.database`` attribute) instead. The same split applies to the
-payload readers (#539): the scan calls this module's ``resolve_*`` /
-``execution_price_presence`` functions directly, so patching
-``CTraderLiveAdapter._resolve_*`` reaches only the adapter's own paths -
-patch ``live_runner.reconciliation.ctrader_scan.<name>`` to steer the scan.
+``shared.database`` attribute) instead. The payload readers (#539) keep a
+single dispatch point: the scan calls ``self._resolve_*`` like it always
+did, ``CTraderLiveAdapter``'s staticmethods delegate to the module functions
+below, and patching ``CTraderLiveAdapter._resolve_*`` steers BOTH the
+adapter's own paths and the scan.
 """
 
 from __future__ import annotations
@@ -166,8 +166,9 @@ _TERMINAL_ORDER_STATUS_NAMES = frozenset(
 # The pieces of the scan with no adapter state, broker client or database
 # access live here as module-level functions taking explicit inputs, so they
 # can be tested directly. ``CTraderLiveAdapter``'s ``_resolve_*`` staticmethods
-# delegate to the payload readers below, so ``self._resolve_*`` call sites on
-# the adapter's own paths and test patches keep working unchanged.
+# delegate to the payload readers below; the scan keeps calling
+# ``self._resolve_*`` so the adapter member stays the single dispatch point
+# for both the stream and reconcile paths (#539 pre-mortem).
 
 
 def resolve_execution_price(*, order: Any | None, deal: Any | None) -> float:
@@ -534,6 +535,26 @@ class CTraderBrokerCloseScan:
 
     @staticmethod
     def _positive_int(value: Any) -> int | None:
+        raise NotImplementedError
+
+    @staticmethod
+    def _resolve_execution_price(*, order: Any | None, deal: Any | None) -> float:
+        raise NotImplementedError
+
+    @staticmethod
+    def _execution_price_presence(*, order: Any | None, deal: Any | None) -> str:
+        raise NotImplementedError
+
+    @staticmethod
+    def _resolve_filled_volume(*, order: Any | None, deal: Any | None) -> float:
+        raise NotImplementedError
+
+    @staticmethod
+    def _resolve_execution_timestamp_ms(*, order: Any | None, deal: Any | None) -> int:
+        raise NotImplementedError
+
+    @staticmethod
+    def _resolve_order_cumulative_volume(order: Any | None) -> float:
         raise NotImplementedError
 
     # ─── broker-side position closes (#144) ────────────────────────────────────────────────
@@ -921,7 +942,7 @@ class CTraderBrokerCloseScan:
         exactly like the Alpaca leg path; the deal's own ``filledVolume`` is the
         slice this fill contributes.
         """
-        filled_volume = resolve_filled_volume(order=order, deal=deal)
+        filled_volume = self._resolve_filled_volume(order=order, deal=deal)
         if filled_volume <= 0:
             return 0.0, LedgerReconciliationCause.UNUSABLE_VOLUME
         symbol = self._fill_symbol_name(order_id=order_id, order=order, deal=deal)
@@ -929,12 +950,12 @@ class CTraderBrokerCloseScan:
             return 0.0, LedgerReconciliationCause.UNUSABLE_SYMBOL
         scale = self._scale_for(symbol)
         filled_qty = _ctrader_adapter._broker_volume_to_qty(filled_volume, scale.volume_per_qty)
-        timestamp_ms = resolve_execution_timestamp_ms(order=order, deal=deal)
+        timestamp_ms = self._resolve_execution_timestamp_ms(order=order, deal=deal)
         if timestamp_ms <= 0:
             # The ledger is ordered by fill time; an invented epoch stamp could
             # not be corrected later, so the fill is refused and flagged.
             return 0.0, LedgerReconciliationCause.UNUSABLE_TIMESTAMP
-        cumulative_volume = resolve_order_cumulative_volume(order)
+        cumulative_volume = self._resolve_order_cumulative_volume(order)
         cumulative_qty = (
             _ctrader_adapter._broker_volume_to_qty(cumulative_volume, scale.volume_per_qty)
             if cumulative_volume > 0
@@ -945,8 +966,8 @@ class CTraderBrokerCloseScan:
             parent_signal_id=parent_signal_id,
             close_reason=BROKER_CLOSE_REASON_CTRADER_POSITION_CLOSE,
             filled_qty=filled_qty,
-            actual_price=resolve_execution_price(order=order, deal=deal),
-            actual_price_observed=execution_price_presence(order=order, deal=deal),
+            actual_price=self._resolve_execution_price(order=order, deal=deal),
+            actual_price_observed=self._execution_price_presence(order=order, deal=deal),
             commission=_ctrader_adapter._deal_commission(deal),
             timestamp=_ctrader_adapter._to_datetime_from_ms(timestamp_ms),
             broker_order_id=str(order_id or ""),
@@ -1097,7 +1118,7 @@ class CTraderBrokerCloseScan:
             "order_id": str(order_id or ""),
             "deal_id": _ctrader_adapter._deal_id_or_none(deal),
             "execution_type": execution_type,
-            "deal_timestamp_ms": resolve_execution_timestamp_ms(
+            "deal_timestamp_ms": self._resolve_execution_timestamp_ms(
                 order=order, deal=deal
             ),
         }
@@ -1289,7 +1310,7 @@ class CTraderBrokerCloseScan:
         position_id = self._position_id_from_payload(None, deal)
         if position_id is None:
             return 0
-        if resolve_filled_volume(order=None, deal=deal) <= 0:
+        if self._resolve_filled_volume(order=None, deal=deal) <= 0:
             return 0
         deal_id = _ctrader_adapter._deal_id_or_none(deal)
         if deal_id is None:
@@ -1344,7 +1365,7 @@ class CTraderBrokerCloseScan:
                                 "order_id": str(order_id),
                                 "owner_signal_ids": owner_ids,
                                 "deal_timestamp_ms": (
-                                    resolve_execution_timestamp_ms(
+                                    self._resolve_execution_timestamp_ms(
                                         order=None, deal=deal
                                     )
                                 ),
@@ -1383,7 +1404,7 @@ class CTraderBrokerCloseScan:
                     "position_id": position_id,
                     "deal_id": deal_id,
                     "order_id": str(order_id or ""),
-                    "deal_timestamp_ms": resolve_execution_timestamp_ms(
+                    "deal_timestamp_ms": self._resolve_execution_timestamp_ms(
                         order=None, deal=deal
                     ),
                     "source": "reconcile",
@@ -1418,7 +1439,7 @@ class CTraderBrokerCloseScan:
                     "position_id": position_id,
                     "deal_id": deal_id,
                     "order_id": str(order_id or ""),
-                    "deal_timestamp_ms": resolve_execution_timestamp_ms(
+                    "deal_timestamp_ms": self._resolve_execution_timestamp_ms(
                         order=None, deal=deal
                     ),
                     "parent_signal_id": parent_signal_id,
@@ -1964,7 +1985,7 @@ class CTraderBrokerCloseScan:
         # Process chronologically even though the scan covered windows
         # newest-first: booking order stays deterministic for partial closes.
         deals.sort(
-            key=lambda deal: resolve_execution_timestamp_ms(
+            key=lambda deal: self._resolve_execution_timestamp_ms(
                 order=None, deal=deal
             )
         )
