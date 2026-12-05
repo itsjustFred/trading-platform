@@ -66,6 +66,7 @@ from runner.engines._shared import frame_has_ask_side
 from runner.engines.base import (
     VALID_RESOLUTIONS,
     BacktestConfig,
+    ProgressCallback,
     resolve_strategy_parameters,
 )
 from runner.engines.rules import BacktestRuleSet
@@ -628,6 +629,38 @@ def _engine_parameters(job: JobSpec, strategy_path: Path) -> dict[str, Any]:
     return {**parameters, **cost_params}
 
 
+def _engine_run_request(
+    job: JobSpec,
+    strategy_path: Path,
+    data_root: Path,
+    parameters: dict[str, Any],
+) -> EngineRunRequest:
+    """The ``EngineRunRequest`` one expanded job resolves to.
+
+    Extracted so parity checks (and the viewer dispatch tests, #556) can
+    build the spec side's request without running the engine.
+    """
+    return EngineRunRequest(
+        engine_name=_ENGINE_REGISTRY_NAMES[job.engine],
+        strategy_name=job.strategy,
+        symbols=(job.symbols[0],),
+        timeframe=job.timeframes[0],
+        start_date=job.range.start.isoformat(),
+        end_date=job.range.end.isoformat(),
+        warmup_start=job.warmup_start,
+        initial_capital=job.initial_capital,
+        risk_per_trade_pct=job.risk_per_trade_pct,
+        max_position_exposure_pct=job.max_position_exposure_pct,
+        max_leverage=job.max_leverage,
+        modeling_resolution=job.modeling_resolution,
+        signal_exit_fill=job.signal_exit_fill,
+        data_dir=str(data_root),
+        data_source=job.data.source,
+        parameters=parameters,
+        rules=job.rules,
+    )
+
+
 def _require_single_job(spec: JobSpec) -> JobSpec:
     jobs = expand_jobs(spec)
     if len(jobs) != 1:
@@ -829,6 +862,7 @@ def run_job(
     *,
     data_dir: str | Path = "",
     strategies_dir: str | Path = DEFAULT_STRATEGIES_DIR,
+    progress_callback: ProgressCallback | None = None,
 ) -> JobResult:
     """Run ONE expanded job spec and write ``trades.parquet`` + ``stats.json``.
 
@@ -908,32 +942,16 @@ def run_job(
 
     parameters = _engine_parameters(job, strategy_path)
     engine, config = build_engine_run(
-        EngineRunRequest(
-            engine_name=_ENGINE_REGISTRY_NAMES[job.engine],
-            strategy_name=job.strategy,
-            symbols=(symbol,),
-            timeframe=timeframe,
-            start_date=job.range.start.isoformat(),
-            end_date=job.range.end.isoformat(),
-            warmup_start=job.warmup_start,
-            initial_capital=job.initial_capital,
-            risk_per_trade_pct=job.risk_per_trade_pct,
-            max_position_exposure_pct=job.max_position_exposure_pct,
-            max_leverage=job.max_leverage,
-            modeling_resolution=job.modeling_resolution,
-            signal_exit_fill=job.signal_exit_fill,
-            data_dir=str(data_root),
-            data_source=job.data.source,
-            parameters=parameters,
-            rules=job.rules,
-        )
+        _engine_run_request(job, strategy_path, data_root, parameters)
     )
     assert_slippage_supported(engine.name, parameters)
     errors = engine.validate_config(config)
     if errors:
         raise JobSpecError("; ".join(errors))
 
-    result = engine.run(config, str(strategy_path))
+    result = engine.run(
+        config, str(strategy_path), progress_callback=progress_callback
+    )
     _annotate_result(
         result, job, config, data_root, engine.name, strategy_path,
         Path(strategies_dir),

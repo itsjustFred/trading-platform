@@ -10312,9 +10312,76 @@ async def run_backtest(payload: BacktestRunRequest) -> dict[str, Any]:
         _update_task_fields(task_id, command=list(cmd))
         return cmd
 
+    def _job_spec_command() -> list[str] | None:
+        """``runner.job_viewer`` command for spec-expressible requests (#556).
+
+        Returns ``None`` — keeping the ``runner.cli run`` fallback — for
+        anything ``viewer_job_spec`` cannot express without changing the
+        run's semantics (see ``runner/job_viewer.py``). The gate runs AFTER
+        data preparation so the manifest pin covers freshly downloaded
+        data, and any gate failure falls back rather than breaking
+        dispatch.
+        """
+        try:
+            from runner.job_viewer import viewer_job_spec
+
+            spec = viewer_job_spec(
+                strategy_path=strategy_path,
+                engine=engine,
+                symbols=symbols,
+                timeframe=timeframe,
+                start=start,
+                end=end,
+                capital=capital,
+                risk_per_trade_pct=risk_pct,
+                max_position_pct=max_position_pct,
+                max_leverage=max_leverage,
+                modeling_resolution=modeling_resolution,
+                parameters=params,
+                data_dir=str(DATA_DIR),
+                strategies_dir=STRATEGIES_DIR,
+                data_source=data_source,
+            )
+        except Exception:  # except-kind: fallback - a gate error keeps legacy dispatch
+            logger.exception("job-spec dispatch gate failed; using runner.cli run")
+            return None
+        if spec is None:
+            return None
+        spec_file = tempfile.NamedTemporaryFile(
+            "w",
+            suffix=".job.json",
+            prefix="viewer-job-",
+            delete=False,
+            encoding="utf-8",
+        )
+        with spec_file:
+            spec_file.write(spec.model_dump_json(by_alias=True))
+        cmd = [
+            sys.executable,
+            "-u",
+            "-m",
+            "runner.job_viewer",
+            "run",
+            "--spec",
+            spec_file.name,
+            "--name",
+            strategy_path.stem,
+            "--data-dir",
+            str(DATA_DIR),
+            "--backtests-dir",
+            str(BACKTESTS_DIR),
+            "--strategies-dir",
+            str(STRATEGIES_DIR),
+            "--progress-stdout",
+        ]
+        _update_task_fields(task_id, command=list(cmd))
+        return cmd
+
+    def _dispatch_command(env: dict[str, str]) -> list[str]:
+        return _job_spec_command() or _build_command(env)
+
     def _run() -> None:
         env = build_backtest_child_env()
-        cmd = _build_command(env)
 
         latest_message = ""
         output_path = ""
@@ -10368,6 +10435,12 @@ async def run_backtest(payload: BacktestRunRequest) -> dict[str, Any]:
                     report_stage=report_stage,
                     report_download_phase=report_download_phase,
                 )
+
+                # Dispatch is decided here, after data preparation: the
+                # job-spec gate pins the manifest of the store as it now
+                # stands (post-download), and inexpressible requests keep
+                # the legacy runner.cli run command (#556).
+                cmd = _dispatch_command(env)
 
                 proc, latest_message, output_path, backtest_id = _run_backtest_process(
                     task_id=task_id,
