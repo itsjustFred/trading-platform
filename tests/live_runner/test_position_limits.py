@@ -651,6 +651,50 @@ def test_deployment_cap_above_the_account_cap_is_named_at_write_time(
     assert "max_deployment_positions=10" in warnings[0].getMessage()
 
 
+def test_clamped_cap_warning_survives_a_string_valued_setting(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The write-time warning compares the COERCED cap.
+
+    ``coerce_setting_int`` accepts ``"10"``, so a raw ``str`` reaches this
+    comparison; ``str >= int`` is a TypeError, which the daemon load path
+    reports as an internal validation error and quarantines over - pointing an
+    operator at a code bug instead of the setting they wrote."""
+    from risk.live import warn_when_deployment_cap_resolves_to_the_account_cap
+
+    with caplog.at_level(logging.WARNING):
+        warn_when_deployment_cap_resolves_to_the_account_cap(
+            {"max_positions": 5, "max_deployment_positions": "10"}
+        )
+
+    assert any(
+        "resolves to the account cap" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_unmeasurable_account_count_is_named_when_a_cap_is_configured(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unknown account count skips both caps; a configured deployment cap
+    that cannot be measured is named rather than skipped in silence."""
+    deployment = _deployment(max_positions=5, max_deployment_positions=2)
+    adapter = _Adapter(positions=[])
+
+    with caplog.at_level(logging.WARNING):
+        count, basis = asyncio.run(
+            daemon._deployment_open_positions_count(
+                adapter, deployment, account_positions_count=None
+            )
+        )
+
+    assert (count, basis) == (None, daemon.UNKNOWN_BASIS)
+    assert any(
+        "neither position cap can be measured" in record.getMessage()
+        for record in caplog.records
+    )
+
+
 def test_deployment_scope_refusal_needs_the_basis_that_measured_it() -> None:
     """The narrowing: a count without its measuring rule cannot be worded.
 

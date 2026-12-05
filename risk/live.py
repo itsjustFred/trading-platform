@@ -250,11 +250,14 @@ def warn_when_deployment_cap_resolves_to_the_account_cap(
     configuration time that they have one cap, not two.
     """
     limits = deployment_position_limits(settings)
+    # The COERCED value, not the raw setting: ``coerce_setting_int`` accepts the
+    # string "3", and comparing a str against the account cap here would raise a
+    # TypeError that the daemon load path reports as an internal validation
+    # error - pointing an operator at a code bug instead of their own setting.
+    # A malformed value never reaches this comparison; the resolver's ValueError
+    # naming the key fires first.
     configured = (settings or {}).get("max_deployment_positions")
-    # ``limits.deployment`` is already clamped, so the comparison reads the
-    # CONFIGURED value against the account cap: that is the number the operator
-    # wrote and the only one that can exceed the cap.
-    if configured is not None and configured >= limits.account:
+    if configured is not None and limits.deployment >= limits.account:
         logger.warning(
             "max_deployment_positions=%s is at or above max_positions=%d, so "
             "the per-deployment position cap resolves to the account cap %d "

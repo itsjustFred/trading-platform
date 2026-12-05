@@ -671,10 +671,11 @@ def _validate_signal_age_before_wait(
 
 
 #: Bound on one attribution read, which costs a broker round-trip per open
-#: position. Named for what it bounds rather than borrowing the pre-submit caps'
-#: constant: changing the pre-submit read budget must not silently change how
-#: long attribution may hold the account's order-placement section, and vice
-#: versa. The value stays the shared one so there is one number to tune.
+#: position. Its own name, not the pre-submit caps' constant, so that a future
+#: divergence between the two budgets is a one-line change at a named site
+#: instead of an edit to a shared constant that silently re-tunes both. The
+#: value is derived from the pre-submit caps' budget today, so there is one
+#: number to tune while they agree.
 ATTRIBUTION_FETCH_TIMEOUT_SECONDS = PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS
 
 #: The per-deployment count was measured by attribution on a shared hedged
@@ -2403,9 +2404,31 @@ async def _deployment_open_positions_count(
     residual race is the same one the account cap has always carried, and
     reconciliation is its backstop.
     """
-    if account_positions_count is None:
-        return None, UNKNOWN_BASIS
     limits = deployment_position_limits(deployment.settings)
+    if account_positions_count is None:
+        if limits.deployment < limits.account:
+            # The account count is unknown and the deployment cap is configured
+            # to bind, so the cap that matters most here is the one that cannot
+            # be measured. Name it: a configured risk limit that silently has
+            # nothing to check is exactly the shape every other unreadable
+            # broker state on this path refuses for.
+            logger.warning(
+                "The account's open-position count is unreadable, so neither "
+                "position cap can be measured and both are skipped for this "
+                "entry (deployment %s, account %s); a deployment whose adapter "
+                "cannot report positions has no position caps at all",
+                str(deployment.id),
+                deployment.account_id,
+                extra={
+                    "data": {
+                        "deployment_id": str(deployment.id),
+                        "account_id": deployment.account_id,
+                        "account_cap": limits.account,
+                        "deployment_cap": limits.deployment,
+                    }
+                },
+            )
+        return None, UNKNOWN_BASIS
     if limits.deployment >= limits.account:
         return account_positions_count, ACCOUNT_COUNT_BASIS
     if not await _adapter_proven_hedged(adapter):
