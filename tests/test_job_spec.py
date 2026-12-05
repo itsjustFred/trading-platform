@@ -900,7 +900,9 @@ def test_run_job_refuses_single_price_frame(single_price_store, tmp_path, monkey
 
     monkeypatch.setattr(NativeAdapter, "run", _engine_must_not_run)
     spec = _spec(sha)
-    with pytest.raises(JobSpecError, match="two-sided"):
+    # ``ManifestMismatchError`` so grid cells degrade to the legacy path
+    # on this data-shape failure (it is still a ``JobSpecError``).
+    with pytest.raises(ManifestMismatchError, match="two-sided"):
         run_job(spec, tmp_path / "out", data_dir=data_root)
     assert not (tmp_path / "out").exists()
 
@@ -916,7 +918,7 @@ def test_run_job_refuses_all_nan_ask_columns(tmp_path):
     )
     sha = manifest_sha256(tmp_path, "testsrc")
     spec = _spec(sha)
-    with pytest.raises(JobSpecError, match="two-sided"):
+    with pytest.raises(ManifestMismatchError, match="two-sided"):
         run_job(spec, tmp_path / "out", data_dir=tmp_path)
     assert not (tmp_path / "out").exists()
 

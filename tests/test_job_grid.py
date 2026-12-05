@@ -577,6 +577,98 @@ def test_grid_cell_payload_matches_legacy(monkeypatch):
     assert routed == legacy
 
 
+def _assert_engine_run_requests_match(
+    legacy_request: EngineRunRequest, routed_request: EngineRunRequest
+) -> None:
+    """Field-for-field ``EngineRunRequest`` parity between a legacy cell
+    and its routed twin. ``data_source`` is excluded (pin provenance the
+    cell strips before stats, not an engine knob); ``data_dir`` compares
+    effective values — the legacy runners spell the default ``""`` where
+    ``run_job`` records the resolved root, and every engine treats
+    ``""`` as ``DATA_DIR``."""
+    import dataclasses
+
+    from shared.constants import DATA_DIR
+
+    for field in dataclasses.fields(EngineRunRequest):
+        if field.name == "data_source":
+            continue
+        legacy_value = getattr(legacy_request, field.name)
+        routed_value = getattr(routed_request, field.name)
+        if field.name == "data_dir":
+            legacy_value = legacy_value or str(DATA_DIR)
+            routed_value = routed_value or str(DATA_DIR)
+        assert legacy_value == routed_value, (
+            f"EngineRunRequest.{field.name} diverges: "
+            f"{legacy_value!r} != {routed_value!r}"
+        )
+
+
+def _capture_engine_run_requests(monkeypatch, cell_module):
+    """Spy on both config-building entry points: the module's own
+    ``build_backtest_config`` (legacy path) and ``runner.job.
+    build_engine_run`` — the name ``run_job`` resolves for every routed
+    cell."""
+    legacy_requests: list[EngineRunRequest] = []
+    routed_requests: list[EngineRunRequest] = []
+    real_bcc = cell_module.build_backtest_config
+    real_ber = rjob.build_engine_run
+
+    def capture_legacy(request, **kwargs):
+        legacy_requests.append(request)
+        return real_bcc(request, **kwargs)
+
+    def capture_routed(request):
+        routed_requests.append(request)
+        return real_ber(request)
+
+    monkeypatch.setattr(cell_module, "build_backtest_config", capture_legacy)
+    monkeypatch.setattr(rjob, "build_engine_run", capture_routed)
+    return legacy_requests, routed_requests
+
+
+def test_grid_cell_engine_run_request_matches_between_paths(monkeypatch):
+    """``grid_tester._run_grid_cell`` knob parity: the ``EngineRunRequest``
+    ``run_job`` builds for a routed cell must equal the legacy request
+    field-for-field, so a knob added to one side without the other fails
+    loudly instead of silently diverging routed and legacy cells."""
+    import runner.grid_tester as grid_tester_module
+    from runner.engine_pkg import trading_engine
+    from runner.fees import ZeroFeeModel
+
+    _write_data_dir_store("JGRIDREQPARITY")
+    monkeypatch.setattr(
+        trading_engine, "resolve_fee_model", lambda params: ZeroFeeModel()
+    )
+    engine = get_engine("native")
+    strategy_path = str(rjob.resolve_strategy_path("example_sma"))
+    kwargs = {
+        "strategy_slug": "example_sma",
+        "symbol": "JGRIDREQPARITY",
+        "timeframe": "1h",
+        "start": "2024-01-01",
+        "end": "2024-03-31",
+        "capital": 100_000.0,
+        "risk_per_trade_pct": 0.01,
+    }
+
+    legacy_requests, routed_requests = _capture_engine_run_requests(
+        monkeypatch, grid_tester_module
+    )
+    real_cell_job_spec = grid_tester_module.cell_job_spec
+
+    routed = grid_tester_module._run_grid_cell(engine, strategy_path, **kwargs)
+    assert routed["status"] == "success", routed
+
+    monkeypatch.setattr(grid_tester_module, "cell_job_spec", lambda **kw: None)
+    legacy = grid_tester_module._run_grid_cell(engine, strategy_path, **kwargs)
+    assert legacy["status"] == "success", legacy
+    monkeypatch.setattr(grid_tester_module, "cell_job_spec", real_cell_job_spec)
+
+    assert len(legacy_requests) == len(routed_requests) == 1
+    _assert_engine_run_requests_match(legacy_requests[0], routed_requests[0])
+
+
 def test_matrix_cell_payloads_match_legacy(monkeypatch, tmp_path):
     """``backtest_matrix.run_strategy_grid`` routed cells must persist the
     SAME per-cell payload the legacy path produces — stats convention is
@@ -628,6 +720,54 @@ def test_matrix_cell_payloads_match_legacy(monkeypatch, tmp_path):
     assert legacy["spec_inexpressible_cells"] == 1
     assert legacy_cell.pop("spec_inexpressible") is True
     assert routed_cell == legacy_cell
+
+
+def test_matrix_cell_engine_run_request_matches_between_paths(
+    monkeypatch, tmp_path
+):
+    """``backtest_matrix.run_strategy_grid`` knob parity: same contract as
+    the ``grid_tester``/``backtest_grid`` differentials — the routed
+    ``EngineRunRequest`` must equal the legacy one field-for-field."""
+    import runner.backtest_matrix as matrix_module
+    from runner.engine_pkg import trading_engine
+    from runner.fees import ZeroFeeModel
+
+    _write_data_dir_store("JGRIDMXREQ")
+    monkeypatch.setattr(
+        trading_engine, "resolve_fee_model", lambda params: ZeroFeeModel()
+    )
+    monkeypatch.setattr(
+        matrix_module, "GRID_RESULTS_DIR", tmp_path / "grid_results"
+    )
+    monkeypatch.setattr(matrix_module, "save_grid_result", lambda **kw: None)
+
+    legacy_requests, routed_requests = _capture_engine_run_requests(
+        monkeypatch, matrix_module
+    )
+    real_cell_job_spec = matrix_module.cell_job_spec
+
+    def _run_grid():
+        return matrix_module.run_strategy_grid(
+            strategy_slug="example_sma",
+            symbols=["JGRIDMXREQ"],
+            timeframes=["1h"],
+            start="2024-01-01",
+            end="2024-03-31",
+            engine_name="native",
+        )
+
+    routed = _run_grid()
+    routed_cell = routed["results"]["JGRIDMXREQ"]["1h"]
+    assert routed_cell["status"] == "success", routed_cell
+
+    monkeypatch.setattr(matrix_module, "cell_job_spec", lambda **kw: None)
+    legacy = _run_grid()
+    legacy_cell = legacy["results"]["JGRIDMXREQ"]["1h"]
+    assert legacy_cell["status"] == "success", legacy_cell
+    monkeypatch.setattr(matrix_module, "cell_job_spec", real_cell_job_spec)
+
+    assert len(legacy_requests) == len(routed_requests) == 1
+    _assert_engine_run_requests_match(legacy_requests[0], routed_requests[0])
 
 
 # ─── run_strategy_grid routing ────────────────────────────────────────────────
@@ -1514,29 +1654,15 @@ def test_routed_and_legacy_cells_build_identical_engine_run_requests(
     legacy one and this test fails — the spec cannot silently ignore a
     sizing/fill knob. ``data_source`` is excluded: it is pin provenance
     the cell strips before stats, not an engine knob."""
-    import dataclasses
-
     import runner.backtest_grid as bg
 
     data_root, _sha = store
     monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: {})
 
-    legacy_requests: list[EngineRunRequest] = []
-    routed_requests: list[EngineRunRequest] = []
-    real_build_backtest_config = bg.build_backtest_config
-    real_build_engine_run = rjob.build_engine_run
+    legacy_requests, routed_requests = _capture_engine_run_requests(
+        monkeypatch, bg
+    )
     real_cell_job_spec = bg.cell_job_spec
-
-    def capture_legacy(request, **kwargs):
-        legacy_requests.append(request)
-        return real_build_backtest_config(request, **kwargs)
-
-    def capture_routed(request):
-        routed_requests.append(request)
-        return real_build_engine_run(request)
-
-    monkeypatch.setattr(bg, "build_backtest_config", capture_legacy)
-    monkeypatch.setattr(rjob, "build_engine_run", capture_routed)
 
     strategy_path = str(rjob.resolve_strategy_path("example_sma"))
 
@@ -1567,17 +1693,7 @@ def test_routed_and_legacy_cells_build_identical_engine_run_requests(
     assert routed_record["status"] == "ok", routed_record.get("error")
 
     assert len(legacy_requests) == len(routed_requests) == 1
-    legacy_request = legacy_requests[0]
-    routed_request = routed_requests[0]
-    for field in dataclasses.fields(EngineRunRequest):
-        if field.name == "data_source":
-            continue
-        legacy_value = getattr(legacy_request, field.name)
-        routed_value = getattr(routed_request, field.name)
-        assert legacy_value == routed_value, (
-            f"EngineRunRequest.{field.name} diverges: "
-            f"{legacy_value!r} != {routed_value!r}"
-        )
+    _assert_engine_run_requests_match(legacy_requests[0], routed_requests[0])
 
     # The routed artifact's ``execution_context`` survives only as the
     # allowlisted non-venue subset — a future venue input is dropped by

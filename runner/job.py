@@ -1044,7 +1044,10 @@ def run_job(
             end=job.range.end.isoformat(),
         )
         if not probe.empty and not frame_has_ask_side(probe):
-            raise JobSpecError(
+            # ``ManifestMismatchError`` (a ``JobSpecError``) so grid cells
+            # fall back to the legacy path on this data-shape race too —
+            # the spec contract is unhonourable for THIS data, not wrong.
+            raise ManifestMismatchError(
                 f"fills: bid_ask requires a two-sided frame for "
                 f"{symbol}/{timeframe} under source {job.data.source!r}, but "
                 "the loaded data carries no usable ask_* quote columns "

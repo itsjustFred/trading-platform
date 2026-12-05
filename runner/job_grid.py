@@ -269,6 +269,8 @@ def cell_job_spec(
     resolved_entry = find_strategy_entry(entry.slug, DEFAULT_STRATEGIES_DIR)
     if (
         resolved_entry is None
+        # ``.resolve()`` canonicalises both sides so a symlinked strategies
+        # dir cannot fake a slug collision (or hide a real one).
         or resolved_entry.file_path.resolve() != entry.file_path.resolve()
     ):
         return None

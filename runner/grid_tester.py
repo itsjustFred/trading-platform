@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from runner.approval_gate import require_generated_strategy_approval
 from runner.cli import get_engine
+from runner.engines.base import resolve_strategy_parameters
 from runner.job import ManifestMismatchError
 from runner.job_grid import cell_job_spec, cell_stats, run_cell_job
 from runner.run_request import EngineRunRequest, build_backtest_config
@@ -116,6 +117,11 @@ def _run_grid_cell(
                 end_date=end,
                 initial_capital=capital,
                 risk_per_trade_pct=risk_per_trade_pct,
+                # Same resolution ``run_job`` applies for a routed cell —
+                # STRATEGY_META.parameters defaults merged under the (empty)
+                # cell params — so routed and legacy cells hand the engine
+                # identical parameters.
+                parameters=resolve_strategy_parameters(strategy_path, {}),
             ),
             engine=engine,
         )
