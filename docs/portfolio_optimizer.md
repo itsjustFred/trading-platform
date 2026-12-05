@@ -18,6 +18,27 @@ python -m runner.portfolio_optimizer --backtest-ids bt_001 bt_002 --train-months
 
 Hinweis: `--backtest-ids` nimmt eine oder mehrere IDs als getrennte Argumente entgegen.
 
+## Job-Spec-Portfolio (#556)
+
+Statt gespeicherter Backtest-IDs kann ein Portfolio auch als Job-Spec-Set
+laufen — jeder Spec wird über `runner.job::run_jobs` ausgeführt und die
+equity-Kurve aus dem persistierten `result.json` gelesen
+(`runner/portfolio_optimizer.py::optimize_portfolio_job_specs`):
+
+```bash
+python -m runner.portfolio_optimizer \
+  --spec portfolio_a.yaml --spec portfolio_b.yaml \
+  --job-out data/job_runs/portfolio --data-dir data
+```
+
+`--spec` ist wiederholbar und mit `--backtest-ids` inkompatibel;
+`--job-out` ist Pflicht. Für Strategien, die einen Basket in EINEM
+Engine-Lauf handeln (z. B. Risk-Parity), setzt der Spec
+`symbols_mode: together` — siehe `docs/backtest_job_spec.md`. Die
+Gewichtung wird nach dem Job-Verzeichnisnamen
+(`<strategy>__<SYMBOLS>__<TF>__<digest>`) gekennzeichnet; `job_out_dir`
+und `job_directories` landen im Result-JSON.
+
 ## Datenquellen
 
 - Der Optimizer liest Equity-Curves zuerst aus SQLite (`BacktestRecord.equity_curve`).

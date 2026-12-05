@@ -699,6 +699,110 @@ def test_load_strategy_equity_reads_sqlite_first(isolated_db_sandbox) -> None:
     assert points[0].time == 1704067200
 
 
+def _job_spec(index: int):
+    from runner.job import JobSpec
+
+    return JobSpec.model_validate(
+        {
+            "version": 1,
+            "strategy": f"strategy_{index}",
+            "symbols": [f"SYM{index}"],
+            "timeframes": ["1d"],
+            "range": {"from": "2024-01-01", "to": "2024-02-01"},
+            "data": {"source": "testsrc", "manifest_sha": "0" * 64},
+            "fills": "bid_ask",
+        }
+    )
+
+
+def _save_equity_result(path, *, strategy: str, start_equity: float) -> None:
+    points = [
+        EquityPoint(
+            time=f"2024-01-{day:02d}T00:00:00+00:00",
+            equity=start_equity + day,
+        )
+        for day in range(1, 29)
+    ]
+    BacktestResult(
+        meta=BacktestMeta(
+            id=strategy,
+            created_at="2026-01-01T00:00:00+00:00",
+            engine="native",
+            strategies=[strategy],
+            backtest_start="2024-01-01",
+            backtest_end="2024-01-28",
+            data={"symbols": ["SYM"], "timeframes": ["1d"]},
+        ),
+        trades=[],
+        equity_curve=points,
+    ).save(path)
+
+
+def test_optimize_portfolio_job_specs_runs_specs_and_uses_job_equity(
+    monkeypatch, tmp_path
+) -> None:
+    """A portfolio job set is the spec/run_job path, not DB backtest ids."""
+    from types import SimpleNamespace
+
+    import runner.portfolio_optimizer as po_module
+
+    result_a = tmp_path / "job_a" / "result.json"
+    result_b = tmp_path / "job_b" / "result.json"
+    result_a.parent.mkdir(parents=True)
+    result_b.parent.mkdir(parents=True)
+    _save_equity_result(result_a, strategy="strategy_a", start_equity=100000.0)
+    _save_equity_result(result_b, strategy="strategy_b", start_equity=50000.0)
+
+    run_calls = {}
+
+    def fake_run_jobs(specs, out_dir, *, data_dir="", strategies_dir=None):
+        run_calls["specs"] = list(specs)
+        run_calls["out_dir"] = out_dir
+        run_calls["data_dir"] = data_dir
+        run_calls["strategies_dir"] = strategies_dir
+        return [
+            SimpleNamespace(directory=tmp_path / "job_a", result_path=result_a),
+            SimpleNamespace(directory=tmp_path / "job_b", result_path=result_b),
+        ]
+
+    class CompletedTrial:
+        state = po_module.optuna.trial.TrialState.COMPLETE
+        value = 0.0
+
+    class FixedStudy:
+        trials = [CompletedTrial()]
+        best_trial = SimpleNamespace(params={"weight_0": 0.7, "weight_1": 0.3})
+
+        def get_trials(self, *, states=None, **_kwargs):
+            if states is None:
+                return self.trials
+            return [trial for trial in self.trials if trial.state in states]
+
+    monkeypatch.setattr(po_module, "run_jobs", fake_run_jobs)
+    monkeypatch.setattr(
+        po_module, "_run_optimization", lambda *_args, **_kwargs: FixedStudy()
+    )
+    monkeypatch.setattr(po_module, "OPTIMIZATIONS_DIR", tmp_path / "optimizations")
+
+    spec_a = _job_spec(1)
+    spec_b = _job_spec(2)
+    result = po_module.optimize_portfolio_job_specs(
+        [spec_a, spec_b],
+        out_dir=tmp_path / "jobs",
+        data_dir=tmp_path / "data",
+        strategies_dir=tmp_path / "strategies",
+        n_trials=1,
+    )
+
+    assert run_calls["specs"] == [spec_a, spec_b]
+    assert run_calls["out_dir"] == tmp_path / "jobs"
+    assert run_calls["data_dir"] == tmp_path / "data"
+    assert run_calls["strategies_dir"] == tmp_path / "strategies"
+    assert result["backtest_ids"] == ["job_a", "job_b"]
+    assert result["weights"] == {"job_a": 0.7, "job_b": 0.3}
+    assert result["job_out_dir"] == str(tmp_path / "jobs")
+
+
 class TestIssue87Guards:
     """#87: per-trial penalty differentiates weights; OOS status persists."""
 
