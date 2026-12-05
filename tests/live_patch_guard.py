@@ -602,8 +602,17 @@ def _is_namespace_call(node: ast.AST, in_function: bool) -> bool:
 def _module_own_reads(
     file_path: str, mtime_ns: int, size: int
 ) -> tuple[frozenset[str], frozenset[str], bool] | None:
-    """Names the module itself loads, names read via ``globals()``/``vars()``,
-    and whether a computed key makes every name reachable; None if unreadable.
+    """Names the module itself loads at call time, names read via
+    ``globals()``/``vars()``, and whether a computed key makes every name
+    reachable; None if unreadable.
+
+    A ``Name`` load only counts inside a function or lambda body: a
+    module-level load (``LOGS_DIR = LOG_DIR``, ``os.environ.setdefault(
+    "DATA_DIR", str(DATA_DIR))``) binds its value once at import - the same
+    snapshot rule ``_snapshot_read_ids`` applies to other modules' reads.
+    Decorators, bases, defaults and annotations stay counted: they sit on
+    the ``def``/``class`` line, so a patch there is ambiguous rather than
+    provably dead.
 
     Keyed on (path, mtime, size) like ``_source_fingerprint``: a rewrite that
     preserves mtime but changes size still misses the cache.
@@ -616,9 +625,42 @@ def _module_own_reads(
     loaded: set[str] = set()
     dynamic: set[str] = set()
     fully_dynamic = False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            loaded.add(node.id)
+
+    def visit_names(node: ast.AST, counted: bool) -> None:
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load) and counted:
+                loaded.add(node.id)
+            return
+        if isinstance(node, _FUNCTION_NODES):
+            for decorator in node.decorator_list:
+                visit_names(decorator, True)
+            visit_names(node.args, True)
+            if node.returns is not None:
+                visit_names(node.returns, True)
+            for stmt in node.body:
+                visit_names(stmt, True)
+            return
+        if isinstance(node, ast.Lambda):
+            visit_names(node.args, True)
+            visit_names(node.body, True)
+            return
+        if isinstance(node, ast.ClassDef):
+            for decorator in node.decorator_list:
+                visit_names(decorator, True)
+            for base in node.bases:
+                visit_names(base, True)
+            for keyword in node.keywords:
+                visit_names(keyword, True)
+            # A class body runs where the ``class`` statement runs, so it
+            # inherits the enclosing level; methods still count via
+            # ``_FUNCTION_NODES``.
+            for stmt in node.body:
+                visit_names(stmt, counted)
+            return
+        for child in ast.iter_child_nodes(node):
+            visit_names(child, counted)
+
+    visit_names(tree, False)
 
     def visit(node: ast.AST, in_function: bool) -> None:
         nonlocal fully_dynamic

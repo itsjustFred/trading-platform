@@ -28,11 +28,13 @@ def live_runner_patch_guard() -> LiveRunnerPatchGuard:
     return session_guard()
 
 
-def _probe_module(tmp_path: Path, body: str) -> types.ModuleType:
-    """A synthetic ``live_runner.*`` module backed by a real source file."""
+def _probe_module(
+    tmp_path: Path, body: str, module_name: str = "live_runner._guard_probe"
+) -> types.ModuleType:
+    """A synthetic guarded module backed by a real source file."""
     file_path = tmp_path / "_guard_probe.py"
     file_path.write_text(body, encoding="utf-8")
-    module = types.ModuleType("live_runner._guard_probe")
+    module = types.ModuleType(module_name)
     module.__file__ = str(file_path)
     exec(compile(body, str(file_path), "exec"), module.__dict__)
     return module
@@ -72,6 +74,36 @@ def test_module_level_names_on_synthetic_module(tmp_path: Path) -> None:
     )
     assert patch_target_is_live(module, "IMPL_NAME", reads)
     assert not patch_target_is_live(module, "DEAD_NAME", reads)
+
+
+def test_module_level_name_loads_do_not_keep_patch_live(tmp_path: Path) -> None:
+    """``viewer.main.DATA_DIR``-style module-level loads must not count.
+
+    ``viewer/main.py`` reads ``DATA_DIR`` only inside
+    ``os.environ.setdefault("DATA_DIR", str(DATA_DIR))`` at import time, so a
+    patch on ``viewer.main.DATA_DIR`` is dead - but ``_module_own_reads``
+    counted every ``ast.Name`` load and passed it. Only function/lambda
+    bodies count now; decorators and defaults stay counted (conservative).
+    """
+    module = _probe_module(
+        tmp_path,
+        "import os\n"
+        "DATA_DIR = '/tmp/x'\n"
+        "SNAPSHOT_ONLY = DATA_DIR\n"
+        "os.environ.setdefault('DATA_DIR', str(DATA_DIR))\n"
+        "LIVE_NAME = 2\n"
+        "DEFAULTED = 3\n"
+        "def uses_default(x=DEFAULTED):\n"
+        "    return x\n"
+        "def reader():\n"
+        "    return LIVE_NAME\n",
+        module_name="viewer.main",
+    )
+    empty = (frozenset(), frozenset(), frozenset())
+    assert not patch_target_is_live(module, "DATA_DIR", empty)
+    assert not patch_target_is_live(module, "SNAPSHOT_ONLY", empty)
+    assert patch_target_is_live(module, "LIVE_NAME", empty)
+    assert patch_target_is_live(module, "DEFAULTED", empty)
 
 
 def test_non_live_runner_module_is_not_guarded(tmp_path: Path) -> None:
