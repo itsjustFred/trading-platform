@@ -6,7 +6,15 @@ import math
 import os
 import re
 import time
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any, NamedTuple
@@ -212,11 +220,6 @@ _HEAL_QUOTE_MAX_AGE_SECONDS = 60.0
 #: live market close is a misleading ERROR.
 _HEAL_CLOSE_LOOKUP_ATTEMPTS = 3
 _HEAL_CLOSE_LOOKUP_RETRY_SECONDS = 0.5
-
-#: States in which a bracket leg still rests at the broker: ``held`` is the OCO-inactive
-#: leg of a filled parent, ``pending_cancel`` one whose cancel has not settled yet and may
-#: still fill (#198). A leg whose cancel has settled says so in the listing.
-_RESTING_LEG_STATUSES = frozenset({"held", "pending_cancel"})
 
 #: Terminal states in which an order left the book without executing. Only these let a
 #: refuse-cancel be excused: a ``filled``/``partially_filled`` order executed (a stop that
@@ -511,12 +514,38 @@ def _order_class_text(order: Any) -> str:
     return _enum_text(_order_attr(order, "order_class", ""))
 
 
-#: Statuses that mean the order can no longer work or reserve quantity. Anything
-#: else - ``new``, ``accepted``, ``partially_filled``, ``held``, ``pending_*`` -
-#: still counts as live for protection purposes (a ``pending_cancel`` order can
-#: still fill in a cancel/fill race).
+#: Order statuses that order-state readers treat as ended for the current
+#: session. ``done_for_day`` belongs here for those readers - it is out for the
+#: session - but it resumes with the next one, and ``stopped``/``suspended``
+#: are accounted for rather than working yet can reappear, so they stay out.
+#: The rest - ``new``, ``accepted``, ``partially_filled``, ``held``,
+#: ``pending_*`` - still counts as live for protection purposes (a
+#: ``pending_cancel`` order can still fill in a cancel/fill race). This set
+#: drives the ancestor walk, exit markers, the heal and reprotect reconcile,
+#: ``_iter_working_items``, the exit plan's protection filter
+#: (``_add_exit_protection_candidate``), the trailing path's amendable-stop
+#: boundary (``_protective_stop_of``) and the exit's post-cancel re-read
+#: (``_working_ids_for_symbol``); it is NOT the sweeps' resting-leg boundary
+#: (``_SWEEP_GONE_LEG_STATUSES`` below), and every one of those readers is
+#: pinned against it in ``tests/test_alpaca_adapter.py``.
 _TERMINAL_ORDER_STATUSES = frozenset(
     {"filled", "canceled", "expired", "rejected", "done_for_day", "replaced"}
+)
+
+#: Statuses the flatten verify and orphan sweep may treat as gone. This is a
+#: separate denylist, not a reuse of ``_TERMINAL_ORDER_STATUSES``:
+#: ``done_for_day`` resumes with the next session, so a leg in that state can
+#: still fill and must keep resting here (#606 review). Anything else -
+#: ``new``, ``accepted``, ``partially_filled``, ``held``, ``pending_*``, an
+#: unreadable ``""`` - still counts as live, so a status nobody has seen yet
+#: rests: paper lists an accepted cancel's leg as ``new`` until the cancel
+#: settles (#322), and the cost of the conservative reading is a sweep that
+#: waits out a window, not a position closed over a leg that can still fill.
+#: ``_parents_with_resting_legs`` and ``_list_resting_legs`` keep every leg
+#: whose status is *not* here, and ``tests/test_alpaca_adapter.py`` pins the
+#: boundary status by status.
+_SWEEP_GONE_LEG_STATUSES = frozenset(
+    {"filled", "canceled", "expired", "rejected", "replaced"}
 )
 
 #: Order classes whose parent is an *entry*, not protection: their legs belong
@@ -739,7 +768,10 @@ async def _reread_exit_order_until_terminal(
 
 
 async def _reread_book_until_clear(
-    read: Any, still_listed: Any
+    read: Any,
+    still_listed: Any,
+    *,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> tuple[list[Any], bool]:
     """Re-read a broker listing until ``still_listed`` clears or the bound ends.
 
@@ -751,7 +783,18 @@ async def _reread_book_until_clear(
     (#569) and an accepted close's fill unlisted for ~3 s (#591), so the
     first re-read alone still shows what the sweep just acted on. Returns
     ``(orders, cleared)`` - the last listing either way, and whether
-    ``still_listed`` came back empty inside the window.
+    ``still_listed`` came back empty inside the window. ``sleep`` is
+    injected so a test can record the waits without patching
+    ``asyncio.sleep`` process-wide, the way
+    ``_maybe_clear_exit_marker_on_full_fill`` takes its own. Its default is
+    resolved at import, so a patch applied to ``asyncio.sleep`` later does
+    not reach this window - the recorder is the supported way to observe
+    it. In tests that means WRONG ``with patch("asyncio.sleep", rec)``, which
+    measures nothing here and leaves the real window in place, and RIGHT
+    ``await _reread_book_until_clear(read, predicate, sleep=rec)``, which
+    records every interval. The import-time binding is deliberate for that
+    same reason: a test able to patch the shared module would be able to
+    change how long a live flatten holds the account order lock.
     """
     orders: list[Any] = []
     for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
@@ -759,7 +802,7 @@ async def _reread_book_until_clear(
         if not still_listed(orders):
             return orders, True
         if attempt + 1 < _CANCEL_VERIFY_ATTEMPTS:
-            await asyncio.sleep(_CANCEL_VERIFY_INTERVAL_SECONDS)
+            await sleep(_CANCEL_VERIFY_INTERVAL_SECONDS)
     return orders, False
 
 
@@ -1023,6 +1066,8 @@ def _protective_stop_of(
     reducing_sides: Mapping[str, str],
     unreadable_symbols: set[str] | None = None,
 ) -> ProtectiveStop | None:
+    if _order_status(candidate) in _TERMINAL_ORDER_STATUSES:
+        return None
     symbol = _order_symbol(candidate) or _order_symbol(parent)
     if not symbol or reducing_sides.get(symbol) != _order_side(candidate):
         return None
@@ -3744,11 +3789,29 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         Both listings are needed: the ``status=open`` page sees top-level orders
         and OCO legs, the ``status=all`` page of filled parents sees a held
         bracket stop leg that no open listing returns (#174).
+
+        "Working" here is ``_TERMINAL_ORDER_STATUSES`` - the general
+        order-state boundary, not the sweeps' ``_SWEEP_GONE_LEG_STATUSES`` -
+        and it must stay the set the exit plan filtered its cancel ids by
+        (``_add_exit_protection_candidate``), because this result is
+        intersected with exactly those ids: a reader that disagreed about
+        ``done_for_day`` would hold the exit open on an order the plan never
+        cancelled. Nor is such an order one a cancel leaves behind - an
+        accepted cancel reads back ``canceled``/``pending_cancel`` - and a leg
+        that resumes next session on a now-flat symbol is the sweeps' job,
+        where ``_SWEEP_GONE_LEG_STATUSES`` keeps it resting.
+
+        The listing itself is account-wide (``_list_open_orders`` carries no
+        symbol), so *this* set is what scopes the answer: it is the only
+        filter on the ids, and the caller's intersection with the plan is
+        what keeps another symbol's orders from holding this exit open.
         """
         orders = await self._listed_working_orders(client, {symbol})
         ids: set[str] = set()
         for order in orders:
             for item in (order, *_order_legs(order)):
+                if _order_status(item) in _TERMINAL_ORDER_STATUSES:
+                    continue
                 order_id = _control_order_id(_order_attr(item, "id"))
                 if order_id is not None:
                     ids.add(order_id)
@@ -5791,6 +5854,16 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         waits for Alpaca to settle accepted cancels, on top of its order
         reads and cancels. Replaces and trailing amendments queued behind a
         sweep wait that long out.
+
+        The worst case scales with the number of symbols: a kill-switch
+        FLATTEN or STOPPED enforcement holds the *account* order-placement
+        lock - which every one of those per-symbol sweeps runs inside - for
+        the whole pass, so N stuck symbols means N verify windows back to
+        back - ~3 s of sleeps each, plus the reads and cancels that also run
+        under the lock - so a couple of dozen stuck symbols already reaches
+        the bound other waiters face. They time out at
+        ``ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`` (120 s), refuse rather than
+        size or submit on a stale read, and are retried next tick (#574).
         """
         loop = asyncio.get_running_loop()
         state = getattr(self, "_order_book_lock_state", None)
@@ -9027,12 +9100,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
     @staticmethod
     def _parents_with_resting_legs(orders: Any) -> list[Any]:
-        """Filled bracket parents that still have a bracket leg resting at the broker."""
+        """Filled bracket parents that still have a leg the sweeps cannot call gone."""
         return [
             order
             for order in orders
             if _order_status(order) == "filled"
-            and any(_order_status(leg) in _RESTING_LEG_STATUSES for leg in _order_legs(order))
+            and any(
+                _order_status(leg) not in _SWEEP_GONE_LEG_STATUSES
+                for leg in _order_legs(order)
+            )
         ]
 
     async def _list_orders_status_all(
@@ -9123,16 +9199,21 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
         A leg in ``pending_cancel`` still rests: its cancel has not settled and it can
         still fill, so a sweep that dropped it would report a clean book while the leg
-        was still reserving quantity (#198). A leg whose cancel did settle says so in
-        the listing and is not resting. Each leg comes back with the parent it rests
-        under, so a caller can resolve a symbol the leg itself does not carry.
+        was still reserving quantity (#198). Paper keeps an accepted cancel's leg
+        listed as ``new`` until it settles (#322), and a leg can read ``new`` in the
+        nested listing after reading ``held`` in the open one - a single poll is not
+        atomic (#574) - so every status outside ``_SWEEP_GONE_LEG_STATUSES``
+        counts as resting, ``done_for_day`` and an unreadable ``""`` included,
+        and only a sweep-gone leg is dropped. Each leg comes back with the
+        parent it rests under, so a caller can resolve a symbol the leg itself
+        does not carry.
         """
         parents = await self._list_filled_parents_with_held_legs(client, symbols)
         return [
             _RestingLeg(leg=leg, parent=parent)
             for parent in parents
             for leg in _order_legs(parent)
-            if _order_status(leg) in _RESTING_LEG_STATUSES
+            if _order_status(leg) not in _SWEEP_GONE_LEG_STATUSES
         ]
 
     async def _list_working_book(

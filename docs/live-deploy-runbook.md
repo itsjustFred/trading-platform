@@ -305,7 +305,9 @@ clean-up.
 - The same leg, on the same account and shape, is what the STOPPED sweeps have to cancel: the
   flatten (`close_all_positions`) and the orphan-protection sweep (`cancel_orphaned_protections`)
   now read the identical `status=all`, `nested=true` listing (the flatten for the position's
-  symbol, the orphan sweep account-wide), a leg in `pending_cancel` counts as resting, and a
+  symbol, the orphan sweep account-wide), a leg in any status the sweeps do not count as gone
+  counts as resting - `done_for_day` included, because it resumes the next session (paper keeps
+  an accepted cancel's leg listed as `new` until it settles, #322) - and a
   refused cancel is excused only for an order that is no longer resting *and* left without
   executing (#245; before it the flatten returned
   `orders-still-working ... NO-STOP-RESTORED` on every bracket position and an orphaned stop leg
@@ -332,8 +334,9 @@ clean-up.
   naked position, rather than placing an order for a quantity nobody read.
 - The orphan sweep re-reads the working book after its cancels, as the flatten does, and reports
   anything it cancelled that is still resting as a failure so the sweep is incomplete: Alpaca
-  keeps a cancel it accepted listed as `pending_cancel` until it settles, and a leg that is
-  still listed can still fill. The re-read is bounded - up to 7 reads 0.5 s apart (~3 s,
+  keeps a cancel it accepted listed - `new` on paper (#322), `pending_cancel` on an earlier
+  probe - until it settles, and a leg that is still listed can still fill. The re-read is
+  bounded - up to 7 reads 0.5 s apart (~3 s,
   `live_runner/alpaca_adapter.py::_CANCEL_VERIFY_ATTEMPTS`) - because paper keeps an accepted
   cancel listed for ~0.5-1.0 s, so a single immediate re-read reports legs already on their
   way out and refuses every bracket flatten (#569). A verification it cannot make is a
