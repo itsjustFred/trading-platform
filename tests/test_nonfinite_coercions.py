@@ -316,8 +316,14 @@ def test_stop_distance_rule_is_single_sourced_across_engines(
         f"stop_distance={value!r}: engine raised={engine_raised}, "
         f"risk raised={risk_raised}"
     )
-    if not engine_raised and value == 2.5:
-        assert engine_distance == pytest.approx(2.5)
+    if not engine_raised:
+        # Every non-raising input must resolve to the same distance the
+        # shared rule yields: the usable value itself, or "absent" (None)
+        # for missing/NaN/non-positive cells — not just the 2.5 case.
+        assert engine_distance == (2.5 if value == 2.5 else None), (
+            f"stop_distance={value!r}: resolved distance "
+            f"{engine_distance!r}"
+        )
 
 
 def _engine_with_atr_column():

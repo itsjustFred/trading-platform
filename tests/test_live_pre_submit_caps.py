@@ -695,6 +695,20 @@ def test_base_adapter_default_qty_step_leaves_conversion_to_the_adapter():
     assert _adapter_qty_step(_BaseStep(), "EURUSD") is None
 
 
+def test_adapter_qty_step_raise_degrades_to_no_floor():
+    # An adapter whose instrument lookup raises (e.g. ValueError for an
+    # unlisted symbol) must degrade to "no pre-floor", exactly like an
+    # unreadable step value — never propagate into a Reject on every entry
+    # for that symbol (pre-mortem on #601).
+    from live_runner.pre_submit_caps import _adapter_qty_step
+
+    class _RaisingStep(_Broker):
+        def exit_qty_step(self, symbol: str) -> float:
+            raise ValueError(f"unknown instrument {symbol}")
+
+    assert _adapter_qty_step(_RaisingStep(), "EURUSD") is None
+
+
 # ── fail closed ───────────────────────────────────────────────────────────────
 
 

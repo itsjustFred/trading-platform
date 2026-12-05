@@ -175,10 +175,16 @@ documented here.
 
 **ATR sizing distance (native, backtests only).** When an entry bar carries
 no finite stop level — no `stop_loss`/`sl_price`/sizing-only stop and no
-`stop_distance` — and the strategy publishes an `atr*`-prefixed signal, the
-first such column's value on that bar supplies the sizing distance verbatim
-(`stop_distance = ATR`, multiplier 1.0), the same rule the removed vectorbt
-adapter applied (#484 follow-up). The distance is sizing-only: it never
+`stop_distance` cell at all — and the strategy publishes an `atr*`-prefixed
+signal, the first such column's value on that bar supplies the sizing
+distance verbatim (`stop_distance = ATR`, multiplier 1.0), the same rule
+the removed vectorbt adapter applied (#484 follow-up). "No `stop_distance`
+cell" means absent (missing or NaN): a *present* non-positive distance
+(`0.0`, `-1.0`) is the documented "no distance" idiom and does NOT arm this
+fallback — it suppresses it exactly as the pre-#601
+`stop_distance is None` gate did, while a boolean, unparseable or
+infinite distance refuses the order outright. The distance is
+sizing-only: it never
 becomes `order.stop_loss`, so no protective stop is armed from it. The same
 distance also feeds the fallback *exposure* stop when `allow_fallback_stop`
 is on, so aggregate open-risk is measured at the declared sizing distance —

@@ -41,7 +41,8 @@ def is_bool_value(value: Any) -> bool:
     not parsed. The dtype check covers ``np.bool_``, bool ndarrays, masked
     arrays and pandas' nullable ``boolean`` dtype — every form a value lifted
     out of a pandas cell or a ``to_numpy()`` result can arrive as, including
-    pyarrow-backed ``bool[pyarrow]`` (matched by the ``bool`` name prefix).
+    pyarrow-backed ``bool[pyarrow]`` (matched by the ``bool[...]`` bracket
+    form, not a bare name prefix).
     """
     if isinstance(value, (bool, np.bool_)):
         return True
