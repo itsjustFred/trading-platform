@@ -335,7 +335,7 @@ class EntryGate:
                         self.deployment,
                         account_positions_count=self._open_positions_count,
                     ),
-                    timeout=daemon.PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS,
+                    timeout=daemon.ATTRIBUTION_FETCH_TIMEOUT_SECONDS,
                 )
             except TimeoutError as exc:
                 # ``wait_for``'s own timeout, not an attribution failure - and a
@@ -348,7 +348,7 @@ class EntryGate:
                 raise daemon.DeploymentAttributionError(
                     f"Reading this deployment's share of the open book on "
                     f"account '{self.deployment.account_id}' exceeded "
-                    f"{daemon.PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS:g}s; the "
+                    f"{daemon.ATTRIBUTION_FETCH_TIMEOUT_SECONDS:g}s; the "
                     "per-deployment position cap cannot be measured."
                 ) from exc
         except daemon.DeploymentAttributionError as exc:

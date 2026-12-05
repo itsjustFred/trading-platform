@@ -251,7 +251,10 @@ def warn_when_deployment_cap_resolves_to_the_account_cap(
     """
     limits = deployment_position_limits(settings)
     configured = (settings or {}).get("max_deployment_positions")
-    if configured is not None and limits.deployment >= limits.account:
+    # ``limits.deployment`` is already clamped, so the comparison reads the
+    # CONFIGURED value against the account cap: that is the number the operator
+    # wrote and the only one that can exceed the cap.
+    if configured is not None and configured >= limits.account:
         logger.warning(
             "max_deployment_positions=%s is at or above max_positions=%d, so "
             "the per-deployment position cap resolves to the account cap %d "

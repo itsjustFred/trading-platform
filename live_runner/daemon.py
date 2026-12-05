@@ -670,6 +670,13 @@ def _validate_signal_age_before_wait(
         )
 
 
+#: Bound on one attribution read, which costs a broker round-trip per open
+#: position. Named for what it bounds rather than borrowing the pre-submit caps'
+#: constant: changing the pre-submit read budget must not silently change how
+#: long attribution may hold the account's order-placement section, and vice
+#: versa. The value stays the shared one so there is one number to tune.
+ATTRIBUTION_FETCH_TIMEOUT_SECONDS = PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS
+
 #: The per-deployment count was measured by attribution on a shared hedged
 #: book: only positions whose openers resolve exclusively to this
 #: deployment's entry signals.
@@ -819,19 +826,26 @@ def _check_position_caps(
             "cannot be derived from the account count, which on a book that can "
             "be split per deployment also counts its siblings' positions"
         )
+    if deployment_positions is not None and deployment_positions_basis not in (
+        ATTRIBUTED_BASIS,
+        ACCOUNT_COUNT_BASIS,
+    ):
+        # One contract, checked once: a supplied count travels with the rule
+        # that measured it. The wording of a deployment-scope refusal is the only
+        # operator-facing statement of which rule applied, so it cannot be
+        # defaulted - describing an account count as "attributable to this
+        # deployment" sends the operator hunting positions it does not own.
+        raise ValueError(
+            f"deployment_positions_basis is required when deployment_positions "
+            f"is supplied and must be {ATTRIBUTED_BASIS!r} or "
+            f"{ACCOUNT_COUNT_BASIS!r}, got {deployment_positions_basis!r}"
+        )
     if trusted_deployment_positions is not None and (
         trusted_deployment_positions >= limits.deployment
     ):
-        if deployment_positions_basis is None:
-            # The count is supplied but the rule that measured it is not, so the
-            # refusal would be worded by default - and the wording is the only
-            # operator-facing statement of which rule applied.
-            raise ValueError(
-                "deployment_positions_basis is required when the deployment "
-                "cap binds: it is the only record of which rule measured the "
-                "count, and a refusal cannot describe positions that were "
-                "never counted as this deployment's"
-            )
+        # The count is supplied and the measuring rule validated above, so the
+        # basis is a known literal here.
+        basis = deployment_positions_basis or ATTRIBUTED_BASIS
         raise PositionLimitError(
             scope="deployment",
             count=trusted_deployment_positions,
@@ -839,7 +853,7 @@ def _check_position_caps(
             account_id=deployment.account_id,
             deployment_id=str(deployment.id),
             symbol=signal.symbol,
-            basis=deployment_positions_basis,
+            basis=basis,
         )
 
 
@@ -3509,8 +3523,9 @@ async def _prepare_claim_and_submit_signal_locked(
     except DeploymentAttributionError as exc:
         # #422: the per-deployment position count could not be read on a
         # shared hedged account; the entry fails closed rather than sizing
-        # on a guess. The gate already logged the ERROR alert.
-        logger.warning(
+        # on a guess. ERROR, matching the alert the gate already emitted for
+        # this same read, so the per-refusal record and the alert agree.
+        logger.error(
             "Entry refused: per-deployment position attribution is unreadable; "
             "nothing was sent to the broker",
             extra={

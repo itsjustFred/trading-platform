@@ -510,13 +510,17 @@ def test_attribution_refuses_while_a_sibling_holds_the_lock(
     _entry_ids(monkeypatch, ["entry-signal-1"])
 
     async def _run_beside_a_sibling_section() -> None:
+        # An Event, not a sleep: the holder signals once the lock is actually
+        # held, so the test never depends on how quickly the loop schedules it.
+        held = asyncio.Event()
+
         async def _hold() -> None:
             async with account_order_placement(ACCOUNT):
+                held.set()
                 await asyncio.sleep(0.05)
 
         holder = asyncio.create_task(_hold())
-        # Let the sibling's section acquire the lock first.
-        await asyncio.sleep(0.01)
+        await held.wait()
         assert account_order_lock(ACCOUNT).locked()
         # The lock-free caller, exactly the shape a new call site would have.
         bystander_entry = daemon.prepare_order_with_risk(
@@ -604,7 +608,7 @@ def test_slow_attribution_refuses_rather_than_stretching_the_lock(
         )
 
     monkeypatch.setattr(adapter, "resolve_owned_positions", _slow)
-    monkeypatch.setattr(daemon, "PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(daemon, "ATTRIBUTION_FETCH_TIMEOUT_SECONDS", 0.05)
 
     slow_entry = _prepare_async(adapter, deployment)
     with caplog.at_level(logging.WARNING):
@@ -658,7 +662,9 @@ def test_deployment_scope_refusal_needs_the_basis_that_measured_it() -> None:
     deployment = _deployment(max_positions=5, max_deployment_positions=2)
     signal = _signal(deployment)
 
-    with pytest.raises(ValueError, match="deployment_positions_basis is required"):
+    with pytest.raises(
+        ValueError, match="deployment_positions_basis is required"
+    ):
         daemon.size_live_signal_for_submission(
             signal,
             deployment,
