@@ -12,6 +12,8 @@ import yaml
 from pydantic import ValidationError
 
 import runner.job as rjob
+from runner.daily_equity import attach_daily_equity
+from runner.engines.base import resolve_strategy_parameters
 from runner.engines.native_adapter import NativeAdapter
 from runner.job import (
     JobSpec,
@@ -20,12 +22,14 @@ from runner.job import (
     expand_jobs,
     load_spec,
     manifest_sha256,
+    resolve_strategy_path,
     run_job,
     run_jobs,
     verify_manifest_pin,
 )
+from runner.run_request import EngineRunRequest, build_engine_run
 from shared import ohlcv_store
-from shared.models import Trade, TradeExit
+from shared.models import BacktestResult, Trade, TradeExit
 
 
 def _deterministic_ohlcv(periods: int = 1500) -> pd.DataFrame:
@@ -160,6 +164,30 @@ def test_single_job_spec_flag(store):
     spec = _spec(sha)
     assert spec.is_single_job is True
     assert len(expand_jobs(spec)) == 1
+
+
+def test_symbols_mode_together_keeps_symbol_list_in_one_job(store):
+    """Portfolio-style strategies need one job over several symbols (#556)."""
+    _data_root, sha = store
+    spec = _spec(
+        sha,
+        symbols=["PARITY", "PARITY2"],
+        symbols_mode="together",
+    )
+
+    assert spec.is_single_job is True
+    jobs = expand_jobs(spec)
+    assert len(jobs) == 1
+    assert jobs[0].symbols == ["PARITY", "PARITY2"]
+    assert jobs[0].timeframes == ["1h"]
+
+
+def test_symbols_mode_expands_by_default(store):
+    _data_root, sha = store
+    spec = _spec(sha, symbols=["PARITY", "PARITY2"])
+
+    assert spec.is_single_job is False
+    assert [job.symbols for job in expand_jobs(spec)] == [["PARITY"], ["PARITY2"]]
 
 
 @pytest.mark.parametrize(
@@ -570,6 +598,128 @@ def test_run_job_engine_config_carries_spec_fields(store, tmp_path, monkeypatch)
     assert model["bps"] == 5.0
     assert model["price_basis"] == "bid_ask"
     assert full["meta"]["data"]["execution_context"]["data_source"] == "testsrc"
+
+
+def test_run_job_symbols_mode_together_runs_one_multi_symbol_job(
+    store, tmp_path, monkeypatch
+):
+    data_root, _sha = store
+    ohlcv_store.write_frame(
+        data_root,
+        "testsrc",
+        "PARITY2",
+        "1h",
+        _deterministic_two_sided_ohlcv(),
+        asset_class="equities",
+    )
+    sha = manifest_sha256(data_root, "testsrc")
+    captured = _spy_on_native_run(monkeypatch)
+    spec = _spec(
+        sha,
+        symbols=["PARITY", "PARITY2"],
+        symbols_mode="together",
+        fees="zero",
+        slippage="none",
+    )
+
+    result = run_job(spec, tmp_path / "out", data_dir=data_root)
+
+    assert captured["config"].symbols == ["PARITY", "PARITY2"]
+    job_json = json.loads(result.spec_path.read_text(encoding="utf-8"))
+    assert job_json["symbols"] == ["PARITY", "PARITY2"]
+    assert job_json["symbols_mode"] == "together"
+
+
+def test_run_job_symbols_mode_together_matches_direct_engine_run(
+    store, tmp_path
+):
+    """Differential (#556): a ``symbols_mode: together`` job must produce the
+    same trades and equity curve as the direct engine invocation a portfolio
+    runner would have made with the same resolved config — the spec path
+    changes plumbing and provenance, never results."""
+    data_root, _sha = store
+    ohlcv_store.write_frame(
+        data_root,
+        "testsrc",
+        "PARITY2",
+        "1h",
+        _deterministic_two_sided_ohlcv(),
+        asset_class="equities",
+    )
+    sha = manifest_sha256(data_root, "testsrc")
+    spec = _spec(
+        sha,
+        symbols=["PARITY", "PARITY2"],
+        symbols_mode="together",
+        fees="zero",
+        slippage="none",
+    )
+
+    job_result = run_job(spec, tmp_path / "job", data_dir=data_root)
+    job_full = BacktestResult.load(job_result.result_path)
+
+    # The legacy path: the same request a portfolio runner would hand to the
+    # shared builder directly — spec params + declared cost model on top of
+    # strategy defaults, JobSpec's own defaults for everything else.
+    strategy_path = resolve_strategy_path("example_sma")
+    parameters = {
+        **resolve_strategy_parameters(
+            strategy_path, {"fast_length": 5, "slow_length": 20}
+        ),
+        "fees": "zero",
+        "slippage": "none",
+    }
+    _engine, config = build_engine_run(
+        EngineRunRequest(
+            engine_name="native",
+            strategy_name="example_sma",
+            symbols=("PARITY", "PARITY2"),
+            timeframe="1h",
+            start_date="2024-01-01",
+            end_date="2024-12-31",
+            initial_capital=100_000.0,
+            risk_per_trade_pct=0.01,
+            modeling_resolution="open_close",
+            data_dir=str(data_root),
+            data_source="testsrc",
+            parameters=parameters,
+        )
+    )
+    direct = NativeAdapter().run(config, str(strategy_path))
+    # run_job's only equity-curve transformation is the shared daily-equity
+    # attachment every persisted backtest gets; apply the same step to the
+    # direct result before comparing.
+    attach_daily_equity(direct, start="2024-01-01", end="2024-12-31")
+
+    assert job_full.trades == direct.trades
+    assert job_full.equity_curve == direct.equity_curve
+    # run_job layers canonical stats and provenance over the engine's own
+    # stats; every engine stat key must still be present with its value.
+    for key, value in direct.stats.items():
+        assert job_full.stats.get(key) == value
+
+
+def test_run_job_engine_config_carries_risk_guard_fields(store, tmp_path, monkeypatch):
+    """The optimizer's runtime snapshot fields must survive the spec path."""
+    data_root, sha = store
+    captured = _spy_on_native_run(monkeypatch)
+    spec = _spec(
+        sha,
+        allow_fallback_stop=False,
+        reject_missing_stop=True,
+        require_explicit_column_roles=True,
+        fixed_risk_max_total_exposure=0.5,
+        fixed_risk_max_positions=3,
+    )
+
+    run_job(spec, tmp_path / "out", data_dir=data_root)
+
+    config = captured["config"]
+    assert config.allow_fallback_stop is False
+    assert config.reject_missing_stop is True
+    assert config.require_explicit_column_roles is True
+    assert config.fixed_risk_max_total_exposure == 0.5
+    assert config.fixed_risk_max_positions == 3
 
 
 def test_run_job_rules_reach_engine_config(store, tmp_path, monkeypatch):

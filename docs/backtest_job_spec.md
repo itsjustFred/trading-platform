@@ -27,6 +27,7 @@ strategy: intraday_volatility_breakout   # registered strategy only (see below)
 engine: platform                          # platform | mt5
 params: {lookback: 20}                    # mapping, or a LIST of mappings
 symbols: [EURUSD, XAUUSD]
+symbols_mode: expand                        # expand (default) | together
 timeframes: [M15, H1]                     # platform, alias or file-token spellings
 range: {from: 2022-01-01, to: 2025-12-31} # inclusive dates, from <= to
 data: {source: dukascopy, manifest_sha: <64-hex sha256>}
@@ -43,6 +44,11 @@ Optional execution fields (all default to the `runner.cli run` defaults):
 | `max_leverage` | max notional/equity |
 | `modeling_resolution` | intrabar modeling (`open_close` default; see `runner.engines.base::VALID_RESOLUTIONS`) |
 | `signal_exit_fill` | `next_open` (default on native) or `close` — the #153/#208 signal-exit fill convention; unset resolves to the engine's declared default via the shared builder |
+| `allow_fallback_stop` | risk-engine guard passthrough (`true` default when unset) |
+| `reject_missing_stop` | risk-engine guard passthrough (`false` default when unset) |
+| `require_explicit_column_roles` | column-role guard passthrough (`false` default when unset) |
+| `fixed_risk_max_total_exposure` | aggregate open-risk ceiling for fixed-risk sizing (fraction of equity) |
+| `fixed_risk_max_positions` | max concurrent positions for fixed-risk sizing |
 | `fees` | `"zero"` or `{rate, flat_per_trade}` — the #84 mandatory cost declaration |
 | `slippage`, `slippage_bps`, `slippage_default_bps` | the #130 fill-price model params |
 | `rules` | optional rule-set section — see "Rule sets" below (#431) |
@@ -222,17 +228,28 @@ beyond the strategy's `min_lot`, no refusals.
 
 `expand_jobs(spec)` (`runner/job.py::expand_jobs`) produces the job list:
 params sets (outermost) × symbols × timeframes, deduplicated on
-`(symbol, timeframe, params)`. Each returned spec has exactly one symbol,
-one timeframe and one params mapping.
+`(symbol(s), timeframe, params)`. Each returned spec has exactly one
+symbol group, one timeframe and one params mapping.
 
+- By default every symbol becomes its own single-symbol job. A portfolio
+  strategy that trades a basket in ONE engine run (e.g. the risk-parity
+  strategies) sets `symbols_mode: together`: the whole `symbols` list
+  stays inside each expanded job and `run_job` passes it to the engine
+  as one multi-symbol `BacktestConfig`. `params` and `timeframes` still
+  expand; only the symbol axis collapses. Unset/`expand` keeps the
+  historical matrix semantics, and old specs' output-dir digests are
+  unchanged because unset optional fields stay out of the canonical
+  payload.
 - `params` as a **list of mappings** is how optimization grids are
   expressed: every param set becomes its own job through the same
   `run_job` entry point — no optimizer rewiring needed (#487 notes this as
-  the job-set mechanism; wiring the backend optimizer/portfolio to emit
-  specs is follow-up work).
+  the job-set mechanism; the portfolio side is wired — see
+  `runner/portfolio_optimizer.py::optimize_portfolio_job_specs`).
 - A portfolio run is a *set of specs*: pass several spec files to the CLI
-  (or a list to `run_jobs`); each expands and runs independently and the
-  existing portfolio code consumes the per-job outputs later.
+  (or a list to `run_jobs`); each expands and runs independently.
+  `optimize_portfolio_job_specs` runs that set through `run_jobs` and
+  feeds each job's persisted `result.json` equity curve into the weight
+  search, so a portfolio can be authored entirely as job specs (#556).
 - An explicit `runs:` list (per-pair symbol/timeframe combos like
   `parity.yaml`) is a planned non-breaking extension — the matrix shape
   does not preclude it, but it is not built yet.
@@ -245,7 +262,8 @@ exactly one job (use `run_jobs`/`expand_jobs` for sets). It:
 1. Rejects `engine: mt5` (`NotImplementedError`, #477).
 2. Verifies `data.manifest_sha` against
    `<data_root>/ohlcv/<source>/manifest.json` and checks the pinned source
-   actually declares the symbol/timeframe dataset.
+   actually declares the dataset for every symbol in the job (a
+   `symbols_mode: together` basket probes each member).
 3. Resolves `strategy` (registry slug/alias or
    `strategies/<slug>/<slug>.py` folder convention only — arbitrary `.py`
    paths are refused; `mt5`/`reference`/`_template`/`original_xlsx`
@@ -265,9 +283,9 @@ exactly one job (use `run_jobs`/`expand_jobs` for sets). It:
 
 ## Output contract
 
-Each job writes into `out_dir/<strategy>__<SYMBOL>__<TF_TOKEN>__<digest16>/`
-(digest covers the full single-job spec, so different params/ranges never
-collide). All artifacts are written atomically
+Each job writes into `out_dir/<strategy>__<SYMBOL[_SYMBOL...]>__<TF_TOKEN>__<digest16>/`
+(``symbols_mode: together`` joins the basket with ``_``; digest covers the
+full single-job spec, so different params/ranges never collide). All artifacts are written atomically
 (`shared.atomic_io::write_parquet_atomically` / `write_text_atomically`),
 so a crash mid-write never leaves a partial file behind.
 
