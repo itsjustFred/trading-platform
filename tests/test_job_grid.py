@@ -1742,17 +1742,34 @@ def test_only_daily_equity_writes_equity_frequency():
     ``daily_equity.attach_daily_equity`` is the SOLE writer: a second
     writer (an engine, a post-processor) stamping the key without
     attaching the curve would make cells skip the attach and publish
-    undaily-ized stats. Guard the single-writer invariant."""
+    undaily-ized stats. Guard the single-writer invariant — across EVERY
+    runtime source package, not just ``runner/``: a writer in ``shared/``
+    or ``validation/`` is invisible to a single-root scan (pre-mortem on
+    #589)."""
     import re
 
     import runner.daily_equity as daily_equity_module
 
-    runner_dir = Path(daily_equity_module.__file__).resolve().parent
+    repo_root = Path(daily_equity_module.__file__).resolve().parents[1]
+    runtime_roots = (
+        "data_tools",
+        "live_runner",
+        "risk",
+        "runner",
+        "scheduler",
+        "shared",
+        "signal_bots",
+        "validation",
+        "viewer",
+    )
     write_pattern = re.compile(r"""equity_frequency["']\]\s*=(?!=)""")
     writers = set()
-    for path in sorted(runner_dir.rglob("*.py")):
-        if write_pattern.search(path.read_text()):
-            writers.add(path.stem)
+    for root in runtime_roots:
+        for path in sorted((repo_root / root).rglob("*.py")):
+            if "__pycache__" in path.parts:
+                continue
+            if write_pattern.search(path.read_text()):
+                writers.add(path.stem)
     assert writers == {"daily_equity"}
 
 
@@ -1816,10 +1833,15 @@ def test_no_runner_reads_canonical_stats_off_a_job_result():
     import runner.backtest_grid as grid_module
 
     # Scan EVERY runner module that can hold a JobResult — a hard-coded
-    # module list is exactly how a fourth cell runner would slip past.
+    # module list is exactly how a fourth cell runner would slip past,
+    # and so is a non-recursive scan: a consumer in a runner SUBpackage
+    # (runner/engines/, runner/engine_pkg/) would otherwise be invisible
+    # (pre-mortem on #589).
     runner_dir = Path(grid_module.__file__).resolve().parent
     modules = []
-    for path in sorted(runner_dir.glob("*.py")):
+    for path in sorted(runner_dir.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
         source = path.read_text()
         if re.search(r"\b(run_job|run_cell_job|JobResult)\b", source):
             modules.append((path.stem, source))
