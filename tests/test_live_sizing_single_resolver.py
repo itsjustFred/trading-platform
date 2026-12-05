@@ -437,9 +437,11 @@ def test_daemon_broker_position_count_binds_over_payload():
         deployment, {"stop_loss": 95.0, "take_profit": 110.0, "current_positions": 0}
     )
 
-    with pytest.raises(ValueError, match="zero-size"):
+    # #422: the account cap refuses with a named PositionLimitError.
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
         _prepare(adapter, deployment, signal)
 
+    assert excinfo.value.scope == "account"
     assert adapter.submitted == []
 
 
