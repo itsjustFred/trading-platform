@@ -5160,7 +5160,24 @@ def test_the_exits_cancel_readers_agree_on_the_terminal_boundary() -> None:
     either reader could introduce here (#606 review). The sweeps still rest
     such a leg; this reader must not, or the exit waits on an id the plan
     does not contain.
+
+    ``stopped``/``suspended`` are NOT a second disagreement: they sit outside
+    both sets, so both readers treat them as still working. The first
+    assertion pins that arithmetic, so a status that ever lands in one set
+    only turns this file red instead of leaving the claim above as prose.
     """
+    # The two boundaries differ on exactly one status, and it has to be
+    # spelled as a difference rather than derived: a parametrisation over the
+    # difference would silently drop its cases when the sets converge.
+    assert (
+        alpaca_module._TERMINAL_ORDER_STATUSES
+        - alpaca_module._SWEEP_GONE_LEG_STATUSES
+        == frozenset({"done_for_day"})
+    )
+    assert not alpaca_module._SWEEP_GONE_LEG_STATUSES - (
+        alpaca_module._TERMINAL_ORDER_STATUSES
+    )
+
     client = _BracketPositionClient(
         positions=[_FakePosition("AAPL", 10.0)], take_profit_filled=True
     )
