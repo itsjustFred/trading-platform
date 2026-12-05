@@ -2002,10 +2002,14 @@ class BrokerReconciliationManager:
                 if skipped["symbol"] == position_symbol
                 and skipped["expected_signed_qty"] is not None
                 and broker_qty is not None
-                # Tolerance-free equals: a dust difference means the position
-                # is NOT the skipped lot's (or a partial fill moved it), and a
-                # plain orphan finding is the honest answer.
-                and skipped["expected_signed_qty"] == broker_qty
+                # Tolerance-aware: a dust difference must still match the
+                # candidate (a fractional volume_per_qty reconversion), while a
+                # genuinely different quantity means the position is NOT the
+                # skipped lot's and a plain orphan is the honest answer.
+                and abs(
+                    skipped["expected_signed_qty"] - broker_qty
+                )
+                <= tolerance_for(position_symbol)
             ]
             detail: dict[str, Any] = {}
             if skipped_owners:
@@ -2458,6 +2462,13 @@ class BrokerReconciliationManager:
             account_id=account_id,
             generated_at=generated_at,
             position_check_verified=position_verified,
+            # `ok`'s semantics are the PR's own: per-position FINDINGS mark it,
+            # a skipped per-position pass leaves it reporting the net floor.
+            # The skip is served as `position_check_verified: false` and paged
+            # as `broker_reconciliation_account_type_unreadable` /
+            # ..._position_check_unsupported; folding the flag into `ok` is a
+            # maintainer decision (it widens the served contract), not one a
+            # verification pass makes against the PR's pinned scope.
             ok=(
                 not net_drift
                 and not position_findings

@@ -60,6 +60,14 @@ WEBHOOK_URL_ENV = "OPS_ALERT_WEBHOOK_URL"
 #: Alerts sent per sliding 60 s window before overflow is dropped.
 MAX_PER_MINUTE_ENV = "OPS_ALERT_MAX_PER_MINUTE"
 DEFAULT_MAX_PER_MINUTE = 12
+#: Scope key a caller sets to a stable digest of its OWN finding set when its
+#: findings are nested: two different sets on the same account then dedupe as
+#: different events inside the window, instead of the second being suppressed as a
+#: repeat of the first. The value must be derived from the set's stable IDENTITY
+#: fields only (see
+#: ``live_runner/broker_reconciliation.py::_finding_signature``); a per-pass-varying
+#: digest defeats the window in the other direction.
+FINDINGS_DIGEST_KEY = "findings_digest"
 #: Identical alerts (same dedup key) are suppressed for this long.
 DEDUP_SECONDS_ENV = "OPS_ALERT_DEDUP_SECONDS"
 DEFAULT_DEDUP_SECONDS = 300.0
@@ -504,7 +512,7 @@ class AlertLogHandler(logging.Handler):
                         "deployment_id",
                         "service_id",
                         "symbol",
-                        "findings_digest",
+                        FINDINGS_DIGEST_KEY,
                     )
                     if data.get(key) is not None
                 }

@@ -2703,7 +2703,9 @@ def test_account_type_read_failure_logs_and_skips_the_position_check(
 
     assert report.position_findings == ()
     assert report.findings == ()
+    # `ok` reports the net floor; the skip is the explicit flag.
     assert report.ok is True
+    assert report.position_check_verified is False
     assert any(
         getattr(record, "data", {}).get("alert")
         == "broker_reconciliation_account_type_unreadable"
@@ -3037,10 +3039,9 @@ def test_a_hung_account_type_read_cannot_stall_the_loop(
     # net-per-symbol check ran as usual.
     assert report.findings == ()
     assert report.position_findings == ()
+    # The net floor reconciled, which is what `ok` reports; the skip is served
+    # through the explicit flag, not folded into `ok` (the PR's own semantics).
     assert report.ok is True
-    # ... but NOT verified-clean: a skipped per-position check reads False so a
-    # broker outage cannot serve a green report, even while `ok` stays True by
-    # the documented report-only scope.
     assert report.position_check_verified is False
     assert any(
         getattr(record, "data", {}).get("alert")
