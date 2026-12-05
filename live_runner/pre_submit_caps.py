@@ -370,7 +370,7 @@ async def safe_max_leverage(adapter: BaseLiveAdapter, symbol: str) -> float | No
         return None
     leverage = _usable_cap_number(value)
     if leverage is None or leverage <= 0:
-        logger.debug(
+        logger.warning(
             "Max leverage is present but unusable; treating it as unknown (1x)",
             extra={"data": {"symbol": symbol, "value": repr(value)}},
         )
@@ -408,7 +408,7 @@ async def _safe_used_margin(adapter: BaseLiveAdapter) -> float | None:
     except NotImplementedError:
         return None
     except Exception as exc:  # except-kind: money-decision
-        logger.debug(
+        logger.warning(
             "Used-margin lookup raised; treating it as unknown (refuse)",
             extra={"data": {"error": repr(exc)}},
         )
@@ -417,7 +417,7 @@ async def _safe_used_margin(adapter: BaseLiveAdapter) -> float | None:
         return None
     margin = _usable_cap_number(value)
     if margin is None or margin < 0:
-        logger.debug(
+        logger.warning(
             "Used margin is present but unusable; treating it as unknown (refuse)",
             extra={"data": {"value": repr(value)}},
         )
@@ -448,7 +448,7 @@ def _adapter_qty_step(adapter: BaseLiveAdapter, symbol: str) -> float | None:
     step = _usable_cap_number(step_raw)
     if step is None or step <= 0:
         if step_raw is not None:
-            logger.debug(
+            logger.warning(
                 "Adapter qty step is present but unusable; treating it as unreported",
                 extra={"data": {"symbol": symbol, "value": repr(step_raw)}},
             )

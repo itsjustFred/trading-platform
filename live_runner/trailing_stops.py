@@ -204,6 +204,9 @@ class _Trail:
     #: Whether the last pass found the broker's stop covering more than the
     #: position holds (#258). Losing it costs one repeated report at most.
     stop_qty_oversized: bool = False
+    #: Open times of unusable-close bars already reported, so a bad bar that
+    #: stays the newest closed bar does not warn on every pass (#601).
+    reported_unusable_bars: set[datetime] = field(default_factory=set)
 
     @property
     def consecutive_failures(self) -> int:
@@ -721,13 +724,28 @@ class LiveTrailingStopManager:
 
         get_market_data = self._market_data_source(adapter, timeframe)
         frame = await get_market_data(symbol, timeframe=timeframe, limit=TRAILING_BAR_LOOKBACK)
-        bars = self._new_closed_bars(
+        bars, unusable = self._new_closed_bars(
             frame,
             bar_length=timedelta(seconds=bar_seconds),
             moment=moment,
             entered_at=entry["timestamp"],
             after=trail.last_bar_time,
         )
+        for bar_open_time, raw_close in unusable:
+            if bar_open_time in trail.reported_unusable_bars:
+                continue
+            trail.reported_unusable_bars.add(bar_open_time)
+            logger.warning(
+                "Live trailing stop skipping a bar with an unusable close; "
+                "the trail continues on the remaining bars",
+                extra={
+                    "data": {
+                        **context,
+                        "bar_open": bar_open_time.isoformat(),
+                        "close_raw": repr(raw_close),
+                    }
+                },
+            )
         newest_seen = bars[-1][0] if bars else trail.last_bar_time
         awaiting_bar = self._is_awaiting_bar(newest_seen, moment, bar_seconds)
         if not bars:
@@ -988,8 +1006,13 @@ class LiveTrailingStopManager:
         moment: datetime,
         entered_at: datetime,
         after: datetime | None,
-    ) -> list[tuple[datetime, float]]:
+    ) -> tuple[list[tuple[datetime, float]], list[tuple[datetime, Any]]]:
         """Closed bars to trail on, oldest first, as ``(open_time, close)``.
+
+        Returns ``(bars, unusable)``: a bar with an unusable close is skipped
+        and reported to the caller rather than failing the whole walk — one
+        corrupt bar must not stop the trail for every later bar, and must
+        not re-fail every pass while it stays the newest closed bar (#601).
 
         A bar counts once it has fully closed (``open + length <= now``) and
         only if it closed after the entry signal; bars at or before ``after``
@@ -1000,6 +1023,7 @@ class LiveTrailingStopManager:
         if "timestamp" not in frame.columns or "close" not in frame.columns:
             raise _TrailingFailure("market data has no timestamp/close columns")
         bars: list[tuple[datetime, float]] = []
+        unusable: list[tuple[datetime, Any]] = []
         ordered = frame.sort_values("timestamp")
         # Both are columns of the same sorted frame, so the two are the same
         # length by construction: ``strict=True`` turns them getting out of step
@@ -1017,23 +1041,21 @@ class LiveTrailingStopManager:
             if after is not None and open_time <= after:
                 continue
             # (#601) ``float(True)`` is ``1.0`` and an unparseable close used to
-            # escape as a bare ValueError — both are the same unusable bar.
-            if is_bool_value(raw_close):
-                raise _TrailingFailure(
-                    f"bar {open_time.isoformat()} has an unusable close ({raw_close!r})"
-                )
+            # escape as a bare ValueError — both are the same unusable bar,
+            # skipped rather than failing the whole walk.
             try:
                 close = float(raw_close)
-            except (TypeError, ValueError) as exc:
-                raise _TrailingFailure(
-                    f"bar {open_time.isoformat()} has an unusable close ({raw_close!r})"
-                ) from exc
-            if not math.isfinite(close) or close <= 0:
-                raise _TrailingFailure(
-                    f"bar {open_time.isoformat()} has an unusable close ({raw_close!r})"
-                )
+            except (TypeError, ValueError, OverflowError):
+                close = math.nan
+            if (
+                is_bool_value(raw_close)
+                or not math.isfinite(close)
+                or close <= 0
+            ):
+                unusable.append((open_time, raw_close))
+                continue
             bars.append((open_time, close))
-        return bars
+        return bars, unusable
 
     # ── failure surfacing ────────────────────────────────────────────────
 

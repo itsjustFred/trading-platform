@@ -739,12 +739,17 @@ def test_unusable_bar_close_never_becomes_an_entry_price(
 ) -> None:
     """(#601) ``float(close)`` accepted ``True`` as price 1.0 and ``inf`` past
     the ``<= 0`` check — a malformed broker bar must skip the signal, not
-    size an order on it (same skip as an unparseable close)."""
+    size an order on it (same skip as an unparseable close). The skip covers
+    BOTH intents: an exit's TradeSignal still needs a usable close, so the
+    unusable bar suppresses the entry and the exit together — pinned here
+    so a future edit cannot split the check around the entry branch only
+    (pre-mortem on #601)."""
 
     def strategy(df: pd.DataFrame, params: dict[str, Any]):
         entries = pd.Series(False, index=df.index)
         exits = pd.Series(False, index=df.index)
         entries.iloc[-1] = True
+        exits.iloc[-1] = True
         indicators = _indicators(tp_price=[110.0] * 30, direction=["LONG"] * 30)
         return entries, exits, indicators, []
 

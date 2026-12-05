@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import math
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from types import SimpleNamespace
 
 import numpy as np
@@ -275,16 +276,21 @@ def test_native_engine_nonpositive_stop_distance_is_absent(absent: object) -> No
     assert len(engine.pending_orders) == 1
 
 
-def test_native_engine_nan_stop_distance_is_absent() -> None:
+@pytest.mark.parametrize("nan_cell", [NAN, "nan", Decimal("NaN")])
+def test_native_engine_nan_stop_distance_is_absent(nan_cell: object) -> None:
     """A NaN cell is pandas' missing marker — "no distance on this bar",
-    exactly like a missing stop_loss; it must not refuse the order."""
+    exactly like a missing stop_loss; it must not refuse the order. Every
+    spelling that ``float()`` reads as NaN counts: ``_entry_signal_raw``
+    only filters ``pd.isna`` cells, so "nan"/``Decimal("NaN")`` arrive as
+    raw values (pre-mortem on #601)."""
     engine = _native_engine()
-    engine._create_order(_signal_row(stop_distance=NAN), 0, "LONG")
+    engine._create_order(_signal_row(stop_distance=nan_cell), 0, "LONG")
     assert len(engine.pending_orders) == 1
 
 
 @pytest.mark.parametrize(
-    "value", [None, NAN, 0.0, -1.0, 2.5, INF, NINF, True, np.bool_(True), "abc"]
+    "value",
+    [None, NAN, "nan", Decimal("NaN"), 0.0, -1.0, 2.5, INF, NINF, True, np.bool_(True), "abc"],
 )
 def test_stop_distance_rule_is_single_sourced_across_engines(
     value: object,
@@ -341,11 +347,16 @@ def test_native_engine_zero_stop_distance_does_not_arm_atr_fallback() -> None:
     assert getattr(engine.pending_orders[0], "_atr_sizing_distance", None) is None
 
 
-def test_native_engine_absent_stop_distance_arms_atr_fallback() -> None:
+@pytest.mark.parametrize("absent_cell", [None, NAN, "nan", Decimal("NaN")])
+def test_native_engine_absent_stop_distance_arms_atr_fallback(
+    absent_cell: object,
+) -> None:
     """A truly absent ``stop_distance`` cell still arms the ``atr*``
-    sizing-distance fallback (vectorbt parity, #484)."""
+    sizing-distance fallback (vectorbt parity, #484) — including the
+    NaN spellings ``optional_distance`` normalizes to absent but
+    ``_entry_signal_raw`` does not (pre-mortem on #601)."""
     engine = _engine_with_atr_column()
-    engine._create_order(_signal_row(atr=2.0), 0, "LONG")
+    engine._create_order(_signal_row(stop_distance=absent_cell, atr=2.0), 0, "LONG")
     assert getattr(engine.pending_orders[0], "_atr_sizing_distance", None) == pytest.approx(2.0)
 
 
@@ -439,8 +450,12 @@ def test_position_qty_refuses_boolean(bad: object) -> None:
         _position_qty({"qty": bad})
 
 
-@pytest.mark.parametrize("bad", [True, np.bool_(True), INF, NINF])
-def test_new_closed_bars_refuses_bad_close(bad: object) -> None:
+@pytest.mark.parametrize("bad", [True, np.bool_(True), INF, NINF, "abc"])
+def test_new_closed_bars_skips_bad_close(bad: object) -> None:
+    """An unusable close skips that bar and reports it — it must not fail
+    the whole walk, or one corrupt bar stops the trail on every later bar
+    and re-fails every pass while it stays the newest closed bar
+    (pre-mortem on #601)."""
     opened = datetime(2024, 1, 1, 0, 0, tzinfo=timezone.utc)
     frame = pd.DataFrame(
         {
@@ -451,14 +466,42 @@ def test_new_closed_bars_refuses_bad_close(bad: object) -> None:
     bar_length = timedelta(minutes=1)
     moment = opened + timedelta(minutes=2)
     entered_at = opened - timedelta(minutes=1)
-    with pytest.raises(_TrailingFailure):
-        LiveTrailingStopManager._new_closed_bars(
-            frame,
-            bar_length=bar_length,
-            moment=moment,
-            entered_at=entered_at,
-            after=None,
-        )
+    bars, unusable = LiveTrailingStopManager._new_closed_bars(
+        frame,
+        bar_length=bar_length,
+        moment=moment,
+        entered_at=entered_at,
+        after=None,
+    )
+    assert bars == []
+    assert unusable == [(opened, bad)]
+
+
+def test_new_closed_bars_trails_past_a_bad_close() -> None:
+    """Good bars around a corrupt one still feed the trail."""
+    opened = datetime(2024, 1, 1, 0, 0, tzinfo=timezone.utc)
+    frame = pd.DataFrame(
+        {
+            "timestamp": [
+                opened,
+                opened + timedelta(minutes=1),
+                opened + timedelta(minutes=2),
+            ],
+            "close": pd.Series([100.0, "abc", 102.0], dtype=object),
+        }
+    )
+    bars, unusable = LiveTrailingStopManager._new_closed_bars(
+        frame,
+        bar_length=timedelta(minutes=1),
+        moment=opened + timedelta(minutes=4),
+        entered_at=opened - timedelta(minutes=1),
+        after=None,
+    )
+    assert bars == [
+        (opened, 100.0),
+        (opened + timedelta(minutes=2), 102.0),
+    ]
+    assert [raw for _, raw in unusable] == ["abc"]
 
 
 # ── pre-submit caps / balance: broker leverage & margin ──────────────────────
@@ -562,3 +605,37 @@ def test_optional_distance_callers_are_pinned() -> None:
         "risk/engine.py",
         "runner/engine_pkg/trading_engine.py",
     }
+
+
+def test_usable_cap_number_callers_are_pinned() -> None:
+    """``_usable_cap_number`` degrades every unusable broker/setting figure
+    to ``None`` — safe only for callers whose own fallback is the safe
+    direction. Pin the caller set so a new reader cannot inherit the
+    degrade silently (pre-mortem on #601)."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    pattern = re.compile(r"_usable_cap_number\(")
+    callers = set()
+    for path in root.rglob("*.py"):
+        if "__pycache__" in path.parts or path.name == Path(__file__).name:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        rel = path.relative_to(root).as_posix()
+        if pattern.search(text):
+            callers.add(rel)
+    # The helper is private to pre_submit_caps; every call site must live
+    # in one of its three documented degrade paths.
+    assert callers == {"live_runner/pre_submit_caps.py"}
+    source = (root / "live_runner/pre_submit_caps.py").read_text(encoding="utf-8")
+    sections = re.split(r"\n(?=(?:async )?def )", source)
+    calling = {
+        re.match(r"(?:async )?def (\w+)", section).group(1)
+        for section in sections
+        if pattern.search(section) and "def _usable_cap_number" not in section.split("\n", 1)[0]
+    }
+    assert calling == {"safe_max_leverage", "_safe_used_margin", "_adapter_qty_step"}
