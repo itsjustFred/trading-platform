@@ -491,6 +491,12 @@ class AlertLogHandler(logging.Handler):
                 # set, set by the callers whose findings are nested) joins the
                 # scope keys so a SECOND changed set on the same account is not
                 # suppressed as a repeat of the first inside the dedup window.
+                # Contract for callers setting it: the digest must come from the
+                # finding set's stable identity fields only (see
+                # ``live_runner/broker_reconciliation.py::_finding_signature``),
+                # never from per-pass-varying values, or the two failure modes
+                # this key avoids - paging every pass, and a muted first page -
+                # both come back.
                 scope = {
                     key: data.get(key)
                     for key in (

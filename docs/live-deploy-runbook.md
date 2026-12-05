@@ -820,9 +820,9 @@ failing read whose message carries an elapsed time or timestamp does not read
 as a change every pass. While the set repeats the
 pass logs a plain INFO line (no alert
 marker - a marker would bypass the alert sink's level floor and page every
-pass) and re-pages on a bounded cadence
-(`live_runner/broker_reconciliation.py::POSITION_FINDING_REPAGE_EVERY`, 12
-passes) so a set nobody acts on cannot go quiet; the served report
+pass) and re-pages on a bounded wall-clock cadence
+(`live_runner/broker_reconciliation.py::POSITION_FINDING_REPAGE_SECONDS`,
+one page per hour while the set holds) so a set nobody acts on cannot go quiet; the served report
 carries the set itself on every pass. Disabling reconciliation for an account
 clears the alert memory with the streak, so re-enabling it re-pages the first
 drifted pass. They mark the report

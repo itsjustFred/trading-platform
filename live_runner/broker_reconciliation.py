@@ -102,11 +102,17 @@ RECONCILIATION_REPORT_FILENAME = "broker_reconciliation_report.json"
 #: constants so a typo cannot split one logical value across findings.
 #: Bounded re-page cadence for a per-position finding set that stays
 #: unchanged: a changed set pages immediately, an unchanged one logs a
-#: marker-less INFO line, and every Nth unchanged pass pages again so a set
-#: nobody acts on cannot go quiet while the report stays `ok: false`. Twelve
-#: passes at the default 300 s interval is an hour, and the sink's own 300 s
-#: dedup window has long passed by then.
-POSITION_FINDING_REPAGE_EVERY = 12
+#: marker-less INFO line, and one page per this many seconds pages again while
+#: the set holds, so a set nobody acts on cannot go quiet while the report
+#: stays `ok: false`. Wall clock, not passes: an account configured at the
+#: 24 hour interval would otherwise re-page once a fortnight. The sink's own
+#: 300 s dedup window has always passed by the next page.
+POSITION_FINDING_REPAGE_SECONDS = 3600.0
+#: Minimum gap between two ``account_type`` unreadable pages for one account.
+#: A marker-bearing warning bypasses the alert sink's level floor, and the
+#: cTrader adapter's own negative cache holds the unreadable read for 60 s, so
+#: one page per window is the honest cadence.
+ACCOUNT_TYPE_UNREADABLE_RELOG_SECONDS = 60.0
 RESOLVED_VIA_PERSISTED = "persisted"
 RESOLVED_VIA_RESOLVER = "resolver"
 #: The account type that runs the per-position pass, mirroring the values
@@ -1040,9 +1046,14 @@ class BrokerReconciliationManager:
         # report-only pass alerts on CHANGE, not on every pass.
         self._position_finding_signatures: dict[str, str] = {}
         # Consecutive passes this account's position-finding set went
-        # unchanged, so a set nobody acts on re-pages on a bounded cadence
-        # instead of going quiet after one page.
+        # unchanged, and the monotonic instant that streak started: a set
+        # nobody acts on re-pages on a bounded wall-clock cadence instead of
+        # going quiet after one page.
         self._position_finding_repeats: dict[str, int] = {}
+        self._position_finding_unchanged_since: dict[str, float] = {}
+        # Last monotonic instant each account's account_type-unreadable
+        # warning paged, so one page per negative window.
+        self._account_type_unreadable_paged_at: dict[str, float] = {}
         # The report-only per-position phase's in-flight reads, kept apart from
         # ``_pending_reads`` on purpose: a hung order-list read there must not
         # make the NET pass unreadable and count a streak that halts entries
@@ -1261,16 +1272,25 @@ class BrokerReconciliationManager:
             # unreported for the adapter's whole negative-cache window with no
             # trace. Alpaca and every adapter without the concept of an account
             # type stay silent - they are not in a degraded mode.
-            logger.warning(
-                "Broker reconciliation could not read the account type; "
-                "per-position check skipped",
-                extra={
-                    "data": {
-                        "alert": "broker_reconciliation_account_type_unreadable",
-                        "account_id": account_id,
-                    }
-                },
-            )
+            now_monotonic = asyncio.get_running_loop().time()
+            last_paged = self._account_type_unreadable_paged_at.get(account_id)
+            if (
+                last_paged is None
+                or now_monotonic - last_paged >= ACCOUNT_TYPE_UNREADABLE_RELOG_SECONDS
+            ):
+                self._account_type_unreadable_paged_at[account_id] = now_monotonic
+                logger.warning(
+                    "Broker reconciliation could not read the account type; "
+                    "per-position check skipped",
+                    extra={
+                        "data": {
+                            "alert": (
+                                "broker_reconciliation_account_type_unreadable"
+                            ),
+                            "account_id": account_id,
+                        }
+                    },
+                )
         if account_type != HEDGED_ACCOUNT_TYPE:
             if (
                 account_type is not None
@@ -1324,9 +1344,22 @@ class BrokerReconciliationManager:
             # ``reconcile_account`` - the loop catches exceptions, not a hang,
             # and every later account's pass would stall behind this one with
             # no log naming the account. A read that outlives its timeout
-            # leaves its task tracked in the report-only phase's own set, so
-            # the next pass fails the resolver path closed instead of piling
-            # threads onto a starved executor.
+            # leaves its task tracked in the report-only phase's own set, and
+            # the NEXT pass refuses to re-issue it while that task is alive:
+            # without the guard each pass would pile another thread onto the
+            # shared executor until the net path's own unbounded read queues.
+            if any(not task.done() for task in pending):
+                return [
+                    _finding(
+                        "position_attribution_unreadable",
+                        account_id=account_id,
+                        error=(
+                            "a previous ledger read for this account is still "
+                            "in flight; the per-position check is unverified"
+                        ),
+                        reason="read_in_flight",
+                    )
+                ]
             lots = await _shielded_read(
                 asyncio.to_thread(
                     list_live_account_open_position_lots, account_id
@@ -1988,11 +2021,11 @@ class BrokerReconciliationManager:
             # net-per-symbol floor alone decides entry halts. The alerting
             # cadence has three states: a CHANGED set pages; an unchanged set
             # logs a marker-less INFO (a marker would page every pass, the
-            # fatigue this shape exists to avoid) on a bounded cadence - every
-            # POSITION_FINDING_REPAGE_EVERY passes - so a set nobody acts on
-            # cannot go quiet forever; and a clean pass clears the memory so
-            # the same drift alerting again is a change. The report carries the
-            # set itself on every pass.
+            # fatigue this shape exists to avoid) on a bounded cadence - one
+            # page per POSITION_FINDING_REPAGE_SECONDS of unchanged set - so a
+            # set nobody acts on cannot go quiet forever; and a clean pass
+            # clears the memory so the same drift alerting again is a change.
+            # The report carries the set itself on every pass.
             # The dedupe key carries only the findings' stable identity
             # fields (kind, symbol, signal/deployment/position ids, reason).
             # A per-pass-varying value - a broker price, a generated timestamp,
@@ -2002,15 +2035,21 @@ class BrokerReconciliationManager:
             signature = _finding_signature(position_findings)
             changed = self._position_finding_signatures.get(account_id) != signature
             self._position_finding_signatures[account_id] = signature
+            loop_now = asyncio.get_running_loop().time()
             unchanged_passes = 0 if changed else (
                 self._position_finding_repeats.get(account_id, 0) + 1
             )
             self._position_finding_repeats[account_id] = unchanged_passes
+            if changed:
+                self._position_finding_unchanged_since[account_id] = loop_now
             re_page = (
                 not changed
-                and unchanged_passes > 0
-                and unchanged_passes % POSITION_FINDING_REPAGE_EVERY == 0
+                and loop_now
+                - self._position_finding_unchanged_since.get(account_id, loop_now)
+                >= POSITION_FINDING_REPAGE_SECONDS
             )
+            if re_page:
+                self._position_finding_unchanged_since[account_id] = loop_now
             if changed or re_page:
                 logger.error(
                     "Broker reconciliation found per-position mismatches",
@@ -2060,6 +2099,7 @@ class BrokerReconciliationManager:
         else:
             self._position_finding_signatures.pop(account_id, None)
             self._position_finding_repeats.pop(account_id, None)
+            self._position_finding_unchanged_since.pop(account_id, None)
             if streak == 0 and account_id in self._reports:
                 logger.info(
                     "Broker reconciliation recovered",
@@ -2112,6 +2152,7 @@ class BrokerReconciliationManager:
                 self._reports.pop(account_id, None)
                 self._position_finding_signatures.pop(account_id, None)
                 self._position_finding_repeats.pop(account_id, None)
+                self._position_finding_unchanged_since.pop(account_id, None)
                 for reads in (self._pending_reads, self._position_pending_reads):
                     if all(task.done() for task in reads.get(account_id, ())):
                         reads.pop(account_id, None)
@@ -2153,6 +2194,7 @@ class BrokerReconciliationManager:
             # has to read as a CHANGE, or its ERROR alert would never fire.
             self._position_finding_signatures.pop(account_id, None)
             self._position_finding_repeats.pop(account_id, None)
+            self._position_finding_unchanged_since.pop(account_id, None)
         self.write_report()
         return reports
 

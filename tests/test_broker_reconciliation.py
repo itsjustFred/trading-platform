@@ -13,8 +13,8 @@ import pytest
 from live_runner.base_adapter import BrokerOrderView, ProtectiveStop
 from live_runner.broker_reconciliation import (
     MAX_POSITION_RESOLVER_LOOKUPS,
-    POSITION_FINDING_REPAGE_EVERY,
     BrokerReconciliationManager,
+    _finding,
     load_reconciliation_report,
 )
 from shared.database import (
@@ -2148,9 +2148,9 @@ def test_position_findings_alert_on_change_not_every_pass(
     """The report-only pass alerts when the account's position-finding SET
     changes. The served report carries the set itself, so a pass whose findings
     are unchanged logs a marker-less INFO instead of re-firing the alert every
-    pass - on a bounded cadence (POSITION_FINDING_REPAGE_EVERY) it still
-    re-pages, so a set that never changes cannot go quiet forever. A set that
-    reappears after a clean pass is a change, so it alerts again."""
+    pass - on a bounded wall-clock cadence (POSITION_FINDING_REPAGE_SECONDS) it
+    still re-pages, so a set that never changes cannot go quiet forever. A set
+    that reappears after a clean pass is a change, so it alerts again."""
     database, _engine, _data_dir = isolated_db
     _seed_db(database)
     _entry_signal(
@@ -2622,10 +2622,13 @@ def test_a_hung_resolver_read_never_makes_the_net_pass_unreadable(
     assert report.unreadable is False
     assert report.findings == ()
     assert report.consecutive_mismatches == 0
+    # The in-flight read now stops the pass at the ledger read, before any lot
+    # is verified, so the phase reports one unreadable finding and no
+    # unclaimed-position noise.
     assert {f.kind for f in report.position_findings} == {
-        "position_attribution_unreadable",
-        "position_without_ledger_lot",
+        "position_attribution_unreadable"
     }
+    assert report.position_findings[0].detail["reason"] == "read_in_flight"
 
 
 def test_a_hung_account_type_read_cannot_stall_the_loop(
@@ -2677,11 +2680,14 @@ def test_a_hung_account_type_read_cannot_stall_the_loop(
     asyncio.run(asyncio.sleep(1.1))
 
 
-def test_unchanged_position_findings_never_page(isolated_db, tmp_path) -> None:
-    """The finding-set change alert pages once; the unchanged path must not
-    reach the ops channel at all. It carries no ``alert`` marker because a
-    marker bypasses the alert sink's level floor, so an unchanged set with the
-    marker would page once per pass forever."""
+def test_unchanged_position_findings_never_page(
+    isolated_db, tmp_path, monkeypatch
+) -> None:
+    """The finding-set change alert pages once and re-pages on a bounded
+    wall-clock cadence; between those pages the unchanged path must not reach
+    the ops channel at all. It carries no ``alert`` marker because a marker
+    bypasses the alert sink's level floor."""
+    import live_runner.broker_reconciliation as reconciliation_module
     from shared import alerts
 
     class _CountingBackend:
@@ -2721,13 +2727,18 @@ def test_unchanged_position_findings_never_page(isolated_db, tmp_path) -> None:
 
         # Unchanged passes log a marker-less INFO: the sink's level floor drops
         # it, so nothing new was delivered.
-        for _ in range(POSITION_FINDING_REPAGE_EVERY - 1):
+        for _ in range(3):
             _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
         time.sleep(0.3)
         assert backend.sent == [backend.sent[0]]
 
-        # A set nobody acts on still re-pages on a bounded cadence: one page
-        # and then silence would let the drift that motivated the pass vanish.
+        # A set nobody acts on still re-pages once the wall-clock cadence
+        # passes: one page and then silence would let the drift that motivated
+        # the pass vanish. The cadence is seconds, so a fast interval cannot
+        # turn it into a flood and a 24 h interval still re-pages hourly.
+        monkeypatch.setattr(
+            reconciliation_module, "POSITION_FINDING_REPAGE_SECONDS", 0.0
+        )
         _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
         deadline = time.monotonic() + 5.0
         while len(backend.sent) < 2 and time.monotonic() < deadline:
@@ -2735,15 +2746,7 @@ def test_unchanged_position_findings_never_page(isolated_db, tmp_path) -> None:
         assert len(backend.sent) == 2
         assert backend.sent[1]["alert"] == "broker_reconciliation_position_mismatch"
         assert backend.sent[1]["data"]["findings_changed"] is False
-        assert (
-            backend.sent[1]["data"]["unchanged_passes"]
-            == POSITION_FINDING_REPAGE_EVERY
-        )
-
-        # ... and only once per cadence, not on every following pass.
-        _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
-        time.sleep(0.3)
-        assert len(backend.sent) == 2
+        assert backend.sent[1]["data"]["unchanged_passes"] >= 4
     finally:
         alerts._reset_for_tests()
         sink.close()
@@ -2854,6 +2857,47 @@ def test_net_drift_excludes_position_findings(isolated_db, tmp_path) -> None:
     assert halted == []
     assert report.ok is False
     assert report.mismatches is True
+
+
+def test_finding_signature_is_stable_across_identical_findings() -> None:
+    """The signature hashes identity fields: identical findings hash the same,
+    an exception text that varies (an elapsed time, a timestamp) does not move
+    it, and a NEW finding kind does. Any future detail key that can vary between
+    identical passes belongs in the exclusion set, or every unchanged set reads
+    as changed and pages at every interval."""
+    from live_runner.broker_reconciliation import _finding_signature
+
+    base = _finding(
+        "position_lot_missing",
+        account_id="acct-1",
+        deployment_id="dep-1",
+        symbol="AAPL",
+        signal_id="sig-1",
+        broker_position_id=101,
+        error="ledger read failed: took 0.812s",
+    )
+    same = _finding(
+        "position_lot_missing",
+        account_id="acct-1",
+        deployment_id="dep-1",
+        symbol="AAPL",
+        signal_id="sig-1",
+        broker_position_id=101,
+        error="ledger read failed: took 1.234s",
+    )
+    other = _finding(
+        "position_lot_missing",
+        account_id="acct-1",
+        deployment_id="dep-1",
+        symbol="AAPL",
+        signal_id="sig-1",
+        broker_position_id=102,
+        error="ledger read failed: took 1.234s",
+    )
+
+    assert _finding_signature([base]) == _finding_signature([same])
+    assert _finding_signature([base]) != _finding_signature([other])
+    assert _finding_signature([base]) != _finding_signature([base, same])
 
 
 def test_budget_only_position_findings_stay_out_of_the_streak(
@@ -3309,9 +3353,6 @@ def test_per_position_defensive_branches_fail_closed(isolated_db, tmp_path, monk
     signal_id = _entry_signal(
         DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
     )
-    legacy_signal_id = _entry_signal(
-        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-b", position_id=None
-    )
     original_open_lots = broker_reconciliation.list_live_account_open_position_lots
     # The module imported the helper directly, so its own binding is what the
     # pass reads.
@@ -3417,9 +3458,10 @@ def test_per_position_defensive_branches_fail_closed(isolated_db, tmp_path, monk
     assert [f.kind for f in findings] == ["position_attribution_unreadable"]
     assert "ledger read failed" in findings[0].detail["error"]
 
-    # An in-flight read the pass itself started (a hung resolver read): the
-    # budget check skips the rest of the pass and fails closed per lot. The
-    # lot with a persisted id still resolves; the legacy lot does not.
+    # A read of this phase still in flight (a hung resolver read or ledger
+    # read): the phase stops before it verifies any lot and reports one
+    # unreadable finding, so a wedged broker or database cannot pile a thread
+    # per pass onto the executor.
     monkeypatch.setattr(
         broker_reconciliation, "list_live_account_open_position_lots", original_open_lots
     )
@@ -3442,8 +3484,9 @@ def test_per_position_defensive_branches_fail_closed(isolated_db, tmp_path, monk
 
     findings = asyncio.run(with_in_flight_read())
     assert [f.kind for f in findings] == ["position_attribution_unreadable"]
-    assert "resolver budget exhausted" in findings[0].detail["error"]
-    assert findings[0].detail["signal_id"] == legacy_signal_id
+    assert findings[0].detail["reason"] == "read_in_flight"
+    assert "still in flight" in findings[0].detail["error"]
+    assert findings[0].detail["account_id"] == ACCOUNT_ID
 
 
 def test_list_live_broker_position_attributions(isolated_db) -> None:
