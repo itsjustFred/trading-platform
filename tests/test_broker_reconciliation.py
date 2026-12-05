@@ -2115,6 +2115,12 @@ def test_reconcile_once_forgets_an_account_that_left(
     manager._pending_reads["gone-net"] = set()
     manager._position_pending_reads["gone-position"] = set()
     manager._position_finding_signatures["gone-alerts"] = "[]"
+    # The page gate is keyed (marker, account), so it must be pruned by that
+    # key, not by the bare account id: a recreated deployment on the same
+    # account would inherit a stale timestamp and mute its first skip page.
+    manager._alert_paged_at["a-marker|gone-alerts"] = 0.0
+    manager._alert_paged_at["b-marker|gone-alerts"] = 0.0
+    manager._alert_paged_at["b-marker|kept"] = 0.0
 
     _reconcile(manager, [], {})
 
@@ -2124,6 +2130,7 @@ def test_reconcile_once_forgets_an_account_that_left(
     # must not inherit a remembered finding set, or its first drifted pass
     # would read as "unchanged" and never raise the ERROR alert.
     assert manager._position_finding_signatures == {}
+    assert manager._alert_paged_at == {"b-marker|kept": 0.0}
 
     async def prune_with_a_read_still_running() -> None:
         still_running: set[asyncio.Task] = {
@@ -3396,6 +3403,43 @@ def test_a_skipped_pass_serves_position_check_verified_false(
     assert verified.position_check_verified is True
 
 
+def test_an_unreadable_broker_pass_serves_position_check_verified_false(
+    isolated_db, tmp_path
+) -> None:
+    """The whole account being unreadable means nothing was verified: the
+    verification flag must not live off a previous pass's True, or a broker
+    outage would serve a green verification while per-position drift stays
+    invisible."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
+    )
+
+    deployment = _deployment()
+    healthy = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    verified = _reconcile(manager, [deployment], {ACCOUNT_ID: healthy})[ACCOUNT_ID]
+    assert verified.position_check_verified is True
+
+    broken = FakeHedgedAdapter(
+        positions=None,
+        orders=[],
+        stops_supported=False,
+        positions_error=RuntimeError("broker unreachable"),
+    )
+    unreadable = _reconcile(manager, [deployment], {ACCOUNT_ID: broken})[ACCOUNT_ID]
+    assert unreadable.findings
+    assert unreadable.position_findings == ()
+    assert unreadable.unreadable is True
+    assert unreadable.position_check_verified is False
+
+
 def test_the_written_report_survives_a_non_json_detail(isolated_db, tmp_path) -> None:
     """The report writer hardens its dump the way the signature does: a finding
     detail a future ledger read cannot serialise (a Decimal, a UUID) must not
@@ -3423,6 +3467,46 @@ def test_the_written_report_survives_a_non_json_detail(isolated_db, tmp_path) ->
 
     payload = json.loads(manager.report_path.read_text(encoding="utf-8"))
     assert payload["accounts"][ACCOUNT_ID]["ok"] is False
+
+
+def test_a_second_skip_page_is_gated_per_window(isolated_db, tmp_path, caplog) -> None:
+    """Each marker-bearing skip warning is gated to one page per account per
+    window: an adapter reporting an unknown account type on every pass pages
+    once, not once per pass, and the runbook's cadence claim holds."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        account_type="hedging_typo",
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    with caplog.at_level("WARNING"):
+        _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
+        first = [
+            record
+            for record in caplog.records
+            if getattr(record, "data", {}).get("alert")
+            == "broker_reconciliation_account_type_unknown"
+        ]
+        caplog.clear()
+        _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
+        second = [
+            record
+            for record in caplog.records
+            if getattr(record, "data", {}).get("alert")
+            == "broker_reconciliation_account_type_unknown"
+        ]
+
+    assert len(first) == 1
+    assert second == []
 
 
 def test_hedged_adapter_without_the_resolver_stays_per_symbol_only(

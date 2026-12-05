@@ -1334,6 +1334,34 @@ class BrokerReconciliationManager:
         Netted accounts, unreadable account types and adapters without the
         resolver keep the per-symbol check only.
         """
+        if any(not task.done() for task in pending):
+            # FIRST, ahead of every read this phase issues: a read that
+            # outlived its timeout leaves its task in ``pending``, and without a
+            # guard at the top one more read would be issued per pass, stacking
+            # threads on the shared executor until the read's own internal
+            # timeout lands and delaying every later account's net pass.
+            self._position_verified[account_id] = False
+            logger.info(
+                "Broker reconciliation per-position pass could not verify",
+                extra={
+                    "data": {
+                        "account_id": account_id,
+                        "verified": False,
+                        "reason": "read_in_flight",
+                    }
+                },
+            )
+            return [
+                _finding(
+                    "position_attribution_unreadable",
+                    account_id=account_id,
+                    error=(
+                        "a read of this account's per-position phase is still "
+                        "in flight; the check is unverified"
+                    ),
+                    reason="read_in_flight",
+                )
+            ]
         if not snapshot.readable:
             # The whole account is unreadable, so nothing was verified.
             self._position_verified[account_id] = False
@@ -1391,9 +1419,14 @@ class BrokerReconciliationManager:
                 # pass would silently stop running on accounts it should
                 # cover, so the observed value is logged instead.
                 self._position_verified[account_id] = False
-                logger.warning(
-                    "Broker reconciliation saw an unknown account type "
-                    f"{account_type!r}; per-position check skipped",
+                if self._page_due(
+                    "broker_reconciliation_account_type_unknown",
+                    account_id,
+                    POSITION_SKIP_RELOG_SECONDS,
+                ):
+                    logger.warning(
+                        "Broker reconciliation saw an unknown account type "
+                        f"{account_type!r}; per-position check skipped",
                     extra={
                         "data": {
                             "alert": (
@@ -1449,29 +1482,6 @@ class BrokerReconciliationManager:
             # the NEXT pass refuses to re-issue it while that task is alive:
             # without the guard each pass would pile another thread onto the
             # shared executor until the net path's own unbounded read queues.
-            if any(not task.done() for task in pending):
-                self._position_verified[account_id] = False
-                logger.info(
-                    "Broker reconciliation per-position pass could not verify",
-                    extra={
-                        "data": {
-                            "account_id": account_id,
-                            "verified": False,
-                            "reason": "read_in_flight",
-                        }
-                    },
-                )
-                return [
-                    _finding(
-                        "position_attribution_unreadable",
-                        account_id=account_id,
-                        error=(
-                            "a previous ledger read for this account is still "
-                            "in flight; the per-position check is unverified"
-                        ),
-                        reason="read_in_flight",
-                    )
-                ]
             lots = await _shielded_read(
                 asyncio.to_thread(
                     list_live_account_open_position_lots, account_id
@@ -2105,6 +2115,11 @@ class BrokerReconciliationManager:
                         },
                     )
 
+        if any(f.kind == "broker_state_unreadable" for f in findings):
+            # The whole account was unreadable, so the per-position phase never
+            # ran: a stale True would serve a green verification for an account
+            # nothing verified.
+            self._position_verified[account_id] = False
         if net_drift:
             log = logger.error if streak >= config.consecutive_mismatches else logger.warning
             log(
@@ -2236,11 +2251,12 @@ class BrokerReconciliationManager:
             # again) but NOT the verification flag: it records what the LAST
             # pass did, and a clean pass that verified the book is exactly the
             # state a reader wants to see. An account that leaves the
-            # reconciliation scope forgets it with the rest.
+            # reconciliation scope forgets it with the rest. The page gate also
+            # stays: clearing it here would make every per-pass marker warning
+            # page on every pass, which is the flood the gate exists to stop.
             self._position_finding_signatures.pop(account_id, None)
             self._position_finding_repeats.pop(account_id, None)
             self._position_finding_unchanged_since.pop(account_id, None)
-            self._alert_paged_at.pop(account_id, None)
             self._position_mismatch_paged_at.pop(account_id, None)
             if streak == 0 and account_id in self._reports:
                 logger.info(
@@ -2296,7 +2312,11 @@ class BrokerReconciliationManager:
                 self._position_finding_signatures.pop(account_id, None)
                 self._position_finding_repeats.pop(account_id, None)
                 self._position_finding_unchanged_since.pop(account_id, None)
-                self._alert_paged_at.pop(account_id, None)
+                self._alert_paged_at = {
+                    key: value
+                    for key, value in self._alert_paged_at.items()
+                    if not key.endswith(f"|{account_id}")
+                }
                 self._position_mismatch_paged_at.pop(account_id, None)
                 self._position_verified.pop(account_id, None)
                 for reads in (self._pending_reads, self._position_pending_reads):
@@ -2341,7 +2361,11 @@ class BrokerReconciliationManager:
             self._position_finding_signatures.pop(account_id, None)
             self._position_finding_repeats.pop(account_id, None)
             self._position_finding_unchanged_since.pop(account_id, None)
-            self._alert_paged_at.pop(account_id, None)
+            self._alert_paged_at = {
+                key: value
+                for key, value in self._alert_paged_at.items()
+                if not key.endswith(f"|{account_id}")
+            }
             self._position_mismatch_paged_at.pop(account_id, None)
             self._position_verified.pop(account_id, None)
         self.write_report()
