@@ -882,9 +882,9 @@ def test_an_auth_blocked_ctrader_halt_is_reported_unenforceable_every_tick(
     The entry gate still refuses from the database; the tick must also keep
     saying the broker-side halt cannot be enforced instead of going quiet.
     """
-    from shared.database import (
+    from live_runner.accounts_store import ensure_live_account
+    from live_runner.control_state import (
         KILL_SWITCH_GLOBAL_SCOPE,
-        ensure_live_account,
         set_live_kill_switch,
     )
 

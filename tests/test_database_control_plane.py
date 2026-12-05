@@ -10,10 +10,11 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import create_engine, text
 
-from shared.database import LiveExecutionModel, update_service_status
 from shared.db import core as _db_core
 from shared.db.core import _prune_duplicate_submission_claims
+from shared.db.live_models import LiveExecutionModel
 from shared.models import Service, ServiceStatus, ServiceType
+from shared.services_store import update_service_status
 
 
 def test_paused_service_is_an_atomic_floor_against_a_failed_write(
@@ -248,7 +249,7 @@ def _marker_signal_row(
     *,
     deployment_id: str = "dep-1",
 ):
-    from shared.database import LiveSignalModel
+    from shared.db.live_models import LiveSignalModel
 
     return LiveSignalModel(
         id=signal_id,
@@ -578,7 +579,10 @@ def test_adapter_state_rejects_pipe_in_key_parts(isolated_db_sandbox) -> None:
 def test_list_live_control_audit_created_after_bounds_window(
     isolated_db_sandbox,
 ) -> None:
-    from shared.database import list_live_control_audit, record_live_control_audit
+    from live_runner.control_state import (
+        list_live_control_audit,
+        record_live_control_audit,
+    )
 
     record_live_control_audit(
         action="t_created_after_probe",
@@ -620,7 +624,7 @@ def _scoped_stop_signal_row(
     metadata: dict | None = None,
 ):
     """One ``live_signals`` row for the scoped-STOPPED ref helpers (#422)."""
-    from shared.database import LiveSignalModel
+    from shared.db.live_models import LiveSignalModel
 
     return LiveSignalModel(
         id=signal_id,
@@ -784,19 +788,18 @@ def test_list_live_deployment_signal_symbols_with_no_deployment_ids_reads_nothin
     either way, so the only thing that can pin the guard is the absence of
     the read.
     """
-    database, _, _ = isolated_db_sandbox
-    from shared.database import list_live_deployment_signal_symbols
+    from live_runner.ledger import store as ledger_store
 
     inits = 0
-    real_init_db = database.init_db
+    real_init_db = ledger_store.init_db
 
     def _counting_init_db() -> None:
         nonlocal inits
         inits += 1
         real_init_db()
 
-    monkeypatch.setattr(database, "init_db", _counting_init_db)
+    monkeypatch.setattr(ledger_store, "init_db", _counting_init_db)
 
-    assert list_live_deployment_signal_symbols([]) == ({}, set())
-    assert list_live_deployment_signal_symbols(["", "  "]) == ({}, set())
+    assert ledger_store.list_live_deployment_signal_symbols([]) == ({}, set())
+    assert ledger_store.list_live_deployment_signal_symbols(["", "  "]) == ({}, set())
     assert inits == 0, "an empty id list must not open a session"

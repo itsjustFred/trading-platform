@@ -1196,34 +1196,9 @@ class TestViewerSlippageWiring:
         import viewer.http_helpers
         import viewer.main as viewer_app_module
         import viewer.routers.backtests
-        import viewer.routers.optimizations
-        from viewer import core as legacy_module
+        from tests.conftest import patch_viewer_dir_constants
 
-        dir_values = {
-            "DATA_DIR": tmp_path,
-            "BACKTESTS_DIR": tmp_path / "backtests",
-            "LOG_DIR": tmp_path / "logs",
-            "LOGS_DIR": tmp_path / "logs",
-            "TASK_LOGS_DIR": tmp_path / "logs" / "tasks",
-            "OPTIMIZATIONS_DIR": tmp_path / "optimizations",
-            "PORTFOLIOS_DIR": tmp_path / "portfolios",
-        }
-        for module, names in (
-                (
-                viewer.http_helpers,
-                (
-                    "DATA_DIR",
-                    "BACKTESTS_DIR",
-                    "LOG_DIR",
-                    "TASK_LOGS_DIR",
-                    "PORTFOLIOS_DIR",
-                ),
-            ),
-            (viewer.routers.optimizations, ("OPTIMIZATIONS_DIR",)),
-            (legacy_module, tuple(dir_values)),
-        ):
-            for name in names:
-                monkeypatch.setattr(module, name, dir_values[name])
+        patch_viewer_dir_constants(monkeypatch, tmp_path)
         viewer.http_helpers.DATA_TASKS.clear()
 
         captured: dict[str, Any] = {}

@@ -24,12 +24,37 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 import numpy as np
 import pytest
 from alpaca.trading.enums import OrderSide, OrderStatus, OrderType, TimeInForce
+from sqlalchemy import text
+from sqlmodel import (
+    SQLModel,
+    select,
+)
 
+from live_runner.accounts_store import ensure_live_account
 from live_runner.base_adapter import BaseLiveAdapter, LiveQuote, is_order_not_submitted
+from live_runner.deployments_store import create_live_deployment
+from live_runner.ledger.store import (
+    _insert_live_execution_locked,
+    find_live_signal_id_by_broker_order_id,
+    get_live_signal_broker_order_id,
+    get_live_signal_filled_qty,
+    get_live_signal_reconciliation_cursor,
+    get_live_signal_timestamp,
+    list_live_signal_ids_for_reconciliation,
+    list_live_signal_ids_missing_executions,
+    save_live_execution,
+    save_live_execution_up_to_cumulative,
+    save_live_signal,
+    set_live_signal_broker_order_id,
+)
 from risk.config import RiskConfig
 from risk.engine import RiskEngine
 from risk.models import TradeSignal
 from shared.db import core as _db_core
+from shared.db.live_models import (
+    LiveExecutionModel,
+    LiveSignalModel,
+)
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.conftest import seed_live_deployments
 from tests.fakes import ctrader as ctrader_fakes
@@ -3116,8 +3141,9 @@ def test_alpaca_invalid_action_never_persists_signal(monkeypatch):
 
 @pytest.fixture
 def isolated_db(monkeypatch, tmp_path: Path):
-    import shared.database as database
+    from tests.conftest import _live_database_namespace
 
+    database = _live_database_namespace()
     engine = _db_core.create_engine(
         f"sqlite:///{(tmp_path / 'test.db').as_posix()}",
         connect_args={"check_same_thread": False},
@@ -3142,12 +3168,12 @@ def _persist_signal(database: Any) -> LiveSignal:
         timestamp=datetime.now(timezone.utc),
         metadata={},
     )
-    database.save_live_signal(signal)
+    save_live_signal(signal)
     return signal
 
 
 def test_save_live_signal_returns_canonical_discord_claim(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     discord_message_id = "discord-123"
     first = LiveSignal(
         deployment_id="dep-1",
@@ -3166,16 +3192,16 @@ def test_save_live_signal_returns_canonical_discord_claim(isolated_db):
         metadata={"discord_message_id": discord_message_id},
     )
 
-    assert database.save_live_signal(first) == (str(first.id), True)
-    assert database.save_live_signal(second) == (str(first.id), False)
+    assert save_live_signal(first) == (str(first.id), True)
+    assert save_live_signal(second) == (str(first.id), False)
 
     with _db_core.get_session() as session:
-        rows = session.exec(database.select(database.LiveSignalModel)).all()
+        rows = session.exec(select(LiveSignalModel)).all()
     assert [row.id for row in rows] == [str(first.id)]
 
 
 def test_save_live_signal_scopes_discord_claim_by_deployment(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     discord_message_id = "discord-fanout-123"
     first = LiveSignal(
         deployment_id="dep-1",
@@ -3194,13 +3220,13 @@ def test_save_live_signal_scopes_discord_claim_by_deployment(isolated_db):
         metadata={"discord_message_id": discord_message_id},
     )
 
-    assert database.save_live_signal(first) == (str(first.id), True)
-    assert database.save_live_signal(second) == (str(second.id), True)
+    assert save_live_signal(first) == (str(first.id), True)
+    assert save_live_signal(second) == (str(second.id), True)
 
     with _db_core.get_session() as session:
         rows = session.exec(
-            database.select(database.LiveSignalModel).where(
-                database.LiveSignalModel.discord_message_id == discord_message_id
+            select(LiveSignalModel).where(
+                LiveSignalModel.discord_message_id == discord_message_id
             )
         ).all()
     assert {(row.deployment_id, row.id) for row in rows} == {
@@ -3214,9 +3240,9 @@ def _legacy_live_signal_table(database: Any, *, table_unique: bool = False) -> N
     with _db_core.ENGINE.begin() as connection:
         # Replaces whatever the fixture's `init_db()` created: these tests stage the *legacy* shape,
         # which by definition predates the deployment foreign key and the deployment-scoped indexes.
-        connection.execute(database.text("DROP TABLE IF EXISTS live_signals"))
+        connection.execute(text("DROP TABLE IF EXISTS live_signals"))
         connection.execute(
-            database.text(
+            text(
                 "CREATE TABLE live_signals ("
                 "id TEXT PRIMARY KEY, deployment_id TEXT NOT NULL, symbol TEXT NOT NULL, "
                 "action TEXT NOT NULL, theoretical_price FLOAT NOT NULL, timestamp TEXT NOT NULL, "
@@ -3227,7 +3253,7 @@ def _legacy_live_signal_table(database: Any, *, table_unique: bool = False) -> N
         )
         if not table_unique:
             connection.execute(
-                database.text(
+                text(
                     "CREATE UNIQUE INDEX uq_live_signals_discord_msg_id "
                     "ON live_signals(discord_message_id) WHERE discord_message_id IS NOT NULL"
                 )
@@ -3244,7 +3270,7 @@ def _insert_legacy_live_signal(
     metadata = {"discord_message_id": discord_message_id} if discord_message_id else {}
     with _db_core.ENGINE.begin() as connection:
         connection.execute(
-            database.text(
+            text(
                 "INSERT INTO live_signals (id, deployment_id, symbol, action, theoretical_price, "
                 "timestamp, source, broker_order_id, discord_message_id, metadata) "
                 "VALUES (:id, :deployment_id, 'EURUSD', 'buy', 1.1, :timestamp, "
@@ -3261,20 +3287,20 @@ def _insert_legacy_live_signal(
 
 
 def _run_legacy_live_signal_migration(database: Any) -> None:
-    database.SQLModel.metadata.create_all(_db_core.ENGINE)
+    SQLModel.metadata.create_all(_db_core.ENGINE)
     _db_core._migrate_schema()
 
 
 def _discord_unique_indexes(database: Any) -> dict[str, list[str]]:
     with _db_core.ENGINE.connect() as connection:
-        indexes = connection.execute(database.text("PRAGMA index_list('live_signals')")).fetchall()
+        indexes = connection.execute(text("PRAGMA index_list('live_signals')")).fetchall()
         result = {}
         for row in indexes:
             if not bool(row[2]):
                 continue
             name = str(row[1])
             columns = connection.execute(
-                database.text(f'PRAGMA index_info("{name}")')
+                text(f'PRAGMA index_info("{name}")')
             ).fetchall()
             result[name] = [str(column[2]) for column in columns]
         return {
@@ -3306,7 +3332,7 @@ def test_migration_replaces_global_discord_index_with_deployment_scope(isolated_
     }
     with _db_core.ENGINE.connect() as connection:
         sql = connection.execute(
-            database.text(
+            text(
                 "SELECT sql FROM sqlite_master WHERE type='index' "
                 "AND name='uq_live_signals_deployment_discord_msg'"
             )
@@ -3333,7 +3359,7 @@ def test_migration_allows_legacy_fanout_across_deployments(isolated_db):
     )
     with _db_core.ENGINE.begin() as connection:
         connection.execute(
-            database.text("UPDATE live_signals SET metadata = :metadata WHERE id = 'dep-2-signal'"),
+            text("UPDATE live_signals SET metadata = :metadata WHERE id = 'dep-2-signal'"),
             {"metadata": json.dumps({"discord_message_id": "fanout-message"})},
         )
 
@@ -3341,7 +3367,7 @@ def test_migration_allows_legacy_fanout_across_deployments(isolated_db):
 
     with _db_core.ENGINE.connect() as connection:
         rows = connection.execute(
-            database.text(
+            text(
                 "SELECT deployment_id, discord_message_id FROM live_signals ORDER BY deployment_id"
             )
         ).fetchall()
@@ -3365,7 +3391,7 @@ def test_migration_fails_closed_for_duplicate_composite_claim(isolated_db):
     )
     with _db_core.ENGINE.begin() as connection:
         connection.execute(
-            database.text("UPDATE live_signals SET metadata = :metadata WHERE id = 'duplicate-b'"),
+            text("UPDATE live_signals SET metadata = :metadata WHERE id = 'duplicate-b'"),
             {"metadata": json.dumps({"discord_message_id": "duplicate-message"})},
         )
 
@@ -3374,18 +3400,18 @@ def test_migration_fails_closed_for_duplicate_composite_claim(isolated_db):
 
     with _db_core.ENGINE.connect() as connection:
         foreign_keys_enabled = int(
-            connection.execute(database.text("PRAGMA foreign_keys")).scalar_one()
+            connection.execute(text("PRAGMA foreign_keys")).scalar_one()
         )
         row_count = connection.execute(
-            database.text("SELECT COUNT(*) FROM live_signals")
+            text("SELECT COUNT(*) FROM live_signals")
         ).scalar_one()
         rolled_back_claim = connection.execute(
-            database.text(
+            text(
                 "SELECT discord_message_id FROM live_signals WHERE id = 'duplicate-b'"
             )
         ).scalar_one()
         legacy_table_count = connection.execute(
-            database.text(
+            text(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' "
                 "AND name = 'live_signals__discord_legacy'"
             )
@@ -3425,7 +3451,7 @@ def test_migration_rebuilds_table_backed_global_unique_constraint(isolated_db):
     }
     with _db_core.ENGINE.connect() as connection:
         rows = connection.execute(
-            database.text(
+            text(
                 "SELECT id, deployment_id, discord_message_id FROM live_signals "
                 "ORDER BY deployment_id"
             )
@@ -3448,16 +3474,16 @@ def test_migration_rebuild_preserves_live_execution_foreign_key(isolated_db):
     with _db_core.ENGINE.begin() as connection:
         # Replaces the fixture's table: the point is a minimal legacy one whose only feature is the
         # child foreign key the rebuild must not rewrite.
-        connection.execute(database.text("DROP TABLE IF EXISTS live_executions"))
+        connection.execute(text("DROP TABLE IF EXISTS live_executions"))
         connection.execute(
-            database.text(
+            text(
                 "CREATE TABLE live_executions ("
                 "id TEXT PRIMARY KEY, signal_id TEXT NOT NULL, "
                 "FOREIGN KEY(signal_id) REFERENCES live_signals(id))"
             )
         )
         connection.execute(
-            database.text(
+            text(
                 "INSERT INTO live_executions (id, signal_id) "
                 "VALUES ('execution-1', 'signal-with-execution')"
             )
@@ -3465,7 +3491,7 @@ def test_migration_rebuild_preserves_live_execution_foreign_key(isolated_db):
 
     with _db_core.ENGINE.connect() as connection:
         foreign_keys_before = int(
-            connection.execute(database.text("PRAGMA foreign_keys")).scalar_one()
+            connection.execute(text("PRAGMA foreign_keys")).scalar_one()
         )
 
     _run_legacy_live_signal_migration(database)
@@ -3473,14 +3499,14 @@ def test_migration_rebuild_preserves_live_execution_foreign_key(isolated_db):
 
     with _db_core.ENGINE.connect() as connection:
         foreign_keys_after = int(
-            connection.execute(database.text("PRAGMA foreign_keys")).scalar_one()
+            connection.execute(text("PRAGMA foreign_keys")).scalar_one()
         )
         foreign_keys = connection.execute(
-            database.text("PRAGMA foreign_key_list('live_executions')")
+            text("PRAGMA foreign_key_list('live_executions')")
         ).fetchall()
-        violations = connection.execute(database.text("PRAGMA foreign_key_check")).fetchall()
+        violations = connection.execute(text("PRAGMA foreign_key_check")).fetchall()
         execution = connection.execute(
-            database.text("SELECT id, signal_id FROM live_executions")
+            text("SELECT id, signal_id FROM live_executions")
         ).one()
     assert foreign_keys_before == 1
     assert foreign_keys_after == foreign_keys_before
@@ -3499,7 +3525,7 @@ def _concurrent_discord_claims(database: Any, deployments: list[str]) -> list[tu
             timestamp=datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc),
             metadata={"discord_message_id": "concurrent-message"},
         )
-        return database.save_live_signal(signal)
+        return save_live_signal(signal)
 
     _db_core.init_db()
     with ThreadPoolExecutor(max_workers=len(deployments)) as executor:
@@ -3523,10 +3549,10 @@ def test_concurrent_discord_claims_are_independent_across_deployments(isolated_d
 
 
 def test_ctrader_reconciliation_candidates_include_partially_executed_signal(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     deployment = _deployment()
-    database.ensure_live_account("acc-1", "ctrader")
-    database.create_live_deployment(deployment)
+    ensure_live_account("acc-1", "ctrader")
+    create_live_deployment(deployment)
     signal = LiveSignal(
         deployment_id=str(deployment.id),
         symbol="EURUSD",
@@ -3535,8 +3561,8 @@ def test_ctrader_reconciliation_candidates_include_partially_executed_signal(iso
         timestamp=datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc),
         metadata={"broker_order_id": "45678"},
     )
-    database.save_live_signal(signal)
-    database.save_live_execution(
+    save_live_signal(signal)
+    save_live_execution(
         LiveExecution(
             signal_id=signal.id,
             actual_price=1.1,
@@ -3548,19 +3574,19 @@ def test_ctrader_reconciliation_candidates_include_partially_executed_signal(iso
         )
     )
 
-    assert str(signal.id) in database.list_live_signal_ids_for_reconciliation("acc-1")
+    assert str(signal.id) in list_live_signal_ids_for_reconciliation("acc-1")
 
 
 def test_reconciliation_candidates_are_scoped_to_account(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     deployment_a = _deployment()
     deployment_b = LiveDeploymentConfig(
         **{**deployment_a.model_dump(), "id": str(uuid4()), "account_id": "acc-2"}
     )
-    database.ensure_live_account("acc-1", "ctrader")
-    database.ensure_live_account("acc-2", "ctrader")
-    database.create_live_deployment(deployment_a)
-    database.create_live_deployment(deployment_b)
+    ensure_live_account("acc-1", "ctrader")
+    ensure_live_account("acc-2", "ctrader")
+    create_live_deployment(deployment_a)
+    create_live_deployment(deployment_b)
 
     signal_a = LiveSignal(
         deployment_id=str(deployment_a.id),
@@ -3576,19 +3602,19 @@ def test_reconciliation_candidates_are_scoped_to_account(isolated_db):
         theoretical_price=1.1,
         timestamp=datetime.now(timezone.utc),
     )
-    database.save_live_signal(signal_a)
-    database.save_live_signal(signal_b)
+    save_live_signal(signal_a)
+    save_live_signal(signal_b)
 
-    assert database.list_live_signal_ids_for_reconciliation("acc-1") == [str(signal_a.id)]
-    assert database.list_live_signal_ids_for_reconciliation("acc-2") == [str(signal_b.id)]
-    assert database.list_live_signal_ids_for_reconciliation("") == []
+    assert list_live_signal_ids_for_reconciliation("acc-1") == [str(signal_a.id)]
+    assert list_live_signal_ids_for_reconciliation("acc-2") == [str(signal_b.id)]
+    assert list_live_signal_ids_for_reconciliation("") == []
 
 
 def test_reconciliation_candidates_support_keyset_pagination(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     deployment = _deployment()
-    database.ensure_live_account("acc-1", "alpaca")
-    database.create_live_deployment(deployment)
+    ensure_live_account("acc-1", "alpaca")
+    create_live_deployment(deployment)
     timestamps = [
         datetime(2026, 7, 15, 10, minute, tzinfo=timezone.utc)
         for minute in range(5)
@@ -3602,16 +3628,16 @@ def test_reconciliation_candidates_support_keyset_pagination(isolated_db):
             theoretical_price=200.0,
             timestamp=timestamp,
         )
-        database.save_live_signal(signal)
+        save_live_signal(signal)
         signals.append(signal)
 
-    first_page = database.list_live_signal_ids_for_reconciliation("acc-1", limit=2)
-    first_cursor = database.get_live_signal_reconciliation_cursor(first_page[-1])
-    second_page = database.list_live_signal_ids_for_reconciliation(
+    first_page = list_live_signal_ids_for_reconciliation("acc-1", limit=2)
+    first_cursor = get_live_signal_reconciliation_cursor(first_page[-1])
+    second_page = list_live_signal_ids_for_reconciliation(
         "acc-1", limit=2, before=first_cursor
     )
-    second_cursor = database.get_live_signal_reconciliation_cursor(second_page[-1])
-    third_page = database.list_live_signal_ids_for_reconciliation(
+    second_cursor = get_live_signal_reconciliation_cursor(second_page[-1])
+    third_page = list_live_signal_ids_for_reconciliation(
         "acc-1", limit=2, before=second_cursor
     )
 
@@ -3622,10 +3648,10 @@ def test_reconciliation_candidates_support_keyset_pagination(isolated_db):
 
 
 def test_reconciliation_keyset_is_stable_when_newer_signal_arrives(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     deployment = _deployment()
-    database.ensure_live_account("acc-1", "alpaca")
-    database.create_live_deployment(deployment)
+    ensure_live_account("acc-1", "alpaca")
+    create_live_deployment(deployment)
     shared_timestamp = datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc)
     original_ids = []
     for _ in range(4):
@@ -3636,11 +3662,11 @@ def test_reconciliation_keyset_is_stable_when_newer_signal_arrives(isolated_db):
             theoretical_price=200.0,
             timestamp=shared_timestamp,
         )
-        database.save_live_signal(signal)
+        save_live_signal(signal)
         original_ids.append(str(signal.id))
 
-    first_page = database.list_live_signal_ids_for_reconciliation("acc-1", limit=2)
-    first_cursor = database.get_live_signal_reconciliation_cursor(first_page[-1])
+    first_page = list_live_signal_ids_for_reconciliation("acc-1", limit=2)
+    first_cursor = get_live_signal_reconciliation_cursor(first_page[-1])
     newer_signal = LiveSignal(
         deployment_id=str(deployment.id),
         symbol="AAPL",
@@ -3648,8 +3674,8 @@ def test_reconciliation_keyset_is_stable_when_newer_signal_arrives(isolated_db):
         theoretical_price=201.0,
         timestamp=shared_timestamp + timedelta(minutes=1),
     )
-    database.save_live_signal(newer_signal)
-    second_page = database.list_live_signal_ids_for_reconciliation(
+    save_live_signal(newer_signal)
+    second_page = list_live_signal_ids_for_reconciliation(
         "acc-1", limit=2, before=first_cursor
     )
 
@@ -3660,8 +3686,8 @@ def test_reconciliation_keyset_is_stable_when_newer_signal_arrives(isolated_db):
 
 def test_save_live_execution_is_durable(isolated_db):
     """Kills mutant: removing the commit (fills silently rolled back)."""
-    database = isolated_db
-    signal = _persist_signal(database)
+    _database = isolated_db
+    signal = _persist_signal(isolated_db)
     execution = LiveExecution(
         signal_id=signal.id,
         actual_price=100.5,
@@ -3672,10 +3698,10 @@ def test_save_live_execution_is_durable(isolated_db):
         dedupe_key="alpaca:exec:e-1",
     )
 
-    assert database.save_live_execution(execution) is True
+    assert save_live_execution(execution) is True
 
     with _db_core.get_session() as session:
-        rows = session.exec(database.select(database.LiveExecutionModel)).all()
+        rows = session.exec(select(LiveExecutionModel)).all()
     assert len(rows) == 1
     assert rows[0].filled_qty == 10.0
     assert rows[0].dedupe_key == "alpaca:exec:e-1"
@@ -3696,19 +3722,19 @@ def test_save_live_execution_skips_duplicate_dedupe_key(isolated_db):
             dedupe_key="alpaca:exec:dup",
         )
 
-    assert database.save_live_execution(_execution()) is True
-    assert database.save_live_execution(_execution()) is False
+    assert save_live_execution(_execution()) is True
+    assert save_live_execution(_execution()) is False
 
     with _db_core.get_session() as session:
-        rows = session.exec(database.select(database.LiveExecutionModel)).all()
+        rows = session.exec(select(LiveExecutionModel)).all()
     assert len(rows) == 1
 
 
 def test_live_signal_timestamp_lookup_normalizes_to_utc(isolated_db):
-    database = isolated_db
+    _database = isolated_db
 
-    assert database.get_live_signal_timestamp("") is None
-    assert database.get_live_signal_timestamp(str(uuid4())) is None
+    assert get_live_signal_timestamp("") is None
+    assert get_live_signal_timestamp(str(uuid4())) is None
 
     # Deliberately naive: this is the timestamp the normalisation under test
     # exists to stamp, so the fixture has to stay naive.
@@ -3721,8 +3747,8 @@ def test_live_signal_timestamp_lookup_normalizes_to_utc(isolated_db):
         timestamp=naive_timestamp,
         metadata={},
     )
-    database.save_live_signal(naive_signal)
-    assert database.get_live_signal_timestamp(str(naive_signal.id)) == naive_timestamp.replace(
+    save_live_signal(naive_signal)
+    assert get_live_signal_timestamp(str(naive_signal.id)) == naive_timestamp.replace(
         tzinfo=timezone.utc
     )
 
@@ -3735,34 +3761,34 @@ def test_live_signal_timestamp_lookup_normalizes_to_utc(isolated_db):
         timestamp=datetime(2026, 7, 15, 12, 30, tzinfo=plus_two),
         metadata={},
     )
-    database.save_live_signal(aware_signal)
-    assert database.get_live_signal_timestamp(str(aware_signal.id)) == datetime(
+    save_live_signal(aware_signal)
+    assert get_live_signal_timestamp(str(aware_signal.id)) == datetime(
         2026, 7, 15, 10, 30, tzinfo=timezone.utc
     )
 
 
 def test_broker_order_id_roundtrip_and_missing_execution_lookup(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     deployment = _deployment()
-    database.ensure_live_account("acc-1", "ctrader")
-    database.create_live_deployment(deployment)
+    ensure_live_account("acc-1", "ctrader")
+    create_live_deployment(deployment)
     signal = LiveSignal(
         deployment_id=str(deployment.id), symbol="AAPL", action="buy",
         theoretical_price=100.0, timestamp=datetime.now(timezone.utc), metadata={},
     )
-    database.save_live_signal(signal)
+    save_live_signal(signal)
 
-    assert database.set_live_signal_broker_order_id(str(signal.id), "bo-42") is True
-    assert database.set_live_signal_broker_order_id(str(signal.id), "bo-42") is True
-    assert database.set_live_signal_broker_order_id(str(signal.id), "bo-43") is False
-    assert database.get_live_signal_broker_order_id(str(signal.id)) == "bo-42"
-    assert database.find_live_signal_id_by_broker_order_id("acc-1", "bo-42") == str(signal.id)
-    assert database.find_live_signal_id_by_broker_order_id("acc-1", "missing") is None
+    assert set_live_signal_broker_order_id(str(signal.id), "bo-42") is True
+    assert set_live_signal_broker_order_id(str(signal.id), "bo-42") is True
+    assert set_live_signal_broker_order_id(str(signal.id), "bo-43") is False
+    assert get_live_signal_broker_order_id(str(signal.id)) == "bo-42"
+    assert find_live_signal_id_by_broker_order_id("acc-1", "bo-42") == str(signal.id)
+    assert find_live_signal_id_by_broker_order_id("acc-1", "missing") is None
 
     # Signal has no execution yet -> reported for reconciliation.
-    assert database.list_live_signal_ids_missing_executions() == [str(signal.id)]
+    assert list_live_signal_ids_missing_executions() == [str(signal.id)]
 
-    database.save_live_execution(
+    save_live_execution(
         LiveExecution(
             signal_id=signal.id,
             actual_price=100.0,
@@ -3773,21 +3799,21 @@ def test_broker_order_id_roundtrip_and_missing_execution_lookup(isolated_db):
             dedupe_key=None,
         )
     )
-    assert database.list_live_signal_ids_missing_executions() == []
+    assert list_live_signal_ids_missing_executions() == []
 
 
 def test_live_execution_filled_qty_sum_tracks_partial_events(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     deployment = _deployment()
-    database.ensure_live_account("acc-1", "alpaca")
-    database.create_live_deployment(deployment)
+    ensure_live_account("acc-1", "alpaca")
+    create_live_deployment(deployment)
     signal = LiveSignal(
         deployment_id=str(deployment.id), symbol="AAPL", action="buy",
         theoretical_price=100.0, timestamp=datetime.now(timezone.utc), metadata={},
     )
-    database.save_live_signal(signal)
+    save_live_signal(signal)
     for index, qty in enumerate((1.0, 1.5), start=1):
-        database.save_live_execution(
+        save_live_execution(
             LiveExecution(
                 signal_id=signal.id,
                 actual_price=100.0 + index,
@@ -3799,20 +3825,20 @@ def test_live_execution_filled_qty_sum_tracks_partial_events(isolated_db):
             )
         )
 
-    assert database.get_live_signal_filled_qty(str(signal.id)) == pytest.approx(2.5)
-    assert database.get_live_signal_filled_qty(str(uuid4())) == 0.0
+    assert get_live_signal_filled_qty(str(signal.id)) == pytest.approx(2.5)
+    assert get_live_signal_filled_qty(str(uuid4())) == 0.0
 
 
 def test_live_execution_cumulative_cap_rejects_delayed_duplicate_fill(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     deployment = _deployment()
-    database.ensure_live_account("acc-1", "alpaca")
-    database.create_live_deployment(deployment)
+    ensure_live_account("acc-1", "alpaca")
+    create_live_deployment(deployment)
     signal = LiveSignal(
         deployment_id=str(deployment.id), symbol="AAPL", action="buy",
         theoretical_price=100.0, timestamp=datetime.now(timezone.utc), metadata={},
     )
-    database.save_live_signal(signal)
+    save_live_signal(signal)
     reconciled = LiveExecution(
         signal_id=signal.id,
         actual_price=101.0,
@@ -3832,10 +3858,10 @@ def test_live_execution_cumulative_cap_rejects_delayed_duplicate_fill(isolated_d
         dedupe_key="alpaca:exec:delayed-first-fill",
     )
 
-    assert database.save_live_execution_up_to_cumulative(reconciled, 3.0) == pytest.approx(3.0)
-    assert database.save_live_execution_up_to_cumulative(delayed_stream, 1.0) == 0.0
-    assert database.save_live_execution_up_to_cumulative(delayed_stream, 3.0) == 0.0
-    assert database.get_live_signal_filled_qty(str(signal.id)) == pytest.approx(3.0)
+    assert save_live_execution_up_to_cumulative(reconciled, 3.0) == pytest.approx(3.0)
+    assert save_live_execution_up_to_cumulative(delayed_stream, 1.0) == 0.0
+    assert save_live_execution_up_to_cumulative(delayed_stream, 3.0) == 0.0
+    assert get_live_signal_filled_qty(str(signal.id)) == pytest.approx(3.0)
 
 
 def test_live_execution_cumulative_propagates_unrelated_integrity_error(isolated_db, monkeypatch):
@@ -3856,24 +3882,24 @@ def test_live_execution_cumulative_propagates_unrelated_integrity_error(isolated
     def _raise(*_args, **_kwargs):
         raise IntegrityError("INSERT", {}, Exception("CHECK failed"))
 
-    monkeypatch.setattr(database, "_insert_live_execution_locked", _raise)
+    monkeypatch.setattr("live_runner.ledger.store._insert_live_execution_locked", _raise)
     with pytest.raises(IntegrityError):
-        database.save_live_execution_up_to_cumulative(execution, 1.0)
+        save_live_execution_up_to_cumulative(execution, 1.0)
 
 
 def test_live_execution_cumulative_cap_serializes_concurrent_writers(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     deployment = _deployment()
-    database.ensure_live_account("acc-1", "alpaca")
-    database.create_live_deployment(deployment)
+    ensure_live_account("acc-1", "alpaca")
+    create_live_deployment(deployment)
     signal = LiveSignal(
         deployment_id=str(deployment.id), symbol="AAPL", action="buy",
         theoretical_price=100.0, timestamp=datetime.now(timezone.utc), metadata={},
     )
-    database.save_live_signal(signal)
+    save_live_signal(signal)
 
     def _persist(index: int) -> float:
-        return database.save_live_execution_up_to_cumulative(
+        return save_live_execution_up_to_cumulative(
             LiveExecution(
                 signal_id=signal.id,
                 actual_price=100.0 + index,
@@ -3890,19 +3916,19 @@ def test_live_execution_cumulative_cap_serializes_concurrent_writers(isolated_db
         results = list(executor.map(_persist, (1, 2)))
 
     assert sorted(results) == [0.0, 3.0]
-    assert database.get_live_signal_filled_qty(str(signal.id)) == pytest.approx(3.0)
+    assert get_live_signal_filled_qty(str(signal.id)) == pytest.approx(3.0)
 
 
 def test_broker_order_id_lookup_is_scoped_to_account(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     deployment_a = _deployment()
     deployment_b = LiveDeploymentConfig(
         **{**deployment_a.model_dump(), "id": str(uuid4()), "account_id": "acc-2"}
     )
-    database.ensure_live_account("acc-1", "ctrader")
-    database.ensure_live_account("acc-2", "ctrader")
-    database.create_live_deployment(deployment_a)
-    database.create_live_deployment(deployment_b)
+    ensure_live_account("acc-1", "ctrader")
+    ensure_live_account("acc-2", "ctrader")
+    create_live_deployment(deployment_a)
+    create_live_deployment(deployment_b)
     signal_a = LiveSignal(
         deployment_id=str(deployment_a.id), symbol="EURUSD", action="buy",
         theoretical_price=1.1, timestamp=datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc),
@@ -3913,14 +3939,14 @@ def test_broker_order_id_lookup_is_scoped_to_account(isolated_db):
         theoretical_price=1.2, timestamp=datetime(2026, 7, 15, 10, 1, tzinfo=timezone.utc),
         metadata={},
     )
-    database.save_live_signal(signal_a)
-    database.save_live_signal(signal_b)
-    assert database.set_live_signal_broker_order_id(str(signal_a.id), "45678") is True
-    assert database.set_live_signal_broker_order_id(str(signal_b.id), "45678") is True
+    save_live_signal(signal_a)
+    save_live_signal(signal_b)
+    assert set_live_signal_broker_order_id(str(signal_a.id), "45678") is True
+    assert set_live_signal_broker_order_id(str(signal_b.id), "45678") is True
 
-    assert database.find_live_signal_id_by_broker_order_id("acc-1", "45678") == str(signal_a.id)
-    assert database.find_live_signal_id_by_broker_order_id("acc-2", "45678") == str(signal_b.id)
-    assert database.find_live_signal_id_by_broker_order_id("", "45678") is None
+    assert find_live_signal_id_by_broker_order_id("acc-1", "45678") == str(signal_a.id)
+    assert find_live_signal_id_by_broker_order_id("acc-2", "45678") == str(signal_b.id)
+    assert find_live_signal_id_by_broker_order_id("", "45678") is None
 
 
 def test_broker_order_id_lookup_fails_closed_on_ambiguous_match(isolated_db):
@@ -3928,10 +3954,10 @@ def test_broker_order_id_lookup_fails_closed_on_ambiguous_match(isolated_db):
     can share it (a recovered duplicate, a broker-side id reuse). Picking the
     newest would attribute a fill to a possibly-wrong signal, so the lookup
     returns None and callers take their unresolved path instead."""
-    database = isolated_db
+    _database = isolated_db
     deployment = _deployment()
-    database.ensure_live_account("acc-1", "ctrader")
-    database.create_live_deployment(deployment)
+    ensure_live_account("acc-1", "ctrader")
+    create_live_deployment(deployment)
     signal_a = LiveSignal(
         deployment_id=str(deployment.id), symbol="EURUSD", action="buy",
         theoretical_price=1.1,
@@ -3944,12 +3970,12 @@ def test_broker_order_id_lookup_fails_closed_on_ambiguous_match(isolated_db):
         timestamp=datetime(2026, 7, 15, 10, 1, tzinfo=timezone.utc),
         metadata={},
     )
-    database.save_live_signal(signal_a)
-    database.save_live_signal(signal_b)
-    assert database.set_live_signal_broker_order_id(str(signal_a.id), "99999") is True
-    assert database.set_live_signal_broker_order_id(str(signal_b.id), "99999") is True
+    save_live_signal(signal_a)
+    save_live_signal(signal_b)
+    assert set_live_signal_broker_order_id(str(signal_a.id), "99999") is True
+    assert set_live_signal_broker_order_id(str(signal_b.id), "99999") is True
 
-    assert database.find_live_signal_id_by_broker_order_id("acc-1", "99999") is None
+    assert find_live_signal_id_by_broker_order_id("acc-1", "99999") is None
 
 
 def test_alpaca_partial_fill_persists_event_qty_not_cumulative(monkeypatch):
@@ -6699,9 +6725,8 @@ def test_non_duplicate_integrity_error_propagates(isolated_db) -> None:
     import pytest
     from sqlalchemy.exc import IntegrityError
 
-    import shared.database as database
 
-    signal = _persist_signal(database)
+    signal = _persist_signal(isolated_db)
     execution = LiveExecution(
         signal_id=signal.id,
         actual_price=100.5,
@@ -6711,7 +6736,7 @@ def test_non_duplicate_integrity_error_propagates(isolated_db) -> None:
         broker_order_id="bo-1",
         dedupe_key="alpaca:exec:conflict-check",
     )
-    record = database.LiveExecutionModel.from_live_execution(execution)
+    record = LiveExecutionModel.from_live_execution(execution)
 
     class _ExplodingSession:
         def exec(self, *args, **kwargs):
@@ -6731,7 +6756,7 @@ def test_non_duplicate_integrity_error_propagates(isolated_db) -> None:
             return None
 
     with pytest.raises(IntegrityError):
-        database._insert_live_execution_locked(_ExplodingSession(), record)
+        _insert_live_execution_locked(_ExplodingSession(), record)
 
 
 def test_processor_signal_price_attribution_is_explicit() -> None:
@@ -6770,7 +6795,7 @@ def test_processor_signal_price_attribution_is_explicit() -> None:
 
 def test_save_live_signal_dedups_non_discord_redelivery_by_idempotency_key(isolated_db):
     """C1: internal/replay redeliveries with a stable key return canonical."""
-    database = isolated_db
+    _database = isolated_db
 
     def _signal():
         return LiveSignal(
@@ -6782,8 +6807,8 @@ def test_save_live_signal_dedups_non_discord_redelivery_by_idempotency_key(isola
             metadata={"idempotency_key": "replay-abc-123"},
         )
 
-    first_id, first_created = database.save_live_signal(_signal())
-    second_id, second_created = database.save_live_signal(_signal())
+    first_id, first_created = save_live_signal(_signal())
+    second_id, second_created = save_live_signal(_signal())
 
     assert first_created is True
     assert second_created is False
@@ -6792,7 +6817,7 @@ def test_save_live_signal_dedups_non_discord_redelivery_by_idempotency_key(isola
 
 def test_save_live_signal_distinct_keys_persist_separately(isolated_db):
     """Different idempotency keys must not collapse distinct signals."""
-    database = isolated_db
+    _database = isolated_db
 
     def _signal(key: str):
         return LiveSignal(
@@ -6804,13 +6829,13 @@ def test_save_live_signal_distinct_keys_persist_separately(isolated_db):
             metadata={"idempotency_key": key},
         )
 
-    assert database.save_live_signal(_signal("k-1"))[1] is True
-    assert database.save_live_signal(_signal("k-2"))[1] is True
+    assert save_live_signal(_signal("k-1"))[1] is True
+    assert save_live_signal(_signal("k-2"))[1] is True
 
 
 def test_save_live_execution_derives_stable_key_without_dedupe_key(isolated_db):
     """C1: key-less fills get a deterministic key — redelivery skips."""
-    database = isolated_db
+    _database = isolated_db
     parent = LiveSignal(
         deployment_id="dep-1",
         symbol="AAPL",
@@ -6819,7 +6844,7 @@ def test_save_live_execution_derives_stable_key_without_dedupe_key(isolated_db):
         timestamp=datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc),
         metadata={},
     )
-    database.save_live_signal(parent)
+    save_live_signal(parent)
     signal_id = parent.id
     execution = LiveExecution(
         signal_id=signal_id,
@@ -6830,8 +6855,8 @@ def test_save_live_execution_derives_stable_key_without_dedupe_key(isolated_db):
         broker_order_id="bo-1",
         dedupe_key=None,
     )
-    assert database.save_live_execution(execution) is True
-    assert database.save_live_execution(execution) is False
+    assert save_live_execution(execution) is True
+    assert save_live_execution(execution) is False
 
 
 def test_ctrader_adapter_treats_incoming_qty_as_binding(monkeypatch) -> None:
@@ -7512,7 +7537,7 @@ def test_create_live_deployment_validates_against_the_broker_identity(
     correctly routed deployment is rejected; if it skips the accounts-env, the
     route resolves to the stale static table instead of the configured label.
     """
-    database = isolated_db
+    _database = isolated_db
     monkeypatch.setattr(
         "live_runner.accounts_env.load",
         lambda *_args, **_kwargs: {
@@ -7544,14 +7569,14 @@ def test_create_live_deployment_validates_against_the_broker_identity(
         context={STORED_ROW_CONTEXT: True},
     )
 
-    database.ensure_live_account("acc-1", "alpaca", broker_login="PA-LABELLED-RAMJET")
-    created = database.create_live_deployment(deployment)
+    ensure_live_account("acc-1", "alpaca", broker_login="PA-LABELLED-RAMJET")
+    created = create_live_deployment(deployment)
     assert str(created.id) == str(deployment.id)
 
     # An account on a different broker number must be refused, not stored.
-    database.ensure_live_account("acc-2", "alpaca", broker_login="PA-SOMEONE-ELSE")
+    ensure_live_account("acc-2", "alpaca", broker_login="PA-SOMEONE-ELSE")
     with pytest.raises(ValueError, match="must route to Alpaca account"):
-        database.create_live_deployment(
+        create_live_deployment(
             deployment.model_copy(update={"id": str(uuid4()), "account_id": "acc-2"})
         )
 

@@ -215,7 +215,7 @@ def test_short_entries_count_and_reduce(isolated_db) -> None:
 def test_exit_fill_tolerance_boundary(isolated_db) -> None:
     """A residual at or below ``_EXIT_FILL_TOLERANCE`` does not count; one
     share above it does."""
-    from shared.database import _EXIT_FILL_TOLERANCE
+    from live_runner.ledger.store import _EXIT_FILL_TOLERANCE
     from tests.conftest import seed_live_deployments
 
     database, _engine, _data_dir = isolated_db

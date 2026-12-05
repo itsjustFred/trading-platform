@@ -13,7 +13,7 @@ import ast
 from pathlib import Path
 
 
-def test_viewer_helpers_do_not_call_asyncio_run_outside_dispatcher():
+def test_viewer_modules_do_not_call_asyncio_run_outside_dispatcher():
     viewer_dir = Path(__file__).resolve().parents[1] / "viewer"
     offenders = []
     for source_path in sorted(viewer_dir.rglob("*.py")):

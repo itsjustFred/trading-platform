@@ -15,9 +15,16 @@ import threading
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
+from types import ModuleType
 
 import dotenv
 import pytest
+from sqlmodel import SQLModel
+
+# NOTE: no ``shared.*`` imports at module level. Importing one here resolves
+# ``shared.constants.DATA_DIR`` from the inherited environment before the
+# session sandbox variables below are set, which pins every xdist worker to
+# the controller's session database.
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 REPO_DATA_DIR = (PROJECT_ROOT / "data").resolve()
@@ -1558,8 +1565,49 @@ def _is_missing_browser_error(message: str) -> bool:
     )
 
 
+def _live_database_namespace() -> ModuleType:
+    """Aggregate view of the modules the old ``shared.database`` was split into.
+
+    Test helpers receive this as ``database``/``database_module`` and read the
+    old module's surface; attribute lookup delegates to the owning module.
+    ``monkeypatch.setattr`` on the namespace does NOT propagate to the owners -
+    patch the owner module directly.
+    """
+    import live_runner.accounts_store as accounts_store
+    import live_runner.control_state as control_state
+    import live_runner.deployments_store as deployments_store
+    import live_runner.ledger.store as ledger_store
+    import shared.db.core as db_core
+    import shared.db.live_models as live_models
+    import shared.services_store as services_store
+
+    module = ModuleType("shared.database")
+    owners = (
+        db_core,
+        live_models,
+        services_store,
+        ledger_store,
+        control_state,
+        deployments_store,
+        accounts_store,
+    )
+
+    def _getattr(name: str):
+        for owner in owners:
+            try:
+                return getattr(owner, name)
+            except AttributeError:
+                continue
+        raise AttributeError(
+            f"module {module.__name__!r} has no attribute {name!r}"
+        )
+
+    module.__getattr__ = _getattr  # type: ignore[attr-defined]
+    return module
+
+
 def _make_sandbox_db(monkeypatch, tmp_path: Path, *, create_schema: bool):
-    """Build a throwaway ``shared.database`` sandbox and restore state after.
+    """Build a throwaway database sandbox and restore state after.
 
     The production engine URL is built from ``DB_PATH`` at import time, so the
     engine swap below is what actually isolates database access; patching
@@ -1568,7 +1616,6 @@ def _make_sandbox_db(monkeypatch, tmp_path: Path, *, create_schema: bool):
     and the artifact writers (``DATA_DIR / "backtests"``) must land in the
     sandbox too.
     """
-    import shared.database as database
     from shared.db import core as _db_core
 
     data_dir = tmp_path / "data"
@@ -1581,18 +1628,18 @@ def _make_sandbox_db(monkeypatch, tmp_path: Path, *, create_schema: bool):
     )
     _db_core.event.listen(engine, "connect", _db_core._configure_sqlite_connection)
     if create_schema:
-        database.SQLModel.metadata.create_all(engine)
+        SQLModel.metadata.create_all(engine)
 
     monkeypatch.setattr(_db_core, "ENGINE", engine)
     monkeypatch.setattr(_db_core, "DB_PATH", db_path)
     monkeypatch.setattr(_db_core, "DATA_DIR", data_dir)
     # False on purpose: tests (and production code paths) must still be able to
     # call init_db() and run _migrate_schema() — e.g. the per-deployment UNIQUE
-    # index migrations in shared/database.py.
+    # index migrations in the store modules.
     monkeypatch.setattr(_db_core, "_DB_INITIALIZED", False)
 
     try:
-        yield database, engine, data_dir
+        yield _live_database_namespace(), engine, data_dir
     finally:
         engine.dispose()
 
@@ -1678,7 +1725,7 @@ def _no_viewer_interrupted_task_resume():
 
 @pytest.fixture
 def isolated_db_sandbox(monkeypatch, tmp_path: Path):
-    """Redirect ``shared.database`` at a throwaway SQLite database (pre-created
+    """Redirect the database stores at a throwaway SQLite database (pre-created
     schema). Yields ``(database_module, engine, data_dir)``."""
     yield from _make_sandbox_db(monkeypatch, tmp_path, create_schema=True)
 
@@ -1706,18 +1753,19 @@ def seed_live_deployments(
     write signals against synthetic ids and every one of them predates the constraint.
     """
     from shared.db import core as _db_core
+    from shared.db.live_models import LiveAccountModel, LiveDeploymentModel
 
     _db_core.init_db()
     with _db_core.get_session() as session:
-        if session.get(database.LiveAccountModel, account_id) is None:
+        if session.get(LiveAccountModel, account_id) is None:
             session.add(
-                database.LiveAccountModel(id=account_id, broker="fixture", name=account_id)
+                LiveAccountModel(id=account_id, broker="fixture", name=account_id)
             )
             session.flush()
         for deployment_id in deployment_ids:
-            if session.get(database.LiveDeploymentModel, deployment_id) is None:
+            if session.get(LiveDeploymentModel, deployment_id) is None:
                 session.add(
-                    database.LiveDeploymentModel(
+                    LiveDeploymentModel(
                         id=deployment_id,
                         strategy_name=f"fixture-{deployment_id}",
                         account_id=account_id,
@@ -1884,23 +1932,48 @@ def _playwright_browser_launchable(browser_name: str) -> tuple[bool, str]:
         return False, str(exc)
 
 
-@pytest.fixture
-def viewer_client(monkeypatch, tmp_path, viewer_app):
-    """Shared viewer TestClient with DATA_DIR-scoped storage paths."""
-    from fastapi.testclient import TestClient as _TestClient
+#: Every dir constant the viewer fixtures know how to redirect. The
+#: per-module patch table below must cover exactly the live subset -
+#: ``tests/test_live_patch_guard.py`` asserts that reconciliation.
+VIEWER_DIR_NAMES = (
+    "DATA_DIR",
+    "BACKTESTS_DIR",
+    "LOG_DIR",
+    "LOGS_DIR",
+    "TASK_LOGS_DIR",
+    "OPTIMIZATIONS_DIR",
+    "PORTFOLIOS_DIR",
+)
 
-    import viewer.core
+
+def viewer_dir_patch_specs() -> tuple[tuple[ModuleType, tuple[str, ...]], ...]:
+    """``(module, names)`` pairs the viewer dir fixtures patch.
+
+    Dir constants are bound per-module after the S07 router split: shared
+    ones live in ``viewer.http_helpers`` (read via ``_vh.<name>``), the
+    optimizations router keeps its own ``OPTIMIZATIONS_DIR`` alias, and the
+    legacy copies stay on ``viewer.core``. Patch exactly the names each
+    module binds — a missing attribute must fail loudly, not be skipped.
+    ``viewer.core`` gets no ``LOG_DIR`` patch: core reads it only at import
+    to compute ``LOGS_DIR`` (``LOGS_DIR = LOG_DIR``), so ``LOGS_DIR`` is the
+    live patch there.
+    """
+    import viewer.core as legacy_module
     import viewer.http_helpers
-    import viewer.main as viewer_app_module
     import viewer.routers.optimizations
 
-    legacy_module = viewer.core
+    return (
+        (
+            viewer.http_helpers,
+            ("DATA_DIR", "BACKTESTS_DIR", "LOG_DIR", "TASK_LOGS_DIR", "PORTFOLIOS_DIR"),
+        ),
+        (viewer.routers.optimizations, ("OPTIMIZATIONS_DIR",)),
+        (legacy_module, tuple(name for name in VIEWER_DIR_NAMES if name != "LOG_DIR")),
+    )
 
-    # Dir constants are bound per-module after the S07 router split: shared
-    # ones live in ``viewer.http_helpers`` (read via ``_vh.<name>``), the
-    # optimizations router keeps its own ``OPTIMIZATIONS_DIR`` alias, and the
-    # legacy copies stay on ``viewer.core``. Patch exactly the names each
-    # module binds — a missing attribute must fail loudly, not be skipped.
+
+def patch_viewer_dir_constants(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Patch every viewer dir constant on the module that binds it."""
     dir_values = {
         "DATA_DIR": tmp_path,
         "BACKTESTS_DIR": tmp_path / "backtests",
@@ -1910,16 +1983,20 @@ def viewer_client(monkeypatch, tmp_path, viewer_app):
         "OPTIMIZATIONS_DIR": tmp_path / "optimizations",
         "PORTFOLIOS_DIR": tmp_path / "portfolios",
     }
-    for module, names in (
-        (
-            viewer.http_helpers,
-            ("DATA_DIR", "BACKTESTS_DIR", "LOG_DIR", "TASK_LOGS_DIR", "PORTFOLIOS_DIR"),
-        ),
-        (viewer.routers.optimizations, ("OPTIMIZATIONS_DIR",)),
-        (legacy_module, tuple(dir_values)),
-    ):
+    for module, names in viewer_dir_patch_specs():
         for name in names:
             monkeypatch.setattr(module, name, dir_values[name])
+
+
+@pytest.fixture
+def viewer_client(monkeypatch, tmp_path, viewer_app):
+    """Shared viewer TestClient with DATA_DIR-scoped storage paths."""
+    from fastapi.testclient import TestClient as _TestClient
+
+    import viewer.http_helpers
+    import viewer.main as viewer_app_module
+
+    patch_viewer_dir_constants(monkeypatch, tmp_path)
 
     monkeypatch.setattr(viewer.http_helpers, "load_backtest_result", lambda _backtest_id: None)
     monkeypatch.setattr(viewer.http_helpers, "save_result_to_sqlite", lambda _result: None)

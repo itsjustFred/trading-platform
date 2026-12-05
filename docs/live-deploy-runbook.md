@@ -12,7 +12,7 @@ Status: credential-gated as of 2026-07-13.
 - cTrader credentials are demo credentials if the cTrader smoke is run.
 - Deployment validity has one entry point, `live_runner/deployment_validation.py::validate_deployment`,
   run by deployment create and account re-point (the viewer API and
-  `shared/database.py::create_live_deployment` / `shared/database.py::update_live_deployment_account`),
+  `live_runner/deployments_store.py::create_live_deployment` / `live_runner/deployments_store.py::update_live_deployment_account`),
   the YAML config load and the daemon's stored-row load (see "Deployment validation and quarantine"
   below).
 - Trailing stops: live support is per broker (see "Live Trailing Stops" below). Alpaca executes
@@ -101,7 +101,7 @@ live daemon installs the sink today; other entry points are unaffected.
 
 `live_runner/deployment_validation.py::validate_deployment` is the single validity check. Every
 entry point runs it: deployment create and account re-point (the viewer API delegates to
-`shared/database.py::create_live_deployment` and `shared/database.py::update_live_deployment_account`,
+`live_runner/deployments_store.py::create_live_deployment` and `live_runner/deployments_store.py::update_live_deployment_account`,
 which compose the same rule functions because `shared` must not import `live_runner`), the YAML
 config load (`live_runner/config_parser.py::parse_live_deployments_config`, used by preflight) and
 the daemon's stored-row load (`live_runner/daemon.py::_load_db_accounts_and_deployments`).
@@ -1368,7 +1368,7 @@ uv run python -m live_runner.daemon 2>&1 | tee "docs/reports/live_daemon_$(date 
 ```
 
 The daemon takes no options: deployments come from the database (`live_deployments` via
-`shared/database.list_live_deployments`), not from `live_deployments.yaml`, and there is no
+`live_runner.deployments_store.list_live_deployments`), not from `live_deployments.yaml`, and there is no
 `--config`. An unknown option is a usage error (exit 2), never a silently ignored argument.
 
 `python -m live_runner.daemon --help` is safe to run anywhere, at any time: it prints the usage
@@ -1854,7 +1854,7 @@ way a broker order may exist that the ledger does not track, and an untracked
 open position is an unmanaged one. **Fail closed:** the deployment is halted,
 not warned at.
 
-**What the platform does** (`shared/database.py`,
+**What the platform does** (`live_runner/ledger/store.py`,
 `live_runner/broker_order_conflicts.py`)
 
 - The tracked id is never overwritten. The conflicting id is recorded on the
@@ -1902,8 +1902,8 @@ what may be *opened* is still decided per signal, so no entry can come out of it
 - `GET /api/live/dashboard`: `broker_order_conflicts` (fleet-wide `status`,
   `deployment_ids`, signal rows). A halted deployment is not in
   `active_strategies` at all, which is why the conflict has its own block.
-- SQL: `shared.database.list_live_signal_broker_order_conflicts()` (signal rows)
-  and `shared.database.deployments_with_broker_order_conflicts()` (grouped by
+- SQL: `live_runner.ledger.store.list_live_signal_broker_order_conflicts()` (signal rows)
+  and `live_runner.ledger.store.deployments_with_broker_order_conflicts()` (grouped by
   deployment).
 - Health read: `live_runner.broker_order_conflicts.check_broker_order_conflicts()`
   → `{"status": "ok" | "error", "deployment_ids": [...], "conflicts": [...]}`.
@@ -1957,7 +1957,7 @@ so a trimming that hides an older conflict cannot happen there.
 A fill is booked only against a signal that **exists and belongs to a
 deployment on the adapter's own account**. Both stream paths check this
 before inserting: Alpaca resolves the UUID `client_order_id` through
-`shared.database.get_live_signal_account_id`, and cTrader does the same for
+`live_runner.ledger.store.get_live_signal_account_id`, and cTrader does the same for
 a parsed `clientOrderId` (the broker-order-id attribution path is already
 account-scoped). A second process trading the same broker account — or a
 client order id persisted under another account's deployment — produces
@@ -1995,7 +1995,7 @@ treats the account's deployment P&L as unmeasurable and the loss breaker fails
 closed for the account (`loss_breaker_pnl_unmeasurable`).
 
 Two own-fill cases can look unattributable here. A deployment re-pointed with
-`shared/database.py::update_live_deployment_account` while the old account
+`live_runner/deployments_store.py::update_live_deployment_account` while the old account
 still has an open position or resting protective legs keeps that exposure on
 the old account, but the signal row now names the new account; the old
 account's later fills are refused and flagged rather than booked into a
@@ -2021,7 +2021,7 @@ The adapter now attributes a fill whose `clientOrderId` names no signal by
 its **broker order id** instead: the in-memory order→signal map first, then
 the `broker_order_id` persisted on the signal row — and only when that
 signal's metadata marks it as an exit **the way the ledger defines one**
-(`exit_only` or `risk_sizing_mode=exit_only` — `shared.database.
+(`exit_only` or `risk_sizing_mode=exit_only` — `live_runner.ledger.store.
 is_exit_only_signal_metadata`, the same predicate `_position_lot_entries`
 uses, so a fill can never be attributed onto a signal the ledger would count
 as an entry). A fill arriving while its close submit is

@@ -178,7 +178,7 @@ def test_serialize_live_deployment_payload_truncates_conflict_list():
 
 
 def test_serialize_live_deployment_payload_surfaces_entries_halt():
-    from shared.database import ENTRIES_HALT_SETTINGS_KEY
+    from live_runner.deployments_store import ENTRIES_HALT_SETTINGS_KEY
     from viewer.live_control import serialize_live_deployment_payload
 
     deployment = _deployment(
@@ -309,7 +309,7 @@ def test_pause_non_demo_deployments_leaves_demo_and_paused_rows_untouched():
 
 
 def test_drain_live_deployment_submissions_reports_drain_states(monkeypatch):
-    from shared.database import LiveDeploymentSubmissionClaim
+    from live_runner.deployments_store import LiveDeploymentSubmissionClaim
     from viewer.live_control import (
         LiveSubmissionDrainOutcome,
         drain_live_deployment_submissions,
@@ -603,22 +603,67 @@ def test_live_control_collaborators_resolve_on_owner_modules():
 
     ``live_control`` resolves helpers through ``_vh`` (``viewer.http_helpers``)
     and router-level names through ``_live_router()`` (``viewer.routers.live``,
-    resolved lazily to avoid the circular import). If a lookup names a
-    collaborator that does not exist on the owner, the failure only surfaces
-    at request time, so pin the resolved set here.
+    resolved lazily to avoid the circular import). ``state``,
+    ``tasks.recovery``, ``main`` and the routers use the same lazy idioms
+    (``_helpers()``, ``_backtests()``, ``_vh``, ``_viewer_state``). If a lookup
+    names a collaborator that does not exist on the owner, the failure only
+    surfaces at request time, so pin the resolved set here.
     """
     import re
     from pathlib import Path
 
     import viewer.http_helpers as http_helpers
     import viewer.live_control as live_control
+    import viewer.routers.backtests as backtests_router
     import viewer.routers.live as live_router
+    import viewer.state as state_module
 
-    source = Path(live_control.__file__).read_text(encoding="utf-8")
-    helper_names = set(re.findall(r"_vh\.([A-Za-z_][A-Za-z0-9_]*)", source))
-    router_names = set(re.findall(r"_live_router\(\)\.([A-Za-z_][A-Za-z0-9_]*)", source))
-    assert helper_names or router_names, "expected collaborator lookups in live_control"
-    missing_helpers = sorted(n for n in helper_names if not hasattr(http_helpers, n))
-    missing_router = sorted(n for n in router_names if not hasattr(live_router, n))
-    assert not missing_helpers, missing_helpers
-    assert not missing_router, missing_router
+    viewer_dir = Path(live_control.__file__).resolve().parent
+    specs = [
+        (
+            viewer_dir / "live_control.py",
+            {"_vh.": http_helpers, "_live_router().": live_router},
+        ),
+        (
+            viewer_dir / "state.py",
+            {"_helpers().": http_helpers},
+        ),
+        (
+            viewer_dir / "tasks" / "recovery.py",
+            {
+                "_helpers().": http_helpers,
+                "_backtests().": backtests_router,
+                "_viewer_state.": state_module,
+            },
+        ),
+        (
+            viewer_dir / "main.py",
+            {"_vh.": http_helpers, "_viewer_state.": state_module},
+        ),
+        (
+            viewer_dir / "routers" / "tasks.py",
+            {
+                "_vh.": http_helpers,
+                "_backtests_router.": backtests_router,
+            },
+        ),
+        *[
+            (path, {"_vh.": http_helpers, "_viewer_state.": state_module})
+            for path in sorted((viewer_dir / "routers").glob("*.py"))
+        ],
+    ]
+    for path, owners in specs:
+        source = path.read_text(encoding="utf-8")
+        for prefix, owner_module in owners.items():
+            names = set(
+                re.findall(
+                    re.escape(prefix) + r"([A-Za-z_][A-Za-z0-9_]*)", source
+                )
+            )
+            missing = sorted(n for n in names if not hasattr(owner_module, n))
+            assert not missing, f"{path.name}: {prefix}* -> {missing}"
+    # live_control must still have lookups, otherwise the scan is vacuous.
+    live_source = (viewer_dir / "live_control.py").read_text(encoding="utf-8")
+    assert re.findall(r"_vh\.[A-Za-z_][A-Za-z0-9_]*", live_source) or re.findall(
+        r"_live_router\(\)\.[A-Za-z_][A-Za-z0-9_]*", live_source
+    )

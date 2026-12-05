@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Crosshair, SlidersHorizontal, Sparkles, Target } from "lucide-react";
 
 import { runOptimization } from "../api/client";
+import { describeError } from "../lib/errorMessage";
 import { parameterFieldId } from "../lib/liveChartTime";
 import type {
   OptimizationParameterRange,
@@ -325,7 +326,7 @@ export function OptimizeModal({
       showToast("Optimization started", "success");
       onClose();
     } catch (caughtError) {
-      const message = caughtError instanceof Error ? caughtError.message : "Could not start optimization.";
+      const message = describeError(caughtError, "Could not start optimization.");
       setError(message);
     } finally {
       setRunning(false);

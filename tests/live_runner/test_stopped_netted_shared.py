@@ -20,8 +20,8 @@ import pytest
 
 import live_runner.daemon as daemon
 from live_runner.base_adapter import ControlOutcome
+from live_runner.control_state import list_stopped_enforced_deployment_ids
 from live_runner.runtime import current_runtime
-from shared.database import list_stopped_enforced_deployment_ids
 from shared.db import core as _db_core
 from shared.models import LiveAccountConfig, LiveDeploymentConfig
 from tests.live_runner.test_stopped_shared_hedged import (
