@@ -928,6 +928,21 @@ class InternalStrategyRunner:
                     self._mutation_gate
                 ) as may_mutate:
                     if not may_mutate:
+                        # The cancel is skipped, not failed: the exit still
+                        # goes out, but the refs keep resting at the broker -
+                        # say so, or a late fill opens a lot nothing records.
+                        logger.warning(
+                            "Internal strategy exit skipped cancelling "
+                            "still-working entry orders: shutdown was "
+                            "requested before the mutation gate admitted",
+                            extra={
+                                "data": {
+                                    "deployment_id": deployment_id,
+                                    "symbol": symbol,
+                                    "refs": sorted(refs, key=str),
+                                }
+                            },
+                        )
                         return
                     outcome = await adapter.cancel_orders(refs, symbol=symbol)
         except Exception as exc:  # except-kind: money-decision

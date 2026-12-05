@@ -303,9 +303,11 @@ def _sqlite_db_path(*, require_exists: bool) -> Path:
 def _existing_db_path() -> Path:
     """Resolve the existing SQLite database file backing the active engine.
 
-    Unsafe engine URLs — non-SQLite, in-memory, relative, or a missing file —
-    refuse instead of falling back to ``DB_PATH``: backing up or purging the
-    wrong database is worse than stopping.
+    Unsafe engine URLs — non-SQLite, in-memory, or a missing file — refuse
+    instead of falling back to ``DB_PATH``: backing up or purging the wrong
+    database is worse than stopping. A relative SQLite path is NOT refused:
+    it resolves against the process cwd, exactly what the engine opens (see
+    ``_sqlite_db_path``).
     """
     return _sqlite_db_path(require_exists=True)
 

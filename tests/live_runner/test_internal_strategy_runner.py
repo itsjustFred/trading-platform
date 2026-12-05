@@ -2727,6 +2727,7 @@ def test_successful_entry_cancel_emits_no_uncancelled_error(
 def test_entry_order_cancel_runs_inside_the_mutation_gate(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     admit: bool,
 ) -> None:
     """The pre-exit cancel of still-working entry orders is a broker mutation:
@@ -2741,6 +2742,7 @@ def test_entry_order_cancel_runs_inside_the_mutation_gate(
     submission chokepoint's own gate, the cancel is best-effort by contract.
     """
     import contextlib
+    import logging
 
     import live_runner.internal_strategy_runner as runner_mod
     from live_runner.base_adapter import ControlOutcome
@@ -2785,6 +2787,19 @@ def test_entry_order_cancel_runs_inside_the_mutation_gate(
         else ["gate-enter", "gate-exit"]
     )
     assert events == expected
+
+    skipped = [
+        r
+        for r in caplog.records
+        if "skipped cancelling" in r.getMessage()
+    ]
+    if admit:
+        assert not skipped
+    else:
+        # A refused cancel leaves the refs resting at the broker - that must
+        # be on the record, or a late fill opens a lot nothing accounts for.
+        assert len(skipped) == 1
+        assert skipped[0].levelno == logging.WARNING
 
 
 def test_run_internal_strategy_loop_forwards_the_mutation_gate(

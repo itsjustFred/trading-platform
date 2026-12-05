@@ -666,7 +666,13 @@ def test_conflict_enforcement_bounds_stay_within_the_tick_budget() -> None:
     # ~3 minutes of failures before the single escalation. Drift to 1 pages
     # on a transient blip; drift to 999 silences a real outage for hours.
     assert supervisor.CONFLICT_ENFORCE_ALERT_THRESHOLD == 3
-    assert 0 < supervisor.CONFLICT_ENFORCE_TIMEOUT_SECONDS <= 60
+    # Strictly below the tick interval: at equality an abandoned enforcement
+    # thread can still be in flight when the next tick starts a second pass.
+    assert (
+        0
+        < supervisor.CONFLICT_ENFORCE_TIMEOUT_SECONDS
+        < supervisor.SERVICE_SYNC_INTERVAL_SECONDS
+    )
 
 
 def test_cancelling_the_loop_during_enforcement_propagates(
