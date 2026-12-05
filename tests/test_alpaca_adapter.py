@@ -1341,13 +1341,15 @@ def test_a_symbol_less_leg_left_working_is_reported_as_still_working(
 class _LateSettlingBracketClient(_BracketPositionClient):
     """An accepted bracket cancel stays listed for N working-book reads (#569).
 
-    Paper 2026-12-03 (#322): an accepted cancel stays listed as ``new`` for
+    Paper 2026-12-03 (#322): an accepted cancel stays listed for
     ~0.5-1.0 s, so the verify re-read that ran once, immediately after the
-    cancels, still saw the legs and refused every bracket flatten.
+    cancels, still saw the legs and refused every bracket flatten. The leg
+    kept listing as ``new`` - not ``pending_cancel`` - until the cancel
+    settled, so that is the status this double reports while it waits.
     ``settle_after_reads`` counts the ``get_orders`` calls made after the
     first cancel - each verify re-read lists the book more than once (the
     open listing and the held-leg lookup), so the count is broker reads, not
-    polls. The orders read ``pending_cancel`` until the count passes it,
+    polls. The cancelled orders read ``new`` until the count passes it,
     then ``canceled``; ``None`` never settles.
     """
 
@@ -1358,10 +1360,15 @@ class _LateSettlingBracketClient(_BracketPositionClient):
         self._settle_after_reads = settle_after_reads
         self._post_cancel_reads = 0
         self._cancel_seen = False
+        self._unsettled_cancel_ids: set[str] = set()
 
     def cancel_order_by_id(self, order_id: str) -> None:
         self._cancel_seen = True
         super().cancel_order_by_id(order_id)
+        order = self.history.get(order_id)
+        if order is not None and _status_text(order) == "pending_cancel":
+            order.status = "new"
+            self._unsettled_cancel_ids.add(order_id)
 
     def get_orders(self, filter=None):  # noqa: A002 - mirrors alpaca-py
         if (
@@ -1370,7 +1377,10 @@ class _LateSettlingBracketClient(_BracketPositionClient):
             and self._post_cancel_reads >= self._settle_after_reads
         ):
             for resting_order in (*self.orders, *self.parent.legs):
-                if _status_text(resting_order) == "pending_cancel":
+                if (
+                    getattr(resting_order, "id", None) in self._unsettled_cancel_ids
+                    and _status_text(resting_order) == "new"
+                ):
                     resting_order.status = "canceled"
         if self._cancel_seen:
             self._post_cancel_reads += 1
