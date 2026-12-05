@@ -64,6 +64,7 @@ from live_runner.base_adapter import (
     read_adapter_qty_tolerance,
 )
 from live_runner.exit_signals import DEFAULT_QTY_TOLERANCE, usable_qty_tolerance
+from shared import alerts as shared_alerts
 from shared import constants as shared_constants
 from shared.database import (
     ENTRIES_HALT_ACTOR,
@@ -2426,7 +2427,13 @@ class BrokerReconciliationManager:
                             # repeat of the first. The digest is stable (the
                             # finding set itself), so a changed set is a
                             # different key and an unchanged one is the same.
-                            "findings_digest": hashlib.sha256(
+                            # The scope key under the sink's OWN constant, so a
+                            # rename of ``alerts.FINDINGS_DIGEST_KEY`` cannot
+                            # leave this site writing a key the sink no longer
+                            # reads (the digest would stop folding into the dedup
+                            # key and a second deployment's drift would be
+                            # suppressed as a repeat of the first).
+                            shared_alerts.FINDINGS_DIGEST_KEY: hashlib.sha256(
                                 signature.encode("utf-8")
                             ).hexdigest()[:16],
                             "findings": [
