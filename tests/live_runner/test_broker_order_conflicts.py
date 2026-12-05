@@ -559,6 +559,9 @@ def test_persistent_enforcement_failures_escalate_once_then_back_off(
     assert len(escalations) == 1, (
         "the failure past the threshold must escalate exactly once"
     )
+    # The escalation lands on the tick right after the ERRORs - a later tick
+    # would delay the "this is not transient" signal by another interval.
+    assert escalations[0].data["consecutive_failures"] == threshold + 1
     assert len(records) == threshold + 1, (
         "only the first ``threshold`` ticks and the one escalation carry the "
         "alert key; the backed-off ticks must not re-page"
@@ -653,6 +656,35 @@ def test_sync_loop_logs_a_reasserted_halt_at_info(monkeypatch, caplog) -> None:
         if record.levelno == logging.INFO and "Re-halted" in record.getMessage()
     ]
     assert rehalts, "a re-asserted halt must leave an INFO journal record"
+
+
+def test_enforcement_runs_before_the_service_sync(monkeypatch) -> None:
+    """The re-halt is first in the tick and in its own ``try``: a service
+    sync that hangs or fails must never delay or skip it - that ordering is
+    the fail-closed property, so pin it with an event sequence."""
+    import live_runner.daemon_supervisor as supervisor
+
+    order: list[str] = []
+
+    def _enforce() -> list[dict]:
+        order.append("enforce")
+        return []
+
+    class _Scheduler:
+        async def sync_services(self, _services) -> None:
+            order.append("sync")
+
+    monkeypatch.setattr(
+        supervisor, "enforce_broker_order_conflict_halts", _enforce
+    )
+    monkeypatch.setattr(supervisor, "list_services", lambda **_kwargs: [])
+    monkeypatch.setattr(supervisor.asyncio, "sleep", _cancel_sleep_after(1))
+
+    loop = supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(loop)
+
+    assert order[:2] == ["enforce", "sync"]
 
 
 def test_conflict_enforcement_bounds_stay_within_the_tick_budget() -> None:

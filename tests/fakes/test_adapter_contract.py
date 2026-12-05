@@ -318,3 +318,14 @@ def test_base_disconnect_body_still_raises_not_implemented() -> None:
     never a silent no-op."""
     with pytest.raises(NotImplementedError):
         asyncio.run(BaseLiveAdapter.disconnect(FakeLiveAdapter()))
+
+
+def test_disconnect_stays_a_coroutine_on_the_contract() -> None:
+    """``disconnect_adapter`` awaits the result only when it is awaitable; a
+    sync ``def disconnect`` would be treated as already complete and skip the
+    broker teardown it was supposed to run. Pin the coroutine shape on the
+    base and every adapter."""
+    for adapter in [BaseLiveAdapter, FakeLiveAdapter, *REAL_ADAPTERS]:
+        assert inspect.iscoroutinefunction(adapter.disconnect), (
+            f"{adapter.__name__}.disconnect must stay ``async def``"
+        )
