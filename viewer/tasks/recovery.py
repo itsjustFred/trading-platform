@@ -2,14 +2,14 @@
 
 Moved out of ``viewer/main.py`` (improvement-run proposal S07), with a few
 fail-closed validation tightenings disclosed in the PR body. The public names
-below are the module's interface; ``viewer.main`` keeps private aliases so
-existing callers and tests are unaffected.
+below are the module's interface.
 
-Every collaborator that used to be a ``viewer.main`` global is still resolved
-on that module at call time (``_main().<name>``), so monkeypatching
-``viewer.main`` behaves exactly as it did before the move. ``_main()`` must
-only be called inside functions — never at module level, where the lazy
-import would hit a partially initialized ``viewer.main``.
+Every collaborator that used to be a ``viewer.main`` global is resolved on
+``viewer.http_helpers`` at call time (``_helpers().<name>``) or on
+``viewer.routers.backtests`` (``_backtests().<name>``), so monkeypatching
+those modules propagates exactly as patching ``viewer.main`` did before the
+move. The lookups must only run inside functions — never at module level,
+where the lazy import would hit a partially initialized module.
 """
 
 from __future__ import annotations
@@ -23,22 +23,30 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 from pydantic import Field as PydanticField
 
+from viewer import core as legacy_viewer
 from viewer import state as _viewer_state
 
 if TYPE_CHECKING:
-    import viewer.main as _main_types
+    import viewer.http_helpers as _helpers_types
 
 
-def _main() -> Any:
-    """The ``viewer.main`` module, resolved lazily to avoid an import cycle.
+def _helpers() -> Any:
+    """``viewer.http_helpers`` resolved lazily — it imports this module.
 
-    Must return the live module on every call — never cache the result or
-    resolved collaborators — so monkeypatches on ``viewer.main`` keep
-    propagating into this module exactly as they did before the move.
+    Must return the live module on every call so monkeypatches on
+    ``viewer.http_helpers`` keep propagating into this module.
     """
-    import viewer.main
+    import viewer.http_helpers
 
-    return viewer.main
+    return viewer.http_helpers
+
+
+def _backtests() -> Any:
+    """``viewer.routers.backtests`` resolved lazily — it imports this module
+    through ``viewer.http_helpers``."""
+    from viewer.routers import backtests
+
+    return backtests
 
 
 RECOVERY_SPEC_VERSION = 1
@@ -60,34 +68,34 @@ RECOVERY_EXECUTABLE_KEYS = {
 
 def is_executable_recovery_key(key: object) -> bool:
     normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
-    # Deliberately the module-local set, not `_main()._RECOVERY_EXECUTABLE_KEYS`:
-    # the safety gate must not follow patches to the viewer.main alias.
+    # Deliberately the module-local set, not `_helpers()._RECOVERY_EXECUTABLE_KEYS`:
+    # the safety gate must not follow patches to the viewer.http_helpers alias.
     return normalized in RECOVERY_EXECUTABLE_KEYS
 
 
 def contains_executable_command(value: Any) -> bool:
     if isinstance(value, dict):
         return any(
-            _main()._is_executable_recovery_key(key)
-            or _main()._contains_executable_command(child)
+            _helpers()._is_executable_recovery_key(key)
+            or _helpers()._contains_executable_command(child)
             for key, child in value.items()
         )
     if isinstance(value, (list, tuple)):
-        return any(_main()._contains_executable_command(child) for child in value)
+        return any(_helpers()._contains_executable_command(child) for child in value)
     return False
 
 
 def strip_executable_command_fields(value: Any) -> Any:
     if isinstance(value, dict):
         return {
-            key: _main()._strip_executable_command_fields(child)
+            key: _helpers()._strip_executable_command_fields(child)
             for key, child in value.items()
-            if not _main()._is_executable_recovery_key(key)
+            if not _helpers()._is_executable_recovery_key(key)
         }
     if isinstance(value, list):
-        return [_main()._strip_executable_command_fields(child) for child in value]
+        return [_helpers()._strip_executable_command_fields(child) for child in value]
     if isinstance(value, tuple):
-        return tuple(_main()._strip_executable_command_fields(child) for child in value)
+        return tuple(_helpers()._strip_executable_command_fields(child) for child in value)
     return value
 
 
@@ -172,7 +180,7 @@ def parse_recovery_spec(
     candidate = raw_config.get("task_spec")
     if not isinstance(candidate, dict):
         return None
-    if _main()._contains_executable_command(candidate):
+    if _helpers()._contains_executable_command(candidate):
         return None
     kind = str(candidate.get("kind") or "").strip().lower()
     if kind != expected_kind:
@@ -196,12 +204,12 @@ def parse_recovery_spec(
 def recovery_spec(raw_config: dict[str, Any], kind: str) -> dict[str, Any] | None:
     if kind not in {"backtest", "data"}:
         return None
-    spec = _main()._parse_recovery_spec(raw_config, kind)
+    spec = _helpers()._parse_recovery_spec(raw_config, kind)
     return spec.model_dump() if spec is not None else None
 
 
 def recovery_backtest_spec(raw_config: dict[str, Any]) -> dict[str, Any] | None:
-    spec = _main()._parse_recovery_spec(raw_config, "backtest")
+    spec = _helpers()._parse_recovery_spec(raw_config, "backtest")
     return spec.model_dump() if spec is not None else None
 
 
@@ -229,17 +237,17 @@ def recovery_list(payload: dict[str, Any], key: str, *, required: bool) -> list[
 
 
 def recovery_symbols(payload: dict[str, Any], *, required: bool) -> list[str]:
-    values = _main()._recovery_list(payload, "symbols", required=required)
+    values = _helpers()._recovery_list(payload, "symbols", required=required)
     for value in values:
-        if _main()._RECOVERY_SYMBOL_RE.fullmatch(value) is None:
+        if _helpers()._RECOVERY_SYMBOL_RE.fullmatch(value) is None:
             raise ValueError("invalid recovery symbol")
     return [value.upper() for value in values]
 
 
 def recovery_timeframes(payload: dict[str, Any], *, required: bool) -> list[str]:
-    values = _main()._recovery_list(payload, "timeframes", required=required)
+    values = _helpers()._recovery_list(payload, "timeframes", required=required)
     for value in values:
-        if _main()._RECOVERY_TIMEFRAME_RE.fullmatch(value) is None:
+        if _helpers()._RECOVERY_TIMEFRAME_RE.fullmatch(value) is None:
             raise ValueError("invalid recovery timeframe")
     return [value.lower() for value in values]
 
@@ -281,7 +289,7 @@ def _recovery_require_finite_if_present(payload: dict[str, Any], key: str) -> fl
         return None
     if isinstance(value, bool):
         raise ValueError(f"invalid recovery {key}")
-    numeric = _main()._safe_float(value, float("nan"))
+    numeric = _helpers()._safe_float(value, float("nan"))
     if not math.isfinite(numeric):
         raise ValueError(f"invalid recovery {key}")
     return numeric
@@ -289,7 +297,7 @@ def _recovery_require_finite_if_present(payload: dict[str, Any], key: str) -> fl
 
 def backtest_request_from_recovery_spec(
     spec: BacktestRecoverySpec | dict[str, Any],
-) -> "_main_types.BacktestRunRequest":
+) -> "_helpers_types.BacktestRunRequest":
     if isinstance(spec, BaseModel):
         spec = spec.model_dump()
     nested_parameters = spec.get("parameters")
@@ -299,11 +307,11 @@ def backtest_request_from_recovery_spec(
         payload = spec
     strategy = str(payload.get("strategy") or "").strip()
     engine = str(payload.get("engine") or "native").strip().lower()
-    symbols = _main()._recovery_symbols(payload, required=True)
+    symbols = _helpers()._recovery_symbols(payload, required=True)
     timeframe = str(payload.get("timeframe") or "1d").strip().lower()
-    if not strategy or engine not in _main()._RECOVERY_BACKTEST_ENGINES:
+    if not strategy or engine not in _helpers()._RECOVERY_BACKTEST_ENGINES:
         raise ValueError("invalid recovery backtest configuration")
-    if _main()._RECOVERY_TIMEFRAME_RE.fullmatch(timeframe) is None:
+    if _helpers()._RECOVERY_TIMEFRAME_RE.fullmatch(timeframe) is None:
         raise ValueError("invalid recovery timeframe")
     # safe_float maps non-finite/unparseable input to its default, so the
     # default must be NaN here: a present-but-invalid capital has to fail the
@@ -311,13 +319,13 @@ def backtest_request_from_recovery_spec(
     capital_value = payload.get("capital", 100000.0)
     if isinstance(capital_value, bool):
         raise ValueError("invalid recovery capital")
-    capital = _main()._safe_float(capital_value, float("nan"))
+    capital = _helpers()._safe_float(capital_value, float("nan"))
     if not math.isfinite(capital) or capital <= 0:
         raise ValueError("invalid recovery capital")
     parameters = payload.get("parameters")
     if parameters is not None and not isinstance(parameters, dict):
         raise ValueError("invalid recovery parameters")
-    return _main().BacktestRunRequest(
+    return _helpers().BacktestRunRequest(
         strategy=strategy,
         engine=engine,
         symbols=symbols,
@@ -345,42 +353,42 @@ def backtest_request_from_recovery_spec(
 
 def download_request_from_recovery_spec(
     spec: DataRecoverySpec | dict[str, Any],
-) -> "_main_types._PreparedDownloadRequest":
+) -> "_helpers_types._PreparedDownloadRequest":
     if isinstance(spec, BaseModel):
         spec = spec.model_dump()
     source = str(spec.get("source") or "").strip().lower()
-    if source not in _main()._RECOVERY_DOWNLOAD_SOURCES:
+    if source not in _helpers()._RECOVERY_DOWNLOAD_SOURCES:
         raise ValueError("unsupported recovery download source")
     # Retired "jforex" specs resume through the Dukascopy pipeline (#488).
-    source = _main()._normalize_download_source(source)
-    symbols = _main()._recovery_symbols(spec, required=source != "dolthub")
-    timeframes = _main()._recovery_timeframes(spec, required=source != "dolthub")
+    source = _helpers()._normalize_download_source(source)
+    symbols = _helpers()._recovery_symbols(spec, required=source != "dolthub")
+    timeframes = _helpers()._recovery_timeframes(spec, required=source != "dolthub")
     offer_side = str(spec.get("offer_side") or spec.get("price_type") or "bid").strip().lower()
     if offer_side not in {"bid", "ask", "both"}:
         raise ValueError("invalid recovery offer side")
-    request = _main()._PreparedDownloadRequest(
+    request = _helpers()._PreparedDownloadRequest(
         source=source,
         symbols=",".join(symbols),
         timeframes=",".join(timeframes),
-        start=_main()._recovery_date(spec, "start") or "",
-        end=_main()._recovery_date(spec, "end") or "",
+        start=_helpers()._recovery_date(spec, "start") or "",
+        end=_helpers()._recovery_date(spec, "end") or "",
         offer_side=offer_side,
-        merge_tick=_main()._recovery_bool(spec, "merge_tick"),
-        merge_s1=_main()._recovery_bool(spec, "merge_s1"),
-        batch_size=_main()._recovery_int(spec, "batch_size", 10, 1, 50),
-        pause_ms=_main()._recovery_int(spec, "pause_ms", 1000, 0, 60000),
-        query_timeout_seconds=_main()._recovery_int(
+        merge_tick=_helpers()._recovery_bool(spec, "merge_tick"),
+        merge_s1=_helpers()._recovery_bool(spec, "merge_s1"),
+        batch_size=_helpers()._recovery_int(spec, "batch_size", 10, 1, 50),
+        pause_ms=_helpers()._recovery_int(spec, "pause_ms", 1000, 0, 60000),
+        query_timeout_seconds=_helpers()._recovery_int(
             spec,
             "query_timeout_seconds",
             900,
             30,
-            int(_main().legacy_viewer.MAX_DATA_QUERY_TIMEOUT_SECONDS),
+            int(legacy_viewer.MAX_DATA_QUERY_TIMEOUT_SECONDS),
         ),
         symbol_list=symbols,
         timeframe_list=timeframes,
     )
-    _main()._validate_download_limits(request)
-    _main()._validate_download_genesis(request)
+    _helpers()._validate_download_limits(request)
+    _helpers()._validate_download_genesis(request)
     return request
 
 
@@ -391,19 +399,19 @@ def mark_task_manual_required(
     for key in RECOVERY_EXECUTABLE_KEYS:
         config.pop(key, None)
     config.pop("restart_config", None)
-    config["recovery_rejected"] = _main().redact_text(str(reason))
+    config["recovery_rejected"] = _helpers().redact_text(str(reason))
     config["recovery_mode"] = "manual"
     # The top-level pops above are not sufficient: executable-key variants can
     # be nested, so the config still needs the recursive normalized strip.
-    config = _main()._strip_executable_command_fields(config)
+    config = _helpers()._strip_executable_command_fields(config)
     task = None
-    with _main().DATA_TASKS_LOCK:
-        task = _main().DATA_TASKS.get(task_id)
+    with _helpers().DATA_TASKS_LOCK:
+        task = _helpers().DATA_TASKS.get(task_id)
         if task is not None:
             was_failed = str(task.get("status") or "").lower() == "failed"
             # Recursive normalized scrub, same as the config path: variants
             # like "commandLine" must not survive into persisted task state.
-            stripped_task = _main()._strip_executable_command_fields(dict(task))
+            stripped_task = _helpers()._strip_executable_command_fields(dict(task))
             task.clear()
             task.update(stripped_task)
             task.pop("restart_config", None)
@@ -418,18 +426,18 @@ def mark_task_manual_required(
                 progress_detail["current"] = "Manual recovery required"
                 task["progress_detail"] = progress_detail
                 task["progress"] = 100.0
-            task["finished_at"] = _main()._now_iso()
+            task["finished_at"] = _helpers()._now_iso()
             task["updated_at"] = task["finished_at"]
             task_snapshot = dict(task)
         else:
             task_snapshot = None
     if task_snapshot is not None:
-        _main()._persist_task_snapshot(task_id, task_snapshot)
-        config["progress_detail"] = _main()._json_safe(task_snapshot.get("progress_detail"))
+        _helpers()._persist_task_snapshot(task_id, task_snapshot)
+        config["progress_detail"] = _helpers()._json_safe(task_snapshot.get("progress_detail"))
         config["progress_percent"] = float(task_snapshot.get("progress", 100.0) or 100.0)
         config["finished_at"] = task_snapshot.get("finished_at")
         config["error"] = config["recovery_rejected"]
-    _main().upsert_background_task_record(
+    _helpers().upsert_background_task_record(
         task_id=task_id,
         task_type=str(record.get("type") or "data"),
         status="manual_required",
@@ -439,14 +447,14 @@ def mark_task_manual_required(
         description=str(record.get("description") or ""),
         source=str(record.get("source") or ""),
         created_at=str(record.get("created_at") or ""),
-        updated_at=_main()._now_iso(),
+        updated_at=_helpers()._now_iso(),
     )
 
 
 def queue_unrecoverable_task(
     record: dict[str, Any], task_id: str, raw_config: dict[str, Any], reason: str
 ) -> None:
-    _main()._mark_task_manual_required(record, task_id, raw_config, reason)
+    _helpers()._mark_task_manual_required(record, task_id, raw_config, reason)
 
 
 def dispatch_typed_data_recovery(
@@ -455,7 +463,7 @@ def dispatch_typed_data_recovery(
     payload = spec.model_dump()
     operation = spec.operation
     if operation not in {"download", "resample"}:
-        _main()._mark_task_manual_required(
+        _helpers()._mark_task_manual_required(
             record,
             task_id,
             raw_config,
@@ -464,22 +472,22 @@ def dispatch_typed_data_recovery(
         return False
     try:
         if operation == "download":
-            request = _main()._download_request_from_recovery_spec(spec)
+            request = _helpers()._download_request_from_recovery_spec(spec)
             name = str(record.get("name") or "Recovered data task")
             description = str(record.get("description") or "")
             if request.source == "dukascopy":
-                _main()._start_dukascopy_download(
+                _helpers()._start_dukascopy_download(
                     task_id, request, name=name, description=description
                 )
             else:
-                _main()._start_generic_download(
+                _helpers()._start_generic_download(
                     task_id, request, name=name, description=description
                 )
             return True
-        source_path = _main()._contained_client_data_file(
-            str(payload.get("source_path") or ""), allowed_suffix=_main().OHLCV_PARQUET_SUFFIX
+        source_path = _helpers()._contained_client_data_file(
+            str(payload.get("source_path") or ""), allowed_suffix=_helpers().OHLCV_PARQUET_SUFFIX
         )
-        target_timeframes = _main()._recovery_timeframes(
+        target_timeframes = _helpers()._recovery_timeframes(
             {"timeframes": payload.get("target_timeframes")}, required=True
         )
         if source_path is None or not target_timeframes:
@@ -494,7 +502,7 @@ def dispatch_typed_data_recovery(
             "--timeframes",
             ",".join(target_timeframes),
         ]
-        _main()._start_data_task(
+        _helpers()._start_data_task(
             task_id,
             command,
             total_items=1,
@@ -502,7 +510,7 @@ def dispatch_typed_data_recovery(
             description=str(record.get("description") or ""),
             source="resample",
         )
-        _main()._apply_recovery_data_metadata(
+        _helpers()._apply_recovery_data_metadata(
             task_id,
             command=command,
             downloader="resample",
@@ -510,7 +518,7 @@ def dispatch_typed_data_recovery(
         )
         return True
     except Exception as exc:
-        _main()._mark_task_manual_required(record, task_id, raw_config, str(exc))
+        _helpers()._mark_task_manual_required(record, task_id, raw_config, str(exc))
         return False
 
 
@@ -521,20 +529,20 @@ def resume_interrupted_tasks() -> None:
             "the resume path writes task records through the persistence-aware "
             "implementations, which only exist once the hooks are installed."
         )
-    records = _main().list_background_task_records(statuses=["interrupted", "queued"])
+    records = _helpers().list_background_task_records(statuses=["interrupted", "queued"])
     for record in records:
         try:
             task_id = str(record.get("id") or "").strip()
-            if not task_id or _main()._TASK_ID_RE.fullmatch(task_id) is None:
+            if not task_id or _helpers()._TASK_ID_RE.fullmatch(task_id) is None:
                 continue
             task_type = str(record.get("type") or "").strip().lower()
             raw_config = dict(record.get("config_json") or {})
             if task_type == "backtest":
-                _main()._resume_interrupted_backtest_task(record, task_id, raw_config)
+                _helpers()._resume_interrupted_backtest_task(record, task_id, raw_config)
             elif task_type == "data":
-                _main()._resume_interrupted_data_task(record, task_id, raw_config)
+                _helpers()._resume_interrupted_data_task(record, task_id, raw_config)
         except Exception as exc:
-            _main().logger.warning(
+            _helpers().logger.warning(
                 "Failed to recover interrupted task %s: %s", record.get("id"), exc
             )
 
@@ -542,18 +550,18 @@ def resume_interrupted_tasks() -> None:
 def resume_interrupted_backtest_task(
     record: dict[str, Any], task_id: str, raw_config: dict[str, Any]
 ) -> None:
-    spec = _main()._parse_recovery_spec(raw_config, "backtest")
+    spec = _helpers()._parse_recovery_spec(raw_config, "backtest")
     if spec is None:
-        _main()._mark_task_manual_required(
+        _helpers()._mark_task_manual_required(
             record, task_id, raw_config, "missing typed backtest spec"
         )
         return
     try:
-        request_payload = _main()._backtest_request_from_recovery_spec(spec)
+        request_payload = _helpers()._backtest_request_from_recovery_spec(spec)
     except (TypeError, ValueError) as exc:
-        _main()._mark_task_manual_required(record, task_id, raw_config, str(exc))
+        _helpers()._mark_task_manual_required(record, task_id, raw_config, str(exc))
         return
-    _main().logger.info(
+    _helpers().logger.info(
         "Auto-restarting backtest task %s (%s %s %s)",
         task_id,
         request_payload.strategy,
@@ -561,9 +569,9 @@ def resume_interrupted_backtest_task(
         request_payload.timeframe,
     )
     try:
-        restarted = _main()._run_backtest_sync(_main().run_backtest, request_payload)
+        restarted = _helpers()._run_backtest_sync(_backtests().run_backtest, request_payload)
     except Exception as exc:
-        _main()._mark_task_manual_required(
+        _helpers()._mark_task_manual_required(
             record,
             task_id,
             raw_config,
@@ -571,11 +579,11 @@ def resume_interrupted_backtest_task(
         )
         return
     restarted_task_id = restarted.get("task_id") if isinstance(restarted, dict) else None
-    _main().upsert_background_task_record(
+    _helpers().upsert_background_task_record(
         task_id=task_id,
         task_type=str(record.get("type") or "backtest"),
         status="completed",
-        config_json=_main()._strip_executable_command_fields(raw_config),
+        config_json=_helpers()._strip_executable_command_fields(raw_config),
         progress_message=(
             f"Auto-restarted as task {restarted_task_id}"
             if restarted_task_id
@@ -585,18 +593,20 @@ def resume_interrupted_backtest_task(
         description=str(record.get("description") or ""),
         source=str(record.get("source") or ""),
         created_at=str(record.get("created_at") or ""),
-        updated_at=_main()._now_iso(),
+        updated_at=_helpers()._now_iso(),
     )
 
 
 def resume_interrupted_data_task(
     record: dict[str, Any], task_id: str, raw_config: dict[str, Any]
 ) -> None:
-    spec = _main()._parse_recovery_spec(raw_config, "data")
+    spec = _helpers()._parse_recovery_spec(raw_config, "data")
     if spec is None:
-        _main()._mark_task_manual_required(record, task_id, raw_config, "missing typed data spec")
+        _helpers()._mark_task_manual_required(
+            record, task_id, raw_config, "missing typed data spec"
+        )
         return
-    _main()._dispatch_typed_data_recovery(record, task_id, raw_config, spec)
+    _helpers()._dispatch_typed_data_recovery(record, task_id, raw_config, spec)
 
 
 def resume_interrupted_downloader_task(
@@ -613,34 +623,34 @@ def resume_interrupted_downloader_task(
     start: str | None,
     end: str | None,
 ) -> None:
-    spec = _main()._parse_recovery_spec(raw_config, "data")
+    spec = _helpers()._parse_recovery_spec(raw_config, "data")
     if spec is None or spec.operation != "download":
-        _main()._mark_task_manual_required(
+        _helpers()._mark_task_manual_required(
             record, task_id, raw_config, "missing typed downloader spec"
         )
         return
     requested_source = str(spec.source or "").strip().lower()
     if requested_source not in {"dukascopy", "jforex"}:
-        _main()._mark_task_manual_required(
+        _helpers()._mark_task_manual_required(
             record, task_id, raw_config, "downloader source is not allowlisted"
         )
         return
-    if _main()._normalize_download_source(requested_source) != _main()._normalize_download_source(
-        downloader
-    ):
-        _main()._mark_task_manual_required(
+    if _helpers()._normalize_download_source(
+        requested_source
+    ) != _helpers()._normalize_download_source(downloader):
+        _helpers()._mark_task_manual_required(
             record, task_id, raw_config, "downloader source mismatch"
         )
         return
-    if not _main()._dispatch_typed_data_recovery(record, task_id, raw_config, spec):
+    if not _helpers()._dispatch_typed_data_recovery(record, task_id, raw_config, spec):
         return
 
 
 def download_task_spec(
-    request: "_main_types._PreparedDownloadRequest", *, source: str | None = None
+    request: "_helpers_types._PreparedDownloadRequest", *, source: str | None = None
 ) -> dict[str, Any]:
     return {
-        "version": _main()._RECOVERY_SPEC_VERSION,
+        "version": _helpers()._RECOVERY_SPEC_VERSION,
         "kind": "data",
         "operation": "download",
         "source": str(source or request.source).strip().lower(),
