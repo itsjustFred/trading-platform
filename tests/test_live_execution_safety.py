@@ -251,7 +251,7 @@ def _live_signal(deployment: LiveDeploymentConfig) -> LiveSignal:
 
 
 def test_submit_order_with_risk_blocks_when_broker_positions_fill_max_positions():
-    from live_runner.daemon import submit_order_with_risk
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
 
     deployment = _deployment(max_positions=2)
     adapter = _PositionsAdapter(
@@ -261,9 +261,13 @@ def test_submit_order_with_risk_blocks_when_broker_positions_fill_max_positions(
         ]
     )
 
-    with pytest.raises(ValueError, match="zero-size"):
+    # #422: the account-wide cap names itself (scope/count/limit).
+    with pytest.raises(PositionLimitError) as excinfo:
         asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
 
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count == 2
+    assert excinfo.value.limit == 2
     assert adapter.submitted_signal is None
 
 
