@@ -395,9 +395,13 @@ class RiskEngine:
         exposure = self._finite_number(current_exposure, "current_exposure")
         if exposure < 0:
             raise ValueError("current_exposure must be >= 0")
-        raw_positions = signal.metadata.get("current_positions", 0) or 0
+        raw_positions = signal.metadata.get("current_positions", 0)
+        # The boolean check must precede ``or 0``: ``False or 0`` is ``0``,
+        # so a falsy boolean would slip past the refusal as "no positions"
+        # (pre-mortem on #601).
         if is_bool_value(raw_positions):
             raise ValueError("current_positions must be an integer")
+        raw_positions = raw_positions or 0
         try:
             numeric_positions = float(raw_positions)
         except (TypeError, ValueError, OverflowError) as exc:

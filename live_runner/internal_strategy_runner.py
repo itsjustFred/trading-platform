@@ -974,6 +974,10 @@ class InternalStrategyRunner:
             )
             return None
         held: set[str] = set()
+        # One bucket per pass, computed before the loop: a clock crossing
+        # the 900s boundary mid-loop must not split the report keys and
+        # warn twice for one chronic row (pre-mortem on #601).
+        qty_report_bucket = int(datetime.now(timezone.utc).timestamp() // 900)
         for position in positions:
             if not isinstance(position, dict):
                 self._report_once(
@@ -991,11 +995,6 @@ class InternalStrategyRunner:
             if not symbol:
                 continue
             qty = row.get("qty")
-            # Reports re-fire on a 15-minute bucket so a chronic malformed
-            # row stays visible without growing ``_reported`` per pass.
-            qty_report_bucket = int(
-                datetime.now(timezone.utc).timestamp() // 900
-            )
             try:
                 # (#601) a boolean is not a quantity — ``float(False)`` is
                 # ``0.0``, which would read a malformed row as flat and let a

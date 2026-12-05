@@ -2138,7 +2138,7 @@ class TradeEngine:
         # idiom: it suppresses the fallback, never arms it — deriving
         # absence from the parsed value would conflate the two and re-arm
         # it (pre-mortem on #601, three times).
-        stop_distance, stop_distance_absent = optional_distance_absence(
+        stop_distance, stop_distance_cell_absent = optional_distance_absence(
             stop_distance_raw, field="stop_distance"
         )
         take_profit = float(tp_levels[0]["price"]) if tp_levels else None
@@ -2157,7 +2157,11 @@ class TradeEngine:
         # ATR``, multiplier 1.0). The distance is sizing-only — it never
         # becomes ``order.stop_loss``, so no protective stop is armed.
         atr_distance = None
-        if size_from_stop is None and stop_distance_absent:
+        # Gate on the CELL-absence verdict, never on the parsed value:
+        # ``stop_distance is None`` is also true for a present ``<= 0``
+        # cell, which must suppress — not arm — the fallback (pre-mortem
+        # on #601).
+        if size_from_stop is None and stop_distance_cell_absent:
             atr_distance = self._atr_sizing_distance(row)
         sizing_stop_price = size_from_stop
         if sizing_stop_price is None and atr_distance is not None:

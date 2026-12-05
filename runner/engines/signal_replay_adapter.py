@@ -61,23 +61,26 @@ def _to_timestamp(value: Any) -> pd.Timestamp:
     return pd.Timestamp(ts)
 
 
-def _to_optional_float(value: Any) -> float | None:
-    """An optional payload level: ``None`` only when the field is absent.
+def _to_optional_float(value: Any, field: str) -> float | None:
+    """An optional payload price level: ``None`` only when the field is absent.
 
     # (#601) a present-but-unusable level refuses — NaN used to map to "absent"
     (a guessed fallback stop downstream), ``float(True)`` became ``1.0``,
-    and ``inf`` slipped past ``pd.isna``.
+    and ``inf`` slipped past ``pd.isna``. A present level must be a finite
+    price ``> 0``; both callers (``stop_loss``/``take_profit``) are prices,
+    so the positivity check lives here rather than being re-guarded per
+    call site (code-review on #601).
     """
     if value is None:
         return None
     if is_bool_value(value):
-        raise ValueError(f"Invalid numeric value: {value!r}")
+        raise ValueError(f"{field} must be finite and > 0, got {value!r}")
     try:
         numeric = float(value)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"Invalid numeric value: {value!r}") from exc
-    if not math.isfinite(numeric):
-        raise ValueError(f"Invalid numeric value: {value!r}")
+        raise ValueError(f"{field} must be finite and > 0, got {value!r}") from exc
+    if not math.isfinite(numeric) or numeric <= 0:
+        raise ValueError(f"{field} must be finite and > 0")
     return numeric
 
 
@@ -139,12 +142,8 @@ class ReplaySignal:
         action = _coerce_action(payload.get("action"))
         entry_price = _to_required_price(payload.get("entry_price"), "entry_price")
 
-        stop_loss = _to_optional_float(payload.get("stop_loss"))
-        take_profit = _to_optional_float(payload.get("take_profit"))
-        if stop_loss is not None and (not math.isfinite(stop_loss) or stop_loss <= 0):
-            raise ValueError("stop_loss must be finite and > 0")
-        if take_profit is not None and (not math.isfinite(take_profit) or take_profit <= 0):
-            raise ValueError("take_profit must be finite and > 0")
+        stop_loss = _to_optional_float(payload.get("stop_loss"), "stop_loss")
+        take_profit = _to_optional_float(payload.get("take_profit"), "take_profit")
 
         return cls(
             timestamp=timestamp,

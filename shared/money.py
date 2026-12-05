@@ -19,6 +19,7 @@ import math
 from typing import Any
 
 import numpy as np
+import pandas as pd
 
 
 class MoneyParseError(ValueError):
@@ -102,9 +103,13 @@ def parse_optional(value: Any) -> float | None:
 def optional_distance_absence(value: Any, *, field: str) -> tuple[float | None, bool]:
     """``(distance, absent)`` — one parse, both verdicts (#601).
 
-    ``absent`` is True only when the cell is missing (``None``) or parses
-    to NaN — the spellings ``float()`` reads as NaN, like ``"nan"`` or
-    ``Decimal("NaN")``. A *present* ``<= 0`` distance parses to
+    ``absent`` is True only when the cell is missing — ``None`` or a
+    pandas missing marker (``pd.NA``, ``pd.NaT``, which ``float()``
+    rejects outright) — or parses to NaN, the spellings ``float()``
+    reads as NaN like ``"nan"`` or ``Decimal("NaN")``. The ``pd.isna``
+    check mirrors ``TradeEngine._entry_signal_raw`` so both engines reach
+    the same absent verdict on the same cell (pre-mortem on #601). A
+    *present* ``<= 0`` distance parses to
     ``(None, False)``: "no distance" for sizing, but NOT absent — callers
     that gate a fallback on cell absence (the native engine's ATR sizing
     distance) must not conflate the two, and must not re-parse the raw
@@ -114,6 +119,13 @@ def optional_distance_absence(value: Any, *, field: str) -> tuple[float | None, 
         return None, True
     if is_bool_value(value):
         raise MoneyParseError(f"{field} must not be a boolean ({value!r})")
+    try:
+        if bool(pd.isna(value)):
+            return None, True
+    except (TypeError, ValueError):
+        # Array-like or otherwise uninspectable: the float() parse below
+        # fails loudly on what it cannot use, same as _entry_signal_raw.
+        pass
     try:
         distance = float(value)
     except (TypeError, ValueError, OverflowError) as exc:

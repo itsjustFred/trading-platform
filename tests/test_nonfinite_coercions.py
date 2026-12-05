@@ -154,6 +154,25 @@ class TestFallbackStopDistance:
         assert stop == pytest.approx(100.0 - 1.5 * 2.0)
 
 
+@pytest.mark.parametrize(
+    "bad", [True, False, np.bool_(True), np.bool_(False)]
+)
+def test_current_positions_metadata_boolean_is_refused(bad: object) -> None:
+    """``current_positions`` feeds the ``max_positions`` gate: a boolean —
+    including the falsy spellings ``False or 0`` would normalise to ``0``
+    before the check — must refuse, not under-count positions and size an
+    order beyond the cap (pre-mortem on #601)."""
+    engine = RiskEngine()
+    signal = _trade_signal(current_positions=bad)
+    with pytest.raises(ValueError, match="current_positions"):
+        engine.calculate_position_size(
+            signal=signal,
+            account_balance=10_000.0,
+            pip_value=1.0,
+            current_exposure=0.0,
+        )
+
+
 class TestApplyTrailingStopPrice:
     """``market_price`` feeds the trailing arithmetic directly."""
 
@@ -290,7 +309,10 @@ def test_native_engine_nan_stop_distance_is_absent(nan_cell: object) -> None:
 
 @pytest.mark.parametrize(
     "value",
-    [None, NAN, "nan", Decimal("NaN"), 0.0, -1.0, 2.5, INF, NINF, True, np.bool_(True), "abc"],
+    [
+        None, NAN, "nan", Decimal("NaN"), pd.NA, pd.NaT,
+        0.0, -1.0, 2.5, INF, NINF, True, np.bool_(True), "abc",
+    ],
 )
 def test_stop_distance_rule_is_single_sourced_across_engines(
     value: object,
@@ -326,7 +348,10 @@ def test_stop_distance_rule_is_single_sourced_across_engines(
         # Every non-raising input must resolve to the same distance the
         # shared rule yields: the usable value itself, or "absent" (None)
         # for missing/NaN/non-positive cells — not just the 2.5 case.
-        assert engine_distance == (2.5 if value == 2.5 else None), (
+        # ``type() is float`` keeps ``pd.NA == 2.5`` (which returns ``pd.NA``,
+        # not a bool) out of the comparison.
+        expected = 2.5 if type(value) is float and value == 2.5 else None
+        assert engine_distance == expected, (
             f"stop_distance={value!r}: resolved distance "
             f"{engine_distance!r}"
         )
@@ -351,7 +376,7 @@ def test_native_engine_nonpositive_stop_distance_does_not_arm_atr_fallback(
     assert getattr(engine.pending_orders[0], "_atr_sizing_distance", None) is None
 
 
-@pytest.mark.parametrize("absent_cell", [None, NAN, "nan", Decimal("NaN")])
+@pytest.mark.parametrize("absent_cell", [None, NAN, "nan", Decimal("NaN"), pd.NA, pd.NaT])
 def test_native_engine_absent_stop_distance_arms_atr_fallback(
     absent_cell: object,
 ) -> None:
