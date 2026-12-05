@@ -7220,8 +7220,17 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         the one outcome the caller stamps against: a wanted symbol still
         holding an order or a position keeps the deployment unenforced.
 
-        Both halves are re-read after they run, because the broker's
-        acknowledgement is not proof either landed. The positions half is
+        Both halves are re-read after they run. On cTrader a close the broker
+        accepted (``ORDER_ACCEPTED``) counts as closed: its position id is
+        skipped by the rebuild, so a close accepted and then rejected or only
+        partly filled is NOT caught here - the same as
+        :meth:`close_positions` and :meth:`close_all_positions` (confirming
+        closes by fill across all three sweeps is a separate follow-up). The
+        re-read catches a position opened during the sweep or left unclosed by
+        a refused or ``unknown`` close, and an order that appeared on a wanted
+        symbol. A failed *pre-close* position read raises out of
+        :meth:`_close_positions_on_symbols` after the cancel half already ran;
+        the caller fails closed (``flatten_error``, no stamp). The positions half is
         :meth:`_rebuild_position_book_maps`; the orders half is
         :meth:`_still_working_wanted_orders`, whose snapshot is taken fresh
         after the closes rather than reused from the cancel half - an order
@@ -7249,13 +7258,13 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
 
         cancelled = await self._cancel_working_detached_orders(wanted)
         closed, closed_ids = await self._close_positions_on_symbols(wanted)
-        # The broker's acknowledgement of a close is not proof it landed, and
-        # this sweep has no second half to catch one that did not - the
-        # post-close read the book-map rebuild performs is the only one. A
-        # wanted symbol still holding a position after the closes keeps the
-        # deployment unenforced, the same honesty Alpaca's closing re-read
-        # gives its sweep; an unreadable post-close read reports every
-        # wanted symbol rather than let a failed read read as flat.
+        # An accepted close counts as closed (its id is skipped by the
+        # rebuild), so this re-read catches positions opened during the sweep
+        # or left open by a refused / unknown close - not an accepted close
+        # the broker later rejected (see the docstring). A wanted symbol still
+        # holding such a position keeps the deployment unenforced; an
+        # unreadable post-close read reports every wanted symbol rather than
+        # let a failed read read as flat.
         surviving = await self._rebuild_position_book_maps(closed_ids)
         still_working = await self._still_working_wanted_orders(wanted)
         return ControlOutcome(

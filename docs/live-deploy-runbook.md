@@ -710,7 +710,8 @@ deployment, the daemon first asks the adapter to prove the account hedges
   `SCOPED_STOP_BLOCKED_ESCALATION_PASSES` passes, so a persistent blocker does
   not spam the log but is never silent. The orphaned-protection sweep is
   unchanged — it only touches protections whose position is already gone.
-- On a netted or unproven account the sweep is scoped *by symbol*: the
+- On a proven-netted account, or one whose adapter exposes no account type
+  (Alpaca), the sweep is scoped *by symbol*: the
   deployment's own symbols are every symbol it ever signalled (persisted
   signal rows, not the configured `symbols` list, so a symbol it never
   traded keeps its manual orders and positions untouched), and a symbol is
@@ -735,10 +736,9 @@ deployment, the daemon first asks the adapter to prove the account hedges
   symbol no sibling trades, the adapter's `flatten_symbols` cancels every
   working order on that symbol and closes its net position - the same
   cancel-then-close treatment `close_all_positions` gives each symbol on a
-  lone deployment, and both halves are re-read after they run, because the
-  broker's acknowledgement is not proof either landed: a symbol that still
-  holds a position or a working order afterwards - or a post-close read
-  that could not be made - is reported
+  lone deployment, and both halves are re-read after they run: a symbol that
+  still holds a position or a working order afterwards - or a post-close
+  read that could not be made - is reported
   `failed`, so the stamp is withheld. The order re-read matters because an
   order that arrives on a wanted symbol *while* the sweep is running is in
   no snapshot the sweep took - the one path that holds no account order
@@ -765,8 +765,16 @@ deployment, the daemon first asks the adapter to prove the account hedges
   control plane's status write (which takes no broker lock) in that window
   is in neither the sibling list nor the symbol set, so its live exposure
   would read "exclusive" and be flattened with the sweep reporting
-  complete. An *unreadable* `account_type` on a broker that exposes one
-  (cTrader) refuses rather than nets: the account type is the only proof of
+  complete. A sibling whose configured `symbols` changed between the two
+  reads refuses the same way. The re-read narrows that resume race rather
+  than closing it: a resume landing after the re-read and before the
+  flatten is still unseen, but the resumed sibling cannot submit until the
+  sweep releases the account order lock. On cTrader a close the broker
+  accepted counts as closed, so a close accepted and then rejected or only
+  partly filled is not caught by the re-read (the same as the hedged scoped
+  and lone-deployment sweeps). Any `account_type` other than a proven
+  `netted` on a broker that exposes one (cTrader) - unreadable or
+  `spread_betting` - refuses rather than nets: the account type is the only proof of
   per-position ownership, and the netted sweep closes every position on an
   exclusive symbol, a sibling's separate hedged position on it included.
   Only an adapter whose broker exposes no account type at all (Alpaca holds

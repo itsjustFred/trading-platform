@@ -780,8 +780,8 @@ def test_list_live_deployment_signal_symbols_with_no_deployment_ids_reads_nothin
 ) -> None:
     """An empty id list is answered from the guard, not from the database.
 
-    ``crypto_pair_key`` drops every blank name, so a caller whose deployment
-    ids are all blank reaches the store with an empty set. Issuing the query
+    The store strips each deployment id and discards blanks, so a caller
+    whose deployment ids are all blank reaches the query with an empty set. Issuing the query
     anyway would run ``IN ()`` - a predicate with no values, which every
     backend treats as "match nothing" and some refuse outright - and cost a
     session on a sweep that runs every tick. The empty answer is the same

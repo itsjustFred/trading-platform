@@ -4868,9 +4868,10 @@ async def _enforce_stopped_deployment_by_path(
     - ``scoped`` - a proven-hedged account whose adapter can name this
       deployment's own orders and positions, so the sweep is scoped by
       signal ownership (#573);
-    - ``netted`` - a netted or unproven account, where per-position
-      ownership is unknowable and the sweep is scoped by symbol instead
-      (#590);
+    - ``netted`` - a proven-netted account, or an adapter that exposes no
+      account type (Alpaca), where per-position ownership is unknowable and
+      the sweep is scoped by symbol instead (#590); any other type,
+      unreadable or ``spread_betting`` included, refuses;
     - neither - a deployment that shares its account with nothing that could
       still hold a position, where the account-wide cancel/flatten touches no
       other book.
@@ -5220,7 +5221,7 @@ def _stopped_scoped_capability_supported(
 
 @dataclasses.dataclass(frozen=True)
 class _NettedStopPlan:
-    """The symbol split for a netted/unproven shared-account STOPPED sweep.
+    """The symbol split for a netted shared-account STOPPED sweep.
 
     ``exclusive_symbols`` - every symbol the stopped deployment signalled
     that no other trading deployment on the account also trades: these are
@@ -5756,8 +5757,9 @@ async def _enforce_one_stopped_deployment_netted(
 ) -> bool:
     """STOPPED enforcement scoped to this deployment's exclusive symbols.
 
-    The netted/unproven counterpart of the hedged scoped sweep (#422): on an
-    account that cannot prove per-position ownership, "own" means "by
+    The netted counterpart of the hedged scoped sweep (#422): on a
+    proven-netted account, or one whose adapter exposes no account type
+    (Alpaca), where per-position ownership cannot be proven, "own" means "by
     symbol" - every symbol the deployment signalled that no other trading
     deployment on the account also trades. ``adapter.flatten_symbols``
     cancels every working order on those symbols and closes their net
