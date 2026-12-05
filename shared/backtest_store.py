@@ -2,7 +2,7 @@
 
 Split out of ``shared/database.py`` by owner: everything that reads or writes
 the backtest/portfolio/grid tables lives here. Engine, session and migrations
-stay in ``shared.db.core``; live-ledger storage stays in ``shared.database``.
+stay in ``shared.db.core``; live-state storage lives under ``live_runner/``.
 """
 
 from __future__ import annotations

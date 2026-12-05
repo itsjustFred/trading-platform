@@ -14,18 +14,22 @@ from live_runner.broker_reconciliation import (
     BrokerReconciliationManager,
     load_reconciliation_report,
 )
-from shared.database import (
+from live_runner.control_state import (
+    list_live_control_audit,
+    live_deployment_entries_halted,
+    resume_live_deployment_entries_halt,
+    set_live_deployment_entries_halt,
+)
+from live_runner.deployments_store import (
     ENTRIES_HALT_SETTINGS_KEY,
     claim_live_deployment_submission,
     get_live_deployment,
-    list_live_control_audit,
-    live_deployment_entries_halted,
     release_live_deployment_submission,
-    resume_live_deployment_entries_halt,
+    update_live_deployment_status,
+)
+from live_runner.ledger.store import (
     save_live_execution,
     save_live_signal,
-    set_live_deployment_entries_halt,
-    update_live_deployment_status,
 )
 from shared.models import LiveDeploymentConfig, LiveExecution
 from tests.builders import make_live_deployment, make_live_signal
@@ -1305,7 +1309,7 @@ def test_validate_reconciliation_settings_refuses_bad_values(settings) -> None:
 
 
 def test_create_live_deployment_refuses_bad_reconciliation_settings(isolated_db) -> None:
-    from shared.database import create_live_deployment
+    from live_runner.deployments_store import create_live_deployment
 
     with pytest.raises(ValueError, match="broker_reconciliation"):
         create_live_deployment(
@@ -1388,7 +1392,7 @@ _HALT_MARKER_CASES = [
 
 @pytest.mark.parametrize(("value", "halted"), _HALT_MARKER_CASES)
 def test_entries_halt_marker_truth_table(value, halted):
-    from shared.database import entries_halt_marker_is_halted
+    from live_runner.control_state import entries_halt_marker_is_halted
 
     assert entries_halt_marker_is_halted(value) is halted
 
@@ -1405,7 +1409,7 @@ def test_entries_halt_marker_mirrors_the_claim_sql_predicate(value, halted):
     """The Python helper and the atomic claim's SQL must agree on every JSON value."""
     import sqlite3
 
-    from shared.database import ENTRIES_HALT_SETTINGS_KEY
+    from live_runner.deployments_store import ENTRIES_HALT_SETTINGS_KEY
 
     settings = json.dumps({ENTRIES_HALT_SETTINGS_KEY: value})
     with sqlite3.connect(":memory:") as conn:

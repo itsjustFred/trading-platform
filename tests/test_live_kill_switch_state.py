@@ -12,17 +12,17 @@ from __future__ import annotations
 
 import pytest
 
-from shared.database import (
+from live_runner.accounts_store import ensure_live_account
+from live_runner.control_state import (
     KILL_SWITCH_GLOBAL_SCOPE,
-    LiveAccountModel,
     clear_live_kill_switch,
-    ensure_live_account,
     get_live_kill_switch_state,
     read_live_kill_switch_scopes,
     set_live_kill_switch,
 )
 from shared.db import core as _db_core
 from shared.db.core import get_session
+from shared.db.live_models import LiveAccountModel
 
 
 @pytest.fixture
@@ -317,7 +317,7 @@ def test_a_resume_racing_a_re_halt_cannot_interleave_into_a_lost_update(
             halt_queued.wait(timeout=30)
         return real_utcnow()
 
-    monkeypatch.setattr("shared.database._utcnow_naive", _slow_utcnow)
+    monkeypatch.setattr("live_runner.control_state._utcnow_naive", _slow_utcnow)
 
     outcomes: dict[str, object] = {}
 
@@ -483,7 +483,7 @@ def test_a_halt_for_an_unknown_account_is_allowed_when_accounts_are_unreadable(
     def _unreadable() -> list:
         raise OSError("database is unavailable")
 
-    monkeypatch.setattr("shared.database.list_live_accounts", _unreadable)
+    monkeypatch.setattr("live_runner.accounts_store.list_live_accounts", _unreadable)
 
     # 'acc-unverified' names no account either, but nothing can prove that now.
     set_live_kill_switch("acc-unverified", "flatten", actor="operator")

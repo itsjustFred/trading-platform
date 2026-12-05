@@ -16,16 +16,17 @@ import live_runner.daemon as daemon
 import live_runner.daemon_supervisor as supervisor
 from live_runner.alpaca_adapter import AlpacaLiveAdapter
 from live_runner.base_adapter import ControlOutcome, LiveQuote, order_not_submitted
-from live_runner.runtime import current_runtime
-from live_runner.shutdown import ShutdownCoordinator
-from shared.database import (
+from live_runner.control_state import (
     clear_live_deployment_stopped_enforced,
+    list_stopped_enforced_deployment_ids,
+)
+from live_runner.deployments_store import (
     get_live_deployment,
     list_live_deployment_submission_claims,
-    list_stopped_enforced_deployment_ids,
     update_live_deployment_status,
-    update_service_status,
 )
+from live_runner.runtime import current_runtime
+from live_runner.shutdown import ShutdownCoordinator
 from shared.db import core as _db_core
 from shared.models import (
     LiveAccountConfig,
@@ -34,6 +35,7 @@ from shared.models import (
     ServiceStatus,
     ServiceType,
 )
+from shared.services_store import update_service_status
 from tests.helpers.adapter import FakeLiveAdapter
 
 DEPLOYMENT_ID = "11111111-1111-1111-1111-111111111111"
@@ -1127,7 +1129,7 @@ def test_the_exit_gates_all_read_the_one_status_set(isolated_db_sandbox) -> None
     derive from one tuple; this pins that they still agree after any change to it.
     """
     import live_runner.daemon as daemon
-    from shared.database import LIVE_DISPATCH_EXIT_STATUSES
+    from live_runner.deployments_store import LIVE_DISPATCH_EXIT_STATUSES
 
     assert daemon.EXIT_DISPATCH_STATUSES == frozenset(LIVE_DISPATCH_EXIT_STATUSES)
     assert daemon.ENTRY_DISPATCH_STATUSES == frozenset({"ACTIVE"})

@@ -3,7 +3,7 @@
 ``isolated_db`` lives in tests/conftest.py; the rest of the suite relies on its
 contract:
 
-- it redirects ``shared.database`` at a throwaway SQLite engine, database path
+- it redirects the database stores at a throwaway SQLite engine, database path
   and data dir, and resets the module-level init flag;
 - the redirected engine keeps the production SQLite PRAGMAs (WAL, foreign keys,
   busy timeout) so behavior matches production;
@@ -11,7 +11,7 @@ contract:
 - module state is restored after the test.
 
 The production database path is frozen at import time, before any fixture can
-patch ``shared.database``, so the negative control below compares against the
+patch the store modules, so the negative control below compares against the
 database the suite would have hit without isolation.
 """
 
@@ -22,7 +22,6 @@ from pathlib import Path
 
 import pytest
 
-import shared.database as database
 from shared.db import core as _db_core
 from shared.db import models as _db_models
 
@@ -49,7 +48,11 @@ def _count_real_backtest_rows() -> int:
 def test_isolated_db_redirects_module_at_tmp_database(isolated_db, tmp_path: Path) -> None:
     db_module, _engine, data_dir = isolated_db
 
-    assert db_module is database
+    # The fixture yields the aggregate namespace standing in for the deleted
+    # ``shared.database`` module; it must delegate to the real owners.
+    assert db_module.__name__ == "shared.database"
+    assert db_module.get_engine is _db_core.get_engine
+    assert db_module.DB_PATH == _db_core.DB_PATH
     assert data_dir == tmp_path / "data"
     assert data_dir.exists()
 
