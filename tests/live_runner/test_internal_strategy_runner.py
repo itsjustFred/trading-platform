@@ -3898,6 +3898,50 @@ def test_pending_limit_entry_uses_entry_price_level(tmp_path: Path) -> None:
     assert signal.metadata["pending_entry_level"] == pytest.approx(99.0)
 
 
+def test_pending_entry_the_adapter_cannot_carry_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    """Alpaca's shape: ``pending_entry_order_types`` is LIMIT only.
+
+    A strategy asking for a resting STOP on that adapter gets no order at all
+    - a market entry instead would strip the protection the engine asked for,
+    which is the one thing the pending-entry contract exists to prevent."""
+    import logging
+
+    def strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        indicators = _indicators(
+            sl_price=[95.0] * 30,
+            tp_price=[110.0] * 30,
+            direction=["LONG"] * 30,
+            entry_order_type=["stop"] * 30,
+            entry_price=[105.0] * 30,
+        )
+        return entries, exits, indicators, []
+
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(strategy))
+    adapter = FakeAdapter(pending_entry_order_types=frozenset({"limit"}))
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(
+            runner.run_once(
+                [_deployment()],
+                {"acct-1": adapter},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    assert sent == []
+    assert adapter.submitted == []
+    assert "resting stop order" in caplog.text
+    assert "cannot carry protective SL/TP" in caplog.text
+    assert adapter.pending_entry_order_types == frozenset({"limit"})
+
+
 def test_pending_entry_expiry_metadata_roundtrip(tmp_path: Path) -> None:
     """Both expiry bounds land in metadata: bar-count expiry names the
     signal bar it counts from; the persisted absolute expiry instant is the
