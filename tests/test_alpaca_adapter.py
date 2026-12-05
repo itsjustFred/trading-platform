@@ -265,6 +265,11 @@ class _FakeTradingClient:
         for order in self.orders:
             if order.id == order_id:
                 self._mark_cancelled(order)
+                # Alpaca cascades a parent cancel onto its legs; the double
+                # settles them the same way so a re-protection that waits
+                # for terminal legs sees the real broker's shape.
+                for leg in _order_legs(order):
+                    self._settle_or_pending(leg)
                 return
         if self._cancel_nested(order_id):
             return
@@ -5883,6 +5888,49 @@ def test_reprotect_cancel_that_never_settles_alerts_and_places_nothing(
     assert client.submitted == []
     assert any(
         record.levelname == "CRITICAL" and "unprotected" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_reprotect_waits_for_bracket_legs_to_read_terminal(
+    monkeypatch, caplog
+) -> None:
+    """The parent reading ``canceled`` is not enough: its bracket legs cancel
+    asynchronously too, and a leg still able to work could still fill. The
+    re-protection OCO is placed only once every leg reads terminal; legs
+    that never settle inside the budget are a CRITICAL alert and nothing is
+    placed (#562 review)."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+
+    class _ParentOnlyCancelClient(_FakeTradingClient):
+        """The parent settles ``canceled`` but its legs never do."""
+
+        def cancel_order_by_id(self, order_id: str) -> None:
+            for order in self.orders:
+                if order.id == order_id:
+                    order.status = "canceled"
+                    self.orders.remove(order)
+                    self.history[order.id] = order
+                    return
+            super().cancel_order_by_id(order_id)
+
+    client = _ParentOnlyCancelClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+
+    with caplog.at_level("CRITICAL"):
+        outcome = asyncio.run(
+            _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+        )
+
+    assert outcome.completed == 1
+    assert client.submitted == []
+    assert any(
+        record.levelname == "CRITICAL" and "bracket legs" in record.getMessage()
         for record in caplog.records
     )
 

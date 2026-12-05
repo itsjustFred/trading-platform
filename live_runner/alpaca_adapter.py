@@ -6621,7 +6621,42 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 },
             )
             return None
+        if not await self._settled_pending_legs(client, fresh, order_id, symbol):
+            return None
         return {**plan, "qty": qty}
+
+    async def _settled_pending_legs(
+        self, client: Any, parent: Any, order_id: Any, symbol: str
+    ) -> bool:
+        """Whether every bracket leg of the settled parent reads terminal.
+
+        The parent's cancel cascades onto its legs asynchronously, so a
+        parent that already reads ``canceled`` can still list ``held`` or
+        ``pending_cancel`` legs - and a leg that can still work can still
+        fill, which would overlap the re-protection OCO. The parent is
+        re-read nested, up to the same ``_CANCEL_VERIFY_ATTEMPTS`` /
+        ``_CANCEL_VERIFY_INTERVAL_SECONDS`` settle budget
+        ``_settled_parent_order`` uses. ``False`` - after a CRITICAL alert -
+        when the legs never all read terminal or cannot be read at all: the
+        caller then places nothing rather than guess at protection that may
+        still be live (#562 review).
+        """
+        for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
+            detail = await self._order_with_nested_legs(client, parent)
+            legs = _order_legs(detail)
+            if legs and all(
+                _order_status(leg) in _TERMINAL_ORDER_STATUSES for leg in legs
+            ):
+                return True
+            if attempt + 1 < _CANCEL_VERIFY_ATTEMPTS:
+                await asyncio.sleep(_CANCEL_VERIFY_INTERVAL_SECONDS)
+        logger.critical(
+            "ALERT: Alpaca pending entry on %s was cancelled but its bracket "
+            "legs never read terminal; the filled shares may be unprotected",
+            symbol,
+            extra={"data": {"symbol": symbol, "order_id": order_id}},
+        )
+        return False
 
     async def _order_with_nested_legs(self, client: Any, order: Any) -> Any:
         """``order`` re-read with its legs nested, or ``order`` itself.
