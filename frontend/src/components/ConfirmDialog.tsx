@@ -65,6 +65,8 @@ export function ConfirmDialog({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, busy, onClose]);
 
+  // The parent owns `open`; `busy` only disables the dialog's own close
+  // affordances (X, overlay click, Escape) while the confirm is in flight.
   return (
     <Modal open={open} onClose={busy ? () => {} : onClose} title={title} width="480px">
       <div style={{ display: "grid", gap: "14px" }}>

@@ -288,7 +288,9 @@ export const METRIC_TONE_COLORS: Record<MetricTone, string> = {
 
 /**
  * Sign tone for a measured metric: non-negative is positive, negative is
- * negative, and an unmeasured value is neutral rather than judged.
+ * negative, and an unmeasured value is neutral rather than judged. Unlike
+ * `sharpeTone`, a genuine zero is non-negative here; `sharpeTone` has the
+ * three-tier rule where zero is negative.
  */
 export function signMetricTone(
   value: number | null | undefined,
