@@ -826,6 +826,22 @@ export function DataManagementPage() {
     }
   };
 
+  const pendingDeleteCopy = (): { title: string; message: string } => {
+    if (pendingDelete?.kind === "group") {
+      return {
+        title: `Delete all files for ${pendingDelete.group.symbol}?`,
+        message: `Delete all ${pendingDelete.group.entries.length} file(s) for ${pendingDelete.group.symbol}?`,
+      };
+    }
+    if (pendingDelete?.kind === "entry") {
+      return {
+        title: "Delete data file?",
+        message: `Delete ${pendingDelete.entry.symbol} ${pendingDelete.entry.timeframe}?`,
+      };
+    }
+    return { title: "", message: "" };
+  };
+
   // Top-level action: opens the download dialog with an empty instrument
   // field so instruments with no stored data (and therefore no tree row)
   // are reachable (#489).
@@ -1399,18 +1415,8 @@ export function DataManagementPage() {
         open={pendingDelete !== null}
         onClose={() => setPendingDelete(null)}
         onConfirm={confirmPendingDelete}
-        title={
-          pendingDelete?.kind === "group"
-            ? `Delete all files for ${pendingDelete.group.symbol}?`
-            : "Delete data file?"
-        }
-        message={
-          pendingDelete?.kind === "group"
-            ? `Delete all ${pendingDelete.group.entries.length} file(s) for ${pendingDelete.group.symbol}?`
-            : pendingDelete?.kind === "entry"
-              ? `Delete ${pendingDelete.entry.symbol} ${pendingDelete.entry.timeframe}?`
-              : ""
-        }
+        title={pendingDeleteCopy().title}
+        message={pendingDeleteCopy().message}
         confirmLabel="Delete"
       />
     </div>
@@ -1753,7 +1759,7 @@ function SymbolDetailPanel({
           <button
             type="button"
             onClick={(event) => {
-              void onDeleteRow(row.entry, event);
+              onDeleteRow(row.entry, event);
             }}
             style={{
               display: "inline-flex",

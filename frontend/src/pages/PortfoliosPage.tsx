@@ -413,7 +413,7 @@ export function PortfoliosPage() {
           : undefined,
       })),
     onEmpty: () => setShowDuplicatesModal(false),
-    onSuccess: async (payload) => {
+    onSuccess: (payload) => {
       applyMaintenanceResult(payload.items);
       loadPortfolios();
     },
@@ -441,7 +441,7 @@ export function PortfoliosPage() {
         primary: candidate.name || candidate.id,
         secondary: `components: ${candidate.component_count}`,
       })),
-    onSuccess: async (payload) => {
+    onSuccess: (payload) => {
       applyMaintenanceResult(payload.items);
       loadPortfolios();
     },
