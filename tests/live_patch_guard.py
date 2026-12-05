@@ -311,6 +311,7 @@ def _collect_module_attr_aliases() -> dict[str, str]:
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         except (OSError, SyntaxError, ValueError):
             continue  # _scan_file reports the file as opaque anyway
+        file_aliases = _collect_imports(tree, package)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -329,6 +330,18 @@ def _collect_module_attr_aliases() -> dict[str, str]:
                         key = f"{module_name}.{local}"
                         if key != absolute:
                             aliases[key] = absolute
+            elif (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                # ``local = some.module`` binds a module object the same way
+                # an import alias does.
+                dotted = _resolve_dotted(node.value, file_aliases)
+                if dotted and _is_module_path(dotted):
+                    key = f"{module_name}.{node.targets[0].id}"
+                    if key != dotted:
+                        aliases[key] = dotted
     return aliases
 
 
@@ -386,6 +399,41 @@ def _function_return_values(func: ast.AST) -> list[ast.expr]:
     return values
 
 
+def _snapshot_read_ids(tree: ast.AST) -> set[int]:
+    """Node ids inside module-level assignment values.
+
+    ``X = module.attr`` at module scope binds the value once at import time -
+    the same snapshot semantics as a top-level ``from module import attr``,
+    which ``_nested_from_imports`` already excludes. Reads inside the RHS
+    must not keep a patch on ``module.attr`` "live": the rebound local is
+    what call sites actually use. ``Lambda`` bodies are pruned because they
+    evaluate at call time, not at the assignment.
+    """
+    ids: set[int] = set()
+
+    def mark(node: ast.AST) -> None:
+        if isinstance(node, ast.Lambda):
+            return
+        ids.add(id(node))
+        for child in ast.iter_child_nodes(node):
+            mark(child)
+
+    def visit(node: ast.AST, in_function: bool) -> None:
+        if isinstance(node, _FUNCTION_NODES):
+            in_function = True
+        elif (
+            isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign))
+            and not in_function
+            and getattr(node, "value", None) is not None
+        ):
+            mark(node.value)
+        for child in ast.iter_child_nodes(node):
+            visit(child, in_function)
+
+    visit(tree, False)
+    return ids
+
+
 def _module_getters(tree: ast.AST, aliases: dict[str, str]) -> dict[str, set[str]]:
     """``name -> {module paths}`` for functions returning a guarded module.
 
@@ -427,10 +475,13 @@ def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
     package = _package_of(path)
     aliases = _collect_imports(tree, package)
     getters = _module_getters(tree, aliases)
+    snapshot_ids = _snapshot_read_ids(tree)
     nested_from_reads, star_opaque = _nested_from_imports(tree, package)
     opaque |= star_opaque
 
     for node in ast.walk(tree):
+        if id(node) in snapshot_ids:
+            continue
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
             if (
                 isinstance(node.value, ast.Call)
@@ -440,7 +491,9 @@ def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
                 # ``_helpers()._foo`` reads ``_foo`` on every module the
                 # getter can return.
                 for module in getters[node.value.func.id]:
-                    attribute_reads.add(f"{module}.{node.attr}")
+                    attribute_reads.add(
+                        _rewrite_module_aliases(f"{module}.{node.attr}")
+                    )
             dotted = _resolve_dotted(node, aliases)
             if dotted:
                 dotted = _rewrite_module_aliases(dotted)

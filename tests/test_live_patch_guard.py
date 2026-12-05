@@ -160,6 +160,42 @@ def test_scan_file_counts_module_getter_calls(tmp_path: Path) -> None:
     assert "viewer.http_helpers._contains_executable_command" in attribute_reads
 
 
+def test_scan_file_ignores_module_level_rebind_reads(tmp_path: Path) -> None:
+    """``X = module.attr`` at module scope is an import-time snapshot.
+
+    The rebound local is what call sites use, so the RHS must not count as a
+    read of ``module.attr`` - the same rule that excludes top-level
+    from-imports. Function-level assignments still evaluate per call and DO
+    count.
+    """
+    source = tmp_path / "probe_rebind_reader.py"
+    source.write_text(
+        "import viewer.core as legacy_viewer\n"
+        "SNAPSHOT = legacy_viewer._load_ohlcv_df\n"
+        "def f():\n"
+        "    local = legacy_viewer._collect_log_entries\n"
+        "    return local\n",
+        encoding="utf-8",
+    )
+    attribute_reads, _nested, _opaque = _scan_file(source)
+    assert "viewer.core._load_ohlcv_df" not in attribute_reads
+    assert "viewer.core._collect_log_entries" in attribute_reads
+
+
+def test_module_attr_aliases_cover_viewer_split_bindings() -> None:
+    """The real alias map must contain the split's module-object bindings.
+
+    If alias collection silently loses a key, every alias-routed ``viewer.*``
+    patch is misjudged - pin the entries the router split depends on.
+    """
+    from tests.live_patch_guard import _collect_module_attr_aliases
+
+    aliases = _collect_module_attr_aliases()
+    assert aliases["viewer.http_helpers.legacy_viewer"] == "viewer.core"
+    assert aliases["viewer.http_helpers._viewer_state"] == "viewer.state"
+    assert aliases["viewer.http_helpers._task_recovery"] == "viewer.tasks.recovery"
+
+
 def test_recorded_patch_string_and_module_forms() -> None:
     module = types.ModuleType("live_runner.daemon")
     assert _recorded_patch("live_runner.daemon._foo", object(), _OMITTED_SENTINEL) == (
