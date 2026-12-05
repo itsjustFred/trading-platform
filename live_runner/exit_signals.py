@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from live_runner.base_adapter import EXIT_ONLY_RISK_SIZING_MODE
 from shared.logging import get_logger
 from shared.lot_grid import floor_qty_to_step
+from shared.money import is_bool_value
 
 logger = get_logger("live-runner")
 
@@ -232,6 +233,13 @@ def _broker_quantity(positions: Iterable[Mapping[str, object]], symbol: str) -> 
         if str(position.get("symbol") or "").strip().upper() != wanted:
             continue
         raw = position.get("qty")
+        # (#601) ``float(True)`` is ``1.0`` — a boolean broker quantity used to
+        # size a real close. Refuse like any other unreadable quantity.
+        if is_bool_value(raw):
+            raise ValueError(
+                f"Exit signal for {wanted} received an invalid broker position "
+                f"quantity {raw!r}."
+            )
         try:
             # Untrusted broker JSON: the qty is whatever the adapter stored (str,
             # int, float or garbage), so `float()` is the parse and its TypeError/

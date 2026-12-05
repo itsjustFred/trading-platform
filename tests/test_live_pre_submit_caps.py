@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
+import numpy as np
 import pytest
 
 import live_runner.daemon as daemon
@@ -782,6 +783,20 @@ def test_base_adapter_default_qty_step_leaves_conversion_to_the_adapter():
     assert _adapter_qty_step(_BaseStep(), "EURUSD") is None
 
 
+def test_adapter_qty_step_raise_degrades_to_no_floor():
+    # An adapter whose instrument lookup raises (e.g. ValueError for an
+    # unlisted symbol) must degrade to "no pre-floor", exactly like an
+    # unreadable step value — never propagate into a Reject on every entry
+    # for that symbol (pre-mortem on #601).
+    from live_runner.pre_submit_caps import _adapter_qty_step
+
+    class _RaisingStep(_Broker):
+        def exit_qty_step(self, symbol: str) -> float:
+            raise ValueError(f"unknown instrument {symbol}")
+
+    assert _adapter_qty_step(_RaisingStep(), "EURUSD") is None
+
+
 # ── fail closed ───────────────────────────────────────────────────────────────
 
 
@@ -810,6 +825,44 @@ def test_unusable_quote_refuses():
         _run(
             enforce_pre_submit_caps(
                 broker, deployment, _signal(deployment), qty=200.0, risk_config=_risk_config()
+            )
+        )
+
+
+@pytest.mark.parametrize("bad", [True, np.bool_(True)])
+def test_boolean_pip_value_refuses_as_unusable(bad):
+    """#601: ``float(True)`` is ``1.0`` — a boolean pip value would compute
+    caps on a fabricated $1 figure (notional understated ~1000x). It must
+    refuse as an unusable broker fact, not slip into the leverage ceiling.
+    Pins the ``parse_money`` bool check in ``_broker_number``."""
+    deployment = _deployment()
+    broker = _Broker(pip_value=bad)
+    with pytest.raises(PreSubmitCapViolation, match="broker_facts_unusable"):
+        _run(
+            enforce_pre_submit_caps(
+                broker, deployment, _signal(deployment), qty=200.0, risk_config=_risk_config()
+            )
+        )
+
+
+@pytest.mark.parametrize("bad", [True, np.bool_(True)])
+def test_boolean_equity_refuses_as_unusable(bad):
+    """#601: same guard on the equity read — an adapter whose ``get_equity``
+    returns a boolean must refuse, not size caps on ``float(True) == 1.0``.
+    ``get_equity`` is overridden to hand the raw value through: the base
+    implementation's own ``float()`` would hide the bool before the caps
+    ever see it."""
+
+    class _BoolEquity(_Broker):
+        async def get_equity(self):
+            return bad
+
+    deployment = _deployment()
+    with pytest.raises(PreSubmitCapViolation, match="broker_facts_unusable"):
+        _run(
+            enforce_pre_submit_caps(
+                _BoolEquity(), deployment, _signal(deployment), qty=200.0,
+                risk_config=_risk_config(),
             )
         )
 

@@ -813,6 +813,13 @@ behavior**, not a bug to be fixed by silently changing one engine:
 | signal-replay | same-bar-close | External signal payloads fill at the signal bar's close (entries and signal exits alike); slippage/delay recorded in `trade.meta`. Protective exits fill at the level on a touch and at the open on a gap. |
 | pynecore | post-hoc restatement | Pine execution produces exit prices that are then *recontained* to the recorded protective levels. |
 
+**Signal-replay payload strictness (#601).** `ReplaySignal.from_payload`
+refuses a present-but-unusable `entry_price`, `stop_loss` or `take_profit`:
+booleans (`float(True)` is `1.0`), non-finite values and unparseable
+spelling all raise `ValueError`, and a NaN level raises too — it does NOT
+map to "absent". Only `None` means no level; a refused payload fails the
+run loudly instead of trading on a guessed stop.
+
 The `supertrend_flip` workflow was removed (2026-11-26): the replay leg that
 filled at the next bar's open is gone along with the live workflow. A
 `trailing_mode: supertrend_flip` signal is refused before it reaches the

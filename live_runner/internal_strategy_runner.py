@@ -126,6 +126,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -183,6 +184,7 @@ from shared.database import (
 )
 from shared.logging import get_logger
 from shared.models import VALID_TIMEFRAMES, LiveDeploymentConfig
+from shared.money import is_bool_value
 from shared.strategy_registry import load_strategy_module
 
 logger = get_logger("live-runner")
@@ -223,6 +225,10 @@ SESSION_LOOKAHEAD_DAYS = 14
 #: Broker position quantities at or below this are treated as flat when
 #: deciding whether a symbol is held (dust, not a real position).
 _BROKER_POSITION_QTY_EPSILON = 1e-9
+#: Sentinel for "the broker stated a quantity we cannot read": any value
+#: ``>=`` this counts the position as held, so an unreadable qty can never
+#: read as flat and let a duplicate entry through (#601).
+_UNREADABLE_BROKER_QTY = float("inf")
 #: Consecutive submission failures before a one-time ERROR escalation.
 SUBMIT_FAILURE_ESCALATION = 3
 
@@ -1570,6 +1576,10 @@ class InternalStrategyRunner:
             )
             return None
         held: set[str] = set()
+        # One bucket per pass, computed before the loop: a clock crossing
+        # the 900s boundary mid-loop must not split the report keys and
+        # warn twice for one chronic row (pre-mortem on #601).
+        qty_report_bucket = int(datetime.now(timezone.utc).timestamp() // 900)
         for position in positions:
             if not isinstance(position, dict):
                 self._report_once(
@@ -1588,15 +1598,46 @@ class InternalStrategyRunner:
                 continue
             qty = row.get("qty")
             try:
-                qty_value = abs(float(qty)) if qty is not None else 0.0
+                # (#601) a boolean is not a quantity — ``float(False)`` is
+                # ``0.0``, which would read a malformed row as flat and let a
+                # duplicate entry through. Unreadable counts as held, and
+                # says so once per symbol like every other unreadable row.
+                if is_bool_value(qty):
+                    self._report_once(
+                        deployment_id,
+                        f"broker_position_qty:{symbol}:{qty_report_bucket}",
+                        "Broker position qty is a boolean; counting the "
+                        "position as held so no duplicate entry fires",
+                        level="warning",
+                        deployment_id=deployment_id,
+                        symbol=symbol,
+                        qty=repr(qty),
+                    )
+                    qty_value = _UNREADABLE_BROKER_QTY
+                elif qty is not None:
+                    qty_value = abs(float(qty))
+                else:
+                    # A position row that states no quantity is unreadable,
+                    # not flat — same fail-safe as the boolean/unparseable
+                    # branches (pre-mortem on #601).
+                    self._report_once(
+                        deployment_id,
+                        f"broker_position_qty:{symbol}:{qty_report_bucket}",
+                        "Broker position row states no qty; counting the "
+                        "position as held so no duplicate entry fires",
+                        level="warning",
+                        deployment_id=deployment_id,
+                        symbol=symbol,
+                    )
+                    qty_value = _UNREADABLE_BROKER_QTY
             except (TypeError, ValueError):
-                qty_value = float("inf")
+                qty_value = _UNREADABLE_BROKER_QTY
             # An unparseable or non-finite qty, or the adapter's explicit
             # unreadable flag, counts as held: guessing "flat" here would
             # read a real position as a dead order.
             if (
                 row.get("qty_unparseable")
-                or not qty_value < float("inf")
+                or not qty_value < _UNREADABLE_BROKER_QTY
                 or qty_value > _BROKER_POSITION_QTY_EPSILON
             ):
                 held.add(symbol)
@@ -2048,6 +2089,16 @@ class InternalStrategyRunner:
             return
 
         intents: list[tuple[int, TradeSignal]] = []
+        # (#601) A bar skipped for an unusable close must NOT be consumed:
+        # its entry/exit intents were never emitted, so the cursor holds at
+        # the last consumed bar and the next pass re-evaluates it (bars that
+        # were evaluated re-emit identical idempotency keys — the persisted
+        # key dedups them). ``hold_open`` stays ``None`` only when the
+        # skipped bar is the first-ever candidate, in which case the cursor
+        # is left unset so the newest bar is retried next pass.
+        saw_unusable_skip = False
+        hold_open: pd.Timestamp | None = None
+        prev_candidate_open = last_processed
         # A signal is actionable only while the next bar is still forming:
         # grace for feed/tick jitter plus a small feed-lag allowance — never
         # a full extra bar, which would let a signal trade an hour late.
@@ -2058,6 +2109,8 @@ class InternalStrategyRunner:
         max_age = pd.Timedelta(seconds=SUBMIT_GRACE_SECONDS + feed_lag)
         for position in candidate_positions:
             bar_open_ts = pd.Timestamp(eval_frame.iloc[position]["timestamp"])
+            candidate_prev_open = prev_candidate_open
+            prev_candidate_open = bar_open_ts
             if session_bound:
                 effective = _effective_bar_close(calendar, bar_open_ts, bar_seconds)
                 if effective is None:
@@ -2090,11 +2143,44 @@ class InternalStrategyRunner:
                 else pd.Series(dtype=object)
             )
             merged_row = row.combine_first(signal_row)
+            raw_close = merged_row["close"]
             try:
-                close_price = float(merged_row["close"])
-            except (TypeError, ValueError):
-                continue
-            if not pd.notna(close_price) or close_price <= 0:
+                close_price = float(raw_close)
+                usable_close = (
+                    not is_bool_value(raw_close)
+                    and pd.notna(close_price)
+                    and math.isfinite(close_price)
+                    and close_price > 0
+                )
+            except (TypeError, ValueError, ArithmeticError):
+                # ArithmeticError covers OverflowError: ``float(10**400)``
+                # and unparsable Decimals raise it, not ValueError — same
+                # tuple as ``daemon._broker_position_qty`` (pre-mortem on
+                # #601).
+                usable_close = False
+            if not usable_close:
+                # (#601) ``float(True)`` is ``1.0`` and ``inf`` passed the
+                # ``<= 0`` check — a malformed broker bar must never size an
+                # order. The whole bar is skipped (entry AND exit): an exit's
+                # TradeSignal still needs a positive finite ``entry_price``,
+                # so neither intent can be emitted honestly — the same skip
+                # NaN/unparseable closes always had, now reported once per
+                # bar instead of silently (pre-mortem finding). The position's
+                # broker-side protective stop still guards it.
+                self._report_once(
+                    state_key[0],
+                    f"unusable_close:{state_key[1]}:{int(close_time.timestamp() // 900)}",
+                    "Internal strategy bar has an unusable close; the bar's "
+                    "entry and exit signals are skipped",
+                    deployment_id=state_key[0],
+                    symbol=symbol,
+                    bar_open=_iso(bar_open_ts),
+                    close_raw=repr(raw_close),
+                    level="warning",
+                )
+                saw_unusable_skip = True
+                if hold_open is None:
+                    hold_open = candidate_prev_open
                 continue
             open_time = pd.Timestamp(eval_frame.iloc[position]["timestamp"])
             common_metadata: dict[str, Any] = {
@@ -2491,8 +2577,15 @@ class InternalStrategyRunner:
 
         # Advance the cursor before submitting: a crash mid-submit must not
         # re-emit this bar's intents on restart (the persisted idempotency key
-        # is the second layer for the intents that did reach the broker).
-        self._last_bar[state_key] = latest_open
+        # is the second layer for the intents that did reach the broker). A
+        # bar skipped for an unusable close holds the cursor at the last
+        # consumed bar instead, so its signals are re-evaluated while they
+        # are still fresh rather than lost for good (pre-mortem on #601).
+        if saw_unusable_skip:
+            if hold_open is not None:
+                self._last_bar[state_key] = hold_open
+        else:
+            self._last_bar[state_key] = latest_open
 
         has_exit_intent = any(
             str((signal.metadata or {}).get("signal_intent") or "")
