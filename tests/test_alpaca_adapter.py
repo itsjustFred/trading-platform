@@ -1493,6 +1493,85 @@ def test_flatten_succeeds_when_the_cancel_settles_inside_the_verify_window(
     assert client.submitted == []
 
 
+class _FlatRowLeftBehindClient(_LateSettlingBracketClient):
+    """The positions listing keeps the closed symbol at qty=0 until purged.
+
+    The broker's close fills while the row is still listed, and a zero
+    quantity is flat: the verify must read it as flat rather than wait for the
+    row to disappear, or every flatten pays the whole window for a symbol
+    that is already closed.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.position_reads = 0
+
+    def get_all_positions(self):
+        self.position_reads += 1
+        return super().get_all_positions()
+
+    def close_position(self, symbol: str, close_options=None):
+        super().close_position(symbol, close_options)
+        self.positions.append(_FakePosition(symbol, 0.0))
+
+
+def test_the_flatten_verify_reads_a_flat_row_as_flat(monkeypatch) -> None:
+    """A zero-quantity row is not a position still open.
+
+    The account-level verify waits on "some position still has quantity", not
+    on the listing being empty: the broker leaves a closed symbol's row at
+    qty=0 for a while, and a wait on the listing's emptiness would hold the
+    account order lock for the full window on every flatten of an account
+    whose listing has not been purged. The read count is what proves it - the
+    window would poll all ``_CANCEL_VERIFY_ATTEMPTS`` times otherwise.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _FlatRowLeftBehindClient(positions=[_FakePosition("AAPL", 10.0)])
+
+    outcome = asyncio.run(_adapter(client).close_all_positions())
+
+    assert outcome.complete is True
+    assert outcome.failed == ()
+    assert client.close_calls == ["AAPL"]
+    # Two reads: the sweep's own opening listing and the one verify read that
+    # cleared. The window would poll the full ``_CANCEL_VERIFY_ATTEMPTS`` over
+    # a zero-quantity row otherwise.
+    assert client.position_reads == 2
+
+
+def test_the_orphan_sweep_does_not_wait_out_other_symbols_working_orders() -> None:
+    """The sweep's verify waits for the ids it cancelled, not for a quiet book.
+
+    The re-read is the account's working book, so an order this sweep did not
+    touch - a live position's on another symbol - is listed for as long as it
+    works. A wait on the listing's emptiness would therefore never end on an
+    account with any working order on it: the sweep would hold the account
+    order lock for the whole window, report its settled cancels as still
+    working, and keep a stopped deployment unenforced over nothing.
+    """
+    client = _BracketPositionClient(positions=[_FakePosition("MSFT", 5.0)])
+    client.orders.append(
+        _FakeOrder(
+            "msft-stop",
+            "MSFT",
+            "sell",
+            order_type="stop",
+            qty=5.0,
+            stop_price=50.0,
+        )
+    )
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert outcome.complete is True
+    assert outcome.failed == ()
+    assert client.cancelled == ["tp-leg", "sl-leg"]
+    # One pre-cancel listing plus exactly one verify poll - not one per poll
+    # of the window: the two orphaned legs settled, and the MSFT stop still on
+    # the book is not this sweep's to wait for.
+    assert len(_status_all_requests(client)) == 2
+
+
 @pytest.mark.parametrize(
     "unsettled_status", ["new", "held", "pending_cancel", "accepted", "suspended"]
 )
