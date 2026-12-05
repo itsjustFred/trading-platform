@@ -640,12 +640,23 @@ def _lot_side_sign(lot_qty: float | None, action: str) -> float | None:
 #:   a dust amount on a partial fill, and ``qty_tolerance`` is configuration -
 #:   hashing those would make an unchanged finding set read as CHANGED on every
 #:   pass (immediate re-page, and a fresh digest that bypasses the sink's dedup
-#:   window entirely).
-#: The signature is the set's IDENTITY (kind plus ids, symbol, reason,
-#: budget_cause). Any future detail key whose value can vary between two
-#: identical passes belongs here.
+#:   window entirely);
+#: * ``budget_cause`` names WHICH resolver bound tripped, and which one trips
+#:   first is a per-pass accident: with the same lots unresolved, one pass runs
+#:   out of lookups, the next hits the phase deadline, and a third waits on a
+#:   read that has not landed.
+#: The signature is the set's IDENTITY: kind plus ids, symbol and reason. Any
+#: future detail key whose value can vary between two identical passes belongs
+#: here.
 _FINDING_SIGNATURE_EXCLUDED_DETAIL_KEYS = frozenset(
-    {"error", "broker_qty", "ledger_qty", "lot_qty", "qty_tolerance"}
+    {
+        "error",
+        "broker_qty",
+        "ledger_qty",
+        "lot_qty",
+        "qty_tolerance",
+        "budget_cause",
+    }
 )
 
 
