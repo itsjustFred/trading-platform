@@ -4895,9 +4895,14 @@ async def _stopped_shared_account_stop(
     ``_enforce_stopped_deployments`` and skip the kill switch and the
     remaining STOPPED deployments for the tick.
 
-    A hedged-capable adapter whose account type could not be read is refused
-    here rather than netted: the account type is the only proof of
-    per-position ownership, and the netted sweep cannot honour it.
+    A hedging-capable adapter takes the netted sweep only on a *proven*
+    ``"netted"`` read: the account type is the only proof of
+    per-position ownership, and the netted sweep cannot honour it on a
+    ``spread_betting`` or unreadable account - ``flatten_symbols`` closes
+    EVERY position on an exclusive symbol, a sibling's or a manual one
+    included. An adapter whose broker exposes no account type at all is not
+    this case: Alpaca holds one net position per symbol, so there is no
+    second position to close by mistake.
     """
     try:
         account_rows = await asyncio.to_thread(
@@ -4926,24 +4931,21 @@ async def _stopped_shared_account_stop(
         if supported:
             return _SharedAccountStop(scoped=True)
         return _SharedAccountStop(refusal_reason=reason)
-    if account_type is None and adapter_implements(
-        adapter, BaseLiveAdapter.account_type
-    ):
-        # The broker exposes the account type and this read could not prove
-        # it - a broker outage (cTrader negatively caches the failure for
-        # 60 s) or a type this build does not know. "Not proven hedged" is
-        # not "proven netted": a hedged account netted this way runs
-        # ``flatten_symbols``, which closes EVERY position on an exclusive
-        # symbol, a sibling's separate hedged position on it included.
-        # Refuse instead. An adapter whose broker exposes no account type
-        # at all is not this case: Alpaca holds one net position per
-        # symbol, so there is no second position to close by mistake.
-        return _SharedAccountStop(
-            refusal_reason=(
-                "account type unreadable, so per-position ownership cannot "
-                "be proven"
+    if adapter_implements(adapter, BaseLiveAdapter.account_type):
+        # "Not proven hedged" is not "proven netted": only an explicit
+        # ``"netted"`` read takes the symbol-scoped sweep. A
+        # ``spread_betting`` account - or one whose type could not be read,
+        # which the adapter negatively caches for 60 s after a broker
+        # outage - gets the same refusal, because the netted sweep closes
+        # every position on an exclusive symbol and cannot honour the
+        # ownership the account type would have proven.
+        if account_type != "netted":
+            return _SharedAccountStop(
+                refusal_reason=(
+                    f"account type {account_type!r} is not proven netted, "
+                    "so per-position ownership cannot be honoured"
+                )
             )
-        )
     if adapter_implements(adapter, BaseLiveAdapter.flatten_symbols):
         return _SharedAccountStop(netted=True, siblings=siblings)
     return _SharedAccountStop(refusal_reason="adapter cannot flatten_symbols")

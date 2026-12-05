@@ -834,6 +834,36 @@ def test_netted_stop_refuses_a_hedged_account_whose_type_read_failed(
     assert "account type" in refusals[0].data["reason"]
 
 
+def test_netted_stop_refuses_a_spread_betting_account(
+    isolated_db_sandbox, caplog
+) -> None:
+    """Only a *proven* ``netted`` account type takes ``flatten_symbols``.
+
+    ``_CTRADER_ACCOUNT_TYPES`` maps cTrader account type 2 to
+    ``spread_betting``, and on such an account the netted sweep also closes
+    manual positions on the exclusive symbols - the same over-broad close a
+    hedged account would suffer. "Not proven hedged" is not "proven netted",
+    so anything the adapter reports other than ``netted`` refuses the sweep.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database, symbols=["MSFT"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    _entry_signal(database, SIBLING_ID, symbol="MSFT", broker_order_id="BRK-B-1")
+    adapter = _NettedAdapter(account_kind="spread_betting")
+
+    with caplog.at_level("WARNING"):
+        ledger = _enforce_shared(database, adapter)
+
+    assert adapter.flattened_symbols == []
+    assert "flatten_symbols" not in adapter.calls
+    assert ledger == set()
+    assert not _stamped(database)
+    refusals = _refusals(caplog)
+    assert len(refusals) == 1
+    assert "spread_betting" in refusals[0].data["reason"]
+
+
 def test_netted_stop_refuses_a_sibling_resumed_between_the_reads(
     isolated_db_sandbox, monkeypatch, caplog
 ) -> None:
