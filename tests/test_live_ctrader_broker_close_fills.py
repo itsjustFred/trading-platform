@@ -27,11 +27,27 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+from sqlmodel import select
 
+from live_runner.accounts_store import (
+    get_live_adapter_state,
+    set_live_adapter_state,
+)
 from live_runner.ctrader_adapter import (
     CTraderApiError,
     CTraderLiveAdapter,
     SymbolScale,
+)
+from live_runner.ledger.store import (
+    BROKER_CLOSE_SIGNAL_SOURCE,
+    LEDGER_RECONCILIATION_AUDIT_ACTION,
+    LEDGER_RECONCILIATION_RESOLVED_AUDIT_ACTION,
+    broker_close_signal_id,
+    flag_live_ledger_reconciliation,
+    list_unresolved_ledger_reconciliation_flags,
+    resolve_ledger_reconciliation_flag,
+    save_live_execution,
+    save_live_signal,
 )
 from live_runner.reconciliation.ctrader_scan import (
     BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS,
@@ -40,6 +56,11 @@ from live_runner.reconciliation.ctrader_scan import (
     BROKER_CLOSE_RECONCILE_WINDOW_MS,
 )
 from shared.db import core as _db_core
+from shared.db.live_models import (
+    LiveControlAuditModel,
+    LiveExecutionModel,
+    LiveSignalModel,
+)
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.conftest import seed_live_deployments
 
@@ -410,25 +431,24 @@ def test_a_position_close_books_against_the_parent_deployment_ledger(database) -
 
 
 def test_the_close_lands_on_a_broker_close_signal_of_the_parents_deployment(database) -> None:
-    import shared.database as db
 
     signal_id = _persist_entry(database, qty=10.0)
     adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(signal_id)]})
 
     asyncio.run(adapter._persist_execution_event(_event(_closing_order(), _close_deal())))
 
-    close_signal_id = db.broker_close_signal_id(signal_id)
+    close_signal_id = broker_close_signal_id(signal_id)
     with _db_core.get_session() as session:
-        close_signal = session.get(db.LiveSignalModel, close_signal_id)
+        close_signal = session.get(LiveSignalModel, close_signal_id)
         executions = session.exec(
-            db.select(db.LiveExecutionModel).where(
-                db.LiveExecutionModel.signal_id == close_signal_id
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.signal_id == close_signal_id
             )
         ).all()
     assert close_signal is not None
     assert close_signal.deployment_id == DEP_ENTRY
     assert close_signal.action == "sell"  # the reducing side of a buy entry
-    assert close_signal.source == db.BROKER_CLOSE_SIGNAL_SOURCE
+    assert close_signal.source == BROKER_CLOSE_SIGNAL_SOURCE
     assert float(executions[0].filled_qty) == pytest.approx(10.0)
     assert float(executions[0].actual_price) == pytest.approx(95.0)
 
@@ -477,12 +497,11 @@ def test_a_redelivered_close_is_a_skip_not_a_second_close(database) -> None:
     asyncio.run(adapter._persist_execution_event(event))
 
     assert _ledger(database) == pytest.approx(0.0)
-    import shared.database as db
 
     with _db_core.get_session() as session:
         rows = session.exec(
-            db.select(db.LiveExecutionModel).where(
-                db.LiveExecutionModel.signal_id == db.broker_close_signal_id(signal_id)
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.signal_id == broker_close_signal_id(signal_id)
             )
         ).all()
     assert len(rows) == 1
@@ -551,7 +570,6 @@ def test_a_close_with_no_position_id_is_flagged(database) -> None:
 def test_an_own_exit_fill_is_never_taken_for_a_broker_close(database) -> None:
     """Our ClosePositionReq orders persist their broker order id on the exit
     signal, so the normal path resolves them before the close path is tried."""
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     exit_signal = LiveSignal(
@@ -567,7 +585,7 @@ def test_an_own_exit_fill_is_never_taken_for_a_broker_close(database) -> None:
             "risk_sizing_mode": "exit_only",
         },
     )
-    exit_id, created = db.save_live_signal(exit_signal)
+    exit_id, created = save_live_signal(exit_signal)
     assert created
     adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
 
@@ -577,13 +595,13 @@ def test_an_own_exit_fill_is_never_taken_for_a_broker_close(database) -> None:
     # net ledger is entry(+10) + exit(-10) = 0 either way, so count the rows.
     with _db_core.get_session() as session:
         exit_rows = session.exec(
-            db.select(db.LiveExecutionModel).where(
-                db.LiveExecutionModel.signal_id == exit_id
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.signal_id == exit_id
             )
         ).all()
         close_rows = session.exec(
-            db.select(db.LiveExecutionModel).where(
-                db.LiveExecutionModel.signal_id == db.broker_close_signal_id(entry_id)
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.signal_id == broker_close_signal_id(entry_id)
             )
         ).all()
     assert len(exit_rows) == 1
@@ -617,7 +635,6 @@ def _persist_exit_signal(
     ``order_id=None`` leaves ``broker_order_id`` unset, the state between
     ``save_live_signal`` and ``set_live_signal_broker_order_id``.
     """
-    import shared.database as db
 
     metadata: dict[str, Any] = {
         "signal_intent": "exit",
@@ -635,7 +652,7 @@ def _persist_exit_signal(
         timestamp=T1,
         metadata=metadata,
     )
-    signal_id, created = db.save_live_signal(signal)
+    signal_id, created = save_live_signal(signal)
     assert created
     return signal_id
 
@@ -649,12 +666,11 @@ def _sdk_closing_order(*, order_id: int = CLOSE_ORDER_ID, volume: float = 10.0) 
 
 
 def _signal_execution_rows(database, signal_id: str) -> list[Any]:
-    import shared.database as db
 
     with _db_core.get_session() as session:
         return session.exec(
-            db.select(db.LiveExecutionModel).where(
-                db.LiveExecutionModel.signal_id == signal_id
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.signal_id == signal_id
             )
         ).all()
 
@@ -665,7 +681,6 @@ def test_own_close_fill_with_sdk_client_order_id_attributes_by_broker_order_id(
     """The soak bug: the fill's clientOrderId parses as no signal, but its
     order id is persisted on the exit signal - attribute there, book no
     synthetic broker-side close."""
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     exit_id = _persist_exit_signal(database)
@@ -677,10 +692,10 @@ def test_own_close_fill_with_sdk_client_order_id_attributes_by_broker_order_id(
     assert len(exit_rows) == 1
     assert exit_rows[0].dedupe_key == "ctrader:deal:9001"
     assert exit_rows[0].broker_order_id == str(CLOSE_ORDER_ID)
-    assert _signal_execution_rows(database, db.broker_close_signal_id(entry_id)) == []
+    assert _signal_execution_rows(database, broker_close_signal_id(entry_id)) == []
     with _db_core.get_session() as session:
         assert (
-            session.get(db.LiveSignalModel, db.broker_close_signal_id(entry_id)) is None
+            session.get(LiveSignalModel, broker_close_signal_id(entry_id)) is None
         )
     assert _ledger(database) == pytest.approx(0.0)
     assert _reconciliation_flags(database) == []
@@ -689,7 +704,6 @@ def test_own_close_fill_with_sdk_client_order_id_attributes_by_broker_order_id(
 def test_own_close_fill_attributes_via_the_in_memory_order_map(database) -> None:
     """Same attribution while the process lives: ``_order_id_to_signal_id``
     resolves the order id even before ``broker_order_id`` is persisted."""
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     exit_id = _persist_exit_signal(database, order_id=None)
@@ -699,7 +713,7 @@ def test_own_close_fill_attributes_via_the_in_memory_order_map(database) -> None
     asyncio.run(adapter._persist_execution_event(_event(_sdk_closing_order(), _close_deal())))
 
     assert len(_signal_execution_rows(database, exit_id)) == 1
-    assert _signal_execution_rows(database, db.broker_close_signal_id(entry_id)) == []
+    assert _signal_execution_rows(database, broker_close_signal_id(entry_id)) == []
     assert _ledger(database) == pytest.approx(0.0)
 
 
@@ -709,7 +723,6 @@ def test_an_ambiguous_order_id_attributes_to_the_single_exit_owner(database) -> 
     exit-only signal can claim a position-close fill this way - when exactly
     one match is an exit it is the plausible owner; booking the fill as a
     broker-side close would leave the real exit looking unfilled."""
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     exit_id = _persist_exit_signal(
@@ -729,7 +742,7 @@ def test_an_ambiguous_order_id_attributes_to_the_single_exit_owner(database) -> 
     )
 
     assert len(_signal_execution_rows(database, exit_id)) == 1
-    assert _signal_execution_rows(database, db.broker_close_signal_id(entry_id)) == []
+    assert _signal_execution_rows(database, broker_close_signal_id(entry_id)) == []
     assert _ledger(database) == pytest.approx(0.0)
 
 
@@ -741,7 +754,6 @@ def test_a_close_fill_on_another_position_does_not_attribute_to_the_exit(
     the last check: a recorded position id that disagrees disproves the
     match, and the fill takes the broker-close path against the real
     opener."""
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     exit_id = _persist_exit_signal(
@@ -753,7 +765,7 @@ def test_a_close_fill_on_another_position_does_not_attribute_to_the_exit(
     asyncio.run(adapter._persist_execution_event(_event(_sdk_closing_order(), _close_deal())))
 
     assert _signal_execution_rows(database, exit_id) == []
-    assert len(_signal_execution_rows(database, db.broker_close_signal_id(entry_id))) == 1
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
     assert _ledger(database) == pytest.approx(0.0)
 
 
@@ -764,7 +776,6 @@ def test_malformed_position_metadata_fails_closed_to_the_broker_close(
     malformed cannot disprove the order-id match, but a corrupt exit must
     not claim the fill either - attribution fails closed and the deal
     books against the position's real opener."""
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     exit_id = _persist_exit_signal(
@@ -776,7 +787,7 @@ def test_malformed_position_metadata_fails_closed_to_the_broker_close(
     asyncio.run(adapter._persist_execution_event(_event(_sdk_closing_order(), _close_deal())))
 
     assert _signal_execution_rows(database, exit_id) == []
-    assert len(_signal_execution_rows(database, db.broker_close_signal_id(entry_id))) == 1
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
     assert _ledger(database) == pytest.approx(0.0)
 
 
@@ -784,7 +795,6 @@ def test_a_string_false_exit_only_flag_is_not_an_exit(database) -> None:
     """Pre-mortem: ``exit_only`` can arrive as the string ``"false"`` in JSON
     metadata; the canonical predicate must not count it, so the fill takes
     the broker-close path instead of attributing to a non-exit."""
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     exit_id = _persist_exit_signal(
@@ -796,7 +806,7 @@ def test_a_string_false_exit_only_flag_is_not_an_exit(database) -> None:
     asyncio.run(adapter._persist_execution_event(_event(_sdk_closing_order(), _close_deal())))
 
     assert _signal_execution_rows(database, exit_id) == []
-    assert len(_signal_execution_rows(database, db.broker_close_signal_id(entry_id))) == 1
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
     assert _ledger(database) == pytest.approx(0.0)
 
 
@@ -805,7 +815,6 @@ def test_a_broker_side_close_with_an_sdk_style_client_order_id_still_books(
 ) -> None:
     """An order id no signal owns is still a genuine broker-side close: the
     non-UUID clientOrderId changes nothing for it."""
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     unknown_order_id = 999
@@ -820,7 +829,7 @@ def test_a_broker_side_close_with_an_sdk_style_client_order_id_still_books(
         )
     )
 
-    close_rows = _signal_execution_rows(database, db.broker_close_signal_id(entry_id))
+    close_rows = _signal_execution_rows(database, broker_close_signal_id(entry_id))
     assert len(close_rows) == 1
     assert _ledger(database) == pytest.approx(0.0)
 
@@ -831,7 +840,6 @@ def test_a_close_fill_during_an_in_flight_submit_is_retained_not_booked(
     """The fill can reach the listener before ``submit_order`` has the broker
     order id: while the close submit for the position is in flight the event
     is retained for reconciliation, never booked as a broker-side close."""
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     exit_id = _persist_exit_signal(database, order_id=None)
@@ -845,7 +853,7 @@ def test_a_close_fill_during_an_in_flight_submit_is_retained_not_booked(
 
     # Nothing was booked while the submit was in flight.
     assert _ledger(database) == pytest.approx(10.0)
-    assert _signal_execution_rows(database, db.broker_close_signal_id(entry_id)) == []
+    assert _signal_execution_rows(database, broker_close_signal_id(entry_id)) == []
 
     # The submit completes: broker order id persisted, pending mark cleared.
     database.set_live_signal_broker_order_id(exit_id, str(CLOSE_ORDER_ID))
@@ -853,7 +861,7 @@ def test_a_close_fill_during_an_in_flight_submit_is_retained_not_booked(
     asyncio.run(adapter._persist_execution_event(_event(_sdk_closing_order(), _close_deal())))
 
     assert len(_signal_execution_rows(database, exit_id)) == 1
-    assert _signal_execution_rows(database, db.broker_close_signal_id(entry_id)) == []
+    assert _signal_execution_rows(database, broker_close_signal_id(entry_id)) == []
     assert _ledger(database) == pytest.approx(0.0)
 
 
@@ -865,7 +873,6 @@ def test_an_expired_pending_mark_does_not_hold_a_broker_close(
     expiry is logged so the lost retention is operator-visible."""
     import logging
 
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
@@ -876,7 +883,7 @@ def test_an_expired_pending_mark_does_not_hold_a_broker_close(
     with caplog.at_level(logging.WARNING):
         asyncio.run(adapter._persist_execution_event(_event(_sdk_closing_order(), _close_deal())))
 
-    assert len(_signal_execution_rows(database, db.broker_close_signal_id(entry_id))) == 1
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
     assert _ledger(database) == pytest.approx(0.0)
     assert any(
         "pending close mark expired" in record.getMessage() for record in caplog.records
@@ -891,7 +898,6 @@ def test_restart_reconcile_of_an_attributed_close_fill_has_no_dedupe_collision(
     under the SAME signal and skips it - no cross-signal collision."""
     import logging
 
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     exit_id = _persist_exit_signal(database)
@@ -919,8 +925,8 @@ def test_restart_reconcile_of_an_attributed_close_fill_has_no_dedupe_collision(
     ]
     with _db_core.get_session() as session:
         deal_rows = session.exec(
-            db.select(db.LiveExecutionModel).where(
-                db.LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
             )
         ).all()
     assert len(deal_rows) == 1
@@ -947,7 +953,6 @@ def test_deal_list_reconcile_defers_a_close_while_its_submit_is_pending(
     close submit may still be in flight. Booking the deal there would
     mis-book our own exit exactly like the stream path used to.
     """
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     exit_id = _persist_exit_signal(database, order_id=None)
@@ -965,7 +970,7 @@ def test_deal_list_reconcile_defers_a_close_while_its_submit_is_pending(
     # scan cursor instead.
     assert recovered == 0
     assert _ledger(database) == pytest.approx(10.0)
-    assert _signal_execution_rows(database, db.broker_close_signal_id(entry_id)) == []
+    assert _signal_execution_rows(database, broker_close_signal_id(entry_id)) == []
     assert _reconciliation_flags(database) == []
     scan_state = database.get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan")
     assert scan_state is not None
@@ -980,7 +985,7 @@ def test_deal_list_reconcile_defers_a_close_while_its_submit_is_pending(
     asyncio.run(adapter.reconcile_executions())
 
     assert _ledger(database) == pytest.approx(0.0)
-    assert len(_signal_execution_rows(database, db.broker_close_signal_id(entry_id))) == 1
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
 
 
 def test_a_close_fill_for_an_entry_owned_order_id_takes_the_broker_close_path(
@@ -993,7 +998,6 @@ def test_a_close_fill_for_an_entry_owned_order_id_takes_the_broker_close_path(
     book against the position's real opener - never onto the entry signal,
     where the fill would open quantity instead of closing it.
     """
-    import shared.database as db
 
     # The entry signal owns CLOSE_ORDER_ID: an order id a non-exit signal
     # carries must not claim the close fill.
@@ -1008,7 +1012,7 @@ def test_a_close_fill_for_an_entry_owned_order_id_takes_the_broker_close_path(
 
     # The fill booked as a broker-side close against the opener's ledger,
     # not as another fill on the entry signal.
-    assert len(_signal_execution_rows(database, db.broker_close_signal_id(entry_id))) == 1
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
     assert len(_signal_execution_rows(database, entry_id)) == 1
     assert _ledger(database) == pytest.approx(0.0)
     assert _reconciliation_flags(database) == []
@@ -1049,7 +1053,6 @@ def test_a_rejected_close_submit_clears_the_pending_mark(database) -> None:
     """M3 pin: a definitive broker refusal created no order, so nothing can
     fill - the pending mark lifts and a later broker-side close on the
     position books normally."""
-    import shared.database as db
     from live_runner.base_adapter import BrokerOrderRejectedError
 
     entry_id = _persist_entry(database, qty=10.0)
@@ -1074,7 +1077,7 @@ def test_a_rejected_close_submit_clears_the_pending_mark(database) -> None:
             _event(_closing_order(), _close_deal())
         )
     )
-    assert len(_signal_execution_rows(database, db.broker_close_signal_id(entry_id))) == 1
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
     assert _ledger(database) == pytest.approx(0.0)
 
 
@@ -1082,7 +1085,6 @@ def test_a_successful_close_submit_clears_the_pending_mark(database) -> None:
     """M5 pin: once the broker order id is persisted the mark has done its
     job - a later genuine broker close on the same position books, it is
     not retained as if a submit were still in flight."""
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     adapter = _close_submit_adapter(
@@ -1116,7 +1118,7 @@ def test_a_successful_close_submit_clears_the_pending_mark(database) -> None:
             )
         )
     )
-    close_rows = _signal_execution_rows(database, db.broker_close_signal_id(entry_id))
+    close_rows = _signal_execution_rows(database, broker_close_signal_id(entry_id))
     assert [row.dedupe_key for row in close_rows] == ["ctrader:deal:9002"]
     assert _ledger(database) == pytest.approx(0.0)
 
@@ -1577,7 +1579,6 @@ def test_reconcile_books_a_recent_close_when_an_older_window_fails(database) -> 
 def test_reconcile_scans_back_only_to_the_oldest_open_exposure(database) -> None:
     """Flat history is not open exposure: an old closed signal must not drag
     the scan floor back months when the only live lot is newer (#415 B5)."""
-    import shared.database as db
 
     # The scan floor only reaches past the flat 7-day window when the open
     # lot itself is older than that, so the closed pair sits at ~60d and the
@@ -1592,9 +1593,9 @@ def test_reconcile_scans_back_only_to_the_oldest_open_exposure(database) -> None
         timestamp=old_at,
         metadata={"broker_order_id": str(ENTRY_ORDER_ID)},
     )
-    old_signal_id, created = db.save_live_signal(old_signal)
+    old_signal_id, created = save_live_signal(old_signal)
     assert created
-    assert db.save_live_execution(
+    assert save_live_execution(
         LiveExecution(
             signal_id=UUID(old_signal_id),
             actual_price=100.0,
@@ -1617,9 +1618,9 @@ def test_reconcile_scans_back_only_to_the_oldest_open_exposure(database) -> None
             "risk_sizing_mode": "exit_only",
         },
     )
-    old_exit_id, created = db.save_live_signal(old_exit)
+    old_exit_id, created = save_live_signal(old_exit)
     assert created
-    assert db.save_live_execution(
+    assert save_live_execution(
         LiveExecution(
             signal_id=UUID(old_exit_id),
             actual_price=95.0,
@@ -1640,9 +1641,9 @@ def test_reconcile_scans_back_only_to_the_oldest_open_exposure(database) -> None
         timestamp=open_timestamp,
         metadata={"broker_order_id": str(ENTRY_ORDER_ID + 10)},
     )
-    open_signal_id, created = db.save_live_signal(open_signal)
+    open_signal_id, created = save_live_signal(open_signal)
     assert created
-    assert db.save_live_execution(
+    assert save_live_execution(
         LiveExecution(
             signal_id=UUID(open_signal_id),
             actual_price=100.0,
@@ -1734,7 +1735,6 @@ def test_reconcile_does_not_reflag_a_resolved_close_after_restart(database) -> N
     (and re-break a resolution) on every process start (#415 B3). The set
     suppresses re-FLAGGING only - the booking attempt is still retried, so
     the order list IS read again; it just must not write a second flag."""
-    import shared.database as db
 
     _persist_entry(database, qty=10.0)
     old_close = _close_deal(deal_id=9501, timestamp_ms=T0_MS + 3_600_000)
@@ -1746,7 +1746,7 @@ def test_reconcile_does_not_reflag_a_resolved_close_after_restart(database) -> N
     asyncio.run(first.reconcile_executions())
     assert len(_reconciliation_flags(database)) == 1
 
-    db.resolve_ledger_reconciliation_flag(
+    resolve_ledger_reconciliation_flag(
         account_id=ACCOUNT,
         symbol="AAPL",
         actor="operator",
@@ -1760,7 +1760,7 @@ def test_reconcile_does_not_reflag_a_resolved_close_after_restart(database) -> N
     asyncio.run(second.reconcile_executions())
 
     assert len(_reconciliation_flags(database)) == 1
-    assert db.list_unresolved_ledger_reconciliation_flags(ACCOUNT) == []
+    assert list_unresolved_ledger_reconciliation_flags(ACCOUNT) == []
     # The retry happened (the flagged deal's window was re-scanned) but the
     # durable flag set kept it from writing a second audit row.
     assert _order_list_requests(second)
@@ -1968,7 +1968,6 @@ def test_reconcile_close_beyond_max_lookback_is_not_booked(database, caplog) -> 
 def test_reconcile_skips_a_close_our_own_exit_order_made(database) -> None:
     """A deal whose order id is a persisted signal's broker order is ours:
     the per-signal reconcile books it, the broker-close pass must not."""
-    import shared.database as db
 
     _persist_entry(database, qty=10.0)
     exit_signal = LiveSignal(
@@ -1979,7 +1978,7 @@ def test_reconcile_skips_a_close_our_own_exit_order_made(database) -> None:
         timestamp=T1,
         metadata={"broker_order_id": str(CLOSE_ORDER_ID)},
     )
-    exit_signal_id, _ = db.save_live_signal(exit_signal)
+    exit_signal_id, _ = save_live_signal(exit_signal)
     adapter = _reconcilable_adapter(
         database,
         position_orders={POSITION_ID: []},
@@ -1996,8 +1995,8 @@ def test_reconcile_skips_a_close_our_own_exit_order_made(database) -> None:
     entry_id = _entry_row_id(database)
     with _db_core.get_session() as session:
         close_rows = session.exec(
-            db.select(db.LiveExecutionModel).where(
-                db.LiveExecutionModel.signal_id == db.broker_close_signal_id(entry_id)
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.signal_id == broker_close_signal_id(entry_id)
             )
         ).all()
     assert close_rows == []
@@ -2007,11 +2006,10 @@ def test_reconcile_skips_a_close_our_own_exit_order_made(database) -> None:
 
 
 def _entry_row_id(database) -> str:
-    import shared.database as db
 
     with _db_core.get_session() as session:
         row = session.exec(
-            db.select(db.LiveSignalModel).where(db.LiveSignalModel.action == "buy")
+            select(LiveSignalModel).where(LiveSignalModel.action == "buy")
         ).first()
     return str(row.id)
 
@@ -2148,7 +2146,6 @@ def test_one_deal_reaching_both_fill_paths_is_booked_once(database) -> None:
     already derives (#144). A deal booked as a broker close and then resolved
     to a signal (the exit's broker order id persisted after a crash) is a skip,
     never a second row."""
-    import shared.database as db
 
     signal_id = _persist_entry(database, qty=10.0)
     adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(signal_id)]})
@@ -2170,8 +2167,8 @@ def test_one_deal_reaching_both_fill_paths_is_booked_once(database) -> None:
 
     with _db_core.get_session() as session:
         rows = session.exec(
-            db.select(db.LiveExecutionModel).where(
-                db.LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
             )
         ).all()
     assert len(rows) == 1
@@ -2216,7 +2213,6 @@ def test_a_stop_loss_close_echoing_the_entry_client_order_id_books_live(
     fill resolves to the ENTRY signal - and the cumulative cap then swallows
     it. The position-close check must run before that booking: the close is
     booked live against the parent's synthetic close signal, not skipped."""
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     adapter = _adapter(
@@ -2231,7 +2227,7 @@ def test_a_stop_loss_close_echoing_the_entry_client_order_id_books_live(
     )
 
     assert _ledger(database) == pytest.approx(0.0)
-    close_rows = _signal_execution_rows(database, db.broker_close_signal_id(entry_id))
+    close_rows = _signal_execution_rows(database, broker_close_signal_id(entry_id))
     assert [row.dedupe_key for row in close_rows] == ["ctrader:deal:9001"]
     # The entry signal keeps only its own fill: the close never touched it.
     assert len(_signal_execution_rows(database, entry_id)) == 1
@@ -2244,7 +2240,6 @@ def test_a_reconnect_reconcile_does_not_double_book_the_stream_close(
     """#519 idempotency: the stream books the SL/TP close live; the reconnect
     deal-list pass must see the same ``ctrader:deal:{dealId}`` key and skip -
     the two paths share one identity, so no second row and no re-flag."""
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -2270,12 +2265,12 @@ def test_a_reconnect_reconcile_does_not_double_book_the_stream_close(
 
     with _db_core.get_session() as session:
         rows = session.exec(
-            db.select(db.LiveExecutionModel).where(
-                db.LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
             )
         ).all()
     assert len(rows) == 1
-    assert rows[0].signal_id == db.broker_close_signal_id(entry_id)
+    assert rows[0].signal_id == broker_close_signal_id(entry_id)
     assert _ledger(database) == pytest.approx(0.0)
     assert _reconciliation_flags(database) == []
 
@@ -2288,7 +2283,6 @@ def test_an_own_exit_close_still_attributes_when_the_order_echoes_an_entry_id(
     order echoes the ENTRY's clientOrderId - the entry signal a position
     close resolves to is never a fill target, and the exit-order-id fallback
     still runs before the broker-close path."""
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     exit_id = _persist_exit_signal(database)  # owns CLOSE_ORDER_ID
@@ -2303,7 +2297,7 @@ def test_an_own_exit_close_still_attributes_when_the_order_echoes_an_entry_id(
     exit_rows = _signal_execution_rows(database, exit_id)
     assert len(exit_rows) == 1
     assert exit_rows[0].dedupe_key == "ctrader:deal:9001"
-    assert _signal_execution_rows(database, db.broker_close_signal_id(entry_id)) == []
+    assert _signal_execution_rows(database, broker_close_signal_id(entry_id)) == []
     assert _ledger(database) == pytest.approx(0.0)
     assert _reconciliation_flags(database) == []
 
@@ -2312,7 +2306,6 @@ def test_a_partial_stop_loss_close_books_only_the_closed_slice(database) -> None
     """A partial SL/TP fill on the echoed-clientOrderId close order books
     just its slice against the parent's close signal - capped by the closing
     order's own cumulative - and the remainder stays open in the ledger."""
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     adapter = _adapter(
@@ -2342,7 +2335,7 @@ def test_a_partial_stop_loss_close_books_only_the_closed_slice(database) -> None
     )
 
     assert _ledger(database) == pytest.approx(0.0)
-    close_rows = _signal_execution_rows(database, db.broker_close_signal_id(entry_id))
+    close_rows = _signal_execution_rows(database, broker_close_signal_id(entry_id))
     assert [row.dedupe_key for row in close_rows] == [
         "ctrader:deal:9001",
         "ctrader:deal:9002",
@@ -2366,7 +2359,6 @@ def test_a_netted_book_entry_fill_carrying_close_detail_books_to_the_entry(
     DIFFERENT order id - still takes the broker-close path:
     ``test_a_stop_loss_close_echoing_the_entry_client_order_id_books_live``.)
     """
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     # Deployment B's opposite-direction entry on the same netted book.
@@ -2387,8 +2379,8 @@ def test_a_netted_book_entry_fill_carrying_close_detail_books_to_the_entry(
         "ctrader:deal:9101",
     ]
     # No synthetic broker-close row was created for either deployment.
-    assert _signal_execution_rows(database, db.broker_close_signal_id(other_id)) == []
-    assert _signal_execution_rows(database, db.broker_close_signal_id(entry_id)) == []
+    assert _signal_execution_rows(database, broker_close_signal_id(other_id)) == []
+    assert _signal_execution_rows(database, broker_close_signal_id(entry_id)) == []
     assert _ledger(database) == pytest.approx(10.0)
     assert _ledger(database, DEP_OTHER) == pytest.approx(-8.0)
     assert _reconciliation_flags(database) == []
@@ -2517,7 +2509,6 @@ def test_a_close_deal_resolving_to_no_signal_row_takes_the_broker_close_path(
     signal rows are saved before submit, so an absent row disproves
     ownership. The fill is not kept on the phantom signal; it takes the
     broker-close path and books against the position's real opener."""
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     phantom_id = "99999999-9999-4999-8999-999999999999"
@@ -2528,7 +2519,7 @@ def test_a_close_deal_resolving_to_no_signal_row_takes_the_broker_close_path(
     asyncio.run(adapter._persist_execution_event(_event(order, _close_deal())))
 
     assert _signal_execution_rows(database, phantom_id) == []
-    assert len(_signal_execution_rows(database, db.broker_close_signal_id(entry_id))) == 1
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
     assert _ledger(database) == pytest.approx(0.0)
     assert _reconciliation_flags(database) == []
 
@@ -2541,7 +2532,6 @@ def test_an_echoed_client_order_id_naming_a_foreign_exit_is_not_claimed(
     exit-only signal on ANOTHER account must not book there: it falls
     through to the broker-close path against this position's real opener,
     and the foreign ledger is untouched."""
-    import shared.database as db
 
     foreign_dep = "55555555-5555-4555-8555-eeeeeeeeeeee"
     seed_live_deployments(database, [foreign_dep], account_id="ctrader-account-other")
@@ -2559,7 +2549,7 @@ def test_an_echoed_client_order_id_naming_a_foreign_exit_is_not_claimed(
     )
 
     assert _signal_execution_rows(database, foreign_exit) == []
-    assert len(_signal_execution_rows(database, db.broker_close_signal_id(entry_id))) == 1
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
     assert _ledger(database) == pytest.approx(0.0)
     assert _ledger(database, foreign_dep) == pytest.approx(0.0)
     assert _reconciliation_flags(database) == []
@@ -2572,7 +2562,6 @@ def test_another_accounts_exit_is_not_claimed_via_the_order_id_map(
     fill's order id to an exit signal on ANOTHER account must not claim it
     either - the account check lives inside the shared predicate, so the
     in-memory map cannot bypass it."""
-    import shared.database as db
 
     foreign_dep = "55555555-5555-4555-8555-eeeeeeeeeeee"
     seed_live_deployments(database, [foreign_dep], account_id="ctrader-account-other")
@@ -2593,7 +2582,7 @@ def test_another_accounts_exit_is_not_claimed_via_the_order_id_map(
     )
 
     assert _signal_execution_rows(database, foreign_exit) == []
-    assert len(_signal_execution_rows(database, db.broker_close_signal_id(entry_id))) == 1
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
     assert _ledger(database) == pytest.approx(0.0)
     assert _reconciliation_flags(database) == []
 
@@ -2603,7 +2592,6 @@ def test_reconnect_first_then_the_stream_echo_is_booked_once(database) -> None:
     the SL/TP deal first, then the stream event carrying the echoed entry id
     arrives. The dedupe key is shared, so the stream pass sees the close
     already recorded: one row, no flag."""
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -2625,12 +2613,12 @@ def test_reconnect_first_then_the_stream_echo_is_booked_once(database) -> None:
 
     with _db_core.get_session() as session:
         rows = session.exec(
-            db.select(db.LiveExecutionModel).where(
-                db.LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
             )
         ).all()
     assert len(rows) == 1
-    assert rows[0].signal_id == db.broker_close_signal_id(entry_id)
+    assert rows[0].signal_id == broker_close_signal_id(entry_id)
     assert _ledger(database) == pytest.approx(0.0)
     assert _reconciliation_flags(database) == []
 
@@ -2774,9 +2762,8 @@ def test_extract_order_and_client_ids_keeps_full_int64_order_ids(database) -> No
 
 
 def test_flag_live_ledger_reconciliation_writes_a_durable_audit_row(database) -> None:
-    import shared.database as db
 
-    db.flag_live_ledger_reconciliation(
+    flag_live_ledger_reconciliation(
         account_id=ACCOUNT,
         symbol="aapl",
         cause="test_cause",
@@ -2933,7 +2920,6 @@ def test_reconcile_retries_a_flagged_close_once_the_broker_recovers(database) ->
     retried on a later pass; once the broker answers, the fill is booked and
     the flag is superseded as resolved-by-booking - no second audit row, no
     permanent never-book."""
-    import shared.database as db
 
     signal_id = _persist_entry(database, qty=10.0)
     old_close = _close_deal(deal_id=9101, timestamp_ms=T0_MS + 3_600_000)
@@ -2969,11 +2955,11 @@ def test_reconcile_retries_a_flagged_close_once_the_broker_recovers(database) ->
     assert _ledger(database) == pytest.approx(0.0)
     # No second flag row for the same deal, and the booking superseded the flag.
     assert len(_reconciliation_flags(database)) == 1
-    assert db.list_unresolved_ledger_reconciliation_flags(ACCOUNT) == []
+    assert list_unresolved_ledger_reconciliation_flags(ACCOUNT) == []
     resolved = [
         row
         for row in database.list_live_control_audit(limit=200)
-        if row["action"] == db.LEDGER_RECONCILIATION_RESOLVED_AUDIT_ACTION
+        if row["action"] == LEDGER_RECONCILIATION_RESOLVED_AUDIT_ACTION
     ]
     assert resolved
     # The retry happened through the order-list read, not a re-flag.
@@ -3181,12 +3167,11 @@ def test_reconcile_paces_order_reads_like_deal_list_reads(database) -> None:
 
 
 def _resolved_flag_rows(database) -> list[dict[str, Any]]:
-    import shared.database as db
 
     return [
         row
         for row in database.list_live_control_audit(limit=200)
-        if row["action"] == db.LEDGER_RECONCILIATION_RESOLVED_AUDIT_ACTION
+        if row["action"] == LEDGER_RECONCILIATION_RESOLVED_AUDIT_ACTION
     ]
 
 
@@ -3194,7 +3179,6 @@ def test_a_booked_close_does_not_resolve_a_sibling_unresolved_flag(database) -> 
     """B1: flag resolution is per ``account:symbol``, so booking deal A must
     not clear deal B's still-outstanding flag - the loss-breaker halt has to
     stay while the ledger is still wrong."""
-    import shared.database as db
 
     signal_id = _persist_entry(database, qty=10.0)
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -3224,7 +3208,7 @@ def test_a_booked_close_does_not_resolve_a_sibling_unresolved_flag(database) -> 
     # unresolved and no resolution row may be written.
     assert _ledger(database) == pytest.approx(0.0)
     assert _resolved_flag_rows(database) == []
-    assert db.list_unresolved_ledger_reconciliation_flags(ACCOUNT) == [
+    assert list_unresolved_ledger_reconciliation_flags(ACCOUNT) == [
         f"{ACCOUNT}:AAPL"
     ]
 
@@ -3233,7 +3217,6 @@ def test_a_later_deterministic_flag_survives_a_reconnect_pass(database) -> None:
     """B1: a booked-and-resolved deal must not be re-fetched (and re-resolved)
     on reconnect, and a later deterministic flag on the same symbol must not
     be cleared by it."""
-    import shared.database as db
 
     signal_id = _persist_entry(database, qty=10.0)
     # A PARTIAL close: 6 units stay open, so the scan floor keeps reaching
@@ -3270,17 +3253,17 @@ def test_a_later_deterministic_flag_survives_a_reconnect_pass(database) -> None:
     )
     asyncio.run(second.reconcile_executions())
     assert _ledger(database) == pytest.approx(6.0)
-    assert db.list_unresolved_ledger_reconciliation_flags(ACCOUNT) == []
+    assert list_unresolved_ledger_reconciliation_flags(ACCOUNT) == []
     assert len(_resolved_flag_rows(database)) == 1
 
     # The stream then flags a genuine deterministic cause on the same symbol.
-    db.flag_live_ledger_reconciliation(
+    flag_live_ledger_reconciliation(
         account_id=ACCOUNT,
         symbol="AAPL",
         cause="ambiguous_parent",
         detail={"deal_id": 9555, "position_id": POSITION_ID + 9},
     )
-    assert db.list_unresolved_ledger_reconciliation_flags(ACCOUNT) == [
+    assert list_unresolved_ledger_reconciliation_flags(ACCOUNT) == [
         f"{ACCOUNT}:AAPL"
     ]
 
@@ -3296,7 +3279,7 @@ def test_a_later_deterministic_flag_survives_a_reconnect_pass(database) -> None:
     )
     asyncio.run(third.reconcile_executions())
 
-    assert db.list_unresolved_ledger_reconciliation_flags(ACCOUNT) == [
+    assert list_unresolved_ledger_reconciliation_flags(ACCOUNT) == [
         f"{ACCOUNT}:AAPL"
     ]
     assert len(_resolved_flag_rows(database)) == 1
@@ -3572,7 +3555,6 @@ def test_reconcile_persists_the_scan_cursor_off_the_event_loop(
     timeout."""
     import threading
 
-    import shared.database as db
 
     signal_id = _persist_entry(database, qty=10.0)
     close = _close_deal(deal_id=9903, timestamp_ms=T0_MS + 3_600_000)
@@ -3583,7 +3565,7 @@ def test_reconcile_persists_the_scan_cursor_off_the_event_loop(
         order_details={CLOSE_ORDER_ID: _closing_order()},
     )
     write_threads: list[threading.Thread] = []
-    real_set_state = db.set_live_adapter_state
+    real_set_state = set_live_adapter_state
 
     def recording_set_state(*args: Any, **kwargs: Any) -> Any:
         write_threads.append(threading.current_thread())
@@ -3682,16 +3664,15 @@ def test_reconcile_state_write_failure_still_books_the_close(
 def test_a_flag_without_deal_timestamp_retries_from_its_audit_time(database) -> None:
     """S3: flags written before ``deal_timestamp_ms`` existed still get a
     retry window, derived from the flag row's own timestamp."""
-    import shared.database as db
 
     flag_at = datetime.now(timezone.utc) - timedelta(hours=2)
     with _db_core.get_session() as session:
         session.add(
-            db.LiveControlAuditModel(
+            LiveControlAuditModel(
                 id="legacy-flag-1",
                 created_at=flag_at.replace(tzinfo=None),
                 actor="live-runner",
-                action=db.LEDGER_RECONCILIATION_AUDIT_ACTION,
+                action=LEDGER_RECONCILIATION_AUDIT_ACTION,
                 target_type="account_symbol",
                 target_id=f"{ACCOUNT}:AAPL",
                 succeeded=True,
@@ -3709,7 +3690,7 @@ def test_a_flag_without_deal_timestamp_retries_from_its_audit_time(database) -> 
     # the flag retry window.
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     floor_ms = now_ms - BROKER_CLOSE_RECONCILE_WINDOW_MS
-    db.set_live_adapter_state(
+    set_live_adapter_state(
         ACCOUNT,
         "ctrader_broker_close_scan",
         {"pending": [], "floor_ms": floor_ms, "top_ms": now_ms},
@@ -3731,17 +3712,16 @@ def test_adapter_state_keys_from_two_brokers_coexist_on_one_account(database) ->
     """The shared ``live_adapter_state`` table namespaces keys per adapter:
     a cTrader scan cursor and an Alpaca watermark on one account id must not
     collide (#350/#415 reconciliation)."""
-    import shared.database as db
 
-    db.set_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan", {"top_ms": 1})
-    db.set_live_adapter_state(
+    set_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan", {"top_ms": 1})
+    set_live_adapter_state(
         ACCOUNT, "alpaca_reprotect_reconcile_after", {"mark": 2}
     )
 
-    assert db.get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan") == {
+    assert get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan") == {
         "top_ms": 1
     }
-    assert db.get_live_adapter_state(
+    assert get_live_adapter_state(
         ACCOUNT, "alpaca_reprotect_reconcile_after"
     ) == {"mark": 2}
 
@@ -3794,7 +3774,6 @@ def _run_teardown_during_inflight_close(database, *, stream_first: bool):
     fill is parked budget-free; after reconnect the reconcile pass recovers
     the close order id and books the deal exactly once on the exit signal.
     """
-    import shared.database as db
     from live_runner.base_adapter import is_order_not_submitted
     from live_runner.ctrader_adapter import (
         CTraderConnectionLostError,
@@ -3883,13 +3862,13 @@ def _run_teardown_during_inflight_close(database, *, stream_first: bool):
     asyncio.run(scenario())
     with _db_core.get_session() as session:
         rows = session.exec(
-            db.select(db.LiveExecutionModel).where(
-                db.LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
             )
         ).all()
     assert [r.signal_id for r in rows] == [exit_id]
     assert database.get_live_signal_broker_order_id(exit_id) == str(CLOSE_ORDER_ID)
-    assert _signal_execution_rows(database, db.broker_close_signal_id(entry_id)) == []
+    assert _signal_execution_rows(database, broker_close_signal_id(entry_id)) == []
     assert _ledger(database) == pytest.approx(0.0)
     assert _reconciliation_flags(database) == []
 

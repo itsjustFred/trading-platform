@@ -65,10 +65,10 @@ from live_runner.base_adapter import (
     ProtectiveStop,
     adapter_implements,
 )
+from live_runner.ledger.store import find_latest_filled_live_entry_signals
 from live_runner.shutdown import BrokerMutationGate
 from live_runner.signal_sources.execution_timing import timeframe_seconds
 from risk import RiskEngine, TradeSignal
-from shared.database import find_latest_filled_live_entry_signals
 from shared.logging import get_logger
 from shared.models import LiveDeploymentConfig
 from shared.money import is_bool_value

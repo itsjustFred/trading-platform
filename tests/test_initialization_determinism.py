@@ -1,6 +1,6 @@
 """Deterministic engine/config initialization tests (Cleanup 20-D).
 
-Importing shared.database must not create a DB engine bound to a
+Importing the database store modules must not create a DB engine bound to a
 process-specific DATA_DIR, and .env must be loaded at exactly one site so
 every process resolves identical configuration.
 """
@@ -20,8 +20,9 @@ from shared.db import core as _db_core
 
 
 def test_database_import_does_not_create_engine(monkeypatch, tmp_path: Path) -> None:
-    """Importing shared.database must not eagerly create a SQLAlchemy engine."""
-    import shared.database  # noqa: F401
+    """Importing the database store modules must not eagerly create a SQLAlchemy engine."""
+    import shared.db.live_models  # noqa: F401
+    import shared.services_store  # noqa: F401
 
     # Restore the process-global module state this test touches (the memoized
     # engine and the create_engine/event indirections) so later tests see the
@@ -107,12 +108,13 @@ def test_database_engine_honors_environment_database_url(
 def test_only_constants_loads_dotenv(monkeypatch, tmp_path: Path) -> None:
     """shared.constants is the single .env load site; the db modules must not reload."""
     import shared.backtest_store as backtest_store
-    import shared.database as database
     import shared.db.core as db_core
+    import shared.db.live_models as live_models
     import shared.sentry as sentry
+    import shared.services_store as services_store
     import shared.tasks_store as tasks_store
 
-    for module in (database, sentry, db_core, backtest_store, tasks_store):
+    for module in (live_models, services_store, sentry, db_core, backtest_store, tasks_store):
         assert getattr(module, "load_dotenv", None) is None, module.__name__
 
 
@@ -131,7 +133,7 @@ def test_db_core_project_root_is_the_repo_root() -> None:
 
 
 def test_env_loaded_for_fresh_interpreter_imports(tmp_path: Path) -> None:
-    """A fresh interpreter must see .env values after importing shared.sentry/database.
+    """A fresh interpreter must see .env values after importing shared.sentry and the db stores.
 
     Pins the "single load site" guarantee end-to-end: importing shared.sentry (which
     does not load .env itself) must still make a .env-provided value visible, because
@@ -162,7 +164,7 @@ def test_env_loaded_for_fresh_interpreter_imports(tmp_path: Path) -> None:
         "import json, os\n"
         "# embedder order: sentry first — constants is never imported by the embedder\n"
         "import shared.sentry\n"
-        "import shared.database\n"
+        "import shared.db.live_models\nimport shared.services_store\n"
         "import shared.constants as c\n"
         "print(json.dumps({'data_dir': str(c.DATA_DIR),"
         " 'saw_env': os.environ.get('WP_TEST_MARKER')}))\n"

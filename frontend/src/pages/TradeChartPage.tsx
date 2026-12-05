@@ -27,6 +27,8 @@ import {
   SkipForward,
 } from "lucide-react";
 import { TradingViewChart } from "../components/TradingViewChart";
+import { describeError } from "../lib/errorMessage";
+import { formatUsd } from "../lib/statFormat";
 import { isTerminalTaskStatus } from "../lib/taskStatus";
 
 function formatTradeMetaValue(value: unknown): string {
@@ -83,13 +85,6 @@ function toFiniteNumber(value: unknown): number | null {
     }
   }
   return null;
-}
-
-function formatUsd(value: number, digits = 2): string {
-  return `$${value.toLocaleString("en-US", {
-    minimumFractionDigits: digits,
-    maximumFractionDigits: digits,
-  })}`;
 }
 
 function formatPrice(value: number): string {
@@ -397,7 +392,7 @@ function describeReplayLoadError(err: unknown): string {
   if (err instanceof ApiError && isMissingOHLCVDetail(err.detail)) {
     return err.detail.message;
   }
-  return err instanceof Error ? err.message : "Could not load replay data";
+  return describeError(err, "Could not load replay data");
 }
 
 export function TradeChartPage() {
@@ -757,9 +752,7 @@ export function TradeChartPage() {
         .catch((err: unknown) => {
           setDownloadStatus("failed");
           setDownloadError(
-            err instanceof Error
-              ? err.message
-              : "Could not read download task status",
+            describeError(err, "Could not read download task status"),
           );
         });
     }, 1500);
@@ -801,7 +794,7 @@ export function TradeChartPage() {
     } catch (err) {
       setDownloadStatus("failed");
       setDownloadError(
-        err instanceof Error ? err.message : "Could not start download",
+        describeError(err, "Could not start download"),
       );
     }
   };

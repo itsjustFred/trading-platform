@@ -201,6 +201,29 @@ class LiveAccount(BaseModel):
     ctid: str | None = None
 
 
+@dataclass(frozen=True)
+class LiveKillSwitchState:
+    """One halt scope as stored, with the history of its latest episode."""
+
+    scope: str
+    mode: str
+    halted_at: datetime | None = None
+    halted_by: str = "unknown"
+    reason: str = ""
+    cleared_at: datetime | None = None
+    cleared_by: str | None = None
+
+    @property
+    def active(self) -> bool:
+        """Whether this scope is halted right now.
+
+        A cleared row is kept rather than deleted, so "who halted this account,
+        when, and who lifted it" stays answerable after the fact.
+        """
+        return self.cleared_at is None
+
+
+
 class LiveDeploymentConfig(BaseModel):
     """Live deployment record (strategy + account + market + runtime status)."""
 

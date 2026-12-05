@@ -86,7 +86,7 @@ def _seed_state(data_dir: Path, *, stale: bool = False) -> None:
     )
     code = (
         "from datetime import datetime, timezone;"
-        "from shared.database import observe_live_loss_breaker,"
+        "from live_runner.control_state import observe_live_loss_breaker,"
         " latch_live_loss_breaker_breach;"
         f"now = {when};"
         "scope = 'account:acc-cli';"
@@ -109,7 +109,8 @@ def _seed_state(data_dir: Path, *, stale: bool = False) -> None:
 def _seed_cli_account(data_dir: Path, account_id: str) -> None:
     _run_code(
         f"""
-from shared.database import LiveAccountModel, get_session, init_db
+from shared.db.core import get_session, init_db
+from shared.db.live_models import LiveAccountModel
 init_db()
 with get_session() as session:
     session.add(LiveAccountModel(id='{account_id}', broker='test', name='{account_id}'))
@@ -122,8 +123,8 @@ with get_session() as session:
 def _seed_cli_deployment(data_dir: Path, dep_id: str, account_id: str) -> None:
     _run_code(
         f"""
-from shared.database import (
-    LiveAccountModel, LiveDeploymentModel, get_session, init_db)
+from shared.db.core import get_session, init_db
+from shared.db.live_models import LiveAccountModel, LiveDeploymentModel
 init_db()
 with get_session() as session:
     session.add(LiveAccountModel(id='{account_id}', broker='test', name='{account_id}'))
@@ -217,7 +218,7 @@ def test_reset_drawdown_rebases_on_breaker_equity_not_balance_snapshot(
             sys.executable,
             "-c",
             "from datetime import datetime, timezone;"
-            "from shared.database import save_live_balance;"
+            "from live_runner.accounts_store import save_live_balance;"
             "from shared.models import LiveBalanceRecord;"
             "save_live_balance(LiveBalanceRecord("
             "    account_id='acc-cli', timestamp=datetime.now(timezone.utc),"
@@ -279,7 +280,7 @@ def _seed_account_with_deployment(data_dir: Path, *, stale: bool = False) -> Non
     )
     code = f"""
 from datetime import datetime, timezone
-from shared.database import observe_live_loss_breaker, latch_live_loss_breaker_breach
+from live_runner.control_state import observe_live_loss_breaker, latch_live_loss_breaker_breach
 now = {when}
 for scope in ('account:acc-cli', 'deployment:dep-1'):
     observe_live_loss_breaker(scope, 'acc-cli', 100000.0, now)
@@ -329,7 +330,7 @@ def test_reset_drawdown_reports_scopes_still_latched(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     code = """
 from datetime import datetime, timezone
-from shared.database import observe_live_loss_breaker, latch_live_loss_breaker_breach
+from live_runner.control_state import observe_live_loss_breaker, latch_live_loss_breaker_breach
 now = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
 scope = 'account:acc-cli'
 observe_live_loss_breaker(scope, 'acc-cli', 100000.0, now)
@@ -390,7 +391,8 @@ def test_reset_drawdown_refuses_a_non_positive_last_observed_equity(
         [
             sys.executable,
             "-c",
-            "from shared.database import get_session, LiveLossBreakerStateModel\n"
+            "from shared.db.core import get_session\n"
+            "from shared.db.live_models import LiveLossBreakerStateModel\n"
             "from sqlalchemy import update\n"
             "with get_session() as s:\n"
             "    s.exec(update(LiveLossBreakerStateModel)\n"
@@ -432,7 +434,8 @@ def test_reset_drawdown_exits_nonzero_when_a_cascade_scope_is_skipped(
         [
             sys.executable,
             "-c",
-            "from shared.database import get_session, LiveLossBreakerStateModel\n"
+            "from shared.db.core import get_session\n"
+            "from shared.db.live_models import LiveLossBreakerStateModel\n"
             "from sqlalchemy import update\n"
             "with get_session() as s:\n"
             "    s.exec(update(LiveLossBreakerStateModel)\n"
@@ -472,7 +475,7 @@ def test_status_reports_fractions_against_breaker_equity(tmp_path: Path) -> None
             sys.executable,
             "-c",
             "from datetime import datetime, timezone;"
-            "from shared.database import save_live_balance;"
+            "from live_runner.accounts_store import save_live_balance;"
             "from shared.models import LiveBalanceRecord;"
             "save_live_balance(LiveBalanceRecord("
             "    account_id='acc-cli', timestamp=datetime.now(timezone.utc),"
@@ -498,7 +501,7 @@ def test_status_reports_fractions_against_breaker_equity(tmp_path: Path) -> None
 
 def _seed_ledger_flag(data_dir: Path) -> None:
     code = (
-        "from shared.database import record_live_control_audit;"
+        "from live_runner.control_state import record_live_control_audit;"
         "record_live_control_audit("
         "    action='ledger_reconciliation_required',"
         "    target_type='account_symbol',"
@@ -540,7 +543,7 @@ def test_resolve_ledger_flag_clears_the_unresolved_flag(tmp_path: Path) -> None:
         [
             sys.executable,
             "-c",
-            "from shared.database import account_has_ledger_reconciliation_flags;"
+            "from live_runner.ledger.store import account_has_ledger_reconciliation_flags;"
             "print(account_has_ledger_reconciliation_flags('acc-cli'))",
         ],
         capture_output=True,
@@ -567,10 +570,9 @@ def _seed_reanchor_state(data_dir: Path, *, stale_account: bool = False) -> None
     )
     code = f"""
 from datetime import datetime, timezone
-from shared.database import (
-    LiveAccountModel, LiveDeploymentModel, get_session, init_db,
-    observe_live_loss_breaker,
-)
+from shared.db.core import get_session, init_db
+from shared.db.live_models import LiveAccountModel, LiveDeploymentModel
+from live_runner.control_state import observe_live_loss_breaker
 init_db()
 now = datetime.now(timezone.utc)
 with get_session() as session:
@@ -605,7 +607,7 @@ def test_reanchor_rebases_anchor_and_shifts_series(tmp_path: Path) -> None:
             sys.executable,
             "-c",
             "from datetime import datetime, timezone;"
-            "from shared.database import latch_live_loss_breaker_breach;"
+            "from live_runner.control_state import latch_live_loss_breaker_breach;"
             f"latch_live_loss_breaker_breach('deployment:{DEP_ID}', 'drawdown',"
             " {'kind': 'drawdown'}, datetime.now(timezone.utc))",
         ],
@@ -645,7 +647,7 @@ def test_reanchor_rebases_anchor_and_shifts_series(tmp_path: Path) -> None:
             sys.executable,
             "-c",
             "import json;"
-            "from shared.database import list_live_control_audit;"
+            "from live_runner.control_state import list_live_control_audit;"
             f"rows = [r for r in list_live_control_audit("
             f"target_id='deployment:{DEP_ID}')"
             "        if r['action'] == 'loss_breaker.reanchor'];"
@@ -734,10 +736,9 @@ def test_reanchor_refuses_non_positive_stored_account_equity(
     data_dir = tmp_path / "data"
     code = f"""
 from datetime import datetime, timezone
-from shared.database import (
-    LiveAccountModel, LiveDeploymentModel, get_session, init_db,
-    observe_live_loss_breaker,
-)
+from shared.db.core import get_session, init_db
+from shared.db.live_models import LiveAccountModel, LiveDeploymentModel
+from live_runner.control_state import observe_live_loss_breaker
 init_db()
 now = datetime.now(timezone.utc)
 with get_session() as session:
@@ -800,7 +801,7 @@ def test_reanchor_uses_current_account_after_repoint_without_observe(
         f"""
 from datetime import datetime, timedelta, timezone
 from live_runner.loss_breaker import observe_account_loss_breaker_equity
-from shared.database import update_live_deployment_account
+from live_runner.deployments_store import update_live_deployment_account
 from shared.models import LiveDeploymentConfig
 now = datetime.now(timezone.utc)
 dep = LiveDeploymentConfig(
@@ -846,7 +847,7 @@ def test_reanchor_refuses_future_account_equity_observation(
     _run_code(
         f"""
 from datetime import datetime, timedelta, timezone
-from shared.database import observe_live_loss_breaker
+from live_runner.control_state import observe_live_loss_breaker
 future = datetime.now(timezone.utc) + timedelta(days=1)
 observe_live_loss_breaker('account:{account_id}', '{account_id}', 70000.0, future)
 observe_live_loss_breaker(
@@ -870,7 +871,7 @@ def test_reset_drawdown_refuses_future_breaker_observation(
     _run_code(
         f"""
 from datetime import datetime, timedelta, timezone
-from shared.database import observe_live_loss_breaker
+from live_runner.control_state import observe_live_loss_breaker
 future = datetime.now(timezone.utc) + timedelta(days=1)
 observe_live_loss_breaker('account:{account_id}', '{account_id}', 80000.0, future)
 """,
@@ -897,8 +898,8 @@ def test_reanchor_bounds_deployment_rows_by_account_equity_time(
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from live_runner.loss_breaker import observe_account_loss_breaker_equity
-from shared.database import (
-    observe_live_loss_breaker, save_live_execution, save_live_signal)
+from live_runner.control_state import observe_live_loss_breaker
+from live_runner.ledger.store import save_live_execution, save_live_signal
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 now = datetime.now(timezone.utc)
 row_time = now - timedelta(seconds=100)

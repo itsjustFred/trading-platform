@@ -26,9 +26,12 @@ import pytest
 import live_runner.daemon as daemon
 from live_runner.base_adapter import ControlOutcome
 from live_runner.ctrader_adapter import CTraderAuthTerminalError
+from live_runner.deployments_store import (
+    get_live_deployment,
+    update_live_deployment_status,
+)
 from live_runner.runtime import current_runtime
 from live_runner.shutdown import ShutdownCoordinator
-from shared.database import get_live_deployment, update_live_deployment_status
 from shared.db import core as _db_core
 from shared.models import LiveAccountConfig
 

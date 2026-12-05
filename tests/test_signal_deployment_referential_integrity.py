@@ -2,7 +2,7 @@
 
 Measured facts held in place here, because together they are the whole argument on both sides.
 
-1. **The FKs that do exist are enforced.** `shared/database.py` applies `PRAGMA foreign_keys=ON`
+1. **The FKs that do exist are enforced.** `shared/db/core.py` applies `PRAGMA foreign_keys=ON`
    from a connect-listener, so every app connection has them on. A plain `sqlite3.connect` reports
    **off**, which is why the pragma is set rather than assumed.
 
@@ -43,7 +43,6 @@ import pytest
 from shared.db import core as _db_core
 
 REPO = Path(__file__).resolve().parents[1]
-DATABASE = REPO / "shared" / "database.py"
 SMOKE = REPO / "scripts" / "live_smoke.py"
 
 SMOKE_LABEL = "ctrader-demo-smoke-{account_id}"
@@ -74,7 +73,7 @@ def test_live_signals_declares_the_deployment_foreign_key() -> None:
     it. The cost is now paid - `live_smoke._ensure_ctrader_smoke_deployment` writes the parent row
     before the signal - so the assertion is inverted rather than deleted.
     """
-    from shared.database import LiveSignalModel
+    from shared.db.live_models import LiveSignalModel
 
     targets = {
         (foreign_key.column.table.name, foreign_key.parent.name)
@@ -813,7 +812,11 @@ def test_the_create_only_registration_survives_a_row_appearing_mid_registration(
             other.commit()
         return original_create(session, account_id, broker, **kwargs)
 
-    monkeypatch.setattr(database, "_create_live_account_record", discovery_wins_the_race)
+    import live_runner.accounts_store as _accounts_store
+
+    monkeypatch.setattr(
+        _accounts_store, "_create_live_account_record", discovery_wins_the_race
+    )
 
     with pytest.raises(IntegrityError):
         database.register_live_account_if_absent(
