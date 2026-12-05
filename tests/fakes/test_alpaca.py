@@ -1271,6 +1271,80 @@ def test_the_orphan_sweep_leaves_a_crypto_orders_live_position_alone(
     assert client.position("BTCUSD") == 0.5
 
 
+def test_flatten_symbols_finds_a_crypto_held_leg_spelled_with_a_slash(
+    monkeypatch, isolated_db_sandbox
+) -> None:
+    """The held-leg lookup asks for every spelling of the symbol.
+
+    ``_working_book_on_symbol`` scopes ``_list_resting_legs`` through
+    ``_order_lookup_symbols``: the flatten's wanted symbol is the pair key
+    ``BTCUSD`` while the broker spells the bracket parent ``BTC/USD``. A
+    lookup that asked ``status=all`` for only the caller's spelling filters
+    that parent out, so its ``held`` stop leg - invisible to every
+    ``status=open`` listing (#245) - is never found: the sweep reports
+    complete over a stop that can still trigger.
+    """
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    submitted = datetime(2026, 1, 1, 14, 0, tzinfo=timezone.utc)
+    stop_leg = FakeAlpacaOrder(
+        id=str(uuid4()),
+        client_order_id="",
+        symbol="BTC/USD",
+        side=OrderSide.SELL,
+        qty=0.5,
+        order_type=OrderType.STOP,
+        stop_price=90000.0,
+        status=OrderStatus.HELD,
+        submitted_at=submitted,
+    )
+    parent = FakeAlpacaOrder(
+        id=str(uuid4()),
+        client_order_id="",
+        symbol="BTC/USD",
+        side=OrderSide.BUY,
+        qty=0.5,
+        order_type=OrderType.MARKET,
+        order_class=OrderClass.BRACKET,
+        status=OrderStatus.FILLED,
+        filled_qty=0.5,
+        filled_avg_price=100000.0,
+        filled_at=submitted,
+        submitted_at=submitted,
+        legs=[stop_leg],
+    )
+    stop_leg.parent_order_id = parent.id
+    client = FakeAlpacaTradingClient(
+        positions=[
+            FakeAlpacaPositionRow(
+                symbol="BTCUSD", qty=0.5, avg_entry_price=100000.0
+            )
+        ],
+        orders=[parent],
+        mark_prices={"BTC/USD": 100000.0, "BTCUSD": 100000.0},
+        fill_seconds=0.0,
+    )
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+
+    async def run() -> None:
+        outcome = await adapter.flatten_symbols(["BTC/USD"])
+        assert outcome.failed == ()
+        client.advance(30.0)
+
+    asyncio.run(run())
+
+    assert client.close_calls == ["BTCUSD"]
+    assert client.position("BTCUSD") == 0.0
+    assert client.working_orders() == [], (
+        "the bracket's held stop leg must be found through the leg lookup "
+        "and cancelled - no status=open listing ever shows it"
+    )
+
+
 class _LaggingCloseClient(FakeAlpacaTradingClient):
     """``close_position`` is accepted but the position stays listed (#591).
 
