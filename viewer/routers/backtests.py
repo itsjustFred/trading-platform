@@ -36,6 +36,7 @@ from pydantic import Field as PydanticField
 from sqlmodel import SQLModel
 
 from data_tools.signal_import import load_signals_from_csv
+from live_runner.ledger.store import list_live_signals_for_replay
 from risk.config import RiskConfig
 from runner.agent_process import build_backtest_child_env
 from runner.capm import (
@@ -53,9 +54,6 @@ from runner.grid_identity import (
 )
 from shared.backtest_store import (
     list_backtest_fingerprint_rows,
-)
-from shared.database import (
-    list_live_signals_for_replay,
 )
 from viewer import http_helpers as _vh
 from viewer import state as _viewer_state
