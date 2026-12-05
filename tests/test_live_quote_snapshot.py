@@ -38,6 +38,7 @@ from sqlalchemy import text
 
 import live_runner.daemon as daemon
 from live_runner.base_adapter import LiveQuote
+from shared.db import core as _db_core
 from shared.models import (
     LiveDeploymentConfig,
     LiveExecution,
@@ -66,8 +67,8 @@ _QUOTE_METADATA = {
 @pytest.fixture
 def db(isolated_db):
     database, _engine, _data_dir = isolated_db
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(database.LiveAccountModel(id=ACCOUNT, broker="fixture", name=ACCOUNT))
         session.flush()
         session.add(
@@ -124,12 +125,12 @@ def _execution(
 
 
 def _signal_row(database, signal: LiveSignal):
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         return session.get(database.LiveSignalModel, str(signal.id))
 
 
 def _execution_rows(database, signal: LiveSignal):
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         return list(
             session.exec(
                 database.select(database.LiveExecutionModel).where(
@@ -269,7 +270,7 @@ def test_execution_without_order_context_stays_null(db) -> None:
 
 
 def test_migration_adds_quote_snapshot_columns_to_legacy_signals(isolated_db_no_schema) -> None:
-    database, engine, _data_dir = isolated_db_no_schema
+    _database, engine, _data_dir = isolated_db_no_schema
     with engine.begin() as conn:
         conn.execute(
             text(
@@ -313,7 +314,7 @@ def test_migration_adds_quote_snapshot_columns_to_legacy_signals(isolated_db_no_
             )
         )
 
-    database.init_db()
+    _db_core.init_db()
 
     with engine.connect() as conn:
         columns = {
@@ -353,7 +354,7 @@ def test_migration_adds_quote_snapshot_columns_to_legacy_signals(isolated_db_no_
 
 
 def _rejection_rows(database) -> list[Any]:
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         return list(session.exec(database.select(database.LiveSignalRejectionModel)).all())
 
 
@@ -635,7 +636,7 @@ def test_unusable_fill_price_hides_only_execution_slippage(db) -> None:
     db.save_live_signal(signal)
     db.save_live_execution(_execution(signal, price=0.0))
     # Mark the stored price unusable the way the adapters do.
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         model = session.exec(
             db.select(db.LiveExecutionModel).where(
                 db.LiveExecutionModel.signal_id == str(signal.id)
@@ -773,8 +774,8 @@ def test_alpaca_reconciled_fill_records_order_context(db) -> None:
 
 def test_ctrader_stream_fill_records_order_context(isolated_db) -> None:
     database = isolated_db[0]
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(database.LiveAccountModel(id="acc-1", broker="ctrader", name="acc-1"))
         session.flush()
         session.add(
@@ -788,7 +789,7 @@ def test_ctrader_stream_fill_records_order_context(isolated_db) -> None:
         )
         session.commit()
     signal_id = "99999999-9999-4999-8999-999999999999"
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveSignalModel(
                 id=signal_id,
@@ -843,7 +844,7 @@ def test_ctrader_stream_fill_records_order_context(isolated_db) -> None:
 
     asyncio.run(adapter._persist_execution_event(event))
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.exec(
             database.select(database.LiveExecutionModel).where(
                 database.LiveExecutionModel.signal_id == signal_id
@@ -856,8 +857,8 @@ def test_ctrader_stream_fill_records_order_context(isolated_db) -> None:
 
 def test_ctrader_reconciled_fill_records_order_context(isolated_db) -> None:
     database = isolated_db[0]
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(database.LiveAccountModel(id="acc-1", broker="ctrader", name="acc-1"))
         session.flush()
         session.add(
@@ -871,7 +872,7 @@ def test_ctrader_reconciled_fill_records_order_context(isolated_db) -> None:
         )
         session.commit()
     signal_id = "88888888-8888-4888-8888-888888888888"
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveSignalModel(
                 id=signal_id,
@@ -928,7 +929,7 @@ def test_ctrader_reconciled_fill_records_order_context(isolated_db) -> None:
     )
 
     assert recovered == 1
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.exec(
             database.select(database.LiveExecutionModel).where(
                 database.LiveExecutionModel.signal_id == signal_id

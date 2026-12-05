@@ -202,7 +202,7 @@ def test_viewer_trade_risk_uses_realized_evidence_only():
 
 
 def test_database_risk_fallback_preserves_policy_values():
-    from shared.database import _apply_backtest_trade_risk_fallbacks
+    from shared.backtest_store import _apply_backtest_trade_risk_fallbacks
 
     row = SimpleNamespace(
         meta={
@@ -218,7 +218,7 @@ def test_database_risk_fallback_preserves_policy_values():
 
 
 def test_database_risk_fallback_accepts_explicit_realized_values():
-    from shared.database import _apply_backtest_trade_risk_fallbacks
+    from shared.backtest_store import _apply_backtest_trade_risk_fallbacks
 
     row = SimpleNamespace(
         meta={
@@ -374,7 +374,7 @@ def test_backtest_summary_keeps_unmeasured_total_pnl_null():
 
 def test_undefined_metrics_are_not_published_as_zero():
     """The database layer must tell "declared undefined" from "computed as 0"."""
-    from shared.database import _stat_number_or_undefined
+    from shared.backtest_store import _stat_number_or_undefined
 
     assert _stat_number_or_undefined({"undefined_metrics": ["psr"]}, "psr", 0.0) is None
     # A producer that named the metric with a real zero keeps that zero.
@@ -391,7 +391,7 @@ def test_non_finite_stats_are_not_published_as_measurements():
     an impossibly good Sharpe. Both mean "could not compute", so they resolve to
     None like a named undefined metric - not to the caller's default.
     """
-    from shared.database import _stat_number_or_undefined
+    from shared.backtest_store import _stat_number_or_undefined
 
     for value in (float("nan"), float("inf"), float("-inf"), "n/a"):
         assert _stat_number_or_undefined({"sharpe_ratio": value}, "sharpe_ratio", 0.0) is None

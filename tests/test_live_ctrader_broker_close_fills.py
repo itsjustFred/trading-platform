@@ -39,6 +39,7 @@ from live_runner.reconciliation.ctrader_scan import (
     BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
     BROKER_CLOSE_RECONCILE_WINDOW_MS,
 )
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.conftest import seed_live_deployments
 
@@ -348,7 +349,7 @@ def test_the_close_lands_on_a_broker_close_signal_of_the_parents_deployment(data
     asyncio.run(adapter._persist_execution_event(_event(_closing_order(), _close_deal())))
 
     close_signal_id = db.broker_close_signal_id(signal_id)
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         close_signal = session.get(db.LiveSignalModel, close_signal_id)
         executions = session.exec(
             db.select(db.LiveExecutionModel).where(
@@ -409,7 +410,7 @@ def test_a_redelivered_close_is_a_skip_not_a_second_close(database) -> None:
     assert _ledger(database) == pytest.approx(0.0)
     import shared.database as db
 
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(
             db.select(db.LiveExecutionModel).where(
                 db.LiveExecutionModel.signal_id == db.broker_close_signal_id(signal_id)
@@ -505,7 +506,7 @@ def test_an_own_exit_fill_is_never_taken_for_a_broker_close(database) -> None:
 
     # The fill landed on the EXIT signal (sell, -10), not on a broker_close row:
     # net ledger is entry(+10) + exit(-10) = 0 either way, so count the rows.
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         exit_rows = session.exec(
             db.select(db.LiveExecutionModel).where(
                 db.LiveExecutionModel.signal_id == exit_id
@@ -581,7 +582,7 @@ def _sdk_closing_order(*, order_id: int = CLOSE_ORDER_ID, volume: float = 10.0) 
 def _signal_execution_rows(database, signal_id: str) -> list[Any]:
     import shared.database as db
 
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         return session.exec(
             db.select(db.LiveExecutionModel).where(
                 db.LiveExecutionModel.signal_id == signal_id
@@ -608,7 +609,7 @@ def test_own_close_fill_with_sdk_client_order_id_attributes_by_broker_order_id(
     assert exit_rows[0].dedupe_key == "ctrader:deal:9001"
     assert exit_rows[0].broker_order_id == str(CLOSE_ORDER_ID)
     assert _signal_execution_rows(database, db.broker_close_signal_id(entry_id)) == []
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         assert (
             session.get(db.LiveSignalModel, db.broker_close_signal_id(entry_id)) is None
         )
@@ -847,7 +848,7 @@ def test_restart_reconcile_of_an_attributed_close_fill_has_no_dedupe_collision(
         for record in caplog.records
         if "Dedupe key collision" in record.getMessage()
     ]
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         deal_rows = session.exec(
             db.select(db.LiveExecutionModel).where(
                 db.LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
@@ -1889,7 +1890,7 @@ def test_reconcile_skips_a_close_our_own_exit_order_made(database) -> None:
     # Nothing booked as a broker close; no flag either - the order is ours.
     assert _reconciliation_flags(database) == []
     entry_id = _entry_row_id(database)
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         close_rows = session.exec(
             db.select(db.LiveExecutionModel).where(
                 db.LiveExecutionModel.signal_id == db.broker_close_signal_id(entry_id)
@@ -1902,7 +1903,7 @@ def test_reconcile_skips_a_close_our_own_exit_order_made(database) -> None:
 def _entry_row_id(database) -> str:
     import shared.database as db
 
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.exec(
             db.select(db.LiveSignalModel).where(db.LiveSignalModel.action == "buy")
         ).first()
@@ -2061,7 +2062,7 @@ def test_one_deal_reaching_both_fill_paths_is_booked_once(database) -> None:
         )
     )
 
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(
             db.select(db.LiveExecutionModel).where(
                 db.LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
@@ -2161,7 +2162,7 @@ def test_a_reconnect_reconcile_does_not_double_book_the_stream_close(
     )
     asyncio.run(adapter.reconcile_executions())
 
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(
             db.select(db.LiveExecutionModel).where(
                 db.LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
@@ -2516,7 +2517,7 @@ def test_reconnect_first_then_the_stream_echo_is_booked_once(database) -> None:
         adapter._persist_execution_event(_event(_sltp_closing_order(entry_id), deal))
     )
 
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(
             db.select(db.LiveExecutionModel).where(
                 db.LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
@@ -3565,7 +3566,7 @@ def test_a_flag_without_deal_timestamp_retries_from_its_audit_time(database) -> 
     import shared.database as db
 
     flag_at = datetime.now(timezone.utc) - timedelta(hours=2)
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             db.LiveControlAuditModel(
                 id="legacy-flag-1",
@@ -3759,7 +3760,7 @@ def _run_teardown_during_inflight_close(database, *, stream_first: bool):
         await adapter._run_pending_reconciliation(2)
 
     asyncio.run(scenario())
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(
             db.select(db.LiveExecutionModel).where(
                 db.LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
