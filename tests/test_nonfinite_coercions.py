@@ -291,11 +291,12 @@ def test_native_engine_atr_column_nonpositive_or_nonfinite(bad: object) -> None:
     """NaN stays "no distance" (vectorbt parity); other unusable values raise."""
     engine = _native_engine()
     engine._signals_frame = pd.DataFrame({"atr": [1.0]})
+    row = _signal_row(atr=bad)
     if math.isnan(bad):
-        assert engine._atr_sizing_distance(_signal_row(atr=bad)) is None
+        assert engine._atr_sizing_distance(row) is None
     else:
         with pytest.raises(ValueError, match=r"[Aa][Tt][Rr]"):
-            engine._atr_sizing_distance(_signal_row(atr=bad))
+            engine._atr_sizing_distance(row)
 
 
 @pytest.mark.parametrize("bad", [True, np.bool_(True)])
