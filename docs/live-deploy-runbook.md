@@ -735,9 +735,15 @@ deployment, the daemon first asks the adapter to prove the account hedges
   symbol no sibling trades, the adapter's `flatten_symbols` cancels every
   working order on that symbol and closes its net position - the same
   cancel-then-close treatment `close_all_positions` gives each symbol on a
-  lone deployment, and a symbol that still holds a position or a working
-  order afterwards - or a post-close read that could not be made - is reported
-  `failed`, so the stamp is withheld. The adapter reads the broker's order
+  lone deployment, and both halves are re-read after they run, because the
+  broker's acknowledgement is not proof either landed: a symbol that still
+  holds a position or a working order afterwards - or a post-close read
+  that could not be made - is reported
+  `failed`, so the stamp is withheld. The order re-read matters because an
+  order that arrives on a wanted symbol *while* the sweep is running is in
+  no snapshot the sweep took - the one path that holds no account order
+  lock is an operator placing an order at the broker - and a pass that only
+  re-read positions would stamp a deployment stopped over it. The adapter reads the broker's order
   book on `crypto_pair_key` as well: Alpaca spells crypto orders `BTC/USD`
   while the position is `BTCUSD`, and a raw-name compare would leave the
   protective stop working (the close refused for the quantity it reserves)
@@ -753,10 +759,21 @@ deployment, the daemon first asks the adapter to prove the account hedges
   closed the same way - nothing is touched - and so does the fresh
   account-row read itself raising (sqlite busy, an unloadable stored row):
   that deployment is refused for the tick while the sweep and the kill
-  switch carry on. Note the cTrader adapter
-  negatively caches an *unreadable* `account_type` for 60 s
-  (`_ACCOUNT_TYPE_RETRY_SECONDS`), so after a broker outage the netted
-  path can lag a recovered read by up to a minute; a proven read is cached
+  switch carry on. The symbol split also re-reads the account's rows once
+  more, after its own signal query, and refuses the whole sweep when the set
+  of trading siblings moved in between: a sibling resumed through the
+  control plane's status write (which takes no broker lock) in that window
+  is in neither the sibling list nor the symbol set, so its live exposure
+  would read "exclusive" and be flattened with the sweep reporting
+  complete. An *unreadable* `account_type` on a broker that exposes one
+  (cTrader) refuses rather than nets: the account type is the only proof of
+  per-position ownership, and the netted sweep closes every position on an
+  exclusive symbol, a sibling's separate hedged position on it included.
+  Only an adapter whose broker exposes no account type at all (Alpaca holds
+  one netted position per symbol) may skip that refusal, and the cTrader
+  adapter negatively caches an unreadable read for 60 s
+  (`_ACCOUNT_TYPE_RETRY_SECONDS`), so after a broker outage the sweep waits
+  for a recovered read rather than guessing; a proven read is cached
   permanently.
 
 A lone deployment on its account — or any non-shared account — keeps the
