@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 import viewer.live_stats as live_stats
+from live_runner.ledger.store import load_live_account_stats_inputs
 
 
 def _row(
@@ -184,13 +185,12 @@ def test_equal_timestamps_order_fills_by_execution_id():
 
 def test_viewer_main_keeps_live_stats_as_module_attribute_and_loader_binding():
     """Pin the two patch seams the module split relies on."""
-    import shared.database
     import viewer.live_stats
 
     assert viewer.live_stats is viewer.live_stats
     assert (
         viewer.live_stats.load_live_account_stats_inputs
-        is shared.database.load_live_account_stats_inputs
+        is load_live_account_stats_inputs
     )
 
 

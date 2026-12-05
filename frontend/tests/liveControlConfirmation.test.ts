@@ -62,14 +62,28 @@ test("the confirmation echoes the deployment rather than a fixed phrase", async 
 test("deleting a live deployment asks the operator first", async () => {
   const hub = await read("../src/pages/LiveHub.tsx");
 
+  const deleteStart = hub.indexOf("const handleDelete");
   const deleteHandler = hub.slice(
-    hub.indexOf("const handleDelete"),
-    hub.indexOf("const handleDelete") + 2000,
+    deleteStart,
+    hub.indexOf("const performDeleteDeployment", deleteStart),
   );
 
+  // The click only opens the shared ConfirmDialog; the API call lives in
+  // performDeleteDeployment, which the dialog's onConfirm invokes. A delete
+  // that reached the API straight from handleDelete would skip the operator.
   assert.match(
     deleteHandler,
-    /window\.confirm\(/,
-    "handleDelete must confirm before calling the API",
+    /setDeleteTarget\(card\)/,
+    "handleDelete must open the confirmation dialog, not delete directly",
+  );
+  assert.doesNotMatch(
+    deleteHandler,
+    /deleteLiveDeployment\(/,
+    "handleDelete must not call the delete API before confirmation",
+  );
+  assert.match(
+    hub,
+    /<ConfirmDialog[\s\S]*?onConfirm=\{\(\) => \{[\s\S]*?performDeleteDeployment\(deleteTarget\)/,
+    "the ConfirmDialog must run performDeleteDeployment on confirm",
   );
 });

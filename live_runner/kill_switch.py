@@ -1,6 +1,6 @@
 """The operator kill switch (#300): a persisted HALT the daemon honours.
 
-One halt row per scope in ``live_kill_switch`` (see ``shared/database.py``): the
+One halt row per scope in ``live_kill_switch`` (see ``live_runner/control_state.py``): the
 reserved ``global`` scope plus one scope per live account. Two checkpoints read
 it, and both are fail closed:
 
@@ -43,11 +43,11 @@ from live_runner.account_order_lock import (
     account_order_placement,
 )
 from live_runner.base_adapter import BaseLiveAdapter
-from live_runner.shutdown import BrokerMutationGate
-from shared.database import (
+from live_runner.control_state import (
     KILL_SWITCH_GLOBAL_SCOPE,
     read_live_kill_switch_scopes,
 )
+from live_runner.shutdown import BrokerMutationGate
 from shared.logging import get_logger
 
 logger = get_logger("live-runner")
@@ -78,7 +78,7 @@ class KillSwitchMode(Enum):
 
     The declaration order is the strictness ranking
     :func:`strictest_kill_switch_mode` uses to combine a global halt with a
-    per-account one, and it matches ``shared.database.KILL_SWITCH_MODES`` (the
+    per-account one, and it matches ``live_runner.control_state.KILL_SWITCH_MODES`` (the
     layer that stores a mode and has to refuse one it cannot interpret). The test
     ``test_the_stored_modes_and_the_runner_modes_are_the_same_ranking`` pins the
     two together so neither can drift.
