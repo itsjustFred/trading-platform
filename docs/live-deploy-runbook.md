@@ -702,7 +702,11 @@ deployment, the daemon first asks the adapter to prove the account hedges
   cancel-then-close treatment `close_all_positions` gives each symbol on a
   lone deployment, and a symbol that still holds a position or a working
   order afterwards - or a post-close read that could not be made - is reported
-  `failed`, so the stamp is withheld. Shared symbols are refused: nothing on
+  `failed`, so the stamp is withheld. The adapter reads the broker's order
+  book on `crypto_pair_key` as well: Alpaca spells crypto orders `BTC/USD`
+  while the position is `BTCUSD`, and a raw-name compare would leave the
+  protective stop working (the close refused for the quantity it reserves)
+  or stamp over a resting order. Shared symbols are refused: nothing on
   them is touched,
   the deployment stays unstamped, and one ERROR with
   `alert=stopped_shared_account_refused` (naming the deployment, account
@@ -711,7 +715,10 @@ deployment, the daemon first asks the adapter to prove the account hedges
   AND no shared symbol remains; a deployment whose own signal rows include
   a blank (unattributable) symbol also stays unstamped, since its refs can
   never be cancelled by symbol. An unreadable sibling symbol list fails
-  closed the same way - nothing is touched. Note the cTrader adapter
+  closed the same way - nothing is touched - and so does the fresh
+  account-row read itself raising (sqlite busy, an unloadable stored row):
+  that deployment is refused for the tick while the sweep and the kill
+  switch carry on. Note the cTrader adapter
   negatively caches an *unreadable* `account_type` for 60 s
   (`_ACCOUNT_TYPE_RETRY_SECONDS`), so after a broker outage the netted
   path can lag a recovered read by up to a minute; a proven read is cached
