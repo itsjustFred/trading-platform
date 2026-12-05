@@ -1616,6 +1616,70 @@ def test_non_venue_execution_context_reads_survive_the_cell_strip():
     )
 
 
+def test_routed_cell_keeps_allowlisted_execution_context_keys(
+    tmp_path, monkeypatch
+):
+    """The routed-cell strip keeps EVERY allowlisted ``execution_context``
+    key and drops the rest — the WRITE-side membership needs a behavioral
+    pin of its own: the read-side guard above stays green while a key
+    (e.g. ``risk_config``) is deleted from
+    ``EXECUTION_CONTEXT_CELL_KEPT_KEYS``, silently stripping provenance
+    the routed artifact must carry exactly like the legacy cell's."""
+    import runner.backtest_grid as bg
+    from shared.models import BacktestMeta, BacktestResult
+
+    artifact = tmp_path / "cell.trades.json"
+    BacktestResult(
+        meta=BacktestMeta(
+            id="guard-strip",
+            created_at="2024-01-06T00:00:00+00:00",
+            engine="native",
+            strategies=["demo"],
+            backtest_start="2024-01-01",
+            backtest_end="2024-01-05",
+            initial_capital=10_000.0,
+            data={
+                "symbols": ["PARITY"],
+                "timeframes": ["1h"],
+                "execution_context": {
+                    "engine": "native",
+                    "symbols": ["PARITY"],
+                    "timeframe": "1h",
+                    "initial_capital": 10_000.0,
+                    "risk_config": {"max_risk_per_trade": 0.01},
+                    # Venue inputs the legacy cell never wrote — the
+                    # strip exists to drop them.
+                    "asset_class": "equities",
+                    "data_dir": "/data",
+                    "data_source": "testsrc",
+                    # A future venue input must be dropped by the
+                    # allowlist, never kept by omission.
+                    "future_venue_input": "x",
+                },
+            },
+        ),
+        trades=[],
+        equity_curve=[],
+        stats={},
+    ).save(artifact)
+
+    monkeypatch.setattr(
+        bg,
+        "run_job",
+        lambda spec, out, **kwargs: SimpleNamespace(result_path=artifact),
+    )
+
+    result = bg._run_routed_cell_spec(object(), str(tmp_path), "PARITY", "1h", {})
+    assert result is not None
+    assert result.meta.data["execution_context"] == {
+        "engine": "native",
+        "symbols": ["PARITY"],
+        "timeframe": "1h",
+        "initial_capital": 10_000.0,
+        "risk_config": {"max_risk_per_trade": 0.01},
+    }
+
+
 def test_only_daily_equity_writes_equity_frequency():
     """``backtest_grid`` skips ``attach_daily_equity`` on artifacts that
     already carry ``meta.data["equity_frequency"]`` — the stamp is the
