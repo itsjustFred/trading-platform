@@ -3662,6 +3662,75 @@ def test_failed_jforex_task_restart_marks_interrupted(viewer_client, tmp_path):
     assert payload["progress"]["failed"] >= 1
 
 
+def test_backtest_restart_reads_run_backtest_off_router_module(
+    viewer_client, tmp_path, monkeypatch
+):
+    """The restart path resolves ``run_backtest`` on ``viewer.routers.backtests``
+    at call time, so a monkeypatch on the owner module propagates. A
+    from-import copy would bind the original at import time and silently keep
+    calling it."""
+    task_id = "failed-backtest-task"
+    log_file = tmp_path / "logs" / "tasks" / f"task_{task_id}.log"
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    viewer.http_helpers.DATA_TASKS[task_id] = viewer.http_helpers._create_task_record(
+        task_id,
+        name="Backtest restart",
+        description="Restart must observe a patched run_backtest.",
+        kind="backtest",
+        source="backtest",
+        total_items=1,
+        log_file=log_file,
+        control_mode="thread",
+        supports_control=False,
+    )
+    viewer.http_helpers._mark_task_finished(
+        task_id, status="failed", returncode=1, error="boom"
+    )
+
+    record = {
+        "id": task_id,
+        "type": "backtest",
+        "status": "failed",
+        "config_json": {
+            "task_spec": {
+                "version": 1,
+                "kind": "backtest",
+                "operation": "run",
+                "parameters": {
+                    "strategy": "demo",
+                    "engine": "native",
+                    "symbols": ["AAPL"],
+                    "timeframe": "1d",
+                    "capital": 100000,
+                },
+            }
+        },
+    }
+    monkeypatch.setattr(
+        viewer.http_helpers, "get_background_task_record", lambda _task_id: record
+    )
+    monkeypatch.setattr(
+        viewer.http_helpers, "upsert_background_task_record", lambda **_kwargs: None
+    )
+
+    def fake_run_backtest(_request):
+        return {"task_id": "task-restarted"}
+
+    monkeypatch.setattr(viewer.routers.backtests, "run_backtest", fake_run_backtest)
+    captured: list = []
+    monkeypatch.setattr(
+        viewer.http_helpers,
+        "_run_backtest_sync",
+        lambda runner, request: captured.append((runner, request))
+        or {"task_id": "task-restarted"},
+    )
+
+    response = viewer_client.post(f"/api/data/tasks/{task_id}/restart")
+
+    assert response.status_code == 200
+    assert captured and captured[0][0] is fake_run_backtest
+
+
 def test_data_task_delete_removes_finished_task(viewer_client, tmp_path):
 
     task_id = "finished-task"

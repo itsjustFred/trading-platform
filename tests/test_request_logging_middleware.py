@@ -6,8 +6,8 @@ from collections.abc import Iterator
 import pytest
 from fastapi.testclient import TestClient
 
-import viewer.main as viewer_main_module
 import viewer.http_helpers
+import viewer.main as viewer_main_module
 
 
 class _CaptureHandler(logging.Handler):
