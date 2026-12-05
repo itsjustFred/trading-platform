@@ -636,6 +636,24 @@ def _lot_side_sign(lot_qty: float | None, action: str) -> float | None:
     return None
 
 
+def _resolver_budget_cause(*, seconds_left: float, reads_pending: bool) -> str:
+    """WHICH resolver bound tripped, for a budget-exhausted finding's detail.
+
+    The three bounds have different lifetimes and an operator must be able to
+    tell them apart: an earlier read of THIS pass's own phase still running (a
+    wedged read keeps tripping it until the read lands), the phase deadline, or
+    the lookup cap. Deciding it here - not inside the caller's
+    ``budget_cause=`` expression - keeps the reported cause and the check that
+    tripped ordered the same way. Called only once the caller has established
+    that at least one bound did, so the lookup cap is the fallback.
+    """
+    if reads_pending:
+        return "read_in_flight"
+    if seconds_left <= 0:
+        return "phase_deadline"
+    return "lookup_cap"
+
+
 #: Detail keys left out of the finding-set signature - the values that move
 #: between two structurally identical passes:
 #: * ``error`` carries exception text, which can vary even for the same failure
@@ -1778,10 +1796,13 @@ class BrokerReconciliationManager:
             else:
                 resolved_via = RESOLVED_VIA_RESOLVER
                 resolver_budget_left = resolver_deadline - loop_now()
+                # Read once: the check, the reported cause and the later
+                # shielded read must all see the same in-flight set.
+                resolver_reads_pending = any(not task.done() for task in pending)
                 if (
                     resolver_lookups >= MAX_POSITION_RESOLVER_LOOKUPS
                     or resolver_budget_left <= 0
-                    or any(not task.done() for task in pending)
+                    or resolver_reads_pending
                 ):
                     findings.append(
                         _finding(
@@ -1796,26 +1817,9 @@ class BrokerReconciliationManager:
                                 "per pass; this lot stays unverified"
                             ),
                             reason="resolver_budget_exhausted",
-                            # WHICH bound tripped: an earlier read of this
-
-                            # pass's own phase still running (a wedged read
-
-                            # keeps tripping it until the read lands), the
-
-                            # lookup cap, or the phase deadline. They have
-
-                            # different lifetimes and an operator must be able
-
-                            # to tell them apart from the detail.
-
-                            budget_cause=(
-                                "read_in_flight"
-                                if any(not task.done() for task in pending)
-                                else (
-                                    "phase_deadline"
-                                    if resolver_budget_left <= 0
-                                    else "lookup_cap"
-                                )
+                            budget_cause=_resolver_budget_cause(
+                                seconds_left=resolver_budget_left,
+                                reads_pending=resolver_reads_pending,
                             ),
                         )
                     )
