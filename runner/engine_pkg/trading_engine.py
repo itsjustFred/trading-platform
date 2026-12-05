@@ -74,7 +74,7 @@ from shared.models import (
     TradeExit,
     normalize_direction_value,
 )
-from shared.money import is_bool_value
+from shared.money import is_bool_value, optional_distance
 from shared.strategy_registry import engine_dead_signal_keys
 
 logger = logging.getLogger(__name__)
@@ -1875,28 +1875,16 @@ class TradeEngine:
     def _entry_signal_distance(cls, row: pd.Series, key: str) -> float | None:
         """A usable ``stop_distance``-style distance, or ``None`` when absent.
 
-        Same discipline as ``_entry_signal_price``: NaN means "no distance on
-        this bar", a boolean is never a distance (``float(True)`` is ``1.0``),
-        and anything else unreadable or non-finite fails loudly. A
-        non-positive distance is the documented "no distance" idiom — the
-        same ``> 0`` gate every sizing branch uses — so ``0.0`` (which shipped
-        strategies legitimately emit on zero-ATR bars) means absent, not a
-        guessed stop and not a run abort (#601).
+        The absent-vs-refuse rule itself lives in
+        ``shared.money.optional_distance`` — the same helper the risk
+        engine's ``fallback_stop`` uses, so live sizing and the native
+        backtest cannot drift on the same signal's distance (#601). NaN
+        means "no distance on this bar"; ``0.0`` — which shipped strategies
+        legitimately emit on zero-ATR bars — is the documented "no
+        distance" idiom, not a guessed stop and not a run abort.
         """
         value = cls._entry_signal_raw(row, key)
-        if value is None:
-            return None
-        if is_bool_value(value):
-            raise ValueError(f"{key} must be a distance, got boolean {value!r}")
-        try:
-            distance = float(value)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(f"{key} must be a distance, got {value!r}") from exc
-        if not math.isfinite(distance):
-            raise ValueError(f"{key} must be a finite distance, got {value!r}")
-        if distance <= 0:
-            return None
-        return distance
+        return optional_distance(value, field=key)
 
     def _entry_order_spec(
         self, row: pd.Series, i: int

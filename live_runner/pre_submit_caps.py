@@ -366,15 +366,32 @@ async def safe_max_leverage(adapter: BaseLiveAdapter, symbol: str) -> float | No
             extra={"data": {"symbol": symbol, "error": repr(exc)}},
         )
         return None
-    if value is None or is_bool_value(value):
+    if value is None:
         return None
-    try:
-        leverage = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(leverage) or leverage <= 0:
+    leverage = _usable_cap_number(value)
+    if leverage is None or leverage <= 0:
+        logger.debug(
+            "Max leverage is present but unusable; treating it as unknown (1x)",
+            extra={"data": {"symbol": symbol, "value": repr(value)}},
+        )
         return None
     return leverage
+
+
+def _usable_cap_number(value: Any) -> float | None:
+    """A present broker/setting figure as a usable positive-or-zero float.
+
+    ``None`` covers every unusable reading — boolean (``float(True)`` is
+    ``1.0``), unparseable, non-finite or out of range — so callers degrade
+    through their documented fallback; the caller logs the raw value.
+    """
+    if is_bool_value(value):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 async def _safe_used_margin(adapter: BaseLiveAdapter) -> float | None:
@@ -396,13 +413,14 @@ async def _safe_used_margin(adapter: BaseLiveAdapter) -> float | None:
             extra={"data": {"error": repr(exc)}},
         )
         return None
-    if value is None or is_bool_value(value):
+    if value is None:
         return None
-    try:
-        margin = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(margin) or margin < 0:
+    margin = _usable_cap_number(value)
+    if margin is None or margin < 0:
+        logger.debug(
+            "Used margin is present but unusable; treating it as unknown (refuse)",
+            extra={"data": {"value": repr(value)}},
+        )
         return None
     return margin
 
@@ -424,13 +442,15 @@ def _adapter_qty_step(adapter: BaseLiveAdapter, symbol: str) -> float | None:
     # safe HERE (unlike the exit-side floor in ``daemon``): the adapter's own
     # submit-time conversion stays authoritative for entries, so an
     # unreadable step degrades to "no pre-floor", never to a guessed 1.0.
-    if is_bool_value(step_raw):
+    step = _usable_cap_number(step_raw)
+    if step is None or step <= 0:
+        if step_raw is not None:
+            logger.debug(
+                "Adapter qty step is present but unusable; treating it as unreported",
+                extra={"data": {"symbol": symbol, "value": repr(step_raw)}},
+            )
         return None
-    try:
-        step = float(step_raw)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return step if math.isfinite(step) and step > 0 else None
+    return step
 
 
 def _broker_number(value: Any, field: str) -> float:

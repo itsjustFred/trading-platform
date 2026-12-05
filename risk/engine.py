@@ -7,7 +7,7 @@ from typing import Any
 
 from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE, RiskConfig
 from risk.models import RiskDecision, SizedOrder, TradeSignal
-from shared.money import is_bool_value
+from shared.money import is_bool_value, optional_distance
 from shared.trailing import (
     RISK_ENGINE_SUPPORTED_TRAILING_MODES,
     TRAILING_MODE_NONE,
@@ -49,7 +49,7 @@ class RiskEngine:
         under-scale on high-priced assets and produce drastically oversized
         positions.
         """
-        distance = self._optional_stop_distance(stop_distance)
+        distance = optional_distance(stop_distance, field="stop_distance")
         if distance is not None:
             return distance
         # C1: finite-guard ATR — NaN/negative/garbage values are rejected,
@@ -213,34 +213,6 @@ class RiskEngine:
             # engine writing it back onto the input signal (G03).
             resolved_stop_loss=decision.stop_price_used,
         )
-
-    @staticmethod
-    def _optional_stop_distance(value: Any) -> float | None:
-        """Caller ``stop_distance``: a positive finite distance, else absent.
-
-        (#601) a boolean, an unparseable spelling or an infinite value
-        refuses — ``float(True)`` used to become a 1.0 distance. NaN and
-        ``<= 0`` stay absent: that is the long-standing ``> 0``-gate "no
-        distance" idiom every sizing branch shares, and shipped strategies
-        legitimately emit ``0.0`` on zero-ATR bars — degrading to the
-        ATR/percent fallback there is the documented behaviour, not a
-        guessed stop.
-        """
-        if value is None:
-            return None
-        if is_bool_value(value):
-            raise ValueError("stop_distance must be numeric")
-        try:
-            distance = float(value)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError("stop_distance must be numeric") from exc
-        if math.isnan(distance):
-            return None
-        if not math.isfinite(distance):
-            raise ValueError("stop_distance must be finite")
-        if distance <= 0:
-            return None
-        return distance
 
     @staticmethod
     def _finite_number(value: Any, field_name: str) -> float:
