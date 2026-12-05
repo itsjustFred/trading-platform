@@ -310,3 +310,92 @@ python -m runner.job manifest-sha --source dukascopy [--data-dir DIR]
 `--spec` is repeatable: several specs form one job set (the portfolio
 shape). `--data-dir` overrides the OHLCV root (default `DATA_DIR`); data is
 read only through `shared.ohlcv_store` — nothing downloads.
+
+## Running on GitHub Actions
+
+`.github/workflows/backtest-job.yml` runs a spec through the same
+`runner.job run` entry point on a GitHub runner (#556). It is
+`workflow_dispatch`-only: the `spec` input takes **inline YAML/JSON** or a
+**path to a spec file committed on the dispatched ref**
+(`scripts/ci/backtest_job_inputs.py::materialize_spec_input` resolves both —
+the path must stay inside the checkout, and an inline spec is written to
+`job-spec.yaml`). The workflow then:
+
+1. Validates the spec through `runner.job` and derives the fetch plan —
+   the spec's own `symbols`, `timeframes` and `data.source`, nothing more.
+2. Syncs exactly those `(symbol, timeframe)` slices plus `manifest.json`
+   from the `tp-ohlcv` R2 mirror via `.github/actions/fetch-ohlcv`, read-only,
+   with the same `cloudflare_r2` environment secrets as the parity
+   workflows. Because the full source manifest is downloaded, the spec's
+   `data.manifest_sha` pin verifies exactly as it does locally — a partial
+   sync cannot weaken it.
+3. Runs `python -m runner.job run --spec <spec> --out backtest-results
+   --data-dir <synced root>`.
+4. Rebuilds every artifact to the public allow-list
+   (`scripts/ci/sanitize_backtest_results.py`) — the artifact is public,
+   so nothing per-bar or strategy-controlled may ship.
+5. Uploads `backtest-results` as the `backtest-job-results` artifact,
+   `if: always() && steps.sanitize.outcome == 'success'` so a failed job
+   set still yields its `failed_jobs` summary but a failed sanitize
+   never ships the unsanitized tree. OHLCV data, secrets and env are
+   never uploaded — the repository is public.
+
+**Artifact contents.** Each job directory carries `trades.parquet`,
+`stats.json`, `job.json` and a rebuilt `result.json`; the output root
+carries `summary.json`. The sanitizer is an allow-list — files are
+constructed, not filtered — so a `BacktestResult` field added later is
+dropped by default until reviewed. Exactly what ships:
+
+- `job.json` and `trades.parquet` are untouched (the resolved spec echo
+  and the trades list).
+- `result.json` keeps only `trades`, scalar `stats` (plus the bounded
+  provenance keys `undefined_metrics`/`price_basis`), and — for intraday
+  spec timeframes only — `daily_equity_curve`, the DAILY series promoted
+  from `meta.data.daily_equity_curve`. The per-bar `equity_curve`,
+  `drawings`, `indicators`, `meta`, `equity_evidence_status` and every
+  unknown key are dropped. On a `1d`/`1w` spec "daily" IS per-bar, so
+  `daily_returns`/`daily_equity_curve` are dropped there too — the
+  timeframe comes from the sibling `job.json` and anything unrecognised
+  fails closed.
+- `stats.json` and each `summary.json` `jobs[]` entry's `stats` get the
+  same stats filter (`daily_returns` only for intraday specs).
+
+**Runner selection** follows the maintainer decision on #556: hosted
+runners for now, self-hosted later. The job runs on
+`${{ vars.BACKTEST_RUNNER || 'ubuntu-latest' }}` — to move to a
+self-hosted runner, set the repository variable `BACKTEST_RUNNER`
+(Settings → Secrets and variables → Actions → Variables) to the runner
+label; no workflow edit needed. `ubuntu-latest` stays the default until
+then.
+
+**Dispatching from a checkout** — `scripts/dispatch_backtest_job.py`
+validates the spec locally first (a spec that would fail on the runner
+fails here for free), then runs `gh workflow run` with a random
+`correlation_id`, waits for the run whose `run-name` carries that id —
+never "the newest unseen run", so a concurrent dispatch of the same
+workflow cannot be mistaken for ours — watches it and downloads the
+artifact into the same layout `run_job` writes locally
+(`<DATA_DIR>/backtest_jobs/<spec-name>` by default — inline specs get an
+`inline-spec-<hash>` name so different specs never share a directory — or
+`--out DIR`). `--out` must be empty or absent: a non-empty directory is
+refused before anything is dispatched, so stale job directories can never
+merge with a fresh download. A
+failed run still uploads its partial tree (the upload is gated on the
+sanitize step succeeding), so the script
+downloads it, prints the `failed_jobs` summary and exits non-zero; every
+downloaded `job.json` is verified against the dispatched spec inside the
+download temp dir — before anything is copied into `--out` — and a
+mismatch fails loudly leaving the destination untouched.
+
+```bash
+python -m scripts.dispatch_backtest_job --spec specs/my_job.yaml
+python -m scripts.dispatch_backtest_job --spec '{"version": 1, ...}' --ref my-branch
+```
+
+A `--spec` file is read and dispatched *inline*, so it does not need to be
+committed; a committed path can also be typed into the workflow_dispatch
+`spec` box directly. `workflow_dispatch` requires the workflow file on the
+default branch, so the workflow is dispatchable only after this lands on
+`main`; `--ref` selects which ref's workflow file and code run.
+
+The R2 sync in CI is described in `docs/DATA_SOURCES.md` "R2 sync in CI".
