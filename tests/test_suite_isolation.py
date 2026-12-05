@@ -31,6 +31,7 @@ import dotenv
 import pytest
 
 import tests.conftest as suite_conftest
+from shared.db import core as _db_core
 from tests.conftest import (
     ISOLATED_ACCOUNTS_ENV,
     ISOLATED_DOTENV_FILE,
@@ -101,7 +102,6 @@ def test_env_log_dir_is_the_conftest_session_dir() -> None:
 
 def test_platform_constants_resolve_outside_the_repo_data_and_log_dirs() -> None:
     import shared.constants as constants
-    import shared.database as database
     import shared.logging as shared_logging
     import viewer.main as viewer
 
@@ -112,8 +112,8 @@ def test_platform_constants_resolve_outside_the_repo_data_and_log_dirs() -> None
         ("shared.logging.LOG_DIR", shared_logging.LOG_DIR),
         ("viewer.LOG_DIR", viewer.LOG_DIR),
         ("viewer.TASK_LOGS_DIR", viewer.TASK_LOGS_DIR),
-        ("database.DATA_DIR", database.DATA_DIR),
-        ("database.DB_PATH", database.DB_PATH),
+        ("_db_core.DATA_DIR", _db_core.DATA_DIR),
+        ("_db_core.DB_PATH", _db_core.DB_PATH),
     ):
         assert not _is_under(Path(path), REPO_DATA_DIR), f"{name} points into the repo data dir"
         assert not _is_under(Path(path), REPO_LOG_DIR), f"{name} points into the repo log dir"
@@ -371,35 +371,36 @@ def test_the_module_default_is_used_when_nothing_is_named(tmp_path: Path) -> Non
     two components different views of the accounts file. A reintroduced ``TP_ACCOUNTS_ENV`` read
     here would fail this test.
     """
-    from live_runner.credential_env import resolve_accounts_env_path
+    from live_runner.accounts_env import resolve_path
 
     module_default = tmp_path / ".accounts.env"
-    assert resolve_accounts_env_path(default=module_default) == module_default
+    assert resolve_path(default=module_default) == module_default
     os.environ["TP_ACCOUNTS_ENV"] = "/somewhere/else/.accounts.env"
     try:
-        assert resolve_accounts_env_path(default=module_default) == module_default
+        assert resolve_path(default=module_default) == module_default
     finally:
         os.environ.pop("TP_ACCOUNTS_ENV", None)
 
 
 def test_a_caller_named_accounts_env_is_used_verbatim(tmp_path: Path) -> None:
     """A named path is the caller's own configuration: the default must not replace it."""
-    from live_runner.credential_env import resolve_accounts_env_path
+    from live_runner.accounts_env import resolve_path
 
     named = tmp_path / "named.accounts.env"
-    assert resolve_accounts_env_path(named, default=named) == named
+    assert resolve_path(named, default=named) == named
 
 
 def test_the_sandbox_accounts_env_carries_no_credentials() -> None:
     """The outcome the isolation exists for: no test can pass because of a real account.
 
-    The file view is asserted, not the overlaid one: ``load_accounts_env_values`` also fills keys
-    the file does not define from the process environment, which is not the checkout's.
+    The file view is asserted, not the overlaid one: ``load`` also fills keys
+    the file does not define from the process environment, which is not the
+    checkout's.
     """
-    from live_runner.credential_env import load_accounts_env_values, read_accounts_env_file
+    from live_runner.accounts_env import load, read_file
 
-    assert read_accounts_env_file(ISOLATED_ACCOUNTS_ENV) == {}
-    assert load_accounts_env_values(ISOLATED_ACCOUNTS_ENV, environ={}) == {}
+    assert read_file(ISOLATED_ACCOUNTS_ENV) == {}
+    assert load(ISOLATED_ACCOUNTS_ENV, environ={}) == {}
 
 
 def test_no_imported_module_still_resolves_the_real_accounts_env() -> None:
@@ -1268,7 +1269,7 @@ def test_a_parent_env_var_outside_the_allowlist_never_reaches_a_test(tmp_path: P
 
 @pytest.mark.parametrize(
     "module_name",
-    ["live_runner.accounts_env", "live_runner.credential_env", "scripts.live_smoke"],
+    ["live_runner.accounts_env", "scripts.live_smoke"],
     ids=lambda case: str(case),
 )
 def test_a_subprocess_resolves_the_accounts_env_into_the_session_sandbox(module_name: str) -> None:
@@ -1737,8 +1738,8 @@ def test_a_grandchild_of_a_sandboxed_child_inherits_the_guard() -> None:
     from tests.conftest import sandboxed_env
 
     grandchild = (
-        "import live_runner.credential_env as credential_env\n"
-        "print('ACCOUNTS', credential_env.DEFAULT_ACCOUNTS_ENV)\n"
+        "import live_runner.accounts_env as accounts_env\n"
+        "print('ACCOUNTS', accounts_env.DEFAULT_ACCOUNTS_ENV)\n"
         "import dotenv\n"
         "print('LOADER', dotenv.load_dotenv.__name__)\n"
         "import socket\n"

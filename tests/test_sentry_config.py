@@ -325,7 +325,7 @@ def test_sentry_rejects_an_unrecognized_boolean_value(value) -> None:
 
 @pytest.mark.parametrize("value", ["y", "n"])
 def test_sentry_rejects_the_short_tokens_the_live_env_parsers_accept(value) -> None:
-    """``shared.sentry._parse_bool`` is NOT ``credential_env.parse_bool_env`` (G08).
+    """``shared.sentry._parse_bool`` is NOT ``accounts_env.parse_bool_env`` (G08).
 
     Its token set is narrower, it answers ``SentryConfigError`` rather than a
     bare ``ValueError``, and a missing value with no default is a configuration

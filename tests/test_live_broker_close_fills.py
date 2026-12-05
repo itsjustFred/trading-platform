@@ -32,6 +32,7 @@ import pytest
 from alpaca.trading.enums import OrderClass, OrderSide, OrderStatus, OrderType
 
 from live_runner.alpaca_adapter import AlpacaLiveAdapter
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.builders import make_live_deployment, make_live_signal
 from tests.conftest import seed_live_deployments
@@ -277,7 +278,7 @@ def _entry_signal() -> LiveSignal:
 def _executions(database) -> list[tuple[str, str | None, float]]:
     import sqlite3
 
-    connection = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    connection = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         return list(
             connection.execute(
@@ -325,7 +326,7 @@ def test_the_close_signal_is_the_parents_own_deployment_and_reducing_side(databa
     assert metadata["broker_side_close"] is True
     assert metadata["broker_close_reason"] == "alpaca_bracket_stop"
     assert metadata["parent_signal_id"] == parent
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.get(database.LiveSignalModel, close_signal_id)
     assert row is not None
     assert row.deployment_id == DEP_ENTRY
@@ -804,7 +805,7 @@ def _close_execution_rows(database, parent_signal_id: str) -> list[tuple]:
     """``(filled_qty, actual_price, actual_price_observed)`` of the close signal's fills."""
     import sqlite3
 
-    connection = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    connection = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         return list(
             connection.execute(
@@ -1123,7 +1124,7 @@ def test_a_close_of_a_parent_with_no_position_sign_is_refused(database) -> None:
     refusal exists for rows that predate or bypass that validation.
     """
     parent = str(uuid4())
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveSignalModel(
                 id=parent,

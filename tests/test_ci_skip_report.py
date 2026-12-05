@@ -1229,3 +1229,29 @@ def test_every_money_path_importing_module_is_classified() -> None:
         "classify them so their skips cannot pass silently: "
         + ", ".join(unclassified)
     )
+
+
+def test_every_must_not_skip_pattern_matches_a_real_module() -> None:
+    """A renamed money-path suite must not silently escape the never-skip
+    gate: each pattern has to match at least one test module on disk, or
+    the guard it names is skippable again (pre-mortem on #601).
+    Best-effort static scan: it cannot see modules created outside this
+    checkout layout (code-review on #601)."""
+    root = Path(__file__).resolve().parent.parent
+    tests_dir = root / "tests"
+    modules = {
+        "tests."
+        + path.relative_to(tests_dir)
+        .with_suffix("")
+        .as_posix()
+        .replace("/", ".")
+        for path in tests_dir.rglob("test_*.py")
+        if "__pycache__" not in path.parts
+    }
+    # A pattern matching no module on disk is a silently escaped guard —
+    # dead family prefixes are deleted from MUST_NOT_SKIP_PATTERNS rather
+    # than allowlisted (review on #601).
+    for pattern in MUST_NOT_SKIP_PATTERNS:
+        assert any(
+            pattern.search(module) for module in modules
+        ), f"{pattern.pattern} matches no test module"

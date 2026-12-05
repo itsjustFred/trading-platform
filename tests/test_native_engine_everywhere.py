@@ -484,7 +484,7 @@ def test_valid_engines_excludes_vectorbt_and_registry_refuses_it():
 
 def test_grid_record_defaults_to_native_engine():
     """Stored grid metadata defaults to native, never the removed engine."""
-    from shared.database import GridRecord
+    from shared.db.models import GridRecord
 
     assert GridRecord(id="g1", strategy="s").engine == "native"
 

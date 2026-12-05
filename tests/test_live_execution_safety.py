@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+import numpy as np
 import pytest
 from alpaca.trading.enums import OrderSide, OrderStatus, OrderType, TimeInForce
 
@@ -28,6 +29,7 @@ from live_runner.base_adapter import BaseLiveAdapter, LiveQuote, is_order_not_su
 from risk.config import RiskConfig
 from risk.engine import RiskEngine
 from risk.models import TradeSignal
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.conftest import seed_live_deployments
 from tests.fakes import ctrader as ctrader_fakes
@@ -501,7 +503,7 @@ def _live_signal(deployment: LiveDeploymentConfig) -> LiveSignal:
 
 
 def test_submit_order_with_risk_blocks_when_broker_positions_fill_max_positions():
-    from live_runner.daemon import submit_order_with_risk
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
 
     deployment = _deployment(max_positions=2)
     adapter = _PositionsAdapter(
@@ -511,9 +513,13 @@ def test_submit_order_with_risk_blocks_when_broker_positions_fill_max_positions(
         ]
     )
 
-    with pytest.raises(ValueError, match="zero-size"):
+    # #422: the account-wide cap names itself (scope/count/limit).
+    with pytest.raises(PositionLimitError) as excinfo:
         asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
 
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count == 2
+    assert excinfo.value.limit == 2
     assert adapter.submitted_signal is None
 
 
@@ -1412,6 +1418,22 @@ def test_targeted_exit_sizes_off_the_lot_residual(monkeypatch):
     assert qty == pytest.approx(2.0)
     assert prepared.metadata["exit_target_signal_id"] == "entry-1"
     assert prepared.metadata["exit_ledger_qty"] == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("bad_qty", [True, np.bool_(True)])
+def test_targeted_exit_refuses_a_boolean_lot_qty(monkeypatch, bad_qty):
+    """#601: ``float(True)`` is ``1.0`` — a boolean ledger qty must refuse
+    like any other unreadable quantity, not size a 1.0 close. Pins the
+    ``is_bool_value`` guard in ``prepare_exit_intent_order``: without it the
+    exit silently sizes off ``1.0``."""
+    with pytest.raises(ValueError, match="boolean qty"):
+        _prepare_targeted_exit(
+            monkeypatch,
+            [{"symbol": "EURUSD", "qty": 2.0}],
+            ledger_qty=2.0,
+            lots=[_lot("entry-1", qty=bad_qty)],
+            target="entry-1",
+        )
 
 
 def test_targeted_exit_for_a_short_lot_buys_back(monkeypatch):
@@ -2426,6 +2448,11 @@ def test_count_open_broker_positions_ignores_readable_flat_rows():
         float("inf"),
         float("-inf"),
         True,
+        # ``np.bool_(False)`` coerces to ``0.0`` — without ``is_bool_value``
+        # the row reads as flat and the entry gates see an empty book
+        # (pre-mortem on #601).
+        np.bool_(True),
+        np.bool_(False),
         Decimal("sNaN"),
         10**400,
     ],
@@ -3091,14 +3118,14 @@ def test_alpaca_invalid_action_never_persists_signal(monkeypatch):
 def isolated_db(monkeypatch, tmp_path: Path):
     import shared.database as database
 
-    engine = database.create_engine(
+    engine = _db_core.create_engine(
         f"sqlite:///{(tmp_path / 'test.db').as_posix()}",
         connect_args={"check_same_thread": False},
     )
-    database.event.listen(engine, "connect", database._configure_sqlite_connection)
-    monkeypatch.setattr(database, "ENGINE", engine)
-    monkeypatch.setattr(database, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(database, "_DB_INITIALIZED", False)
+    _db_core.event.listen(engine, "connect", _db_core._configure_sqlite_connection)
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
+    monkeypatch.setattr(_db_core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(_db_core, "_DB_INITIALIZED", False)
     # `live_signals.deployment_id` carries a foreign key, so the synthetic ids this module writes
     # need parents like any other signal. The ids are the module's, not the code's.
     seed_live_deployments(database, ["dep-1", "dep-2", "dep-naive", "dep-aware"])
@@ -3142,7 +3169,7 @@ def test_save_live_signal_returns_canonical_discord_claim(isolated_db):
     assert database.save_live_signal(first) == (str(first.id), True)
     assert database.save_live_signal(second) == (str(first.id), False)
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(database.select(database.LiveSignalModel)).all()
     assert [row.id for row in rows] == [str(first.id)]
 
@@ -3170,7 +3197,7 @@ def test_save_live_signal_scopes_discord_claim_by_deployment(isolated_db):
     assert database.save_live_signal(first) == (str(first.id), True)
     assert database.save_live_signal(second) == (str(second.id), True)
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(
             database.select(database.LiveSignalModel).where(
                 database.LiveSignalModel.discord_message_id == discord_message_id
@@ -3184,7 +3211,7 @@ def test_save_live_signal_scopes_discord_claim_by_deployment(isolated_db):
 
 def _legacy_live_signal_table(database: Any, *, table_unique: bool = False) -> None:
     unique_clause = ", UNIQUE(discord_message_id)" if table_unique else ""
-    with database.ENGINE.begin() as connection:
+    with _db_core.ENGINE.begin() as connection:
         # Replaces whatever the fixture's `init_db()` created: these tests stage the *legacy* shape,
         # which by definition predates the deployment foreign key and the deployment-scoped indexes.
         connection.execute(database.text("DROP TABLE IF EXISTS live_signals"))
@@ -3215,7 +3242,7 @@ def _insert_legacy_live_signal(
     discord_message_id: str | None,
 ) -> None:
     metadata = {"discord_message_id": discord_message_id} if discord_message_id else {}
-    with database.ENGINE.begin() as connection:
+    with _db_core.ENGINE.begin() as connection:
         connection.execute(
             database.text(
                 "INSERT INTO live_signals (id, deployment_id, symbol, action, theoretical_price, "
@@ -3234,12 +3261,12 @@ def _insert_legacy_live_signal(
 
 
 def _run_legacy_live_signal_migration(database: Any) -> None:
-    database.SQLModel.metadata.create_all(database.ENGINE)
-    database._migrate_schema()
+    database.SQLModel.metadata.create_all(_db_core.ENGINE)
+    _db_core._migrate_schema()
 
 
 def _discord_unique_indexes(database: Any) -> dict[str, list[str]]:
-    with database.ENGINE.connect() as connection:
+    with _db_core.ENGINE.connect() as connection:
         indexes = connection.execute(database.text("PRAGMA index_list('live_signals')")).fetchall()
         result = {}
         for row in indexes:
@@ -3277,7 +3304,7 @@ def test_migration_replaces_global_discord_index_with_deployment_scope(isolated_
             "discord_message_id",
         ]
     }
-    with database.ENGINE.connect() as connection:
+    with _db_core.ENGINE.connect() as connection:
         sql = connection.execute(
             database.text(
                 "SELECT sql FROM sqlite_master WHERE type='index' "
@@ -3304,7 +3331,7 @@ def test_migration_allows_legacy_fanout_across_deployments(isolated_db):
         deployment_id="dep-2",
         discord_message_id=None,
     )
-    with database.ENGINE.begin() as connection:
+    with _db_core.ENGINE.begin() as connection:
         connection.execute(
             database.text("UPDATE live_signals SET metadata = :metadata WHERE id = 'dep-2-signal'"),
             {"metadata": json.dumps({"discord_message_id": "fanout-message"})},
@@ -3312,7 +3339,7 @@ def test_migration_allows_legacy_fanout_across_deployments(isolated_db):
 
     _run_legacy_live_signal_migration(database)
 
-    with database.ENGINE.connect() as connection:
+    with _db_core.ENGINE.connect() as connection:
         rows = connection.execute(
             database.text(
                 "SELECT deployment_id, discord_message_id FROM live_signals ORDER BY deployment_id"
@@ -3336,7 +3363,7 @@ def test_migration_fails_closed_for_duplicate_composite_claim(isolated_db):
         deployment_id="dep-1",
         discord_message_id=None,
     )
-    with database.ENGINE.begin() as connection:
+    with _db_core.ENGINE.begin() as connection:
         connection.execute(
             database.text("UPDATE live_signals SET metadata = :metadata WHERE id = 'duplicate-b'"),
             {"metadata": json.dumps({"discord_message_id": "duplicate-message"})},
@@ -3345,7 +3372,7 @@ def test_migration_fails_closed_for_duplicate_composite_claim(isolated_db):
     with pytest.raises(RuntimeError, match="No rows were deleted"):
         _run_legacy_live_signal_migration(database)
 
-    with database.ENGINE.connect() as connection:
+    with _db_core.ENGINE.connect() as connection:
         foreign_keys_enabled = int(
             connection.execute(database.text("PRAGMA foreign_keys")).scalar_one()
         )
@@ -3396,7 +3423,7 @@ def test_migration_rebuilds_table_backed_global_unique_constraint(isolated_db):
             "discord_message_id",
         ]
     }
-    with database.ENGINE.connect() as connection:
+    with _db_core.ENGINE.connect() as connection:
         rows = connection.execute(
             database.text(
                 "SELECT id, deployment_id, discord_message_id FROM live_signals "
@@ -3418,7 +3445,7 @@ def test_migration_rebuild_preserves_live_execution_foreign_key(isolated_db):
         deployment_id="dep-1",
         discord_message_id="fk-message",
     )
-    with database.ENGINE.begin() as connection:
+    with _db_core.ENGINE.begin() as connection:
         # Replaces the fixture's table: the point is a minimal legacy one whose only feature is the
         # child foreign key the rebuild must not rewrite.
         connection.execute(database.text("DROP TABLE IF EXISTS live_executions"))
@@ -3436,7 +3463,7 @@ def test_migration_rebuild_preserves_live_execution_foreign_key(isolated_db):
             )
         )
 
-    with database.ENGINE.connect() as connection:
+    with _db_core.ENGINE.connect() as connection:
         foreign_keys_before = int(
             connection.execute(database.text("PRAGMA foreign_keys")).scalar_one()
         )
@@ -3444,7 +3471,7 @@ def test_migration_rebuild_preserves_live_execution_foreign_key(isolated_db):
     _run_legacy_live_signal_migration(database)
     _run_legacy_live_signal_migration(database)
 
-    with database.ENGINE.connect() as connection:
+    with _db_core.ENGINE.connect() as connection:
         foreign_keys_after = int(
             connection.execute(database.text("PRAGMA foreign_keys")).scalar_one()
         )
@@ -3474,7 +3501,7 @@ def _concurrent_discord_claims(database: Any, deployments: list[str]) -> list[tu
         )
         return database.save_live_signal(signal)
 
-    database.init_db()
+    _db_core.init_db()
     with ThreadPoolExecutor(max_workers=len(deployments)) as executor:
         return list(executor.map(persist, deployments))
 
@@ -3647,7 +3674,7 @@ def test_save_live_execution_is_durable(isolated_db):
 
     assert database.save_live_execution(execution) is True
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(database.select(database.LiveExecutionModel)).all()
     assert len(rows) == 1
     assert rows[0].filled_qty == 10.0
@@ -3672,7 +3699,7 @@ def test_save_live_execution_skips_duplicate_dedupe_key(isolated_db):
     assert database.save_live_execution(_execution()) is True
     assert database.save_live_execution(_execution()) is False
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(database.select(database.LiveExecutionModel)).all()
     assert len(rows) == 1
 

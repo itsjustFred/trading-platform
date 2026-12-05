@@ -33,6 +33,7 @@ from live_runner.ctrader_adapter import (
     _PositionOrdersUnreadableRetentionError,
 )
 from live_runner.ledger import writer as ledger_writer
+from shared.db import core as _db_core
 from shared.fill_keys import canonical_utc_timestamp
 from shared.models import LiveExecution, LiveSignal
 from tests.builders import make_live_signal
@@ -66,7 +67,7 @@ def _execution_rows(database) -> list[dict[str, Any]]:
     """Every ``live_executions`` row as a plain dict, in insertion order."""
     import shared.database as db
 
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(db.select(db.LiveExecutionModel)).all()
         return [
             {
@@ -337,7 +338,7 @@ def test_alpaca_leg_close_books_the_exact_close_row(alpaca_db) -> None:
 
     import shared.database as db
 
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         close_signal = session.get(db.LiveSignalModel, db.broker_close_signal_id(signal_id))
     assert close_signal is not None
     rows = _execution_rows(alpaca_db)
