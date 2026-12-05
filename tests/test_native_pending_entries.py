@@ -350,6 +350,119 @@ def test_buy_limit_does_not_fill_when_price_never_reaches_it() -> None:
     assert result.trades == []
 
 
+# ─── Gap-through fills on two-sided data (#472) ──────────────────────────────
+#
+# On a two-sided frame the gap-through open is the open on the order's own
+# side: the ASK open for buys, the BID open for sells. ask = bid + 0.5 on
+# these frames, so a fill on the wrong side lands 0.5 away from the asserted
+# price and fails.
+
+
+def test_buy_stop_gap_through_open_fills_at_the_ask_open() -> None:
+    """The bar's ask open (106.5) gaps above the 105 buy stop: the fill is the
+    ask open — not the bid open (106.0) and not the level (105.0)."""
+    bars = [*_flat_bars(2), (106.0, 107.0, 105.5, 106.5), *_flat_bars(2)]
+    data = _frame(bars, two_sided=True)
+    result = _run(data, {0: _entry_stop_fields(105.0)})
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(106.5)
+    assert trade.meta["entry_fill"]["price"] == pytest.approx(106.5)
+    assert trade.meta["entry_fill"]["requested_price"] == pytest.approx(105.0)
+
+
+def test_buy_limit_open_better_than_level_fills_at_the_ask_open() -> None:
+    """The bar's ask open (94.5) gaps below the 99 buy limit: the limit is
+    marketable at the open, so the fill is the ask open — not the bid open
+    (94.0) and not the level (99.0)."""
+    bars = [*_flat_bars(2), (94.0, 94.5, 93.5, 94.2), *_flat_bars(2)]
+    data = _frame(bars, two_sided=True)
+    result = _run(
+        data,
+        {0: {"entry_order_type": "limit", "entry_price": 99.0, "sl_price": 90.0}},
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(94.5)
+    assert trade.meta["entry_fill"]["price"] == pytest.approx(94.5)
+    assert trade.meta["entry_fill"]["requested_price"] == pytest.approx(99.0)
+
+
+def test_sell_stop_gap_through_open_fills_at_the_bid_open() -> None:
+    """Mirror on the bid side: the bar's BID open (94.0) gaps below the 95
+    sell stop -> fill at the bid open, not the ask open (94.5)."""
+    bars = [*_flat_bars(2), (94.0, 96.0, 93.0, 94.5), *_flat_bars(2)]
+    data = _frame(bars, two_sided=True)
+    result = _run(
+        data,
+        {0: {"entry_order_type": "stop", "entry_price": 95.0, "sl_price": 110.0}},
+        direction="SHORT",
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(94.0)
+    assert trade.meta["entry_fill"]["price"] == pytest.approx(94.0)
+    assert trade.meta["entry_fill"]["requested_price"] == pytest.approx(95.0)
+
+
+def test_sell_limit_open_better_than_level_fills_at_the_bid_open() -> None:
+    """The bar's BID open (107.0) gaps above the 105 sell limit: the limit is
+    marketable at the open -> fill at the bid open, not the ask open (107.5)."""
+    bars = [*_flat_bars(2), (107.0, 108.0, 106.0, 107.5), *_flat_bars(2)]
+    data = _frame(bars, two_sided=True)
+    result = _run(
+        data,
+        {0: {"entry_order_type": "limit", "entry_price": 105.0, "sl_price": 115.0}},
+        direction="SHORT",
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(107.0)
+    assert trade.meta["entry_fill"]["price"] == pytest.approx(107.0)
+    assert trade.meta["entry_fill"]["requested_price"] == pytest.approx(105.0)
+
+
+def test_sell_limit_does_not_fill_on_an_ask_only_touch() -> None:
+    """Mirror of the buy-limit bid-only-touch negative: the ASK high (101.3)
+    reaches the 101 sell limit but the BID high (100.8) does not — a sell
+    fills at the bid, so the order stays resting."""
+    bars = [
+        *_flat_bars(2),
+        (100.0, 100.8, 99.8, 100.2),  # bid_high 100.8 < 101; ask_high 101.3 >= 101
+        *_flat_bars(2),
+    ]
+    data = _frame(bars, two_sided=True)
+    result = _run(
+        data,
+        {0: {"entry_order_type": "limit", "entry_price": 101.0, "sl_price": 110.0}},
+        direction="SHORT",
+    )
+
+    assert result.trades == []
+    assert result.stats["pending_entry_orders"]["expired"] == 1
+
+
+def test_buy_limit_does_not_fill_when_only_the_bid_reaches_the_level() -> None:
+    """The bid open (99.5) and bid low (99.3) cross the 100 buy limit but the
+    ASK open (100.2) and ask low (100.05) never do: a buy fills at the ask,
+    so the order stays resting even though the bid book traded through."""
+    bars = [*_flat_bars(2), (99.5, 100.4, 99.3, 100.0), *_flat_bars(2)]
+    ask_bars = [tuple(v + SPREAD for v in bar) for bar in bars]
+    ask_bars[2] = (100.2, 100.9, 100.05, 100.5)
+    data = _frame(bars, two_sided=True, ask_bars=ask_bars)
+    result = _run(
+        data,
+        {0: {"entry_order_type": "limit", "entry_price": 100.0, "sl_price": 90.0}},
+    )
+
+    assert result.trades == []
+    assert result.stats["pending_entry_orders"]["expired"] == 1
+
+
 # ─── Same-bar entry + protective exits ────────────────────────────────────────
 
 
