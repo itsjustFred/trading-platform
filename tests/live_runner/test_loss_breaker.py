@@ -1686,6 +1686,9 @@ def test_base_adapter_get_equity_defaults_to_balance_equity_slot():
     from live_runner.base_adapter import BaseLiveAdapter
 
     class _MinimalAdapter(BaseLiveAdapter):
+
+        async def disconnect(self) -> None:
+            return None
         async def connect(self):
             pass
 

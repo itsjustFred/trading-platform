@@ -206,13 +206,17 @@ def test_read_adapter_qty_tolerance_classifies_the_three_outcomes() -> None:
 
 
 def test_adapter_implements_takes_the_base_function() -> None:
-    assert adapter_implements(FakeLiveAdapter(), BaseLiveAdapter.disconnect) is False
+    assert adapter_implements(FakeLiveAdapter(), BaseLiveAdapter.get_positions) is False
 
-    class _Disconnecting(FakeLiveAdapter):
-        async def disconnect(self) -> None:
-            return None
+    class _Positions(FakeLiveAdapter):
+        async def get_positions(self):
+            return []
 
-    assert adapter_implements(_Disconnecting(), BaseLiveAdapter.disconnect) is True
+    assert adapter_implements(_Positions(), BaseLiveAdapter.get_positions) is True
+
+    # ``disconnect`` is required surface: the fake implements it, so the probe
+    # must say so (it used to pin the old "missing means unsupported" answer).
+    assert adapter_implements(FakeLiveAdapter(), BaseLiveAdapter.disconnect) is True
 
 
 def test_adapter_implements_rejects_a_non_function_member() -> None:
@@ -351,7 +355,26 @@ def test_adapter_qty_step_refuses_a_step_reader_that_raises_not_implemented() ->
         _adapter_qty_step(adapter, "AAPL")
 
 
-def test_disconnect_adapter_without_disconnect_is_a_noop_success() -> None:
+def test_disconnect_adapter_without_disconnect_is_a_failed_phase() -> None:
+    # ``disconnect`` is abstract on ``BaseLiveAdapter``, so only a duck-typed
+    # adapter can reach this branch - and a session that cannot be closed is
+    # not a clean stop: before the fix this returned True.
+    class _NoDisconnect:
+        pass
+
+    assert (
+        asyncio.run(
+            daemon.disconnect_adapter(
+                _NoDisconnect(),  # type: ignore[arg-type]
+                account_id="acct-1",
+                reason="test",
+            )
+        )
+        is False
+    )
+
+
+def test_disconnect_adapter_reports_a_real_disconnect_success() -> None:
     assert (
         asyncio.run(
             daemon.disconnect_adapter(

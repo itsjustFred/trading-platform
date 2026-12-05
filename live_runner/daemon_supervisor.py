@@ -385,7 +385,23 @@ async def disconnect_adapter(
     shutdown time - a rename would then break every stop, not the import.
     """
     if not adapter_implements(adapter, BaseLiveAdapter.disconnect):
-        return True
+        # ``disconnect`` is abstract on ``BaseLiveAdapter``, so this is only
+        # reachable for a duck-typed adapter that never implemented it - and
+        # a session that cannot be closed is NOT a clean stop: reporting
+        # success here would leave the broker connection open while the
+        # shutdown phase claims it closed.
+        logger.error(
+            "Adapter has no disconnect implementation; its broker session "
+            "cannot be verified closed",
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "adapter": type(adapter).__name__,
+                    "reason": reason,
+                }
+            },
+        )
+        return False
     try:
         result = adapter.disconnect()
         if inspect.isawaitable(result):

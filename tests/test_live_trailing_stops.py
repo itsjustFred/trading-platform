@@ -972,6 +972,9 @@ def test_deactivating_a_deployment_drops_its_trailing_state(live: _Live) -> None
 class _NoAmendAdapter(BaseLiveAdapter):
     """A broker adapter that does not declare stop amendment."""
 
+    async def disconnect(self) -> None:
+        return None
+
     broker_name = "alpaca"
 
     def __init__(self) -> None:

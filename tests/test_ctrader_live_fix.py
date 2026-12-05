@@ -2031,6 +2031,9 @@ def test_the_base_adapter_does_not_claim_the_controls() -> None:
     from live_runner.base_adapter import BaseLiveAdapter
 
     class _Minimal(BaseLiveAdapter):
+
+        async def disconnect(self) -> None:
+            return None
         async def connect(self) -> None:
             return None
 

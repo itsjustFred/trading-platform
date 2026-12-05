@@ -82,6 +82,9 @@ def _signal(
 class _Broker(BaseLiveAdapter):
     """Adapter double with broker truth the caps re-derive independently."""
 
+    async def disconnect(self) -> None:
+        return None
+
     # The promotion gate (#165) treats an adapter that does not prove it is
     # demo/paper as real money; the double says what it is.
     demo: bool = True

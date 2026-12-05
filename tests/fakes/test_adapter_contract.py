@@ -221,7 +221,6 @@ def test_real_adapter_member_matches_the_declared_default_matrix(
 @pytest.mark.parametrize(
     "call",
     [
-        lambda a: a.disconnect(),
         lambda a: a.get_positions(),
         lambda a: a.working_order_ids(),
         lambda a: a.get_market_data("AAPL", timeframe="1m"),
@@ -234,7 +233,6 @@ def test_real_adapter_member_matches_the_declared_default_matrix(
         lambda a: a.amend_protective_stop(_STOP, 90.0),
     ],
     ids=[
-        "disconnect",
         "get_positions",
         "working_order_ids",
         "get_market_data",
