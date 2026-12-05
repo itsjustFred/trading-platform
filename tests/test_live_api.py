@@ -8,6 +8,13 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 import shared.backtest_store as _backtest_store
+import viewer.core
+import viewer.http_helpers
+import viewer.live_stats
+import viewer.routers.live
+import viewer.routers.services
+import viewer.routers.verification
+import viewer.routers.ws
 from live_runner.accounts_store import ensure_live_account
 from live_runner.broker_order_conflicts import CONFLICT_SCAN_LIMIT
 from shared.db import core as _db_core
@@ -73,13 +80,12 @@ def test_live_endpoints_return_expected_payloads(monkeypatch, isolated_db):
         "signal_metadata": {"qty": 1},
     }
 
-    monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
     # Creating a deployment now requires a KNOWN account: the endpoint refuses an
     # unknown one rather than binding a deployment to an arbitrary id. Register
     # the account the test uses so the create call exercises that gate honestly
     # instead of tripping over it.
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "get_live_account",
         lambda requested: next(
             (account for account in accounts if str(account.id) == str(requested)), None
@@ -97,11 +103,13 @@ def test_live_endpoints_return_expected_payloads(monkeypatch, isolated_db):
             )
         ]
 
-    monkeypatch.setattr(viewer_main_module, "discover_configured_accounts", _discover_accounts_stub)
-    monkeypatch.setattr(viewer_main_module, "list_live_accounts", lambda: accounts)
-    monkeypatch.setattr(viewer_main_module, "list_live_deployments", lambda: deployments)
     monkeypatch.setattr(
-        viewer_main_module.live_stats,
+        viewer.http_helpers, "discover_configured_accounts", _discover_accounts_stub
+    )
+    monkeypatch.setattr(viewer.http_helpers, "list_live_accounts", lambda: accounts)
+    monkeypatch.setattr(viewer.http_helpers, "list_live_deployments", lambda: deployments)
+    monkeypatch.setattr(
+        viewer.live_stats,
         "load_live_account_stats_inputs",
         lambda _account_id: (
             [balance] if _account_id == account_id else [],
@@ -109,23 +117,23 @@ def test_live_endpoints_return_expected_payloads(monkeypatch, isolated_db):
         ),
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "list_live_deployments_for_account",
         lambda _account_id: deployments if _account_id == account_id else [],
     )
-    monkeypatch.setattr(viewer_main_module, "list_live_balances", lambda _account_id: [balance])
+    monkeypatch.setattr(viewer.routers.live, "list_live_balances", lambda _account_id: [balance])
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "list_live_signal_executions_for_deployments",
         lambda _deployment_ids: [execution_row],
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "_deployment_ids_for_account",
         lambda _account_id, _deployments: [_account_id, deployment_id],
     )
     monkeypatch.setattr(
-        viewer_main_module.live_stats,
+        viewer.live_stats,
         "load_live_account_stats_inputs",
         lambda _account_id: (
             [balance],
@@ -228,19 +236,18 @@ def test_live_deployments_crud_endpoints(monkeypatch, isolated_db):
         "signal_config": {"wait_candle_close": True},
     }
 
-    monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
     # The promotion gate (#165) treats an account whose type discovery does not
     # report as real money. This test is about a demo/paper account, so
     # discovery says so.
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "_cached_live_accounts_payload",
         lambda *args, **kwargs: [
             {"id": account_id, "broker": "alpaca", "is_demo": True, "is_demo_asserted": True}
         ],
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.services,
         "list_services",
         lambda *args, **kwargs: [
             Service(
@@ -257,7 +264,7 @@ def test_live_deployments_crud_endpoints(monkeypatch, isolated_db):
         ],
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "_ensure_live_account_for_deployment",
         lambda _account_id: {
             "id": _account_id,
@@ -269,7 +276,7 @@ def test_live_deployments_crud_endpoints(monkeypatch, isolated_db):
         },
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "create_live_deployment",
         lambda deployment: LiveDeploymentConfig(
             id=created_deployment["id"],
@@ -287,7 +294,7 @@ def test_live_deployments_crud_endpoints(monkeypatch, isolated_db):
         ),
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "update_live_deployment_status",
         lambda _deployment_id, _status: LiveDeploymentConfig(
             id=_deployment_id,
@@ -303,11 +310,11 @@ def test_live_deployments_crud_endpoints(monkeypatch, isolated_db):
             signal_config=created_deployment["signal_config"],
         ),
     )
-    monkeypatch.setattr(viewer_main_module, "delete_live_deployment", lambda _deployment_id: True)
+    monkeypatch.setattr(viewer.routers.live, "delete_live_deployment", lambda _deployment_id: True)
     # DELETE reads the row before gating it, so a refused delete can put the
     # previous status back. Stubbed to the status the test pauses to.
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "get_live_deployment",
         lambda _deployment_id: LiveDeploymentConfig(
             id=_deployment_id,
@@ -377,7 +384,7 @@ def test_live_deployments_crud_endpoints(monkeypatch, isolated_db):
 def test_live_deployments_returns_empty_array(monkeypatch):
     import viewer.main as viewer_main_module
 
-    monkeypatch.setattr(viewer_main_module, "list_live_deployments", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "list_live_deployments", lambda: [])
 
     client = TestClient(viewer_main_module.app)
     response = client.get("/api/live/deployments")
@@ -406,7 +413,7 @@ def test_live_deployments_expose_the_entries_halt_marker(monkeypatch):
         },
     )
     monkeypatch.setattr(
-        viewer_main_module, "list_live_deployments", lambda: [deployment]
+        viewer.http_helpers, "list_live_deployments", lambda: [deployment]
     )
 
     response = TestClient(viewer_main_module.app).get("/api/live/deployments")
@@ -432,11 +439,10 @@ def test_live_dashboard_endpoint_returns_telemetry(monkeypatch):
         status="ACTIVE",
     )
 
-    monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
-    monkeypatch.setattr(viewer_main_module, "list_live_accounts", lambda: [account])
-    monkeypatch.setattr(viewer_main_module, "list_live_deployments", lambda: [deployment])
+    monkeypatch.setattr(viewer.http_helpers, "list_live_accounts", lambda: [account])
+    monkeypatch.setattr(viewer.http_helpers, "list_live_deployments", lambda: [deployment])
     monkeypatch.setattr(
-        viewer_main_module.live_stats,
+        viewer.live_stats,
         "live_account_stats_payload",
         lambda _account_id: {
             "account_id": _account_id,
@@ -450,7 +456,7 @@ def test_live_dashboard_endpoint_returns_telemetry(monkeypatch):
     async def _fake_trades(_account_id):
         return {"account_id": _account_id, "deployment_ids": [str(deployment.id)], "trades": []}
 
-    monkeypatch.setattr(viewer_main_module, "_live_trades_payload", _fake_trades)
+    monkeypatch.setattr(viewer.http_helpers, "_live_trades_payload", _fake_trades)
 
     client = TestClient(viewer_main_module.app)
     response = client.get("/api/live/dashboard")
@@ -486,17 +492,16 @@ def test_live_dashboard_passes_account_id_to_stats(monkeypatch):
             "total_pnl": 0.0,
         }
 
-    monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
-    monkeypatch.setattr(viewer_main_module, "list_live_accounts", lambda: [account])
-    monkeypatch.setattr(viewer_main_module, "list_live_deployments", lambda: [deployment])
+    monkeypatch.setattr(viewer.http_helpers, "list_live_accounts", lambda: [account])
+    monkeypatch.setattr(viewer.http_helpers, "list_live_deployments", lambda: [deployment])
     monkeypatch.setattr(
-        viewer_main_module.live_stats, "live_account_stats_payload", _stats
+        viewer.live_stats, "live_account_stats_payload", _stats
     )
 
     async def _fake_trades(_account_id):
         return {"account_id": _account_id, "deployment_ids": [], "trades": []}
 
-    monkeypatch.setattr(viewer_main_module, "_live_trades_payload", _fake_trades)
+    monkeypatch.setattr(viewer.http_helpers, "_live_trades_payload", _fake_trades)
 
     response = TestClient(viewer_main_module.app).get("/api/live/dashboard")
 
@@ -507,11 +512,10 @@ def test_live_dashboard_passes_account_id_to_stats(monkeypatch):
 def _dashboard_fixture(monkeypatch, viewer_main_module, deployment) -> None:
     """The stubs `get_live_dashboard` needs, so a conflict read is the only variable."""
     account = LiveAccountConfig(id=str(deployment.account_id), broker="alpaca", name="acct")
-    monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
-    monkeypatch.setattr(viewer_main_module, "list_live_accounts", lambda: [account])
-    monkeypatch.setattr(viewer_main_module, "list_live_deployments", lambda: [deployment])
+    monkeypatch.setattr(viewer.http_helpers, "list_live_accounts", lambda: [account])
+    monkeypatch.setattr(viewer.http_helpers, "list_live_deployments", lambda: [deployment])
     monkeypatch.setattr(
-        viewer_main_module.live_stats,
+        viewer.live_stats,
         "live_account_stats_payload",
         lambda _account_id: {
             "account_id": _account_id,
@@ -525,7 +529,7 @@ def _dashboard_fixture(monkeypatch, viewer_main_module, deployment) -> None:
     async def _fake_trades(_account_id):
         return {"account_id": _account_id, "deployment_ids": [], "trades": []}
 
-    monkeypatch.setattr(viewer_main_module, "_live_trades_payload", _fake_trades)
+    monkeypatch.setattr(viewer.http_helpers, "_live_trades_payload", _fake_trades)
 
 
 def test_live_deployments_reports_a_conflict_that_halted_a_deployment(monkeypatch):
@@ -556,7 +560,7 @@ def test_live_deployments_reports_a_conflict_that_halted_a_deployment(monkeypatc
         status="ACTIVE",
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "list_live_deployments",
         lambda: [deployment, LiveDeploymentConfig(
             id="66666666-6666-6666-6666-666666666666",
@@ -580,7 +584,7 @@ def test_live_deployments_reports_a_conflict_that_halted_a_deployment(monkeypatc
         }
 
     monkeypatch.setattr(
-        viewer_main_module, "deployments_with_broker_order_conflicts", _conflicts
+        viewer.routers.live, "deployments_with_broker_order_conflicts", _conflicts
     )
 
     client = TestClient(viewer_main_module.app)
@@ -665,7 +669,7 @@ def test_arming_a_deployment_with_an_unresolved_conflict_is_refused(
         return True
 
     monkeypatch.setattr(
-        viewer_main_module, "_reverify_account_against_broker", _must_not_reverify
+        viewer.routers.live, "_reverify_account_against_broker", _must_not_reverify
     )
 
     client = TestClient(viewer_main_module.app)
@@ -768,7 +772,7 @@ def test_resolving_reports_a_submission_lease_taken_before_the_call(
 
     deployment_id = "55555555-5555-5555-5555-555555555555"
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "get_live_deployment",
         lambda _id: LiveDeploymentConfig(
             id=deployment_id,
@@ -780,14 +784,14 @@ def test_resolving_reports_a_submission_lease_taken_before_the_call(
         ),
     )
     monkeypatch.setattr(
-        viewer_main_module, "resolve_broker_order_conflicts", lambda _id: []
+        viewer.routers.live, "resolve_broker_order_conflicts", lambda _id: []
     )
 
     # A lease that is already past its TTL and was never released: its order's outcome
     # is unknown, so the drain cannot call it clean.
     expired = LiveDeploymentSubmissionClaim(
         token="tok-before-the-call",
-        expires_at=viewer_main_module.utcnow_naive() - timedelta(seconds=1),
+        expires_at=viewer.live_control.utcnow_naive() - timedelta(seconds=1),
         expired=True,
     )
     reads: list[str] = []
@@ -799,7 +803,7 @@ def test_resolving_reports_a_submission_lease_taken_before_the_call(
         return [expired] if len(reads) == 1 else []
 
     monkeypatch.setattr(
-        viewer_main_module, "list_live_deployment_submission_claims", _inventory
+        viewer.routers.live, "list_live_deployment_submission_claims", _inventory
     )
 
     client = TestClient(viewer_main_module.app)
@@ -832,7 +836,7 @@ def test_resolving_keeps_both_warnings_when_nothing_resolved_and_a_drain_did_not
 
     deployment_id = "55555555-5555-5555-5555-555555555555"
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "get_live_deployment",
         lambda _id: LiveDeploymentConfig(
             id=deployment_id,
@@ -844,7 +848,7 @@ def test_resolving_keeps_both_warnings_when_nothing_resolved_and_a_drain_did_not
         ),
     )
     monkeypatch.setattr(
-        viewer_main_module, "list_live_deployment_submission_claims", lambda _id: []
+        viewer.routers.live, "list_live_deployment_submission_claims", lambda _id: []
     )
 
     async def _indeterminate_drain(_deployment_id, **_kwargs):
@@ -857,10 +861,10 @@ def test_resolving_keeps_both_warnings_when_nothing_resolved_and_a_drain_did_not
         )
 
     monkeypatch.setattr(
-        viewer_main_module, "_drain_live_deployment_submissions", _indeterminate_drain
+        viewer.routers.live, "_drain_live_deployment_submissions", _indeterminate_drain
     )
     monkeypatch.setattr(
-        viewer_main_module, "resolve_broker_order_conflicts", lambda _id: []
+        viewer.routers.live, "resolve_broker_order_conflicts", lambda _id: []
     )
 
     client = TestClient(viewer_main_module.app)
@@ -887,7 +891,7 @@ def test_a_long_conflict_list_is_bounded_and_says_that_it_was_cut(monkeypatch) -
     it is the presence of a conflict that halts a deployment, never the count.
     """
     from viewer.live_control import serialize_live_deployment_payload
-    from viewer.main import MAX_BROKER_ORDER_CONFLICT_ROWS
+    from viewer.routers.live import MAX_BROKER_ORDER_CONFLICT_ROWS
 
     deployment = LiveDeploymentConfig(
         id="55555555-5555-5555-5555-555555555555",
@@ -970,7 +974,7 @@ def test_live_dashboard_reports_broker_order_conflicts(monkeypatch):
         }
 
     monkeypatch.setattr(
-        viewer_main_module, "deployments_with_broker_order_conflicts", _conflicts
+        viewer.routers.live, "deployments_with_broker_order_conflicts", _conflicts
     )
 
     client = TestClient(viewer_main_module.app)
@@ -1001,7 +1005,7 @@ def test_resolving_broker_order_conflicts_requires_confirmation_and_a_reason(
 
     deployment_id = "55555555-5555-5555-5555-555555555555"
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "get_live_deployment",
         lambda _id: LiveDeploymentConfig(
             id=deployment_id,
@@ -1013,7 +1017,7 @@ def test_resolving_broker_order_conflicts_requires_confirmation_and_a_reason(
         ),
     )
     monkeypatch.setattr(
-        viewer_main_module, "list_live_deployment_submission_claims", lambda _id: []
+        viewer.routers.live, "list_live_deployment_submission_claims", lambda _id: []
     )
     cleared: list[str] = []
 
@@ -1021,7 +1025,7 @@ def test_resolving_broker_order_conflicts_requires_confirmation_and_a_reason(
         cleared.append(str(unused_id))
         return []
 
-    monkeypatch.setattr(viewer_main_module, "resolve_broker_order_conflicts", _clear)
+    monkeypatch.setattr(viewer.routers.live, "resolve_broker_order_conflicts", _clear)
     client = TestClient(viewer_main_module.app)
     url = f"/api/live/deployments/{deployment_id}/broker-order-conflicts/resolve"
 
@@ -1048,24 +1052,23 @@ def test_resolving_broker_order_conflicts_requires_confirmation_and_a_reason(
 def test_ctrader_top5_endpoint_dry_run(monkeypatch):
     import viewer.main as viewer_main_module
 
-    monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
     # The promotion gate (#165) treats an account whose type discovery does not
     # report as real money. This test is about a demo/paper account, so
     # discovery says so.
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "_cached_live_accounts_payload",
         lambda *args, **kwargs: [
             {"id": "ct-1", "broker": "ctrader", "is_demo": True, "is_demo_asserted": True}
         ],
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "list_live_accounts",
         lambda: [LiveAccountConfig(id="ct-1", broker="ctrader", name="cTrader")],
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "list_backtest_metadata_rows",
         lambda: [
             {
@@ -1134,14 +1137,14 @@ def test_services_crud_and_logs_endpoints(monkeypatch):
     def _delete_service(value: str):
         return services.pop(value, None) is not None
 
-    monkeypatch.setattr(viewer_main_module, "list_services", _list_services)
-    monkeypatch.setattr(viewer_main_module, "create_service", _create_service)
-    monkeypatch.setattr(viewer_main_module, "get_service", _get_service)
-    monkeypatch.setattr(viewer_main_module, "update_service_status", _update_service_status)
-    monkeypatch.setattr(viewer_main_module, "delete_service", _delete_service)
-    monkeypatch.setattr(viewer_main_module.legacy_viewer, "_available_log_files", lambda: [])
+    monkeypatch.setattr(viewer.routers.services, "list_services", _list_services)
+    monkeypatch.setattr(viewer.routers.services, "create_service", _create_service)
+    monkeypatch.setattr(viewer.routers.services, "get_service", _get_service)
+    monkeypatch.setattr(viewer.routers.services, "update_service_status", _update_service_status)
+    monkeypatch.setattr(viewer.routers.services, "delete_service", _delete_service)
+    monkeypatch.setattr(viewer.core, "_available_log_files", lambda: [])
     monkeypatch.setattr(
-        viewer_main_module.legacy_viewer,
+        viewer.core,
         "_collect_log_entries",
         lambda _paths, **_kwargs: [
             {
@@ -1308,9 +1311,17 @@ def test_verification_evidence_endpoints(monkeypatch):
         )
         return created
 
-    monkeypatch.setattr(viewer_main_module, "list_verification_evidence_records", _list_records)
-    monkeypatch.setattr(viewer_main_module, "list_verification_evidence_summary", _list_summary)
-    monkeypatch.setattr(viewer_main_module, "upsert_verification_evidence", _upsert)
+    monkeypatch.setattr(
+        viewer.routers.verification,
+        "list_verification_evidence_records",
+        _list_records,
+    )
+    monkeypatch.setattr(
+        viewer.routers.verification,
+        "list_verification_evidence_summary",
+        _list_summary,
+    )
+    monkeypatch.setattr(viewer.routers.verification, "upsert_verification_evidence", _upsert)
 
     client = TestClient(viewer_main_module.app)
 
@@ -1354,7 +1365,7 @@ def test_live_stats_endpoint_returns_defaults_for_missing_data(monkeypatch):
     import viewer.main as viewer_main_module
 
     monkeypatch.setattr(
-        viewer_main_module.live_stats,
+        viewer.live_stats,
         "load_live_account_stats_inputs",
         lambda _account_id: ([], []),
     )
@@ -1449,7 +1460,7 @@ def test_live_stats_endpoint_uses_realized_pnl_and_balance_drawdown(monkeypatch)
         },
     ]
     monkeypatch.setattr(
-        viewer_main_module.live_stats,
+        viewer.live_stats,
         "load_live_account_stats_inputs",
         lambda _account_id: (balances, execution_rows),
     )
@@ -1477,9 +1488,8 @@ def test_live_quote_and_positions_endpoints(monkeypatch):
     import viewer.main as viewer_main_module
 
     account_id = "alpaca-paper"
-    monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "get_live_account",
         lambda _account_id: (
             LiveAccountConfig(
@@ -1493,7 +1503,7 @@ def test_live_quote_and_positions_endpoints(monkeypatch):
         ),
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "resolve_alpaca_credentials",
         lambda **kwargs: ("api-key", "secret-key", True),
     )
@@ -1541,8 +1551,8 @@ def test_live_quote_and_positions_endpoints(monkeypatch):
                 ],
             }
 
-    monkeypatch.setattr(viewer_main_module, "AlpacaLiveAdapter", _FakeAlpacaAdapter)
-    monkeypatch.setattr(viewer_main_module, "_live_market_data_service", _FakeMarketDataService())
+    monkeypatch.setattr(viewer.http_helpers, "AlpacaLiveAdapter", _FakeAlpacaAdapter)
+    monkeypatch.setattr(viewer.http_helpers, "_live_market_data_service", _FakeMarketDataService())
 
     client = TestClient(viewer_main_module.app)
 
@@ -1574,7 +1584,7 @@ def test_live_quote_endpoint_returns_404_when_no_data(monkeypatch):
         async def get_quote_payload(self, symbol: str):
             return {"symbol": symbol.upper(), "latest": None, "bars": []}
 
-    monkeypatch.setattr(viewer_main_module, "_live_market_data_service", _FakeMarketDataService())
+    monkeypatch.setattr(viewer.http_helpers, "_live_market_data_service", _FakeMarketDataService())
 
     client = TestClient(viewer_main_module.app)
     response = client.get("/api/live/quotes/TSLA")
@@ -1588,9 +1598,8 @@ def test_live_signals_endpoint_returns_signal_log(monkeypatch):
     deployment_id = "55555555-5555-5555-5555-555555555555"
     now = datetime.now(timezone.utc)
 
-    monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "list_live_deployments_for_account",
         lambda _account_id: (
             [
@@ -1614,12 +1623,12 @@ def test_live_signals_endpoint_returns_signal_log(monkeypatch):
         ),
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "_deployment_ids_for_account",
         lambda _account_id, _deployments: [_account_id, deployment_id],
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "list_live_signals_for_deployments",
         lambda _deployment_ids, limit=200: [
             {
@@ -1717,9 +1726,9 @@ def test_live_accounts_websocket_streams_snapshot_and_update(monkeypatch):
             pass
         return latest_payload
 
-    monkeypatch.setattr(viewer_main_module, "_live_accounts_stream_payload", _next_payload)
-    monkeypatch.setattr(viewer_main_module, "_LIVE_WS_ACCOUNTS_POLL_SECONDS", 0.05)
-    monkeypatch.setattr(viewer_main_module, "_LIVE_WS_HEARTBEAT_SECONDS", 5.0)
+    monkeypatch.setattr(viewer.routers.ws, "_live_accounts_stream_payload", _next_payload)
+    monkeypatch.setattr(viewer.routers.ws, "_LIVE_WS_ACCOUNTS_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(viewer.routers.ws, "_LIVE_WS_HEARTBEAT_SECONDS", 5.0)
 
     client = TestClient(viewer_main_module.app)
     with client.websocket_connect("/ws/live/accounts") as websocket:
@@ -1771,7 +1780,7 @@ def test_live_signals_websocket_streams_account_payload(monkeypatch):
             ],
         }
 
-    monkeypatch.setattr(viewer_main_module, "_live_signals_payload", _signals_payload)
+    monkeypatch.setattr(viewer.http_helpers, "_live_signals_payload", _signals_payload)
 
     client = TestClient(viewer_main_module.app)
     with client.websocket_connect("/ws/live/test-account/signals") as websocket:
@@ -1803,7 +1812,7 @@ def test_live_positions_websocket_streams_account_payload(monkeypatch):
             ],
         }
 
-    monkeypatch.setattr(viewer_main_module, "_live_positions_payload", _positions_payload)
+    monkeypatch.setattr(viewer.http_helpers, "_live_positions_payload", _positions_payload)
 
     client = TestClient(viewer_main_module.app)
     with client.websocket_connect("/ws/live/test-account/positions") as websocket:
@@ -1849,7 +1858,7 @@ def test_live_executions_websocket_streams_account_payload(monkeypatch):
             ],
         }
 
-    monkeypatch.setattr(viewer_main_module, "_live_trades_payload", _executions_payload)
+    monkeypatch.setattr(viewer.http_helpers, "_live_trades_payload", _executions_payload)
 
     client = TestClient(viewer_main_module.app)
     with client.websocket_connect("/ws/live/test-account/executions") as websocket:
@@ -1935,9 +1944,9 @@ def test_live_executions_websocket_streams_snapshot_and_update(monkeypatch):
             pass
         return latest_payload
 
-    monkeypatch.setattr(viewer_main_module, "_live_trades_payload", _next_payload)
-    monkeypatch.setattr(viewer_main_module, "_LIVE_WS_EXECUTIONS_POLL_SECONDS", 0.05)
-    monkeypatch.setattr(viewer_main_module, "_LIVE_WS_HEARTBEAT_SECONDS", 5.0)
+    monkeypatch.setattr(viewer.http_helpers, "_live_trades_payload", _next_payload)
+    monkeypatch.setattr(viewer.routers.ws, "_LIVE_WS_EXECUTIONS_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(viewer.routers.ws, "_LIVE_WS_HEARTBEAT_SECONDS", 5.0)
 
     client = TestClient(viewer_main_module.app)
     with client.websocket_connect("/ws/live/test-account/executions") as websocket:
@@ -1957,7 +1966,7 @@ def test_live_accounts_websocket_ping_pong(monkeypatch):
     import viewer.main as viewer_main_module
 
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.ws,
         "_live_accounts_stream_payload",
         lambda: {
             "accounts": [
@@ -1972,8 +1981,8 @@ def test_live_accounts_websocket_ping_pong(monkeypatch):
             ]
         },
     )
-    monkeypatch.setattr(viewer_main_module, "_LIVE_WS_ACCOUNTS_POLL_SECONDS", 5.0)
-    monkeypatch.setattr(viewer_main_module, "_LIVE_WS_HEARTBEAT_SECONDS", 10.0)
+    monkeypatch.setattr(viewer.routers.ws, "_LIVE_WS_ACCOUNTS_POLL_SECONDS", 5.0)
+    monkeypatch.setattr(viewer.routers.ws, "_LIVE_WS_HEARTBEAT_SECONDS", 10.0)
 
     client = TestClient(viewer_main_module.app)
     with client.websocket_connect("/ws/live/accounts") as websocket:
@@ -1999,12 +2008,11 @@ def test_live_accounts_websocket_ping_pong(monkeypatch):
 def _call_get_live_accounts(monkeypatch, discovered: list[dict]) -> list[dict]:
     import asyncio
 
-    import viewer.main as viewer_main_module
 
     monkeypatch.setattr(
-        viewer_main_module, "_cached_live_accounts_payload", lambda *a, **k: discovered
+        viewer.http_helpers, "_cached_live_accounts_payload", lambda *a, **k: discovered
     )
-    return asyncio.run(viewer_main_module.get_live_accounts())
+    return asyncio.run(viewer.routers.live.get_live_accounts())
 
 
 def test_get_live_accounts_still_creates_unknown_accounts(isolated_db, monkeypatch) -> None:
@@ -2065,12 +2073,11 @@ def test_a_failed_persist_does_not_fail_the_read(isolated_db, monkeypatch) -> No
     account a deployment-target row until the next call, which is strictly better
     than an accounts page that cannot load because a write failed.
     """
-    import viewer.main as viewer_main_module
 
     def _explode(_accounts) -> None:
         raise RuntimeError("database is locked")
 
-    monkeypatch.setattr(viewer_main_module, "upsert_live_accounts", _explode)
+    monkeypatch.setattr(viewer.routers.live, "upsert_live_accounts", _explode)
 
     payload = _call_get_live_accounts(
         monkeypatch,
@@ -2089,14 +2096,13 @@ def test_discovered_payload_without_is_demo_reports_it_as_unasserted(
     broker's "not a demo" apart from "nobody asked". Coercing the missing field
     to False would report a demotion that never happened.
     """
-    import viewer.main as viewer_main_module
 
     unasserted_source = [{"id": "acc-1", "broker": "ctrader", "name": "One"}]
     monkeypatch.setattr(
-        viewer_main_module, "_run_coroutine_sync", lambda _coro: list(unasserted_source)
+        viewer.http_helpers, "_run_coroutine_sync", lambda _coro: list(unasserted_source)
     )
 
-    payload = viewer_main_module._discover_live_accounts_payload()
+    payload = viewer.http_helpers._discover_live_accounts_payload()
 
     assert payload[0]["is_demo"] is False
     assert payload[0]["is_demo_asserted"] is False
@@ -2128,7 +2134,7 @@ def test_arming_an_internal_source_deployment_is_refused_by_the_api(
         return True
 
     monkeypatch.setattr(
-        viewer_main_module, "_reverify_account_against_broker", _must_not_reverify
+        viewer.routers.live, "_reverify_account_against_broker", _must_not_reverify
     )
 
     import uuid as _uuid
@@ -2946,9 +2952,9 @@ def test_a_live_control_audit_row_records_who_asked(monkeypatch, isolated_db):
             }
         )
 
-    monkeypatch.setattr(viewer_main_module, "_audit_live_control", _capture_audit)
+    monkeypatch.setattr(viewer.routers.live, "_audit_live_control", _capture_audit)
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "_ensure_live_account_for_deployment",
         lambda _account_id: {
             "id": _account_id,
@@ -2962,7 +2968,7 @@ def test_a_live_control_audit_row_records_who_asked(monkeypatch, isolated_db):
     # about attribution.
     deployment_id = "77777777-7777-7777-7777-777777777777"
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "update_live_deployment_status",
         lambda _deployment_id, _status: _deployment_config(_deployment_id, "PAUSED"),
     )
@@ -3214,7 +3220,7 @@ def test_a_repoint_of_an_active_deployment_is_refused(isolated_db_sandbox, monke
     opt-in escape hatch.
     """
     database_module, _engine, _data_dir = isolated_db_sandbox
-    did, client, viewer_main_module = _repoint_fixture(database_module, status="ACTIVE")
+    did, client, _viewer_main_module = _repoint_fixture(database_module, status="ACTIVE")
 
     broker_calls: list[str] = []
 
@@ -3223,7 +3229,7 @@ def test_a_repoint_of_an_active_deployment_is_refused(isolated_db_sandbox, monke
         return True
 
     monkeypatch.setattr(
-        viewer_main_module, "_reverify_account_against_broker", _verified
+        viewer.routers.live, "_reverify_account_against_broker", _verified
     )
 
     response = client.put(
@@ -3256,13 +3262,13 @@ def test_a_repoint_is_refused_when_the_broker_cannot_confirm_the_target(
 ):
     """A stored row is not evidence that the broker still reports the account."""
     database_module, _engine, _data_dir = isolated_db_sandbox
-    did, client, viewer_main_module = _repoint_fixture(database_module)
+    did, client, _viewer_main_module = _repoint_fixture(database_module)
 
     async def _refuse(_account_id: str) -> bool:
         return False
 
     monkeypatch.setattr(
-        viewer_main_module, "_reverify_account_against_broker", _refuse
+        viewer.routers.live, "_reverify_account_against_broker", _refuse
     )
 
     response = client.put(
@@ -3311,14 +3317,14 @@ def test_a_repoint_is_refused_while_an_expired_lease_leaves_the_outcome_unknown(
     account. The re-point must not silently drop that evidence.
     """
     database_module, _engine, _data_dir = isolated_db_sandbox
-    did, client, viewer_main_module = _repoint_fixture(database_module, status="ACTIVE")
+    did, client, _viewer_main_module = _repoint_fixture(database_module, status="ACTIVE")
     _expire_a_submission_lease(database_module, did)
 
     async def _verified(_account_id: str) -> bool:
         return True
 
     monkeypatch.setattr(
-        viewer_main_module, "_reverify_account_against_broker", _verified
+        viewer.routers.live, "_reverify_account_against_broker", _verified
     )
 
     response = client.put(
@@ -3343,14 +3349,14 @@ def test_an_acknowledged_expired_lease_allows_the_repoint_and_is_audited(
     silent acceptance of an order whose fate was never observed.
     """
     database_module, _engine, _data_dir = isolated_db_sandbox
-    did, client, viewer_main_module = _repoint_fixture(database_module, status="ACTIVE")
+    did, client, _viewer_main_module = _repoint_fixture(database_module, status="ACTIVE")
     _expire_a_submission_lease(database_module, did)
 
     async def _verified(_account_id: str) -> bool:
         return True
 
     monkeypatch.setattr(
-        viewer_main_module, "_reverify_account_against_broker", _verified
+        viewer.routers.live, "_reverify_account_against_broker", _verified
     )
 
     response = client.put(
@@ -3385,9 +3391,8 @@ def test_create_rejects_unsupported_trailing_override_with_400(monkeypatch):
     import live_runner.accounts_env as accounts_env_module
     import viewer.main as viewer_main_module
 
-    monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.services,
         "list_services",
         lambda *args, **kwargs: [
             Service(
@@ -3404,7 +3409,7 @@ def test_create_rejects_unsupported_trailing_override_with_400(monkeypatch):
         ],
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "_ensure_live_account_for_deployment",
         lambda account_id: {
             "id": account_id,
@@ -3414,7 +3419,7 @@ def test_create_rejects_unsupported_trailing_override_with_400(monkeypatch):
         },
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "create_live_deployment",
         lambda deployment: deployment,
     )
@@ -3599,11 +3604,10 @@ def test_live_dashboard_passes_unknown_totals_through_as_null(monkeypatch):
     import viewer.main as viewer_main_module
 
     account = LiveAccountConfig(id="acct-1", broker="alpaca", name="Account One")
-    monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
-    monkeypatch.setattr(viewer_main_module, "list_live_accounts", lambda: [account])
-    monkeypatch.setattr(viewer_main_module, "list_live_deployments", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "list_live_accounts", lambda: [account])
+    monkeypatch.setattr(viewer.http_helpers, "list_live_deployments", lambda: [])
     monkeypatch.setattr(
-        viewer_main_module.live_stats,
+        viewer.live_stats,
         "live_account_stats_payload",
         lambda _account_id: {
             "account_id": _account_id,
@@ -3618,7 +3622,7 @@ def test_live_dashboard_passes_unknown_totals_through_as_null(monkeypatch):
     async def _fake_trades(_account_id):
         return {"account_id": _account_id, "deployment_ids": [], "trades": []}
 
-    monkeypatch.setattr(viewer_main_module, "_live_trades_payload", _fake_trades)
+    monkeypatch.setattr(viewer.http_helpers, "_live_trades_payload", _fake_trades)
 
     response = TestClient(viewer_main_module.app).get("/api/live/dashboard")
 
@@ -3668,7 +3672,7 @@ def test_arming_a_retired_discord_deployment_is_refused_without_broker_contact(
         return True
 
     monkeypatch.setattr(
-        viewer_main_module, "_reverify_account_against_broker", _must_not_reverify
+        viewer.routers.live, "_reverify_account_against_broker", _must_not_reverify
     )
 
     deployment_id = str(_uuid.uuid4())

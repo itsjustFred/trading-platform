@@ -18,6 +18,8 @@ from typing import Any
 import pytest
 import yaml
 
+import viewer.http_helpers
+import viewer.routers.live
 from live_runner.deployments_store import (
     create_live_deployment,
     update_live_deployment_account,
@@ -82,7 +84,7 @@ def _create_api(monkeypatch, spec) -> str | None:
     import viewer.main as viewer_main_module
 
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "_cached_live_accounts_payload",
         lambda *args, **kwargs: [
             {
@@ -128,7 +130,7 @@ def _reassign_api(monkeypatch, database, spec) -> str | None:
         return True
 
     monkeypatch.setattr(
-        viewer_main_module, "_reverify_account_against_broker", _verified
+        viewer.routers.live, "_reverify_account_against_broker", _verified
     )
     client = TestClient(viewer_main_module.app)
     response = client.put(
@@ -466,10 +468,9 @@ def test_accounts_env_values_reach_the_validator_at_every_entry_point(
     monkeypatch.setattr(loss_breaker_module, "_accounts_env_values", lambda: {})
     spec = _deployment_spec()
 
-    import viewer.main as viewer_main_module
 
     monkeypatch.setattr(
-        viewer_main_module, "_accounts_env_values_for_validation", lambda: dict(env)
+        viewer.routers.live, "_accounts_env_values_for_validation", lambda: dict(env)
     )
     detail = _create_api(monkeypatch, spec)
     assert detail is not None
@@ -562,8 +563,6 @@ def test_repoint_resolves_env_scoped_limits_against_the_target_account(
     but the env-scoped loss-breaker limits that will govern the deployment
     afterwards are the target's. A malformed value under the target's env key
     must refuse the re-point; one under the source's must not."""
-    import viewer.main as viewer_main_module
-
     database, _engine, _data_dir = isolated_db_sandbox
     _seed_accounts(database)
 
@@ -571,7 +570,7 @@ def test_repoint_resolves_env_scoped_limits_against_the_target_account(
         return True
 
     monkeypatch.setattr(
-        viewer_main_module, "_reverify_account_against_broker", _verified
+        viewer.routers.live, "_reverify_account_against_broker", _verified
     )
 
     target_key = "LOSS_BREAKER_ACC_MATRIX_TARGET_DAILY_LOSS_FRACTION"
@@ -579,7 +578,7 @@ def test_repoint_resolves_env_scoped_limits_against_the_target_account(
 
     # Target env malformed -> refused at the API and at the DB write.
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "_accounts_env_values_for_validation",
         lambda: {target_key: "steep"},
     )
@@ -600,7 +599,7 @@ def test_repoint_resolves_env_scoped_limits_against_the_target_account(
 
     # Source env malformed, target clean -> the re-point is allowed.
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "_accounts_env_values_for_validation",
         lambda: {source_key: "steep"},
     )

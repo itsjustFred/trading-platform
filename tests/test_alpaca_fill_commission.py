@@ -34,6 +34,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
+import viewer.http_helpers
 from shared.db import core as _db_core
 from shared.models import (
     PRICE_ABSENT,
@@ -738,7 +739,6 @@ def test_execution_listings_report_unknown_commission_as_none(db):
 
 
 def test_viewer_live_trades_keep_unknown_commission_unknown(monkeypatch):
-    import viewer.main as viewer_main
 
     row = {
         "signal_id": "s",
@@ -757,12 +757,12 @@ def test_viewer_live_trades_keep_unknown_commission_unknown(monkeypatch):
         "broker_order_id": "bo",
         "signal_metadata": {},
     }
-    monkeypatch.setattr(viewer_main, "list_live_deployments_for_account", lambda _a: [])
+    monkeypatch.setattr(viewer.http_helpers, "list_live_deployments_for_account", lambda _a: [])
     monkeypatch.setattr(
-        viewer_main, "list_live_signal_executions_for_deployments", lambda _ids: [row]
+        viewer.http_helpers, "list_live_signal_executions_for_deployments", lambda _ids: [row]
     )
 
-    payload = asyncio.run(viewer_main._live_trades_payload(ACCOUNT))
+    payload = asyncio.run(viewer.http_helpers._live_trades_payload(ACCOUNT))
 
     assert payload["trades"][0]["commission"] is None
 
@@ -2704,7 +2704,6 @@ def test_viewer_stats_pnl_is_complete_for_derived_prices(monkeypatch):
 
 
 def test_viewer_live_trades_keep_an_unusable_price_unknown(monkeypatch):
-    import viewer.main as viewer_main
 
     row = {
         "signal_id": "s",
@@ -2724,12 +2723,12 @@ def test_viewer_live_trades_keep_an_unusable_price_unknown(monkeypatch):
         "broker_order_id": "bo",
         "signal_metadata": {},
     }
-    monkeypatch.setattr(viewer_main, "list_live_deployments_for_account", lambda _a: [])
+    monkeypatch.setattr(viewer.http_helpers, "list_live_deployments_for_account", lambda _a: [])
     monkeypatch.setattr(
-        viewer_main, "list_live_signal_executions_for_deployments", lambda _ids: [row]
+        viewer.http_helpers, "list_live_signal_executions_for_deployments", lambda _ids: [row]
     )
 
-    trade = asyncio.run(viewer_main._live_trades_payload(ACCOUNT))["trades"][0]
+    trade = asyncio.run(viewer.http_helpers._live_trades_payload(ACCOUNT))["trades"][0]
 
     assert trade["actual_price"] is None
     assert trade["slippage"] is None

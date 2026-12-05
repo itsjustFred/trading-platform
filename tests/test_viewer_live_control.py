@@ -4,8 +4,8 @@ These pin the behaviour of the live-deployment control helpers that moved
 out of ``viewer/main.py``: actor attribution, confirmation gates, audit
 writes, deployment serialization, signal-source/route/promotion validation,
 the submission drain, broker re-verification and the kill-switch payload.
-``viewer.main`` keeps private aliases, so the route module and existing
-tests patching ``viewer.main`` collaborators are unaffected.
+Collaborators resolve on ``viewer.http_helpers`` / ``viewer.routers.live`` at
+call time, so tests patch those owner modules.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
+import viewer.routers
 from shared.models import LiveControlConfirmation, LiveDeploymentConfig
 
 
@@ -47,12 +48,11 @@ def test_live_control_actor_reads_operator_header():
 
 
 def test_audit_live_control_records_actor_and_never_raises(monkeypatch):
-    import viewer.main as viewer_main_module
     from viewer.live_control import audit_live_control
 
     recorded = []
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.live_control,
         "record_live_control_audit",
         lambda **kwargs: recorded.append(kwargs),
     )
@@ -83,17 +83,16 @@ def test_audit_live_control_records_actor_and_never_raises(monkeypatch):
     def _boom(**_kwargs):
         raise RuntimeError("db down")
 
-    monkeypatch.setattr(viewer_main_module, "record_live_control_audit", _boom)
+    monkeypatch.setattr(viewer.live_control, "record_live_control_audit", _boom)
     asyncio.run(_run())
 
 
 def test_require_live_control_confirmation_gates_and_audits(monkeypatch):
-    import viewer.main as viewer_main_module
     from viewer.live_control import require_live_control_confirmation
 
     recorded = []
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.live_control,
         "record_live_control_audit",
         lambda **kwargs: recorded.append(kwargs),
     )
@@ -166,10 +165,9 @@ def test_serialize_live_deployment_payload_distinguishes_unread_conflicts():
 
 
 def test_serialize_live_deployment_payload_truncates_conflict_list():
-    import viewer.main as viewer_main_module
     from viewer.live_control import serialize_live_deployment_payload
 
-    cap = viewer_main_module.MAX_BROKER_ORDER_CONFLICT_ROWS
+    cap = viewer.routers.live.MAX_BROKER_ORDER_CONFLICT_ROWS
     conflicts = [
         {"signal_id": f"s{i}", "conflicting_broker_order_ids": [f"o{i}"]}
         for i in range(cap + 5)
@@ -226,7 +224,6 @@ def test_resolve_live_deployment_signal_source_validates_and_normalizes():
 
 
 def test_promotion_gate_refusal_returns_reason_or_none(monkeypatch):
-    import viewer.main as viewer_main_module
     from runner.promotion_gate import StrategyNotPromotedError
     from viewer.live_control import promotion_gate_refusal
 
@@ -235,25 +232,24 @@ def test_promotion_gate_refusal_returns_reason_or_none(monkeypatch):
     def _refuse(_deployment, *, real_money):
         raise StrategyNotPromotedError("Promotion gate refused: no promotion ledger")
 
-    monkeypatch.setattr(viewer_main_module, "enforce_promotion_gate", _refuse)
+    monkeypatch.setattr(viewer.live_control, "enforce_promotion_gate", _refuse)
     assert (
         promotion_gate_refusal(deployment, demo_flag=True)
         == "Promotion gate refused: no promotion ledger"
     )
 
-    monkeypatch.setattr(viewer_main_module, "enforce_promotion_gate", lambda *a, **k: None)
+    monkeypatch.setattr(viewer.live_control, "enforce_promotion_gate", lambda *a, **k: None)
     assert promotion_gate_refusal(deployment, demo_flag=None) is None
 
 
 def test_require_promotion_gate_raises_409_on_refusal(monkeypatch):
-    import viewer.main as viewer_main_module
     from runner.promotion_gate import StrategyNotPromotedError
     from viewer.live_control import require_promotion_gate
 
     def _refuse(_deployment, *, real_money):
         raise StrategyNotPromotedError("Promotion gate refused: no promotion ledger")
 
-    monkeypatch.setattr(viewer_main_module, "enforce_promotion_gate", _refuse)
+    monkeypatch.setattr(viewer.live_control, "enforce_promotion_gate", _refuse)
     deployment = _deployment()
     with pytest.raises(HTTPException) as refusal:
         require_promotion_gate(deployment, demo_flag=False)
@@ -313,7 +309,6 @@ def test_pause_non_demo_deployments_leaves_demo_and_paused_rows_untouched():
 
 
 def test_drain_live_deployment_submissions_reports_drain_states(monkeypatch):
-    import viewer.main as viewer_main_module
     from live_runner.deployments_store import LiveDeploymentSubmissionClaim
     from viewer.live_control import (
         LiveSubmissionDrainOutcome,
@@ -323,7 +318,7 @@ def test_drain_live_deployment_submissions_reports_drain_states(monkeypatch):
     now = datetime.now(timezone.utc).replace(tzinfo=None)
 
     monkeypatch.setattr(
-        viewer_main_module, "list_live_deployment_submission_claims", lambda _id: []
+        viewer.routers.live, "list_live_deployment_submission_claims", lambda _id: []
     )
     drained = asyncio.run(drain_live_deployment_submissions("dep-1"))
     assert drained.outcome is LiveSubmissionDrainOutcome.DRAINED
@@ -333,7 +328,7 @@ def test_drain_live_deployment_submissions_reports_drain_states(monkeypatch):
         token="t1", expires_at=now + timedelta(seconds=30), expired=False
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "list_live_deployment_submission_claims",
         lambda _id: [live_claim],
     )
@@ -348,7 +343,7 @@ def test_drain_live_deployment_submissions_reports_drain_states(monkeypatch):
         token="t2", expires_at=now - timedelta(seconds=1), expired=True
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "list_live_deployment_submission_claims",
         lambda _id: [expired_claim],
     )
@@ -358,11 +353,10 @@ def test_drain_live_deployment_submissions_reports_drain_states(monkeypatch):
 
 
 def test_broker_reported_demo_flag_reads_discovery(monkeypatch):
-    import viewer.main as viewer_main_module
     from viewer.live_control import broker_reported_demo_flag
 
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "_cached_live_accounts_payload",
         lambda *, force_refresh: [
             {"id": "acc-1", "is_demo": True, "is_demo_asserted": True},
@@ -380,47 +374,45 @@ def test_broker_reported_demo_flag_reads_discovery(monkeypatch):
     def _boom(*, force_refresh):
         raise RuntimeError("discovery down")
 
-    monkeypatch.setattr(viewer_main_module, "_cached_live_accounts_payload", _boom)
+    monkeypatch.setattr(viewer.http_helpers, "_cached_live_accounts_payload", _boom)
     assert asyncio.run(broker_reported_demo_flag("acc-1")) is None
 
 
 def test_reverify_account_against_broker_fails_closed(monkeypatch):
-    import viewer.main as viewer_main_module
     from viewer.live_control import reverify_account_against_broker
 
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "_discover_live_accounts_payload",
         lambda: [{"id": "acc-1", "is_demo": True}],
     )
     assert asyncio.run(reverify_account_against_broker("acc-1")) is True
 
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "_discover_live_accounts_payload",
         lambda: [{"id": "acc-1", "is_demo": False}],
     )
     assert asyncio.run(reverify_account_against_broker("acc-1")) is False
 
     monkeypatch.setattr(
-        viewer_main_module, "_discover_live_accounts_payload", lambda: []
+        viewer.http_helpers, "_discover_live_accounts_payload", lambda: []
     )
     assert asyncio.run(reverify_account_against_broker("acc-1")) is False
 
     def _boom():
         raise RuntimeError("discovery down")
 
-    monkeypatch.setattr(viewer_main_module, "_discover_live_accounts_payload", _boom)
+    monkeypatch.setattr(viewer.http_helpers, "_discover_live_accounts_payload", _boom)
     assert asyncio.run(reverify_account_against_broker("acc-1")) is False
 
 
 def test_require_kill_switch_confirmation_gates_scope(monkeypatch):
-    import viewer.main as viewer_main_module
     from viewer.live_control import require_kill_switch_confirmation
 
     recorded = []
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.live_control,
         "record_live_control_audit",
         lambda **kwargs: recorded.append(kwargs),
     )
@@ -451,7 +443,6 @@ def test_require_kill_switch_confirmation_gates_scope(monkeypatch):
 
 
 def test_live_kill_switch_state_payload_combines_state_and_history(monkeypatch):
-    import viewer.main as viewer_main_module
     from viewer.live_control import live_kill_switch_state_payload
 
     class _Halt:
@@ -462,10 +453,10 @@ def test_live_kill_switch_state_payload_combines_state_and_history(monkeypatch):
         halts={"global": _Halt(), "acc-1": _Halt()},
     )
     monkeypatch.setattr(
-        viewer_main_module, "read_kill_switch_state", lambda: state
+        viewer.routers.live, "read_kill_switch_state", lambda: state
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.live_control,
         "kill_switch_payload",
         lambda resolved: {"halted": True, "scopes": ["global"]},
     )
@@ -480,7 +471,7 @@ def test_live_kill_switch_state_payload_combines_state_and_history(monkeypatch):
         )
 
     monkeypatch.setattr(
-        viewer_main_module, "get_live_kill_switch_state", _state_for
+        viewer.live_control, "get_live_kill_switch_state", _state_for
     )
 
     payload = asyncio.run(live_kill_switch_state_payload())
@@ -494,15 +485,14 @@ def test_live_kill_switch_state_payload_combines_state_and_history(monkeypatch):
 
 
 def test_ensure_live_account_for_deployment_paths(monkeypatch):
-    import viewer.main as viewer_main_module
     from viewer.live_control import ensure_live_account_for_deployment
 
     existing = SimpleNamespace(id="acc-1", broker="alpaca", name="Alpaca")
     monkeypatch.setattr(
-        viewer_main_module, "list_live_accounts", lambda: [existing]
+        viewer.http_helpers, "list_live_accounts", lambda: [existing]
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "_serialize_live_account_payload",
         lambda account: {"id": account.id, "broker": account.broker},
     )
@@ -511,9 +501,9 @@ def test_ensure_live_account_for_deployment_paths(monkeypatch):
         "broker": "alpaca",
     }
 
-    monkeypatch.setattr(viewer_main_module, "list_live_accounts", lambda: [])
+    monkeypatch.setattr(viewer.http_helpers, "list_live_accounts", lambda: [])
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "_cached_live_accounts_payload",
         lambda *, force_refresh: [
             {
@@ -527,7 +517,7 @@ def test_ensure_live_account_for_deployment_paths(monkeypatch):
     )
     ensured = []
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.live_control,
         "ensure_live_account",
         lambda account_id, broker, **kwargs: ensured.append(
             (account_id, broker, kwargs)
@@ -544,17 +534,17 @@ def test_ensure_live_account_for_deployment_paths(monkeypatch):
     ]
 
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "_cached_live_accounts_payload",
         lambda *, force_refresh: [],
     )
     persisted = SimpleNamespace(id="acc-3", broker="alpaca", name="Stored")
     monkeypatch.setattr(
-        viewer_main_module, "get_live_account", lambda account_id: persisted
+        viewer.http_helpers, "get_live_account", lambda account_id: persisted
     )
     assert ensure_live_account_for_deployment("acc-3")["id"] == "acc-3"
 
-    monkeypatch.setattr(viewer_main_module, "get_live_account", lambda _id: None)
+    monkeypatch.setattr(viewer.http_helpers, "get_live_account", lambda _id: None)
     with pytest.raises(HTTPException) as missing:
         ensure_live_account_for_deployment("acc-missing")
     assert missing.value.status_code == 400
@@ -577,7 +567,6 @@ def test_kill_switch_request_models():
 
 
 def test_log_live_endpoint_request_emits_debug_record():
-    import viewer.main as viewer_main_module
     from viewer.live_control import log_live_endpoint_request
 
     # The service logger (``trading.viewer``) has propagate=False, so caplog
@@ -589,7 +578,7 @@ def test_log_live_endpoint_request_emits_debug_record():
             records.append(record)
 
     handler = _Capture(level=logging.DEBUG)
-    logger = viewer_main_module.logger
+    logger = viewer.http_helpers.logger
     previous_level = logger.level
     logger.addHandler(handler)
     logger.setLevel(logging.DEBUG)
@@ -609,71 +598,27 @@ def test_log_live_endpoint_request_emits_debug_record():
     }
 
 
-def test_viewer_main_keeps_private_aliases_for_moved_names():
-    """Every moved helper stays reachable on ``viewer.main`` for routes/tests."""
-    import viewer.live_control as live_control
-    import viewer.main as viewer_main_module
+def test_live_control_collaborators_resolve_on_owner_modules():
+    """Every lazy collaborator lookup must resolve on its owner module.
 
-    aliases = {
-        "_live_control_actor": live_control.live_control_actor,
-        "_require_live_control_confirmation": (
-            live_control.require_live_control_confirmation
-        ),
-        "_audit_live_control": live_control.audit_live_control,
-        "_log_live_endpoint_request": live_control.log_live_endpoint_request,
-        "_serialize_live_deployment_payload": (
-            live_control.serialize_live_deployment_payload
-        ),
-        "_ensure_live_account_for_deployment": (
-            live_control.ensure_live_account_for_deployment
-        ),
-        "_resolve_live_deployment_signal_source": (
-            live_control.resolve_live_deployment_signal_source
-        ),
-        "_broker_reported_demo_flag": live_control.broker_reported_demo_flag,
-        "_promotion_gate_refusal": live_control.promotion_gate_refusal,
-        "_require_promotion_gate": live_control.require_promotion_gate,
-        "_pause_non_demo_deployments": live_control.pause_non_demo_deployments,
-        "_drain_live_deployment_submissions": (
-            live_control.drain_live_deployment_submissions
-        ),
-        "_reverify_account_against_broker": (
-            live_control.reverify_account_against_broker
-        ),
-        "_require_kill_switch_confirmation": (
-            live_control.require_kill_switch_confirmation
-        ),
-        "_kill_switch_details": live_control.kill_switch_details,
-        "_live_kill_switch_state_payload": (
-            live_control.live_kill_switch_state_payload
-        ),
-        "LiveSubmissionDrainOutcome": live_control.LiveSubmissionDrainOutcome,
-        "LiveSubmissionDrainResult": live_control.LiveSubmissionDrainResult,
-        "LiveKillSwitchHaltRequest": live_control.LiveKillSwitchHaltRequest,
-        "LiveKillSwitchResumeRequest": live_control.LiveKillSwitchResumeRequest,
-    }
-    for name, expected in aliases.items():
-        assert getattr(viewer_main_module, name) is expected, name
-
-
-def test_live_control_main_collaborators_all_exist():
-    """Every ``_main().<name>`` lookup must resolve on ``viewer.main``.
-
-    ``live_control`` resolves its collaborators lazily through ``viewer.main``
-    so monkeypatching keeps working; the re-exported names there are
-    load-bearing. If one is dropped, the failure only surfaces at request
-    time, so pin the resolved set here.
+    ``live_control`` resolves helpers through ``_vh`` (``viewer.http_helpers``)
+    and router-level names through ``_live_router()`` (``viewer.routers.live``,
+    resolved lazily to avoid the circular import). If a lookup names a
+    collaborator that does not exist on the owner, the failure only surfaces
+    at request time, so pin the resolved set here.
     """
     import re
     from pathlib import Path
 
+    import viewer.http_helpers as http_helpers
     import viewer.live_control as live_control
-    import viewer.main as viewer_main_module
+    import viewer.routers.live as live_router
 
     source = Path(live_control.__file__).read_text(encoding="utf-8")
-    names = set(re.findall(r"_main\(\)\.([A-Za-z_][A-Za-z0-9_]*)", source))
-    assert names, "expected _main().<name> collaborator lookups in live_control"
-    missing = sorted(
-        name for name in names if not hasattr(viewer_main_module, name)
-    )
-    assert not missing
+    helper_names = set(re.findall(r"_vh\.([A-Za-z_][A-Za-z0-9_]*)", source))
+    router_names = set(re.findall(r"_live_router\(\)\.([A-Za-z_][A-Za-z0-9_]*)", source))
+    assert helper_names or router_names, "expected collaborator lookups in live_control"
+    missing_helpers = sorted(n for n in helper_names if not hasattr(http_helpers, n))
+    missing_router = sorted(n for n in router_names if not hasattr(live_router, n))
+    assert not missing_helpers, missing_helpers
+    assert not missing_router, missing_router
