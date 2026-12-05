@@ -703,10 +703,19 @@ def _require_single_job(spec: JobSpec) -> JobSpec:
     return jobs[0]
 
 
+#: Longest joined symbol token kept verbatim in a job directory name.
+_MAX_SYMBOL_TOKEN_CHARS = 120
+
+
 def _job_dir_name(job: JobSpec, strategy_path: Path) -> str:
     """Deterministic, collision-free output directory name for one job."""
     slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", strategy_slug_for_path(strategy_path))
     symbol_token = "_".join(job.symbols)
+    if len(symbol_token) > _MAX_SYMBOL_TOKEN_CHARS:
+        # A large together basket would push the name past NAME_MAX (255)
+        # and fail only after the engine ran; the digest stays the
+        # uniqueness key, the token just stays readable.
+        symbol_token = f"{job.symbols[0]}_and_{len(job.symbols) - 1}_more"
     timeframe_token = ohlcv_store.tf_token(job.timeframes[0])
     digest = hashlib.sha256(_canonical_job_payload(job).encode("utf-8")).hexdigest()[:16]
     return f"{slug}__{symbol_token}__{timeframe_token}__{digest}"

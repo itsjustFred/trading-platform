@@ -84,6 +84,9 @@ Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
   re-scales quantities without re-imposing an aggregate cap, so the
   declared ceiling would apply per symbol rather than to the basket. Use
   expand mode or drop the caps until an account-level cap exists (#556).
+  `max_leverage` and `max_position_exposure_pct` are not refused but are
+  likewise enforced **per symbol** in a together basket, not across it
+  (see `docs/sizing-semantics.md`, "Per symbol, not per account").
 - `strategy` must resolve to a **registered strategy under `strategies/`**:
   a registry slug/alias or the `strategies/<slug>/<slug>.py` folder
   convention. Arbitrary `.py` paths are refused — spec content must never
@@ -296,7 +299,9 @@ exactly one job (use `run_jobs`/`expand_jobs` for sets). It:
 ## Output contract
 
 Each job writes into `out_dir/<strategy>__<SYMBOL[_SYMBOL...]>__<TF_TOKEN>__<digest16>/`
-(``symbols_mode: together`` joins the basket with ``_``; digest covers the
+(``symbols_mode: together`` joins the basket with ``_``, or writes
+``<FIRST>_and_<N>_more`` once the joined token passes 120 characters so the
+name stays under NAME_MAX; digest covers the
 full single-job spec, so different params/ranges never collide). All artifacts are written atomically
 (`shared.atomic_io::write_parquet_atomically` / `write_text_atomically`),
 so a crash mid-write never leaves a partial file behind.
@@ -320,7 +325,8 @@ so a crash mid-write never leaves a partial file behind.
   including the mark-to-market equity curve, meta and `job_spec` echo.
 - `job.json` — the resolved single-job spec that produced the directory.
 - `summary.json` (output root only) — `run_status` (`completed`/`failed`),
-  per-job directory, symbol, timeframe, engine, fills, realized
+  per-job directory, symbol (the first), `symbols` (the whole list, one
+  entry in expand mode), timeframe, engine, fills, realized
   `price_basis`, trade count and stats for the whole set. Jobs that
   succeeded before a failure are listed under `jobs`; the job that raised
   is listed under `failed_jobs` with its error — the file is written even

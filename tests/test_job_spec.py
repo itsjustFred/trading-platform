@@ -540,6 +540,9 @@ def test_run_jobs_writes_summary_and_runs_matrix(store, tmp_path):
     )
     assert len(summary["jobs"]) == 1
     assert summary["jobs"][0]["trade_count"] == results[0].trade_count
+    # Every entry names its whole symbol list; ``symbol`` stays the first.
+    assert summary["jobs"][0]["symbols"] == ["PARITY"]
+    assert summary["jobs"][0]["symbol"] == "PARITY"
 
 
 def test_cli_manifest_sha_and_expand(store, tmp_path, capsys):
@@ -1105,6 +1108,57 @@ def test_job_dir_name_digest_is_16_hex(store):
     name = rjob._job_dir_name(job, strategy_path)
     digest = name.rsplit("__", 1)[1]
     assert re.fullmatch(r"[0-9a-f]{16}", digest), name
+
+
+def test_job_dir_name_stays_under_name_max_for_a_large_together_basket(store):
+    """A together basket joins its symbols into the directory name; a large
+    basket must not exceed NAME_MAX (255) and fail only after the engine ran.
+    The digest stays the uniqueness key."""
+    _data_root, sha = store
+    symbols = [f"SYM{index:03d}" for index in range(40)]
+    job = expand_jobs(_spec(sha, symbols=symbols, symbols_mode="together"))[0]
+    strategy_path = rjob.resolve_strategy_path(job.strategy)
+    name = rjob._job_dir_name(job, strategy_path)
+    assert len(name.encode("utf-8")) <= 255, name
+    other = expand_jobs(
+        _spec(sha, symbols=[*symbols[:-1], "SYM999"], symbols_mode="together")
+    )[0]
+    assert rjob._job_dir_name(other, strategy_path) != name
+
+
+def test_run_job_together_refuses_single_price_second_member(
+    store, tmp_path, monkeypatch
+):
+    """Every basket member is probed for ``fills: bid_ask``, not just the
+    first: a single-price second member must refuse before the engine runs."""
+    data_root, _sha = store
+    ohlcv_store.write_frame(
+        data_root,
+        "testsrc",
+        "PARITY2",
+        "1h",
+        _deterministic_ohlcv(),
+        asset_class="equities",
+    )
+    sha = manifest_sha256(data_root, "testsrc")
+
+    def _engine_must_not_run(*_a, **_k):
+        raise AssertionError("engine ran despite a single-price basket member")
+
+    monkeypatch.setattr(NativeAdapter, "run", _engine_must_not_run)
+    spec = _spec(sha, symbols=["PARITY", "PARITY2"], symbols_mode="together")
+    with pytest.raises(JobSpecError, match=r"PARITY2.*two-sided|two-sided.*PARITY2"):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
+    assert not (tmp_path / "out").exists()
+
+
+def test_run_job_together_refuses_missing_second_member_dataset(store, tmp_path):
+    """Every basket member is probed for its dataset under the pinned source."""
+    data_root, sha = store
+    spec = _spec(sha, symbols=["PARITY", "ZZMISSING"], symbols_mode="together")
+    with pytest.raises(JobSpecError, match=r"no ZZMISSING/1h dataset"):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
+    assert not (tmp_path / "out").exists()
 
 
 def test_job_payload_excludes_unset_optional_fields(store):
