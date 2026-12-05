@@ -28,6 +28,12 @@ What the artifact keeps:
   gets the same ``_sanitize_stats`` filter, keyed on that job's own
   ``timeframe``.
 
+Those five names are the WHOLE allowed file set: ``sanitize_tree`` fails
+on any other file under the root — including ``*.tmp-*`` atomic-write
+staging siblings a SIGTERM'd ``run_job`` can orphan with the full raw
+``BacktestResult`` inside — so the upload gate closes instead of shipping
+an unsanitized file.
+
 "Daily" series are only safe when the spec timeframe is intraday: on a
 ``1d``/``1w`` spec one "daily" point IS one bar, so ``daily_returns`` and
 ``daily_equity_curve`` are per-bar price-derived series and are dropped.
@@ -77,6 +83,13 @@ _SCALAR_TYPES = (str, int, float, bool, type(None))
 #: specs. Every other non-scalar stats key is dropped: a future per-bar
 #: stats field must not reach the public artifact by default.
 _STATS_BOUNDED_KEYS = frozenset({"undefined_metrics", "price_basis"})
+
+#: Every filename the public artifact may contain — the ``run_job``
+#: contract plus ``summary.json``. Anything else under the root fails the
+#: sanitize: a file this module does not rebuild would upload verbatim.
+_ALLOWED_FILE_NAMES = frozenset(
+    {"job.json", "trades.parquet", "result.json", "stats.json", "summary.json"}
+)
 
 
 def _is_intraday(timeframes: Any) -> bool:
@@ -230,10 +243,21 @@ def sanitize_tree(root: Path) -> list[Path]:
     Returns the paths rewritten. A missing root is a no-op (a run that
     failed before ``runner.job`` wrote anything still reaches the upload
     step, which warns on no files). Invalid JSON fails loudly — a corrupt
-    result file must not ship silently.
+    result file must not ship silently — and so does any file outside
+    ``_ALLOWED_FILE_NAMES``.
     """
     if not root.is_dir():
         return []
+    stray = sorted(
+        str(path.relative_to(root))
+        for path in root.rglob("*")
+        if path.is_file() and path.name not in _ALLOWED_FILE_NAMES
+    )
+    if stray:
+        raise ValueError(
+            "refusing to sanitize: unexpected files would ship "
+            f"unsanitized: {', '.join(stray)}"
+        )
     rewritten: list[Path] = []
     timeframe_cache: dict[Path, list[str]] = {}
 

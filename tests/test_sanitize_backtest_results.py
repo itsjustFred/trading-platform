@@ -297,6 +297,18 @@ def test_intraday_timeframes_track_fixed_duration_constants() -> None:
     )
 
 
+def test_sanitize_refuses_files_outside_the_allow_list(tmp_path) -> None:
+    # An atomic-write staging sibling (``*.tmp-*``) orphaned by a killed
+    # run_job still holds the FULL raw result — the file-set check must
+    # fail the gate rather than let it upload verbatim.
+    _write_result(tmp_path, "job-a")
+    stray = tmp_path / "job-a" / "result.json.tmp-123-deadbeef"
+    stray.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="unexpected files"):
+        san.sanitize_tree(tmp_path)
+    assert san.main([str(tmp_path)]) == 1
+
+
 def test_sanitize_missing_root_is_a_noop(tmp_path) -> None:
     assert san.sanitize_tree(tmp_path / "absent") == []
     assert san.main([str(tmp_path / "absent")]) == 0

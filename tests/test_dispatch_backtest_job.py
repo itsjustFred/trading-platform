@@ -361,6 +361,23 @@ def test_failed_run_rejects_mismatched_jobs(tmp_path, fake_gh, capsys) -> None:
     assert "does not match the dispatched spec" in capsys.readouterr().err
 
 
+def test_result_dir_without_job_json_is_refused(tmp_path, fake_gh, capsys) -> None:
+    # run_job writes result.json BEFORE job.json; a run killed in between
+    # uploads a result-carrying dir with no job.json. It must not be copied
+    # into --out unverified.
+    fake_gh(
+        artifact_files={
+            "summary.json": '{"run_status": "failed"}\n',
+            "gold_momentum__EURUSD__H1__abcdef/result.json": "{}",
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "no job.json" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
 def test_missing_artifact_summary_is_an_error(tmp_path, fake_gh, capsys) -> None:
     fake_gh(artifact_files={"unrelated.txt": "x"})
     out = tmp_path / "out"

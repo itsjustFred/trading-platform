@@ -237,7 +237,21 @@ def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
     expected = {
         job.model_dump_json(by_alias=True) for job in expand_jobs(spec)
     }
-    for job_json in sorted(root.glob("*/job.json")):
+    # Every directory carrying a result.json must have a job.json sibling:
+    # run_job writes result.json BEFORE job.json, so a run killed in
+    # between leaves a result-carrying dir that glob("*/job.json") alone
+    # would skip — copying a full BacktestResult with no verification.
+    job_jsons = {
+        path.parent / "job.json" for path in root.glob("*/result.json")
+    }
+    job_jsons.update(root.glob("*/job.json"))
+    for job_json in sorted(job_jsons):
+        if not job_json.is_file():
+            raise JobSpecError(
+                f"downloaded result directory {job_json.parent.name} has "
+                "result files but no job.json — refusing to keep an "
+                "unverified partial tree"
+            )
         try:
             payload = json.loads(job_json.read_text(encoding="utf-8"))
             canonical = JobSpec.model_validate(payload).model_dump_json(

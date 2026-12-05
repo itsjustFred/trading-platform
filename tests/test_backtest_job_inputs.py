@@ -71,9 +71,9 @@ def test_resolve_rejects_non_mapping_input() -> None:
 
 
 def test_resolve_missing_yaml_path_is_not_a_file() -> None:
-    # A path that does not exist falls through to inline parsing and fails
-    # there — never silently treated as a spec.
-    with pytest.raises(JobSpecError):
+    # A path that does not exist is a typo, not inline YAML — the error
+    # names the missing file instead of the YAML shape.
+    with pytest.raises(JobSpecError, match="does not exist"):
         bj.resolve_spec_input("specs/does-not-exist.yaml")
 
 

@@ -125,6 +125,15 @@ def resolve_spec_input(text: str) -> tuple[JobSpec, Path | None]:
             hint="commit the spec to the dispatched ref or pass it inline",
         )
         return load_spec(candidate), candidate
+    # A single-line value with a spec-file suffix that names no existing
+    # file is a path typo, not inline YAML — say so instead of failing on
+    # the YAML shape.
+    missing = Path(raw.strip())
+    if "\n" not in raw and missing.suffix.lower() in SPEC_FILE_SUFFIXES:
+        raise JobSpecError(
+            f"job spec file {missing} does not exist; commit it to the "
+            "dispatched ref or pass the spec inline"
+        )
     try:
         payload = yaml.safe_load(raw)
     except yaml.YAMLError as exc:
