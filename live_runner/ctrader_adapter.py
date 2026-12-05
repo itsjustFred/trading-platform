@@ -7228,6 +7228,15 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         the one outcome the caller stamps against: a wanted symbol still
         holding an order or a position keeps the deployment unenforced.
 
+        Both halves are re-read after they run, because the broker's
+        acknowledgement is not proof either landed. The positions half is
+        :meth:`_rebuild_position_book_maps`; the orders half is
+        :meth:`_still_working_wanted_orders`, whose snapshot is taken fresh
+        after the closes rather than reused from the cancel half - an order
+        that appears on a wanted symbol while the sweep is running is not in
+        the snapshot the cancel decisions were made from, and a pass that did
+        not re-read would report complete over it.
+
         An order or position whose symbol id cannot be resolved is reported
         ``unknown`` rather than skipped: it cannot be proven foreign, and a
         skipped item must never read as "already flat" while a stamp could
@@ -7256,6 +7265,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         # gives its sweep; an unreadable post-close read reports every
         # wanted symbol rather than let a failed read read as flat.
         surviving = await self._rebuild_position_book_maps(closed_ids)
+        still_working = await self._still_working_wanted_orders(wanted)
         return ControlOutcome(
             completed=cancelled.completed + closed.completed,
             unidentified=cancelled.unidentified + closed.unidentified,
@@ -7263,9 +7273,55 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 cancelled.failed
                 + closed.failed
                 + tuple(_still_open_wanted_symbols(surviving, wanted))
+                + tuple(still_working)
             ),
             unknown=cancelled.unknown + closed.unknown,
         )
+
+    async def _still_working_wanted_orders(
+        self, wanted: Collection[str]
+    ) -> list[str]:
+        """Wanted symbols still holding a working order after the closes ran.
+
+        One fresh :meth:`_reconcile_state` read, the same call the cancel half
+        takes, and the same type gate and per-symbol resolution it applies - a
+        ``STOP_LOSS_TAKE_PROFIT`` is a live position's protection and is
+        never in this sweep's scope.
+
+        Why a second read of the same book: the cancel half's snapshot is
+        taken before the closes' round-trips, and an order that arrives on a
+        wanted symbol after it - an operator placing one at the broker, the
+        one path that holds no account order-placement lock - is in no
+        snapshot this sweep took. Without this read such an order survives a
+        pass that reports ``complete``, and the caller stamps the deployment
+        stopped over a working order; Alpaca's counterpart reads its book the
+        same way for the same reason (``_still_holding_symbols``).
+
+        A read that raises reports every wanted symbol: "the book could not
+        be read" is not evidence that it is clear, and stamping over an
+        order nobody verified is the failure this sweep exists to prevent.
+        """
+        try:
+            reconcile_res = await self._reconcile_state()
+        except Exception as exc:  # except-kind: money-decision
+            return [
+                f"{symbol}:post-close-orders-unreadable:{exc!r}"
+                for symbol in sorted(wanted)
+            ]
+        still_working: list[str] = []
+        for order in self._cancellable_working_orders(reconcile_res):
+            order_id = getattr(order, "orderId", None)
+            order_symbol = self._order_symbol_name(order)
+            if not order_symbol:
+                # No symbol of its own: it cannot be proven foreign to the
+                # wanted symbols, so it keeps the caller's stamp closed.
+                still_working.append(f"order:{order_id!r}:unidentified")
+                continue
+            if crypto_pair_key(order_symbol) in wanted:
+                still_working.append(
+                    f"{order_symbol}:order-still-working:{order_id}"
+                )
+        return still_working
 
     async def _close_positions_on_symbols(
         self, wanted: Collection[str]

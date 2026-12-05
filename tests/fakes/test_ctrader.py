@@ -1165,3 +1165,92 @@ def test_still_open_wanted_symbols_reports_what_the_close_left_behind() -> None:
         "EURUSD:post-close-unreadable",
         "GBPUSD:post-close-unreadable",
     ]
+
+
+def test_flatten_symbols_reports_an_order_that_arrives_during_the_sweep() -> None:
+    """The order half of ``flatten_symbols`` is re-read after the closes.
+
+    The cancel half's snapshot is taken before the closes' round-trips. An
+    order that arrives on a wanted symbol while the sweep runs - an operator
+    placing one at the broker, the one path that holds no account order
+    lock - is in no snapshot this sweep took, so a pass that only re-read
+    positions reports ``complete`` and the caller stamps the deployment
+    stopped over a working order. Same subprocess constraint as the other
+    adapter scenarios.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    code = textwrap.dedent(
+        """
+        import asyncio
+        import sys
+        from types import SimpleNamespace
+
+        sys.path.insert(0, {repo!r})
+        from tests.fakes.ctrader import (
+            FakeCTraderBroker,
+            FakeCTraderSymbol,
+            fake_ctrader_transport,
+            _ORDER_TYPE_LIMIT,
+        )
+        from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+        class ManualOrderBroker(FakeCTraderBroker):
+            \"\"\"An operator's order, placed while the sweep was closing.\"\"\"
+
+            def _req_ClosePositionReq(self, request):
+                res = super()._req_ClosePositionReq(request)
+                spec = self._symbol_by_name["EURUSD"]
+                req = SimpleNamespace(
+                    symbolId=spec.symbol_id,
+                    volume=10_000,
+                    orderType=_ORDER_TYPE_LIMIT,
+                    limitPrice=1.05,
+                    tradeSide=1,
+                )
+                record = self._accept_order(req, spec)
+                self.orders[record.proto.orderId] = record
+                return res
+
+        broker = ManualOrderBroker(
+            account_id=46736452,
+            symbols=[FakeCTraderSymbol.fx("EURUSD", 1)],
+            mark_prices={{"EURUSD": 1.1}},
+            positions=[
+                {{
+                    "symbol": "EURUSD",
+                    "position_id": 500001,
+                    "side": 1,
+                    "volume": 50_000,
+                    "entry_price": 1.1,
+                }}
+            ],
+        )
+        with fake_ctrader_transport(broker) as (b, client):
+            adapter = CTraderLiveAdapter(
+                app_id="app",
+                app_secret="secret",
+                access_token="token",
+                account_id="46736452",
+                demo=True,
+                connect_max_attempts=1,
+                connect_timeout_seconds=10,
+            )
+
+            async def main():
+                await adapter.connect()
+                outcome = await adapter.flatten_symbols(["EURUSD"])
+                assert not outcome.complete, outcome.describe()
+                assert outcome.failed, outcome.describe()
+                assert any(
+                    item.startswith("EURUSD:order-still-working:")
+                    for item in outcome.failed
+                ), outcome.failed
+                broker.advance(1.0)
+                assert await adapter.get_positions() == []
+                await adapter.disconnect()
+
+            asyncio.run(main())
+        print("ok")
+        """
+    ).format(repo=str(repo))
+    _run_adapter_script(code, repo)
