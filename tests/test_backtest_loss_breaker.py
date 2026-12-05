@@ -209,6 +209,44 @@ def test_entry_on_the_trip_bar_itself_is_refused():
     assert len(result.trades) == 3
 
 
+def test_a_boolean_close_refuses_the_same_way_under_a_latched_breaker():
+    # (#601) A boolean close prices an order at 1.0 and must raise. The gate
+    # used to run first, so a LATCHED breaker swallowed the malformed bar
+    # into "no order and no error" while the rule-free run raised — the two
+    # configurations disagreed about a malformed signal. The malformed-close
+    # parse now runs before the gate.
+    from shared.loss_breaker import LossBreakerSeries
+
+    engine = _engine(rules={"loss_breaker": {"daily_loss_fraction": 0.05}})
+    # A latched breaker: without the reordering the gate would refuse this
+    # entry silently.
+    engine._loss_breaker_series = LossBreakerSeries(
+        utc_day="2024-01-01",
+        day_start_equity=10_000.0,
+        peak_equity=10_000.0,
+        last_equity=9_000.0,
+        daily_breached=True,
+    )
+    engine.equity = 9_000.0
+    assert engine._loss_breaker_refuses_entry() is True
+    row = pd.Series(
+        {
+            "timestamp": pd.Timestamp("2024-01-01T00:00:00Z"),
+            "open": 100.0,
+            "high": 100.2,
+            "low": 99.8,
+            "close": True,
+            "volume": 1_000.0,
+        },
+        dtype=object,
+    )
+    with pytest.raises(ValueError, match="close must be a price"):
+        engine._create_order(row, 0, "LONG")
+    # The refusal counter did not move: the malformed bar never reached the
+    # gate, it is an error, not a breaker refusal.
+    assert engine._loss_breaker_refused_entries == 0
+
+
 def test_daily_breaker_never_trips_when_loss_stays_under_limit():
     result = _run_decline(
         {0, 10, 20},

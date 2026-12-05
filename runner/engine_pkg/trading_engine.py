@@ -2192,7 +2192,19 @@ class TradeEngine:
         # gate below sees every one of them. A new entry path in this area
         # (a scale-in, a re-entry, a bracket child) that appends an order
         # without passing through here would fill while the breaker is
-        # latched — the refusal failing open.
+        # latched — the refusal failing open. Today ``pending_orders.append``
+        # has exactly one caller, the tail of this method.
+        # (#601) ``float(True)`` is ``1.0`` — a boolean bar close used to price
+        # the order at 1.0 (it survives every downstream finite/>0 check as a
+        # perfectly valid price). Refuse like the level parsers do; NaN and
+        # non-finite still refuse inside ``TradeSignal``. This runs BEFORE the
+        # breaker gate so a malformed bar refuses the same way with and
+        # without the rule: a latched breaker must not swallow it into a
+        # silent "no order and no error".
+        raw_close = row["close"]
+        if is_bool_value(raw_close):
+            raise ValueError(f"close must be a price, got boolean {raw_close!r}")
+        entry_price = float(raw_close)
         if self._loss_breaker_refuses_entry():
             self._loss_breaker_refused_entries += 1
             logger.info(
@@ -2202,14 +2214,6 @@ class TradeEngine:
                 self._to_iso(row["timestamp"]),
             )
             return
-        # (#601) ``float(True)`` is ``1.0`` — a boolean bar close used to price
-        # the order at 1.0 (it survives every downstream finite/>0 check as a
-        # perfectly valid price). Refuse like the level parsers do; NaN and
-        # non-finite still refuse inside ``TradeSignal``.
-        raw_close = row["close"]
-        if is_bool_value(raw_close):
-            raise ValueError(f"close must be a price, got boolean {raw_close!r}")
-        entry_price = float(raw_close)
         order_type, pending_level, expires_index, expires_time = (
             self._entry_order_spec(row, i)
         )
