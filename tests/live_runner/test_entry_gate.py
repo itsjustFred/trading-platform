@@ -538,6 +538,41 @@ def _arrange_leased_sized_stop_mismatch(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(daemon, "resolve_live_levels", _resolve)
 
 
+def _arrange_leased_unreadable_attribution(
+    monkeypatch: pytest.MonkeyPatch, deployment: LiveDeploymentConfig
+) -> None:
+    """Proven-hedged account shared with a sibling deployment whose adapter
+    cannot attribute positions (#422): ``max_deployment_positions`` cannot be
+    measured, so the entry fails closed instead of being sized on a guess.
+
+    ``_Adapter`` (via ``FakeLiveAdapter``) inherits the base
+    ``resolve_owned_positions``, which is exactly the "no capability" case the
+    fail-closed branch is for - nothing has to be stubbed out."""
+
+    async def _proven_hedged(_adapter: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(daemon, "_adapter_proven_hedged", _proven_hedged)
+    monkeypatch.setattr(
+        daemon,
+        "list_live_deployments_for_account",
+        lambda _account_id: [deployment, _sibling_deployment()],
+    )
+
+
+def _sibling_deployment() -> LiveDeploymentConfig:
+    """A second deployment on the same account: what makes the book shared."""
+    return LiveDeploymentConfig(
+        id=uuid.uuid4(),
+        strategy_name="sibling",
+        account_id=ACCOUNT,
+        symbols=["AAPL"],
+        timeframe="1h",
+        settings={},
+        signal_config={},
+    )
+
+
 # ── Table 2: leased _prepare_claim_and_submit_signal outcomes ─────────────────
 
 
@@ -670,6 +705,43 @@ def _leased_run(
             id="pre-submit-cap-refusal",
         ),
         pytest.param(
+            "account_position_cap",
+            {
+                "is_exit": False,
+                "settings": {"max_positions": 1},
+                "adapter_positions": [{"symbol": "AAPL", "qty": 1.0}],
+            },
+            "refused",
+            [],
+            0,
+            id="account-position-cap",
+        ),
+        pytest.param(
+            "deployment_position_cap",
+            {
+                "is_exit": False,
+                "settings": {"max_positions": 5, "max_deployment_positions": 1},
+                "adapter_positions": [{"symbol": "AAPL", "qty": 1.0}],
+            },
+            "refused",
+            [],
+            0,
+            id="deployment-position-cap",
+        ),
+        pytest.param(
+            "deployment_attribution_unreadable",
+            {
+                "is_exit": False,
+                "settings": {"max_positions": 5, "max_deployment_positions": 1},
+                "adapter_positions": [{"symbol": "AAPL", "qty": 1.0}],
+                "arrange": "unreadable_attribution",
+            },
+            "refused",
+            [],
+            0,
+            id="deployment-attribution-unreadable",
+        ),
+        pytest.param(
             "unreadable_broker_qty",
             {
                 "is_exit": False,
@@ -781,6 +853,8 @@ def test_leased_entry_gate_rows(
         _arrange_leased_unreadable_equity(monkeypatch)
     elif arrange_name == "sized_stop_mismatch":
         _arrange_leased_sized_stop_mismatch(monkeypatch)
+    elif arrange_name == "unreadable_attribution":
+        _arrange_leased_unreadable_attribution(monkeypatch, deployment)
 
     with caplog.at_level(logging.WARNING):
         outcome, events, adapter = _leased_run(
@@ -822,12 +896,84 @@ def test_leased_entry_gate_rows(
         # Same record the post-claim halt refusal writes: stage "prepare",
         # reason naming the halt that stopped the order.
         assert "halted in 'entries' mode" in rows[0].reason
+    if _name in ("account_position_cap", "deployment_position_cap"):
+        # #422: the refusal names the cap that bound and the measured count,
+        # so an operator sees which of the two caps is full.
+        cap_key = (
+            "max_positions" if _name == "account_position_cap"
+            else "max_deployment_positions"
+        )
+        assert f"{cap_key}=1" in rows[0].reason
     if _name == "unreadable_broker_qty":
         alerts = [
             getattr(record, "data", {}).get("alert")
             for record in caplog.records
         ]
         assert "broker_position_qty_unreadable" in alerts
+    if _name == "deployment_attribution_unreadable":
+        # Same fail-closed alert contract as the unreadable-quantity case.
+        alerts = [
+            getattr(record, "data", {}).get("alert")
+            for record in caplog.records
+        ]
+        assert "deployment_position_attribution_unreadable" in alerts
+
+
+class _RecordingDecision:
+    """The leased path's decision sink: it records which reason refused."""
+
+    def __init__(self) -> None:
+        self.refusals: list[str] = []
+
+    def refused(self, reason: str, *, detail: str = "") -> None:
+        self.refusals.append(reason)
+
+
+@pytest.mark.parametrize(
+    ("settings", "shared_hedged", "expected_reason"),
+    [
+        ({"max_positions": 1}, False, "account_position_cap"),
+        (
+            {"max_positions": 5, "max_deployment_positions": 1},
+            False,
+            "deployment_position_cap",
+        ),
+        (
+            {"max_positions": 5, "max_deployment_positions": 1},
+            True,
+            "deployment_attribution_unreadable",
+        ),
+    ],
+)
+def test_leased_position_cap_refusal_records_the_scope(
+    isolated_db_sandbox, monkeypatch, settings, shared_hedged, expected_reason
+) -> None:
+    """#422: the recorded refusal names WHICH cap bound.
+
+    A generic "sizing refused" would make an operator read a traceback to
+    learn whether the account-wide ``max_positions`` or this deployment's
+    ``max_deployment_positions`` is full - and, in the third case, that the
+    book could not be attributed at all.
+    """
+    database, _engine, _data_dir = isolated_db_sandbox
+    deployment = _seed_deployment(database, status="ACTIVE", settings=settings)
+    decision = _RecordingDecision()
+
+    if shared_hedged:
+        _arrange_leased_unreadable_attribution(monkeypatch, deployment)
+
+    outcome, _events, adapter = _leased_run(
+        monkeypatch,
+        deployment=deployment,
+        live_signal=_entry_signal(deployment),
+        is_exit=False,
+        adapter_positions=[{"symbol": "AAPL", "qty": 1.0}],
+        decision=decision,
+    )
+
+    assert outcome == "refused"
+    assert adapter.submitted == []
+    assert decision.refusals == [expected_reason]
 
 
 def test_quarantined_active_deployment_exit_still_submits(

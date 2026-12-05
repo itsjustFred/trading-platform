@@ -25,6 +25,7 @@ import asyncio
 import contextlib
 import weakref
 from collections.abc import AsyncIterator
+from typing import Any
 
 from shared.logging import get_logger
 
@@ -71,10 +72,69 @@ def _account_key(account_id: object) -> str:
     return key
 
 
+def _release_owner(
+    loop: asyncio.AbstractEventLoop, key: str
+) -> None:
+    """Drop this account's owner entry, and say so if it was not us.
+
+    ``account_lock_held_by_current_task`` is the precondition authorising the
+    adapter-mutating attribution read, so a STALE owner is worse than a missing
+    one: it would let an unlocked caller through. The entry is dropped either
+    way, and an entry this task did not hold is an ERROR, because it means some
+    release path bypassed ``account_order_placement``.
+    """
+    owners = _ACCOUNT_ORDER_OWNERS.get(loop)
+    if owners is None:
+        return
+    stale = owners.get(key)
+    if stale is not None and stale is not asyncio.current_task():
+        logger.error(
+            "Account order-placement lock owner is task %r while %r releases "
+            "it (account=%s): a release path bypassed account_order_placement",
+            stale,
+            asyncio.current_task(),
+            key,
+            extra={
+                "data": {
+                    "account_id": key,
+                    "recorded_owner": repr(stale),
+                    "releasing_task": repr(asyncio.current_task()),
+                }
+            },
+        )
+    owners.pop(key, None)
+
+
 def account_order_lock(account_id: str) -> asyncio.Lock:
     """The lock serialising one account's position-read -> submit sections."""
     locks = _ACCOUNT_ORDER_LOCKS.setdefault(asyncio.get_running_loop(), {})
     return locks.setdefault(_account_key(account_id), asyncio.Lock())
+
+
+#: The task holding each account's order-placement lock, keyed the same way
+#: ``_ACCOUNT_ORDER_LOCKS`` is (per running loop and account). The lock is not
+#: reentrant and at most one task holds it at a time, so the entry is written
+#: on acquire and dropped on release.
+_ACCOUNT_ORDER_OWNERS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, asyncio.Task[Any] | None]
+] = weakref.WeakKeyDictionary()
+
+
+def account_lock_held_by_current_task(account_id: str) -> bool:
+    """Whether THIS task holds the account's order-placement lock.
+
+    ``asyncio.Lock.locked()`` only reports that somebody holds the lock, which
+    a bystander satisfies: a caller that forgot the section while a sibling's
+    is running would pass a ``locked()`` check and read the adapter's broker
+    state outside the serialised section it is supposed to be inside. Owner
+    identity turns "the lock is held" into "I hold the lock", which is the
+    precondition the adapter-mutating attribution read and the read->submit
+    sections actually depend on.
+    """
+    key = _account_key(account_id)
+    owners = _ACCOUNT_ORDER_OWNERS.get(asyncio.get_running_loop(), {})
+    owner = owners.get(key)
+    return owner is not None and owner is asyncio.current_task()
 
 
 @contextlib.asynccontextmanager
@@ -121,6 +181,7 @@ async def account_order_placement(
 
     acquired_at = loop.time()
     still_held = True
+    _ACCOUNT_ORDER_OWNERS.setdefault(loop, {})[key] = asyncio.current_task()
 
     def _warn_if_still_held() -> None:
         if still_held:
@@ -150,6 +211,7 @@ async def account_order_placement(
         yield
     finally:
         still_held = False
+        _release_owner(loop, key)
         if hold_warning is not None:
             hold_warning.cancel()
         lock.release()

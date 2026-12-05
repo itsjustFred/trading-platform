@@ -100,6 +100,15 @@ class EntryGate:
     would resume on stale state. The post-broker methods
     (``check_halt_recheck``/``check_pre_submit_caps``) run on gate
     instances that never ran ``check()`` and must not read that state.
+
+    Which step owns which member matters for that rule: only
+    ``_step_broker_exposure`` sets ``_open_positions_count``,
+    ``_deployment_positions_count`` and ``_deployment_positions_basis`` (the
+    two position counts and how the deployment one was measured) -
+    ``__init__`` initialises all three to ``None`` so a reader never sees an
+    unset attribute, and ``_step_sizing`` is the only reader -
+    so a step or a post-broker re-check that wants the position counts has to
+    be a step after ``_step_broker_exposure``, never a fresh instance's helper.
     """
 
     # The ordered entry checks, exactly as ``prepare_order_with_risk`` ran
@@ -154,6 +163,9 @@ class EntryGate:
         # step reuses it so the quote record persists the level actually
         # sent — one source of truth, no stale unrounded copy.
         self._pending_spec: PendingEntrySpec | None = None
+        self._open_positions_count: int | None = None
+        self._deployment_positions_count: int | None = None
+        self._deployment_positions_basis: str | None = None
 
     # ── check(): the pre_broker phase ────────────────────────────────────────
     #
@@ -317,6 +329,61 @@ class EntryGate:
                 },
             )
             raise
+        # #422: the per-deployment share of the open book, for
+        # ``max_deployment_positions`` - see
+        # ``daemon._deployment_open_positions_count`` for the attribution
+        # rules and for the order-placement lock its ``resolve_owned_positions``
+        # call requires (this step runs inside the lock the leased submission
+        # path holds). Bounded like the other broker read above: attribution
+        # costs one broker round-trip per open position, so a large book must
+        # not stretch the account's order-placement section - it would refuse
+        # this account's exits, not just its entries. A timeout fails closed
+        # through the same DeploymentAttributionError path as an unreadable
+        # read rather than sizing on a guess. It fails closed like the
+        # unreadable-quantity case above either way.
+        try:
+            try:
+                (
+                    self._deployment_positions_count,
+                    self._deployment_positions_basis,
+                ) = await asyncio.wait_for(
+                    daemon._deployment_open_positions_count(
+                        self.adapter,
+                        self.deployment,
+                        account_positions_count=self._open_positions_count,
+                    ),
+                    timeout=daemon.ATTRIBUTION_FETCH_TIMEOUT_SECONDS,
+                )
+            except TimeoutError as exc:
+                # ``wait_for``'s own timeout, not an attribution failure - and a
+                # sibling handler of the same ``try`` would NOT see the
+                # exception this raises. It is re-raised as a
+                # DeploymentAttributionError inside an inner ``try`` so the
+                # documented fail-closed alert below still fires, instead of
+                # the operator getting an anonymous refusal with an empty
+                # reason.
+                raise daemon.DeploymentAttributionError(
+                    f"Reading this deployment's share of the open book on "
+                    f"account '{self.deployment.account_id}' exceeded "
+                    f"{daemon.ATTRIBUTION_FETCH_TIMEOUT_SECONDS:g}s; the "
+                    "per-deployment position cap cannot be measured."
+                ) from exc
+        except daemon.DeploymentAttributionError as exc:
+            daemon.logger.error(
+                "ALERT: per-deployment position attribution is unreadable; "
+                "refusing the entry signal because the deployment's share of "
+                "the open-position cap cannot be trusted",
+                extra={
+                    "data": {
+                        "alert": "deployment_position_attribution_unreadable",
+                        "account_id": self.deployment.account_id,
+                        "deployment_id": str(self.deployment.id),
+                        "signal_symbol": self.signal.symbol,
+                        "reason": str(exc),
+                    }
+                },
+            )
+            raise
 
     async def _step_account_balance(self) -> None:
         self._resolved_balance = await daemon._resolve_account_balance(
@@ -464,6 +531,8 @@ class EntryGate:
             pip_value=self._resolved_pip,
             broker_max_leverage=self._broker_max_leverage,
             current_positions=self._open_positions_count,
+            deployment_positions=self._deployment_positions_count,
+            deployment_positions_basis=self._deployment_positions_basis,
         )
         try:
             self._sized_qty = daemon.coerce_positive_live_qty(

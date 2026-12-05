@@ -760,16 +760,17 @@ async def _reread_exit_order_until_terminal(
 async def _reread_book_until_clear(
     read: Any, still_listed: Any
 ) -> tuple[list[Any], bool]:
-    """Re-read the working book until ``still_listed`` clears or the bound ends.
+    """Re-read a broker listing until ``still_listed`` clears or the bound ends.
 
-    ``read`` returns one working-book listing - held legs included, however
-    the caller scopes it - and raises on an unreadable book; the exception
-    propagates so the caller keeps its fail-closed verify failure. Up to
-    ``_CANCEL_VERIFY_ATTEMPTS`` reads ``_CANCEL_VERIFY_INTERVAL_SECONDS``
+    ``read`` returns one listing - the working book or the positions,
+    however the caller scopes it - and raises on an unreadable book; the
+    exception propagates so the caller keeps its fail-closed verify failure.
+    Up to ``_CANCEL_VERIFY_ATTEMPTS`` reads ``_CANCEL_VERIFY_INTERVAL_SECONDS``
     apart: Alpaca paper keeps an accepted cancel listed for ~0.5-1.0 s
-    (#569), so the first re-read alone still shows the orders the sweep just
-    cancelled. Returns ``(orders, cleared)`` - the last listing either way,
-    and whether ``still_listed`` came back empty inside the window.
+    (#569) and an accepted close's fill unlisted for ~3 s (#591), so the
+    first re-read alone still shows what the sweep just acted on. Returns
+    ``(orders, cleared)`` - the last listing either way, and whether
+    ``still_listed`` came back empty inside the window.
     """
     orders: list[Any] = []
     for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
@@ -7121,7 +7122,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         would never actually flatten. Each symbol is therefore handled on its
         own: cancel its working orders, confirm by bounded re-read (Alpaca
         paper lists an accepted cancel for ~0.5-1.0 s, #569), close, and
-        restore a stop if the close is refused.
+        restore a stop if the close is refused. The account is then verified
+        flat by the same bounded re-read: an accepted close's market order has
+        not filled yet on the first position read (#591).
         """
         client = await self._require_trading_client()
         positions = [
@@ -7142,11 +7145,27 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             if problem is not None:
                 failed.append(f"{symbol}:{problem}")
 
-        # The broker's acknowledgement is not proof the account is flat. A
-        # position that is still open must keep the deployment unenforced.
+        # The broker's acknowledgement is not proof the account is flat - and
+        # neither is one immediate re-read: the market close Alpaca accepts
+        # has not filled yet when it runs, so the just-closed symbol is still
+        # listed for ~3 s (#591, same window as the cancel verifies, #569).
+        # Re-read within that bounded window before reporting a symbol as
+        # remaining; a position still open after it keeps the deployment
+        # unenforced.
+        async def _read_positions() -> list[Any]:
+            return await self.get_positions()
+
+        def _position_still_open(positions: list[Any]) -> bool:
+            return any(
+                not _is_flat(_position_qty(position)) for position in positions
+            )
+
+        remaining_positions, _cleared = await _reread_book_until_clear(
+            _read_positions, _position_still_open
+        )
         remaining = [
             position
-            for position in await self.get_positions()
+            for position in remaining_positions
             if not _is_flat(_position_qty(position))
         ]
         for position in remaining:
