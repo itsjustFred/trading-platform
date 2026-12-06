@@ -5564,6 +5564,31 @@ def test_resolve_exit_position_target_without_open_ms_keeps_default_window(
     assert calls == [None]
 
 
+def test_an_unreadable_open_timestamp_warns_once_per_position(caplog) -> None:
+    """A position whose ``tradeData.openTimestamp`` the book map never recorded
+    can never heal, so its warning fires ONCE per position per process: the
+    resolver runs once per reconciliation pass, and warning every pass would
+    bury the one line an operator needs among repeats."""
+    import logging
+
+    adapter = _resolver_adapter()
+    marker = "has no readable tradeData.openTimestamp"
+
+    with caplog.at_level(logging.WARNING, logger="live-runner"):
+        for _ in range(3):
+            assert adapter._order_window_for_open_ms(10, None) is None
+        # A DIFFERENT position is a different warning: the set is per position.
+        assert adapter._order_window_for_open_ms(11, None) is None
+        warnings = [
+            record
+            for record in caplog.records
+            if marker in record.getMessage()
+        ]
+
+    assert len(warnings) == 2
+    assert adapter._unreadable_open_ts_warned == {10, 11}
+
+
 def test_get_positions_records_open_timestamps_for_the_resolver_window() -> None:
     """``get_positions`` carries each position's ``tradeData.openTimestamp``
     into ``_position_open_ms`` so the exit-target resolver can anchor its
