@@ -105,10 +105,11 @@ wall-clock timeout.
   `docs/backtest_job_spec.md` (`runner/job.py`). Every backtest-path engine
   `BacktestConfig` is built through the one request→config builder,
   `runner/run_request.py` (`EngineRunRequest`), shared by `run_job`, the
-  CLI/grid/matrix/walk-forward/optimizer runners and the `scripts/`
-  backtest utilities (#556). The single exception is the live runner's
-  signal-evaluation config in `live_runner/internal_strategy_runner.py`,
-  which configures the live `TradeEngine` rather than a backtest run.
+  CLI/grid/matrix/walk-forward/optimizer runners, the `scripts/`
+  backtest utilities and the live runner's signal-evaluation config in
+  `live_runner/internal_strategy_runner.py` — the last configures the live
+  `TradeEngine` rather than a backtest run, but resolves through the same
+  builder (#556).
 - Frontend↔backend contract: `frontend/src/api/client.ts` and `types.ts` mirror
   `viewer/routers/` + `viewer/http_helpers.py`/`viewer/core.py` — keep them
   in sync when fields change.

@@ -21,6 +21,8 @@ from live_runner.internal_strategy_runner import (
     internal_runner_untradeable_reason,
 )
 from risk.models import TradeSignal
+from runner.engines.base import BacktestConfig, resolve_strategy_parameters
+from runner.run_request import EngineRunRequest, build_backtest_config
 from shared.models import LiveDeploymentConfig
 from tests.helpers.adapter import FakeLiveAdapter
 
@@ -1613,6 +1615,50 @@ def test_signal_processor_config_is_refused(tmp_path: Path) -> None:
     )
 
     assert sent == []
+
+
+def test_bundle_engine_config_matches_legacy_inline_and_shared_builder(
+    tmp_path: Path,
+) -> None:
+    """#556 pin: the live bundle's ``TradeEngine`` config is byte-identical to
+    the pre-#556 inline ``BacktestConfig`` construction and to the shared
+    ``EngineRunRequest`` -> ``BacktestConfig`` builder for the same inputs —
+    routing the bundle's config build through the shared builder must not
+    move a single field on the money path."""
+    path = _strategy_file(tmp_path, META)
+    _, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    deployment = _deployment()
+
+    asyncio.run(
+        runner.run_once(
+            [deployment], {"acct-1": FakeAdapter()}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    bundle = runner._bundles[str(deployment.id)]
+    parameters = resolve_strategy_parameters(path, None)
+    legacy = BacktestConfig(
+        strategy_name=deployment.strategy_name,
+        symbols=["AAPL"],
+        timeframe="1m",
+        start_date="1970-01-01",
+        end_date="2100-01-01",
+        parameters=parameters,
+    )
+    shared = build_backtest_config(
+        EngineRunRequest(
+            engine_name="native",
+            strategy_name=deployment.strategy_name,
+            symbols=("AAPL",),
+            timeframe="1m",
+            start_date="1970-01-01",
+            end_date="2100-01-01",
+            parameters=parameters,
+        )
+    )
+    assert bundle.engine.config.model_dump() == legacy.model_dump()
+    assert bundle.engine.config.model_dump() == shared.model_dump()
 
 
 def test_nan_close_row_is_skipped(tmp_path: Path) -> None:
