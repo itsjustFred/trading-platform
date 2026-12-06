@@ -1227,6 +1227,49 @@ def _row_group_stat_timestamp(
     return _boundary_timestamp(stats.min if boundary == "min" else stats.max)
 
 
+def _row_group_stat_bounds(
+    metadata: Any, column_index: int
+) -> tuple[list[pd.Timestamp], list[pd.Timestamp]]:
+    """(lows, highs) collected from every row group's min/max statistics."""
+    lows: list[pd.Timestamp] = []
+    highs: list[pd.Timestamp] = []
+    for row_group_index in range(metadata.num_row_groups):
+        stats = metadata.row_group(row_group_index).column(column_index).statistics
+        if stats is None or not getattr(stats, "has_min_max", False):
+            continue
+        low = _boundary_timestamp(stats.min)
+        high = _boundary_timestamp(stats.max)
+        if low is not None:
+            lows.append(low)
+        if high is not None:
+            highs.append(high)
+    return lows, highs
+
+
+def _edge_bound_timestamp(
+    parquet: Any,
+    column_name: str,
+    metadata: Any,
+    column_index: int,
+    boundary: str,
+    *,
+    verify_edges: bool,
+) -> pd.Timestamp | None:
+    """Boundary-row timestamp for ``boundary`` ("min"→first row, "max"→last).
+
+    ``verify_edges=False`` skips the read when the boundary row group already
+    carries the matching statistic — the cheap catalog-summary mode.
+    """
+    last_group = metadata.num_row_groups - 1
+    row_group_index = last_group if boundary == "max" else 0
+    stat = _row_group_stat_timestamp(metadata, column_index, row_group_index, boundary)
+    if not verify_edges and stat is not None:
+        return None
+    return _row_group_edge_timestamp(
+        parquet, column_name, row_group_index, last=boundary == "max"
+    )
+
+
 def timestamp_bounds_from_parquet(
     parquet: Any,
     *,
@@ -1253,30 +1296,17 @@ def timestamp_bounds_from_parquet(
         return None
     column_index = columns.index(selected)
 
-    lows: list[pd.Timestamp] = []
-    highs: list[pd.Timestamp] = []
-    for row_group_index in range(metadata.num_row_groups):
-        stats = metadata.row_group(row_group_index).column(column_index).statistics
-        if stats is None or not getattr(stats, "has_min_max", False):
-            continue
-        low = _boundary_timestamp(stats.min)
-        high = _boundary_timestamp(stats.max)
-        if low is not None:
-            lows.append(low)
-        if high is not None:
-            highs.append(high)
-
-    last_group = metadata.num_row_groups - 1
-    first_stat_min = _row_group_stat_timestamp(metadata, column_index, 0, "min")
-    last_stat_max = _row_group_stat_timestamp(metadata, column_index, last_group, "max")
-    if verify_edges or first_stat_min is None:
-        first_edge = _row_group_edge_timestamp(parquet, selected, 0, last=False)
-        if first_edge is not None:
-            lows.append(first_edge)
-    if verify_edges or last_stat_max is None:
-        last_edge = _row_group_edge_timestamp(parquet, selected, last_group, last=True)
-        if last_edge is not None:
-            highs.append(last_edge)
+    lows, highs = _row_group_stat_bounds(metadata, column_index)
+    first_edge = _edge_bound_timestamp(
+        parquet, selected, metadata, column_index, "min", verify_edges=verify_edges
+    )
+    if first_edge is not None:
+        lows.append(first_edge)
+    last_edge = _edge_bound_timestamp(
+        parquet, selected, metadata, column_index, "max", verify_edges=verify_edges
+    )
+    if last_edge is not None:
+        highs.append(last_edge)
 
     if not lows or not highs:
         return None

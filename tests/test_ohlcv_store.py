@@ -617,7 +617,8 @@ class TestFindDatasets:
         entries = ohlcv_store.find_datasets(tmp_path, "AAPL", timeframe="1h")
         chosen = ohlcv_store.find_dataset(tmp_path, "AAPL", "1h")
         assert entries[0] == chosen
-        assert chosen is not None and chosen.source == "huggingface"
+        assert chosen is not None
+        assert chosen.source == "huggingface"
 
     def test_data_source_filter(self, tmp_path: Path) -> None:
         _write(tmp_path, source="alpha", symbol="AAA", asset_class="equity")
@@ -649,9 +650,11 @@ class TestLoadDataset:
     def test_returns_entry_and_frame(self, tmp_path: Path) -> None:
         _write(tmp_path, symbol="AAA", timeframe="1h", periods=5)
         entry, frame = ohlcv_store.load_dataset(tmp_path, "AAA", "1h")
-        assert entry is not None and entry.symbol == "AAA"
+        assert entry is not None
+        assert entry.symbol == "AAA"
         assert len(frame) == 5
-        assert "timestamp" in frame.columns and "close" in frame.columns
+        assert "timestamp" in frame.columns
+        assert "close" in frame.columns
 
     def test_miss_returns_none_and_empty_frame(self, tmp_path: Path) -> None:
         entry, frame = ohlcv_store.load_dataset(tmp_path, "NOPE", "1h")
