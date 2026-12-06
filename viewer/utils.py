@@ -18,6 +18,27 @@ def safe_float(value: object, default: float = 0.0) -> float:
     return numeric
 
 
+def known_commission(value: object) -> float | None:
+    """A commission as a known non-negative cost, or ``None`` when it is not one.
+
+    ``None`` already means "the broker has not told us yet" (#124). A non-NULL
+    value that cannot be read as a finite non-negative number - NaN, a string,
+    a bool, a negative cost - is just as unknown: the write guard
+    (`shared.models.validate_commission_cost`) refuses those, so one reaching
+    the reader is corrupt data, and `safe_float(..., 0.0)` would silently
+    publish it as a measured $0 fee (HR-K11, G22).
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        commission = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(commission) or commission < 0.0:
+        return None
+    return commission
+
+
 def serialize_live_timestamp(value: datetime | str | None) -> tuple[str, float]:
     """ISO string plus epoch seconds for sorting; naive datetimes are read as UTC."""
     if isinstance(value, datetime):
@@ -32,4 +53,4 @@ def serialize_live_timestamp(value: datetime | str | None) -> tuple[str, float]:
     return ts.isoformat(), float(ts.timestamp())
 
 
-__all__ = ["safe_float", "serialize_live_timestamp"]
+__all__ = ["known_commission", "safe_float", "serialize_live_timestamp"]

@@ -148,6 +148,9 @@ from viewer import (
 )
 from viewer.tasks import recovery as _task_recovery
 from viewer.utils import (
+    known_commission as _known_commission,
+)
+from viewer.utils import (
     safe_float as _safe_float,
 )
 from viewer.utils import (
@@ -5426,12 +5429,9 @@ async def _live_trades_payload(account_id: str) -> dict[str, Any]:
                     if row.get("exit_reason") not in (None, "")
                     else None
                 ),
-                # None is "fee not known yet" (#124), never a zero fee.
-                "commission": (
-                    _safe_float(row.get("commission"))
-                    if row.get("commission") is not None
-                    else None
-                ),
+                # None is "fee not known yet" (#124), never a zero fee; a
+                # corrupt stored value is unknown too, not a measured $0 (G22).
+                "commission": _known_commission(row.get("commission")),
                 "signal_timestamp": signal_iso,
                 "signal_time": signal_unix,
                 "execution_timestamp": execution_iso,
@@ -5505,11 +5505,7 @@ async def _live_signals_payload(account_id: str, *, limit: int = 200) -> dict[st
                     if row.get("filled_qty") is not None
                     else None
                 ),
-                "commission": (
-                    _safe_float(row.get("commission"))
-                    if row.get("commission") is not None
-                    else None
-                ),
+                "commission": _known_commission(row.get("commission")),
                 "broker_order_id": (
                     str(row.get("broker_order_id") or "")
                     if row.get("broker_order_id") is not None

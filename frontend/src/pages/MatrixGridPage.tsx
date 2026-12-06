@@ -11,7 +11,7 @@ import {
 import { getMatrixGrid } from "../api/client";
 import { toPercentPointsForKey, type PercentMetricKey } from "../api/metricScale";
 import { describeError } from "../lib/errorMessage";
-import { psrTone, sharpeTone } from "../lib/statFormat";
+import { UNAVAILABLE_STAT_TEXT, psrTone, sharpeTone } from "../lib/statFormat";
 import { Badge } from "../components/Badge";
 import type { Trade } from "../api/types";
 
@@ -146,7 +146,7 @@ const TIMEFRAME_ORDER: Record<string, number> = {
 const PAGE_SIZE = 100;
 
 function formatNumber(value: number | null | undefined, digits = 2): string {
-  if (value == null || !Number.isFinite(value)) return "N/A";
+  if (value == null || !Number.isFinite(value)) return UNAVAILABLE_STAT_TEXT;
   return new Intl.NumberFormat("de-DE", {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
@@ -156,7 +156,8 @@ function formatNumber(value: number | null | undefined, digits = 2): string {
 /**
  * Percent for a matrix_grid metric. The scale comes from the declared
  * `matrix_grid` payload contract (metricScale.ts), never from guessing the
- * magnitude of the value. An unmeasured metric renders "N/A", never 0%.
+ * magnitude of the value. An unmeasured metric renders the shared "—"
+ * marker, never 0%.
  */
 function formatGridPercent(
   value: number | null | undefined,
@@ -164,13 +165,13 @@ function formatGridPercent(
   digits = 2,
 ): string {
   const points = toPercentPointsForKey("matrix_grid", key, value);
-  if (points == null) return "N/A";
+  if (points == null) return UNAVAILABLE_STAT_TEXT;
   const signed = points >= 0 ? "+" : "";
   return `${signed}${points.toFixed(digits)}%`;
 }
 
 function formatMetric(value: number | null | undefined, digits = 2): string {
-  if (value == null || !Number.isFinite(value)) return "N/A";
+  if (value == null || !Number.isFinite(value)) return UNAVAILABLE_STAT_TEXT;
   return value.toFixed(digits);
 }
 
@@ -467,14 +468,14 @@ export function MatrixGridPage() {
     },
     {
       label: "Best Sharpe",
-      value: topSharpe[0] ? formatMetric(topSharpe[0].sharpe, 2) : "N/A",
+      value: topSharpe[0] ? formatMetric(topSharpe[0].sharpe, 2) : UNAVAILABLE_STAT_TEXT,
       hint: topSharpe[0]
         ? `${topSharpe[0].symbol} · ${topSharpe[0].timeframe}`
         : "",
     },
     {
       label: "Best PSR",
-      value: topPsr[0] ? formatMetric(topPsr[0].psr, 3) : "N/A",
+      value: topPsr[0] ? formatMetric(topPsr[0].psr, 3) : UNAVAILABLE_STAT_TEXT,
       hint: topPsr[0] ? `${topPsr[0].symbol} · ${topPsr[0].timeframe}` : "",
     },
   ];

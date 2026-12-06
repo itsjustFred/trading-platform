@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Iterator
 from typing import Any
 
@@ -11,7 +10,7 @@ from typing import Any
 # the ledger store would silently detach the seam.
 from live_runner.ledger.store import load_live_account_stats_inputs
 from shared.models import execution_price_is_usable
-from viewer.utils import safe_float, serialize_live_timestamp
+from viewer.utils import known_commission, safe_float, serialize_live_timestamp
 
 # Residual position size below this threshold is treated as flat. Broker
 # fills and aggregated quantities are floats; exact-zero equality (S1244)
@@ -109,27 +108,6 @@ def calculate_realized_live_pnl(
     return total_pnl, wins, losses
 
 
-def _known_commission(value: Any) -> float | None:
-    """A commission as a known non-negative cost, or ``None`` when it is not one.
-
-    ``None`` already means "the broker has not told us yet" (#124). A non-NULL
-    value that cannot be read as a finite non-negative number - NaN, a string,
-    a bool, a negative cost - is just as unknown: the write guard
-    (`shared.models.validate_commission_cost`) refuses those, so one reaching
-    the reader is corrupt data, and `safe_float(..., 0.0)` would silently
-    publish it as a measured $0 fee (HR-K11).
-    """
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        commission = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(commission) or commission < 0.0:
-        return None
-    return commission
-
-
 def _live_commission_totals(rows: list[dict[str, Any]]) -> tuple[float | None, int]:
     """The summed commission of ``rows`` and how many are unknown; the sum is None if any is.
 
@@ -141,7 +119,7 @@ def _live_commission_totals(rows: list[dict[str, Any]]) -> tuple[float | None, i
     total = 0.0
     unknown = 0
     for row in rows:
-        commission = _known_commission(row.get("commission"))
+        commission = known_commission(row.get("commission"))
         if commission is None:
             unknown += 1
             continue
@@ -177,7 +155,7 @@ def closed_round_trip_commission(rows: list[dict[str, Any]]) -> float | None:
     closed_fees = 0.0
     fees_known = True
     for symbol, direction, quantity, _price, row in _iter_live_position_fills(rows):
-        fee = _known_commission(row.get("commission"))
+        fee = known_commission(row.get("commission"))
         rate = None if fee is None else fee / quantity
         delta = quantity * direction
         st = state.setdefault(

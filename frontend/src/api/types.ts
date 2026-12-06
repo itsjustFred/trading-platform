@@ -957,7 +957,7 @@ export interface LivePosition {
   qty: number;
   entry_price: number;
   current_price: number;
-  /** null: the broker did not state an unrealized P&L; not a measured zero. */
+  /** null: the broker did not state an unrealized P&L, or it was non-finite; not a measured zero. */
   unrealized_pnl: number | null;
 }
 
