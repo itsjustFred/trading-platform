@@ -16,10 +16,10 @@ TF_ORDER = {'1m': 1, '5m': 2, '15m': 3, '1h': 4, '4h': 5, '1d': 6}
 
 def as_float(value, default=None):
     try:
-        if value is None:
+        if value is None or isinstance(value, bool):
             return default
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return out if math.isfinite(out) else default
 
@@ -119,10 +119,30 @@ def build_summary(rows):
     best_psr_row = max(rows, key=lambda r: r['psr'] if r['psr'] is not None else -1e99)
     worst_dd_row = min(rows, key=lambda r: r['max_drawdown_pct'] if r['max_drawdown_pct'] is not None else 1e99)
     best_profit_row = max(rows, key=lambda r: r['net_profit_pct'] if r['net_profit_pct'] is not None else -1e99)
+    # A cell that never measured total_pnl must not be folded in as 0: the
+    # sum of a subset presented as the whole is a fabricated measurement.
+    pnl_total = None
+    if all(
+        isinstance(r.get('total_pnl'), (int, float))
+        and not isinstance(r.get('total_pnl'), bool)
+        and math.isfinite(r['total_pnl'])
+        for r in rows
+    ):
+        pnl_total = safe_round(sum(float(r['total_pnl']) for r in rows), 2)
+    # Same rule as total_pnl: a cell that never recorded a trade count must
+    # not be folded into the headline sum as a measured zero.
+    trades_total = None
+    if all(
+        isinstance(r.get('total_trades'), (int, float))
+        and not isinstance(r.get('total_trades'), bool)
+        and math.isfinite(r['total_trades'])
+        for r in rows
+    ):
+        trades_total = sum(int(r['total_trades']) for r in rows)
     return {
         'count': len(rows),
-        'total_trades': sum(int(r.get('total_trades') or 0) for r in rows),
-        'total_pnl': safe_round(sum(float(r.get('total_pnl') or 0) for r in rows), 2),
+        'total_trades': trades_total,
+        'total_pnl': pnl_total,
         'avg_sharpe': safe_round(mean(valid_sharpe), 4) if valid_sharpe else None,
         'best_sharpe': safe_round(max(valid_sharpe), 4) if valid_sharpe else None,
         'best_sharpe_combo': {'symbol': best_sharpe_row['symbol'], 'timeframe': best_sharpe_row['timeframe']},
@@ -138,6 +158,16 @@ def build_summary(rows):
         'avg_net_profit_pct': safe_round(mean(valid_profit), 4) if valid_profit else None,
         'best_net_profit_pct': safe_round(max(valid_profit), 4) if valid_profit else None,
         'best_profit_combo': {'symbol': best_profit_row['symbol'], 'timeframe': best_profit_row['timeframe']},
+        # The avg_*/best_* figures are means/extremes over the MEASURED cells
+        # only; this count says how many cells contributed so a reader cannot
+        # mistake a subset mean for the whole grid's.
+        'measured_cells': {
+            'sharpe': len(valid_sharpe),
+            'cagr': len(valid_cagr),
+            'psr': len(valid_psr),
+            'max_drawdown_pct': len(valid_dd),
+            'net_profit_pct': len(valid_profit),
+        },
     }
 
 
@@ -191,6 +221,12 @@ for item in report.get('strategies', []):
         symbols_seen.add(symbol)
         duration = parse_minutes(run.get('started_at'), run.get('finished_at'))
         psr = compute_psr_from_trades(run.get('output') or '', capital)
+        # grid_summary.json rows carry the canonical ``sharpe_ratio`` spelling
+        # (runner/backtest_grid.py::read_backtest_stats); ``sharpe`` is only a
+        # legacy fallback for artifacts written before the rename.
+        sharpe = run.get('sharpe_ratio')
+        if sharpe is None:
+            sharpe = run.get('sharpe')
         backtest_id = str(run.get('backtest_id') or '').strip() or load_backtest_id(run.get('output') or '', run.get('run_id'))
         row = {
             'strategy': strategy,
@@ -204,10 +240,18 @@ for item in report.get('strategies', []):
             'started_at': run.get('started_at'),
             'finished_at': run.get('finished_at'),
             'duration_minutes': round(duration, 2) if duration is not None else None,
-            'total_trades': int(run.get('total_trades') or 0),
-            'total_pnl': safe_round(as_float(run.get('total_pnl'), 0), 2),
-            'net_profit_pct': safe_round(as_float(run.get('net_profit_pct'), 0), 4),
-            'sharpe': safe_round(as_float(run.get('sharpe'), None), 4),
+            'total_trades': (
+                int(run['total_trades'])
+                if isinstance(run.get('total_trades'), (int, float))
+                and not isinstance(run.get('total_trades'), bool)
+                and math.isfinite(run['total_trades'])
+                else None
+            ),
+            'total_pnl': safe_round(as_float(run.get('total_pnl'), None), 2),
+            # None, not 0: a failed cell never measured these, and a stored 0
+            # would print "+0.00%" beside the cell's other em-dashes (G22).
+            'net_profit_pct': safe_round(as_float(run.get('net_profit_pct'), None), 4),
+            'sharpe': safe_round(as_float(sharpe, None), 4),
             'cagr': safe_round(as_float(run.get('cagr'), None), 4),
             'max_drawdown_pct': safe_round(as_float(run.get('max_drawdown_pct'), None), 4),
             'win_rate': safe_round(as_float(run.get('win_rate'), None), 4),

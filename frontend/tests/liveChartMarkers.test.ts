@@ -78,8 +78,16 @@ test("live viewer exit markers resolve time from the execution timestamp", async
       "utf8",
     ),
   );
+  // The row builder lives in src/lib/liveViewerTrades.ts (extracted so the
+  // P&L gating is unit-testable); the marker consumer stays in the page.
+  const tradesLib = stripComments(
+    await readFile(
+      new URL("../src/lib/liveViewerTrades.ts", import.meta.url),
+      "utf8",
+    ),
+  );
 
-  assert.match(viewer, /exitTimeUnix: asFinite\(row\.execution_time, 0\)/);
+  assert.match(tradesLib, /exitTimeUnix:\s*asFinite\(row\.execution_time, 0\)/);
   assert.match(viewer, /toChartTime\(trade\.exitTimeUnix\)/);
   assert.doesNotMatch(viewer, /signalTimeUnix/);
 });

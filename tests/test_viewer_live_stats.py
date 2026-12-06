@@ -65,7 +65,8 @@ def test_win_rate_counts_each_closed_round_trip(monkeypatch):
     assert payload["win_rate"] == 50.0
 
 
-def test_win_rate_zero_when_no_closed_trades(monkeypatch):
+def test_win_rate_unknown_when_no_closed_trades(monkeypatch):
+    """Zero closed round trips: win_rate is null with a reason, not 0.0 (G22)."""
     import viewer.live_stats as live_stats
 
     rows = [_row("AAPL", "buy", 100.0, 1.0, 0)]
@@ -76,5 +77,31 @@ def test_win_rate_zero_when_no_closed_trades(monkeypatch):
     payload = live_stats.live_account_stats_payload("acc-1")
 
     assert payload["total_trades"] == 0
-    assert payload["win_rate"] == 0.0
+    assert payload["win_rate"] is None
+    assert payload["missing_reasons"]["win_rate"]
     assert payload["total_pnl"] == 0.0
+
+
+def test_max_drawdown_pct_is_percent_points_not_a_fraction(monkeypatch):
+    """The live_account_stats payload serves drawdown in points (G22 pin).
+
+    ``frontend/src/api/metricScale.ts`` declares ``max_drawdown_pct`` "points"
+    for ``live_account_stats``; this pins the producer half so a drift to the
+    canonical fraction renders a live drawdown 100x off.
+    """
+    from types import SimpleNamespace
+
+    import viewer.live_stats as live_stats
+
+    balances = [
+        SimpleNamespace(balance=100.0, equity=100.0),
+        SimpleNamespace(balance=80.0, equity=80.0),
+    ]
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: (balances, [])
+    )
+
+    payload = live_stats.live_account_stats_payload("acc-1")
+
+    # (100 - 80) / 100 * 100 = 20 percent points, not the 0.20 fraction.
+    assert payload["max_drawdown_pct"] == 20.0
