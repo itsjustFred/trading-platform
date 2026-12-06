@@ -479,25 +479,13 @@ export function LiveViewerPage() {
                 : `${formatSignedUsd(headerStats.dailyPnl.value)} (${formatSignedPercent(headerStats.dailyPnlPct ?? 0)})`
             }
             title={metricValueTooltip(headerStats.dailyPnl)}
-            tone={
-              headerStats.dailyPnl.value === null
-                ? "neutral"
-                : headerStats.dailyPnl.value >= 0
-                  ? "positive"
-                  : "negative"
-            }
+            tone={pnlTone(headerStats.dailyPnl.value)}
           />
           <HeaderStatCard
             label="Total P&L"
             value={formatMetricValue(headerStats.totalPnl, (v) => formatSignedUsd(v))}
             title={metricValueTooltip(headerStats.totalPnl)}
-            tone={
-              headerStats.totalPnl.value === null
-                ? "neutral"
-                : headerStats.totalPnl.value >= 0
-                  ? "positive"
-                  : "negative"
-            }
+            tone={pnlTone(headerStats.totalPnl.value)}
           />
           <HeaderStatCard
             label="Open Positions"
@@ -902,6 +890,12 @@ function LiveCandlestickChart({
       ) : null}
     </div>
   );
+}
+
+/** Sign tone for a PnL that may be unknown; unknown is neutral, never green. */
+function pnlTone(value: number | null): "neutral" | "positive" | "negative" {
+  if (value == null) return "neutral";
+  return value >= 0 ? "positive" : "negative";
 }
 
 /** Shared tone color for viewer status chips. */

@@ -17,12 +17,12 @@ export function MetricValueText({
   format,
   style,
   className,
-}: {
+}: Readonly<{
   metric: MetricValue;
   format: (value: number) => string;
   style?: CSSProperties;
   className?: string;
-}) {
+}>) {
   return (
     <span className={className} style={style} title={metricValueTooltip(metric)}>
       {formatMetricValue(metric, format)}

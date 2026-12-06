@@ -249,6 +249,40 @@ def _live_unpriced_fill_count(rows: list[dict[str, Any]]) -> int:
     return count
 
 
+def _live_missing_reasons(
+    *,
+    pnl_complete: bool,
+    price_unknown_count: int,
+    net_pnl: float | None,
+    total_commission: float | None,
+    commission_unknown_count: int,
+) -> dict[str, str]:
+    """Why each null stat in the live stats payload is missing (G22)."""
+    reasons: dict[str, str] = {}
+    if not pnl_complete:
+        price_reason = (
+            f"{price_unknown_count} fill(s) have an unknown price, so every "
+            "realized figure after them is incomplete"
+        )
+        for key in (
+            "total_pnl",
+            "total_trades",
+            "winning_trades",
+            "losing_trades",
+            "win_rate",
+        ):
+            reasons[key] = price_reason
+    if net_pnl is None:
+        reasons["net_pnl"] = reasons.get(
+            "total_pnl", "the commission of a closed round trip is unknown"
+        )
+    if total_commission is None:
+        reasons["total_commission"] = (
+            f"commission is unknown for {commission_unknown_count} execution(s)"
+        )
+    return reasons
+
+
 def _live_account_stats_payload_from_inputs(
     account_id: str,
     balances: list[Any],
@@ -318,30 +352,13 @@ def _live_account_stats_payload_from_inputs(
 
     # Every null stat carries its reason so the client can show "unknown,
     # because …" instead of a bare dash or, worse, a coerced zero (G22).
-    missing_reasons: dict[str, str] = {}
-    if not pnl_complete:
-        price_reason = (
-            f"{price_unknown_count} fill(s) have an unknown price, so every "
-            "realized figure after them is incomplete"
-        )
-        for key in (
-            "total_pnl",
-            "total_trades",
-            "winning_trades",
-            "losing_trades",
-            "win_rate",
-        ):
-            missing_reasons[key] = price_reason
-    if net_pnl is None:
-        missing_reasons["net_pnl"] = (
-            missing_reasons["total_pnl"]
-            if "total_pnl" in missing_reasons
-            else "the commission of a closed round trip is unknown"
-        )
-    if total_commission is None:
-        missing_reasons["total_commission"] = (
-            f"commission is unknown for {commission_unknown_count} execution(s)"
-        )
+    missing_reasons = _live_missing_reasons(
+        pnl_complete=pnl_complete,
+        price_unknown_count=price_unknown_count,
+        net_pnl=net_pnl,
+        total_commission=total_commission,
+        commission_unknown_count=commission_unknown_count,
+    )
 
     return {
         "account_id": account_id,

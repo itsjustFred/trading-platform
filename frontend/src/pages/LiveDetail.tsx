@@ -163,12 +163,10 @@ export function LiveDetailPage() {
     const fallbackPnl = Number.isFinite(slippagePnl) ? slippagePnl : null;
     // An unpriced fill (actual_price null) has no measurable PnL: metadata
     // must not resurrect a number for it (#124).
-    const resolvedPnl =
-      row.actual_price === null
-        ? null
-        : Number.isFinite(metadataPnl)
-          ? metadataPnl
-          : fallbackPnl;
+    let resolvedPnl: number | null = null;
+    if (row.actual_price !== null) {
+      resolvedPnl = Number.isFinite(metadataPnl) ? metadataPnl : fallbackPnl;
+    }
 
     const durationFromMeta = stringifyUnknownMetadata(
       metadata?.duration ?? metadata?.holding_time ?? metadata?.bars_held,
@@ -379,25 +377,13 @@ export function LiveDetailPage() {
           label="Total PnL (gross)"
           metric={stats.totalPnl}
           format={(v) => formatSignedUsd(v)}
-          valueColor={
-            stats.totalPnl.value != null
-              ? stats.totalPnl.value >= 0
-                ? "#86efac"
-                : "#fecaca"
-              : undefined
-          }
+          valueColor={pnlValueColor(stats.totalPnl.value)}
         />
         <MetricCard
           label="Net PnL"
           metric={stats.netPnl}
           format={(v) => formatSignedUsd(v)}
-          valueColor={
-            stats.netPnl.value != null
-              ? stats.netPnl.value >= 0
-                ? "#86efac"
-                : "#fecaca"
-              : undefined
-          }
+          valueColor={pnlValueColor(stats.netPnl.value)}
         />
         <MetricCard
           label="Current Balance"
@@ -578,6 +564,12 @@ const MetricCard = memo(function MetricCard({
     </div>
   );
 });
+
+/** Green/red for a measured PnL, neutral when it is unknown. */
+function pnlValueColor(value: number | null): string | undefined {
+  if (value == null) return undefined;
+  return value >= 0 ? "#86efac" : "#fecaca";
+}
 
 function normalizeStats(
   stats: LiveAccountStats,

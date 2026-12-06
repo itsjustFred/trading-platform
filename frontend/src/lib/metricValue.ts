@@ -71,7 +71,7 @@ export function formatMetricValue(
 export function metricValueTooltip(metric: MetricValue): string | undefined {
   if (!isMissingMetricValue(metric)) return undefined;
   const reason = metric.missingReason?.trim();
-  return reason ? reason : "Not measured";
+  return reason || "Not measured";
 }
 
 /** Reads a server `missing_reasons` map entry for `key`, if present. */

@@ -133,6 +133,12 @@ function formatContributionPercent(
   return `${options?.prefix ?? ""}${points.toFixed(digits)}%`;
 }
 
+/** Green/red for a measured CAGR, neutral when it was not measured. */
+function cagrTone(value: number | null | undefined): string | undefined {
+  if (value == null) return undefined;
+  return Number(value) >= 0 ? "#3fb950" : "#f85149";
+}
+
 export function PortfolioDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -971,12 +977,7 @@ function ContributionTable({
               <td
                 style={{
                   ...tdStyle,
-                  color:
-                    row.cagr != null && Number(row.cagr) >= 0
-                      ? "#3fb950"
-                      : row.cagr != null
-                        ? "#f85149"
-                        : undefined,
+                  color: cagrTone(row.cagr),
                 }}
               >
                 {formatContributionPercent(row.cagr, "cagr", 2)}

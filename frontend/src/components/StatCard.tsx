@@ -59,16 +59,17 @@ export const StatCard = memo(function StatCard({
   // as "n/a" reached Math.abs/toLocaleString as NaN and rendered "$NaN".
   const percentPoints =
     format === "percent" && finite ? toPercentPoints(numVal, percentScale) : null;
-  const formatted =
-    format === "percent"
-      ? percentPoints == null
+  let formatted: string;
+  if (format === "percent") {
+    formatted =
+      percentPoints == null
         ? UNAVAILABLE_STAT_TEXT
-        : `${percentPoints.toFixed(2)}%`
-      : format === "none"
-        ? unavailable
-          ? UNAVAILABLE_STAT_TEXT
-          : String(value)
-        : formatStatCardValue(value, format);
+        : `${percentPoints.toFixed(2)}%`;
+  } else if (format === "none") {
+    formatted = unavailable ? UNAVAILABLE_STAT_TEXT : String(value);
+  } else {
+    formatted = formatStatCardValue(value, format);
+  }
 
   return (
     <div

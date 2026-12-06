@@ -51,6 +51,12 @@ import { useToast } from "../components/toastContext";
 const BENCHMARK_SYMBOLS = ["SPY", "QQQ", "IWM", "DIA", "GLD", "TLT", "XAUUSD"];
 const TRADE_PAGE_SIZE = 100;
 
+/** Green above 1.0, red below; neutral when the factor was not measured. */
+function profitFactorTone(value: number | null | undefined): string | undefined {
+  if (value == null) return undefined;
+  return value > 1 ? "#3fb950" : "#f85149";
+}
+
 /** Accepts the untyped equity payloads the API returns and coerces them to numbers. */
 function normalizeEquityPoints(points: unknown): EquityPoint[] {
   if (!Array.isArray(points)) return [];
@@ -737,13 +743,7 @@ export function BacktestDetailPage() {
           <StatCard
             label="Profit Factor"
             value={stats.profit_factor?.toFixed(2)}
-            color={
-              stats.profit_factor == null
-                ? undefined
-                : stats.profit_factor > 1
-                  ? "#3fb950"
-                  : "#f85149"
-            }
+            color={profitFactorTone(stats.profit_factor)}
           />
           <StatCard
             label="Calmar"
