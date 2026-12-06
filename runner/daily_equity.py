@@ -9,6 +9,7 @@ from typing import Any, Literal, NamedTuple
 
 import pandas as pd
 
+from shared import ohlcv_store
 from shared.logging import get_logger
 from shared.models import BacktestResult, EquityPoint, Trade
 
@@ -98,7 +99,7 @@ def _parse_day_bound(value: str | None, *, is_end: bool) -> datetime | None:
     if parsed is None:
         return None
     raw = str(value or "").strip()
-    if is_end and "T" not in raw and ":" not in raw:
+    if is_end and not ohlcv_store.bound_has_time(raw):
         parsed = parsed.replace(hour=23, minute=59, second=59, microsecond=999999)
     return parsed
 
