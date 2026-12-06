@@ -19,6 +19,8 @@ from live_runner.pending_entries import (
     PENDING_ENTRY_LEVEL_KEY,
     PENDING_ENTRY_ORDER_TYPE_KEY,
     PENDING_ENTRY_ORDER_TYPES,
+    is_pending_entry_signal,
+    pending_cancel_targets_by_symbol,
     pending_entry_spec,
 )
 
@@ -199,3 +201,52 @@ def test_every_adapter_pending_entry_type_is_in_the_gate_vocabulary() -> None:
     ]
     for adapter in adapters:
         assert adapter.pending_entry_order_types <= PENDING_ENTRY_ORDER_TYPES
+
+
+def test_is_pending_entry_signal_routes_pending_not_market() -> None:
+    """Mutation guard (#562): the routing marker decides whether a signal is
+    read as a resting order at all. A broken marker silently converts every
+    pending entry into a MARKET order - the whole resting-order contract
+    (expiry, supersede, quote freshness, adapter capability, tick rounding)
+    is bypassed, and nothing downstream would name the difference."""
+    assert is_pending_entry_signal({PENDING_ENTRY_ORDER_TYPE_KEY: "stop"}) is True
+    assert is_pending_entry_signal({PENDING_ENTRY_ORDER_TYPE_KEY: "limit"}) is True
+    # A malformed marker is still ROUTED as pending so the parser refuses it
+    # loudly; only a missing key is "not pending".
+    assert is_pending_entry_signal({PENDING_ENTRY_ORDER_TYPE_KEY: ""}) is True
+    assert is_pending_entry_signal({}) is False
+    assert is_pending_entry_signal(None) is False
+
+
+def test_pending_cancel_targets_include_the_broker_order_id() -> None:
+    """Mutation guard (#562): when the broker's working list is provable, a
+    pending is targeted on EITHER ref. Dropping the broker order id from the
+    match leaves a pending whose signal id was lost resting through every
+    sweep (kill switch, loss breaker, runner) - the broker-side id is the
+    only handle the adapter still has."""
+    from live_runner.ledger.store import LivePendingEntryOrder
+
+    order = LivePendingEntryOrder(
+        signal_id="sig-1",
+        broker_order_id="broker-123",
+        action="buy",
+        symbol="AAPL",
+        metadata={},
+        filled_qty=0.0,
+    )
+
+    # Matched on the broker order id alone (the signal id is gone).
+    assert pending_cancel_targets_by_symbol([order], {"broker-123"}) == {
+        "AAPL": {"sig-1", "broker-123"}
+    }
+    # Matched on the signal id alone.
+    assert pending_cancel_targets_by_symbol([order], {"sig-1"}) == {
+        "AAPL": {"sig-1", "broker-123"}
+    }
+    # ...and not matched at all when neither ref is working.
+    assert pending_cancel_targets_by_symbol([order], {"someone-else"}) == {}
+    # Without a provable working list only rows that reached the broker are
+    # targeted, by both refs.
+    assert pending_cancel_targets_by_symbol([order], None) == {
+        "AAPL": {"sig-1", "broker-123"}
+    }

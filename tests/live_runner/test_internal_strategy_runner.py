@@ -4308,6 +4308,57 @@ def test_pending_entry_expiry_bars_cancels_after_window(
     assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
 
 
+def test_pending_entry_expiry_bars_one_dies_after_one_closed_bar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mutation guard (#562): the bar-count bound is "may fill through the bar
+    ``expiry_bars`` places after the signal bar", so with ``expiry_bars=1``
+    the order survives the NEXT bar and dies when the one after it closes.
+    An off-by-one (``+0`` instead of ``+1``) kills it on its own signal bar,
+    and a ``+2`` keeps it a bar too long — neither shows up in the two-bar
+    window the wider tests use."""
+    from live_runner.ledger.store import LivePendingEntryOrder
+
+    signal_id = "bars-one"
+    order = LivePendingEntryOrder(
+        signal_id=signal_id,
+        broker_order_id="bo-bars-one",
+        action="buy",
+        symbol="AAPL",
+        metadata={
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_bars": 1,
+            "pending_entry_bar_open": BASE.isoformat(),
+        },
+        filled_qty=0.0,
+    )
+
+    adapter = _resting_adapter([order])
+    _patch_pending_ledger(monkeypatch, [order])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_pending_entry_strategy))
+
+    # Inside the window (one bar later, a moment before the second bar closes)
+    # the order still rests: the sweep must not retire it early.
+    inside_window = BASE + timedelta(seconds=119)
+    asyncio.run(
+        runner.run_once([_deployment()], {"acct-1": adapter}, now=inside_window)
+    )
+    assert adapter.cancelled == [], "expiry_bars=1 expired the order one bar early"
+
+    # Past the window (the second bar after the signal bar has closed) it is
+    # cancelled by name.
+    outside_window = BASE + timedelta(seconds=121)
+    asyncio.run(
+        runner.run_once([_deployment()], {"acct-1": adapter}, now=outside_window)
+    )
+    assert adapter.cancelled == [
+        ({"bars-one", "bo-bars-one"}, "AAPL")
+    ], "expiry_bars=1 left the order resting past its window"
+
+
 def test_pending_entry_within_expiry_window_stays_resting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

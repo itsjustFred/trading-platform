@@ -8027,6 +8027,21 @@ def test_round_pending_entry_level_is_non_aggressive(
 
 
 
+@pytest.mark.parametrize("level", [float("nan"), float("inf"), float("-inf")])
+def test_round_pending_entry_level_refuses_a_non_finite_level(level: float) -> None:
+    """#562 code-review: a resting trigger that is not a real price can never
+    fire honestly. ``Decimal`` would raise ``InvalidOperation`` on NaN/inf -
+    an unhandled decimal error instead of a named refusal - so the rounding
+    hook fails closed here, the same direction the gate's finiteness guard
+    already refuses."""
+    adapter = AlpacaLiveAdapter(api_key="key", secret_key="secret", paper=True)
+
+    with pytest.raises(ValueError, match="must be finite"):
+        adapter.round_pending_entry_level(
+            symbol="AAPL", order_type="limit", action="buy", level=level
+        )
+
+
 def _expired_entry_parent(
     *,
     symbol: str = "NVDA",

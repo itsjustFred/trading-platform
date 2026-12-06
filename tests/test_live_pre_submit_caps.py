@@ -398,7 +398,9 @@ def test_pending_entry_with_an_unparsable_spec_is_refused_not_crashed():
         },
     )
 
-    with pytest.raises(PreSubmitCapViolation, match="pending_entry"):
+    with pytest.raises(
+        PreSubmitCapViolation, match="unresolved_pending_level"
+    ):
         _run(
             enforce_pre_submit_caps(
                 broker,

@@ -6643,6 +6643,24 @@ def test_order_cancel_rejected_close_submit_stays_an_unknown_outcome() -> None:
 # ── #527 review: pending-entry trigger rounding ──────────────────────────────
 
 
+@pytest.mark.parametrize("level", [float("nan"), float("inf"), float("-inf")])
+def test_round_pending_entry_level_refuses_a_non_finite_level(level: float) -> None:
+    """#562 code-review: a resting trigger that is not a real price can never
+    fire honestly. ``Decimal`` would raise ``InvalidOperation`` on NaN/inf -
+    an unhandled decimal error instead of a named refusal - so the rounding
+    hook fails closed here, the same direction the gate's finiteness guard
+    already refuses."""
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+    adapter._scale_for = lambda symbol: SimpleNamespace(price_digits=5)  # type: ignore[method-assign]
+
+    with pytest.raises(ValueError, match="must be finite"):
+        adapter.round_pending_entry_level(
+            symbol="EURUSD", order_type="limit", action="buy", level=level
+        )
+
+
 @pytest.mark.parametrize(
     ("order_type", "action", "level", "expected"),
     [

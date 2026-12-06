@@ -6071,7 +6071,17 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         a buy stop rounds UP, a buy limit DOWN, a sell stop DOWN, a sell
         limit UP, so rounding never makes the resting order fill earlier or
         on better terms than the strategy asked.
+
+        A non-finite level fails closed with a ``ValueError``: ``Decimal``
+        would raise ``InvalidOperation`` on NaN/inf, an unhandled decimal
+        error rather than a named refusal, and a resting trigger that is not
+        a real price can never fire honestly (#562 code-review).
         """
+        if not math.isfinite(level):
+            raise ValueError(
+                f"pending entry level must be finite to round onto the tick, "
+                f"got {level!r}"
+            )
         digits = int(self._scale_for(symbol).price_digits)
         tick = Decimal(1).scaleb(-max(0, digits))
         value = Decimal(repr(float(level)))

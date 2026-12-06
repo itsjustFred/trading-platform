@@ -5907,7 +5907,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         below. A buy limit rounds DOWN and a sell limit UP (the only pending
         type this adapter accepts); the stop directions are included for
         completeness — buy stop UP, sell stop DOWN.
+
+        A non-finite level fails closed with a ``ValueError``: ``Decimal``
+        would raise ``InvalidOperation`` on NaN/inf, an unhandled decimal
+        error rather than a named refusal, and a resting trigger that is not
+        a real price can never fire honestly (#562 code-review).
         """
+        if not math.isfinite(level):
+            raise ValueError(
+                f"pending entry level must be finite to round onto the tick, "
+                f"got {level!r}"
+            )
         value = Decimal(repr(float(level)))
         tick = _ALPACA_TICK_AT_OR_ABOVE_ONE if value >= 1 else _ALPACA_TICK_BELOW_ONE
         buy = str(action).strip().lower() == "buy"
