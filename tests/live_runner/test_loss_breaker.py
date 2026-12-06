@@ -26,6 +26,7 @@ from live_runner.accounts_store import (
 from live_runner.base_adapter import LiveQuote
 from live_runner.control_state import (
     _apply_loss_breaker_observation,
+    _loss_breaker_utc_day,
     get_live_loss_breaker_state,
     list_live_loss_breaker_states,
     observe_live_loss_breaker,
@@ -282,6 +283,21 @@ def test_daily_latch_holds_even_if_equity_recovers_same_day():
         _gate(
             deployment, equity=99_000.0, now=DAY1 + timedelta(hours=1), env_values=NO_ENV
         )
+
+
+def test_the_observed_day_key_follows_utc_not_the_stamps_offset():
+    # ``_loss_breaker_utc_day`` is the live side's one use of the shared day
+    # key, and the daily reset boundary hangs off it: a stamp in a non-UTC
+    # zone must land on the UTC day, not on its own wall-clock date. Inlining
+    # a local ``.date()`` here passes every UTC-aware test and silently moves
+    # the reset boundary.
+    eastern = timezone(timedelta(hours=-5))
+    assert (
+        _loss_breaker_utc_day(datetime(2026, 11, 20, 23, 0, tzinfo=eastern))
+        == "2026-11-21"
+    )
+    assert _loss_breaker_utc_day(DAY1) == "2026-11-20"
+    assert _loss_breaker_utc_day(DAY2) == "2026-11-21"
 
 
 def test_daily_breaker_resets_at_utc_day_boundary():
@@ -543,6 +559,10 @@ def test_nonpositive_stored_baseline_refuses_entries():
             deployment, equity=100_000.0, now=DAY1, env_values=NO_ENV
         )
     assert excinfo.value.state_unreadable is True
+    # The refusal names the baseline, not a raw arithmetic error: the guard
+    # diagnoses the corrupt row, instead of relying on the fail-closed
+    # handler to catch whatever the division below it would raise.
+    assert "non-positive equity baseline" in str(excinfo.value)
 
 
 # ─── Alert path ────────────────────────────────────────────────────────────────
@@ -1572,6 +1592,30 @@ def test_poll_observes_equity_not_balance():
     latest = get_latest_live_balance(account_id)
     assert latest.balance == pytest.approx(100_000.0)
     assert latest.equity == pytest.approx(94_000.0)
+
+
+def test_a_non_finite_observation_is_refused_at_the_db_boundary():
+    # The write boundary's own finite check: a NaN/inf equity or anchor must
+    # be refused there, not stored. A stored NaN would read back as a
+    # non-latching, non-breaching baseline (``NaN >= limit`` is False) and
+    # quietly disarm the breaker for that scope.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            observe_live_loss_breaker(
+                account_loss_breaker_scope("acc-nonfinite"),
+                "acc-nonfinite",
+                bad,
+                DAY1,
+            )
+    with pytest.raises(ValueError):
+        observe_live_loss_breaker(
+            deployment_loss_breaker_scope(str(uuid4())),
+            "acc-nonfinite",
+            100_000.0,
+            DAY1,
+            equity_anchor=bad,
+        )
+    assert list_live_loss_breaker_states("acc-nonfinite") == []
 
 
 def test_zero_equity_poll_writes_no_baseline_row():
@@ -3007,3 +3051,49 @@ def test_daemon_accounts_env_loader_delegates_to_accounts_env(
 
     assert daemon._load_accounts_env_values(Path("x")) is sentinel  # noqa: SLF001
     assert seen == [Path("x")]
+
+
+def test_disabled_deployment_scope_never_latches_when_the_account_holds():
+    # ``enabled=False`` observes the scope (the series stays warm for a
+    # re-enable) but must never evaluate it: a disabled deployment breaker
+    # that latches would refuse entries the operator switched off. The
+    # account scope stays ENABLED here, with a limit the 10 % drop stays
+    # under, so the deployment scope is the one the gate actually reaches.
+    deployment = _deployment(
+        account_id="acc-off-hold",
+        settings={
+            "loss_breaker_enabled": False,
+            "loss_breaker_daily_loss_fraction": 0.01,
+        },
+    )
+    env = {"LOSS_BREAKER_DAILY_LOSS_FRACTION": "0.50"}
+    # Seeds both scopes at 100 000: the deployment scope anchors on the
+    # residual, and its own P&L then moves the scope alone.
+    _gate(
+        deployment,
+        equity=100_000.0,
+        now=DAY1,
+        env_values=env,
+        deployment_pnls={str(deployment.id): 0.0},
+    )
+    # 10 % down: tight enough to latch a 1 % deployment breaker, loose
+    # enough for the account's 50 % — the entry must be ALLOWED.
+    _gate(
+        deployment,
+        equity=90_000.0,
+        now=DAY1,
+        env_values=env,
+        deployment_pnls={str(deployment.id): -10_000.0},
+    )
+    dep_state = get_live_loss_breaker_state(
+        deployment_loss_breaker_scope(str(deployment.id))
+    )
+    assert dep_state is not None
+    assert dep_state.daily_breached is False
+    assert dep_state.drawdown_breached is False
+    # The account scope observed the same equity and likewise held.
+    account_state = get_live_loss_breaker_state(
+        account_loss_breaker_scope("acc-off-hold")
+    )
+    assert account_state is not None
+    assert account_state.daily_breached is False
