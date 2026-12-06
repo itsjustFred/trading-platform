@@ -1525,3 +1525,91 @@ def test_adapter_refuses_a_ruled_run_that_publishes_only_some_counters(
     adapter = native_adapter.NativeAdapter()
     with pytest.raises(RuntimeError, match="loss_breaker"):
         adapter.run(config, str(strategy_path))
+
+
+def test_flatten_refreshes_curve_point_on_end_of_bar_latch():
+    # Mutation #13: removed _refresh_loss_breaker_curve_point after
+    # per-symbol flatten. On an end-of-bar latch, the curve point is
+    # already appended pre-flatten; without the refresh it keeps the
+    # pre-flatten equity. The existing tests only check terminal equity
+    # (appended by _update_equity post-observation).
+    # Trigger a latch on the end-of-bar observation (via fees on a close
+    # exit), verify the curve point for that bar equals post-flatten equity.
+    closes = [100.0] * 10
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        out = pd.DataFrame(index=df.index)
+        out["entries"] = False
+        out["exits"] = False
+        out["direction"] = "LONG"
+        out.loc[0, "entries"] = True
+        out.loc[5, "entries"] = True
+        out.loc[5, "exits"] = True
+        return out
+
+    result = _engine(
+        rules={
+            "loss_breaker": {
+                "daily_loss_fraction": 0.05,
+                "flatten_on_trip": True,
+            }
+        },
+        parameters={
+            "fees": "zero",
+            "fee_flat_per_trade": 6000.0,
+            "slippage": "none",
+        },
+        # "close" fills the signal exit on bar 5 itself so its fees
+        # land inside bar 5's end-of-bar observation (the default
+        # "next_open" would book them on bar 6, after the latch).
+        signal_exit_fill="close",
+    ).run(_frame(closes), strategy_fn)
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 1
+    # Only the bar-0 position traded: it exited on bar 5's signal. The
+    # bar-5 MARKET entry was dropped unfilled — it must NOT open a
+    # position at bar 6's open.
+    assert len(result.trades) == 1
+    assert result.trades[0].entry_time == "2024-01-01T01:00:00+00:00"
+    assert result.trades[0].exits[-1].reason == "signal"
+    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 0
+    # The curve point for bar 5 must equal the post-flatten equity
+    bar5_time = pd.Timestamp("2024-01-01T06:00:00+00:00")
+    bar5_point = next(p for p in result.equity_curve if pd.Timestamp(p.time) == bar5_time)
+    expected_equity = 100_000.0 + result.trades[0].net_pnl
+    assert bar5_point.equity == pytest.approx(expected_equity, abs=0.01)
+
+
+def test_resolve_loss_breaker_rule_strict_fraction_rejects_out_of_range():
+    # Mutation #24: removed strict_fraction for daily_loss_fraction.
+    # The resolver re-parses fractions through shared.loss_breaker.strict_fraction
+    # as defense-in-depth against configs that bypass pydantic validation.
+    # Pydantic already bounds the field to (0,1], so a valid config never
+    # exercises the strict parser. Test with a LossBreakerRule constructed
+    # bypassing pydantic (via model_construct) carrying daily_loss_fraction=1.5.
+    from runner.engines.rules import LossBreakerRule, resolve_loss_breaker_rule
+
+    rule = LossBreakerRule.model_construct(
+        enabled=True,
+        daily_loss_fraction=1.5,  # out of range
+        max_drawdown_fraction=0.20,
+        flatten_on_trip=False,
+    )
+    with pytest.raises(ValueError, match=r"daily_loss_fraction.*must be in \(0, 1\]"):
+        resolve_loss_breaker_rule(rule)
+
+
+def test_resolve_loss_breaker_rule_strict_bool_rejects_non_bool():
+    # Mutation #25: removed strict_bool for enabled.
+    # Same defense-in-depth rationale as strict_fraction. Pydantic validates
+    # enabled as bool. Test with a LossBreakerRule carrying enabled="yes" (string).
+    # The strict_bool parser accepts "true"/"false" but rejects other strings.
+    from runner.engines.rules import LossBreakerRule, resolve_loss_breaker_rule
+
+    rule = LossBreakerRule.model_construct(
+        enabled="yes",  # not a valid boolean string
+        daily_loss_fraction=0.05,
+        max_drawdown_fraction=0.20,
+        flatten_on_trip=False,
+    )
+    with pytest.raises(ValueError, match="enabled must be boolean"):
+        resolve_loss_breaker_rule(rule)

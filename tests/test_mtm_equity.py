@@ -647,3 +647,20 @@ class TestPublishedDailySeries:
         assert min(p["equity"] for p in result.meta.data["daily_equity_curve"]) == pytest.approx(
             CAPITAL * 0.6, rel=2e-3
         )
+
+
+def test_nan_close_during_open_position_carries_last_mark():
+    # Mutation #22: removed NaN handling in mark-to-market calculation.
+    # When a symbol's close is NaN during an open position, the unrealized
+    # PnL segment should carry the last valid mark (via
+    # np.where(np.isnan(seg), 0.0, ...)). No test has a NaN close while a
+    # position is open.
+    trade = _trade(entry_idx=0, entry_price=100.0, quantity=100.0, legs=[(5, 110.0, 100.0)])
+    close = _closes([100.0, 110.0, np.nan, 110.0, 110.0, 110.0])
+    curve, unmarked = _curve([trade], {"AAA": close})
+    assert unmarked == []
+    equities = [p.equity for p in curve]
+    # The NaN bar should not drop the equity - it should carry the last valid mark (110.0)
+    assert min(equities[1:]) == CAPITAL + 1000.0
+    # The NaN timestamp should not appear in the curve
+    assert _stamps(20)[2] not in {pd.Timestamp(p.time) for p in curve}

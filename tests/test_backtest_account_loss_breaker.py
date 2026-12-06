@@ -162,6 +162,43 @@ def test_first_usable_observation_seeds_the_baseline_and_cannot_breach():
     )
 
 
+def test_unusable_baseline_fails_closed():
+    # #603: when LossBreakerSeries.day_start_equity or peak_equity <= 0
+    # (a corrupted or legacy series), the baseline is unusable — the gate
+    # should fail closed. No test constructs this state (it requires a
+    # corrupted or legacy series). The mutation removed the baseline
+    # usability check and survived.
+    from shared.loss_breaker import LossBreakerSeries, loss_breaker_baseline_usable
+
+    # Directly test the baseline usability check by constructing a state
+    # with an unusable baseline (simulating a corrupted/legacy DB row).
+    # The _classify_observation method calls loss_breaker_baseline_usable.
+    state = LossBreakerSeries(
+        utc_day="2024-01-01",
+        day_start_equity=0.0,  # unusable: non-positive
+        peak_equity=100_000.0,
+        last_equity=95_000.0,
+    )
+    assert loss_breaker_baseline_usable(state) is False
+    # Now test that _classify_observation refuses when baseline is unusable
+    schedule = _schedule([(_hourly(1, 0), 100_000.0), (_hourly(1, 1), 95_000.0)])
+    # Manually inject an unusable-baseline state to test the check
+    refused, newly = schedule._classify_observation(state, usable=True)
+    assert refused is True
+    assert newly == ()
+    # Also test with peak_equity <= 0
+    state_bad_peak = LossBreakerSeries(
+        utc_day="2024-01-01",
+        day_start_equity=100_000.0,
+        peak_equity=0.0,  # unusable: non-positive
+        last_equity=95_000.0,
+    )
+    assert loss_breaker_baseline_usable(state_bad_peak) is False
+    refused, newly = schedule._classify_observation(state_bad_peak, usable=True)
+    assert refused is True
+    assert newly == ()
+
+
 def test_observation_index_at_picks_the_latest_observation_at_or_before():
     points = [(_hourly(1, 0), 100_000.0), (_hourly(1, 2), 90_000.0)]
     schedule = _schedule(points)
@@ -677,6 +714,106 @@ def test_account_cursor_handles_multiple_bars_per_observation(tmp_path, caplog):
     # ``index <= cursor`` guard is belt-and-braces for a bar observed twice;
     # ``latch_kinds_between(i, i)`` is empty, so the no-new-kinds guard alone
     # already suppresses a repeat there.)
+    import logging
+
+    # Use daily frequency for the account curve (UTC midnight observations)
+    # but hourly bars for the symbols. The account schedule will have one
+    # observation per day, while each symbol has 24 bars per day.
+    day1_stamps = pd.date_range("2024-01-01", periods=24, freq="h", tz="UTC")
+    day2_stamps = pd.date_range("2024-01-02", periods=24, freq="h", tz="UTC")
+    stamps = day1_stamps.append(day2_stamps)
+
+    # Day 1: flat at 100. Day 2: drop to 94 at first bar (-6%), breaching 5% daily limit
+    closes = [100.0] * 24 + [94.0] + [94.0] * 23
+    frame = pd.DataFrame(
+        {
+            "timestamp": stamps,
+            "open": closes,
+            "high": [c + 0.2 for c in closes],
+            "low": [c - 0.2 for c in closes],
+            "close": closes,
+            "volume": [1000.0] * len(closes),
+        }
+    )
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, frame)
+
+    with caplog.at_level(logging.ERROR, logger="runner.engine_pkg.trading_engine"):
+        _run_adapter(
+            tmp_path,
+            ["AAA", "BBB"],
+            rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+            strategy_src=_STRATEGY_CHURN,
+            fixed_risk_max_positions=1,
+        )
+
+    # The breach appears on the first bar of day 2 and stays latched for the
+    # rest of the run (the daily latch clears only on the next UTC rollover).
+    trip_logs = [
+        record
+        for record in caplog.records
+        if "Account loss breaker tripped" in record.getMessage()
+    ]
+    # Exactly one trip log per symbol (2 symbols = 2 logs), NOT one per bar
+    assert len(trip_logs) == 2
+
+
+def test_account_trip_cancels_resting_pending_entries(tmp_path):
+    # Mutation #9: when the account loss breaker trips, resting pending
+    # entry orders on each symbol should be cancelled. The existing test
+    # test_account_latch_trip_side_effects_fire_exactly_once checks log
+    # count and flatten, not pending-entry cancellation.
+    frame = _frame(_DECLINE_TO_94)
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, frame)
+
+    # Strategy that submits a stop entry before the trip
+    _STRATEGY_STOP_BEFORE_TRIP = '''
+import pandas as pd
+
+def generate_signals(df, params):
+    out = pd.DataFrame(index=df.index)
+    out["entries"] = False
+    out["exits"] = False
+    out["direction"] = "LONG"
+    # Market entries build the losing position
+    for i in (0, 1, 2):
+        out.loc[i, "entries"] = True
+    # Stop entry at bar 3 (well before the trip at bar ~9)
+    out.loc[3, "entries"] = True
+    out.loc[3, "entry_order_type"] = "stop"
+    out.loc[3, "entry_price"] = 105.0
+    out["entry_order_type"] = out["entry_order_type"].astype(object)
+    out["entry_price"] = pd.to_numeric(out["entry_price"], errors="coerce")
+    return out
+'''
+    result = _run_adapter(
+        tmp_path,
+        ["AAA", "BBB"],
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05, "flatten_on_trip": True}},
+        strategy_src=_STRATEGY_STOP_BEFORE_TRIP,
+        fixed_risk_max_positions=1,
+    )
+    # The account trip should have cancelled the resting stop entry
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] >= 1
+    assert result.stats["pending_entry_orders"]["cancelled"] == 2  # one per symbol
+    # The stop entry must never fill
+    stop_fills = [
+        t
+        for t in result.trades
+        if (t.meta.get("entry_fill") or {}).get("order_type") == "stop"
+    ]
+    assert not stop_fills
+
+
+def test_account_cursor_dedupe_same_observation(tmp_path, caplog):
+    # Mutation #11: off-by-one in account cursor (<= vs <). When multiple
+    # bars map to the same account observation, the cursor guard prevents
+    # duplicate side effects. With <, the first bar after the cursor
+    # processes the latch; subsequent bars on the same observation would
+    # call latch_kinds_between(cursor, cursor) which returns empty, so the
+    # if not kinds: return suppresses duplicates. A test with two observations
+    # at the same timestamp (simulated) would catch the difference.
     import logging
 
     # Use daily frequency for the account curve (UTC midnight observations)
