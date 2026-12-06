@@ -4579,12 +4579,32 @@ def test_legacy_command_covers_every_gate_request_field(
     }
 
 
-_RUN_COST_BODY = {
-    "fees": {"rate": 0.001, "flat_per_trade": 0.5},
-    "slippage": "bps",
-    "slippage_bps": 5.0,
-    "slippage_default_bps": 2.0,
-}
+#: Two complete, engine-valid cost declarations. Between them every cost
+#: field is set; one declaration cannot set both ``slippage_bps`` and
+#: ``slippage_default_bps`` (the engine refuses the fallback as dead).
+_RUN_COST_BODIES = [
+    {
+        "fees": {"rate": 0.001, "flat_per_trade": 0.5},
+        "slippage": "bps",
+        "slippage_bps": 5.0,
+    },
+    {
+        "fees": {"rate": 0.001, "flat_per_trade": 0.5},
+        "slippage": "spread",
+        "slippage_default_bps": 2.0,
+    },
+]
+_COST_FIELDS = ("fees", "slippage", "slippage_bps", "slippage_default_bps")
+
+
+def _cost_engine_params(body):
+    """The ``--params`` keys one cost declaration resolves to."""
+    params = {
+        "fee_rate": body["fees"]["rate"],
+        "fee_flat_per_trade": body["fees"]["flat_per_trade"],
+    }
+    params.update({key: body[key] for key in _COST_FIELDS[1:] if key in body})
+    return params
 
 
 def _post_cost_run(viewer_client, monkeypatch, tmp_path, *, symbols, body):
@@ -4611,8 +4631,9 @@ def _post_cost_run(viewer_client, monkeypatch, tmp_path, *, symbols, body):
     return captured_cmd, spec_sink, viewer_app_module, task
 
 
+@pytest.mark.parametrize("cost_body", _RUN_COST_BODIES)
 def test_backtest_run_cost_fields_reach_both_dispatch_paths(
-    viewer_client, monkeypatch, tmp_path
+    viewer_client, monkeypatch, tmp_path, cost_body
 ):
     """#635: the explicit cost fields land on the job-spec cost fields on
     the ``runner.job_viewer`` path and on the matching ``--params`` keys on
@@ -4627,14 +4648,12 @@ def test_backtest_run_cost_fields_reach_both_dispatch_paths(
         monkeypatch,
         tmp_path / "spec",
         symbols=["PARITY"],
-        body={"parameters": {"fast_length": 7}, **_RUN_COST_BODY},
+        body={"parameters": {"fast_length": 7}, **cost_body},
     )
     assert spec_cmd[:4] == [sys.executable, "-u", "-m", "runner.job_viewer"]
     spec = specs[0]
-    assert spec["fees"] == {"rate": 0.001, "flat_per_trade": 0.5}
-    assert spec["slippage"] == "bps"
-    assert spec["slippage_bps"] == 5.0
-    assert spec["slippage_default_bps"] == 2.0
+    for key in _COST_FIELDS:
+        assert spec[key] == cost_body.get(key)
     # Costs ride the dedicated spec fields; ``params`` stays the strategy's.
     assert spec["params"] == {"fast_length": 7}
 
@@ -4644,19 +4663,12 @@ def test_backtest_run_cost_fields_reach_both_dispatch_paths(
         monkeypatch,
         tmp_path / "legacy",
         symbols=["PARITY", "OTHER"],
-        body={"parameters": {"fast_length": 7}, **_RUN_COST_BODY},
+        body={"parameters": {"fast_length": 7}, **cost_body},
     )
     assert legacy_cmd[:4] == [sys.executable, "-u", "-m", "runner.cli"]
     assert not legacy_specs
     legacy_params = json.loads(_cmd_flag_value(legacy_cmd, "--params"))
-    assert legacy_params == {
-        "fast_length": 7,
-        "fee_rate": 0.001,
-        "fee_flat_per_trade": 0.5,
-        "slippage": "bps",
-        "slippage_bps": 5.0,
-        "slippage_default_bps": 2.0,
-    }
+    assert legacy_params == {"fast_length": 7, **_cost_engine_params(cost_body)}
 
     job = job_module.expand_jobs(JobSpec.model_validate(spec))[0]
     strategy_path = tmp_path / "spec" / "strategies" / "demo_strategy" / "demo_strategy.py"
@@ -4697,8 +4709,9 @@ def test_backtest_run_without_cost_fields_keeps_params_and_spec_unchanged(
     assert not any(flag.startswith(("--fee", "--slippage")) for flag in legacy_cmd)
 
 
+@pytest.mark.parametrize("cost_body", _RUN_COST_BODIES)
 def test_backtest_run_cost_fields_survive_recovery_round_trip(
-    viewer_client, monkeypatch, tmp_path
+    viewer_client, monkeypatch, tmp_path, cost_body
 ):
     """#635: the task's restart config/spec carries the cost fields so a
     restarted or recovered backtest re-runs with the same declaration."""
@@ -4709,23 +4722,19 @@ def test_backtest_run_cost_fields_survive_recovery_round_trip(
         monkeypatch,
         tmp_path,
         symbols=["PARITY"],
-        body=_RUN_COST_BODY,
+        body=cost_body,
     )
     stored = viewer.http_helpers.DATA_TASKS[task["id"]]
     for source in (stored["restart_config"], stored["task_spec"]["parameters"]):
-        assert source["fees"] == {"rate": 0.001, "flat_per_trade": 0.5}
-        assert source["slippage"] == "bps"
-        assert source["slippage_bps"] == 5.0
-        assert source["slippage_default_bps"] == 2.0
+        for key in _COST_FIELDS:
+            assert source[key] == cost_body.get(key)
     parsed = recovery.parse_recovery_spec(
         {"task_spec": stored["task_spec"]}, "backtest"
     )
     assert parsed is not None
     request = recovery.backtest_request_from_recovery_spec(parsed)
-    assert request.fees == {"rate": 0.001, "flat_per_trade": 0.5}
-    assert request.slippage == "bps"
-    assert request.slippage_bps == 5.0
-    assert request.slippage_default_bps == 2.0
+    for key in _COST_FIELDS:
+        assert getattr(request, key) == cost_body.get(key)
 
 
 @pytest.mark.parametrize(
@@ -4838,6 +4847,25 @@ def test_backtest_run_request_refuses_boolean_fee_values(key):
     with pytest.raises(ValidationError, match="boolean"):
         viewer.http_helpers.BacktestRunRequest(
             strategy="demo", symbols=["AAPL"], fees={key: True}
+        )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"slippage": "none", "slippage_default_bps": 5.0},
+        {"slippage": "bps", "slippage_bps": 5.0, "slippage_default_bps": 2.0},
+        {"slippage_bps": 5.0, "slippage_default_bps": 2.0},
+    ],
+)
+def test_backtest_run_request_refuses_dead_slippage_fallback(fields):
+    """A fallback bps the engine would refuse as dead or contradictory is
+    refused at the request, not at engine run time."""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="slippage_default_bps"):
+        viewer.http_helpers.BacktestRunRequest(
+            strategy="demo", symbols=["AAPL"], **fields
         )
 
 

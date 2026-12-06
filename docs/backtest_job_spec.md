@@ -452,7 +452,10 @@ now chosen per request:
   hand the engine identical parameters. The request is refused with 422 for
   a negative or non-finite value, an unknown `slippage` model or `fees`
   shape, a contradictory pair (`slippage: none`/`zero`/`auto` with
-  `slippage_bps`), or a cost also declared in `parameters` (fee keys
+  `slippage_bps`; `slippage: none`/`zero` with `slippage_default_bps`;
+  `slippage_bps` with `slippage_default_bps`, whose fallback the fixed bps
+  makes dead — the same declarations the engine refuses at run time, and
+  `JobSpec` refuses them too), or a cost also declared in `parameters` (fee keys
   conflict as a group; every other key only with itself; refused even when
   the values are equal — neither side silently wins). Omitting every cost
   field leaves the spec and the legacy command byte-identical to before,

@@ -17,6 +17,7 @@ equity curve and stats must be identical.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from contextlib import contextmanager
@@ -352,11 +353,17 @@ def test_spec_payload_reflects_every_request_field(store):
         parameters={"fast_length": 7, "slow_length": 33, "extra": "x"},
         fees={"rate": 0.002},
         slippage="spread",
-        slippage_bps=4.0,
         slippage_default_bps=1.5,
     )
     spec = viewer_job_spec(request, data_dir=data_root)
     assert spec is not None
+    # One declaration cannot carry both bps fields (the fixed bps makes the
+    # fallback dead), so the fixed-bps field is checked on a second request.
+    fixed_bps_spec = viewer_job_spec(
+        dataclasses.replace(request, slippage="bps", slippage_bps=4.0, slippage_default_bps=None),
+        data_dir=data_root,
+    )
+    assert fixed_bps_spec is not None
 
     checks = {
         # strategy_path resolves to the registry slug, not a path.
@@ -377,7 +384,7 @@ def test_spec_payload_reflects_every_request_field(store):
         # #635: costs map onto the spec's own cost fields.
         "fees": spec.fees == {"rate": 0.002},
         "slippage": spec.slippage == "spread",
-        "slippage_bps": spec.slippage_bps == 4.0,
+        "slippage_bps": fixed_bps_spec.slippage_bps == 4.0,
         "slippage_default_bps": spec.slippage_default_bps == 1.5,
     }
     fields = set(ViewerJobSpecRequest.__dataclass_fields__)
@@ -1079,29 +1086,28 @@ def test_job_viewer_main_cli(store, tmp_path, monkeypatch, capsys):
 
 # ─── Explicit cost fields on the request (#635) ─────────────────────────────
 
-#: A fully-populated cost declaration: every spec cost field set.
+#: A cost declaration with the spread model and its fallback bps. A single
+#: declaration cannot set both ``slippage_bps`` and ``slippage_default_bps``
+#: (the fixed bps makes the fallback dead, which the spec refuses), so the
+#: fixed-bps field is covered by ``_RUNNABLE_COSTS`` below.
 _COSTS: dict[str, Any] = {
     "fees": {"rate": 0.001, "flat_per_trade": 0.5},
-    "slippage": "bps",
-    "slippage_bps": 5.0,
+    "slippage": "spread",
     "slippage_default_bps": 2.0,
 }
-#: A declaration the native engine accepts end to end (it refuses a fixed
-#: ``slippage_bps`` next to ``slippage_default_bps``, so ``_COSTS`` above only
-#: exercises the mapping, never a run).
+#: A fixed-bps declaration the native engine accepts end to end.
 _RUNNABLE_COSTS: dict[str, Any] = {
     "fees": {"rate": 0.001, "flat_per_trade": 0.5},
     "slippage": "bps",
     "slippage_bps": 5.0,
 }
-#: The engine params the same declaration produces — the keys
-#: ``runner.cli run`` reads out of ``--params`` (and ``_engine_parameters``
-#: lays over the strategy defaults on the spec path).
+#: The engine params ``_COSTS`` produces — the keys ``runner.cli run`` reads
+#: out of ``--params`` (and ``_engine_parameters`` lays over the strategy
+#: defaults on the spec path).
 _COST_ENGINE_PARAMS: dict[str, Any] = {
     "fee_rate": 0.001,
     "fee_flat_per_trade": 0.5,
-    "slippage": "bps",
-    "slippage_bps": 5.0,
+    "slippage": "spread",
     "slippage_default_bps": 2.0,
 }
 
@@ -1147,14 +1153,13 @@ def test_cost_fields_map_one_to_one_onto_the_spec_cost_fields(store):
     from runner.job_viewer import viewer_job_spec
 
     data_root, _sha = store
-    spec = viewer_job_spec(_request(**_COSTS), data_dir=data_root)
-    assert spec is not None
-    assert spec.fees == {"rate": 0.001, "flat_per_trade": 0.5}
-    assert spec.slippage == "bps"
-    assert spec.slippage_bps == 5.0
-    assert spec.slippage_default_bps == 2.0
-    # The costs ride the dedicated spec fields, not ``params``.
-    assert spec.params == _VIEWER_PARAMS
+    for costs in (_COSTS, _RUNNABLE_COSTS):
+        spec = viewer_job_spec(_request(**costs), data_dir=data_root)
+        assert spec is not None
+        for key in ("fees", "slippage", "slippage_bps", "slippage_default_bps"):
+            assert getattr(spec, key) == costs.get(key)
+        # The costs ride the dedicated spec fields, not ``params``.
+        assert spec.params == _VIEWER_PARAMS
 
 
 def test_cost_fields_declining_request_still_declines(store):

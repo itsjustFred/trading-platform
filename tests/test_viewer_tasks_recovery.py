@@ -380,16 +380,17 @@ def test_every_helpers_lookup_resolves_on_http_helpers():
     assert missing == []
 
 
-def test_backtest_recovery_spec_round_trips_cost_fields():
+@pytest.mark.parametrize(
+    "costs",
+    [
+        {"fees": {"rate": 0.001, "flat_per_trade": 0.5}, "slippage": "bps", "slippage_bps": 5.0},
+        {"fees": {"rate": 0.001}, "slippage": "spread", "slippage_default_bps": 2.0},
+    ],
+)
+def test_backtest_recovery_spec_round_trips_cost_fields(costs):
     """#635: a recovered/restarted backtest keeps its explicit cost fields."""
     from viewer.tasks import recovery
 
-    costs = {
-        "fees": {"rate": 0.001, "flat_per_trade": 0.5},
-        "slippage": "bps",
-        "slippage_bps": 5.0,
-        "slippage_default_bps": 2.0,
-    }
     spec = {
         "version": 1,
         "kind": "backtest",
@@ -399,10 +400,8 @@ def test_backtest_recovery_spec_round_trips_cost_fields():
     parsed = recovery.parse_recovery_spec({"task_spec": spec}, "backtest")
     assert parsed is not None
     request = recovery.backtest_request_from_recovery_spec(parsed)
-    assert request.fees == costs["fees"]
-    assert request.slippage == "bps"
-    assert request.slippage_bps == 5.0
-    assert request.slippage_default_bps == 2.0
+    for key in ("fees", "slippage", "slippage_bps", "slippage_default_bps"):
+        assert getattr(request, key) == costs.get(key)
 
 
 def test_backtest_recovery_spec_without_cost_fields_has_none():

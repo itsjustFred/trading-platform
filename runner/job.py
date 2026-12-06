@@ -392,8 +392,27 @@ def _normalize_fees_declaration(fees: Any) -> Any:
     return normalized
 
 
-def _check_slippage_declaration(slippage: str | None, slippage_bps: float | None) -> None:
-    """Refuse a slippage model that contradicts a fixed-bps cost."""
+def _check_slippage_declaration(
+    slippage: str | None,
+    slippage_bps: float | None,
+    slippage_default_bps: float | None = None,
+) -> None:
+    """Refuse a slippage declaration the engine would refuse at run time.
+
+    Mirrors ``runner.slippage.resolve_slippage_model`` for the spec's cost
+    fields, so a contradictory or dead declaration fails at validation
+    instead of after the job was dispatched.
+    """
+    if slippage in {"none", "zero"} and slippage_default_bps is not None:
+        raise ValueError(
+            "slippage none/zero declares a gross run; slippage_default_bps "
+            "would be silently ignored"
+        )
+    if slippage_bps is not None and slippage_default_bps is not None:
+        raise ValueError(
+            "slippage_bps fixes the bps for every asset class, so "
+            "slippage_default_bps is a dead fallback; drop one of them"
+        )
     if slippage in {"none", "zero"} and slippage_bps is not None:
         raise ValueError(
             "slippage none/zero conflicts with slippage_bps: the "
@@ -564,7 +583,9 @@ class JobSpec(BaseModel):
     @model_validator(mode="after")
     def _cost_declarations(self) -> "JobSpec":
         self.fees = _normalize_fees_declaration(self.fees)
-        _check_slippage_declaration(self.slippage, self.slippage_bps)
+        _check_slippage_declaration(
+            self.slippage, self.slippage_bps, self.slippage_default_bps
+        )
         return self
 
     @property
@@ -798,7 +819,7 @@ def cost_engine_params(
     """
     cost_params: dict[str, Any] = {}
     cost_params.update(_fee_params_from_spec(_normalize_fees_declaration(fees)))
-    _check_slippage_declaration(slippage, slippage_bps)
+    _check_slippage_declaration(slippage, slippage_bps, slippage_default_bps)
     if slippage is not None:
         cost_params["slippage"] = slippage
     if slippage_bps is not None:

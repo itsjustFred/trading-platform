@@ -148,6 +148,12 @@ def test_single_job_spec_flag(store):
         {"slippage": "none", "slippage_bps": 5.0},
         {"slippage": "auto", "slippage_bps": 5.0},
         {"slippage_bps": -1.0},
+        # The engine refuses these at run time; the spec must refuse them
+        # up front (#635 exposes the fields on the viewer request).
+        {"slippage": "none", "slippage_default_bps": 5.0},
+        {"slippage": "zero", "slippage_default_bps": 5.0},
+        {"slippage": "bps", "slippage_bps": 5.0, "slippage_default_bps": 2.0},
+        {"slippage_bps": 5.0, "slippage_default_bps": 2.0},
         {"slippage_default_bps": -1.0},
         {"signal_exit_fill": "market"},
         {"signal_exit_fill": "open"},  # removed lookahead mode (#153)
