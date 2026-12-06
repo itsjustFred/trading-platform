@@ -2504,6 +2504,16 @@ class BrokerReconciliationManager:
                     }
                 },
             )
+        elif streak == 0 and account_id in self._reports:
+            # The net floor's OWN recovery signal, on the net streak alone:
+            # the report-only per-position findings below cannot gate it, or
+            # an uncleared per-position finding would silence a net floor
+            # that recovered (and an operator watching for the recovery of the
+            # entry halt would never see it).
+            logger.info(
+                "Broker reconciliation recovered",
+                extra={"data": {"account_id": account_id}},
+            )
 
         # The report-only per-position phase runs AFTER the halt machine it can
         # never gate: a legacy book spending the phase's full minute must not delay
@@ -2705,11 +2715,6 @@ class BrokerReconciliationManager:
             self._position_finding_unchanged_since.pop(account_id, None)
             self._position_in_flight_passes.pop(account_id, None)
             self._position_mismatch_page_owed.discard(account_id)
-            if streak == 0 and account_id in self._reports:
-                logger.info(
-                    "Broker reconciliation recovered",
-                    extra={"data": {"account_id": account_id}},
-                )
 
         report = AccountReconciliationReport(
             account_id=account_id,
