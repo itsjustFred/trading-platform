@@ -20,17 +20,17 @@ from fastapi import (
 )
 from sqlmodel import SQLModel
 
-from shared.database import (
+from shared.models import (
+    Service,
+    ServiceStatus,
+    ServiceType,
+)
+from shared.services_store import (
     create_service,
     delete_service,
     get_service,
     list_services,
     update_service_status,
-)
-from shared.models import (
-    Service,
-    ServiceStatus,
-    ServiceType,
 )
 from viewer import http_helpers as _vh
 from viewer.http_helpers import logger

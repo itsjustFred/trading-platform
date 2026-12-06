@@ -12,6 +12,7 @@ import math
 
 import numpy as np
 import pandas as pd
+
 import viewer.routers.backtests
 
 
@@ -58,7 +59,6 @@ def test_indicator_points_survive_non_contiguous_slice():
 
 def test_slice_replay_ohlcv_resets_index_for_downstream_consumers():
     """The replay slice must be safe to feed into label/position consumers."""
-    from viewer import main as viewer_main
 
     df = _frame()
     # Force the keep path (default logic keeps everything for short frames).

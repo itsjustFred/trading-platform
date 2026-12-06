@@ -2,7 +2,7 @@
 
 ``live_deployments`` stores the signal source twice — ``signal_source`` and
 ``signal_source_type`` — and before improvement-run G05 three copies of the
-reconciliation rule lived in ``shared.database`` (the write path, the row
+reconciliation rule lived in the ledger store (the write path, the row
 serializer and the read path), each free to drift. This module holds the single
 definition; every reader and writer of the pair goes through it.
 

@@ -27,8 +27,8 @@ from live_runner.deployment_policy import (
     untradeable_signal_source_reason,
 )
 from shared.constants import normalize_symbols, normalize_timeframe
-from shared.database import LiveDeploymentModel
 from shared.db.core import database_file_for_url
+from shared.db.live_models import LiveDeploymentModel
 from shared.models import LiveDeploymentConfig
 
 #: (strategy_name, account_id): how a YAML deployment and a DB row are matched.

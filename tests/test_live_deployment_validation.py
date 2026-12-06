@@ -20,6 +20,10 @@ import yaml
 
 import viewer.http_helpers
 import viewer.routers.live
+from live_runner.deployments_store import (
+    create_live_deployment,
+    update_live_deployment_account,
+)
 from shared.models import STORED_ROW_CONTEXT, LiveAccountConfig, LiveDeploymentConfig
 
 ACCOUNT_ID = "acc-matrix"
@@ -61,8 +65,8 @@ def _seed_accounts(database) -> None:
 
 def _insert_stored(database, deployment: LiveDeploymentConfig) -> None:
     """Write the row directly, bypassing ``create_live_deployment``'s checks."""
-    from shared.database import LiveDeploymentModel
     from shared.db.core import get_session, init_db
+    from shared.db.live_models import LiveDeploymentModel
 
     init_db()
     with get_session() as session:
@@ -113,7 +117,7 @@ def _reassign_api(monkeypatch, database, spec) -> str | None:
     """PUT /api/live/deployments/{id}/account. Returns the refusal detail.
 
     ``database`` is unused directly: the sandbox fixture has already
-    redirected ``shared.database``, which the endpoint calls.
+    redirected the store modules, which the endpoint calls.
     """
     from fastapi.testclient import TestClient
 
@@ -207,34 +211,32 @@ def _daemon_load(
 
 
 def _db_create(_database, spec) -> str | None:
-    """``shared.database.create_live_deployment`` directly - no viewer.
+    """``live_runner.deployments_store.create_live_deployment`` directly - no viewer.
 
     The DB write helpers compose the same rule functions as
     ``validate_deployment`` but cannot import it (``shared`` must not depend
     on ``live_runner``), so this cell is what proves the two compositions
     cannot drift apart (review S2). Returns the refusal, or None.
     """
-    import shared.database as database_module
 
     try:
-        database_module.create_live_deployment(_stored_deployment(spec))
+        create_live_deployment(_stored_deployment(spec))
     except ValueError as exc:
         return str(exc)
     return None
 
 
 def _db_repoint(database, spec) -> str | None:
-    """``shared.database.update_live_deployment_account`` directly - no viewer.
+    """``live_runner.deployments_store.update_live_deployment_account`` directly - no viewer.
 
     Same drift guard as ``_db_create`` for the re-point write path. Returns
     the refusal, or None.
     """
-    import shared.database as database_module
 
     deployment = _stored_deployment(spec)
     _insert_stored(database, deployment)
     try:
-        database_module.update_live_deployment_account(
+        update_live_deployment_account(
             str(deployment.id), TARGET_ACCOUNT_ID
         )
     except ValueError as exc:
@@ -492,13 +494,12 @@ def test_accounts_env_values_reach_the_validator_at_every_entry_point(
     assert any("LOSS_BREAKER_DAILY_LOSS_FRACTION" in text for text in errors)
 
     # The DB write paths read the same accounts env through
-    # ``shared.database._stockkit_route_env`` - pin it to the malformed map
+    # ``live_runner.deployments_store._stockkit_route_env`` - pin it to the malformed map
     # so a dropped env argument accepts the deployment instead of leaking
     # the real file.
-    import shared.database as database_module
 
     monkeypatch.setattr(
-        database_module, "_stockkit_route_env", lambda: dict(env)
+        "live_runner.deployments_store._stockkit_route_env", lambda: dict(env)
     )
     db_refusal = _db_create(database, spec)
     assert db_refusal is not None
@@ -562,8 +563,6 @@ def test_repoint_resolves_env_scoped_limits_against_the_target_account(
     but the env-scoped loss-breaker limits that will govern the deployment
     afterwards are the target's. A malformed value under the target's env key
     must refuse the re-point; one under the source's must not."""
-    import shared.database as database_module
-
     database, _engine, _data_dir = isolated_db_sandbox
     _seed_accounts(database)
 
@@ -584,7 +583,7 @@ def test_repoint_resolves_env_scoped_limits_against_the_target_account(
         lambda: {target_key: "steep"},
     )
     monkeypatch.setattr(
-        database_module, "_stockkit_route_env", lambda: {target_key: "steep"}
+        "live_runner.deployments_store._stockkit_route_env", lambda: {target_key: "steep"}
     )
     spec = _deployment_spec()
     detail = _reassign_api(monkeypatch, database, spec)
@@ -605,7 +604,7 @@ def test_repoint_resolves_env_scoped_limits_against_the_target_account(
         lambda: {source_key: "steep"},
     )
     monkeypatch.setattr(
-        database_module, "_stockkit_route_env", lambda: {source_key: "steep"}
+        "live_runner.deployments_store._stockkit_route_env", lambda: {source_key: "steep"}
     )
     detail = _reassign_api(monkeypatch, database, spec)
     assert detail is None

@@ -3,7 +3,7 @@
 Both adapters used to carry their own copy of the same four jobs: persist a
 fill, book a broker-side close, raise a reconciliation flag, and derive the
 dedupe key stored on the row. The database primitives live in
-``shared.database``; this module owns the adapter-facing policy on top of them
+the ledger store; this module owns the adapter-facing policy on top of them
 so the two copies cannot drift apart again:
 
 * :func:`record_fill` - the ``save_live_execution`` vs

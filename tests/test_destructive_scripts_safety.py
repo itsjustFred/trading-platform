@@ -18,7 +18,6 @@ import pytest
 from sqlmodel import select
 
 import shared.backtest_store as _backtest_store
-import shared.database as database
 from shared.db import core as _db_core
 from shared.db import models as _db_models
 from shared.models import BacktestMeta, BacktestResult, Trade, TradeExit
@@ -33,7 +32,9 @@ def isolated_db(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(_db_core, "ENGINE", engine)
     monkeypatch.setattr(_db_core, "DATA_DIR", tmp_path)
     monkeypatch.setattr(_db_core, "_DB_INITIALIZED", False)
-    yield database
+    from tests.conftest import _live_database_namespace
+
+    yield _live_database_namespace()
     engine.dispose()
 
 

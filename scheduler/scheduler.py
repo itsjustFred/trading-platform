@@ -12,10 +12,13 @@ from apscheduler.triggers.cron import CronTrigger
 
 from scheduler.jobs.signal_bot_health_check import run as run_signal_bot_health_check
 from scheduler.jobs.weekly_data_refresh import run as run_weekly_data_refresh
-from shared.database import list_services, update_service_status
 from shared.logging import ensure_log_dir, get_logger
 from shared.models import Service, ServiceStatus, ServiceType
 from shared.sentry import capture_exception
+from shared.services_store import (
+    list_services,
+    update_service_status,
+)
 from shared.tasks_store import is_final_task_status, upsert_background_task_record
 
 logger = get_logger("scheduler")
