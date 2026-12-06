@@ -10,6 +10,7 @@ import pandas as pd
 from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE
 from shared.lot_grid import floor_qty_to_step
 from shared.models import EquityPoint, Trade
+from shared.money import MoneyParseError, is_bool_value, parse_money
 
 
 def serialize_meta_value(value: Any) -> Any | None:
@@ -98,10 +99,19 @@ def resolve_bar_spread(row: pd.Series, raw_col: Any) -> float:
         return 0.0
     if raw is None or pd.isna(raw):
         return 0.0
+    if is_bool_value(raw):
+        raise ValueError(
+            f"spread column {col!r} must be numeric, got boolean {raw!r}"
+        )
     try:
-        return max(0.0, float(raw))
+        spread = float(raw)
     except (TypeError, ValueError):
         return 0.0
+    if not math.isfinite(spread):
+        raise ValueError(
+            f"spread column {col!r} must be finite, got {raw!r}"
+        )
+    return max(0.0, spread)
 
 
 #: The four quote columns a two-sided (Dukascopy-style) feed carries. Their
@@ -109,21 +119,147 @@ def resolve_bar_spread(row: pd.Series, raw_col: Any) -> float:
 ASK_COLUMNS = ("ask_open", "ask_high", "ask_low", "ask_close")
 
 
-def _row_value(row: Any, column: str) -> float | None:
-    """Finite float for ``column`` on ``row``, or ``None``."""
+def _row_cell(row: Any, column: str) -> Any:
+    """``row[column]`` for mappings/Series, ``None`` when the cell is absent."""
     try:
-        raw = row.get(column)
-    except (AttributeError, KeyError, TypeError):
-        return None
-    if raw is None or pd.isna(raw):
-        return None
+        return row[column]
+    except (KeyError, TypeError):
+        try:
+            return row.get(column)
+        except (AttributeError, TypeError):
+            return None
+
+
+def _row_timestamp(row: Any) -> Any:
     try:
-        value = float(raw)
+        timestamp = row.get("timestamp")
+    except (AttributeError, TypeError):
+        timestamp = None
+    if timestamp is not None:
+        return timestamp
+    return getattr(row, "name", None)
+
+
+def _bar_price_error(column: str, row: Any, raw: Any) -> ValueError:
+    try:
+        numeric = float(raw)
     except (TypeError, ValueError, OverflowError):
+        detail = "is not a valid price"
+    else:
+        detail = (
+            "is not finite"
+            if not math.isfinite(numeric)
+            else "is not a valid price"
+        )
+    return ValueError(
+        f"{column} at {_row_timestamp(row)!r} {detail}, got {raw!r}"
+    )
+
+
+def _ohlcv_unpriced(row: Any) -> bool:
+    """True when every OHLC cell on ``row`` is present-but-NaN.
+
+    The documented contract for a wholly unpriced bar is "untradable —
+    skipped": every price read degrades to NaN exactly like the earlier
+    ``float()`` read, so comparisons stay False and the fill-bar fail-closed
+    check still fires. A bar with only SOME NaN cells is corrupt instead and
+    :func:`bar_price` refuses it.
+    """
+    for column in ("open", "high", "low", "close"):
+        cell = _row_cell(row, column)
+        if cell is None:
+            return False
+        try:
+            if not bool(pd.isna(cell)):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def bar_price(row: Any, column: str) -> float:
+    """Required OHLC price cell as a finite float, refusing bad coercions.
+
+    ``float(True)`` is ``1.0`` and ``float("nan")``/``float("inf")`` pass
+    every downstream ``> 0``/``isfinite`` comparison trap on the exit and
+    mark-to-market paths, so a present-but-unusable bar price raises a
+    ``ValueError`` naming the field and bar timestamp instead of filling,
+    sizing or marking on a fabricated number (#615). The single exception
+    is a WHOLLY unpriced bar (all four OHLC cells NaN): that bar is skipped
+    by contract, so its NaN cells keep propagating as NaN.
+    """
+    raw = _row_cell(row, column)
+    if is_bool_value(raw):
+        raise _bar_price_error(column, row, raw)
+    if raw is not None:
+        try:
+            is_na = bool(pd.isna(raw))
+        except (TypeError, ValueError):
+            is_na = False
+        if is_na:
+            if _ohlcv_unpriced(row):
+                return float("nan")
+            # Outside the parse try below: this refusal must never be
+            # swallowed by a broadened except clause.
+            raise _bar_price_error(column, row, raw)
+    try:
+        return parse_money(raw)
+    except MoneyParseError as exc:
+        raise _bar_price_error(column, row, raw) from exc
+
+
+def intrabar_price(row: Any, column: str) -> float | None:
+    """OHLC cell on an intrabar sub-bar: ``None`` when unpriced, else finite.
+
+    The intrabar walks document an unpriced sub-bar as "no chronology" — the
+    caller falls back or skips rather than trading a fabricated price — so a
+    missing/NaN cell returns ``None``. Booleans, ``+/-inf`` and unreadable
+    cells are corrupt data, not absence, and raise like :func:`bar_price`
+    (#615).
+    """
+    raw = _row_cell(row, column)
+    if raw is None:
+        # An absent column/cell was a loud KeyError/TypeError under the
+        # earlier float() reads — keep it loud rather than reading it as
+        # "unpriced".
+        raise _bar_price_error(column, row, raw)
+    if is_bool_value(raw):
+        raise _bar_price_error(column, row, raw)
+    try:
+        if bool(pd.isna(raw)):
+            return None
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise _bar_price_error(column, row, raw) from exc
+    if math.isnan(value):
         return None
     if not math.isfinite(value):
-        return None
+        raise _bar_price_error(column, row, raw)
     return value
+
+
+def _row_value(row: Any, column: str) -> float | None:
+    """Usable finite float for ``column`` on ``row``, or ``None`` when absent.
+
+    ``None``/NaN mean "no ask-side value" (sparse two-sided frames are
+    legitimate); a present-but-unusable value raises like :func:`bar_price`
+    so a boolean or corrupt ask quote cannot become ``1.0`` or silently
+    degrade to the bid side (#615).
+    """
+    raw = _row_cell(row, column)
+    if raw is None:
+        return None
+    if is_bool_value(raw):
+        raise _bar_price_error(column, row, raw)
+    try:
+        if bool(pd.isna(raw)):
+            return None
+    except (TypeError, ValueError):
+        pass
+    try:
+        return parse_money(raw)
+    except MoneyParseError as exc:
+        raise _bar_price_error(column, row, raw) from exc
 
 
 def has_ask_side(row: Any) -> bool:
@@ -147,6 +283,12 @@ def frame_has_ask_side(data: pd.DataFrame) -> bool:
     slippage re-resolution, the native adapter's ``price_basis`` and
     signal replay share, so the three can never disagree about whether a
     frame is two-sided.
+
+    Presence probe only: a boolean ``ask_*`` cell still counts as present
+    here, so the frame stays "two-sided" and the per-row :func:`_row_value`
+    read refuses the corrupt cell loudly. Returning False instead would
+    silently reprice the frame as one-sided (ask == bid) — the exact
+    silent degradation #615 removes.
     """
     column_by_lower = {str(col).lower(): col for col in data.columns}
     ask_columns = [
@@ -165,12 +307,15 @@ def _row_numeric_values(row: Any) -> dict[str, float]:
     except (AttributeError, TypeError):
         return values
     for key, raw in items:
-        if raw is None or (isinstance(raw, float) and pd.isna(raw)):
+        if raw is None or is_bool_value(raw):
             continue
         try:
-            values[str(key).lower()] = float(raw)
-        except (TypeError, ValueError):
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
             continue
+        if not math.isfinite(value):
+            continue
+        values[str(key).lower()] = value
     return values
 
 
@@ -227,16 +372,10 @@ def resolve_ask_high_low(row: pd.Series, spread: float) -> tuple[float | None, f
     """
     ask_high = _row_value(row, "ask_high")
     ask_low = _row_value(row, "ask_low")
-    if ask_high is None or ask_low is None:
-        try:
-            base_high = float(row["high"])
-            base_low = float(row["low"])
-        except (KeyError, TypeError, ValueError):
-            return None, None
-        if ask_high is None:
-            ask_high = base_high + spread
-        if ask_low is None:
-            ask_low = base_low + spread
+    if ask_high is None:
+        ask_high = bar_price(row, "high") + spread
+    if ask_low is None:
+        ask_low = bar_price(row, "low") + spread
     return ask_high, ask_low
 
 
@@ -256,10 +395,7 @@ def resolve_ask_price(row: Any, field: str, spread: float) -> float | None:
     explicit = _row_value(row, f"ask_{field}")
     if explicit is not None:
         return explicit
-    try:
-        base = float(row[field])
-    except (KeyError, TypeError, ValueError):
-        return None
+    base = bar_price(row, field)
     if has_ask_side(row):
         # The row's own quoted spread beats a caller-supplied fallback:
         # real ask data is more faithful than a configured assumption.

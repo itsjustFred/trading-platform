@@ -29,8 +29,9 @@ from live_runner.trailing_stops import (
 )
 from risk.engine import RiskEngine
 from risk.models import TradeSignal
+from runner.engine import Order, OrderType, Position
 from runner.engines.contract import usable_exit_price
-from runner.engines.signal_replay_adapter import ReplaySignal
+from runner.engines.signal_replay_adapter import ReplaySignal, SignalReplayAdapter
 from shared.money import is_bool_value
 
 NAN = float("nan")
@@ -730,3 +731,564 @@ def test_caller_fraction_limit_accepts_inf_as_uncapped() -> None:
     assert RiskEngine._caller_fraction_limit(math.inf, "max_notional") == math.inf
     with pytest.raises(ValueError):
         RiskEngine._finite_number(math.inf, "market_price")
+
+
+# ── #615: backtest exit / mark-to-market bar-price coercions ─────────────────
+
+BAR_BAD = [True, np.bool_(True), NAN, INF, NINF, "abc"]
+BAR_TIMESTAMP = "2024-01-01T00:00:00Z"
+
+
+def _ohlcv_row(**overrides) -> pd.Series:
+    row = {
+        "timestamp": pd.Timestamp(BAR_TIMESTAMP),
+        "open": 100.0,
+        "high": 101.0,
+        "low": 99.0,
+        "close": 100.5,
+    }
+    row.update(overrides)
+    return pd.Series(row)
+
+
+def _native_position(direction: str = "LONG") -> Position:
+    return Position(
+        symbol="EURUSD",
+        direction=direction,
+        entry_index=0,
+        entry_time=BAR_TIMESTAMP,
+        entry_price=100.0,
+        order_type="market",
+        quantity=1.0,
+        remaining_qty=1.0,
+        stop_loss=None,
+        take_profit_levels=[],
+        exits=[],
+        mae=0.0,
+        mfe=0.0,
+        meta={},
+    )
+
+
+def _assert_bar_price_refusal(exc_info: pytest.ExceptionInfo, field: str) -> None:
+    message = str(exc_info.value)
+    assert field in message
+    assert "2024-01-01" in message
+
+
+@pytest.mark.parametrize("bad", BAR_BAD)
+def test_native_engine_close_and_mark_reads_refuse_bad_close(bad: object) -> None:
+    """``_close_position``/``_buy_close``/``_update_equity`` used to let
+    ``float(True)`` fill at 1.0 and NaN/inf mark equity silently."""
+    engine = _native_engine()
+    row = _ohlcv_row(close=bad)
+
+    with pytest.raises(ValueError) as exc_info:
+        engine._buy_close(row)
+    _assert_bar_price_refusal(exc_info, "close")
+
+    engine.positions = [_native_position()]
+    with pytest.raises(ValueError) as exc_info:
+        engine._close_position(row, 0, "signal")
+    _assert_bar_price_refusal(exc_info, "close")
+
+    with pytest.raises(ValueError) as exc_info:
+        engine._update_equity(row, 0)
+    _assert_bar_price_refusal(exc_info, "close")
+
+    with pytest.raises(ValueError) as exc_info:
+        engine._mark_to_market_equity(row)
+    _assert_bar_price_refusal(exc_info, "close")
+
+
+@pytest.mark.parametrize("field", ["high", "low"])
+@pytest.mark.parametrize("bad", BAR_BAD)
+def test_native_engine_excursion_equity_and_stop_reads_refuse_bad_range(
+    field: str, bad: object
+) -> None:
+    engine = _native_engine()
+    position = _native_position()
+    engine.positions = [position]
+    row = _ohlcv_row(**{field: bad})
+
+    with pytest.raises(ValueError) as exc_info:
+        engine._record_bar_excursion(position, row)
+    _assert_bar_price_refusal(exc_info, field)
+
+    with pytest.raises(ValueError) as exc_info:
+        engine._update_equity(row, 0)
+    _assert_bar_price_refusal(exc_info, field)
+
+    with pytest.raises(ValueError) as exc_info:
+        engine._check_stops(row, 0, None)
+    _assert_bar_price_refusal(exc_info, field)
+
+
+@pytest.mark.parametrize("bad", BAR_BAD)
+def test_native_engine_open_price_reads_refuse_bad_open(bad: object) -> None:
+    engine = _native_engine()
+    position = _native_position()
+    row = _ohlcv_row(open=bad)
+
+    with pytest.raises(ValueError) as exc_info:
+        engine._buy_open(row)
+    _assert_bar_price_refusal(exc_info, "open")
+
+    with pytest.raises(ValueError) as exc_info:
+        engine._trigger_open(position, row)
+    _assert_bar_price_refusal(exc_info, "open")
+
+    with pytest.raises(ValueError) as exc_info:
+        engine._close_at_open_for_signal(position, row, BAR_TIMESTAMP, 0)
+    _assert_bar_price_refusal(exc_info, "open")
+
+
+def test_native_engine_pending_bar_reads_refuse_bad_values() -> None:
+    engine = _native_engine()
+    market_order = Order(
+        symbol="EURUSD",
+        direction="LONG",
+        order_type=OrderType.MARKET,
+        created_index=0,
+        created_time=BAR_TIMESTAMP,
+        quantity=1.0,
+    )
+    engine.pending_orders = [market_order]
+    bad_high_row = _ohlcv_row(high=True)
+    with pytest.raises(ValueError, match="high"):
+        engine._fill_pending_orders(bad_high_row, 0, None)
+
+    limit_order = Order(
+        symbol="EURUSD",
+        direction="LONG",
+        order_type=OrderType.LIMIT,
+        created_index=0,
+        created_time=BAR_TIMESTAMP,
+        quantity=1.0,
+        limit_price=99.0,
+    )
+    # Intrabar sub-bars keep the documented unpriced=>no-trigger rule: NaN
+    # cannot trigger, while bool/inf/unparseable cells are corrupt and refuse.
+    assert engine._pending_order_triggered(
+        limit_order, _ohlcv_row(low=NAN)
+    ) is False
+    for bad in (True, INF, "abc"):
+        bad_low_row = _ohlcv_row(low=bad)
+        with pytest.raises(ValueError, match="low"):
+            engine._pending_order_triggered(limit_order, bad_low_row)
+
+    position = _native_position()
+    window = pd.DataFrame([_ohlcv_row(high="abc")])
+    with pytest.raises(ValueError, match="high"):
+        engine._intrabar_first_trigger_in_window(position, 95.0, 105.0, window)
+    unpriced = pd.DataFrame([_ohlcv_row(high=NAN, low=NAN)])
+    assert (
+        engine._intrabar_first_trigger_in_window(position, 95.0, 105.0, unpriced)
+        is None
+    )
+
+
+# ── signal replay: mark/equity, protective bars, processed entry price ───────
+
+
+def _adapter_bar(**overrides) -> pd.DataFrame:
+    row = {
+        "timestamp": pd.Timestamp(BAR_TIMESTAMP),
+        "open": 100.0,
+        "high": 101.0,
+        "low": 99.0,
+        "close": 100.5,
+    }
+    row.update(overrides)
+    return pd.DataFrame([row])
+
+
+def _adapter_position(**overrides) -> SimpleNamespace:
+    position = SimpleNamespace(
+        direction="LONG",
+        entry_price=100.0,
+        entry_time=pd.Timestamp(BAR_TIMESTAMP),
+        entry_bar_index=0,
+        quantity=1.0,
+        signal_entry_price=100.0,
+        stop_loss=None,
+        take_profit=None,
+        initial_stop_loss=None,
+        initial_take_profit=None,
+        risk_amount=None,
+        risk_percent=None,
+        timeframe="1m",
+        source="test",
+        signal_time=pd.Timestamp(BAR_TIMESTAMP),
+        signal_metadata={},
+        last_checked_at=pd.Timestamp(BAR_TIMESTAMP),
+        trailing_updates=0,
+        mae=0.0,
+        mfe=0.0,
+    )
+    for key, value in overrides.items():
+        setattr(position, key, value)
+    return position
+
+
+@pytest.mark.parametrize("bad", BAR_BAD)
+def test_signal_replay_mark_and_sizing_reads_refuse_bad_close(bad: object) -> None:
+    adapter = SignalReplayAdapter(
+        fee_params={"fees": "zero"}, slippage_params={"slippage": "none"}
+    )
+    position = _adapter_position()
+    frames = {"AAPL": _adapter_bar(close=bad)}
+    as_of = pd.Timestamp("2024-01-01T00:01:00Z")
+
+    with pytest.raises(ValueError) as exc_info:
+        adapter._open_position_notionals({"AAPL": position}, frames, as_of)
+    _assert_bar_price_refusal(exc_info, "close")
+
+    with pytest.raises(ValueError) as exc_info:
+        adapter._sizing_account_balance(
+            open_positions={"AAPL": position},
+            realized_pnl=0.0,
+            frames=frames,
+            as_of=as_of,
+        )
+    _assert_bar_price_refusal(exc_info, "close")
+
+
+@pytest.mark.parametrize("field", ["open", "high", "low"])
+@pytest.mark.parametrize("bad", BAR_BAD)
+def test_signal_replay_protective_bar_reads_refuse_bad_ohlc(
+    field: str, bad: object
+) -> None:
+    adapter = SignalReplayAdapter(
+        fee_params={"fees": "zero"}, slippage_params={"slippage": "none"}
+    )
+    position = _adapter_position()
+    bar = _adapter_bar(**{field: bad}).iloc[0]
+
+    with pytest.raises(ValueError) as exc_info:
+        adapter._check_protective_exit_bar(position, bar, 0)
+    _assert_bar_price_refusal(exc_info, field)
+
+
+@pytest.mark.parametrize(
+    "bad", [True, np.bool_(True), NAN, INF, NINF, "abc", 0.0, -1.0]
+)
+def test_signal_replay_processed_entry_price_is_refused(bad: object) -> None:
+    """The signal-processor output bypassed ``ReplaySignal.from_payload``'s
+    #601 guards: ``float(True)`` became a 1.0 entry and NaN/inf passed."""
+    adapter = SignalReplayAdapter(
+        fee_params={"fees": "zero"}, slippage_params={"slippage": "none"}
+    )
+    adapter.signal_processor = SimpleNamespace(
+        process_signal=lambda _raw, _context: SimpleNamespace(
+            action="buy",
+            entry_price=bad,
+            stop_loss=None,
+            take_profit=None,
+            timeframe="1m",
+            metadata={},
+        )
+    )
+    signal = ReplaySignal(
+        timestamp=pd.Timestamp(BAR_TIMESTAMP),
+        symbol="AAPL",
+        action="buy",
+        entry_price=100.0,
+        timeframe="1m",
+    )
+
+    frame = _adapter_bar()
+    with pytest.raises(ValueError, match=r"processed\.entry_price"):
+        adapter._apply_signal_processor(signal, frame)
+
+
+# ── #615 follow-up: wholly-unpriced bars, ask-side helpers, run-level fills ──
+
+
+def _unpriced_row() -> pd.Series:
+    return _ohlcv_row(open=NAN, high=NAN, low=NAN, close=NAN)
+
+
+def test_native_engine_wholly_unpriced_bar_keeps_skip_semantics() -> None:
+    """A bar whose four OHLC cells are ALL NaN is the documented
+    "untradable — skipped" case the reference-strategy parity tests pin:
+    reads degrade to NaN exactly like the earlier ``float()`` coercion, so
+    comparisons stay False and the fill-bar fail-closed check still fires.
+    A PARTIALLY NaN bar is corrupt instead and refuses (covered above)."""
+    engine = _native_engine()
+    engine.positions = [_native_position()]
+    row = _unpriced_row()
+
+    assert math.isnan(engine._buy_open(row))
+    engine._check_stops(row, 0, None)
+    engine._update_equity(row, 0)
+    assert math.isnan(engine._mark_to_market_equity(row))
+
+    limit_order = Order(
+        symbol="EURUSD",
+        direction="LONG",
+        order_type=OrderType.LIMIT,
+        created_index=0,
+        created_time=BAR_TIMESTAMP,
+        quantity=1.0,
+        limit_price=99.0,
+    )
+    assert engine._pending_order_triggered(limit_order, row) is False
+
+
+@pytest.mark.parametrize("field", ["high", "low"])
+@pytest.mark.parametrize("bad", BAR_BAD)
+def test_native_engine_short_excursion_and_equity_refuse_bad_range(
+    field: str, bad: object
+) -> None:
+    """The SHORT branch of ``_record_bar_excursion``/``_update_equity``
+    reads the same bar prices through the ask-aware fallback — it must
+    refuse the same bad cells the LONG branch does."""
+    engine = _native_engine()
+    position = _native_position("SHORT")
+    engine.positions = [position]
+    row = _ohlcv_row(**{field: bad})
+
+    with pytest.raises(ValueError) as exc_info:
+        engine._record_bar_excursion(position, row)
+    _assert_bar_price_refusal(exc_info, field)
+
+    with pytest.raises(ValueError) as exc_info:
+        engine._update_equity(row, 0)
+    _assert_bar_price_refusal(exc_info, field)
+
+
+@pytest.mark.parametrize("bad", BAR_BAD)
+def test_signal_replay_trailing_stop_close_refuses_bad_close(bad: object) -> None:
+    """``_apply_trailing_stop`` fed ``float(bar["close"])`` into the risk
+    engine's trailing-stop math — the same fabricated-quote hole."""
+    adapter = SignalReplayAdapter(
+        fee_params={"fees": "zero"}, slippage_params={"slippage": "none"}
+    )
+    position = _adapter_position(
+        symbol="AAPL",
+        signal_metadata={
+            "trailing_sl_config": {"mode": "percent", "percent": 0.01}
+        },
+    )
+    bar = _adapter_bar(close=bad).iloc[0]
+
+    with pytest.raises(ValueError) as exc_info:
+        adapter._apply_trailing_stop(position, bar)
+    _assert_bar_price_refusal(exc_info, "close")
+
+
+@pytest.mark.parametrize("field", ["high", "low"])
+@pytest.mark.parametrize("bad", BAR_BAD)
+def test_signal_replay_short_excursion_refuses_bad_range(
+    field: str, bad: object
+) -> None:
+    position = _adapter_position(direction="SHORT")
+    bar = _adapter_bar(**{field: bad}).iloc[0]
+
+    with pytest.raises(ValueError) as exc_info:
+        SignalReplayAdapter._update_excursions(position, bar)
+    _assert_bar_price_refusal(exc_info, field)
+
+
+def _replay_frame(closes: list[float]) -> pd.DataFrame:
+    count = len(closes)
+    return pd.DataFrame(
+        {
+            "timestamp": pd.date_range(
+                "2026-01-01T00:00:00Z", periods=count, freq="1min"
+            ),
+            "open": [100.0] * count,
+            "high": [101.0] * count,
+            "low": [99.0] * count,
+            "close": closes,
+            "volume": [1000] * count,
+        }
+    )
+
+
+def _replay_buy_signal() -> ReplaySignal:
+    return ReplaySignal.from_payload(
+        {
+            "timestamp": "2026-01-01T00:00:00Z",
+            "symbol": "AAPL",
+            "action": "buy",
+            "entry_price": 100.0,
+            "stop_loss": 50.0,
+            "take_profit": 200.0,
+            "timeframe": "1m",
+            "source": "csv:signals.csv",
+        },
+        default_timeframe="1m",
+    )
+
+
+def _replay_adapter() -> SignalReplayAdapter:
+    return SignalReplayAdapter(
+        fee_params={"fees": "zero"},
+        slippage_params={"slippage": "none"},
+        default_timeframe="1m",
+    )
+
+
+def _run_replay_frame(frame: pd.DataFrame) -> None:
+    _replay_adapter().run(
+        signals=[_replay_buy_signal()],
+        ohlcv_by_symbol={"AAPL": frame},
+        timeframe="1m",
+        backtest_start="2026-01-01",
+        backtest_end="2026-01-01",
+    )
+
+
+def test_signal_replay_fill_bar_close_refuses_non_finite() -> None:
+    """The entry fill reads ``bar_price(fill_bar, "close")`` — an inf close
+    must refuse, not size a position on a fabricated quote."""
+    frame = _replay_frame([INF, 100.5, 100.5])
+    with pytest.raises(ValueError, match="close"):
+        _run_replay_frame(frame)
+
+
+def test_signal_replay_end_of_data_close_refuses_non_finite() -> None:
+    """The end-of-data exit marks the last bar's close — an inf close must
+    refuse instead of booking an infinite PnL."""
+    frame = _replay_frame([100.5, 100.5, INF])
+    with pytest.raises(ValueError, match="close"):
+        _run_replay_frame(frame)
+
+
+def test_signal_replay_prepare_ohlcv_refuses_boolean_prices() -> None:
+    """``_prepare_ohlcv`` coerces with ``pd.to_numeric`` before any
+    ``bar_price`` read — a boolean cell would silently become 1.0/0.0, so
+    the corrupt column is refused up front (#615)."""
+    frame = _adapter_bar(close=True)
+    with pytest.raises(ValueError, match="close"):
+        SignalReplayAdapter._prepare_ohlcv(frame)
+
+    missing = _adapter_bar().drop(columns=["close"])
+    with pytest.raises(ValueError, match="close"):
+        SignalReplayAdapter._prepare_ohlcv(missing)
+
+
+# ── #615 follow-up: ask-side and spread helpers refuse corrupt cells ────────
+
+
+def test_shared_ask_helpers_refuse_corrupt_cells() -> None:
+    """``frame_has_ask_side`` stays a coarse presence probe, but the per-row
+    readers must agree with it: a boolean ``ask_*`` cell is corrupt data
+    (``_row_value`` raises) and a corrupt bid cell under a real ask side
+    refuses through ``bar_price`` — never a fabricated 1.0 quote."""
+    from runner.engines._shared import (
+        bar_spread_units,
+        has_ask_side,
+        resolve_ask_price,
+        resolve_bar_spread,
+    )
+
+    bool_ask = _ohlcv_row(ask_open=True)
+    with pytest.raises(ValueError, match="ask_open"):
+        has_ask_side(bool_ask)
+
+    corrupt_base = _ohlcv_row(open=True, ask_high=101.5, ask_low=98.5)
+    with pytest.raises(ValueError, match="open"):
+        resolve_ask_price(corrupt_base, "open", 0.0)
+
+    # A boolean bid cell is not a spread observation: skipping it must not
+    # fabricate an ask-minus-bid difference out of 1.0-vs-nothing.
+    bool_bid = _ohlcv_row(
+        open=True, high=101.0, low=99.0, close=100.5, ask_open=1.0001
+    )
+    assert bar_spread_units(bool_bid) is None
+
+    spread_row = _ohlcv_row(spread=True)
+    with pytest.raises(ValueError, match="spread"):
+        resolve_bar_spread(spread_row, "spread")
+    inf_spread_row = _ohlcv_row(spread=INF)
+    with pytest.raises(ValueError, match="spread"):
+        resolve_bar_spread(inf_spread_row, "spread")
+
+
+# ── #615 follow-up: pin the READ field, not just the refusal ─────────────────
+# Mutation testing survived wrong-field reads (``bar_price(row, "close")``
+# where ``"open"``/``"high"``/``"low"`` belonged): refusal tests cannot tell
+# them apart, so these assert the value the engine actually used.
+
+
+def test_native_engine_open_side_reads_use_open_not_close() -> None:
+    engine = _native_engine()
+    position = _native_position()
+    row = _ohlcv_row(open=100.0, high=101.0, low=99.0, close=105.0)
+
+    assert engine._buy_open(row) == 100.0
+    assert engine._trigger_open(position, row) == 100.0
+
+    engine.positions = [position]
+    engine._close_at_open_for_signal(position, row, BAR_TIMESTAMP, 0)
+    assert position.exits[-1].price == pytest.approx(100.0)
+
+
+def test_native_engine_long_excursion_uses_high_for_favorable() -> None:
+    engine = _native_engine()
+    position = _native_position()
+    row = _ohlcv_row(open=100.0, high=105.0, low=95.0, close=101.0)
+
+    engine._record_bar_excursion(position, row)
+    assert position.mfe == pytest.approx(5.0)
+    assert position.mae == pytest.approx(-5.0)
+
+
+def test_signal_replay_protective_exit_reads_high_for_take_profit() -> None:
+    adapter = SignalReplayAdapter(
+        fee_params={"fees": "zero"}, slippage_params={"slippage": "none"}
+    )
+    position = _adapter_position(
+        symbol="AAPL", stop_loss=None, take_profit=101.5
+    )
+    bar = _adapter_bar(open=100.0, high=102.0, low=99.0, close=100.0).iloc[0]
+
+    trade = adapter._check_protective_exit_bar(position, bar, 0)
+    assert trade is not None
+    assert trade.exit_reason == "take_profit"
+
+
+def test_signal_replay_short_excursion_uses_low_for_favorable() -> None:
+    position = _adapter_position(direction="SHORT", entry_price=100.0)
+    bar = _adapter_bar(open=100.0, high=105.0, low=95.0, close=97.0).iloc[0]
+
+    SignalReplayAdapter._update_excursions(position, bar)
+    assert position.mfe == pytest.approx(5.0)
+    assert position.mae == pytest.approx(-5.0)
+
+
+def test_signal_replay_run_levels_use_close_not_open() -> None:
+    """The entry fill and the end-of-data exit both read the bar CLOSE —
+    pin the value so a wrong-field read cannot pass silently."""
+    frame = _replay_frame([100.5, 100.5, 102.0])
+    adapter = _replay_adapter()
+    result = adapter.run(
+        signals=[_replay_buy_signal()],
+        ohlcv_by_symbol={"AAPL": frame},
+        timeframe="1m",
+        backtest_start="2026-01-01",
+        backtest_end="2026-01-01",
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(100.5)
+    assert trade.exits[-1].price == pytest.approx(102.0)
+
+
+def test_resolve_ask_high_low_fallback_refuses_corrupt_base() -> None:
+    """When one ask side is explicit and the other falls back to bid +
+    spread, the bid cell goes through ``bar_price`` — a corrupt base must
+    refuse, not become ``float(True) == 1.0`` ask liquidity."""
+    from runner.engines._shared import resolve_ask_high_low
+
+    bad_high = _ohlcv_row(high=True, ask_low=98.5)
+    with pytest.raises(ValueError, match="high"):
+        resolve_ask_high_low(bad_high, 0.1)
+
+    bad_low = _ohlcv_row(low=NAN, ask_high=101.5)
+    with pytest.raises(ValueError, match="low"):
+        resolve_ask_high_low(bad_low, 0.1)
