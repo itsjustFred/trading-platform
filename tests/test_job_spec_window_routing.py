@@ -707,9 +707,6 @@ def test_unregistered_strategy_path_falls_back(
 
 
 def test_non_native_engine_instance_falls_back(store_root: Path) -> None:
-    class _OtherEngine(NativeAdapter):
-        pass
-
     route = job_trials.route_window_config(
         _request(), strategy=STRATEGY_FILE, engine=SimpleNamespace(name="native")  # type: ignore[arg-type]
     )
@@ -869,3 +866,284 @@ def test_ledger_logs_each_fallback_reason_once(
 
     assert ledger.as_payload()["fallback_reasons"] == {"engine_knob_not_in_spec": 3}
     assert sum("legacy engine-config path" in r.getMessage() for r in caplog.records) == 1
+
+
+# ─── Field coverage: every EngineRunRequest field is carried or forces a fallback ──
+#
+# ``route_window_config`` rebuilds the engine config from a hand-written spec,
+# so a request field the spec payload forgets is silently dropped on the routed
+# path while the legacy path keeps it. Both tests below fail on such a drop;
+# the inventory additionally fails when a NEW ``EngineRunRequest`` field has no
+# entry here, so whoever adds a knob must decide how a window run carries it.
+
+#: field -> overrides that set it to a NON-default value, for fields the spec
+#: carries: the routed config must equal the legacy config built from the
+#: same request.
+_CARRIED_FIELDS: dict[str, dict[str, Any]] = {
+    # The only name the legacy builder resolves for the native engine; the
+    # routing engine gate (``engine_not_expressible``) is pinned separately.
+    "engine_name": {"engine_name": "native"},
+    "symbols": {"symbols": (SYMBOL,)},  # the store holds one symbol; every case uses it
+    "timeframe": {"timeframe": "1h"},  # likewise one timeframe in the store
+    "start_date": {"start_date": "2024-01-02"},
+    "end_date": {"end_date": "2024-02-20"},
+    "initial_capital": {"initial_capital": 50_000.0},
+    "risk_per_trade_pct": {"risk_per_trade_pct": 0.02},
+    "max_position_exposure_pct": {"max_position_exposure_pct": 0.5},
+    "max_leverage": {"max_leverage": 2.0},
+    "modeling_resolution": {"modeling_resolution": "main_timeframe"},
+    "signal_exit_fill": {"signal_exit_fill": "close"},
+    "warmup_start": {"warmup_start": "2023-12-15"},
+    "data_dir": {"data_dir": "<store_root>"},
+    "parameters": {"parameters": {**BASE_PARAMETERS, "fast_length": 7}},
+    "rules": {"rules": {"loss_breaker": {"daily_loss_fraction": 0.05}}},
+}
+#: field -> (overrides, reason) for fields the spec cannot carry: the window
+#: run must stay on the legacy path, marked with ``reason``.
+_FALLBACK_FIELDS: dict[str, tuple[dict[str, Any], str]] = {
+    "strategy_name": ({"strategy_name": "renamed"}, "request_not_canonical"),
+    "allow_fallback_stop": ({"allow_fallback_stop": False}, "engine_knob_not_in_spec"),
+    "reject_missing_stop": ({"reject_missing_stop": True}, "engine_knob_not_in_spec"),
+    "require_explicit_column_roles": (
+        {"require_explicit_column_roles": True},
+        "engine_knob_not_in_spec",
+    ),
+    "fixed_risk_max_total_exposure": (
+        {"fixed_risk_max_total_exposure": 1.0},
+        "engine_knob_not_in_spec",
+    ),
+    "fixed_risk_max_positions": ({"fixed_risk_max_positions": 2}, "engine_knob_not_in_spec"),
+    "data_source": ({"data_source": "elsewhere"}, "engine_knob_not_in_spec"),
+}
+
+
+def _resolved(overrides: dict[str, Any], store_root: Path) -> dict[str, Any]:
+    return {k: (str(store_root) if v == "<store_root>" else v) for k, v in overrides.items()}
+
+
+def test_every_engine_run_request_field_is_carried_or_falls_back() -> None:
+    import dataclasses
+
+    declared = {f.name for f in dataclasses.fields(EngineRunRequest)}
+    classified = set(_CARRIED_FIELDS) | set(_FALLBACK_FIELDS)
+    assert declared == classified, (
+        "EngineRunRequest changed: decide how a window run carries "
+        f"{sorted(declared - classified)} (carry it in runner.job_trials._route's "
+        f"spec payload or gate it with a fallback reason); stale entries: "
+        f"{sorted(classified - declared)}"
+    )
+    assert not set(_CARRIED_FIELDS) & set(_FALLBACK_FIELDS)
+
+
+@pytest.mark.parametrize("field_name", sorted(_CARRIED_FIELDS))
+def test_each_carried_request_field_reaches_the_routed_config(
+    store_root: Path, field_name: str
+) -> None:
+    request = _request(**_resolved(_CARRIED_FIELDS[field_name], store_root))
+
+    route = job_trials.route_window_config(request, strategy=STRATEGY_FILE)
+
+    assert (route.route, route.reason) == (job_trials.ROUTE_JOB_SPEC, None)
+    _assert_same_engine_config(route.config, build_backtest_config(request))
+
+
+@pytest.mark.parametrize("field_name", sorted(_FALLBACK_FIELDS))
+def test_each_uncarried_request_field_forces_a_marked_fallback(
+    store_root: Path, field_name: str
+) -> None:
+    overrides, reason = _FALLBACK_FIELDS[field_name]
+    request = _request(**overrides)
+
+    route = job_trials.route_window_config(request, strategy=STRATEGY_FILE)
+
+    assert (route.route, route.reason) == (job_trials.ROUTE_LEGACY, reason)
+    assert _config_fields(route.config) == _config_fields(build_backtest_config(request))
+
+
+def test_routed_config_equals_legacy_with_every_knob_non_default(store_root: Path) -> None:
+    """All spec-carried knobs off their defaults at once, compared field by field."""
+    overrides: dict[str, Any] = {}
+    for name in (
+        "initial_capital",
+        "risk_per_trade_pct",
+        "max_position_exposure_pct",
+        "max_leverage",
+        "signal_exit_fill",
+        "warmup_start",
+        "rules",
+        "parameters",
+        "start_date",
+        "end_date",
+    ):
+        overrides.update(_CARRIED_FIELDS[name])
+    request = _request(**overrides)
+
+    route = job_trials.route_window_config(request, strategy=STRATEGY_FILE)
+    legacy = build_backtest_config(request)
+
+    assert (route.route, route.reason) == (job_trials.ROUTE_JOB_SPEC, None)
+    routed_fields, legacy_fields = _config_fields(route.config), _config_fields(legacy)
+    for name, expected in legacy_fields.items():
+        assert routed_fields[name] == expected, name
+    # The non-default values actually reached the engine config (a request that
+    # silently normalised back to defaults would make the comparison vacuous).
+    assert route.config.initial_capital == 50_000.0
+    assert route.config.max_leverage == 2.0
+    assert route.config.max_position_exposure_pct == 0.5
+    assert route.config.warmup_start == "2023-12-15"
+    assert route.config.rules is not None and route.config.rules.loss_breaker is not None
+    _assert_same_engine_config(route.config, legacy)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"symbols": ("parity",)},
+        {"start_date": "2024-01-02T09:15:00Z"},
+    ],
+)
+def test_non_canonical_spelling_keeps_the_legacy_config(
+    store_root: Path, overrides: dict[str, Any]
+) -> None:
+    """The spec canonicalises symbol/timeframe/bound spellings, which would make
+    the routed payload differ from the legacy one; such a request stays legacy
+    (marked), so routed and legacy payloads never differ by spelling."""
+    request = _request(**overrides)
+
+    route = job_trials.route_window_config(request, strategy=STRATEGY_FILE)
+
+    assert route.reason == "request_not_canonical"
+    assert _config_fields(route.config) == _config_fields(build_backtest_config(request))
+
+
+def test_alias_timeframe_is_refused_by_the_legacy_builder_not_rescued(
+    store_root: Path,
+) -> None:
+    """``BacktestConfig`` refuses ``H1``; the spec would have rewritten it to
+    ``1h`` and run. Routing must not accept what the legacy path refuses."""
+    with pytest.raises(ValueError, match="timeframe"):
+        job_trials.route_window_config(_request(timeframe="H1"), strategy=STRATEGY_FILE)
+
+
+# ─── Fault visibility: a code bug is never relabelled silently ───────────────
+
+
+def test_unexpected_store_error_is_logged_with_its_traceback(
+    store_root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def boom(*args: Any, **kwargs: Any) -> bool:
+        raise TypeError("pin logic bug")
+
+    monkeypatch.setattr(job_trials, "_pinned_matches_legacy", boom)
+    ledger = job_trials.RoutingLedger()
+    with caplog.at_level("WARNING", logger="runner.job_trials"):
+        route = job_trials.route_window_config(
+            _request(), strategy=STRATEGY_FILE, ledger=ledger
+        )
+
+    assert (route.route, route.reason) == ("legacy", "store_fault")
+    errors = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1
+    assert errors[0].exc_info is not None and errors[0].exc_info[0] is TypeError
+
+
+def test_expected_store_fault_is_marked_without_an_error_log(
+    store_root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A manifest the spec cannot read is a data fault, not a code bug."""
+    monkeypatch.setattr(
+        job_trials,
+        "_manifest_sha",
+        lambda *a, **k: (_ for _ in ()).throw(rjob.JobSpecError("manifest unreadable")),
+    )
+    with caplog.at_level("WARNING", logger="runner.job_trials"):
+        route = job_trials.route_window_config(_request(), strategy=STRATEGY_FILE)
+
+    assert (route.route, route.reason) == ("legacy", "store_fault")
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+def test_builder_error_is_logged_and_marked_spec_invalid(
+    store_root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def boom(*args: Any, **kwargs: Any) -> EngineRunRequest:
+        raise ValueError("builder regression")
+
+    monkeypatch.setattr(job_trials, "job_engine_request", boom)
+    with caplog.at_level("WARNING", logger="runner.job_trials"):
+        route = job_trials.route_window_config(
+            _request(), strategy=STRATEGY_FILE, ledger=job_trials.RoutingLedger()
+        )
+
+    assert (route.route, route.reason) == ("legacy", "spec_invalid")
+    errors = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1
+    assert errors[0].exc_info is not None and errors[0].exc_info[0] is ValueError
+
+
+def test_invalid_spec_is_marked_without_an_error_log(
+    store_root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A spec the contract refuses (naive bound) is the expected spec_invalid."""
+    with caplog.at_level("WARNING", logger="runner.job_trials"):
+        route = job_trials.route_window_config(
+            _request(start_date="2024-01-02T09:15:00"), strategy=STRATEGY_FILE
+        )
+
+    assert route.reason == "spec_invalid"
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+# ─── The ledger is required to publish a routing payload ─────────────────────
+
+
+def test_active_routing_payload_outside_a_ledger_block_fails_loudly() -> None:
+    with pytest.raises(RuntimeError, match="routing_ledger"):
+        job_trials.active_routing_payload()
+
+
+def test_active_routing_payload_inside_a_ledger_block_reports_its_counts(
+    store_root: Path,
+) -> None:
+    with job_trials.routing_ledger():
+        job_trials.route_window_config(_request(), strategy=STRATEGY_FILE)
+        job_trials.route_window_config(_request(allow_fallback_stop=False), strategy=STRATEGY_FILE)
+        payload = job_trials.active_routing_payload()
+
+    assert payload == {
+        "job_spec": 1,
+        "legacy": 1,
+        "fallback_reasons": {"engine_knob_not_in_spec": 1},
+    }
+
+
+# ─── _slug_for_file: the slug must resolve back to the SAME file ─────────────
+
+
+def _write_strategy(root: Path, folder: str, name: str) -> Path:
+    path = root / folder / f"{folder}.py"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        f"STRATEGY_META = {{'name': {name!r}, 'version': '1.0', 'parameters': {{}}}}\n"
+        "def generate_signals(df, params):\n    return df\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_slug_that_resolves_to_another_file_is_not_expressible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``zzz``'s slug is also the display name of the earlier-sorting ``aaa``, so
+    ``find_strategy_entry("zzz")`` returns ``aaa`` — a spec carrying that slug
+    would run a different file."""
+    root = tmp_path / "strategies"
+    collider = _write_strategy(root, "aaa", "zzz")
+    target = _write_strategy(root, "zzz", "zzz")
+    monkeypatch.setattr(job_trials, "DEFAULT_STRATEGIES_DIR", root)
+    job_trials._SLUG_CACHE.clear()
+
+    assert job_trials._slug_for_file(str(target.resolve()), 1) is None
+    # The colliding file is itself the first match for its own slug and the
+    # display-name alias is not its slug, so it round-trips.
+    assert job_trials._slug_for_file(str(collider.resolve()), 2) == "aaa"

@@ -46,15 +46,31 @@ reason (never silently — the marker lands in the result payload and the log):
     intrabar timeframe the pinned source does not select.
 ``store_fault``
     a store/manifest/frame read raised; the legacy path re-reads the same
-    store and reports its own error.
+    store and reports its own error. An error that is NOT a data fault
+    (anything but ``OSError``/``JobSpecError``/``ValueError``) is a code bug
+    in the routing itself: it is still marked, but logged at ERROR with its
+    traceback so it is never mistaken for a store problem.
 ``spec_invalid``
     the assembled ``JobSpec`` failed validation (an unparseable or non-UTC
-    window bound, an out-of-range knob).
+    window bound, an out-of-range knob). A failure of the shared builder
+    (:func:`runner.job.job_engine_request`) after a valid spec is a code bug
+    and is logged at ERROR with its traceback.
+``request_not_canonical``
+    the spec cannot reproduce the request's own spelling of a carried field:
+    a symbol or timeframe alias (``eurusd``, ``H1``), a window bound the spec
+    re-renders (``...Z``), or a ``strategy_name`` that is not the registry
+    slug. Routing would make the payload differ from the legacy one by
+    spelling alone, so the request stays legacy. The check compares every
+    ``EngineRunRequest`` field the spec round-trip is supposed to carry, so
+    a field the spec payload drops lands here too instead of running on a
+    different engine config.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import logging
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -67,6 +83,7 @@ import runner.job as rjob
 from runner.engines._shared import frame_has_ask_side
 from runner.engines.base import BacktestConfig, EngineAdapter
 from runner.engines.contract import resolve_intrabar_timeframe
+from runner.engines.rules import BacktestRuleSet
 from runner.engines.native_adapter import NativeAdapter
 from runner.job import JobSpec, JobSpecError, job_engine_request
 from runner.run_request import EngineRunRequest, build_backtest_config
@@ -97,9 +114,21 @@ REASON_STRATEGY = "strategy_unresolvable"
 REASON_DATA_SHAPE = "data_shape"
 REASON_STORE_FAULT = "store_fault"
 REASON_SPEC_INVALID = "spec_invalid"
+REASON_NOT_CANONICAL = "request_not_canonical"
 
 _SPEC_SIGNAL_EXIT_FILLS = frozenset({"next_open", "close"})
 _EXPRESSIBLE_ENGINES = frozenset({"native", "platform"})
+
+#: ``EngineRunRequest`` fields the spec round-trip does NOT have to reproduce
+#: verbatim: ``engine_name`` is decided by the engine gate (the spec says
+#: ``platform``), ``data_dir`` becomes the resolved data root, ``data_source``
+#: is a fallback knob (the spec pins the source itself), and ``parameters``
+#: are re-resolved by ``_engine_parameters``. Every OTHER field must come back
+#: from ``job_engine_request`` equal to what the caller asked for (see
+#: :func:`_not_echoed`), so a field the spec payload drops — or a new request
+#: field nobody wired into the spec — can never run on a different engine
+#: config than the legacy path would build.
+_SPEC_REBUILT_FIELDS = frozenset({"engine_name", "data_dir", "data_source", "parameters"})
 
 
 @dataclass
@@ -119,10 +148,14 @@ class RoutingLedger:
         first = reason not in self.fallback_reasons
         self.fallback_reasons[reason] = self.fallback_reasons.get(reason, 0) + 1
         if first:
-            logger.warning(
+            # A code bug caught on the way to a fallback keeps its traceback:
+            # the reason code alone would read like a data or spec problem.
+            logger.log(
+                logging.ERROR if route.error is not None else logging.WARNING,
                 "window run kept on the legacy engine-config path (%s); "
                 "see runner.job_trials for the reason codes",
                 reason,
+                exc_info=route.error,
             )
 
     def as_payload(self) -> dict[str, Any]:
@@ -150,9 +183,20 @@ def routing_ledger() -> Iterator[RoutingLedger]:
 
 
 def active_routing_payload() -> dict[str, Any]:
-    """The active ledger's payload (empty counts outside a ledger block)."""
+    """The active ledger's payload.
+
+    Raises outside a :func:`routing_ledger` block: an all-zero payload would
+    read as "this study routed nothing" for a runner that merely forgot the
+    block, and the audit marker exists to be trusted.
+    """
     ledger = _ACTIVE_LEDGER.get()
-    return (ledger or RoutingLedger()).as_payload()
+    if ledger is None:
+        raise RuntimeError(
+            "active_routing_payload() called outside a routing_ledger() block; "
+            "wrap the study in `with routing_ledger():` or pass an explicit "
+            "RoutingLedger"
+        )
+    return ledger.as_payload()
 
 
 @dataclass(frozen=True)
@@ -163,6 +207,9 @@ class WindowRoute:
     route: str
     reason: str | None = None
     job: JobSpec | None = None
+    #: The unexpected exception behind a fallback (a code bug, not a data or
+    #: spec refusal); the ledger logs it with its traceback.
+    error: BaseException | None = None
 
 
 def route_window_config(
@@ -187,16 +234,26 @@ def route_window_config(
     route = _route(request, strategy=strategy, engine=engine)
     if target is not None:
         target.record(route)
+    elif route.error is not None:
+        logger.error(
+            "window run kept on the legacy engine-config path (%s)",
+            route.reason,
+            exc_info=route.error,
+        )
     return route
 
 
 def _legacy(
-    request: EngineRunRequest, engine: EngineAdapter | None, reason: str
+    request: EngineRunRequest,
+    engine: EngineAdapter | None,
+    reason: str,
+    error: BaseException | None = None,
 ) -> WindowRoute:
     return WindowRoute(
         config=build_backtest_config(request, engine=engine),
         route=ROUTE_LEGACY,
         reason=reason,
+        error=error,
     )
 
 
@@ -233,7 +290,7 @@ def _route(
         return _legacy(request, engine, REASON_STRATEGY)
 
     data_root = Path(request.data_dir) if request.data_dir else rjob.DATA_DIR
-    pin, pin_reason = _data_pin(
+    pin, pin_reason, pin_error = _data_pin(
         data_root,
         request.symbols[0],
         request.timeframe,
@@ -242,7 +299,7 @@ def _route(
         request.end_date,
     )
     if pin is None:
-        return _legacy(request, engine, pin_reason or REASON_DATA_SHAPE)
+        return _legacy(request, engine, pin_reason or REASON_DATA_SHAPE, pin_error)
     source, manifest_sha = pin
 
     payload: dict[str, Any] = {
@@ -265,22 +322,49 @@ def _route(
     }
     try:
         job = JobSpec.model_validate(payload)
+    except ValidationError:
+        # An invalid spec means the spec contract cannot hold this run; the
+        # legacy builder then either runs it or raises its own error.
+        return _legacy(request, engine, REASON_SPEC_INVALID)
+    try:
         spec_request = job_engine_request(
             job,
             strategy_path=rjob.resolve_strategy_path(job.strategy),
             data_root=data_root,
         )
-    except (ValidationError, ValueError):
-        # An invalid spec means the spec contract cannot hold this run; the
-        # legacy builder then either runs it or raises its own error.
-        # ``JobSpecError`` needs no clause of its own: it derives from
-        # ``ValueError``, so the parent class catches it.
-        return _legacy(request, engine, REASON_SPEC_INVALID)
+    except ValueError as exc:
+        # A VALID spec the shared builder then refuses is a regression in the
+        # builder, not a property of the run: every window would take this
+        # exit. Keep the legacy build but surface the traceback.
+        return _legacy(request, engine, REASON_SPEC_INVALID, exc)
+    if _not_echoed(request, spec_request):
+        return _legacy(request, engine, REASON_NOT_CANONICAL)
     return WindowRoute(
         config=build_backtest_config(spec_request, engine=engine),
         route=ROUTE_JOB_SPEC,
         job=job,
     )
+
+
+def _not_echoed(request: EngineRunRequest, spec_request: EngineRunRequest) -> list[str]:
+    """Names of the request fields the spec round-trip did not reproduce.
+
+    Empty when ``spec_request`` (built by ``job_engine_request``) carries every
+    field of ``request`` that the spec is meant to carry, spelled the way the
+    caller spelled it. ``rules`` compares as the validated rule set (a mapping
+    and its model are the same rules).
+    """
+    differing: list[str] = []
+    for item in dataclasses.fields(EngineRunRequest):
+        name = item.name
+        if name in _SPEC_REBUILT_FIELDS:
+            continue
+        asked, built = getattr(request, name), getattr(spec_request, name)
+        if name == "rules" and isinstance(asked, Mapping):
+            asked = BacktestRuleSet.model_validate(asked)
+        if asked != built:
+            differing.append(name)
+    return differing
 
 
 # ─── Strategy / data resolution ──────────────────────────────────────────────
@@ -450,8 +534,11 @@ def _data_pin(
     modeling_resolution: str,
     start: str,
     end: str,
-) -> tuple[tuple[str, str] | None, str | None]:
-    """``((source, manifest_sha), None)`` or ``(None, reason)``.
+) -> tuple[tuple[str, str] | None, str | None, BaseException | None]:
+    """``((source, manifest_sha), None, None)`` or ``(None, reason, error)``.
+
+    ``error`` is set only for an UNEXPECTED exception (a code bug rather than
+    a store fault), so the caller can log it with its traceback.
 
     A spec pins ONE source, while the legacy window run resolves every
     timeframe unfiltered. The run is expressible only when the pinned source
@@ -461,14 +548,14 @@ def _data_pin(
     the spec path.
     """
     if normalize_timeframe(str(timeframe or "").strip()) not in STORE_TIMEFRAMES:
-        return None, REASON_DATA_SHAPE
+        return None, REASON_DATA_SHAPE, None
     try:
         base = ohlcv_store.find_dataset(data_root, symbol, timeframe)
         if base is None:
-            return None, REASON_DATA_SHAPE
+            return None, REASON_DATA_SHAPE, None
         source = str(base.source or "").strip()
         if not source:
-            return None, REASON_DATA_SHAPE
+            return None, REASON_DATA_SHAPE, None
         intrabar = resolve_intrabar_timeframe(timeframe, modeling_resolution)
         for candidate in dict.fromkeys([timeframe, *([intrabar] if intrabar else [])]):
             if not _pinned_matches_legacy(
@@ -481,9 +568,12 @@ def _data_pin(
                 start=start,
                 end=end,
             ):
-                return None, REASON_DATA_SHAPE
-        return (source, _manifest_sha(data_root, source)), None
-    except JobSpecError:
-        return None, REASON_STORE_FAULT
-    except Exception:  # noqa: BLE001  # except-kind: best-effort - any store fault means inexpressible
-        return None, REASON_STORE_FAULT
+                return None, REASON_DATA_SHAPE, None
+        return (source, _manifest_sha(data_root, source)), None, None
+    except (OSError, ValueError):
+        # A store/manifest/frame that cannot be read or parsed (``JobSpecError``
+        # is a ``ValueError``): the legacy path re-reads the same store and
+        # reports its own error.
+        return None, REASON_STORE_FAULT, None
+    except Exception as exc:  # noqa: BLE001  # except-kind: best-effort - the legacy path still runs, but the bug is reported
+        return None, REASON_STORE_FAULT, exc
