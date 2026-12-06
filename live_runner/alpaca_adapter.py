@@ -862,6 +862,24 @@ async def _reread_book_until_clear(
     return orders, False
 
 
+def _order_has_executed_qty(order: Any) -> bool:
+    """Whether ``order`` states executed quantity, failing closed.
+
+    A positive ``filled_qty`` - or one that cannot be read - means the order
+    executed at least partly, so a cancel of it is not a fill-less
+    retirement (#562, Opus bundle 131 D1/D2). An absent value reads as
+    nothing executed, the same as an explicit zero.
+    """
+    raw_filled = _order_attr(order, "filled_qty", None)
+    try:
+        filled = parse_optional(raw_filled)
+    except MoneyParseError:
+        return True
+    if filled is None:
+        return False
+    return not math.isfinite(filled) or filled > 0
+
+
 def _is_definite_broker_rejection(exc: BaseException) -> bool:
     """Whether ``exc`` proves the broker answered and refused the order.
 
@@ -6468,6 +6486,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             failed: list[str] = []
             named: set[str] = set()
             cancel_accepted: set[str] = set()
+            refs_by_order: dict[str, set[str]] = {}
+            executed: set[str] = set()
             for order in orders:
                 if _order_symbol(order) != wanted_symbol:
                     continue
@@ -6480,12 +6500,20 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 )
                 if not matched:
                     continue
-                named |= {ref for ref in (order_id, client_order_id) if ref in refs}
+                order_refs = {
+                    ref for ref in (order_id, client_order_id) if ref in refs
+                }
+                named |= order_refs
                 if order_id is None:
                     unidentified.append(
                         f"order:{client_order_id or _order_attr(order, 'id', None)!r}"
                     )
                     continue
+                refs_by_order[order_id] = order_refs
+                if _order_has_executed_qty(order):
+                    # Partially filled before the cancel: acted on, but not a
+                    # fill-less retirement (Opus bundle 131 D1).
+                    executed |= order_refs
                 reprotect_plan = await self._pending_partial_fill_plan(
                     client, order, wanted_symbol
                 )
@@ -6537,18 +6565,41 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 except Exception as exc:  # except-kind: money-decision
                     failed.append(f"verify:{exc}")
                 else:
+                    listed: set[str] = set()
                     for item in _still_listed(remaining):
                         item_id = str(_control_order_id(_order_attr(item, "id")))
+                        listed.add(item_id)
                         if _order_status(item) == "pending_cancel":
                             pending_cancel.append(item_id)
                         else:
                             failed.append(item_id)
+                    # An order that left the listing either settled cancelled
+                    # or FILLED instead - an accepted cancel can lose that
+                    # race, and both vanish alike. Each is read by id: only
+                    # ``canceled``/``expired`` with nothing executed is a
+                    # fill-less retirement; anything else is ``executed``,
+                    # and an unreadable one is ``failed`` (Opus bundle 131
+                    # D2).
+                    for cleared_id in sorted(cancel_accepted - listed):
+                        try:
+                            settled = await asyncio.to_thread(
+                                client.get_order_by_id, cleared_id
+                            )
+                        except Exception as exc:  # except-kind: money-decision
+                            failed.append(f"verify:{cleared_id}:{exc}")
+                            continue
+                        if _order_status(settled) not in {
+                            "canceled",
+                            "expired",
+                        } or _order_has_executed_qty(settled):
+                            executed |= refs_by_order.get(cleared_id, set())
         return ControlOutcome(
             completed=completed,
             unidentified=tuple(unidentified),
             failed=tuple(failed),
             pending_cancel=tuple(sorted(pending_cancel)),
             unmatched=tuple(sorted(refs - named)),
+            executed=tuple(sorted(executed)),
         )
 
     @staticmethod

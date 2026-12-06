@@ -354,7 +354,9 @@ _CONTROL_OUTCOME_DESCRIBE_LABELS = {
 #: success count itself and the tolerated ``pending_cancel`` bucket. Named
 #: once so a future outcome bucket is classified deliberately - a new field
 #: defaults to blocking ``complete``, never to tolerated.
-_COMPLETE_NEUTRAL_FIELDS = frozenset({"completed", "pending_cancel", "unmatched"})
+_COMPLETE_NEUTRAL_FIELDS = frozenset(
+    {"completed", "pending_cancel", "unmatched", "executed"}
+)
 
 
 @dataclass(frozen=True)
@@ -393,6 +395,11 @@ class ControlOutcome:
                       FILLED just before the cancel, so it does not prove a retirement
                       (#562, Opus bundle 129 B2). A row's refs carry both its signal id and
                       its broker id, so one ref of a cancelled order is often unmatched.
+    ``executed``      refs naming an order this named cancel acted on that carried executed
+                      quantity - partially filled before the cancel, or filled instead of
+                      cancelling. Neutral like ``unmatched`` (the lot exists and is a
+                      position now), but not a fill-less retirement: the runner never
+                      frees such a row's cap slot (#562, Opus bundle 131 D1/D2).
 
     ``complete`` is the contract: a caller may only treat the account as stopped/flat when the
     sweep was complete. A partial sweep must be retried or escalated, never recorded as enforced.
@@ -413,6 +420,7 @@ class ControlOutcome:
     pending_cancel: tuple[str, ...] = ()
     unknown: tuple[str, ...] = ()
     unmatched: tuple[str, ...] = ()
+    executed: tuple[str, ...] = ()
 
     @property
     def complete(self) -> bool:
@@ -1035,8 +1043,10 @@ class BaseLiveAdapter(ABC):
         silent no-op for "the orders are gone".
 
         An implementation MUST report every ref that named no listed working
-        order it could act on in ``ControlOutcome.unmatched``, and an
-        accepted cancel still listed as cancelling in ``pending_cancel``. The
+        order it could act on in ``ControlOutcome.unmatched``, an accepted
+        cancel still listed as cancelling in ``pending_cancel``, and every
+        ref of an order it acted on that carried executed quantity (before
+        or instead of the cancel) in ``executed``. The
         internal strategy runner treats a ref that is neither unmatched nor
         outstanding as a proven retirement (#562, Opus bundle 130), so an
         adapter that leaves ``unmatched`` empty fails open there.

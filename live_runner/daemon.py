@@ -190,6 +190,7 @@ from live_runner.loss_breaker import (
     set_accounts_env_file,
 )
 from live_runner.pending_entries import (
+    PENDING_ENTRY_SUPERSEDES_KEY,
     is_pending_entry_signal,
     pending_cancel_targets_by_symbol,
     pending_entry_spec,  # noqa: F401 - entry gate delegates via daemon attrs
@@ -3117,6 +3118,20 @@ async def submit_order_with_risk(
         raise ValueError(
             "pending-entry signals require the leased submission path "
             "(pre-submit supersede); submit_order_with_risk refuses them"
+        )
+    # #562 decision (k)(a): a ``pending_entry_supersedes`` stamp frees cap
+    # slots only because the leased path's pre-submit hook proves the
+    # supersede cancel. Without that hook the stamp is dropped, so the
+    # superseded pendings keep their slots (Opus bundle 131 N1).
+    if PENDING_ENTRY_SUPERSEDES_KEY in (signal.metadata or {}):
+        signal = signal.model_copy(
+            update={
+                "metadata": {
+                    key: value
+                    for key, value in (signal.metadata or {}).items()
+                    if key != PENDING_ENTRY_SUPERSEDES_KEY
+                }
+            }
         )
     # Runtime init stays OFF this path (see ``prepare_order_with_risk``).
     async with _broker_mutation() as admitted:

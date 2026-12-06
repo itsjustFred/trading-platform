@@ -2585,6 +2585,10 @@ def test_control_outcome_outstanding_covers_every_unresolved_bucket() -> None:
     # STOPPED stamp or a kill-switch sweep (#562, Opus bundle 129 B2).
     assert ControlOutcome(unmatched=("o-5",)).complete is True
     assert ControlOutcome(unmatched=("o-5",)).outstanding is False
+    # ``executed`` is neutral too: the lot exists and is handled as a
+    # position; only the runner's retirement proof reads it (bundle 131 D1).
+    assert ControlOutcome(completed=1, executed=("o-6",)).complete is True
+    assert ControlOutcome(completed=1, executed=("o-6",)).outstanding is False
 
 
 def test_entry_cancel_refs_read_alerts_on_every_incident(
@@ -6136,6 +6140,100 @@ def test_a_supersede_cancel_that_matched_nothing_refuses_the_entry(
 
     assert adapter.cancelled, "supersede never cancelled"
     assert sent == [], f"new pending submitted beside a filled one: {sent}"
+
+
+def test_a_supersede_cancel_of_an_executed_pending_refuses_the_entry(
+    isolated_db, tmp_path
+) -> None:
+    """Opus bundle 131 D1/D2: the counted, fill-less pending partially filled
+    (or filled instead of cancelling) before the supersede cancel; the cancel
+    acted on it, but its refs come back ``executed``. Its slot was freed as
+    fill-less, so the hook refuses the new entry."""
+    from live_runner.base_adapter import ControlOutcome
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    async def executed_cancel(order_refs, *, symbol):
+        refs = {str(ref) for ref in order_refs}
+        adapter.cancelled.append(refs)
+        adapter.working -= refs
+        return ControlOutcome(completed=1, executed=tuple(sorted(refs)))
+
+    adapter.cancel_orders = executed_cancel  # type: ignore[method-assign]
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert adapter.cancelled, "supersede never cancelled"
+    assert sent == [], f"new pending submitted beside an executed one: {sent}"
+
+
+def test_an_executed_exit_cancel_refuses_the_same_bar_reentry(
+    isolated_db, tmp_path
+) -> None:
+    """Opus bundle 131 D1/D2, exit-sweep twin: the exit sweep's cancel acted
+    on the pending but it had executed quantity, so it is not reported as
+    retired and the same-bar re-entry's hook refuses."""
+    from live_runner.base_adapter import ControlOutcome
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    class _ExecutedCancel(PendingCancelRecordingAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            refs = {str(ref) for ref in order_refs}
+            self.cancelled.append(refs)
+            self.working -= refs
+            return ControlOutcome(completed=1, executed=tuple(sorted(refs)))
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _ExecutedCancel(
+        {old_id, "old-bo"},
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _exit_and_pending_strategy, isolated_db
+    )
+    assert [s.metadata.get("signal_intent") for s in sent] == ["exit"], sent
+
+
+@pytest.mark.parametrize("old_action", ["buy", "sell"])
+def test_an_executed_expiry_cancel_refuses_the_same_pass_rearm(
+    isolated_db, tmp_path, old_action
+) -> None:
+    """Opus bundle 131 D1/D2, expiry-sweep twin."""
+    from live_runner.base_adapter import ControlOutcome
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action=old_action,
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="old-bo",
+        expiry_time="2020-01-01T00:00:00+00:00",
+    )
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    async def executed_cancel(order_refs, *, symbol):
+        refs = {str(ref) for ref in order_refs}
+        adapter.cancelled.append(refs)
+        adapter.working -= refs
+        return ControlOutcome(completed=1, executed=tuple(sorted(refs)))
+
+    adapter.cancel_orders = executed_cancel  # type: ignore[method-assign]
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+    assert adapter.cancelled, "expiry sweep never cancelled"
+    assert sent == [], f"re-arm submitted over an executed pending: {sent}"
 
 
 def _exit_and_huge_expiry_strategy(df: pd.DataFrame, params: dict[str, Any]):

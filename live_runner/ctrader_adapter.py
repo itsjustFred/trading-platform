@@ -6892,6 +6892,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         # Refs that named a listed working order on their own symbol; the
         # rest are reported ``unmatched`` (Opus bundle 129 B2).
         named: set[str] = set()
+        # Refs of an acted-on order that states executed volume: not a
+        # fill-less retirement (Opus bundle 131 D1).
+        executed: set[str] = set()
         for order in getattr(reconcile_res, "order", []) or []:
             order_id = self._positive_int(getattr(order, "orderId", 0))
             client_order_id = str(getattr(order, "clientOrderId", "") or "").strip()
@@ -6982,10 +6985,17 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             # clientOrderId (#519) must leave the row's refs ``unmatched``,
             # or the runner counts the filled pending as retired (Opus bundle
             # 130 C1).
+            order_refs: set[str] = set()
             if matched_by_client:
-                named.add(client_order_id)
+                order_refs.add(client_order_id)
             if matched_by_id:
-                named.add(str(order_id))
+                order_refs.add(str(order_id))
+            named |= order_refs
+            stated_executed = self._stated_order_cumulative_volume(order)
+            if stated_executed is not None and (
+                not math.isfinite(stated_executed) or stated_executed > 0
+            ):
+                executed |= order_refs
             if matched_by_id and not matched_by_client:
                 # Reaching here with an id-only match means the order's
                 # clientOrderId is empty, so nothing on the order itself
@@ -7041,6 +7051,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             failed=tuple(failed),
             unknown=tuple(unknown),
             unmatched=tuple(sorted(all_refs - named)),
+            executed=tuple(sorted(executed)),
         )
 
     async def cancel_orphaned_protections(self) -> ControlOutcome:

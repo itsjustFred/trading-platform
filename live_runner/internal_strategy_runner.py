@@ -977,7 +977,14 @@ class InternalStrategyRunner:
         # cancel's own listing (Opus bundle 129 B2). Only refs that named an
         # order the cancel acted on count; a row is retired when any of its
         # refs did.
-        return {str(ref) for ref in refs} - set(outcome.unmatched)
+        # Refs whose order carried executed quantity (partially filled
+        # before the cancel, or filled instead of cancelling) are not a
+        # fill-less retirement either (Opus bundle 131 D1/D2).
+        return (
+            {str(ref) for ref in refs}
+            - set(outcome.unmatched)
+            - set(outcome.executed)
+        )
 
     # ── pending (resting stop/limit) entries — #527 ──────────────────────
 
@@ -1442,7 +1449,9 @@ class InternalStrategyRunner:
             # Refs that named no listed working order are not proven retired:
             # the expired pending may have filled just before the cancel
             # (Opus bundle 129 B2).
-            return expired_refs - set(outcome.unmatched)
+            return (
+                expired_refs - set(outcome.unmatched) - set(outcome.executed)
+            )
         if outcome is not None and outcome.outstanding:
             logger.error(
                 "Internal strategy expiry left pending entry orders uncancelled",
@@ -1539,16 +1548,27 @@ class InternalStrategyRunner:
         # bundle 130 C2). Same rule as the exit and expiry sweeps: a row is
         # retired only when one of its refs named an order the cancel acted
         # on.
+        # A fill-less target whose order the cancel found EXECUTED
+        # (partially filled before the cancel, or filled instead of
+        # cancelling) is unproven too: the cap freed its slot as fill-less
+        # (Opus bundle 131 D1/D2). A target already booked with fills was
+        # never subtracted, so its execution hides nothing.
         unmatched = set(outcome.unmatched)
+        executed = set(outcome.executed)
         unproven = [
             order
             for order in targets
             if self._pending_order_refs(order) <= unmatched
+            or (
+                not order.has_booked_fills
+                and bool(self._pending_order_refs(order) & executed)
+            )
         ]
         if unproven:
             logger.error(
-                "Pending-entry supersede matched no working order for a "
-                "target; it may have filled, so the entry is refused",
+                "Pending-entry supersede could not prove a target retired "
+                "fill-less (no working order matched, or it had executed); "
+                "the entry is refused",
                 extra={
                     "data": {
                         "deployment_id": str(deployment.id),

@@ -6705,8 +6705,13 @@ def test_cancel_orders_reports_a_refused_cancel_as_failed() -> None:
         client.cancelled.append(order_id)
         if order_id == "o1":
             raise RuntimeError("broker refused the cancel")
-        # An accepted cancel settles: the order leaves the open listing, which
-        # the post-cancel re-read checks (#562 bundle 130 C3).
+        # An accepted cancel settles: the order leaves the open listing and
+        # stays readable by id as ``canceled``, which the post-cancel re-read
+        # checks (#562 bundle 130 C3, bundle 131 D2).
+        for order in client.orders:
+            if order.id == order_id:
+                order.status = "canceled"
+                client.history[order.id] = order
         client.orders = [order for order in client.orders if order.id != order_id]
 
     client.cancel_order_by_id = _cancel
@@ -6811,6 +6816,92 @@ def test_cancel_orders_reprotects_partial_fill_as_oco() -> None:
     assert request.take_profit.limit_price == pytest.approx(160.0)
     assert request.stop_loss.stop_price == pytest.approx(144.89)
     assert request.client_order_id == f"{entry_id}-reprotect"
+
+
+def test_cancel_orders_reports_a_partially_filled_parent_as_executed() -> None:
+    """A pending that partially filled before its cancel is acted on (its
+    remainder cancelled, its fill re-protected) but it is NOT a fill-less
+    retirement: its refs come back ``executed`` so the runner never frees its
+    slot (#562, Opus bundle 131 D1). ``executed`` is neutral, like
+    ``unmatched``: the sweep is still complete."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _FakeTradingClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+
+    outcome = asyncio.run(_adapter(client).cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert outcome.completed == 1
+    assert entry_id in outcome.executed
+    assert outcome.outstanding is False
+
+
+def test_cancel_orders_reports_an_accepted_cancel_that_filled_as_executed(
+    monkeypatch,
+) -> None:
+    """Alpaca accepts the DELETE, then the order FILLS instead of cancelling.
+    It leaves the open listing just like a cancelled one, so the settle
+    re-read clears - the read by id shows ``filled``, and the ref is
+    ``executed``, never a proven retirement (#562, Opus bundle 131 D2)."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+
+    class _FillsInstead(_FakeTradingClient):
+        def cancel_order_by_id(self, order_id: str) -> None:
+            self.cancelled.append(order_id)
+            for order in list(self.orders):
+                if order.id == order_id:
+                    order.status = "filled"
+                    order.filled_qty = 1.0
+                    self.orders = [o for o in self.orders if o is not order]
+                    self.history[order.id] = order
+
+    client = _FillsInstead(orders=[_FakeOrder("entry-1", "AAPL", "buy")])
+
+    outcome = asyncio.run(
+        _adapter(client).cancel_orders({"entry-1"}, symbol="AAPL")
+    )
+
+    assert outcome.executed == ("entry-1",), outcome
+    retired = {"entry-1"} - set(outcome.unmatched) - set(outcome.executed)
+    assert not retired
+
+
+def test_cancel_orders_a_settled_cancel_is_not_executed(monkeypatch) -> None:
+    """The ordinary case stays a proven retirement: the cancel settles
+    ``canceled`` with nothing filled, so nothing is ``executed``."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    client = _FakeTradingClient(orders=[_FakeOrder("entry-1", "AAPL", "buy")])
+
+    outcome = asyncio.run(
+        _adapter(client).cancel_orders({"entry-1"}, symbol="AAPL")
+    )
+
+    assert outcome.completed == 1
+    assert outcome.executed == ()
+    assert not outcome.outstanding
+
+
+def test_cancel_orders_an_unreadable_settled_order_fails_closed(monkeypatch) -> None:
+    """The order cleared the listing but cannot be read by id: whether it
+    was cancelled or filled is unknown, so the outcome is outstanding
+    (``failed`` with a ``verify:`` reason)."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+
+    class _Unreadable(_FakeTradingClient):
+        def get_order_by_id(self, order_id: str, request: object = None):
+            raise RuntimeError("503")
+
+    client = _Unreadable(orders=[_FakeOrder("entry-1", "AAPL", "buy")])
+
+    outcome = asyncio.run(
+        _adapter(client).cancel_orders({"entry-1"}, symbol="AAPL")
+    )
+
+    assert outcome.outstanding
+    assert any(item.startswith("verify:") for item in outcome.failed), outcome
 
 
 def test_cancel_orders_partial_fill_reprotect_failure_alerts(

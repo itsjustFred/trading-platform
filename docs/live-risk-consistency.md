@@ -128,14 +128,17 @@ engine does, and it stamps their signal ids into the signal's metadata
 (`live_runner/pending_entries.py::PENDING_ENTRY_SUPERSEDES_KEY`). The entry
 gate (`live_runner/entry_gate.py::EntryGate._without_superseded_pendings`)
 then frees exactly those slots in the account `max_positions` and the
-attributed `max_deployment_positions` counts - but only for the submitting
+attributed `max_deployment_positions` counts, and in the `max_total_exposure`
+risk-at-stake estimate that charges each pending `max_risk_per_trade` - but only for the submitting
 deployment's own working pendings the read actually counted, so a stamp
 naming a sibling's order or a dead one frees nothing, and a malformed stamp
 frees nothing. A cancel/replace at the cap therefore goes out as the backtest
 would replace it. It stays safe because the pre-submit supersede hook refuses
 the entry unless the cancel of every superseded pending is proven (nothing
-outstanding, and no target whose refs all came back unmatched - it may have
-filled), so a freed slot can never hide a fill. A signal without the stamp
+outstanding, no target whose refs all came back unmatched - it may have
+filled - and no fill-less target whose order the cancel found executed,
+partially before the cancel or filled instead of it), so a freed slot can
+never hide a fill. The hookless `submit_order_with_risk` path drops the stamp. A signal without the stamp
 (any non-runner source) keeps the old, conservative count.
 
 Risk policy comes exclusively from deployment/runtime config (`RiskConfig`), state

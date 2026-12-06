@@ -5780,6 +5780,23 @@ def test_a_filled_pendings_protection_echo_is_not_a_named_match(monkeypatch) -> 
     assert set(outcome.unmatched) == {"sig-1", "55"}, outcome
 
 
+def test_cancel_orders_reports_a_partially_executed_pending_as_executed(
+    monkeypatch,
+) -> None:
+    """A pending with executed volume is cancelled (its remainder) but it is
+    not a fill-less retirement: its refs come back ``executed`` (#562, Opus
+    bundle 131 D1)."""
+    order = _book_order(3, order_type=2, client_order_id="sig-3")
+    order.executedVolume = 1000
+    adapter, cancelled = _cancel_test_adapter(monkeypatch, [order])
+
+    outcome = asyncio.run(adapter.cancel_orders({"sig-3", "3"}, symbol="EURUSD"))
+
+    assert cancelled == [3]
+    assert set(outcome.executed) == {"sig-3", "3"}
+    assert not outcome.outstanding
+
+
 def test_cancel_orders_unresolvable_symbol_is_unidentified(monkeypatch) -> None:
     adapter, cancelled = _cancel_test_adapter(monkeypatch, [_book_order(9, symbol_id=999)])
 

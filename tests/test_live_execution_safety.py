@@ -2774,8 +2774,9 @@ def test_a_supersede_stamp_frees_its_own_pending_slot_at_the_caps(
     deployment's working pendings from the account and deployment counts -
     engine parity for a cancel/replace at the cap. The pre-submit hook still
     refuses the entry unless that cancel is proven, so the freed slot cannot
-    hide a fill."""
-    from live_runner.daemon import submit_order_with_risk
+    hide a fill. Measured through ``prepare_order_with_risk`` - the gate the
+    leased (hooked) path runs."""
+    from live_runner.daemon import prepare_order_with_risk
 
     database = isolated_db
     caps: dict[str, Any] = {"max_positions": 1}
@@ -2788,13 +2789,34 @@ def test_a_supersede_stamp_frees_its_own_pending_slot_at_the_caps(
     )
     adapter = _PositionsAdapter(working={resting_id, "bo-1"})
 
-    asyncio.run(
-        submit_order_with_risk(
+    prepared, _qty = asyncio.run(
+        prepare_order_with_risk(
             adapter, deployment, _stamped_signal(deployment, [resting_id])
         )
     )
 
-    assert adapter.submitted_signal is not None
+    assert prepared is not None
+
+
+def test_the_hookless_chokepoint_ignores_a_supersede_stamp(isolated_db):
+    """``submit_order_with_risk`` has no pre-submit hook to prove the
+    supersede cancel, so it drops the stamp: the superseded pending keeps its
+    slot and the entry is refused at the cap (Opus bundle 131 N1)."""
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=1)
+    _seed_account_deployments(database, deployment)
+    resting_id = _persist_pending_entry(database, str(deployment.id))
+    adapter = _PositionsAdapter(working={resting_id})
+
+    with pytest.raises(PositionLimitError):
+        asyncio.run(
+            submit_order_with_risk(
+                adapter, deployment, _stamped_signal(deployment, [resting_id])
+            )
+        )
+    assert adapter.submitted_signal is None
 
 
 def test_a_supersede_stamp_never_frees_a_siblings_pending(isolated_db):

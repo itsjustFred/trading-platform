@@ -1274,6 +1274,13 @@ remainder resolves: the filled part is a broker position AND the unfilled
 remainder is still a working order. Only ledger-tracked pendings count — a
 working entry order placed manually at the broker consumes no cap slot,
 while manual positions do count through the position read.
+One exception (#562 decision (k)(a)): an internal-strategy signal that
+supersedes this deployment's own fill-less resting pendings carries their
+ids (`pending_entry_supersedes`), and the gate frees exactly those slots in
+the position counts and the risk-at-stake estimate, because the pre-submit
+hook then cancels them and refuses the entry unless every cancel is proven
+fill-less. The hookless `submit_order_with_risk` path drops the stamp. See
+`docs/live-risk-consistency.md`.
 An unreadable ledger or working-order read refuses the entry with
 `UnreadableWorkingOrdersError` and an ERROR alert
 (`alert=working_pending_entries_unreadable`), the same fail-closed rule as
