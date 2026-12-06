@@ -2022,12 +2022,11 @@ def _build_diagnostics_payload(
 
 
 def _load_base_backtest(backtest_id: str) -> BacktestResult:
-    path = BACKTESTS_DIR / f"{backtest_id}.trades.json"
-    if not path.exists():
-        raise FileNotFoundError(f"Base backtest {backtest_id!r} not found at {path}")
-    loaded = backtest_store.load(path)
+    # The id goes through the store's contained id branch — a traversal-shaped
+    # id resolves to None instead of joining a path outside BACKTESTS_DIR.
+    loaded = backtest_store.load(backtest_id, backtests_dir=BACKTESTS_DIR)
     if loaded is None:
-        raise FileNotFoundError(f"Base backtest {backtest_id!r} not found at {path}")
+        raise FileNotFoundError(f"Base backtest {backtest_id!r} not found")
     return loaded
 
 

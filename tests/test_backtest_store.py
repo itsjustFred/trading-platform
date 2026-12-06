@@ -80,9 +80,10 @@ def test_save_sqlite_failure_keeps_artifact_and_raises_typed_error(
 
     monkeypatch.setattr(backtest_store, "save_result_to_sqlite", boom)
     target = tmp_path / "bt-partial.trades.json"
+    result = _result("bt-partial")
 
     with pytest.raises(BacktestSqlitePersistError):
-        save(_result("bt-partial"), path=target)
+        save(result, path=target)
 
     assert target.is_file()
 
@@ -96,9 +97,10 @@ def test_save_artifact_failure_never_touches_sqlite(
         backtest_store, "save_result_to_sqlite", lambda r: calls.append(r)
     )
 
+    result = _result("bt-no-artifact")
     with pytest.raises(OSError):
         # A directory where the file must go: the artifact write fails.
-        save(_result("bt-no-artifact"), path=tmp_path)
+        save(result, path=tmp_path)
 
     assert calls == []
 
