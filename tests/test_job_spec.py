@@ -380,6 +380,20 @@ def test_only_a_bare_multi_symbol_engine_is_refused():
     assert str(engine_error.value) == LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE
 
 
+def test_loss_breaker_single_symbol_message_exact_text():
+    # Mutation survivor #26: the test above only checks that the raised
+    # message equals the constant. This test pins the EXACT literal text
+    # so that any drift between the constant and the docs is caught.
+    expected = (
+        "rules.loss_breaker requires a single-symbol TradeEngine: the engine "
+        "measures the breaker on its own equity curve against the full "
+        "initial_capital, which under-trips on a portfolio — run through "
+        "NativeAdapter, which evaluates the account scope on the "
+        "shared-equity replay (#603)"
+    )
+    assert LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE == expected
+
+
 # ─── Expansion ───────────────────────────────────────────────────────────────
 
 

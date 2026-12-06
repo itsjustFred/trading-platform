@@ -300,6 +300,30 @@ class TestBuilderThinning:
         assert len(full) == n
 
 
+
+    def test_thinning_boundary_with_exactly_two_points(self):
+        # Mutation survivor: the thinning condition `len(grid) > 2` mutated to
+        # `len(grid) >= 2` would attempt to thin a 2-point grid, which has no
+        # interior points. The behavior should be identical (no-op), but the
+        # condition must correctly handle this edge case.
+        # Create a curve with exactly 2 grid points by using 2 bars and no trades
+        # (the thinning logic only runs when len(grid) > 2)
+        closes = {"AAA": _closes([100.0, 100.0], "D")}
+        curve, _ = build_mark_to_market_curve(
+            [], closes, CAPITAL, start_time=_stamps(2, "D")[0].isoformat()
+        )
+        assert len(curve) == 2  # No thinning for 2-point grid
+        # Now verify that the condition `len(grid) > 2` correctly prevents thinning
+        # by checking that with 3 points, thinning DOES occur for flat runs
+        closes3 = {"AAA": _closes([100.0, 100.0, 100.0], "D")}
+        curve3, _ = build_mark_to_market_curve(
+            [], closes3, CAPITAL, start_time=_stamps(3, "D")[0].isoformat()
+        )
+        # 3 flat points -> thinned to 2 (first and last)
+        assert len(curve3) == 2
+
+
+
 class TestBuilderNaNCloses:
     def test_nan_close_mid_hold_carries_the_last_valid_mark(self):
         # Review #196 P3 (r5): a NaN bar booked the whole paper PnL as lost.

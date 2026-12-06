@@ -588,6 +588,14 @@ LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE = (
     "shared-equity replay (#603)"
 )
 
+#: Maximum fixed-point iterations for the account loss-breaker gate.
+#: Convergence is normally two passes (probe + one gated pass whose own
+#: breaker view reproduces the gate). Five is a safety margin of three
+#: passes above the observed two; a non-convergent run raises RuntimeError
+#: rather than looping forever, since the last pass's trades would correspond
+#: to no self-consistent breaker application.
+ACCOUNT_BREAKER_MAX_PASSES: int = 5
+
 #: Stats keys each configured rule MUST publish (``NativeAdapter`` refuses
 #: a run whose engine result lacks them, so a rule that publishes nothing
 #: cannot pass the declared-support gate silently). A rule added to

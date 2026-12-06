@@ -226,7 +226,7 @@ class AccountLossBreakerSchedule:
         signature: list[tuple] = []
         for symbol in sorted(bar_times):
             cursor = -1
-            for raw in sorted(bar_times[symbol], key=pd.Timestamp):
+            for raw in bar_times[symbol]:
                 ts = _utc(pd.Timestamp(raw))
                 index = self.observation_index_at(ts)
                 if index is None:

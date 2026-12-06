@@ -117,25 +117,6 @@ def load_ohlcv(
     return df if not df.empty else None
 
 
-#: #603: the account scope of ``rules.loss_breaker`` on a multi-symbol run
-#: is evaluated on the shared-equity replay, which only exists once every
-#: symbol's trades are known — so the adapter iterates engine passes until
-#: the injected gate reproduces itself. Each pass is a full re-run of every
-#: symbol engine; the cap bounds that cost. Convergence is normally two
-#: passes (probe + one gated pass whose own breaker view matches the gate
-#: that produced it); the first latch's timing is exact after ANY number
-#: of passes because every pass trades identically up to it.
-#:
-#: Five is a safety margin three passes above the observed two, and a
-#: non-convergent run is a HARD ERROR (``run()`` raises): the last pass's
-#: trades would have been produced by a different gate than the one the
-#: run's own shared-equity curve yields, so reporting them would be a
-#: backtest no self-consistent breaker application produces. Raising
-#: rather than looping forever keeps the cost bounded; the cap is not a
-#: silent truncation point.
-_ACCOUNT_BREAKER_MAX_PASSES = 5
-
-
 def _is_finer(candidate: str, base: str) -> bool:
     try:
         return TIMEFRAME_ORDER.index(candidate) < TIMEFRAME_ORDER.index(base)
@@ -232,7 +213,7 @@ class NativeAdapter(EngineAdapter):
         # and the engines re-run with that gate injected until the gate's
         # decisions on the run's own bar timelines reproduce themselves
         # (a fixed point — see ``gating_signature``). A run that has not
-        # converged after ``_ACCOUNT_BREAKER_MAX_PASSES`` is a HARD ERROR
+        # converged after ``contract.ACCOUNT_BREAKER_MAX_PASSES`` is a HARD ERROR
         # below, not a last-pass fallback: there is no self-consistent
         # result to report. Single-symbol runs
         # keep the per-engine path only: there is no shared equity to hang
@@ -247,7 +228,7 @@ class NativeAdapter(EngineAdapter):
                     loss_breaker_rule
                 )
         max_passes = (
-            _ACCOUNT_BREAKER_MAX_PASSES
+            contract.ACCOUNT_BREAKER_MAX_PASSES
             if account_breaker is not None and account_breaker.enabled
             else 1
         )

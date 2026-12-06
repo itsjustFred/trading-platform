@@ -669,6 +669,60 @@ def test_single_deployment_parity_account_scope_matches_per_symbol(tmp_path):
     assert schedule.trips == result.stats[LOSS_BREAKER_TRIPS_KEY]
 
 
+
+
+def test_account_cursor_handles_multiple_bars_per_observation(tmp_path, caplog):
+    # #603: when the account schedule has fewer observations than bars
+    # (e.g., daily rebase observations with hourly bars), the engine's cursor
+    # must ensure the "Account loss breaker tripped" log and cancel/flatten
+    # side effects fire exactly ONCE per latch, not on every bar that maps
+    # to the same observation. The mutant `index < cursor` would re-trigger
+    # on the second bar of the same observation.
+    import logging
+
+    # Use daily frequency for the account curve (UTC midnight observations)
+    # but hourly bars for the symbols. The account schedule will have one
+    # observation per day, while each symbol has 24 bars per day.
+    day1_stamps = pd.date_range("2024-01-01", periods=24, freq="h", tz="UTC")
+    day2_stamps = pd.date_range("2024-01-02", periods=24, freq="h", tz="UTC")
+    stamps = day1_stamps.append(day2_stamps)
+
+    # Day 1: flat at 100. Day 2: drop to 94 at first bar (-6%), breaching 5% daily limit
+    closes = [100.0] * 24 + [94.0] + [94.0] * 23
+    frame = pd.DataFrame(
+        {
+            "timestamp": stamps,
+            "open": closes,
+            "high": [c + 0.2 for c in closes],
+            "low": [c - 0.2 for c in closes],
+            "close": closes,
+            "volume": [1000.0] * len(closes),
+        }
+    )
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, frame)
+
+    with caplog.at_level(logging.ERROR, logger="runner.engine_pkg.trading_engine"):
+        _run_adapter(
+            tmp_path,
+            ["AAA", "BBB"],
+            rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+            strategy_src=_STRATEGY_CHURN,
+            fixed_risk_max_positions=1,
+        )
+
+    # The account schedule has 2 observations (2024-01-01 00:00 and 2024-01-02 00:00)
+    # The breach happens at the second observation. Multiple hourly bars on
+    # 2024-01-02 map to that same observation.
+    trip_logs = [
+        record
+        for record in caplog.records
+        if "Account loss breaker tripped" in record.getMessage()
+    ]
+    # Exactly one trip log per symbol (2 symbols = 2 logs), NOT one per bar
+    assert len(trip_logs) == 2, f"Expected 2 trip logs (one per symbol), got {len(trip_logs)}"
+
+
 # ─── Job-spec seam: covered in tests/test_job_spec.py ───────────────────────
 #
 # ``expand_jobs`` splits a spec into ONE-symbol jobs — each job is its own
@@ -685,7 +739,7 @@ def test_a_non_convergent_account_gate_fails_the_run_loudly(tmp_path, monkeypatc
     # self-consistent breaker application — the run is neither the ungated nor
     # the correctly gated one. That must fail loudly, not fall back to "here
     # are the last pass's trades under a schedule that did not produce them".
-    from runner.engines import native_adapter
+    from runner.engines import contract
 
     counter = iter(range(1, 100))
 
@@ -695,7 +749,7 @@ def test_a_non_convergent_account_gate_fails_the_run_loudly(tmp_path, monkeypatc
     monkeypatch.setattr(
         AccountLossBreakerSchedule, "gating_signature", never_stable
     )
-    monkeypatch.setattr(native_adapter, "_ACCOUNT_BREAKER_MAX_PASSES", 3)
+    monkeypatch.setattr(contract, "ACCOUNT_BREAKER_MAX_PASSES", 3)
     frame = _frame(_DECLINE_TO_94)
     for symbol in ("AAA", "BBB"):
         _write_symbol(tmp_path, symbol, frame)
