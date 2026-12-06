@@ -66,14 +66,19 @@ Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
 - `range.from`/`range.to` accept either a whole date (`2024-01-01`) or an
   ISO-8601 UTC datetime (`2024-01-01T13:30:00Z` or `+00:00`) for sub-day
   windows — the shape the optimizer/walk-forward train/test slices need
-  (#556). Datetimes must carry an explicit UTC designator: naive
-  datetimes and non-UTC offsets are refused at load. A date bound keeps
-  its exact historical meaning (a date `to` covers its whole day,
-  end-of-day inclusive), its serialised form and its job hash; a
-  datetime bound is exact. Bars are selected by their open `timestamp`
-  within the inclusive window — the same convention dates already use —
-  so a datetime `to` of `13:30:00Z` includes the bar that OPENS at
-  13:30 (it covers 13:30–14:00 on H1) and excludes the next one. Mixed
+  (#556). Date bounds are exactly `YYYY-MM-DD`: compact (`20240101`),
+  ISO-week and padded spellings are refused. Datetimes must carry an
+  explicit UTC designator: naive datetimes and non-UTC offsets are refused
+  at load. A date bound keeps its exact historical meaning (a date `to`
+  covers its whole day, end-of-day inclusive), its serialised form and its
+  job hash; a datetime bound is exact — a midnight datetime is an instant,
+  not a whole day, so write `YYYY-MM-DD` when the intent is a full day.
+  Bars are selected by their open `timestamp` within the inclusive window —
+  the same convention dates already use — so a datetime `to` of
+  `15:00:00Z` on H1 includes the bar that OPENS at 15:00 (it covers
+  15:00–16:00) and excludes the 16:00 bar. When `modeling_resolution`
+  loads a finer intrabar frame, that last base bar's sub-bars are loaded
+  through the bar's close rather than stopping at the `to` instant. Mixed
   date/datetime bounds are allowed and ordered by instant; a window
   that resolves to a single instant is refused (`attach_daily_equity`
   needs a non-empty span). `warmup_start` stays a whole ISO date.

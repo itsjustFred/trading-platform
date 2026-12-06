@@ -12,6 +12,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+import runner.engines.native_adapter as native_adapter
 import runner.job as rjob
 from runner.engines.base import BacktestConfig
 from runner.engines.contract import LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE
@@ -1347,7 +1348,8 @@ def test_run_job_applies_datetime_range_at_bar_open_granularity(
     # the full sub-day bounds — nothing may silently truncate to a date.
     assert reads, "expected read_frame calls"
     for start, end, _frame in reads:
-        assert "T" in start and "T" in end
+        assert "T" in start
+        assert "T" in end
         assert start == "2024-01-10T13:00:00+00:00"
         assert end == "2024-01-10T15:00:00+00:00"
 
@@ -1366,3 +1368,243 @@ def test_run_job_applies_datetime_range_at_bar_open_granularity(
         "from": "2024-01-10T13:00:00Z",
         "to": "2024-01-10T15:00:00Z",
     }
+
+
+def _write_intrabar_probe_strategy(strategies_dir: Path) -> None:
+    strategy_dir = strategies_dir / "intrabar_probe"
+    strategy_dir.mkdir(parents=True)
+    (strategy_dir / "intrabar_probe.py").write_text(
+        "STRATEGY_META = {'name': 'intrabar_probe', 'parameters': {}}\n"
+        "import pandas as pd\n"
+        "\n"
+        "\n"
+        "def generate_signals(df, params):\n"
+        "    signals = pd.DataFrame(index=df.index)\n"
+        "    signals['entries'] = False\n"
+        "    signals['exits'] = False\n"
+        "    signals['direction'] = 'LONG'\n"
+        "    signals['stop_loss'] = pd.NA\n"
+        "    signals['tp1'] = pd.NA\n"
+        "    signals['tp2'] = pd.NA\n"
+        "    signals['tp1_pct'] = pd.NA\n"
+        "    signals['tp2_pct'] = pd.NA\n"
+        "    signals.loc[0, 'entries'] = True\n"
+        "    signals.loc[0, 'stop_loss'] = 95.0\n"
+        "    signals.loc[0, 'tp1'] = 105.0\n"
+        "    signals.loc[0, 'tp2'] = 999.0\n"
+        "    signals.loc[0, 'tp1_pct'] = 0.5\n"
+        "    signals.loc[0, 'tp2_pct'] = 0.5\n"
+        "    return signals\n",
+        encoding="utf-8",
+    )
+
+
+def test_datetime_to_loads_subbars_for_whole_last_base_bar(tmp_path, monkeypatch):
+    """``to`` is a base-bar bound: the last included H1 bar owns every M1
+    sub-bar through 15:59, even though the window ends at 15:00."""
+    data_root = tmp_path / "data"
+    strategies_dir = tmp_path / "strategies"
+    h1 = pd.DataFrame(
+        {
+            "timestamp": pd.date_range(
+                "2024-01-10T13:00:00Z", periods=3, freq="1h"
+            ),
+            "open": [100.0, 100.0, 100.0],
+            "high": [100.5, 100.5, 106.0],
+            "low": [99.5, 99.5, 94.0],
+            "close": [100.0, 100.0, 100.0],
+            "volume": [1000.0, 1000.0, 1000.0],
+            "ask_open": [100.1, 100.1, 100.1],
+            "ask_high": [100.6, 100.6, 106.1],
+            "ask_low": [99.6, 99.6, 94.1],
+            "ask_close": [100.1, 100.1, 100.1],
+            "ask_volume": [1000.0, 1000.0, 1000.0],
+        }
+    )
+    m1_rows = []
+    for timestamp in pd.date_range(
+        "2024-01-10T13:00:00Z", periods=180, freq="1min"
+    ):
+        high = 100.2
+        low = 99.8
+        if timestamp == pd.Timestamp("2024-01-10T15:20:00Z"):
+            high = 106.0
+        if timestamp == pd.Timestamp("2024-01-10T15:37:00Z"):
+            low = 94.0
+        m1_rows.append(
+            {
+                "timestamp": timestamp,
+                "open": 100.0,
+                "high": high,
+                "low": low,
+                "close": 100.0,
+                "volume": 10.0,
+            }
+        )
+    m1 = pd.DataFrame(m1_rows)
+    ohlcv_store.write_frame(
+        data_root, "testsrc", "PARITY", "1h", h1, asset_class="equities"
+    )
+    ohlcv_store.write_frame(
+        data_root, "testsrc", "PARITY", "1m", m1, asset_class="equities"
+    )
+    sha = manifest_sha256(data_root, "testsrc")
+    _write_intrabar_probe_strategy(strategies_dir)
+
+    reads: list[tuple[str, str, str, pd.DataFrame]] = []
+    real_read_frame = ohlcv_store.read_frame
+
+    def _spy(entry, **kwargs):
+        frame = real_read_frame(entry, **kwargs)
+        reads.append(
+            (
+                entry.timeframe,
+                str(kwargs.get("start")),
+                str(kwargs.get("end")),
+                frame,
+            )
+        )
+        return frame
+
+    captured_intrabar: list[pd.DataFrame | None] = []
+    real_trade_engine = native_adapter.TradeEngine
+
+    def _capture_engine(config, *args, **kwargs):
+        captured_intrabar.append(kwargs.get("intrabar_data"))
+        return real_trade_engine(config, *args, **kwargs)
+
+    monkeypatch.setattr(ohlcv_store, "read_frame", _spy)
+    monkeypatch.setattr(native_adapter, "TradeEngine", _capture_engine)
+
+    spec = _spec(
+        sha,
+        strategy="intrabar_probe",
+        timeframes=["H1"],
+        modeling_resolution="1m",
+        range={"from": "2024-01-10T13:00:00Z", "to": "2024-01-10T15:00:00Z"},
+    )
+    result = run_job(
+        spec,
+        tmp_path / "out",
+        data_dir=data_root,
+        strategies_dir=strategies_dir,
+    )
+
+    m1_reads = [read for read in reads if read[0] == "1m"]
+    assert len(m1_reads) == 1
+    _, m1_start, m1_end, m1_frame = m1_reads[0]
+    assert m1_start == "2024-01-10T13:00:00+00:00"
+    assert "T" in m1_end
+    last_hour = m1_frame[
+        pd.to_datetime(m1_frame["timestamp"], utc=True).dt.floor("h")
+        == pd.Timestamp("2024-01-10T15:00:00Z")
+    ]
+    assert len(last_hour) == 60
+    assert last_hour["timestamp"].min() == pd.Timestamp(
+        "2024-01-10T15:00:00Z"
+    )
+    assert last_hour["timestamp"].max() == pd.Timestamp(
+        "2024-01-10T15:59:00Z"
+    )
+
+    assert len(captured_intrabar) == 1
+    intrabar = captured_intrabar[0]
+    assert intrabar is not None
+    intrabar_hour = intrabar[
+        pd.to_datetime(intrabar["timestamp"], utc=True).dt.floor("h")
+        == pd.Timestamp("2024-01-10T15:00:00Z")
+    ]
+    assert len(intrabar_hour) == 60
+    assert intrabar_hour["timestamp"].max() == pd.Timestamp(
+        "2024-01-10T15:59:00Z"
+    )
+
+    from shared.models import BacktestResult
+
+    full = BacktestResult.load(result.result_path)
+    assert len(full.trades) == 1
+    trade = full.trades[0]
+    assert [exit_leg.reason for exit_leg in trade.exits] == ["tp1", "stop_loss"]
+    assert trade.exits[0].price == pytest.approx(105.0)
+    assert trade.exits[1].price == pytest.approx(95.0)
+    assert trade.meta.get("same_bar_priority") is None
+
+
+def test_midnight_datetime_to_is_an_instant_not_a_day(store):
+    """``2024-01-10T00:00:00Z`` is the instant at midnight, not the whole
+    Jan 10 date; the canonical payload keeps the two spellings distinct."""
+    _data_root, sha = store
+    datetime_spec = _spec(
+        sha, range={"from": "2024-01-09", "to": "2024-01-10T00:00:00Z"}
+    )
+    date_spec = _spec(
+        sha, range={"from": "2024-01-09", "to": "2024-01-10"}
+    )
+
+    assert type(datetime_spec.range.end) is datetime
+    assert datetime_spec.range.end == datetime(
+        2024, 1, 10, tzinfo=timezone.utc
+    )
+
+    datetime_job = expand_jobs(datetime_spec)[0]
+    date_job = expand_jobs(date_spec)[0]
+    datetime_payload = json.loads(rjob._canonical_job_payload(datetime_job))
+    date_payload = json.loads(rjob._canonical_job_payload(date_job))
+    assert datetime_payload["range"]["to"] == "2024-01-10 00:00:00+00:00"
+    assert date_payload["range"]["to"] == "2024-01-10"
+    assert rjob._canonical_job_payload(datetime_job) != rjob._canonical_job_payload(
+        date_job
+    )
+
+
+@pytest.mark.parametrize(
+    "bound", ["20240101", "2024-W01-1", " 2024-01-01 ", "2024-01-01\t"]
+)
+def test_range_refuses_non_canonical_date_spellings(store, bound):
+    """Date bounds are exactly ``YYYY-MM-DD``; Python's lenient ISO parser
+    must not widen the accepted job-spec grammar."""
+    _data_root, sha = store
+    for key in ("from", "to"):
+        range_spec = {"from": "2024-01-01", "to": "2024-12-31", key: bound}
+        with pytest.raises(ValidationError):
+            _spec(sha, range=range_spec)
+
+
+def test_datetime_job_identity_hash_and_dir_name_are_pinned():
+    """The canonical payload digest feeds both job identity and the result
+    directory suffix; pin one datetime spec so a serializer drift cannot
+    silently change where results land."""
+    spec = _spec(
+        "0" * 64,
+        range={"from": "2024-01-10T13:00:00Z", "to": "2024-01-10T15:00:00Z"},
+    )
+    job = expand_jobs(spec)[0]
+    canonical = rjob._canonical_job_payload(job)
+
+    assert hashlib.sha256(canonical.encode()).hexdigest() == (
+        "cc33d1b181d747f4f9974f26aa4640634e0a5c82ff61456b4237727dbc91eb4c"
+    )
+    assert json.loads(canonical)["range"] == {
+        "from": "2024-01-10 13:00:00+00:00",
+        "to": "2024-01-10 15:00:00+00:00",
+    }
+    assert rjob._job_dir_name(
+        job, rjob.resolve_strategy_path(job.strategy)
+    ).endswith("__cc33d1b181d747f4")
+
+
+def test_run_job_datetime_range_reports_elapsed_duration_days(store, tmp_path):
+    """``duration_days`` is the elapsed span between the bounds: 50 hours is
+    2 whole days, where the parent code could not parse the datetimes and
+    reported 0."""
+    data_root, sha = store
+    spec = _spec(
+        sha,
+        range={"from": "2024-01-10T13:00:00Z", "to": "2024-01-12T15:00:00Z"},
+    )
+    result = run_job(spec, tmp_path / "out", data_dir=data_root)
+
+    from shared.models import BacktestResult
+
+    full = BacktestResult.load(result.result_path)
+    assert full.meta.duration_days == 2

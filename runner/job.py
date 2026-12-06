@@ -116,6 +116,7 @@ _ENGINE_MT5: Final = "mt5"
 _ENGINE_REGISTRY_NAMES = {_ENGINE_PLATFORM: "native"}
 
 _MANIFEST_SHA_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 #: Same shape as ``shared.ohlcv_store``'s private component rule: store
 #: symbols are canonical names, and a spec symbol must never be able to
 #: carry a path separator or ``..`` into an output directory name.
@@ -182,14 +183,22 @@ def _dedupe(values: list[str]) -> list[str]:
     return out
 
 
+def _iso_bound_has_time(text: str) -> bool:
+    """Whether an ISO bound carries a time component (not just a date)."""
+    zone_stripped = re.sub(r"(?:Z|z|[+-]\d{2}:?\d{2})$", "", text)
+    return "T" in zone_stripped or "t" in zone_stripped or ":" in zone_stripped
+
+
 def _parse_range_bound(value: Any, *, alias: str) -> date | datetime:
     """Validate one ``range.from``/``range.to`` bound (#556).
 
     A whole date stays a ``date`` — the serialised form, canonical payload
     and job-dir digest of a date-only spec are byte-identical to before.
-    A datetime must be ISO-8601 with an explicit UTC designator (``Z`` or
-    ``+00:00``) and is normalised to UTC; naive datetimes and non-UTC
-    offsets are refused rather than guessed.
+    Date spellings are exactly ``YYYY-MM-DD``; Python's lenient ISO parser
+    also accepts compact, week and padded forms, which are not part of the
+    spec grammar. A datetime must be ISO-8601 with an explicit UTC
+    designator (``Z`` or ``+00:00``) and is normalised to UTC; naive
+    datetimes and non-UTC offsets are refused rather than guessed.
     """
     if isinstance(value, datetime):
         parsed = value
@@ -197,19 +206,25 @@ def _parse_range_bound(value: Any, *, alias: str) -> date | datetime:
         return value
     elif isinstance(value, str):
         text = value.strip()
-        try:
-            return date.fromisoformat(text)
-        except ValueError:
-            pass
+        error = ValueError(
+            f"range.{alias} must be an ISO date (YYYY-MM-DD) or a UTC "
+            f"datetime (YYYY-MM-DDTHH:MM:SSZ), got {value!r}"
+        )
+        if _ISO_DATE_RE.fullmatch(text):
+            if text != value:
+                raise error
+            try:
+                return date.fromisoformat(text)
+            except ValueError as exc:
+                raise error from exc
+        if not _iso_bound_has_time(text):
+            raise error
         try:
             parsed = datetime.fromisoformat(
                 re.sub(r"[Zz]$", "+00:00", text)
             )
         except ValueError as exc:
-            raise ValueError(
-                f"range.{alias} must be an ISO date (YYYY-MM-DD) or a UTC "
-                f"datetime (YYYY-MM-DDTHH:MM:SSZ), got {value!r}"
-            ) from exc
+            raise error from exc
     else:
         raise ValueError(
             f"range.{alias} must be an ISO date or UTC datetime, got "
@@ -245,8 +260,9 @@ class JobDateRange(BaseModel):
     their open ``timestamp`` within the window — the same convention dates
     already use — so a datetime ``to`` includes the bar that OPENS exactly
     at that instant, and a date ``to`` still covers its whole day
-    (end-of-day bound, ``ohlcv_store.parse_date_bound``). Naive datetimes
-    and non-UTC offsets are refused at validation.
+    (end-of-day bound, ``ohlcv_store.parse_date_bound``). A midnight
+    datetime is an instant, not a whole day: write ``YYYY-MM-DD`` for a
+    full day. Naive datetimes and non-UTC offsets are refused at validation.
     """
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
