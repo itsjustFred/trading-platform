@@ -7,12 +7,15 @@ import shared.backtest_store as _backtest_store
 from runner.portfolio_optimizer import (
     StrategyEquityPoint,
     _align_equity_curves,
+    _build_objective,
     _build_optimization_result,
     _compute_correlation_matrix,
     _compute_oos_metrics,
     _equity_points_from_result,
+    _is_date_only_end,
     _normalize_equity_matrix,
     _normalize_weights,
+    _optimize_portfolio_curves,
     _parse_time_to_ts,
     _period_percentage_returns,
     _persist_optimization_result,
@@ -20,6 +23,7 @@ from runner.portfolio_optimizer import (
     _portfolio_sharpe_from_weights,
     _split_equity_curves_by_boundaries,
     _split_equity_curves_by_time,
+    _validate_portfolio_optimizer_arguments,
     _weighted_correlation_penalty,
     daily_observation_count,
     optimize_portfolio_allocation,
@@ -1175,3 +1179,111 @@ class TestOosStatusLabels:
     ) -> None:
         result = self._build(oos_daily_observations=25)
         assert result["oos_status"] == "insufficient_overlap"
+
+
+# ─── Mutation-survivor coverage: guards the job-spec path relies on ──────────
+
+
+def test_normalize_equity_matrix_rejects_non_positive_baseline() -> None:
+    """A zero (or negative) first observation cannot normalise a curve —
+    the ratio would be inf/negative and poison every later weight trial."""
+    with pytest.raises(ValueError, match="positive first observation"):
+        _normalize_equity_matrix(np.array([[0.0, 100.0], [1.0, 101.0]]))
+
+
+def test_period_percentage_returns_empty_on_single_row() -> None:
+    """One observation has no period return; the column count is preserved."""
+    returns = _period_percentage_returns(np.array([[1.0, 2.0, 3.0]]))
+    assert returns.shape == (0, 3)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("2024-01-01", True),
+        ("2024-01-01T00:00:00Z", False),
+        ("2024-01-01 00:00:00", False),
+        ("1704067200", False),
+        ("1704067200.0", False),
+        ("-1704067200", False),
+    ],
+)
+def test_is_date_only_end_classifies_bare_dates(value, expected) -> None:
+    """Only a bare date gets the inclusive end-of-day nudge. Every numeric
+    string is a timestamp — including a negative (pre-1970) one, which a
+    digit-only check used to misread as a date and nudge a day forward."""
+    assert _is_date_only_end(value) is expected
+
+
+def test_optimizer_rejects_boolean_target_sharpe() -> None:
+    """``True`` is an int in Python; coercing it to 1.0 would silently
+    install a target the caller never asked for."""
+    with pytest.raises(ValueError, match="target_sharpe must be numeric"):
+        _validate_portfolio_optimizer_arguments(True, 1)
+
+
+def test_optimizer_rejects_partial_explicit_boundaries() -> None:
+    """A partial explicit window (here train_start only) must refuse: the
+    time-based split would otherwise silently run a different window."""
+    curves = [
+        [
+            StrategyEquityPoint(time=1700000000 + index * 86_400, equity=100.0 + index)
+            for index in range(20)
+        ]
+        for _ in range(2)
+    ]
+    with pytest.raises(
+        ValueError, match="All explicit portfolio train/test boundaries are required"
+    ):
+        _optimize_portfolio_curves(
+            ["a", "b"],
+            [lambda: curves[0], lambda: curves[1]],
+            target_sharpe=0.0,
+            n_trials=1,
+            progress_callback=None,
+            train_months=None,
+            test_months=None,
+            train_start="2024-01-01",
+            train_end=None,
+            test_start=None,
+            test_end=None,
+            min_oos_daily_observations=1,
+        )
+
+
+def test_objective_applies_weighted_correlation_penalty() -> None:
+    """The production objective — not a re-implementation of it — must score
+    a correlated pair worse when the weight is spread across both legs.
+    With identical curves the Sharpe and drawdown terms are weight-invariant,
+    so only the weighted correlation penalty can separate the two trials."""
+    seconds_per_day = 24 * 60 * 60
+    base = 1700000000
+
+    def make_curve() -> list[StrategyEquityPoint]:
+        return [
+            StrategyEquityPoint(
+                time=base + index * seconds_per_day, equity=100_000.0 + 100.0 * index
+            )
+            for index in range(40)
+        ]
+
+    matrix = _normalize_equity_matrix(_align_equity_curves([make_curve(), make_curve()]))
+    returns = _period_percentage_returns(matrix)
+    objective = _build_objective(["a", "b"], matrix, returns)
+
+    class _FixedTrial:
+        number = 0
+
+        def __init__(self, weights: list[float]) -> None:
+            self._weights = weights
+
+        def suggest_float(self, name: str, low: float, high: float) -> float:
+            return self._weights[int(name.rsplit("_", 1)[1])]
+
+        def report(self, value: float, step: int) -> None:
+            pass
+
+    concentrated = objective(_FixedTrial([1.0, 0.0]))
+    diversified = objective(_FixedTrial([0.5, 0.5]))
+    # The objective returns -score: a larger value means a worse trial.
+    assert diversified > concentrated

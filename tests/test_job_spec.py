@@ -219,6 +219,18 @@ def test_symbols_mode_rejects_unknown_values(store, mode):
         _spec(sha, symbols=["PARITY", "PARITY2"], symbols_mode=mode)
 
 
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [("TOGETHER", "together"), (" Together ", "together"), ("EXPAND", None), ("Expand ", None)],
+)
+def test_symbols_mode_is_case_and_whitespace_insensitive(store, mode, expected):
+    """The validator strips and lowercases before matching; the normalized
+    value is what the rest of the spec (and the canonical payload) sees."""
+    _data_root, sha = store
+    spec = _spec(sha, symbols=["PARITY", "PARITY2"], symbols_mode=mode)
+    assert spec.symbols_mode == expected
+
+
 def test_symbols_mode_together_normalizes_symbol_order(store):
     """``together`` sorts the basket: [B, A] and [A, B] are the same job —
     the dedupe marker and output digest must not fork on list order (#556)."""
@@ -291,6 +303,7 @@ def test_expand_mode_multi_symbol_allows_fixed_risk_caps(store):
         {"timeframes": ["bogus"]},
         {"symbols": []},
         {"symbols": ["BAD/SYMBOL"]},
+        {"modeling_resolution": "bogus"},
         {"params": [1, 2]},
         {"params": "fast=5"},
         {"fees": "lots"},
@@ -1345,6 +1358,45 @@ def test_run_job_together_refuses_missing_second_member_dataset(store, tmp_path)
     assert not (tmp_path / "out").exists()
 
 
+def test_run_job_refuses_cross_source_resolution(store, tmp_path):
+    """``find_dataset``'s ``data_source`` filter also matches asset class and
+    region, so a dataset stored under another source can win the lookup. The
+    manifest pin only covers the named source directory, so a cross-source
+    hit must refuse before the engine reads unpinned data."""
+    data_root, sha = store
+    ohlcv_store.write_frame(
+        data_root,
+        "othersrc",
+        "PARITY2",
+        "1h",
+        _deterministic_two_sided_ohlcv(),
+        asset_class="testsrc",
+    )
+    spec = _spec(sha, symbols=["PARITY2"])
+    with pytest.raises(
+        JobSpecError, match=r"resolved PARITY2 to a dataset under source 'othersrc'"
+    ):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
+    assert not (tmp_path / "out").exists()
+
+
+def test_job_dir_name_keeps_a_token_of_exactly_the_limit(store):
+    """The 120-char cap is inclusive: a joined token of exactly 120 chars
+    stays verbatim, one char more collapses to the ``..._and_N_more`` form."""
+    _data_root, sha = store
+    at_limit = [f"SYM{index:02d}" for index in range(19)] + ["SYM019"]
+    assert len("_".join(at_limit)) == 120
+    over_limit = [f"SYM{index:02d}" for index in range(19)] + ["SYM0199"]
+    assert len("_".join(over_limit)) == 121
+
+    job = expand_jobs(_spec(sha, symbols=at_limit, symbols_mode="together"))[0]
+    strategy_path = rjob.resolve_strategy_path(job.strategy)
+    assert "_".join(job.symbols) in rjob._job_dir_name(job, strategy_path)
+
+    job_over = expand_jobs(_spec(sha, symbols=over_limit, symbols_mode="together"))[0]
+    assert "_and_19_more" in rjob._job_dir_name(job_over, strategy_path)
+
+
 def test_job_payload_excludes_unset_optional_fields(store):
     """Unset optional spec fields must not enter the canonical payload:
     ``None``-valued keys would change every job's output-dir digest whenever
@@ -1405,6 +1457,7 @@ def test_run_jobs_writes_summary_on_partial_failure(store, tmp_path):
     assert failed["status"] == "failed"
     assert "manifest" in failed["error"].lower() or "mismatch" in failed["error"].lower()
     assert failed["symbol"] == "PARITY"
+    assert failed["symbols"] == ["PARITY"]
     assert failed["timeframe"] == "1h"
 
 

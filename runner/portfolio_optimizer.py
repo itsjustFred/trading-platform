@@ -724,11 +724,19 @@ def _equity_window_boundary(value: str | None, label: str) -> float | None:
 
 def _is_date_only_end(value: Any) -> bool:
     """True when ``value`` spells a bare date (``YYYY-MM-DD``), not a
-    timestamp — only these get the inclusive end-of-day nudge. A numeric
-    string is a Unix timestamp, not a date."""
+    timestamp — only these get the inclusive end-of-day nudge. Anything
+    that parses as a number is a Unix timestamp, including a negative
+    (pre-1970) one: ``"-1704067200"`` must not be read as a date."""
+    if isinstance(value, (int, float)):
+        return False
     raw = str(value).strip()
-    numeric = isinstance(value, (int, float)) or raw.replace(".", "", 1).isdigit()
-    return not numeric and "T" not in raw and ":" not in raw
+    try:
+        float(raw)
+    except ValueError:
+        pass
+    else:
+        return False
+    return "T" not in raw and ":" not in raw
 
 
 def _explicit_boundary(value: str, *, is_end: bool = False) -> float:
