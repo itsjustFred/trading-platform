@@ -133,8 +133,9 @@ def build_summary(rows):
     # not be folded into the headline sum as a measured zero.
     trades_total = None
     if all(
-        isinstance(r.get('total_trades'), int)
+        isinstance(r.get('total_trades'), (int, float))
         and not isinstance(r.get('total_trades'), bool)
+        and math.isfinite(r['total_trades'])
         for r in rows
     ):
         trades_total = sum(int(r['total_trades']) for r in rows)
@@ -235,8 +236,9 @@ for item in report.get('strategies', []):
             'duration_minutes': round(duration, 2) if duration is not None else None,
             'total_trades': (
                 int(run['total_trades'])
-                if isinstance(run.get('total_trades'), int)
+                if isinstance(run.get('total_trades'), (int, float))
                 and not isinstance(run.get('total_trades'), bool)
+                and math.isfinite(run['total_trades'])
                 else None
             ),
             'total_pnl': safe_round(as_float(run.get('total_pnl'), None), 2),

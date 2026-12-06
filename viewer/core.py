@@ -1501,8 +1501,16 @@ def _quick_stats_and_equity(
             equity.append(round(running, 2))
         total_pnl = running - initial_capital
 
-    total_return_fraction = (total_pnl / initial_capital) if initial_capital else 0.0
-    net_profit_pct = round(total_return_fraction * 100, 2)
+    total_return_fraction = (
+        (total_pnl / initial_capital)
+        if initial_capital and initial_capital > 0
+        else None
+    )
+    net_profit_pct = (
+        round(total_return_fraction * 100, 2)
+        if total_return_fraction is not None
+        else None
+    )
 
     if "max_drawdown_pct" in derived_stats:
         # A present-but-null drawdown is *unmeasured* (named in
@@ -1715,11 +1723,15 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
         "expectancy": 0,  # computed below
     }
     # Expectancy
+    # Expectancy needs closed trades: a no-trade run publishes null, not the
+    # 0.0 the empty averages would fabricate (G22).
     wr = win_rate if net_pnls else _safe_float(raw.get("win_rate"), 0.0)
     winner_average = avg_winner if net_pnls else _safe_float(raw.get("avg_winner"), 0.0)
     loser_average = avg_loser if net_pnls else _safe_float(raw.get("avg_loser"), 0.0)
-    stats["expectancy"] = round(
-        wr * winner_average + (1 - wr) * loser_average, 2
+    stats["expectancy"] = (
+        round(wr * winner_average + (1 - wr) * loser_average, 2)
+        if net_pnls
+        else None
     )
     # PSR / p-value
     stats["psr"] = _defined_stat_value(raw, "psr")

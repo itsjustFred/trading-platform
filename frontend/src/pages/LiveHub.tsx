@@ -1374,7 +1374,7 @@ function normalizeLiveHubStats(
   balances: LiveBalanceRecord[],
   openPositions: number | null,
 ): LiveHubAccountStats {
-  const pnlIncomplete = stats.pnl_complete === false || stats.total_pnl === null;
+  const pnlIncomplete = !stats.pnl_complete || stats.total_pnl === null;
   const tradesCount = pnlIncomplete
     ? Number.NaN
     : asFiniteNumber(stats.total_trades, Number.NaN);

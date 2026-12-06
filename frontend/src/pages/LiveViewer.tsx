@@ -389,12 +389,23 @@ export function LiveViewerPage() {
     const dailyPnl = dailySummary.total;
     const base = Math.max(1, currentBalance - (dailyPnl ?? 0));
     const dailyPnlPct = dailyPnl === null ? null : (dailyPnl / base) * 100;
+    // The daily card's reason counts only the trades inside its own window;
+    // reusing the all-time count would name trades the figure does not cover.
+    const dailyLegs = dailySummary.unknownLegs;
+    const dailyLegLabel =
+      dailyLegs.length > 1
+        ? "entry or exit price"
+        : `${dailyLegs[0] ?? "exit"} price`;
+    const dailyPnlReason =
+      dailySummary.unknownCount > 0
+        ? `${dailySummary.unknownCount} closed trade(s) in the last 24h have an unknown ${dailyLegLabel}`
+        : pnlMissingReason;
 
     return {
       balance: currentBalance,
       equity: currentEquity,
       totalPnl: metricValue(totalPnl, pnlMissingReason),
-      dailyPnl: metricValue(dailyPnl, pnlMissingReason),
+      dailyPnl: metricValue(dailyPnl, dailyPnlReason),
       dailyPnlPct,
     };
   }, [account, positions, trades]);

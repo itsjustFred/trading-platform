@@ -137,6 +137,26 @@ test("matrix_grid cells match the artifact producer's units", async () => {
   assert.equal(requireMetricScale("matrix_grid", "psr"), "fraction");
 });
 
+test("every percent key the grid formatter binds is declared for matrix_grid", async () => {
+  // MatrixGridPage.formatGridPercent routes these keys through the declared
+  // matrix_grid scales; a key bound without a declared cell would render "—"
+  // for a value the artifact does serve.
+  const { metricScale } = await import("../src/api/metricScale.ts");
+
+  for (const key of [
+    "net_profit_pct",
+    "max_drawdown_pct",
+    "win_rate",
+    "cagr",
+  ] as const) {
+    assert.notEqual(
+      metricScale("matrix_grid", key),
+      undefined,
+      `${key} must have a declared matrix_grid scale`,
+    );
+  }
+});
+
 test("live_account_stats cells match the live_stats producer's units", async () => {
   // viewer/live_stats.py computes win_rate already in percent and drawdown as
   // ((peak - balance) / peak) * 100 - percent points, not fractions. A drift

@@ -90,6 +90,16 @@ export function fillPriceIsUsable(
 }
 
 /**
+ * Whether a signal's theoretical price may anchor a P&L: a finite positive
+ * number. Deliberately NOT `fillPriceIsUsable` — that gate also judges the
+ * execution-price verdict allowlist, which a signal price does not carry;
+ * reusing it here would couple the entry leg to the exit leg's verdict set.
+ */
+export function signalPriceIsUsable(price: unknown): boolean {
+  return typeof price === "number" && Number.isFinite(price) && price > 0;
+}
+
+/**
  * The PnL a closed-trade row may claim: the first finite candidate, but only
  * when the fill's price is usable. An unpriced or mispriced fill
  * (`sent_bad`/`absent`/`derived_unavailable`, or a stored 0.0) has no

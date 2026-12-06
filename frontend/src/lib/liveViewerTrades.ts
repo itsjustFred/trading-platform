@@ -1,5 +1,5 @@
 import type { LiveTradeSlippage } from "../api/types.ts";
-import { fillPriceIsUsable } from "./livePositionMath.ts";
+import { fillPriceIsUsable, signalPriceIsUsable } from "./livePositionMath.ts";
 import { stringifyUnknownValue } from "./unknownValue.ts";
 
 export type ViewerTrade = {
@@ -44,10 +44,7 @@ export function toTradeHistoryRows(rows: LiveTradeSlippage[]): ViewerTrade[] {
     // same rule LiveDetail applies through resolveTradePnl (G22). The entry
     // leg gets the same gate: broker-side closes store theoretical_price
     // 0.0, which would price the fill from a notional-scale entry.
-    const entryUsable = fillPriceIsUsable({
-      actual_price: row.theoretical_price,
-      actual_price_observed: null,
-    });
+    const entryUsable = signalPriceIsUsable(row.theoretical_price);
     const exitUsable = fillPriceIsUsable(row);
     const pnlUnknownLeg = !entryUsable ? "entry" : !exitUsable ? "exit" : null;
     const pnl = pnlUnknownLeg === null ? computedPnl : null;
