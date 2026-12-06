@@ -6,7 +6,15 @@ import math
 import os
 import re
 import time
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any, NamedTuple
@@ -116,7 +124,11 @@ from risk.signal_levels import (
     resolve_signal_level,
 )
 from shared import venue_calendar
-from shared.alpaca_symbols import classify_alpaca_symbol, crypto_pair_key
+from shared.alpaca_symbols import (
+    classify_alpaca_symbol,
+    crypto_pair_key,
+    split_crypto_pair,
+)
 from shared.constants import DATA_DIR
 from shared.fill_keys import canonical_utc_timestamp
 from shared.logging import get_logger
@@ -212,11 +224,6 @@ _HEAL_QUOTE_MAX_AGE_SECONDS = 60.0
 #: live market close is a misleading ERROR.
 _HEAL_CLOSE_LOOKUP_ATTEMPTS = 3
 _HEAL_CLOSE_LOOKUP_RETRY_SECONDS = 0.5
-
-#: States in which a bracket leg still rests at the broker: ``held`` is the OCO-inactive
-#: leg of a filled parent, ``pending_cancel`` one whose cancel has not settled yet and may
-#: still fill (#198). A leg whose cancel has settled says so in the listing.
-_RESTING_LEG_STATUSES = frozenset({"held", "pending_cancel"})
 
 #: Terminal states in which an order left the book without executing. Only these let a
 #: refuse-cancel be excused: a ``filled``/``partially_filled`` order executed (a stop that
@@ -443,6 +450,34 @@ def _order_side(order: Any) -> str:
     return _enum_text(_order_attr(order, "side", ""))
 
 
+def _order_lookup_symbols(symbol: str) -> set[str]:
+    """Every spelling *symbol* can carry in an order listing or held-leg scan.
+
+    ``GetOrdersRequest(symbols=...)`` filters on the spelling the broker
+    uses, and the held-leg scan's signal bound reads the spelling the store
+    uses - crypto orders say ``BTC/USD`` while a position or a pair key says
+    ``BTCUSD`` - so the lookup asks for every form rather than whichever one
+    the caller happens to hold.
+    """
+    spellings = {str(symbol or "").strip().upper()}
+    pair = split_crypto_pair(symbol)
+    if pair is not None:
+        spellings.update({f"{pair[0]}/{pair[1]}", pair[0] + pair[1]})
+    spellings.discard("")
+    return spellings
+
+
+def _book_symbol_matches(order_symbol: str, wanted_key: str) -> bool:
+    """Whether an order's symbol is the wanted pair-key symbol.
+
+    The comparison runs on ``crypto_pair_key``: Alpaca spells crypto orders
+    ``BTC/USD`` while positions and the flatten's symbol set say ``BTCUSD``.
+    An empty symbol is a held leg placed through its parent - the readers
+    that call this treat it as the wanted symbol's order, never another's.
+    """
+    return not order_symbol or crypto_pair_key(order_symbol) == wanted_key
+
+
 def _order_type(order: Any) -> str:
     """The order's type (``stop``, ``limit``, ...), from an enum or a string."""
     raw = _order_attr(order, "order_type", None)
@@ -511,12 +546,39 @@ def _order_class_text(order: Any) -> str:
     return _enum_text(_order_attr(order, "order_class", ""))
 
 
-#: Statuses that mean the order can no longer work or reserve quantity. Anything
-#: else - ``new``, ``accepted``, ``partially_filled``, ``held``, ``pending_*`` -
-#: still counts as live for protection purposes (a ``pending_cancel`` order can
-#: still fill in a cancel/fill race).
+#: Order statuses that order-state readers treat as ended for the current
+#: session. ``done_for_day`` belongs here for those readers - it is out for the
+#: session - but it resumes with the next one, and ``stopped``/``suspended``
+#: are accounted for rather than working yet can reappear, so they stay out.
+#: The rest - ``new``, ``accepted``, ``partially_filled``, ``held``,
+#: ``pending_*`` - still counts as live for protection purposes (a
+#: ``pending_cancel`` order can still fill in a cancel/fill race). This set
+#: drives the ancestor walk, exit markers, the heal and reprotect reconcile,
+#: ``_iter_working_items``, the exit plan's protection filter
+#: (``_add_exit_protection_candidate``), the trailing path's amendable-stop
+#: boundary (``_protective_stop_of``); it is NOT the sweeps' resting-leg
+#: boundary (``_SWEEP_GONE_LEG_STATUSES`` below), which the exit's post-cancel
+#: re-read (``_working_ids_for_symbol``) also uses, and every one of those
+#: readers is pinned against its set in ``tests/test_alpaca_adapter.py``.
 _TERMINAL_ORDER_STATUSES = frozenset(
     {"filled", "canceled", "expired", "rejected", "done_for_day", "replaced"}
+)
+
+#: Statuses the flatten verify and orphan sweep may treat as gone. This is a
+#: separate denylist, not a reuse of ``_TERMINAL_ORDER_STATUSES``:
+#: ``done_for_day`` resumes with the next session, so a leg in that state can
+#: still fill and must keep resting here (#606 review). Anything else -
+#: ``new``, ``accepted``, ``partially_filled``, ``held``, ``pending_*``, an
+#: unreadable ``""`` - still counts as live, so a status nobody has seen yet
+#: rests: paper lists an accepted cancel's leg as ``new`` until the cancel
+#: settles (#322), and the cost of the conservative reading is a sweep that
+#: waits out a window, not a position closed over a leg that can still fill.
+#: ``_parents_with_resting_legs`` and ``_list_resting_legs`` keep every leg
+#: whose status is *not* here, the exit's post-cancel re-read
+#: (``_working_ids_for_symbol``) counts such an item as still working, and
+#: ``tests/test_alpaca_adapter.py`` pins the boundary status by status.
+_SWEEP_GONE_LEG_STATUSES = frozenset(
+    {"filled", "canceled", "expired", "rejected", "replaced"}
 )
 
 #: Order classes whose parent is an *entry*, not protection: their legs belong
@@ -739,7 +801,10 @@ async def _reread_exit_order_until_terminal(
 
 
 async def _reread_book_until_clear(
-    read: Any, still_listed: Any
+    read: Any,
+    still_listed: Any,
+    *,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> tuple[list[Any], bool]:
     """Re-read a broker listing until ``still_listed`` clears or the bound ends.
 
@@ -751,7 +816,18 @@ async def _reread_book_until_clear(
     (#569) and an accepted close's fill unlisted for ~3 s (#591), so the
     first re-read alone still shows what the sweep just acted on. Returns
     ``(orders, cleared)`` - the last listing either way, and whether
-    ``still_listed`` came back empty inside the window.
+    ``still_listed`` came back empty inside the window. ``sleep`` is
+    injected so a test can record the waits without patching
+    ``asyncio.sleep`` process-wide - ``_maybe_clear_exit_marker_on_full_fill``
+    also takes its own ``sleep`` parameter. Its default is
+    resolved at import, so a patch applied to ``asyncio.sleep`` later does
+    not reach this window - the recorder is the supported way to observe
+    it. In tests that means WRONG ``with patch("asyncio.sleep", rec)``, which
+    measures nothing here and leaves the real window in place, and RIGHT
+    ``await _reread_book_until_clear(read, predicate, sleep=rec)``, which
+    records every interval. The import-time binding is deliberate for that
+    same reason: a test able to patch the shared module would be able to
+    change how long a live flatten holds the account order lock.
     """
     orders: list[Any] = []
     for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
@@ -759,7 +835,7 @@ async def _reread_book_until_clear(
         if not still_listed(orders):
             return orders, True
         if attempt + 1 < _CANCEL_VERIFY_ATTEMPTS:
-            await asyncio.sleep(_CANCEL_VERIFY_INTERVAL_SECONDS)
+            await sleep(_CANCEL_VERIFY_INTERVAL_SECONDS)
     return orders, False
 
 
@@ -1023,6 +1099,8 @@ def _protective_stop_of(
     reducing_sides: Mapping[str, str],
     unreadable_symbols: set[str] | None = None,
 ) -> ProtectiveStop | None:
+    if _order_status(candidate) in _TERMINAL_ORDER_STATUSES:
+        return None
     symbol = _order_symbol(candidate) or _order_symbol(parent)
     if not symbol or reducing_sides.get(symbol) != _order_side(candidate):
         return None
@@ -3744,11 +3822,28 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         Both listings are needed: the ``status=open`` page sees top-level orders
         and OCO legs, the ``status=all`` page of filled parents sees a held
         bracket stop leg that no open listing returns (#174).
+
+        "Working" here is the sweeps' boundary, ``_SWEEP_GONE_LEG_STATUSES``:
+        a settled ``canceled``/``filled``/``expired``/``rejected``/``replaced``
+        sibling drops out, but a ``done_for_day`` item stays working, because it
+        resumes with the next session. The result is intersected with the ids
+        the exit plan cancelled, so an *unplanned* ``done_for_day`` leg can
+        never hold the exit open; a *planned* leg whose refused cancel left it
+        ``done_for_day`` must, or the exit sells part of the position and
+        leaves a full-size leg to resume over the remainder (#606 review). The
+        orphan sweeps do not run after a routine strategy exit, so nothing
+        else would catch that leg.
+
+        The listing itself is account-wide (``_list_open_orders`` carries no
+        symbol); the caller's intersection with the plan is what keeps another
+        symbol's orders from holding this exit open.
         """
         orders = await self._listed_working_orders(client, {symbol})
         ids: set[str] = set()
         for order in orders:
             for item in (order, *_order_legs(order)):
+                if _order_status(item) in _SWEEP_GONE_LEG_STATUSES:
+                    continue
                 order_id = _control_order_id(_order_attr(item, "id"))
                 if order_id is not None:
                     ids.add(order_id)
@@ -5791,6 +5886,16 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         waits for Alpaca to settle accepted cancels, on top of its order
         reads and cancels. Replaces and trailing amendments queued behind a
         sweep wait that long out.
+
+        The worst case scales with the number of symbols: a kill-switch
+        FLATTEN or STOPPED enforcement holds the *account* order-placement
+        lock - which every one of those per-symbol sweeps runs inside - for
+        the whole pass, so N stuck symbols means N verify windows back to
+        back - ~3 s of sleeps each, plus the reads and cancels that also run
+        under the lock - so at least 24 stuck symbols already reaches
+        the bound other waiters face. They time out at
+        ``ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`` (120 s), refuse rather than
+        size or submit on a stale read, and are retried next tick (#574).
         """
         loop = asyncio.get_running_loop()
         state = getattr(self, "_order_book_lock_state", None)
@@ -6231,14 +6336,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         is sometimes only visible there. The book is already scoped to *symbol*
         by the caller, and a held leg placed on it through its parent carries no
         symbol of its own - so an empty top-level symbol is this symbol's order,
-        not another symbol's.
+        not another symbol's. The comparison runs on ``crypto_pair_key``: the
+        book spells a crypto order ``BTC/USD`` while *symbol* is the pair key
+        ``BTCUSD``, and a raw-name compare would skip the very stop this reads.
         """
+        wanted_key = crypto_pair_key(symbol)
         for order in orders:
-            if _order_symbol(order) not in {"", symbol}:
+            if not _book_symbol_matches(_order_symbol(order), wanted_key):
                 continue
             for candidate in (order, *_order_legs(order)):
                 candidate_symbol = _order_symbol(candidate)
-                if candidate_symbol not in {"", symbol}:
+                if not _book_symbol_matches(candidate_symbol, wanted_key):
                     continue
                 price = _usable_stop_price(candidate)
                 if price is not None and price > 0:
@@ -6270,15 +6378,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         itself is on the reducing side. The book is already scoped to *symbol*
         by the caller, and a held leg placed on it through its parent carries no
         symbol of its own - so an empty top-level symbol is this symbol's order,
-        not another symbol's.
+        not another symbol's. The comparison runs on ``crypto_pair_key``, the
+        same spelling reconciliation ``_working_book_on_symbol`` applies.
         """
         wanted = "buy" if str(side).strip().lower() == "buy" else "sell"
+        wanted_key = crypto_pair_key(symbol)
         for order in orders:
-            if _order_symbol(order) not in {"", symbol}:
+            if not _book_symbol_matches(_order_symbol(order), wanted_key):
                 continue
             for candidate in (order, *_order_legs(order)):
                 candidate_symbol = _order_symbol(candidate)
-                if candidate_symbol not in {"", symbol}:
+                if not _book_symbol_matches(candidate_symbol, wanted_key):
                     continue
                 order_type = str(_order_attr(candidate, "order_type", "") or "").lower()
                 if "stop" not in order_type:
@@ -6457,28 +6567,38 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         return reason
 
     async def _flatten_symbol(
-        self, client: Any, symbol: str, *, position_qty: float | None = None
+        self,
+        client: Any,
+        symbol: str,
+        *,
+        position_qty: float | None = None,
+        skip_close: bool = False,
     ) -> str | None:
         """Flatten one symbol; see :meth:`_flatten_symbol_locked`."""
         async with self._order_book_lock():
             return await self._flatten_symbol_locked(
-                client, symbol, position_qty=position_qty
+                client, symbol, position_qty=position_qty, skip_close=skip_close
             )
 
-    async def _flatten_symbol_locked(
-        self, client: Any, symbol: str, *, position_qty: float | None = None
-    ) -> str | None:
-        """Cancel this symbol's working orders, then close its position.
+    async def _disarm_symbol_orders(
+        self, client: Any, symbol: str
+    ) -> tuple[str | None, float | None, bool]:
+        """Cancel this symbol's working orders, confirm the book is clear.
 
-        Returns ``None`` on success, or a short reason for the failure.
+        Returns ``(problem, stop_price, cancelled_any)``. ``problem`` is
+        ``None`` when nothing rests on the symbol afterwards and a short
+        reason when it does; ``stop_price`` is the best stop the cancelled
+        book had, so the caller can restore it if its close fails; and
+        ``cancelled_any`` says a protection was cancelled, which is what
+        makes restoring it the caller's job - an unprotected position must
+        never be left behind by a sweep that failed next.
 
         The cancel is not optional. Alpaca reserves the quantity of every
         reducing-side order - a bracket's stop leg included, even though only the
         filled parent lists it - so `close_position` is refused with "insufficient
         qty available" while the SL/TP legs are still working. That is the one
         place where "keep the protections until the flatten succeeds" cannot
-        hold - the protections are exactly what blocks the flatten - so the stop
-        is re-placed on every failure after a protection was removed.
+        hold - the protections are exactly what blocks the flatten.
 
         Nothing here is sized from the position the flatten was handed: every
         decision - which orders still rest, and the quantity and side a restored
@@ -6492,12 +6612,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         for order in on_symbol:
             order_id = _control_order_id(_order_attr(order, "id"))
             if order_id is None:
-                return await self._abandon_flatten(
-                    client,
-                    symbol,
-                    stop_price,
+                return (
                     f"unreadable-order:{_order_attr(order, 'id', None)!r}",
-                    removed_protection=cancelled_any,
+                    stop_price,
+                    cancelled_any,
                 )
             try:
                 await self._cancel_one(client, order_id)
@@ -6509,12 +6627,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 if await self._cancel_already_gone(client, order_id):
                     cancelled_any = True
                     continue
-                return await self._abandon_flatten(
-                    client,
-                    symbol,
-                    stop_price,
+                return (
                     f"cancel:{order_id}:{exc}",
-                    removed_protection=cancelled_any,
+                    stop_price,
+                    cancelled_any,
                 )
             cancelled_any = True
 
@@ -6531,26 +6647,58 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 lambda orders: bool(orders),
             )
         except Exception as exc:  # except-kind: money-decision
-            return await self._abandon_flatten(
-                client,
-                symbol,
-                stop_price,
-                f"verify:{exc}",
-                removed_protection=cancelled_any,
-            )
+            return f"verify:{exc}", stop_price, cancelled_any
         still_working = [
             _control_order_id(_order_attr(order, "id"))
             for order in remaining_orders
         ]
         if still_working:
+            return (
+                "orders-still-working:"
+                + ",".join(str(order_id) for order_id in still_working),
+                stop_price,
+                cancelled_any,
+            )
+        return None, stop_price, cancelled_any
+
+    async def _flatten_symbol_locked(
+        self,
+        client: Any,
+        symbol: str,
+        *,
+        position_qty: float | None = None,
+        skip_close: bool = False,
+    ) -> str | None:
+        """Close this symbol's position once :meth:`_disarm_symbol_orders` cleared it.
+
+        Returns ``None`` on success, or the reason the flatten was abandoned -
+        which is also the reason a stopped stop is restored: the disarm disarms
+        the flatten's blocking legs and nothing else, and the position it was
+        protecting is about to be closed. ``skip_close`` stops before the close
+        for a symbol the caller verified has no position: the sweep's job was
+        the order cancel alone, and ``close_position`` on a flat symbol would
+        only report a failure that can never resolve.
+        """
+        problem, stop_price, cancelled_any = await self._disarm_symbol_orders(
+            client, symbol
+        )
+        if problem is not None:
             return await self._abandon_flatten(
                 client,
                 symbol,
                 stop_price,
-                "orders-still-working:"
-                + ",".join(str(order_id) for order_id in still_working),
+                problem,
                 removed_protection=cancelled_any,
             )
+
+        # ``skip_close`` is the flat-symbol half of ``flatten_symbols``: the
+        # caller verified no position is open, so the sweep's job was the
+        # order cancel alone - ``close_position`` on a flat symbol would
+        # only report a failure that can never resolve. A position that
+        # opens in the read-to-cancel window is still caught by
+        # ``flatten_symbols``' closing re-read.
+        if skip_close:
+            return None
 
         # Mark the flatten in flight BEFORE the submit: the stream runs on
         # its own loop and can deliver this order's fill before the HTTP
@@ -6669,6 +6817,146 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             failed=tuple(failed),
         )
 
+    async def flatten_symbols(self, symbols: Collection[str]) -> ControlOutcome:
+        """Flatten only the named symbols; see :meth:`BaseLiveAdapter.flatten_symbols`.
+
+        Each wanted symbol gets the same cancel-then-close treatment
+        :meth:`close_all_positions` gives every symbol, scoped by name: a
+        symbol with an open position runs :meth:`_flatten_symbol` (whose
+        cancel-then-close-then-restore dance the bracket legs require), and
+        a verified-flat symbol runs it with ``skip_close`` so its resting
+        orders - including orphaned protections - are still cancelled
+        without a ``close_position`` call that could only fail. The broker's
+        acknowledgement is not proof: a wanted symbol still holding a
+        position or a working order after the pass is reported ``failed``.
+        """
+        client = await self._require_trading_client()
+        # ``crypto_pair_key`` form throughout: a caller naming the stored
+        # signal spelling ``BTC/USD`` must reach the broker spelling
+        # ``BTCUSD`` the book and the working orders are read by, or the
+        # disarm reads an empty book and cancels nothing while the sweep
+        # still reports complete.
+        wanted = {
+            crypto_pair_key(symbol)
+            for symbol in symbols
+            if str(symbol or "").strip()
+        }
+        if not wanted:
+            return ControlOutcome()
+
+        qty_by_key = await self._position_qty_on_symbols(wanted)
+
+        failed: list[str] = []
+        flattened_symbols = 0
+        for symbol in sorted(wanted):
+            problem = await self._flatten_symbol(
+                client,
+                symbol,
+                position_qty=qty_by_key.get(symbol),
+                skip_close=symbol not in qty_by_key,
+            )
+            if problem is not None:
+                failed.append(f"{symbol}:{problem}")
+            else:
+                flattened_symbols += 1
+
+        # The broker's acknowledgement is not proof the symbols are flat or
+        # clear: the re-read reports a wanted symbol still holding a position
+        # or a working order, which keeps the deployment unenforced.
+        failed.extend(await self._still_holding_symbols(client, wanted, failed))
+        return ControlOutcome(
+            completed=flattened_symbols,
+            failed=tuple(failed),
+        )
+
+    async def _position_qty_on_symbols(
+        self, wanted: Collection[str]
+    ) -> dict[str, float]:
+        """The non-flat position quantity per wanted symbol, or no entry.
+
+        Read once before any cancel: the per-symbol flatten sizes its close
+        from the quantity it is handed, so a read taken mid-sweep is a
+        quantity that no longer exists. A symbol with no open position is
+        absent from the result, which is how ``flatten_symbols`` knows to skip
+        the close on it. ``_is_flat`` and not the presence of the row decides:
+        a broker that reports a zero-quantity position is flat, and closing
+        it would only report a failure that can never resolve.
+        """
+        # ``crypto_pair_key`` on both sides: a stored signal spells a crypto
+        # pair ``BTC/USD`` while the broker reports ``BTCUSD``, so comparing
+        # the raw names would miss the very position the sweep must close -
+        # and a missed position is one whose close is skipped.
+        wanted_keys = {crypto_pair_key(symbol) for symbol in wanted}
+        qty_by_key: dict[str, float] = {}
+        for position in await self.get_positions():
+            symbol = str(position.get("symbol") or "").strip().upper()
+            key = crypto_pair_key(symbol)
+            qty = _position_qty(position)
+            if key in wanted_keys and not _is_flat(qty):
+                qty_by_key[key] = qty
+        return qty_by_key
+
+    async def _still_holding_symbols(
+        self, client: Any, wanted: Collection[str], failed: Collection[str]
+    ) -> list[str]:
+        """Wanted symbols still holding a position or a working order.
+
+        The broker's acknowledgement of a cancel or a close is not proof
+        either landed, so re-read the positions and each wanted symbol's
+        working book (held legs included, exactly as the per-symbol flatten
+        resolves them) and name every symbol still holding either. Alpaca
+        paper keeps an accepted cancel listed for ~0.5-1.0 s (#569), which is
+        why an order that can still trigger is caught here rather than
+        stamped over. A symbol this pass already reported a problem for is
+        skipped, so one symbol is never reported twice.
+
+        The position read is the same bounded re-read the order verifies
+        use: an accepted close's market order has not filled when the first
+        position read runs, so a just-closed symbol is still listed for ~3 s
+        on paper (#591) - one immediate read reports ``still-open`` on every
+        pass and the stamp waits a whole extra tick.
+        """
+        still_holding: list[str] = []
+        # Same ``crypto_pair_key`` comparison ``_position_qty_on_symbols``
+        # reads positions with: a held position the sweep did not close must
+        # be reported even when the broker spells its symbol differently from
+        # the signal that opened it.
+        wanted_keys = {crypto_pair_key(symbol) for symbol in wanted}
+
+        async def _read_positions() -> list[Any]:
+            return await self.get_positions()
+
+        def _wanted_position_still_open(positions: list[Any]) -> bool:
+            return any(
+                crypto_pair_key(str(position.get("symbol") or "")) in wanted_keys
+                and not _is_flat(_position_qty(position))
+                for position in positions
+            )
+
+        position_rows, _cleared = await _reread_book_until_clear(
+            _read_positions, _wanted_position_still_open
+        )
+        remaining_keys = {
+            crypto_pair_key(str(position.get("symbol") or ""))
+            for position in position_rows
+            if crypto_pair_key(str(position.get("symbol") or "")) in wanted_keys
+            and not _is_flat(_position_qty(position))
+        }
+        for symbol in sorted(wanted):
+            if any(item.startswith(f"{symbol}:") for item in failed):
+                continue
+            if crypto_pair_key(symbol) in remaining_keys:
+                still_holding.append(symbol)
+                continue
+            try:
+                still_working = await self._working_book_on_symbol(client, symbol)
+            except Exception as exc:  # except-kind: money-decision
+                still_holding.append(f"{symbol}:verify-orders:{exc}")
+                continue
+            if still_working:
+                still_holding.append(f"{symbol}:orders-still-working")
+        return still_holding
+
     async def cancel_orphaned_protections(self) -> ControlOutcome:
         """Cancel orders on flat symbols; see :meth:`_cancel_orphaned_protections_locked`."""
         async with self._order_book_lock():
@@ -6707,8 +6995,12 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         """
         client = await self._require_trading_client()
         open_orders = await self._list_open_orders(client)
-        open_symbols = {
-            str(position.get("symbol") or "").strip().upper()
+        # Both sides are read on ``crypto_pair_key``: the broker spells a
+        # crypto order ``BTC/USD`` while the position is ``BTCUSD``, so a
+        # raw-name compare would read the order as orphaned and cancel the
+        # stop protecting a live position.
+        open_symbol_keys = {
+            crypto_pair_key(str(position.get("symbol") or "").strip().upper())
             for position in await self.get_positions()
             if not _is_flat(_position_qty(position))
         }
@@ -6735,7 +7027,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 unidentified.append(f"order:{_order_attr(order, 'id', None)!r}")
                 continue
             symbol = _order_symbol(order) or leg_symbols.get(order_id, "")
-            if symbol in open_symbols:
+            if crypto_pair_key(symbol) in open_symbol_keys:
                 continue
             try:
                 await self._cancel_one(client, order_id)
@@ -9027,12 +9319,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
     @staticmethod
     def _parents_with_resting_legs(orders: Any) -> list[Any]:
-        """Filled bracket parents that still have a bracket leg resting at the broker."""
+        """Filled bracket parents that still have a leg the sweeps cannot call gone."""
         return [
             order
             for order in orders
             if _order_status(order) == "filled"
-            and any(_order_status(leg) in _RESTING_LEG_STATUSES for leg in _order_legs(order))
+            and any(
+                _order_status(leg) not in _SWEEP_GONE_LEG_STATUSES
+                for leg in _order_legs(order)
+            )
         ]
 
     async def _list_orders_status_all(
@@ -9123,16 +9418,21 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
         A leg in ``pending_cancel`` still rests: its cancel has not settled and it can
         still fill, so a sweep that dropped it would report a clean book while the leg
-        was still reserving quantity (#198). A leg whose cancel did settle says so in
-        the listing and is not resting. Each leg comes back with the parent it rests
-        under, so a caller can resolve a symbol the leg itself does not carry.
+        was still reserving quantity (#198). Paper keeps an accepted cancel's leg
+        listed as ``new`` until it settles (#322), and a leg can read ``new`` in the
+        nested listing after reading ``held`` in the open one - a single poll is not
+        atomic (#574) - so every status outside ``_SWEEP_GONE_LEG_STATUSES``
+        counts as resting, ``done_for_day`` and an unreadable ``""`` included,
+        and only a sweep-gone leg is dropped. Each leg comes back with the
+        parent it rests under, so a caller can resolve a symbol the leg itself
+        does not carry.
         """
         parents = await self._list_filled_parents_with_held_legs(client, symbols)
         return [
             _RestingLeg(leg=leg, parent=parent)
             for parent in parents
             for leg in _order_legs(parent)
-            if _order_status(leg) in _RESTING_LEG_STATUSES
+            if _order_status(leg) not in _SWEEP_GONE_LEG_STATUSES
         ]
 
     async def _list_working_book(
@@ -9166,9 +9466,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         by id: the lookup above was scoped to this symbol's parents, so a leg it
         returns belongs here even when its id cannot be read - and dropping it
         would let the flatten close over a protection nobody verified.
+
+        Both comparisons run on ``crypto_pair_key``: the book spells a crypto
+        order ``BTC/USD`` while *symbol* is the pair key ``BTCUSD``, so a
+        raw-name compare reads an empty book - the protective stop is never
+        cancelled and the close is refused for the quantity it still reserves.
         """
+        wanted_key = crypto_pair_key(symbol)
         open_orders = await self._list_open_orders(client)
-        legs = await self._list_resting_legs(client, symbols={symbol})
+        legs = await self._list_resting_legs(
+            client, symbols=_order_lookup_symbols(symbol)
+        )
         orders = self._merge_held_legs(open_orders, legs)
         leg_symbols = {
             leg_id: _order_symbol(resting.leg) or _order_symbol(resting.parent)
@@ -9187,7 +9495,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 or leg_symbols_by_object.get(id(order))
                 or leg_symbols.get(order_id or "", "")
             )
-            if resolved == symbol:
+            if crypto_pair_key(resolved) == wanted_key:
                 on_symbol.append(order)
         return on_symbol
 

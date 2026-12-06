@@ -110,9 +110,9 @@ def build_backtest_config(
                 f"engine {engine_label!r} does not apply backtest rules "
                 f"({', '.join(sorted(configured_rules))}); only 'native' does"
             )
-        # The coarse flag alone is not enough: ``BacktestRuleSet`` will grow
-        # sibling rules (``loss_breaker``, drawdown, …) before every engine
-        # implements them, and a configured-but-unimplemented rule would
+        # The coarse flag alone is not enough: ``BacktestRuleSet`` grows sibling
+        # rules (``loss_breaker`` today, drawdown and others later) before every
+        # engine implements them, and a configured-but-unimplemented rule would
         # pass the gate above while touching no sizing or exit path. Each
         # configured rule must be one the engine declares it applies.
         unsupported = configured_rules - set(

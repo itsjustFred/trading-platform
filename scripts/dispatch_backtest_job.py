@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""Dispatch a backtest job spec to the ``backtest-job`` GitHub Actions workflow
+and download the results into the local results layout (#556).
+
+The spec is validated locally through ``runner.job`` before anything is
+dispatched — a spec that would fail on the runner fails here first, for free.
+The workflow itself lives at ``.github/workflows/backtest-job.yml``; its
+``spec`` input takes inline YAML/JSON or a committed path, and this script
+always dispatches the spec *contents* (a ``--spec`` file is read and sent
+inline), so the file does not need to be committed to the dispatched ``--ref``.
+
+After ``gh workflow run`` the script waits for the run carrying its
+correlation id (a random token passed as the ``correlation_id`` input and
+stamped into the workflow's ``run-name``), watches it to completion and
+downloads the ``backtest-job-results`` artifact into ``--out`` — the same
+layout ``python -m runner.job run --spec ... --out DIR`` writes locally
+(job directories plus ``summary.json``). Every downloaded ``job.json`` is
+verified against the dispatched spec BEFORE anything is copied into
+``--out``, and a non-empty ``--out`` is refused up front so stale job
+directories can never merge with a fresh download. A failed run still
+uploads its partial tree, so the script downloads it, prints the
+``failed_jobs`` summary and exits non-zero. The default ``--out`` is
+``<DATA_DIR>/backtest_jobs/<spec-name>``.
+
+Run from the repository root::
+
+    python -m scripts.dispatch_backtest_job --spec specs/my_job.yaml
+    python -m scripts.dispatch_backtest_job --spec specs/my_job.yaml --ref main
+    python -m scripts.dispatch_backtest_job --spec '{"version": 1, ...}'
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+
+# --- import-origin guard ---
+# `shared` must resolve to this checkout, not the installed package. The mechanism lives in
+# scripts/import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
+# the repo root, which would repair `import shared` and defeat the guard - so a direct run is
+# refused (exit 2) instead of reading another tree's code. See
+# tests/test_script_import_origin.py; run as:
+#     python -m scripts.dispatch_backtest_job
+import sys as _sys
+import tempfile
+import time
+from pathlib import Path
+from pathlib import Path as _path
+
+_scripts_dir = str(_path(__file__).resolve().parent)
+if _scripts_dir not in _sys.path:
+    _sys.path.insert(0, _scripts_dir)
+import import_origin as _guard
+
+_guard.ensure_own_checkout("dispatch_backtest_job")
+# --- end import-origin guard ---
+import shared  # noqa: F401,E402
+from runner.job import JobSpec, JobSpecError, expand_jobs  # noqa: E402
+from scripts.ci import backtest_job_inputs as _inputs  # noqa: E402
+
+WORKFLOW = "backtest-job.yml"
+ARTIFACT_NAME = "backtest-job-results"
+SUMMARY_JSON = "summary.json"
+DEFAULT_REF = "main"
+
+#: How long to wait for the dispatched run to appear in `gh run list`, and
+#: how often to ask. GitHub registers a workflow_dispatch run within seconds;
+#: the window only has to absorb API lag.
+_RUN_APPEAR_POLLS = 60
+_RUN_APPEAR_INTERVAL = 3.0
+
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _gh(args: list[str]) -> str:
+    """Run ``gh <args>`` and return stdout; raises on non-zero exit."""
+    completed = subprocess.run(  # NOSONAR - argv list, no shell; args are literals/validated inputs
+        ["gh", *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return completed.stdout
+
+
+def _repo_args(repo: str) -> list[str]:
+    return ["-R", repo] if repo else []
+
+
+def _dispatch(
+    spec_input: str, ref: str, repo: str, correlation_id: str
+) -> None:
+    _gh(
+        [
+            "workflow",
+            "run",
+            WORKFLOW,
+            "--ref",
+            ref,
+            "-f",
+            f"spec={spec_input}",
+            "-f",
+            f"correlation_id={correlation_id}",
+            *_repo_args(repo),
+        ]
+    )
+
+
+def _run_titles(ref: str, repo: str) -> dict[int, str]:
+    """``{run_id: displayTitle}`` for recent ``workflow_dispatch`` runs."""
+    out = _gh(
+        [
+            "run",
+            "list",
+            "--workflow",
+            WORKFLOW,
+            "--branch",
+            ref,
+            "--event",
+            "workflow_dispatch",
+            "--limit",
+            "50",
+            "--json",
+            "databaseId,displayTitle",
+            *_repo_args(repo),
+        ]
+    )
+    return {
+        int(item["databaseId"]): str(item.get("displayTitle") or "")
+        for item in json.loads(out or "[]")
+        if isinstance(item, dict) and item.get("databaseId") is not None
+    }
+
+
+def _sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def _wait_for_run(
+    correlation_id: str,
+    ref: str,
+    repo: str,
+    *,
+    polls: int = _RUN_APPEAR_POLLS,
+    interval: float = _RUN_APPEAR_INTERVAL,
+) -> int:
+    """Poll ``gh run list`` until the run stamped with ``correlation_id`` appears.
+
+    The workflow's ``run-name`` carries the id, so the match is on
+    ``displayTitle`` — never "the newest run that was not there before",
+    which a concurrent dispatch of the same workflow would win.
+    """
+    for _ in range(polls):
+        for run_id, title in _run_titles(ref, repo).items():
+            if correlation_id in title:
+                return run_id
+        _sleep(interval)
+    raise TimeoutError(
+        f"no {WORKFLOW} run carrying correlation id {correlation_id!r} "
+        f"appeared on {ref} within {polls * interval:.0f}s of dispatch"
+    )
+
+
+def _watch(run_id: int, repo: str) -> None:
+    """Block until the run finishes; raises when its conclusion is not success."""
+    _gh(["run", "watch", str(run_id), "--exit-status", "--interval", "30", *_repo_args(repo)])
+
+
+def _find_result_root(base: Path) -> Path | None:
+    """The directory inside an extracted artifact that holds ``summary.json``.
+
+    ``upload-artifact`` may or may not keep the ``backtest-results`` top-level
+    directory depending on how the path was written, so both layouts resolve.
+    """
+    if (base / SUMMARY_JSON).is_file():
+        return base
+    for child in sorted(base.iterdir()):
+        if child.is_dir() and (child / SUMMARY_JSON).is_file():
+            return child
+    return None
+
+
+def _download(run_id: int, out_dir: Path, repo: str, spec: JobSpec) -> Path:
+    with tempfile.TemporaryDirectory(prefix="backtest-job-") as tmp:
+        _gh(
+            [
+                "run",
+                "download",
+                str(run_id),
+                "--name",
+                ARTIFACT_NAME,
+                "--dir",
+                tmp,
+                *_repo_args(repo),
+            ]
+        )
+        root = _find_result_root(Path(tmp))
+        if root is None:
+            raise JobSpecError(
+                f"artifact {ARTIFACT_NAME!r} of run {run_id} contains no "
+                f"{SUMMARY_JSON} — the job produced no result tree"
+            )
+        # Verify inside the temp dir BEFORE anything lands in --out: a
+        # job.json that is not one of ours means the artifact may belong
+        # to another run, and the operator's directory must stay untouched.
+        _verify_downloaded_jobs(root, spec)
+        # --out is guaranteed empty (or absent) by the check in main, and
+        # artifact entry names come from iterdir() as single path
+        # components, so nothing traverses.
+        out_dir.mkdir(parents=True, exist_ok=True)  # NOSONAR
+        for child in root.iterdir():
+            target = out_dir / child.name
+            if child.is_dir():
+                shutil.copytree(child, target)
+            else:
+                shutil.copy2(child, target)
+    return out_dir
+
+
+def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
+    """Fail loudly when a downloaded ``job.json`` is not one of our jobs.
+
+    The correlation id already ties the artifact to this dispatch, but the
+    check is cheap insurance against a mislabeled or hand-copied result
+    tree: every ``job.json`` under ``root`` must re-validate to a job
+    ``expand_jobs(spec)`` produces. Both sides are compared as canonical
+    ``model_dump_json`` payloads, the same serialization ``run_job`` writes.
+    Runs on the extracted artifact inside the temp dir, before anything is
+    copied into ``--out``.
+    """
+    expected = {
+        job.model_dump_json(by_alias=True) for job in expand_jobs(spec)
+    }
+    # Every directory carrying a result.json must have a job.json sibling:
+    # run_job writes result.json BEFORE job.json, so a run killed in
+    # between leaves a result-carrying dir that glob("*/job.json") alone
+    # would skip — copying a full BacktestResult with no verification.
+    job_jsons = {
+        path.parent / "job.json" for path in root.glob("*/result.json")
+    }
+    job_jsons.update(root.glob("*/job.json"))
+    for job_json in sorted(job_jsons):
+        if not job_json.is_file():
+            raise JobSpecError(
+                f"downloaded result directory {job_json.parent.name} has "
+                "result files but no job.json — refusing to keep an "
+                "unverified partial tree"
+            )
+        try:
+            payload = json.loads(job_json.read_text(encoding="utf-8"))
+            canonical = JobSpec.model_validate(payload).model_dump_json(
+                by_alias=True
+            )
+        except (OSError, ValueError) as exc:
+            raise JobSpecError(
+                f"downloaded {job_json} is not a valid job spec: {exc}"
+            ) from exc
+        if canonical not in expected:
+            raise JobSpecError(
+                f"downloaded {job_json} does not match the dispatched spec "
+                "(strategy/symbol/timeframe/params differ) — refusing to "
+                "keep results that may belong to another run"
+            )
+
+
+def _report_failed_jobs(out_dir: Path) -> None:
+    """Print the ``failed_jobs`` entries of a downloaded ``summary.json``."""
+    try:
+        payload = json.loads(
+            (out_dir / SUMMARY_JSON).read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError):
+        return
+    for entry in payload.get("failed_jobs") or []:
+        print(
+            f"failed job: {entry.get('strategy')} {entry.get('symbol')} "
+            f"{entry.get('timeframe')}: {entry.get('error')}",
+            file=sys.stderr,
+        )
+
+
+def _default_out(spec_input: str) -> Path:
+    from shared import constants as _constants
+
+    name = "inline-spec"
+    candidate = Path(spec_input.strip())
+    if (
+        candidate.suffix.lower() in _inputs.SPEC_FILE_SUFFIXES
+        and candidate.is_file()
+    ):
+        slug = _SAFE_NAME_RE.sub("_", candidate.stem).strip("_")
+        if slug:
+            name = slug
+    else:
+        # Inline specs have no filename to derive a directory from; hash the
+        # content so two different inline dispatches never share --out.
+        digest = hashlib.sha256(spec_input.strip().encode()).hexdigest()[:8]
+        name = f"inline-spec-{digest}"
+    return _constants.DATA_DIR / "backtest_jobs" / name
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m scripts.dispatch_backtest_job",
+        description="Dispatch a backtest job spec to GitHub Actions and "
+        "download the results (#556).",
+    )
+    parser.add_argument(
+        "--spec",
+        required=True,
+        help="Job spec: path to a local spec file (its contents are "
+        "dispatched) or inline YAML/JSON",
+    )
+    parser.add_argument(
+        "--ref",
+        default=DEFAULT_REF,
+        help=f"Git ref to dispatch on (default: {DEFAULT_REF}); the "
+        f"{WORKFLOW} workflow file must exist there",
+    )
+    parser.add_argument(
+        "--repo",
+        default="",
+        help="GitHub repository (owner/name); default: the current checkout's",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Local results directory (default: <DATA_DIR>/backtest_jobs/"
+        "<spec-name>); receives the same layout run_job writes. Must be "
+        "empty or absent — a non-empty directory is refused so stale job "
+        "dirs never merge with a fresh download",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    try:
+        spec, spec_path = _inputs.resolve_spec_input(args.spec)
+    except JobSpecError as exc:
+        print(f"error: invalid job spec: {exc}", file=sys.stderr)
+        return 1
+    jobs = len(expand_jobs(spec))
+    print(
+        f"spec ok: strategy={spec.strategy} engine={spec.engine} "
+        f"source={spec.data.source} jobs={jobs}"
+    )
+    # spec_path is confined to the working directory by
+    # backtest_job_inputs.resolve_spec_input before it is returned.
+    dispatch_input = (
+        spec_path.read_text(encoding="utf-8")  # NOSONAR
+        if spec_path is not None
+        else args.spec
+    )
+
+    out_dir = args.out if args.out is not None else _default_out(args.spec)
+    # Refuse a non-empty destination BEFORE dispatching: the download
+    # merges into --out, so stale job directories from an earlier dispatch
+    # would end up mixed with the new summary.json — and we would burn a
+    # workflow run only to fail the copy.
+    if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
+        print(
+            f"error: --out {out_dir} exists and is not empty; refusing to "
+            "merge fresh results into it — pass a new --out or remove it "
+            "first",
+            file=sys.stderr,
+        )
+        return 1
+    correlation_id = secrets.token_hex(8)
+    try:
+        _dispatch(dispatch_input, args.ref, args.repo, correlation_id)
+        print(f"dispatched {WORKFLOW} on {args.ref} (correlation {correlation_id})")
+        run_id = _wait_for_run(correlation_id, args.ref, args.repo)
+        print(f"run {run_id} started; watching")
+    except (subprocess.CalledProcessError, OSError) as exc:
+        print(f"error: dispatch/run lookup failed: {exc}", file=sys.stderr)
+        return 1
+
+    watch_failed = False
+    try:
+        _watch(run_id, args.repo)
+    except subprocess.CalledProcessError:
+        # The workflow uploads its artifact with `if: always()`, so a failed
+        # run still has a partial tree worth downloading before exiting 1.
+        watch_failed = True
+        print(
+            f"run {run_id} did not succeed; downloading its partial results",
+            file=sys.stderr,
+        )
+    except OSError as exc:
+        print(f"error: dispatch/watch failed: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        # Verification happens inside the temp dir before the copy, so a
+        # job.json mismatch leaves --out untouched.
+        _download(run_id, out_dir, args.repo, spec)
+    except (subprocess.CalledProcessError, JobSpecError, OSError) as exc:
+        print(f"error: result download failed: {exc}", file=sys.stderr)
+        return 1
+
+    if watch_failed:
+        _report_failed_jobs(out_dir)
+        print(
+            f"error: run {run_id} failed; partial results are in {out_dir}",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"results downloaded to {out_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
