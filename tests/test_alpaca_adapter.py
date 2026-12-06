@@ -13620,7 +13620,6 @@ def test_an_exit_is_not_released_over_a_planned_leg_reading_done_for_day(
     ), client.submitted
 
 
-
 def test_a_partial_fill_during_the_cancel_is_reprotected(monkeypatch, caplog) -> None:
     """Opus bundle 132 E2: listed fill-less, then partially fills while the
     accepted cancel is in flight and settles ``canceled`` with 40 filled.
@@ -13725,4 +13724,77 @@ def test_a_cleared_order_read_by_id_as_filled_without_a_quantity_is_executed(
     )
 
     assert outcome.executed == ("entry-1",), outcome
+
+
+def _fill_during_cancel_client(parent, filled_qty: float, positions):
+    class _PartialDuringCancel(_FakeTradingClient):
+        def cancel_order_by_id(self, order_id: str) -> None:
+            self.cancelled.append(order_id)
+            for order in list(self.orders):
+                if order.id == order_id:
+                    order.status = "canceled"
+                    order.filled_qty = filled_qty
+                    for leg in getattr(order, "legs", None) or []:
+                        leg.status = "canceled"
+                    self.orders = [o for o in self.orders if o is not order]
+                    self.history[order.id] = order
+
+    return _PartialDuringCancel(
+        orders=[parent], positions=positions, faithful_leg_nesting=True
+    )
+
+
+def test_a_fill_during_the_cancel_that_cannot_be_reprotected_alerts(
+    monkeypatch, caplog
+) -> None:
+    """Opus bundle 133 F1: the bracket parent filled less than one whole
+    share while its cancel was in flight, so no OCO can be sized
+    (``_partial_entry_filled_qty`` is ``None``). Nothing is placed, and the
+    operator gets the CRITICAL that names the race."""
+    import logging
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=0.0, client_order_id=entry_id)
+    client = _fill_during_cancel_client(
+        parent, 0.5, [_FakePosition("NVDA", 0.5)]
+    )
+
+    with caplog.at_level(logging.CRITICAL):
+        outcome = asyncio.run(
+            _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+        )
+
+    assert entry_id in outcome.executed, outcome
+    assert client.submitted == []
+    assert any(
+        record.levelno >= logging.CRITICAL
+        and "filled partly while its cancel was in flight" in record.getMessage()
+        for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+
+def test_a_simple_order_filling_during_the_cancel_raises_no_reprotect_alert(
+    monkeypatch, caplog
+) -> None:
+    """Opus bundle 133 N9: only an entry-class (bracket/OTO) parent loses
+    protection in the cancel cascade; a plain order that filled during its
+    cancel is ``executed`` but raises no re-protection CRITICAL."""
+    import logging
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    order = _FakeOrder("entry-1", "AAPL", "buy")
+    client = _fill_during_cancel_client(order, 0.5, [])
+
+    with caplog.at_level(logging.CRITICAL):
+        outcome = asyncio.run(
+            _adapter(client).cancel_orders({"entry-1"}, symbol="AAPL")
+        )
+
+    assert outcome.executed == ("entry-1",)
+    assert client.submitted == []
+    assert not any(
+        "filled partly while its cancel was in flight" in record.getMessage()
+        for record in caplog.records
+    )
 
