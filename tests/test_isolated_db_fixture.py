@@ -139,6 +139,20 @@ def test_grid_tester_sqlite_tests_do_not_use_bare_init_db() -> None:
     assert bare_calls == [], f"bare init_db() found outside fixture usage: {bare_calls}"
 
 
+def test_live_database_namespace_rejects_patches(monkeypatch) -> None:
+    """The aggregate namespace delegates reads to owner modules; a patch on it
+    would reach no production code, so writes must raise instead of passing
+    vacuously."""
+    from tests.conftest import _live_database_namespace
+
+    namespace = _live_database_namespace()
+    fake = lambda *args, **kwargs: None  # noqa: E731
+    with pytest.raises(AssertionError, match="owning module"):
+        monkeypatch.setattr(namespace, "save_live_signal", fake)
+    with pytest.raises(AssertionError, match="owning module"):
+        delattr(namespace, "save_live_signal")
+
+
 @pytest.fixture
 def restored_db_state():
     """Assert ``isolated_db`` restored module state after its own teardown.

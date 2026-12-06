@@ -560,7 +560,7 @@ def test_c18_identical_event_replayed_is_swallowed_loudly(database, caplog) -> N
     first = database.save_live_signal(_live_signal(action="buy"))
     database.save_live_signal(_live_signal(action="sell", stamp="2026-07-15T11:00:00+00:00"))
 
-    with caplog.at_level(logging.WARNING, logger="shared.database"):
+    with caplog.at_level(logging.WARNING, logger="trading.database"):
         replay = database.save_live_signal(_live_signal(action="buy"))
 
     assert replay == (first[0], False)
@@ -847,7 +847,7 @@ def test_c2_a_dedupe_key_owned_by_another_signal_is_never_amended(database, capl
         _execution(first, qty=1.0, dedupe_key=key, broker_fill_id=5150), 1.0
     ) == pytest.approx(1.0)
 
-    with caplog.at_level(logging.ERROR, logger="shared.database"):
+    with caplog.at_level(logging.ERROR, logger="trading.database"):
         grown = database.save_live_execution_up_to_cumulative(
             _execution(second, qty=3.0, dedupe_key=key, broker_fill_id=5150), 3.0
         )
@@ -868,7 +868,7 @@ def test_c2_plain_insert_with_a_key_owned_by_another_signal_is_reported(database
     key = "ctrader:deal:5151"
 
     assert database.save_live_execution(_execution(first, dedupe_key=key)) is True
-    with caplog.at_level(logging.ERROR, logger="shared.database"):
+    with caplog.at_level(logging.ERROR, logger="trading.database"):
         assert database.save_live_execution(_execution(second, dedupe_key=key)) is False
 
     assert len(_rows(database)) == 1
@@ -882,7 +882,7 @@ def test_c2_safe_same_key_same_signal_is_still_a_plain_redelivery(database, capl
     signal_id = _persist_signal(database)
     key = "ctrader:deal:5152"
     assert database.save_live_execution(_execution(signal_id, dedupe_key=key)) is True
-    with caplog.at_level(logging.ERROR, logger="shared.database"):
+    with caplog.at_level(logging.ERROR, logger="trading.database"):
         assert database.save_live_execution(_execution(signal_id, dedupe_key=key)) is False
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
@@ -988,7 +988,7 @@ def test_a_key_owned_by_another_signal_is_refused_on_the_unique_constraint_race(
             return real_exec(*args, **kwargs)
 
         session.exec = _first_lookup_misses  # type: ignore[method-assign]
-        with caplog.at_level(logging.ERROR, logger="shared.database"):
+        with caplog.at_level(logging.ERROR, logger="trading.database"):
             result = _insert_live_execution_locked(session, exec2)
         assert calls["n"] == 2  # pre-check (forced miss) + the post-IntegrityError re-query
         assert result is False
@@ -1087,7 +1087,7 @@ def test_a_key_owned_by_another_signal_is_refused_before_the_insert(database, ca
             return real_exec(*args, **kwargs)
 
         session.exec = _first_lookup_misses  # type: ignore[method-assign]
-        with caplog.at_level(logging.ERROR, logger="shared.database"):
+        with caplog.at_level(logging.ERROR, logger="trading.database"):
             result = _insert_live_execution_locked(session, exec2)
         assert calls["n"] == 2  # pre-check (forced miss) + the post-IntegrityError re-query
         assert result is False

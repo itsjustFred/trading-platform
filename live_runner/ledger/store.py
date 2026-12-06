@@ -14,6 +14,7 @@ from collections.abc import (
     Collection,
     Iterable,
     Mapping,
+    Sequence,
 )
 from datetime import (
     datetime,
@@ -42,6 +43,7 @@ from sqlmodel import (
     select,
 )
 from sqlmodel.sql.expression import (
+    Select,
     SelectOfScalar,
 )
 
@@ -802,7 +804,9 @@ def _derive_remainder_price(
     return None
 
 
-def _account_execution_rows_query(account_id: str) -> SelectOfScalar:
+def _account_execution_rows_query(
+    account_id: str,
+) -> Select[tuple[LiveExecutionModel, LiveSignalModel]]:
     return (
         select(LiveExecutionModel, LiveSignalModel)
         .join(LiveSignalModel, LiveSignalModel.id == LiveExecutionModel.signal_id)
@@ -3866,7 +3870,7 @@ def _live_slippage_decomposition(
         "quote_time": signal.entry_quote_time,
         "quote_source": signal.entry_quote_source,
     }
-    if not has_snapshot:
+    if bid is None or ask is None or quote_price is None:
         return result
     if ask < bid:
         # A crossed book is not a snapshot a model can decompose against; the
@@ -3891,7 +3895,7 @@ def _live_slippage_decomposition(
     return result
 
 
-def _serialize_live_signal_execution_rows(rows: list[Any]) -> list[dict[str, Any]]:
+def _serialize_live_signal_execution_rows(rows: Iterable[Any]) -> list[dict[str, Any]]:
     payload: list[dict[str, Any]] = []
     for signal, execution in rows:
         theoretical = float(signal.theoretical_price or 0.0)
@@ -3976,13 +3980,21 @@ def load_live_account_stats_inputs(
             if strategy_name:
                 deployment_ids.add(strategy_name)
 
-        execution_rows: list[Any] = []
+        execution_rows: Sequence[tuple[LiveSignalModel, LiveExecutionModel]] = []
         if deployment_ids:
             execution_rows = session.exec(
                 select(LiveSignalModel, LiveExecutionModel)
-                .join(LiveExecutionModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
-                .where(LiveSignalModel.deployment_id.in_(sorted(deployment_ids)))
-                .order_by(LiveExecutionModel.timestamp.asc(), LiveExecutionModel.id.asc())
+                .join(
+                    LiveExecutionModel,
+                    LiveExecutionModel.signal_id == LiveSignalModel.id,
+                )
+                .where(
+                    LiveSignalModel.deployment_id.in_(sorted(deployment_ids))
+                )
+                .order_by(
+                    LiveExecutionModel.timestamp.asc(),
+                    LiveExecutionModel.id.asc(),
+                )
             ).all()
 
     return (

@@ -640,6 +640,22 @@ def test_crossed_quote_is_flagged_as_no_snapshot(db) -> None:
     assert row["spread_bps"] is None
 
 
+def test_partial_quote_snapshot_is_flagged_as_missing(db) -> None:
+    """A snapshot missing any one of bid/ask/price is no snapshot at all."""
+    metadata = {
+        key: value for key, value in _QUOTE_METADATA.items() if key != "entry_quote_price"
+    }
+    signal = _signal(metadata=metadata)
+    db.save_live_signal(signal)
+    db.save_live_execution(_execution(signal))
+
+    row = _serialized(db, signal)
+    assert row["quote_snapshot_missing"] is True
+    assert row["signal_delay_bps"] is None
+    assert row["execution_slippage_bps"] is None
+    assert row["spread_bps"] is None
+
+
 def test_unusable_fill_price_hides_only_execution_slippage(db) -> None:
     signal = _signal()
     db.save_live_signal(signal)
