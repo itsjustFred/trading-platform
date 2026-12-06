@@ -7,7 +7,8 @@ export type ViewerTrade = {
   symbol: string;
   side: "BUY" | "SELL";
   size: number;
-  entry: number;
+  /** null when the stored theoretical price is not a usable price (G22). */
+  entry: number | null;
   exit: number | null;
   pnl: number | null;
   /** Which leg made pnl unknown, so the tooltip can name the real cause. */
@@ -53,7 +54,7 @@ export function toTradeHistoryRows(rows: LiveTradeSlippage[]): ViewerTrade[] {
       symbol: row.symbol,
       side,
       size: asFinite(row.filled_qty, 0),
-      entry,
+      entry: entryUsable ? entry : null,
       exit,
       pnl,
       pnlUnknownLeg,

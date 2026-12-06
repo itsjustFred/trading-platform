@@ -60,6 +60,8 @@ test("a stored 0.0 entry price is not a price either", () => {
 
   assert.equal(row.pnl, null);
   assert.equal(row.pnlUnknownLeg, "entry");
+  // The unusable entry price is not displayed as a measured 0 either.
+  assert.equal(row.entry, null);
 });
 
 test("a negative or rejected-verdict price stays unknown too", () => {

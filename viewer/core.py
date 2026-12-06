@@ -1554,7 +1554,11 @@ def _quick_stats_and_equity(
         # A fraction, the engine definition (E_end / E_start - 1) that
         # frontend/src/api/metricScale.ts declares for total_return. The
         # net_profit_pct above is this same number in percent points.
-        "total_return": round(total_return_fraction, 8),
+        "total_return": (
+            round(total_return_fraction, 8)
+            if total_return_fraction is not None
+            else None
+        ),
         "psr": psr_val,
         "p_value": p_value,
         "equity_mini": equity_mini,
@@ -1699,8 +1703,8 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
         "total_trades": len(net_pnls) if net_pnls else raw.get("total_trades", 0),
         "winners": winners if net_pnls else raw.get("winners", 0),
         "losers": losers if net_pnls else raw.get("losers", 0),
-        "avg_winner": round(avg_winner, 2) if net_pnls else raw.get("avg_winner", 0),
-        "avg_loser": round(avg_loser, 2) if net_pnls else raw.get("avg_loser", 0),
+        "avg_winner": round(avg_winner, 2) if net_pnls else None,
+        "avg_loser": round(avg_loser, 2) if net_pnls else None,
         "avg_trade_pnl": (
             round(
                 pnl_base
@@ -1712,8 +1716,8 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
         ),
         "avg_bars_held": raw.get("avg_holding_bars", 0),
         "max_consecutive_losses": raw.get("max_consecutive_losses", 0),
-        "best_trade": best_trade,
-        "worst_trade": worst_trade,
+        "best_trade": best_trade if net_pnls else None,
+        "worst_trade": worst_trade if net_pnls else None,
         "cagr": round(cagr_value * 100, 2) if cagr_value is not None else None,
         "total_return": (
             round(total_return_fraction, 6)
@@ -1765,8 +1769,13 @@ _STATS_PAYLOAD_TO_METRIC = {
     "net_profit_pct": "total_pnl",
     "avg_trade_pnl": "total_pnl",
     # expectancy is computed in this layer from the same closed-trade PnL
-    # basis, so it borrows total_pnl's producer spelling (G22).
+    # basis, so it borrows total_pnl's producer spelling (G22). The trade
+    # extremes and win/loss averages are closed-trade derived too.
     "expectancy": "total_pnl",
+    "best_trade": "total_pnl",
+    "worst_trade": "total_pnl",
+    "avg_winner": "total_pnl",
+    "avg_loser": "total_pnl",
 }
 
 
@@ -1812,7 +1821,16 @@ def _stats_missing_reasons(raw: dict, stats: dict) -> dict[str, str]:
         elif metric_key in undefined_metrics:
             reasons[payload_key] = "the engine could not compute this metric"
         elif (
-            payload_key in ("win_rate", "profit_factor", "expectancy")
+            payload_key
+            in (
+                "win_rate",
+                "profit_factor",
+                "expectancy",
+                "best_trade",
+                "worst_trade",
+                "avg_winner",
+                "avg_loser",
+            )
             and raw.get("total_trades") == 0
         ):
             reasons[payload_key] = "no closed trades to measure"

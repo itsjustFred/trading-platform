@@ -527,11 +527,12 @@ export interface BacktestStats {
   total_return: number | null;
   avg_win: number;
   avg_loss: number;
-  best_trade: number;
-  worst_trade: number;
+  // null on a no-trade run: there is no measured extreme or expectancy (G22).
+  best_trade: number | null;
+  worst_trade: number | null;
   avg_bars_held: number;
   calmar: number | null;
-  expectancy: number;
+  expectancy: number | null;
   psr?: number | null;
   p_value?: number | null;
   // #132: equity reached zero; return ratios above are null by definition.

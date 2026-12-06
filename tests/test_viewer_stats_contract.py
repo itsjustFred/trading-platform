@@ -103,8 +103,12 @@ def test_core_stats_payload_handles_empty_trade_list():
 
     payload = core._stats_payload_from_result(_result([]))
 
-    assert payload["best_trade"] == 0
-    assert payload["worst_trade"] == 0
+    # No closed trades: the extremes and averages are unmeasured (null),
+    # while the win/loss counts are measured zeros (G22).
+    assert payload["best_trade"] is None
+    assert payload["worst_trade"] is None
+    assert payload["avg_winner"] is None
+    assert payload["avg_loser"] is None
     assert payload["winners"] == 0
     assert payload["losers"] == 0
 
@@ -776,6 +780,10 @@ def test_stats_payload_to_metric_map_is_pinned():
         "net_profit_pct": "total_pnl",
         "avg_trade_pnl": "total_pnl",
         "expectancy": "total_pnl",
+        "best_trade": "total_pnl",
+        "worst_trade": "total_pnl",
+        "avg_winner": "total_pnl",
+        "avg_loser": "total_pnl",
     }
 
     # Producer-side pin: every mapped spelling must be a canonical
@@ -855,10 +863,16 @@ def test_stats_payload_no_trade_run_keeps_ratios_unknown():
     assert payload["win_rate"] is None
     assert payload["profit_factor"] is None
     assert payload["expectancy"] is None
+    # Trade extremes and win/loss averages are closed-trade derived too:
+    # a no-trade run must not publish the producer's coerced 0 for them.
+    for key in ("best_trade", "worst_trade", "avg_winner", "avg_loser"):
+        assert payload[key] is None, key
     reasons = payload["missing_reasons"]
     assert reasons["win_rate"] == "no closed trades to measure"
     assert reasons["profit_factor"] == "no closed trades to measure"
     assert reasons["expectancy"] == "no closed trades to measure"
+    for key in ("best_trade", "worst_trade", "avg_winner", "avg_loser"):
+        assert reasons[key] == "no closed trades to measure", key
 
 
 def test_backtest_all_item_keeps_measured_return_and_drawdown():

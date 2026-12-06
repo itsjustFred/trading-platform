@@ -782,6 +782,7 @@ export function BacktestDetailPage() {
             label="Expectancy"
             value={stats.expectancy}
             format="currency"
+            title={missingReasonFor(stats.missing_reasons, "expectancy") ?? undefined}
           />
           <StatCard
             label="Total Trades"
