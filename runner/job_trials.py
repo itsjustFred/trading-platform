@@ -257,6 +257,27 @@ def _legacy(
     )
 
 
+def _knob_not_in_spec(request: EngineRunRequest) -> bool:
+    """True when the request sets a knob the spec has no field for.
+
+    ``allow_fallback_stop`` / ``reject_missing_stop`` /
+    ``require_explicit_column_roles`` / ``fixed_risk_*`` / ``data_source``, or a
+    ``signal_exit_fill`` outside the spec's two values.
+    """
+    return (
+        not request.allow_fallback_stop
+        or request.reject_missing_stop
+        or request.require_explicit_column_roles
+        or request.fixed_risk_max_total_exposure is not None
+        or request.fixed_risk_max_positions is not None
+        or request.data_source
+        or (
+            request.signal_exit_fill is not None
+            and request.signal_exit_fill not in _SPEC_SIGNAL_EXIT_FILLS
+        )
+    )
+
+
 def _route(
     request: EngineRunRequest,
     *,
@@ -271,18 +292,7 @@ def _route(
         return _legacy(request, engine, REASON_ENGINE)
     if len(request.symbols) != 1:
         return _legacy(request, engine, REASON_SYMBOLS)
-    if (
-        not request.allow_fallback_stop
-        or request.reject_missing_stop
-        or request.require_explicit_column_roles
-        or request.fixed_risk_max_total_exposure is not None
-        or request.fixed_risk_max_positions is not None
-        or request.data_source
-        or (
-            request.signal_exit_fill is not None
-            and request.signal_exit_fill not in _SPEC_SIGNAL_EXIT_FILLS
-        )
-    ):
+    if _knob_not_in_spec(request):
         return _legacy(request, engine, REASON_KNOB)
 
     slug = _registered_slug(strategy)

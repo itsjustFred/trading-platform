@@ -991,7 +991,8 @@ def test_routed_config_equals_legacy_with_every_knob_non_default(store_root: Pat
     assert route.config.max_leverage == 2.0
     assert route.config.max_position_exposure_pct == 0.5
     assert route.config.warmup_start == "2023-12-15"
-    assert route.config.rules is not None and route.config.rules.loss_breaker is not None
+    assert route.config.rules is not None
+    assert route.config.rules.loss_breaker is not None
     _assert_same_engine_config(route.config, legacy)
 
 
@@ -1021,8 +1022,9 @@ def test_alias_timeframe_is_refused_by_the_legacy_builder_not_rescued(
 ) -> None:
     """``BacktestConfig`` refuses ``H1``; the spec would have rewritten it to
     ``1h`` and run. Routing must not accept what the legacy path refuses."""
+    request = _request(timeframe="H1")
     with pytest.raises(ValueError, match="timeframe"):
-        job_trials.route_window_config(_request(timeframe="H1"), strategy=STRATEGY_FILE)
+        job_trials.route_window_config(request, strategy=STRATEGY_FILE)
 
 
 # ─── Fault visibility: a code bug is never relabelled silently ───────────────
@@ -1044,7 +1046,8 @@ def test_unexpected_store_error_is_logged_with_its_traceback(
     assert (route.route, route.reason) == ("legacy", "store_fault")
     errors = [r for r in caplog.records if r.levelname == "ERROR"]
     assert len(errors) == 1
-    assert errors[0].exc_info is not None and errors[0].exc_info[0] is TypeError
+    assert errors[0].exc_info is not None
+    assert errors[0].exc_info[0] is TypeError
 
 
 def test_expected_store_fault_is_marked_without_an_error_log(
@@ -1078,7 +1081,8 @@ def test_builder_error_is_logged_and_marked_spec_invalid(
     assert (route.route, route.reason) == ("legacy", "spec_invalid")
     errors = [r for r in caplog.records if r.levelname == "ERROR"]
     assert len(errors) == 1
-    assert errors[0].exc_info is not None and errors[0].exc_info[0] is ValueError
+    assert errors[0].exc_info is not None
+    assert errors[0].exc_info[0] is ValueError
 
 
 def test_invalid_spec_is_marked_without_an_error_log(
