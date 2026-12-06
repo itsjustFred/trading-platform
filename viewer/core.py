@@ -1796,7 +1796,13 @@ def _stats_missing_reasons(raw: dict, stats: dict) -> dict[str, str]:
         elif (
             payload_key == "total_return"
             and "total_return" in raw
-            and raw.get("total_return") is None
+            and (
+                raw.get("total_return") is None
+                or isinstance(raw.get("total_return"), bool)
+                or not math.isfinite(
+                    _safe_float(raw.get("total_return"), float("nan"))
+                )
+            )
         ):
             reasons[payload_key] = "recorded as unmeasured"
         else:

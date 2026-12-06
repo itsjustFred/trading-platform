@@ -751,6 +751,33 @@ def test_stats_payload_total_return_non_finite_stays_null():
         assert payload["total_return"] is None, f"{bad!r} must not become a guess"
 
 
+def test_stats_payload_to_metric_map_is_pinned():
+    """Pin the payload->producer spelling map against silent drift (G22).
+
+    ``runner/stats.py`` owns the ``undefined_metrics`` spellings; this map is
+    the only link between a null payload key and its reason. Pinning the whole
+    dict means an accidental edit fails here instead of degrading every
+    reason to "not measured".
+    """
+    from viewer import core
+
+    assert core._STATS_PAYLOAD_TO_METRIC == {
+        "sharpe": "sharpe_ratio",
+        "sortino": "sortino_ratio",
+        "calmar": "calmar_ratio",
+        "cagr": "cagr",
+        "max_drawdown_pct": "max_drawdown_pct",
+        "psr": "psr",
+        "p_value": "p_value",
+        "win_rate": "win_rate",
+        "profit_factor": "profit_factor",
+        "total_return": "total_return",
+        "net_profit": "total_pnl",
+        "net_profit_pct": "total_pnl",
+        "avg_trade_pnl": "total_pnl",
+    }
+
+
 def test_stats_payload_win_rate_and_profit_factor_stay_unknown():
     """No-trade runs must not publish coerced 0 for unmeasured ratios (G22)."""
     from viewer import core
