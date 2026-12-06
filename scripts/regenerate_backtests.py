@@ -187,7 +187,7 @@ def _select_symbol_timeframe(
 def _read_parquet_date_range(parquet_path: Path) -> tuple[str, str]:
     try:
         bounds = ohlcv_store.parquet_timestamp_bounds(
-            parquet_path, timestamp_column=None
+            parquet_path, timestamp_column=None, verify_edges=False
         )
     except (OSError, ValueError, IndexError, AttributeError, KeyError) as exc:
         raise RuntimeError(f"Could not read timestamps from {parquet_path}: {exc}") from exc

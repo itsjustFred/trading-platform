@@ -948,6 +948,132 @@ class TestReadFrame:
             assert bounds[0] == pd.Timestamp("2024-03-01", tz="UTC")
             assert bounds[1] == pd.Timestamp("2024-03-05", tz="UTC")
 
+    def test_timestamp_bounds_returns_none_without_statistics(
+        self, tmp_path: Path
+    ) -> None:
+        """The store wrapper keeps its stats-only contract: a file written
+        without column statistics yields ``None`` (callers fall back to a real
+        read) instead of bounds built from partial statistics."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "bars.parquet"
+        table = pa.table(
+            {
+                "timestamp": pd.to_datetime(
+                    ["2024-03-01", "2024-03-05"], utc=True
+                ),
+                "close": [1.0, 2.0],
+            }
+        )
+        pq.write_table(table, path, write_statistics=False)
+
+        assert ohlcv_store.timestamp_bounds(path) is None
+
+    def test_timestamp_bounds_returns_none_when_any_row_group_lacks_statistics(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """One row group without statistics is enough to lose the bounds."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "bars.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "timestamp": pd.date_range("2024-01-01", periods=4, freq="D", tz="UTC"),
+                    "close": [1.0, 2.0, 3.0, 4.0],
+                }
+            ),
+            path,
+            row_group_size=1,
+        )
+        real = pq.ParquetFile(str(path))
+        assert real.metadata.num_row_groups > 1
+
+        class _HiddenColumn:
+            statistics = None
+
+        class _HiddenRowGroup:
+            def __init__(self, group):
+                self._group = group
+
+            def __getattr__(self, name):
+                return getattr(self._group, name)
+
+            def column(self, column_index):
+                if column_index == 0:
+                    return _HiddenColumn()
+                return self._group.column(column_index)
+
+        class _HiddenMetadata:
+            def __init__(self, metadata):
+                self._metadata = metadata
+
+            def __getattr__(self, name):
+                return getattr(self._metadata, name)
+
+            def row_group(self, index):
+                return _HiddenRowGroup(self._metadata.row_group(index))
+
+        class _PartialStatsParquetFile:
+            """Row group 1 has no timestamp statistics; the others do."""
+
+            def __init__(self):
+                self._real = real
+                self.metadata = _HiddenMetadata(real.metadata)
+                self.schema_arrow = real.schema_arrow
+
+            def read_row_group(self, index, columns=None):
+                return self._real.read_row_group(index, columns=columns)
+
+        monkeypatch.setattr(
+            pq, "ParquetFile", lambda path, *args, **kwargs: _PartialStatsParquetFile()
+        )
+
+        assert ohlcv_store.timestamp_bounds(path) is None
+
+    def test_timestamp_bounds_stats_only_does_not_read_row_groups(
+        self, tmp_path: Path
+    ) -> None:
+        """The stats-only rule never reads row-group data: a guard that fails
+        on the first read still returns bounds from complete statistics."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "bars.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "timestamp": pd.date_range("2024-01-01", periods=4, freq="D", tz="UTC"),
+                    "close": [1.0, 2.0, 3.0, 4.0],
+                }
+            ),
+            path,
+            row_group_size=1,
+        )
+        real = pq.ParquetFile(str(path))
+        assert real.metadata.num_row_groups > 1
+
+        class _NoRowGroupReads:
+            """ParquetFile stand-in that fails loudly if data is read."""
+
+            def __init__(self, parquet):
+                self._parquet = parquet
+                self.metadata = parquet.metadata
+                self.schema_arrow = parquet.schema_arrow
+
+            def read_row_group(self, *args, **kwargs):
+                raise AssertionError("stats-only mode must not read row groups")
+
+        bounds = ohlcv_store.timestamp_bounds_from_parquet(
+            _NoRowGroupReads(real), stats_only=True
+        )
+        assert bounds == (
+            pd.Timestamp("2024-01-01", tz="UTC"),
+            pd.Timestamp("2024-01-04", tz="UTC"),
+        )
+
     def test_parquet_timestamp_bounds_unreadable_raises(self, tmp_path: Path) -> None:
         """The path-level helper raises on unreadable files; the store-facing
         ``timestamp_bounds`` wrapper is the one that swallows them."""

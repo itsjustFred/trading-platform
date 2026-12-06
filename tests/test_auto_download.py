@@ -1,3 +1,4 @@
+import pandas as pd
 import pytest
 
 from data_tools.auto_download import (
@@ -260,3 +261,82 @@ def test_download_dukascopy_pipeline_missing_accepts_genesis_timeframe(
     )
 
     assert calls[0]["timeframes"] == ["5m"]
+
+
+class TestParquetTimestampBounds:
+    """The shared boundary-reader contract, pinned per caller.
+
+    ``_parquet_timestamp_bounds`` is what coverage checks use to decide what
+    is already stored, so the files-without-statistics rule and the I/O
+    pattern of the statistics path are both load-bearing (DV-B17).
+    """
+
+    @staticmethod
+    def _multi_group_file(path, *, write_statistics: bool):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        table = pa.Table.from_pandas(
+            pd.DataFrame(
+                {
+                    "timestamp": pd.to_datetime(
+                        ["2024-01-01T00:00Z", "2024-01-02T00:00Z",
+                         "2024-06-01T00:00Z", "2024-06-30T00:00Z"],
+                        utc=True,
+                    ),
+                    "close": [1.0, 2.0, 3.0, 4.0],
+                }
+            ),
+            preserve_index=False,
+        )
+        pq.write_table(
+            table, path, row_group_size=2, write_statistics=write_statistics
+        )
+
+    def test_without_statistics_uses_boundary_rows(self, tmp_path):
+        """A file written without statistics still gets bounds — from the
+        first row of the first row group and the last row of the last."""
+        from data_tools.auto_download import _parquet_timestamp_bounds
+
+        path = tmp_path / "1m.parquet"
+        self._multi_group_file(path, write_statistics=False)
+
+        bounds = _parquet_timestamp_bounds(path)
+        assert bounds == (
+            pd.Timestamp("2024-01-01T00:00Z"),
+            pd.Timestamp("2024-06-30T00:00Z"),
+        )
+
+    def test_with_statistics_reads_only_the_last_row_group(self, tmp_path, monkeypatch):
+        """The stale-statistics risk lives at the tail: with complete
+        statistics the leading row group must not be read."""
+        import pyarrow.parquet as pq
+
+        from data_tools.auto_download import _parquet_timestamp_bounds
+
+        path = tmp_path / "1m.parquet"
+        self._multi_group_file(path, write_statistics=True)
+        real = pq.ParquetFile(str(path))
+        assert real.metadata.num_row_groups > 1
+        reads: list[int] = []
+
+        class _RecordingParquetFile:
+            def __init__(self):
+                self._real = real
+                self.metadata = real.metadata
+                self.schema_arrow = real.schema_arrow
+
+            def read_row_group(self, index, columns=None):
+                reads.append(index)
+                return self._real.read_row_group(index, columns=columns)
+
+        monkeypatch.setattr(
+            pq, "ParquetFile", lambda path, *a, **kw: _RecordingParquetFile()
+        )
+
+        bounds = _parquet_timestamp_bounds(path)
+        assert bounds == (
+            pd.Timestamp("2024-01-01T00:00Z"),
+            pd.Timestamp("2024-06-30T00:00Z"),
+        )
+        assert reads == [real.metadata.num_row_groups - 1]

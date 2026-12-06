@@ -1257,6 +1257,34 @@ def _row_group_stat_bounds(
     return lows, highs
 
 
+def _stats_only_bounds(
+    metadata: Any, column_index: int
+) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    """Bounds from row-group statistics alone — no row-group data is read.
+
+    The historical ``timestamp_bounds`` contract: a file whose *every* row
+    group carries min/max statistics yields their min/max, and a file with
+    incomplete statistics yields ``None`` so callers fall back to a real
+    read instead of trusting partial metadata. An unparseable statistic is
+    treated as missing.
+    """
+    lows: list[pd.Timestamp] = []
+    highs: list[pd.Timestamp] = []
+    for row_group_index in range(metadata.num_row_groups):
+        stats = metadata.row_group(row_group_index).column(column_index).statistics
+        if stats is None or not getattr(stats, "has_min_max", False):
+            return None
+        low = _boundary_timestamp(stats.min)
+        high = _boundary_timestamp(stats.max)
+        if low is None or high is None:
+            return None
+        lows.append(low)
+        highs.append(high)
+    if not lows:
+        return None
+    return min(lows), max(highs)
+
+
 def _edge_bound_timestamp(
     parquet: Any,
     column_name: str,
@@ -1268,13 +1296,18 @@ def _edge_bound_timestamp(
 ) -> pd.Timestamp | None:
     """Boundary-row timestamp for ``boundary`` ("min"→first row, "max"→last).
 
-    ``verify_edges=False`` skips the read when the boundary row group already
-    carries the matching statistic — the cheap catalog-summary mode.
+    The leading edge is read only when the first row group lacks its min
+    statistic — only the trailing edge can go stale, because that is where
+    appends land. ``verify_edges=True`` therefore always cross-checks the
+    last row of the final row group against its statistic (resume/coverage
+    callers must not rewind to a stale max); ``verify_edges=False`` reads the
+    trailing edge only when its statistic is missing (catalog summaries).
     """
     last_group = metadata.num_row_groups - 1
     row_group_index = last_group if boundary == "max" else 0
     stat = _row_group_stat_timestamp(metadata, column_index, row_group_index, boundary)
-    if not verify_edges and stat is not None:
+    tail_check = boundary == "max" and verify_edges
+    if stat is not None and not tail_check:
         return None
     return _row_group_edge_timestamp(
         parquet, column_name, row_group_index, last=boundary == "max"
@@ -1286,17 +1319,30 @@ def timestamp_bounds_from_parquet(
     *,
     timestamp_column: str | None = "timestamp",
     verify_edges: bool = True,
+    stats_only: bool = False,
 ) -> tuple[pd.Timestamp, pd.Timestamp] | None:
     """(min, max) timestamp bounds from an open ``pyarrow.parquet.ParquetFile``.
 
     ``timestamp_column`` names the column to read; ``None`` auto-selects the
     first timestamp-like column (``timestamp``, ``datetime``, ``date``,
-    ``time``). Row-group statistics are combined with the boundary rows of the
-    first/last row groups: ``verify_edges=True`` always cross-checks both
-    edges (resume/coverage callers that must not trust stale statistics),
-    while ``verify_edges=False`` only reads an edge whose boundary row group
-    lacks the matching statistic (cheap catalog summaries). Returns ``None``
-    when the file has no rows or no parseable timestamp bound.
+    ``time``). Three caller rules, all statistics-first:
+
+    - ``stats_only=True`` never reads row-group data and returns ``None``
+      unless every row group carries min/max statistics — the store contract
+      behind :func:`timestamp_bounds`, where a partial-metadata answer must
+      not replace a real read.
+    - ``verify_edges=True`` (the resume/coverage default) combines the row
+      groups' statistics with the last row of the final row group — the only
+      edge a stale statistic can understate — and reads the first row only
+      when the leading row group lacks its min statistic.
+    - ``verify_edges=False`` reads a boundary row only when that row group
+      lacks the matching statistic (cheap catalog summaries).
+
+    Returns ``None`` when the file has no rows or no parseable timestamp
+    bound. The combined min/max spans *all* row groups, so for a
+    deliberately out-of-order file it can exceed the first/last row-group
+    statistic; store files are written sorted and timestamp-unique
+    (:func:`write_frame`), which makes that unreachable there.
     """
     metadata = parquet.metadata
     if metadata is None or metadata.num_rows == 0 or metadata.num_row_groups == 0:
@@ -1306,6 +1352,9 @@ def timestamp_bounds_from_parquet(
     if selected is None:
         return None
     column_index = columns.index(selected)
+
+    if stats_only:
+        return _stats_only_bounds(metadata, column_index)
 
     lows, highs = _row_group_stat_bounds(metadata, column_index)
     first_edge = _edge_bound_timestamp(
@@ -1329,6 +1378,7 @@ def parquet_timestamp_bounds(
     *,
     timestamp_column: str | None = "timestamp",
     verify_edges: bool = True,
+    stats_only: bool = False,
 ) -> tuple[pd.Timestamp, pd.Timestamp] | None:
     """Cheap (min, max) timestamp bounds for one parquet file.
 
@@ -1343,6 +1393,7 @@ def parquet_timestamp_bounds(
         parquet,
         timestamp_column=timestamp_column,
         verify_edges=verify_edges,
+        stats_only=stats_only,
     )
 
 
@@ -1351,10 +1402,13 @@ def timestamp_bounds(path: str | Path) -> tuple[pd.Timestamp, pd.Timestamp] | No
 
     Thin store-facing wrapper over :func:`parquet_timestamp_bounds`: it keeps
     the historical "unreadable means no bounds" contract for manifest
-    validation and coverage fallbacks.
+    validation and coverage fallbacks, and reads no row-group data — files
+    whose statistics are incomplete yield ``None`` so callers fall back to a
+    real read. That keeps coverage checks (``runner.universe_provenance``)
+    and manifest validation metadata-only even for index-sized universes.
     """
     try:
-        return parquet_timestamp_bounds(path)
+        return parquet_timestamp_bounds(path, stats_only=True)
     except (OSError, ValueError, IndexError, AttributeError, KeyError):
         return None
 
