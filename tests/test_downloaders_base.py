@@ -260,6 +260,16 @@ def test_resume_reads_only_the_last_row_group_when_statistics_present(
         assert reads == [real_file.metadata.num_row_groups - 1]
 
 
+def test_resume_returns_none_without_a_timestamp_column(downloader, tmp_path):
+    """A parquet with no timestamp-like column cannot support resume: the
+    shared reader's ``None`` must reach the caller as ``None``, not a
+    crash on ``bounds[1]``."""
+    out_path = tmp_path / "no_timestamps.parquet"
+    pd.DataFrame({"close": [1.0, 2.0]}).to_parquet(out_path, index=False)
+
+    assert downloader._read_latest_timestamp(out_path) is None
+
+
 class TestDownloadResultContract:
     def test_path_must_be_a_file_for_merged_downloads(self, downloader, tmp_path, existing_frame):
         """DownloadResult.path is a parquet file, never a directory (DV-B9)."""

@@ -340,3 +340,20 @@ class TestParquetTimestampBounds:
             pd.Timestamp("2024-06-30T00:00Z"),
         )
         assert reads == [real.metadata.num_row_groups - 1]
+
+    def test_unreadable_file_raises_no_coverage_error(self, tmp_path, caplog):
+        """An unreadable file is a warning plus ``None`` — the coverage check
+        must degrade, not crash the download run."""
+        from data_tools.auto_download import _parquet_timestamp_bounds
+
+        path = tmp_path / "corrupt.parquet"
+        path.write_bytes(b"not a parquet file")
+
+        with caplog.at_level("WARNING", logger="data_tools.auto_download"):
+            bounds = _parquet_timestamp_bounds(path)
+
+        assert bounds is None
+        assert any(
+            "Could not inspect OHLCV timestamps" in record.getMessage()
+            for record in caplog.records
+        )

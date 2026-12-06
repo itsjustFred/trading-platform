@@ -973,7 +973,13 @@ class TestReadFrame:
     def test_timestamp_bounds_returns_none_when_any_row_group_lacks_statistics(
         self, tmp_path: Path, monkeypatch
     ) -> None:
-        """One row group without statistics is enough to lose the bounds."""
+        """One row group without statistics is enough to lose the bounds.
+
+        The row-group statistics of every OTHER group stay readable, so this
+        pins the "any group missing → None" rule itself rather than an
+        everywhere-missing file (that case is
+        ``test_timestamp_bounds_returns_none_without_statistics``).
+        """
         import pyarrow as pa
         import pyarrow.parquet as pq
 
@@ -990,19 +996,21 @@ class TestReadFrame:
         )
         real = pq.ParquetFile(str(path))
         assert real.metadata.num_row_groups > 1
+        hidden_group = 1
 
         class _HiddenColumn:
             statistics = None
 
         class _HiddenRowGroup:
-            def __init__(self, group):
+            def __init__(self, group, index):
                 self._group = group
+                self._index = index
 
             def __getattr__(self, name):
                 return getattr(self._group, name)
 
             def column(self, column_index):
-                if column_index == 0:
+                if column_index == 0 and self._index == hidden_group:
                     return _HiddenColumn()
                 return self._group.column(column_index)
 
@@ -1014,10 +1022,10 @@ class TestReadFrame:
                 return getattr(self._metadata, name)
 
             def row_group(self, index):
-                return _HiddenRowGroup(self._metadata.row_group(index))
+                return _HiddenRowGroup(self._metadata.row_group(index), index)
 
         class _PartialStatsParquetFile:
-            """Row group 1 has no timestamp statistics; the others do."""
+            """One row group has no timestamp statistics; the others do."""
 
             def __init__(self):
                 self._real = real

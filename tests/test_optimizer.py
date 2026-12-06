@@ -824,6 +824,38 @@ def test_asset_returns_frame_uses_the_dataset_the_engines_would_load(
     assert returns["TLT"].tolist() == pytest.approx([0.5, 2.0 / 3.0])
 
 
+def test_asset_returns_frame_skips_a_symbol_without_stored_data(
+    monkeypatch, tmp_path: Path
+):
+    """A missing symbol is skipped, not crashed on: the returns frame covers
+    the symbols that do have data (a one-symbol frame is empty, so this uses
+    two present symbols plus one absent)."""
+    from tests.helpers import write_two_source_dataset
+
+    data_dir = tmp_path / "data"
+    windows = {"alpaca": ("2024-01-01", 3), "dukascopy": ("2024-01-01", 3)}
+    for symbol, dukascopy_closes in (
+        ("SPY", [10.0, 20.0, 25.0]),
+        ("TLT", [10.0, 15.0, 25.0]),
+    ):
+        write_two_source_dataset(
+            data_dir, symbol, windows,
+            {"alpaca": [1.0, 2.0, 3.0], "dukascopy": dukascopy_closes},
+        )
+
+    monkeypatch.setattr(optimizer_module, "ensure_backtest_data", lambda **kwargs: None)
+
+    returns = optimizer_module._asset_returns_frame_from_market_data(
+        symbols=["SPY", "TLT", "NOSTORE"],
+        timeframe="1d",
+        start="2024-01-01",
+        end="2024-01-31",
+        data_dir=str(data_dir),
+    )
+
+    assert list(returns.columns) == ["SPY", "TLT"]
+
+
 def test_no_trade_trials_lose_against_honest_negative_trials(monkeypatch, tmp_path: Path):
     """A no-trade trial must not return penalty 0.0 and beat honest negatives."""
     _patch_optimizer_env(monkeypatch, tmp_path, grid_choices=[1, 2], pass_through_stats=True)
