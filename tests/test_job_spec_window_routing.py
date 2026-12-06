@@ -29,7 +29,7 @@ import runner.job as rjob
 import runner.optimizer as optimizer_module
 import runner.walkforward as wf_module
 from runner.daily_equity import attach_daily_equity
-from runner.engines.base import BacktestConfig
+from runner.engines.base import BacktestConfig, EngineAdapter
 from runner.engines.native_adapter import NativeAdapter
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.stats import compute_stats_for_result, merge_canonical_stats
@@ -633,6 +633,39 @@ def test_malformed_request_still_fails_loudly_through_the_legacy_builder(
     request = _request(**overrides)
     with pytest.raises(ValueError):
         job_trials.route_window_config(request, strategy=STRATEGY_FILE)
+
+
+def test_signal_exit_fill_outside_the_spec_falls_back_for_the_knob_reason(
+    store_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fill mode the spec has no field for is a KNOB gap.
+
+    The recorded reason must be ``engine_knob_not_in_spec`` — the run's own
+    audit marker — and not ``spec_invalid``: dropping the knob clause (or
+    widening ``_SPEC_SIGNAL_EXIT_FILLS``) lets the assembled spec be
+    validated and fail, which reports a different, wrong reason to the
+    ``job_routing`` payload. The legacy builder then refuses the value on
+    its own terms (pinned by
+    ``test_malformed_request_still_fails_loudly...``), so the tag it hands
+    the reason through is recorded instead.
+    """
+    reasons: list[str] = []
+    real_legacy = job_trials._legacy
+
+    def recording_legacy(
+        request: EngineRunRequest, engine: EngineAdapter | None, reason: str
+    ) -> job_trials.WindowRoute:
+        reasons.append(reason)
+        return real_legacy(request, engine, reason)
+
+    monkeypatch.setattr(job_trials, "_legacy", recording_legacy)
+
+    with pytest.raises(ValueError):
+        job_trials.route_window_config(
+            _request(signal_exit_fill="open"), strategy=STRATEGY_FILE
+        )
+
+    assert reasons == [job_trials.REASON_KNOB]
 
 
 def test_unregistered_strategy_path_falls_back(
