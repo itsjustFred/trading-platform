@@ -595,6 +595,99 @@ class TestListAndFind:
         assert entry.source == "aaa"
 
 
+class TestFindDatasets:
+    def test_blank_timeframe_lists_every_timeframe_ranked(
+        self, tmp_path: Path
+    ) -> None:
+        _write(tmp_path, source="beta", symbol="AAA", timeframe="1d")
+        _write(tmp_path, source="alpha", symbol="AAA", timeframe="1h")
+        entries = ohlcv_store.find_datasets(tmp_path, "AAA")
+        assert [entry.timeframe for entry in entries] == ["1h", "1d"]
+        assert entries[0].source == "alpha"
+
+    def test_timeframe_filter_and_alias(self, tmp_path: Path) -> None:
+        _write(tmp_path, symbol="AAA", timeframe="1h")
+        _write(tmp_path, symbol="AAA", timeframe="1d")
+        entries = ohlcv_store.find_datasets(tmp_path, "AAA", timeframe="h1")
+        assert [entry.timeframe for entry in entries] == ["1h"]
+
+    def test_first_candidate_matches_find_dataset(self, tmp_path: Path) -> None:
+        for source in ("yfinance", "dukascopy", "huggingface"):
+            _write(tmp_path, source=source, symbol="AAPL", asset_class="equity")
+        entries = ohlcv_store.find_datasets(tmp_path, "AAPL", timeframe="1h")
+        chosen = ohlcv_store.find_dataset(tmp_path, "AAPL", "1h")
+        assert entries[0] == chosen
+        assert chosen is not None and chosen.source == "huggingface"
+
+    def test_data_source_filter(self, tmp_path: Path) -> None:
+        _write(tmp_path, source="alpha", symbol="AAA", asset_class="equity")
+        _write(tmp_path, source="beta", symbol="AAA", asset_class="equity")
+        entries = ohlcv_store.find_datasets(
+            tmp_path, "AAA", timeframe="1h", data_source="beta"
+        )
+        assert [entry.source for entry in entries] == ["beta"]
+        assert (
+            ohlcv_store.find_datasets(
+                tmp_path, "AAA", timeframe="1h", data_source="gamma"
+            )
+            == []
+        )
+
+    @pytest.mark.parametrize("symbol", ["", "   ", None])
+    def test_blank_symbol_raises(
+        self, tmp_path: Path, symbol: str | None
+    ) -> None:
+        with pytest.raises(ValueError, match="symbol"):
+            ohlcv_store.find_datasets(tmp_path, symbol)  # type: ignore[arg-type]
+
+    def test_unknown_timeframe_raises(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="timeframe"):
+            ohlcv_store.find_datasets(tmp_path, "AAA", timeframe="bogus")
+
+
+class TestLoadDataset:
+    def test_returns_entry_and_frame(self, tmp_path: Path) -> None:
+        _write(tmp_path, symbol="AAA", timeframe="1h", periods=5)
+        entry, frame = ohlcv_store.load_dataset(tmp_path, "AAA", "1h")
+        assert entry is not None and entry.symbol == "AAA"
+        assert len(frame) == 5
+        assert "timestamp" in frame.columns and "close" in frame.columns
+
+    def test_miss_returns_none_and_empty_frame(self, tmp_path: Path) -> None:
+        entry, frame = ohlcv_store.load_dataset(tmp_path, "NOPE", "1h")
+        assert entry is None
+        assert frame.empty
+
+    def test_forwards_filters_and_columns(self, tmp_path: Path) -> None:
+        _write(
+            tmp_path,
+            symbol="AAA",
+            timeframe="1h",
+            periods=4,
+            freq="D",
+            start="2024-01-01",
+        )
+        entry, frame = ohlcv_store.load_dataset(
+            tmp_path,
+            "AAA",
+            "1h",
+            start="2024-01-02",
+            end="2024-01-03",
+            columns=["timestamp", "close"],
+        )
+        assert entry is not None
+        assert list(frame.columns) == ["timestamp", "close"]
+        assert len(frame) == 2
+
+    def test_data_source_filter_miss(self, tmp_path: Path) -> None:
+        _write(tmp_path, source="alpha", symbol="AAA", asset_class="equity")
+        entry, frame = ohlcv_store.load_dataset(
+            tmp_path, "AAA", "1h", data_source="beta"
+        )
+        assert entry is None
+        assert frame.empty
+
+
 class TestDateBounds:
     def test_offset_without_time_component_is_still_end_of_day(self) -> None:
         """``2024-01-15+00:00`` carries a zone but no time: it is a date-only
@@ -766,6 +859,98 @@ class TestReadFrame:
 
     def test_timestamp_bounds_missing_file(self, tmp_path: Path) -> None:
         assert ohlcv_store.timestamp_bounds(tmp_path / "nope.parquet") is None
+
+    def test_parquet_timestamp_bounds_matches_store_wrapper(
+        self, tmp_path: Path
+    ) -> None:
+        import pyarrow.parquet as pq
+
+        path = _write(tmp_path, periods=4, freq="D", start="2024-01-01")
+        with pq.ParquetFile(str(path)) as parquet:
+            bounds = ohlcv_store.timestamp_bounds_from_parquet(parquet)
+        assert bounds == ohlcv_store.timestamp_bounds(path)
+        assert bounds is not None
+        assert bounds[0] == pd.Timestamp("2024-01-01", tz="UTC")
+        assert bounds[1] == pd.Timestamp("2024-01-04", tz="UTC")
+
+    def test_timestamp_bounds_from_parquet_auto_selects_column(
+        self, tmp_path: Path
+    ) -> None:
+        """``timestamp_column=None`` picks the first timestamp-like column,
+        like the downloader/catalog readers it replaces."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "bars.parquet"
+        table = pa.table(
+            {
+                "datetime": pd.to_datetime(
+                    ["2024-02-01", "2024-02-03"], utc=True
+                ),
+                "close": [1.0, 2.0],
+            }
+        )
+        pq.write_table(table, path)
+        with pq.ParquetFile(str(path)) as parquet:
+            bounds = ohlcv_store.timestamp_bounds_from_parquet(
+                parquet, timestamp_column=None
+            )
+        assert bounds is not None
+        assert bounds[0] == pd.Timestamp("2024-02-01", tz="UTC")
+        assert bounds[1] == pd.Timestamp("2024-02-03", tz="UTC")
+
+    def test_timestamp_bounds_from_parquet_missing_column(self, tmp_path: Path) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "bars.parquet"
+        pq.write_table(pa.table({"close": [1.0]}), path)
+        with pq.ParquetFile(str(path)) as parquet:
+            assert (
+                ohlcv_store.timestamp_bounds_from_parquet(
+                    parquet, timestamp_column=None
+                )
+                is None
+            )
+            assert (
+                ohlcv_store.timestamp_bounds_from_parquet(
+                    parquet, timestamp_column="timestamp"
+                )
+                is None
+            )
+
+    def test_timestamp_bounds_from_parquet_without_statistics_uses_edges(
+        self, tmp_path: Path
+    ) -> None:
+        """Files written without column statistics still get bounds from the
+        boundary rows — the catalog/verify_edges=False contract."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "bars.parquet"
+        table = pa.table(
+            {
+                "timestamp": pd.to_datetime(
+                    ["2024-03-01", "2024-03-05"], utc=True
+                ),
+                "close": [1.0, 2.0],
+            }
+        )
+        pq.write_table(table, path, write_statistics=False)
+        for verify_edges in (True, False):
+            bounds = ohlcv_store.parquet_timestamp_bounds(
+                path, verify_edges=verify_edges
+            )
+            assert bounds is not None
+            assert bounds[0] == pd.Timestamp("2024-03-01", tz="UTC")
+            assert bounds[1] == pd.Timestamp("2024-03-05", tz="UTC")
+
+    def test_parquet_timestamp_bounds_unreadable_raises(self, tmp_path: Path) -> None:
+        """The path-level helper raises on unreadable files; the store-facing
+        ``timestamp_bounds`` wrapper is the one that swallows them."""
+        missing = tmp_path / "nope.parquet"
+        with pytest.raises(OSError):
+            ohlcv_store.parquet_timestamp_bounds(missing)
 
 
 class TestEntryForPath:

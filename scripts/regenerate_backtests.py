@@ -37,8 +37,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-import pandas as pd
-import pyarrow.parquet as pq
 from dotenv import load_dotenv
 from pydantic import ValidationError
 from sqlalchemy import delete
@@ -186,59 +184,16 @@ def _select_symbol_timeframe(
     return fallback_symbol, first_timeframe, timeframe_map[first_timeframe][0]
 
 
-def _select_timestamp_column(columns: list[str]) -> str | None:
-    lowered = {column.lower(): column for column in columns}
-    for candidate in ("timestamp", "datetime", "date", "time"):
-        if candidate in lowered:
-            return lowered[candidate]
-    return None
-
-
 def _read_parquet_date_range(parquet_path: Path) -> tuple[str, str]:
-    parquet_file = pq.ParquetFile(parquet_path)
-    metadata = parquet_file.metadata
-    if metadata is None or metadata.num_rows == 0 or metadata.num_row_groups == 0:
-        raise RuntimeError(f"File {parquet_path} has no rows")
-
-    columns = list(parquet_file.schema_arrow.names)
-    timestamp_column = _select_timestamp_column(columns)
-    if timestamp_column is None:
-        raise RuntimeError(f"No timestamp-like column in {parquet_path}")
-
-    column_index = columns.index(timestamp_column)
-    first_stats = metadata.row_group(0).column(column_index).statistics
-    last_stats = metadata.row_group(metadata.num_row_groups - 1).column(column_index).statistics
-
-    start_value = (
-        first_stats.min
-        if (first_stats is not None and getattr(first_stats, "has_min_max", False))
-        else None
-    )
-    end_value = (
-        last_stats.max
-        if (last_stats is not None and getattr(last_stats, "has_min_max", False))
-        else None
-    )
-
-    if start_value is None:
-        first_group = parquet_file.read_row_group(0, columns=[timestamp_column])
-        if first_group.num_rows == 0:
-            raise RuntimeError(f"Could not determine start timestamp for {parquet_path}")
-        start_value = first_group.column(0)[0].as_py()
-    if end_value is None:
-        last_group = parquet_file.read_row_group(
-            metadata.num_row_groups - 1,
-            columns=[timestamp_column],
+    try:
+        bounds = ohlcv_store.parquet_timestamp_bounds(
+            parquet_path, timestamp_column=None
         )
-        if last_group.num_rows == 0:
-            raise RuntimeError(f"Could not determine end timestamp for {parquet_path}")
-        end_value = last_group.column(0)[last_group.num_rows - 1].as_py()
-
-    start_ts = pd.to_datetime(start_value, utc=True, errors="coerce")
-    end_ts = pd.to_datetime(end_value, utc=True, errors="coerce")
-    if pd.isna(start_ts) or pd.isna(end_ts):
-        raise RuntimeError(f"Could not parse timestamp range for {parquet_path}")
-    return start_ts.date().isoformat(), end_ts.date().isoformat()
+    except (OSError, ValueError, IndexError, AttributeError, KeyError) as exc:
+        raise RuntimeError(f"Could not read timestamps from {parquet_path}: {exc}") from exc
+    if bounds is None:
+        raise RuntimeError(f"Could not determine timestamp range for {parquet_path}")
+    return bounds[0].date().isoformat(), bounds[1].date().isoformat()
 
 
 @dataclass

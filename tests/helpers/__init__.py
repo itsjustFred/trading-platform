@@ -142,13 +142,13 @@ def deterministic_ohlcv_frame(*, periods: int = 300, start: float = 100.0) -> pd
 def write_ohlcv(
     data_dir, symbol: str, frame: pd.DataFrame, *, timeframe: str = "1h",
     source: str = "test_source", asset_class: str = "equities",
-) -> None:
+) -> Path:
     """Write ``frame`` as the OHLCV dataset for ``symbol`` under ``data_dir``.
 
     Routes through ``ohlcv_store.write_frame`` so fixtures land in the
     manifest layout (``ohlcv/<source>/<SYMBOL>/<SYMBOL>_<TF>.parquet``).
     The frame is normalised to the store's write contract first — sorted,
-    unique, UTC timestamps.
+    unique, UTC timestamps. Returns the written parquet path.
     """
     from shared import ohlcv_store
 
@@ -162,7 +162,7 @@ def write_ohlcv(
         prepared = prepared.sort_values("timestamp").drop_duplicates(
             subset=["timestamp"], keep="last"
         )
-    ohlcv_store.write_frame(
+    return ohlcv_store.write_frame(
         data_dir, source, symbol, timeframe, prepared, asset_class=asset_class
     )
 

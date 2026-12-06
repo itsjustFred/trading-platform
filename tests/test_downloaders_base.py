@@ -199,8 +199,7 @@ class TestResumeTrust:
                 return self._real.read_row_group(index, columns=columns)
 
         monkeypatch.setattr(
-            "data_tools.downloaders.base.pq.ParquetFile",
-            lambda path, *args, **kwargs: _StaleStatsParquetFile(),
+            pq, "ParquetFile", lambda path, *args, **kwargs: _StaleStatsParquetFile()
         )
 
         resolved = downloader._resolve_resume_start(out_path, None)
