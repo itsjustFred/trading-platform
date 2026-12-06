@@ -47,6 +47,8 @@ import type {
 } from "../api/types";
 import { TradeTable, type TradeTableRow } from "../components/TradeTable";
 
+type ViewerTone = "neutral" | "positive" | "negative";
+
 type AccountHeaderStats = {
   balance: number;
   equity: number | null;
@@ -357,13 +359,11 @@ export function LiveViewerPage() {
     const unknownUnrealizedCount = positions.filter(
       (position) => position.unrealized_pnl === null,
     ).length;
-    const currentEquity =
-      positions.length === 0
-        ? currentBalance
-        : unknownUnrealizedCount > 0
-          ? null
-          : currentBalance +
-            positions.reduce((sum, item) => sum + asFinite(item.unrealized_pnl, 0), 0);
+    const unrealizedPnl =
+      unknownUnrealizedCount > 0
+        ? null
+        : positions.reduce((sum, row) => sum + asFinite(row.unrealized_pnl, 0), 0);
+    const currentEquity = headerEquity(currentBalance, unrealizedPnl, positions.length);
     // A trade whose exit price was unknown maps to pnl: null; summing it as
     // zero would report a smaller, wrong-looking total as if it were real
     // (#124). One unknown PnL makes the whole reduction unknown (G22).
@@ -382,10 +382,6 @@ export function LiveViewerPage() {
       unknownPnlCount > 0
         ? null
         : trades.reduce((sum, row) => sum + asFinite(row.pnl, 0), 0);
-    const unrealizedPnl =
-      unknownUnrealizedCount > 0
-        ? null
-        : positions.reduce((sum, row) => sum + asFinite(row.unrealized_pnl, 0), 0);
     const totalPnl =
       realizedPnl === null || unrealizedPnl === null ? null : realizedPnl + unrealizedPnl;
 
@@ -918,14 +914,25 @@ function LiveCandlestickChart({
   );
 }
 
+/** Equity is balance + unrealized P&L; unknown stays unknown (G22). */
+function headerEquity(
+  balance: number,
+  unrealizedPnl: number | null,
+  positionCount: number,
+): number | null {
+  if (positionCount === 0) return balance;
+  if (unrealizedPnl === null) return null;
+  return balance + unrealizedPnl;
+}
+
 /** Sign tone for a PnL that may be unknown; unknown is neutral, never green. */
-function pnlTone(value: number | null): "neutral" | "positive" | "negative" {
+function pnlTone(value: number | null): ViewerTone {
   if (value == null) return "neutral";
   return value >= 0 ? "positive" : "negative";
 }
 
 /** Shared tone color for viewer status chips. */
-function viewerToneColor(tone: "neutral" | "positive" | "negative" | undefined): string {
+function viewerToneColor(tone: ViewerTone | undefined): string {
   if (tone === "positive") {
     return "#86efac";
   }
@@ -1003,7 +1010,7 @@ const HeaderStatCard = memo(function HeaderStatCard({
   label: string;
   value: string;
   subtitle?: string;
-  tone?: "neutral" | "positive" | "negative";
+  tone?: ViewerTone;
   title?: string;
 }) {
   const toneColor = viewerToneColor(tone);
@@ -1038,7 +1045,7 @@ const MiniMetric = memo(function MiniMetric({
 }: {
   label: string;
   value: string;
-  tone?: "neutral" | "positive" | "negative";
+  tone?: ViewerTone;
 }) {
   return (
     <div style={{ display: "grid", gap: "3px" }}>
@@ -1296,7 +1303,7 @@ function formatTableTime(value: string): string {
   return new Date(parsed).toISOString().slice(0, 19).replace("T", " ");
 }
 
-function unrealizedPnlTone(value: number | null): "neutral" | "positive" | "negative" {
+function unrealizedPnlTone(value: number | null): ViewerTone {
   if (value === null) return "neutral";
   return value >= 0 ? "positive" : "negative";
 }

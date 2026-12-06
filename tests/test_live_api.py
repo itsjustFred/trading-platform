@@ -1622,6 +1622,14 @@ def test_live_positions_endpoint_keeps_unknown_unrealized_pnl_null(monkeypatch):
                     "current_price": 199.0,
                     "unrealized_pnl": float("nan"),
                 },
+                {
+                    "symbol": "TSLA",
+                    "qty": 1.0,
+                    "entry_price": 300.0,
+                    "current_price": 310.0,
+                    # A bool is corrupt data, not a measured 1.0/0.0.
+                    "unrealized_pnl": True,
+                },
             ]
 
     monkeypatch.setattr(viewer.http_helpers, "AlpacaLiveAdapter", _FakeAlpacaAdapter)
@@ -1632,6 +1640,7 @@ def test_live_positions_endpoint_keeps_unknown_unrealized_pnl_null(monkeypatch):
     positions = response.json()["positions"]
     assert positions[0]["unrealized_pnl"] is None
     assert positions[1]["unrealized_pnl"] is None
+    assert positions[2]["unrealized_pnl"] is None
 
 
 def test_live_quote_endpoint_returns_404_when_no_data(monkeypatch):

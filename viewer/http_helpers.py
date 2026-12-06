@@ -638,7 +638,9 @@ def _optional_float(value: object) -> float | None:
     shared/database.py now lets that None through; this keeps it intact on the
     way to the client, where the UI already renders "N/A" for it.
     """
-    if value is None:
+    # A bool is corrupt data here, not 1.0/0.0 — same rule as
+    # viewer.utils.known_commission (G22).
+    if value is None or isinstance(value, bool):
         return None
     try:
         numeric = float(value)

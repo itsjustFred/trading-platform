@@ -727,6 +727,26 @@ def test_stats_payload_total_return_falls_back_only_when_key_absent():
     assert payload["total_return"] == 0.01
 
 
+def test_stats_payload_total_return_non_finite_stays_null():
+    """A recorded but unreadable total_return is unmeasured, not a guess (G22)."""
+    from viewer import core
+
+    for bad in (float("nan"), float("inf"), "not-a-number", True):
+        result = _result(_trades())
+        result.stats = {
+            "total_pnl": 1000.0,
+            "total_return": bad,
+            "sharpe_ratio": 0.5,
+            "cagr": 0.1,
+            "max_drawdown_pct": 0.2,
+        }
+        result.meta.initial_capital = 100000.0
+
+        payload = core._stats_payload_from_result(result)
+
+        assert payload["total_return"] is None, f"{bad!r} must not become a guess"
+
+
 def test_backtest_all_item_keeps_measured_return_and_drawdown():
 
     item = viewer.routers.backtests._backtest_all_item_from_meta(
