@@ -119,10 +119,20 @@ def build_summary(rows):
     best_psr_row = max(rows, key=lambda r: r['psr'] if r['psr'] is not None else -1e99)
     worst_dd_row = min(rows, key=lambda r: r['max_drawdown_pct'] if r['max_drawdown_pct'] is not None else 1e99)
     best_profit_row = max(rows, key=lambda r: r['net_profit_pct'] if r['net_profit_pct'] is not None else -1e99)
+    # A cell that never measured total_pnl must not be folded in as 0: the
+    # sum of a subset presented as the whole is a fabricated measurement.
+    pnl_total = None
+    if all(
+        isinstance(r.get('total_pnl'), (int, float))
+        and not isinstance(r.get('total_pnl'), bool)
+        and math.isfinite(r['total_pnl'])
+        for r in rows
+    ):
+        pnl_total = safe_round(sum(float(r['total_pnl']) for r in rows), 2)
     return {
         'count': len(rows),
         'total_trades': sum(int(r.get('total_trades') or 0) for r in rows),
-        'total_pnl': safe_round(sum(float(r.get('total_pnl') or 0) for r in rows), 2),
+        'total_pnl': pnl_total,
         'avg_sharpe': safe_round(mean(valid_sharpe), 4) if valid_sharpe else None,
         'best_sharpe': safe_round(max(valid_sharpe), 4) if valid_sharpe else None,
         'best_sharpe_combo': {'symbol': best_sharpe_row['symbol'], 'timeframe': best_sharpe_row['timeframe']},

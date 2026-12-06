@@ -1375,9 +1375,13 @@ function normalizeLiveHubStats(
   openPositions: number | null,
 ): LiveHubAccountStats {
   const pnlIncomplete = stats.pnl_complete === false || stats.total_pnl === null;
-  const tradesCount = pnlIncomplete ? Number.NaN : asFiniteNumber(stats.total_trades, 0);
+  const tradesCount = pnlIncomplete
+    ? Number.NaN
+    : asFiniteNumber(stats.total_trades, Number.NaN);
   // Win rate is as incomplete as the PnL it is counted from: NaN, shown as "incomplete".
-  const winRate = pnlIncomplete ? Number.NaN : (liveWinRateToPoints(stats.win_rate) ?? 0);
+  const winRate = pnlIncomplete
+    ? Number.NaN
+    : (liveWinRateToPoints(stats.win_rate) ?? Number.NaN);
   // An incomplete server result is unknown (NaN, shown as "incomplete"), never 0 (#124).
   const totalPnl =
     stats.pnl_complete === false || stats.total_pnl === null

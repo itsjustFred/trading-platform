@@ -7,6 +7,7 @@ labeling the average winner/loser as an extreme.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -776,6 +777,33 @@ def test_stats_payload_to_metric_map_is_pinned():
         "net_profit_pct": "total_pnl",
         "avg_trade_pnl": "total_pnl",
     }
+
+    # Producer-side pin: every mapped spelling must be a name
+    # ``runner/stats.py`` can actually put in ``undefined_metrics``. A rename
+    # there would otherwise degrade every reason to "not measured" while the
+    # dict-equality assert above still passes.
+    stats_source = (
+        Path(__file__).resolve().parents[1] / "runner" / "stats.py"
+    ).read_text(encoding="utf-8")
+    producer_names = set(
+        re.findall(r'undefined_metrics\.add\("([^"]+)"\)', stats_source)
+    )
+    producer_names.update(
+        re.findall(
+            r"_finite_or_undefined\([^,]+,\s*\"([^\"]+)\"", stats_source
+        )
+    )
+    for block in re.findall(
+        r"undefined_metrics\.update\(\s*\{(.*?)\}", stats_source, re.DOTALL
+    ):
+        producer_names.update(re.findall(r'"([^"]+)"', block))
+    # win_rate/profit_factor are nulled by the pnl-completeness leg, not by
+    # ``undefined_metrics``, so they are the only allowed exceptions.
+    assert (
+        set(core._STATS_PAYLOAD_TO_METRIC.values())
+        - {"win_rate", "profit_factor"}
+        <= producer_names
+    )
 
 
 def test_stats_payload_win_rate_and_profit_factor_stay_unknown():

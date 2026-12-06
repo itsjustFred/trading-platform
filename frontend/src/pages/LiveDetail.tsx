@@ -178,7 +178,11 @@ export function LiveDetailPage() {
       entryPrice: row.theoretical_price,
       exitPrice: row.actual_price,
       pnl: resolvedPnl,
-      pnlPct: Number.isFinite(metadataPnlPct) ? metadataPnlPct : null,
+      // A P&L the fill cannot measure has no measurable percent either.
+      pnlPct:
+        resolvedPnl !== null && Number.isFinite(metadataPnlPct)
+          ? metadataPnlPct
+          : null,
       exitReason:
         row.exit_reason ||
         stringifyUnknownMetadata(metadata?.exit_reason ?? metadata?.reason),

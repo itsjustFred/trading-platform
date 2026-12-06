@@ -9,7 +9,7 @@ import {
 } from "lucide-react";
 
 import { getMatrixGrid } from "../api/client";
-import { toPercentPointsForKey, type PercentMetricKey } from "../api/metricScale";
+import { metricScale, toPercentPoints, type PercentMetricKey } from "../api/metricScale";
 import { describeError } from "../lib/errorMessage";
 import { UNAVAILABLE_STAT_TEXT, psrTone, sharpeTone } from "../lib/statFormat";
 import { Badge } from "../components/Badge";
@@ -164,7 +164,10 @@ function formatGridPercent(
   key: PercentMetricKey,
   digits = 2,
 ): string {
-  const points = toPercentPointsForKey("matrix_grid", key, value);
+  // A "not-applicable" binding blanks this cell instead of throwing inside
+  // render and taking the whole grid down with it.
+  const scale = metricScale("matrix_grid", key);
+  const points = scale == null ? null : toPercentPoints(value, scale);
   if (points == null) return UNAVAILABLE_STAT_TEXT;
   const signed = points >= 0 ? "+" : "";
   return `${signed}${points.toFixed(digits)}%`;
