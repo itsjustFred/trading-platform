@@ -936,9 +936,15 @@ with a `reason` (`resolver_budget_exhausted`, `resolver_no_match` or
 `possible_owner_signal_ids`, so it cannot
 be read as a phantom orphan an operator would close. The pass's INFO line records how many claims were answered by a
 persisted `broker_position_id` versus by the opener resolver, so a green book
-that is not opener-proven stays visible. The order is deterministic (lexicographic by symbol, then deployment id, then signal id), so the same earliest
-lots are re-tried every pass and the tail lots beyond the cap stay unverified -
-and loudly reported as such - until the book shrinks.
+that is not opener-proven stays visible. The order is deterministic (lexicographic
+by symbol, then deployment id, then signal id - a signal id is a UUID, so "earliest"
+means lexicographically first, not the oldest open position), so the SAME lots are
+re-tried every pass and the tail lots beyond the cap stay unverified -
+and loudly reported as such - until the book shrinks. A book that shrinks
+therefore frees cap slots, but only in lexicographic order: a lot that sorts
+last among the survivors can stay unverified while an older one is re-tried,
+which is why the unverified lot is reported by signal id rather than left to
+an operator's guess about ordering.
 
 A claim is only trusted when the position it names is an open position of the
 lot's own symbol, whichever answer named it. A persisted
