@@ -14,6 +14,10 @@ from runner.engine import TradeEngine
 from runner.engines import contract
 from runner.engines._drawings import _normalize_drawings
 from runner.engines._shared import frame_has_ask_side
+from runner.engines.account_loss_breaker import (
+    AccountLossBreakerSchedule,
+    build_account_loss_breaker_schedule,
+)
 from runner.engines.base import (
     NATIVE_TRAILING_SL_PARAM,
     BacktestConfig,
@@ -27,8 +31,10 @@ from runner.engines.mtm_equity import (
     closes_from_frame,
     describe_basis,
 )
+from runner.engines.rules import resolve_loss_breaker_rule
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
+from shared.loss_breaker import LossBreakerLimits
 from shared.models import BacktestMeta, BacktestResult
 from shared.strategy_registry import engine_dead_signal_keys_for_path
 
@@ -111,36 +117,15 @@ def load_ohlcv(
     return df if not df.empty else None
 
 
-#: Why ``rules.loss_breaker`` is single-symbol only (#431, follow-up
-#: #603): each symbol's engine runs the breaker on its OWN standalone
-#: equity curve against the FULL ``initial_capital`` — a per-symbol
-#: approximation of what is really a per-ACCOUNT limit (prop-firm
-#: daily/total rules bind the account, and live gates per account). On a
-#: portfolio the approximation under-trips: three symbols each down 2 %
-#: is a 6 % account loss with no trip. Until the breaker is evaluated on
-#: the shared-equity replay, a ruled multi-symbol run is a config error,
-#: not a silently optimistic backtest. The message itself lives in
-#: ``runner.engines.contract`` so every seam raising it says the same
-#: words.
-
-
-def _loss_breaker_needs_single_symbol(config: BacktestConfig) -> bool:
-    """Whether ``config`` carries a ruled ``loss_breaker`` over MULTIPLE symbols.
-
-    The adapter-side half of the single-symbol refusal: ``True`` means
-    ``validate_config`` reports the shared message and ``run()`` raises
-    it. The other three seams carry the same refusal with the same
-    message — the job spec and ``expand_jobs``
-    (``runner.job``) and the engine's own resolver
-    (``TradeEngine._resolve_loss_breaker_rule``) — so a ruled
-    multi-symbol run cannot slip through the seam a caller happens to
-    use.
-    """
-    rules_config = getattr(config, "rules", None)
-    return (
-        getattr(rules_config, "loss_breaker", None) is not None
-        and len(config.symbols) > 1
-    )
+#: #603: the account scope of ``rules.loss_breaker`` on a multi-symbol run
+#: is evaluated on the shared-equity replay, which only exists once every
+#: symbol's trades are known — so the adapter iterates engine passes until
+#: the injected gate reproduces itself. Each pass is a full re-run of every
+#: symbol engine; the cap bounds that cost. Convergence is normally two
+#: passes (probe + one gated pass whose own breaker view matches the gate
+#: that produced it); the first latch's timing is exact after ANY number
+#: of passes because every pass trades identically up to it.
+_ACCOUNT_BREAKER_MAX_PASSES = 5
 
 
 def _is_finer(candidate: str, base: str) -> bool:
@@ -187,11 +172,6 @@ class NativeAdapter(EngineAdapter):
     def validate_config(self, config: BacktestConfig) -> list[str]:
         errors = super().validate_config(config)
         errors.extend(native_parameter_errors(config.parameters))
-        # Same refusal ``run()`` raises, at the seam ``run_job`` validates
-        # on: a validate-only caller must not get a ruled multi-symbol
-        # config that ``run()`` would refuse after work has been done.
-        if _loss_breaker_needs_single_symbol(config):
-            errors.append(contract.LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE)
         return errors
 
     def run(
@@ -200,8 +180,6 @@ class NativeAdapter(EngineAdapter):
         strategy_path: str,
         progress_callback: ProgressCallback | None = None,
     ) -> BacktestResult:
-        if _loss_breaker_needs_single_symbol(config):
-            raise ValueError(contract.LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE)
         rules_config = getattr(config, "rules", None)
         require_generated_strategy_approval(strategy_path)
         signal_key_errors = native_unsupported_signal_key_errors(strategy_path)
@@ -232,30 +210,45 @@ class NativeAdapter(EngineAdapter):
         if parameter_errors:
             raise ValueError("; ".join(parameter_errors))
 
-        all_trades = []
-        all_drawings: list[dict[str, Any]] = []
+        curve_start = (
+            f"{config.start_date}T00:00:00+00:00"
+            if len(config.start_date) == 10
+            else config.start_date
+        )
+        # #603: a configured ``rules.loss_breaker`` on a MULTI-symbol run
+        # gets an ACCOUNT scope on top of each engine's per-symbol
+        # (deployment) scope — live refuses a new entry when EITHER scope
+        # is breached. The account equity only exists once every symbol's
+        # trades are known, so the adapter iterates: a probe pass runs
+        # ungated, the shared-equity replay builds the account schedule,
+        # and the engines re-run with that gate injected until the gate's
+        # decisions on the run's own bar timelines reproduce themselves
+        # (a fixed point — see ``gating_signature``). Single-symbol runs
+        # keep the per-engine path only: there is no shared equity to hang
+        # an account scope on, and the two scopes would observe the same
+        # curve anyway.
+        account_limits: LossBreakerLimits | None = None
+        account_flatten = False
+        if rules_config is not None and len(config.symbols) > 1:
+            loss_breaker_rule = getattr(rules_config, "loss_breaker", None)
+            if loss_breaker_rule is not None:
+                account_limits, account_flatten = resolve_loss_breaker_rule(
+                    loss_breaker_rule
+                )
+        max_passes = (
+            _ACCOUNT_BREAKER_MAX_PASSES
+            if account_limits is not None and account_limits.enabled
+            else 1
+        )
+        # Per-symbol inputs are pass-invariant — the frames do not depend
+        # on the gate — so each symbol's data loads once and only the
+        # engines re-run per pass.
+        symbol_inputs: dict[str, dict[str, Any]] = {}
+        bar_times: dict[str, list[Any]] = {}
         used_timeframes = [config.timeframe]
         symbols_total = max(len(config.symbols), 1)
         total_loaded_bars = 0
         symbol_closes: dict[str, pd.Series] = {}
-        # #130: the slippage model each symbol's engine resolved — recorded
-        # in run metadata regardless of which model won.
-        slippage_models: dict[str, dict[str, Any]] = {}
-        # #528: per-symbol pending-entry lifecycle counters, summed across
-        # symbols so ``result.stats`` carries them to the CLI/persisted JSON
-        # exactly like the per-engine ``TradeEngine`` result does.
-        pending_entry_orders = dict.fromkeys(
-            contract.PENDING_ENTRY_STAT_KEYS, 0
-        )
-        pending_entry_fill_bar_fallback = 0
-        # #431: broker_volume refusals and loss_breaker counters, summed
-        # across symbols like the pending-entry counters so multi-symbol
-        # runs report the totals. (``loss_breaker`` is refused above on
-        # multi-symbol runs today — the sum stays correct for the
-        # single-symbol case and for the account-level follow-up.)
-        broker_volume_refusals = 0
-        loss_breaker_trips = 0
-        loss_breaker_refused_entries = 0
         # The engine publishes a rule's counter/provenance only under a
         # configured rule — remember which rules are configured so a
         # symbol whose result lacks them fails loudly below instead of
@@ -269,230 +262,315 @@ class NativeAdapter(EngineAdapter):
             if rules_config is not None
             else set()
         )
-        # #431/S-6: each engine publishes its resolved rule grids under
-        # ``meta.data["rules"][<rule>][symbol]``; merge them here so the
-        # adapter result carries every symbol's grid and provenance.
-        merged_rules: dict[str, dict[str, Any]] = {}
+        account_schedule: AccountLossBreakerSchedule | None = None
+        previous_signature: tuple | None = None
+        shared_summary: dict[str, Any] = {}
 
-        for symbol_index, symbol in enumerate(config.symbols):
-            # warmup_start extends the
-            # loaded window backwards for indicator warmup; the engine gates
-            # trading to start_date..end_date.
-            warmup_raw = str(getattr(config, "warmup_start", "") or "").strip()
-            load_start = warmup_raw or config.start_date
-            data = load_ohlcv(
-                data_root, symbol, config.timeframe, load_start, config.end_date,
-                data_source=config.data_source or "",
+        for pass_index in range(max_passes):
+            all_trades: list[Any] = []
+            all_drawings: list[dict[str, Any]] = []
+            # #130: the slippage model each symbol's engine resolved —
+            # recorded in run metadata regardless of which model won.
+            slippage_models: dict[str, dict[str, Any]] = {}
+            # #528: per-symbol pending-entry lifecycle counters, summed
+            # across symbols so ``result.stats`` carries them to the
+            # CLI/persisted JSON exactly like the per-engine
+            # ``TradeEngine`` result does.
+            pending_entry_orders = dict.fromkeys(
+                contract.PENDING_ENTRY_STAT_KEYS, 0
             )
-            if data is None or data.empty:
-                raise RuntimeError(
-                    f"No OHLCV data for {symbol}/{config.timeframe} in "
-                    f"{config.start_date}..{config.end_date} under {data_root}; "
-                    "refusing to run a silent empty backtest"
-                )
-            total_loaded_bars += len(data)
-            closes = closes_from_frame(data)
-            if closes is not None:
-                symbol_closes[symbol] = closes
+            pending_entry_fill_bar_fallback = 0
+            # #431: broker_volume refusals and loss_breaker counters,
+            # summed across symbols like the pending-entry counters so
+            # multi-symbol runs report the totals. Account-scope breaker
+            # TRIPS are added once below (the scope is account-wide —
+            # counting them per engine would multiply by the symbol
+            # count); refused ENTRIES count per engine because each is a
+            # distinct entry attempt.
+            broker_volume_refusals = 0
+            loss_breaker_trips = 0
+            loss_breaker_refused_entries = 0
+            # #431/S-6: each engine publishes its resolved rule grids
+            # under ``meta.data["rules"][<rule>][symbol]``; merge them
+            # here so the adapter result carries every symbol's grid and
+            # provenance.
+            merged_rules: dict[str, dict[str, Any]] = {}
 
-            symbol_start = 10.0 + (80.0 * symbol_index / symbols_total)
-            symbol_end = 10.0 + (80.0 * (symbol_index + 1) / symbols_total)
-            emit_progress(
-                symbol_start,
-                f"Data loaded: {len(data)} bars"
-                if symbols_total == 1
-                else f"Data loaded: {symbol} ({len(data)} bars)",
-            )
-
-            intrabar = _load_intrabar_data(
-                data_root,
-                symbol,
-                config.timeframe,
-                config.modeling_resolution,
-                load_start,
-                config.end_date,
-                data_source=config.data_source or "",
-            )
-            if intrabar is not None and not intrabar.empty and config.modeling_resolution not in used_timeframes:
-                used_timeframes.append(config.modeling_resolution)
-
-            symbol_config = config.model_copy(update={"symbols": [symbol], "parameters": resolved_parameters})
-            # #130: classify the instrument from the manifest entry so the
-            # slippage defaults apply per asset class; unclassifiable
-            # datasets record "".
-            entry = ohlcv_store.find_dataset(
-                data_root, symbol, config.timeframe,
-                data_source=config.data_source or "",
-            )
-            asset_class = entry.asset_class if entry is not None else ""
-            engine = TradeEngine(
-                symbol_config,
-                symbol=symbol,
-                intrabar_data=intrabar,
-                progress_callback=progress_callback,
-                progress_start=symbol_start,
-                progress_end=symbol_end,
-                asset_class=asset_class,
-            )
-            symbol_result = engine.run(data, strategy_module.generate_signals)
-            for rule_name, per_symbol in (
-                (symbol_result.meta.data.get("rules") or {}).items()
-            ):
-                merged_rules.setdefault(rule_name, {}).update(per_symbol)
-            # #472: the fill basis is a property of the DATA, not the
-            # slippage model — on a two-sided frame buys fill at the ask and
-            # SHORT stops/TPs trigger on the ask whatever the resolved model
-            # is, so "bid_ask" whenever the frame carries usable ask quote
-            # columns (an ``ask_volume`` column or an all-NaN ask column
-            # does not make the fills two-sided). The model only adds its
-            # own cost on top (fixed bps) or stands down (bar spread: the
-            # quoted spread is already inside the fill).
-            has_two_sided = frame_has_ask_side(data)
-            price_basis = "bid_ask" if has_two_sided else "single_price"
-            slippage_models[symbol] = {
-                **engine.slippage_model.describe(),
-                "price_basis": price_basis,
-            }
-
-            symbol_stats = symbol_result.stats or {}
-            symbol_meta = getattr(symbol_result, "meta", None)
-            symbol_rules = (
-                (getattr(symbol_meta, "data", None) or {}).get("rules") or {}
-            )
-            missing_rules = configured_rule_names - set(symbol_rules)
-            if missing_rules:
-                raise RuntimeError(
-                    f"rules {sorted(missing_rules)} are configured but "
-                    f"{symbol}'s engine result did not publish them under "
-                    'meta.data["rules"] — refusing to report a ruled run '
-                    "as rule-clean"
-                )
-            # Per-rule table, not per-rule ``if`` blocks: a rule added to
-            # ``supported_rule_names`` must also list its stats keys here,
-            # so a rule that publishes nothing (or only meta) fails loudly
-            # instead of passing the declared-support gate silently. The
-            # table is INDEXED, not ``.get``: an unlisted rule raises here
-            # rather than yielding no keys and publishing a silent 0.
-            for rule_name in sorted(configured_rule_names):
-                for key in contract.RULE_STAT_KEYS[rule_name]:
-                    if key not in symbol_stats:
+            for symbol_index, symbol in enumerate(config.symbols):
+                # warmup_start extends the
+                # loaded window backwards for indicator warmup; the engine gates
+                # trading to start_date..end_date.
+                warmup_raw = str(getattr(config, "warmup_start", "") or "").strip()
+                load_start = warmup_raw or config.start_date
+                cached = symbol_inputs.get(symbol)
+                if cached is None:
+                    data = load_ohlcv(
+                        data_root, symbol, config.timeframe, load_start, config.end_date,
+                        data_source=config.data_source or "",
+                    )
+                    if data is None or data.empty:
                         raise RuntimeError(
-                            f"rules.{rule_name} is configured but "
-                            f"{symbol}'s engine result lacks {key} — "
-                            "refusing to report a ruled run as rule-clean"
+                            f"No OHLCV data for {symbol}/{config.timeframe} in "
+                            f"{config.start_date}..{config.end_date} under {data_root}; "
+                            "refusing to run a silent empty backtest"
                         )
-            symbol_pending = (
-                symbol_stats.get(contract.PENDING_ENTRY_ORDERS_KEY) or {}
-            )
-            unexpected = set(symbol_pending) - set(pending_entry_orders)
-            if unexpected:
-                # A lifecycle outcome the summed key set does not know
-                # (e.g. a future "replaced") must not vanish silently —
-                # single-engine runs would report it, multi-symbol runs
-                # would drop it.
-                logger.warning(
-                    "pending_entry_orders: dropping unlisted stat keys %s "
-                    "for %s (add them to contract.PENDING_ENTRY_STAT_KEYS)",
-                    sorted(unexpected),
-                    symbol,
+                    total_loaded_bars += len(data)
+                    closes = closes_from_frame(data)
+                    if closes is not None:
+                        symbol_closes[symbol] = closes
+                        # The account breaker's bar timeline for the
+                        # gating signature — the same UTC stamps the
+                        # engine iterates.
+                        bar_times[symbol] = list(closes.index)
+
+                    intrabar = _load_intrabar_data(
+                        data_root,
+                        symbol,
+                        config.timeframe,
+                        config.modeling_resolution,
+                        load_start,
+                        config.end_date,
+                        data_source=config.data_source or "",
+                    )
+                    if (
+                        intrabar is not None
+                        and not intrabar.empty
+                        and config.modeling_resolution not in used_timeframes
+                    ):
+                        used_timeframes.append(config.modeling_resolution)
+
+                    # #130: classify the instrument from the manifest entry so the
+                    # slippage defaults apply per asset class; unclassifiable
+                    # datasets record "".
+                    entry = ohlcv_store.find_dataset(
+                        data_root, symbol, config.timeframe,
+                        data_source=config.data_source or "",
+                    )
+                    asset_class = entry.asset_class if entry is not None else ""
+                    cached = {
+                        "data": data,
+                        "intrabar": intrabar,
+                        "asset_class": asset_class,
+                    }
+                    symbol_inputs[symbol] = cached
+                data = cached["data"]
+                intrabar = cached["intrabar"]
+                asset_class = cached["asset_class"]
+
+                symbol_start = 10.0 + (80.0 * symbol_index / symbols_total)
+                symbol_end = 10.0 + (80.0 * (symbol_index + 1) / symbols_total)
+                emit_progress(
+                    symbol_start,
+                    f"Data loaded: {len(data)} bars"
+                    if symbols_total == 1
+                    else f"Data loaded: {symbol} ({len(data)} bars)",
                 )
-            for key in pending_entry_orders:
-                raw = symbol_pending.get(key, 0)
-                try:
-                    pending_entry_orders[key] += int(raw or 0)
-                except (TypeError, ValueError, OverflowError):
-                    # A non-numeric stat (NaN, mapping, …) must not crash
-                    # the multi-symbol run — count it as 0 and say so.
+
+                symbol_config = config.model_copy(
+                    update={
+                        "symbols": [symbol],
+                        "parameters": resolved_parameters,
+                    }
+                )
+                engine = TradeEngine(
+                    symbol_config,
+                    symbol=symbol,
+                    intrabar_data=intrabar,
+                    progress_callback=progress_callback,
+                    progress_start=symbol_start,
+                    progress_end=symbol_end,
+                    asset_class=asset_class,
+                    account_loss_breaker=account_schedule,
+                )
+                symbol_result = engine.run(data, strategy_module.generate_signals)
+                for rule_name, per_symbol in (
+                    (symbol_result.meta.data.get("rules") or {}).items()
+                ):
+                    merged_rules.setdefault(rule_name, {}).update(per_symbol)
+                # #472: the fill basis is a property of the DATA, not the
+                # slippage model — on a two-sided frame buys fill at the ask and
+                # SHORT stops/TPs trigger on the ask whatever the resolved model
+                # is, so "bid_ask" whenever the frame carries usable ask quote
+                # columns (an ``ask_volume`` column or an all-NaN ask column
+                # does not make the fills two-sided). The model only adds its
+                # own cost on top (fixed bps) or stands down (bar spread: the
+                # quoted spread is already inside the fill).
+                has_two_sided = frame_has_ask_side(data)
+                price_basis = "bid_ask" if has_two_sided else "single_price"
+                slippage_models[symbol] = {
+                    **engine.slippage_model.describe(),
+                    "price_basis": price_basis,
+                }
+
+                symbol_stats = symbol_result.stats or {}
+                symbol_meta = getattr(symbol_result, "meta", None)
+                symbol_rules = (
+                    (getattr(symbol_meta, "data", None) or {}).get("rules") or {}
+                )
+                missing_rules = configured_rule_names - set(symbol_rules)
+                if missing_rules:
+                    raise RuntimeError(
+                        f"rules {sorted(missing_rules)} are configured but "
+                        f"{symbol}'s engine result did not publish them under "
+                        'meta.data["rules"] — refusing to report a ruled run '
+                        "as rule-clean"
+                    )
+                # Per-rule table, not per-rule ``if`` blocks: a rule added to
+                # ``supported_rule_names`` must also list its stats keys here,
+                # so a rule that publishes nothing (or only meta) fails loudly
+                # instead of passing the declared-support gate silently. The
+                # table is INDEXED, not ``.get``: an unlisted rule raises here
+                # rather than yielding no keys and publishing a silent 0.
+                for rule_name in sorted(configured_rule_names):
+                    for key in contract.RULE_STAT_KEYS[rule_name]:
+                        if key not in symbol_stats:
+                            raise RuntimeError(
+                                f"rules.{rule_name} is configured but "
+                                f"{symbol}'s engine result lacks {key} — "
+                                "refusing to report a ruled run as rule-clean"
+                            )
+                symbol_pending = (
+                    symbol_stats.get(contract.PENDING_ENTRY_ORDERS_KEY) or {}
+                )
+                unexpected = set(symbol_pending) - set(pending_entry_orders)
+                if unexpected:
+                    # A lifecycle outcome the summed key set does not know
+                    # (e.g. a future "replaced") must not vanish silently —
+                    # single-engine runs would report it, multi-symbol runs
+                    # would drop it.
                     logger.warning(
-                        "pending_entry_orders: dropping non-numeric stat "
-                        "%s=%r for %s",
-                        key,
-                        raw,
+                        "pending_entry_orders: dropping unlisted stat keys %s "
+                        "for %s (add them to contract.PENDING_ENTRY_STAT_KEYS)",
+                        sorted(unexpected),
                         symbol,
                     )
-            raw_fallback = symbol_stats.get(
-                contract.PENDING_ENTRY_FILL_BAR_FALLBACK_KEY, 0
-            )
-            try:
-                pending_entry_fill_bar_fallback += int(raw_fallback or 0)
-            except (TypeError, ValueError, OverflowError):
-                logger.warning(
-                    "pending_entry_fill_bar_fallback: dropping "
-                    "non-numeric stat %r for %s",
-                    raw_fallback,
-                    symbol,
+                for key in pending_entry_orders:
+                    raw = symbol_pending.get(key, 0)
+                    try:
+                        pending_entry_orders[key] += int(raw or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        # A non-numeric stat (NaN, mapping, …) must not crash
+                        # the multi-symbol run — count it as 0 and say so.
+                        logger.warning(
+                            "pending_entry_orders: dropping non-numeric stat "
+                            "%s=%r for %s",
+                            key,
+                            raw,
+                            symbol,
+                        )
+                raw_fallback = symbol_stats.get(
+                    contract.PENDING_ENTRY_FILL_BAR_FALLBACK_KEY, 0
                 )
-            raw_refusals = symbol_stats.get(
-                contract.BROKER_VOLUME_REFUSALS_KEY, 0
-            )
-            if not isinstance(raw_refusals, int):
-                raise RuntimeError(
-                    f"{symbol}'s {contract.BROKER_VOLUME_REFUSALS_KEY} "
-                    f"stat is {raw_refusals!r}, not an int — refusing to "
-                    "sum a corrupted refusal count as zero"
-                )
-            broker_volume_refusals += raw_refusals
-            for key in (
-                contract.LOSS_BREAKER_TRIPS_KEY,
-                contract.LOSS_BREAKER_REFUSED_ENTRIES_KEY,
-            ):
-                raw = symbol_stats.get(key, 0)
-                if not isinstance(raw, int):
-                    raise RuntimeError(
-                        f"{symbol}'s {key} stat is {raw!r}, not an int — "
-                        "refusing to sum a corrupted loss-breaker count "
-                        "as zero"
+                try:
+                    pending_entry_fill_bar_fallback += int(raw_fallback or 0)
+                except (TypeError, ValueError, OverflowError):
+                    logger.warning(
+                        "pending_entry_fill_bar_fallback: dropping "
+                        "non-numeric stat %r for %s",
+                        raw_fallback,
+                        symbol,
                     )
-                if key == contract.LOSS_BREAKER_TRIPS_KEY:
-                    loss_breaker_trips += raw
-                else:
-                    loss_breaker_refused_entries += raw
+                raw_refusals = symbol_stats.get(
+                    contract.BROKER_VOLUME_REFUSALS_KEY, 0
+                )
+                if not isinstance(raw_refusals, int):
+                    raise RuntimeError(
+                        f"{symbol}'s {contract.BROKER_VOLUME_REFUSALS_KEY} "
+                        f"stat is {raw_refusals!r}, not an int — refusing to "
+                        "sum a corrupted refusal count as zero"
+                    )
+                broker_volume_refusals += raw_refusals
+                for key in (
+                    contract.LOSS_BREAKER_TRIPS_KEY,
+                    contract.LOSS_BREAKER_REFUSED_ENTRIES_KEY,
+                ):
+                    raw = symbol_stats.get(key, 0)
+                    if not isinstance(raw, int):
+                        raise RuntimeError(
+                            f"{symbol}'s {key} stat is {raw!r}, not an int — "
+                            "refusing to sum a corrupted loss-breaker count "
+                            "as zero"
+                        )
+                    if key == contract.LOSS_BREAKER_TRIPS_KEY:
+                        loss_breaker_trips += raw
+                    else:
+                        loss_breaker_refused_entries += raw
 
-            all_trades.extend(symbol_result.trades)
-            # Normalize exactly as the vectorbt adapter does. The native engine
-            # stores the strategy's drawings verbatim, so a strategy that puts a
-            # pandas Timestamp in `time` (the obvious thing to write) produced a
-            # payload that raised "Object of type Timestamp is not JSON
-            # serializable" the moment the result was persisted.
-            all_drawings.extend(
-                _normalize_drawings(symbol_result.drawings, symbol=symbol)
-            )
+                all_trades.extend(symbol_result.trades)
+                # Normalize exactly as the vectorbt adapter does. The native engine
+                # stores the strategy's drawings verbatim, so a strategy that puts a
+                # pandas Timestamp in `time` (the obvious thing to write) produced a
+                # payload that raised "Object of type Timestamp is not JSON
+                # serializable" the moment the result was persisted.
+                all_drawings.extend(
+                    _normalize_drawings(symbol_result.drawings, symbol=symbol)
+                )
 
-        all_trades.sort(key=lambda trade: (trade.entry_time, trade.id))
-        for index, trade in enumerate(all_trades, start=1):
-            trade.id = index
-
-        # A-M4 (D5): multi-symbol runs replay all trades onto ONE running
-        # portfolio equity (shared sizing basis, summed exposure) via the
-        # same helper the vectorbt adapter uses. Per-symbol engines still
-        # generate signals independently and size from full capital in pass
-        # 1; the replay re-scales quantities chronologically from shared
-        # equity (position size is linear in equity). Single-symbol runs keep
-        # the legacy path bit-identical (no replay).
-        # Reporting equity is MARK-TO-MARKET (portfolio, one observation per
-        # bar): drawdown / Sharpe / volatility must see the paper drawdown of
-        # open positions. Sizing is unaffected - it stays on realized cash
-        # (``TradeEngine._sizing_equity``). Per-symbol engines each compound
-        # sizing from full capital, so the portfolio curve is rebuilt once from
-        # the (shared-equity-replayed) trades rather than summing per-symbol
-        # equities, which would multiply capital by the symbol count.
-        curve_start = (
-            f"{config.start_date}T00:00:00+00:00"
-            if len(config.start_date) == 10
-            else config.start_date
-        )
-        shared_summary: dict[str, Any] = {}
-        if len(config.symbols) > 1 and all_trades:
-            from runner.engines._shared import replay_shared_equity
-
-            all_trades, _, shared_summary = replay_shared_equity(
-                all_trades,
-                config.initial_capital,
-                start_time=curve_start,
-            )
             all_trades.sort(key=lambda trade: (trade.entry_time, trade.id))
             for index, trade in enumerate(all_trades, start=1):
                 trade.id = index
+
+            # A-M4 (D5): multi-symbol runs replay all trades onto ONE running
+            # portfolio equity (shared sizing basis, summed exposure) via the
+            # same helper the vectorbt adapter uses. Per-symbol engines still
+            # generate signals independently and size from full capital;
+            # the replay re-scales quantities chronologically from shared
+            # equity (position size is linear in equity). Single-symbol runs keep
+            # the legacy path bit-identical (no replay).
+            # Reporting equity is MARK-TO-MARKET (portfolio, one observation per
+            # bar): drawdown / Sharpe / volatility must see the paper drawdown of
+            # open positions. Sizing is unaffected - it stays on realized cash
+            # (``TradeEngine._sizing_equity``). Per-symbol engines each compound
+            # sizing from full capital, so the portfolio curve is rebuilt once from
+            # the (shared-equity-replayed) trades rather than summing per-symbol
+            # equities, which would multiply capital by the symbol count.
+            # The replay runs INSIDE the pass loop: #603's account breaker
+            # is evaluated on exactly this shared-equity curve, so each
+            # pass's gate is built from that pass's own replayed trades.
+            if len(config.symbols) > 1 and all_trades:
+                from runner.engines._shared import replay_shared_equity
+
+                all_trades, _, shared_summary = replay_shared_equity(
+                    all_trades,
+                    config.initial_capital,
+                    start_time=curve_start,
+                )
+                all_trades.sort(key=lambda trade: (trade.entry_time, trade.id))
+                for index, trade in enumerate(all_trades, start=1):
+                    trade.id = index
+            if account_limits is None:
+                break
+            # #603: this pass's account schedule — the portfolio
+            # mark-to-market curve through the same ``shared.loss_breaker``
+            # state machine live's ``account:<id>`` scope runs, UNTHINNED
+            # (the reporting thinning drops flat-at-peak interior points
+            # whose timestamps still carry the UTC-day boundaries the
+            # daily breaker re-bases on).
+            account_schedule = build_account_loss_breaker_schedule(
+                all_trades,
+                symbol_closes,
+                config.initial_capital,
+                curve_start,
+                account_limits,
+                account_flatten,
+            )
+            signature = account_schedule.gating_signature(bar_times)
+            if not account_limits.enabled or signature == previous_signature:
+                break
+            if pass_index == max_passes - 1:
+                logger.warning(
+                    "rules.loss_breaker account gate did not reach a fixed "
+                    "point after %d engine passes — reporting the last "
+                    "pass's trades under its own schedule",
+                    max_passes,
+                )
+                break
+            previous_signature = signature
+            emit_progress(
+                80.0,
+                "Re-running under the account loss breaker gate...",
+            )
+
         equity_curve, unmarked_symbols = build_mark_to_market_curve(
             all_trades,
             symbol_closes,
@@ -504,12 +582,17 @@ class NativeAdapter(EngineAdapter):
         now = datetime.now(timezone.utc)
         duration_days = 0
         try:
-            duration_days = (date.fromisoformat(config.end_date) - date.fromisoformat(config.start_date)).days
+            duration_days = (
+                date.fromisoformat(config.end_date)
+                - date.fromisoformat(config.start_date)
+            ).days
         except Exception:  # except-kind: best-effort - bad dates yield duration_days=0
             duration_days = 0
 
         strategy_name = config.strategy_name
-        if hasattr(strategy_module, "STRATEGY_META") and isinstance(strategy_module.STRATEGY_META, dict):
+        if hasattr(strategy_module, "STRATEGY_META") and isinstance(
+            strategy_module.STRATEGY_META, dict
+        ):
             strategy_name = strategy_module.STRATEGY_META.get("name", strategy_name)
 
         meta = BacktestMeta(
@@ -546,6 +629,21 @@ class NativeAdapter(EngineAdapter):
             require_explicit_column_roles=config.require_explicit_column_roles,
             parameters=resolved_parameters,
         )
+        # #603: the ACCOUNT scope's resolved limits, flatten flag and
+        # latch count sit next to the per-symbol (deployment) scopes under
+        # the same rule name — live reports both scopes for one account.
+        # ``trips`` counts latch KINDS like ``LOSS_BREAKER_TRIPS_KEY``;
+        # the engines deliberately do not count account latches into
+        # their own stats (the scope is account-wide — a per-engine count
+        # would multiply by the symbol count).
+        if account_schedule is not None and account_limits is not None:
+            merged_rules.setdefault("loss_breaker", {})["account"] = {
+                "enabled": account_limits.enabled,
+                "daily_loss_fraction": account_limits.daily_loss_fraction,
+                "max_drawdown_fraction": account_limits.max_drawdown_fraction,
+                "flatten_on_trip": account_flatten,
+                "trips": account_schedule.trips,
+            }
         # Published only when a rule is configured — same condition the
         # per-symbol engines use — so rule-free runs keep byte-identical
         # meta (golden fixtures pin that).
@@ -592,9 +690,18 @@ class NativeAdapter(EngineAdapter):
                     shared_summary.get("broker_volume_dropped", 0)
                 )
         # Same publish-only-when-configured contract: multi-symbol runs
-        # report the summed trips/refusals across every symbol's engine.
+        # report the summed trips/refusals across every symbol's engine,
+        # plus the account scope's latch count ONCE (#603 — the scope is
+        # account-wide, so it cannot hide inside a per-engine sum).
         if "loss_breaker" in configured_rule_names:
-            result.stats[contract.LOSS_BREAKER_TRIPS_KEY] = loss_breaker_trips
+            result.stats[contract.LOSS_BREAKER_TRIPS_KEY] = (
+                loss_breaker_trips
+                + (
+                    account_schedule.trips
+                    if account_schedule is not None
+                    else 0
+                )
+            )
             result.stats[contract.LOSS_BREAKER_REFUSED_ENTRIES_KEY] = (
                 loss_breaker_refused_entries
             )

@@ -64,6 +64,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from shared.loss_breaker import (
     DEFAULT_DAILY_LOSS_FRACTION,
     DEFAULT_MAX_DRAWDOWN_FRACTION,
+    LossBreakerLimits,
+    strict_bool,
+    strict_fraction,
 )
 
 BrokerVolumeMode = Literal["refuse", "round_up"]
@@ -160,6 +163,41 @@ class LossBreakerRule(BaseModel):
     #: the trip bar's close and cancel resting entry orders on a new
     #: breach latch. ``False`` = live semantics (entries blocked only).
     flatten_on_trip: bool = False
+
+
+def resolve_loss_breaker_rule(
+    rule: LossBreakerRule,
+) -> tuple[LossBreakerLimits, bool]:
+    """Parse a configured ``loss_breaker`` rule into limits + flatten flag.
+
+    The pydantic ``LossBreakerRule`` already bounds the fractions to
+    (0, 1]; the values are re-parsed through ``shared.loss_breaker``'s
+    strict parsers so a config that bypassed validation fails the same
+    way live's env/config path does. ONE resolver for every scope that
+    applies the rule — each ``TradeEngine``'s per-symbol (deployment)
+    breaker and ``NativeAdapter``'s account scope on the shared-equity
+    replay (#603) — so the two scopes cannot drift on what the same
+    config means.
+    """
+    limits = LossBreakerLimits(
+        enabled=strict_bool(
+            rule.enabled,
+            field_name="rules.loss_breaker.enabled",
+        ),
+        daily_loss_fraction=strict_fraction(
+            rule.daily_loss_fraction,
+            field_name="rules.loss_breaker.daily_loss_fraction",
+        ),
+        max_drawdown_fraction=strict_fraction(
+            rule.max_drawdown_fraction,
+            field_name="rules.loss_breaker.max_drawdown_fraction",
+        ),
+    )
+    flatten = strict_bool(
+        rule.flatten_on_trip,
+        field_name="rules.loss_breaker.flatten_on_trip",
+    )
+    return limits, flatten
 
 
 class BacktestRuleSet(BaseModel):

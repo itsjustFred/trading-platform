@@ -1,0 +1,250 @@
+"""Account-level ``rules.loss_breaker`` on the shared-equity replay (#603).
+
+#595 made ``rules.loss_breaker`` a per-run backtest rule but refused it on
+multi-symbol runs: each symbol's ``TradeEngine`` measured the breaker on
+its OWN equity curve against the FULL ``initial_capital`` — a
+per-deployment approximation of a per-ACCOUNT limit that under-trips on a
+portfolio (three symbols each down 2 % is a 6 % account loss with no
+trip).
+
+This module is the account scope live already runs
+(``live_runner/loss_breaker.py``'s ``account:<id>`` scope): the portfolio
+mark-to-market equity — the same basis the multi-symbol reporting curve
+uses — replayed through the SAME ``shared.loss_breaker`` state machine,
+producing a :class:`AccountLossBreakerSchedule` the per-symbol engines
+consult bar-by-bar. Live gates entries when EITHER scope breaches, so a
+multi-symbol ruled run keeps each engine's per-symbol (deployment-scope)
+breaker AND this account gate: an entry is refused when either trips.
+
+Gate timing mirrors the per-symbol rule: the schedule is precomputed from
+the run's own trades (the account curve only exists once every symbol
+engine has run), so ``NativeAdapter`` iterates — probe pass ungated,
+rebuild the schedule from that pass's shared-equity curve, re-run with the
+gate injected, and stop when a pass's own breaker view reproduces the
+gate that produced it (a fixed point). The FIRST latch is always exact:
+every pass trades identically up to it, so its timing cannot move.
+"""
+
+from __future__ import annotations
+
+import math
+from bisect import bisect_right
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import pandas as pd
+
+from runner.engines.mtm_equity import build_mark_to_market_curve
+from shared.loss_breaker import (
+    LossBreakerLimits,
+    loss_breaker_baseline_usable,
+    loss_breaker_breached_kinds,
+    observe_loss_breaker_series,
+)
+from shared.models import EquityPoint, Trade
+
+
+def _utc(ts: pd.Timestamp) -> pd.Timestamp:
+    if ts.tzinfo is None:
+        return ts.tz_localize("UTC")
+    return ts.tz_convert("UTC")
+
+
+@dataclass(frozen=True)
+class AccountBreakerLatch:
+    """One observation at which NEW breaker kinds latched account-wide.
+
+    ``kinds`` holds only the kinds that were not already latched at that
+    observation (``("daily",)``, ``("drawdown",)`` or both) — the same
+    "newly latched" set the per-symbol engine counts on
+    ``loss_breaker_trips`` and acts on (cancel resting pending entries,
+    ``flatten_on_trip``).
+    """
+
+    observation_index: int
+    observed_at: pd.Timestamp
+    kinds: tuple[str, ...]
+
+
+class AccountLossBreakerSchedule:
+    """The account scope's breaker state over one run's equity observations.
+
+    Constructed by replaying ``shared.loss_breaker``'s series machine over
+    the portfolio mark-to-market equity observations (see
+    :func:`build_account_loss_breaker_schedule`). Per observation it
+    records whether the entry gate would refuse (the fail-closed reads
+    live and the per-symbol rule share: unusable equity, unusable
+    baseline, or any breached kind) and which kinds newly latched.
+
+    Engines query it bar-by-bar: ``observation_index_at`` maps a bar
+    timestamp to the freshest account observation at or before it —
+    live's gate reads the latest equity, never a future one —
+    ``refused_at`` answers the gate, and ``latch_kinds_between`` reports
+    the latches a symbol's engine has not processed yet so it can cancel
+    resting pending entries (and flatten when configured) exactly once
+    per latch, on its own bar timeline.
+    """
+
+    def __init__(
+        self,
+        observations: Sequence[EquityPoint],
+        limits: LossBreakerLimits,
+        flatten: bool,
+    ) -> None:
+        self.limits = limits
+        self.flatten = flatten
+        self.trips = 0
+        self._times: list[pd.Timestamp] = []
+        self._refused: list[bool] = []
+        self._latches: list[AccountBreakerLatch] = []
+        state = None
+        for point in observations:
+            ts = _utc(pd.Timestamp(point.time))
+            index = len(self._times)
+            self._times.append(ts)
+            equity = float(point.equity)
+            usable = math.isfinite(equity) and equity > 0
+            if usable:
+                state = observe_loss_breaker_series(
+                    state, equity, ts.to_pydatetime()
+                )
+            if not limits.enabled:
+                # A disabled scope still observes (live always observes
+                # its account scope) but never evaluates — the per-symbol
+                # rule's gate returns False before reading equity, so an
+                # unusable mark cannot fail a disabled scope closed.
+                self._refused.append(False)
+                continue
+            if not usable:
+                # Live skips the observation on unusable equity; the gate
+                # fails CLOSED while the latest mark is unusable — the same
+                # contract the per-symbol rule keeps.
+                self._refused.append(True)
+                continue
+            if not loss_breaker_baseline_usable(state):
+                self._refused.append(True)
+                continue
+            kinds = loss_breaker_breached_kinds(state, limits)
+            newly = tuple(
+                kind
+                for kind in kinds
+                if not (
+                    state.daily_breached
+                    if kind == "daily"
+                    else state.drawdown_breached
+                )
+            )
+            if newly:
+                for kind in newly:
+                    if kind == "daily":
+                        state.daily_breached = True
+                    else:
+                        state.drawdown_breached = True
+                self._latches.append(
+                    AccountBreakerLatch(
+                        observation_index=index,
+                        observed_at=ts,
+                        kinds=newly,
+                    )
+                )
+                self.trips += len(newly)
+            self._refused.append(bool(kinds))
+
+    @property
+    def enabled(self) -> bool:
+        return self.limits.enabled
+
+    @property
+    def latch_events(self) -> tuple[AccountBreakerLatch, ...]:
+        return tuple(self._latches)
+
+    def observation_index_at(self, when: Any) -> int | None:
+        """Index of the freshest observation at or before ``when``.
+
+        ``None`` before the first observation — there is no account state
+        to gate on yet (live's first-ever observation only seeds the
+        baseline and cannot breach).
+        """
+        ts = _utc(pd.Timestamp(when))
+        index = bisect_right(self._times, ts) - 1
+        return index if index >= 0 else None
+
+    def refused_at(self, observation_index: int) -> bool:
+        """Whether the entry gate refuses after ``observation_index``."""
+        return self._refused[observation_index]
+
+    def latch_kinds_between(
+        self, after_index: int, up_to_index: int
+    ) -> tuple[str, ...]:
+        """Newly-latched kinds on observations in ``(after, up_to]``.
+
+        This is the range query a per-symbol engine runs once per bar:
+        ``after_index`` is the cursor of the last observation it already
+        processed, so each latch's cancel/flatten side effects fire
+        exactly once no matter how many bars map to the same observation.
+        """
+        kinds: list[str] = []
+        for latch in self._latches:
+            if after_index < latch.observation_index <= up_to_index:
+                kinds.extend(latch.kinds)
+        return tuple(dict.fromkeys(kinds))
+
+    def gating_signature(
+        self, bar_times: Mapping[str, Sequence[Any]]
+    ) -> tuple:
+        """The gate's decisions on each symbol's own bar timeline.
+
+        Two schedules are interchangeable as run gates exactly when this
+        signature matches: for every symbol, every bar timestamp maps to
+        the same refuse decision and the same newly-latched kinds (the
+        cancel/flatten trigger). ``NativeAdapter`` compares consecutive
+        passes' signatures to detect the fixed point — observation times
+        themselves may differ between passes (entry/exit leg stamps move
+        with the trades), so the signature is taken on the bar timeline,
+        which is data-determined and identical across passes.
+        """
+        signature: list[tuple] = []
+        for symbol in sorted(bar_times):
+            cursor = -1
+            for raw in sorted(bar_times[symbol], key=pd.Timestamp):
+                ts = _utc(pd.Timestamp(raw))
+                index = self.observation_index_at(ts)
+                if index is None:
+                    signature.append((symbol, ts.isoformat(), False, ()))
+                    continue
+                kinds = self.latch_kinds_between(cursor, index)
+                cursor = index
+                signature.append(
+                    (symbol, ts.isoformat(), self._refused[index], kinds)
+                )
+        return tuple(signature)
+
+
+def build_account_loss_breaker_schedule(
+    trades: Sequence[Trade],
+    closes: Mapping[str, pd.Series],
+    initial_capital: float,
+    start_time: str,
+    limits: LossBreakerLimits,
+    flatten: bool,
+) -> AccountLossBreakerSchedule:
+    """Build the account-scope schedule from a pass's trades + bar closes.
+
+    The observations are the UNTHINNED portfolio mark-to-market curve —
+    ``build_mark_to_market_curve`` with thinning off. Thinning drops
+    flat-at-peak interior points for reporting size; the breaker cannot
+    afford that: live polls every balance snapshot, and a whole UTC day
+    of flat-at-peak bars still carries the day-boundary observation the
+    daily re-base needs. The equity basis is otherwise identical to the
+    multi-symbol reporting curve (post-``replay_shared_equity``
+    quantities, realized + unrealized at each bar's close mark).
+    """
+    curve, _unmarked = build_mark_to_market_curve(
+        trades,
+        closes,
+        initial_capital,
+        start_time=start_time,
+        thin=False,
+    )
+    return AccountLossBreakerSchedule(curve, limits, flatten)
