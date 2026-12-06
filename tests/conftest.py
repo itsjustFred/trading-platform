@@ -2000,7 +2000,7 @@ def viewer_client(monkeypatch, tmp_path, viewer_app):
     patch_viewer_dir_constants(monkeypatch, tmp_path)
 
     monkeypatch.setattr(viewer.http_helpers, "load_backtest_result", lambda _backtest_id: None)
-    monkeypatch.setattr(shared.backtest_store, "save_result_to_sqlite", lambda _result: None)
+    monkeypatch.setattr(shared.backtest_store, "save_result_to_sqlite", lambda *_a, **_kw: True)
     monkeypatch.setattr(
         viewer_app_module,
         "migrate_json_to_sqlite",

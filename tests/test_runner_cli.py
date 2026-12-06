@@ -811,11 +811,12 @@ def test_cmd_run_survives_sqlite_persist_failure(monkeypatch, tmp_path: Path, ca
     # The caveat is its own line. "Saved to:" stays a bare path, because the
     # viewer's run task parses that exact prefix for the artifact path — a
     # decorated path would parse as prose and drop the run's result link.
-    assert any(
-        record.levelname == "WARNING"
-        and "the SQLite row is missing" in record.getMessage()
+    caveats = [
+        record.getMessage()
         for record in caplog.records
-    )
+        if record.levelname == "WARNING" and "the SQLite row is missing" in record.getMessage()
+    ]
+    assert caveats and not any(c.startswith("Saved to:") for c in caveats), caveats
     saved_lines = [
         record.getMessage()
         for record in caplog.records

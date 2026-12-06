@@ -1399,13 +1399,22 @@ def _import_artifact_row(result: BacktestResult | None) -> None:
 
 
 def _resolve_backtest_output_id(output_path: str) -> tuple[str, str]:
-    """Map a 'saved to' path to (output_path, backtest_id) for a trades result file."""
+    """Map a 'saved to' path to (output_path, backtest_id) for a trades result file.
+
+    A payload that is not an artifact file is refused, not passed through:
+    ``("", "")`` makes the caller keep whatever it already tracked, while
+    returning the payload would store a prose string as the run's output path.
+    The suffix test is the whole gate — a decorated ``Saved to: <path>
+    (note)`` fails it, so prose can never become a path. A path-shaped payload
+    that names nothing is still passed through: the child may be mid-run, and
+    the caller keeps its previous value rather than losing it.
+    """
     if not output_path:
         return "", ""
     filename = Path(output_path).name
-    if not filename.endswith(".trades.json"):
-        return output_path, ""
-    backtest_id = filename[: -len(".trades.json")]
+    if not filename.endswith(BACKTEST_TRADES_SUFFIX):
+        return "", ""
+    backtest_id = filename[: -len(BACKTEST_TRADES_SUFFIX)]
     if backtest_id:
         loaded_result = _load_result(backtest_id)
         if loaded_result is not None:
