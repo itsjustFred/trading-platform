@@ -4135,6 +4135,50 @@ def test_pending_entry_supersedes_resting_pending(
     assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
 
 
+def test_unreadable_hook_time_pending_ledger_refuses_the_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#562 review N1: the pre-submit supersede hook's OWN ledger read
+    failing must refuse the entry. An unreadable resting set cannot prove
+    the supersede — proceeding would let the new pending coexist with a
+    resting one the engine never allows — exactly like the unprovable-
+    cancel case."""
+    import live_runner.internal_strategy_runner as runner_mod
+
+    resting = _pending_order(action="sell")
+
+    def _flaky_ledger(deployment_id, symbol=None):
+        # Every symbol-scoped read fails — the pass-level snapshot AND the
+        # hook's fresh one — while the deployment-wide orphan sweep's
+        # unscoped read still answers. The pass then counts no resting
+        # pendings, so only the hook's own unreadable read stands between
+        # the new pending and a coexistence the engine never allows.
+        if symbol is not None:
+            raise RuntimeError("ledger unreadable")
+        return []
+
+    monkeypatch.setattr(
+        runner_mod, "list_live_deployment_pending_entry_orders", _flaky_ledger
+    )
+    adapter = _resting_adapter([resting])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(
+        submit,
+        path=path,
+        module=_module_with(_pending_entry_strategy),
+    )
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert sent == [], "entry submitted on an unproven supersede read"
+    assert adapter.cancelled == [], "nothing may be retired unproven"
+
+
 @pytest.mark.parametrize("resting_action", ["buy", "sell"])
 def test_market_entry_cancels_only_opposite_pending(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resting_action: str

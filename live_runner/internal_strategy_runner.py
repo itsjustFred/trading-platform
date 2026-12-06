@@ -980,7 +980,7 @@ class InternalStrategyRunner:
         symbol: str,
         *,
         working_ids: set[str] | None = None,
-    ) -> list[LivePendingEntryOrder]:
+    ) -> list[LivePendingEntryOrder] | None:
         """This deployment's pending entries that may still rest at the broker.
 
         Ledger rows are narrowed by ``working_order_ids`` when the broker
@@ -1000,6 +1000,11 @@ class InternalStrategyRunner:
         and it is what the expiry sweep and cap share per pass. ``None``
         (entries disabled, or the hook's deliberately fresh read) fetches
         the working list itself.
+
+        Returns ``None`` — distinct from an empty list — when the ledger
+        read itself failed: callers that must PROVE the resting set (the
+        pre-submit supersede hook) refuse on it, while the pass-level
+        caller keeps its report-once-and-continue behaviour.
         """
         deployment_id = str(deployment.id)
         try:
@@ -1016,7 +1021,7 @@ class InternalStrategyRunner:
                 symbol=symbol,
                 error=str(exc),
             )
-            return []
+            return None
         if not orders:
             return []
         if working_ids is not None:
@@ -1494,6 +1499,23 @@ class InternalStrategyRunner:
             resting = await self._pending_entry_orders(
                 adapter, deployment, symbol
             )
+            if resting is None:
+                # The ledger read failed: the resting set cannot be proven,
+                # so neither the supersede nor the counted-missing check can
+                # run — refuse like the unprovable-cancel case below.
+                logger.error(
+                    "Internal strategy entry refused at submit: the pending "
+                    "entry ledger is unreadable, so the supersede cannot be "
+                    "proven",
+                    extra={
+                        "data": {
+                            "deployment_id": str(deployment.id),
+                            "symbol": symbol,
+                            "action": signal.action,
+                        }
+                    },
+                )
+                return False
             if counted is not None:
                 missing = self._counted_retirable_pendings_missing(
                     counted, resting, signal
@@ -1911,8 +1933,11 @@ class InternalStrategyRunner:
         # narrowed by the SAME pass-level working-order read the cap count
         # used, so the supersede subtraction can only remove pendings the
         # count actually included (#562 re-check).
-        resting_pendings = await self._pending_entry_orders(
-            adapter, deployment, symbol, working_ids=working_ids
+        resting_pendings = (
+            await self._pending_entry_orders(
+                adapter, deployment, symbol, working_ids=working_ids
+            )
+            or []
         )
         expired_cancelled = await self._expire_pending_entries(
             adapter,
