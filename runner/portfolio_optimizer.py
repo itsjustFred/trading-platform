@@ -12,6 +12,7 @@ import argparse
 import json
 import logging
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,9 +23,12 @@ import numpy as np
 import optuna
 import pandas as pd
 
+from runner.job import JobResult, JobSpec, load_spec, run_jobs
 from runner.stats import return_periods_per_year
 from shared.atomic_io import write_text_atomically
 from shared.constants import OPTIMIZATIONS_DIR
+from shared.models import BacktestResult
+from shared.strategy_registry import DEFAULT_STRATEGIES_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -89,10 +93,10 @@ def _record_portfolio_timestamps(curves: list[list[StrategyEquityPoint]], times:
         )
 
 
-def _parse_time_to_ts(time_str: str | int) -> float:
-    """Parse time string (ISO or Unix timestamp) to Unix timestamp (seconds)."""
-    if not time_str:
-        return 0.0
+def _try_parse_time_to_ts(time_str: str | int) -> float | None:
+    """Parse time string (ISO or Unix timestamp) to Unix seconds, or None."""
+    if time_str is None or time_str == "":
+        return None
     # Try ISO format first
     try:
         from datetime import datetime
@@ -117,7 +121,21 @@ def _parse_time_to_ts(time_str: str | int) -> float:
             return parsed_timestamp.timestamp()
     except (ValueError, TypeError, OverflowError):
         pass
-    return 0.0
+    return None
+
+
+def _parse_time_to_ts(time_str: str | int) -> float:
+    """Parse time string (ISO or Unix timestamp) to Unix timestamp (seconds)."""
+    parsed = _try_parse_time_to_ts(time_str)
+    return 0.0 if parsed is None else parsed
+
+
+def _point_time_iso(timestamp: Any) -> str:
+    """ISO-8601 UTC rendering of an equity-point timestamp (epoch or ISO)."""
+    parsed = _try_parse_time_to_ts(timestamp)
+    if parsed is None or not math.isfinite(parsed):
+        raise ValueError(f"unparseable equity timestamp: {timestamp!r}")
+    return datetime.fromtimestamp(parsed, tz=timezone.utc).isoformat()
 
 
 def _split_equity_curves_by_time(
@@ -185,6 +203,42 @@ def _split_equity_curves_by_time(
     return train_curves, test_curves
 
 
+def _equity_window_bounds(
+    start_date: str | None, end_date: str | None
+) -> tuple[float | None, float | None]:
+    """Epoch-second bounds of an equity window; a date-only end is inclusive."""
+    start_ts = _equity_window_boundary(start_date, "start_date")
+    end_ts = _equity_window_boundary(end_date, "end_date")
+    if end_ts is not None and _is_date_only_end(end_date):
+        # A date-only end_date is inclusive: nudge to end-of-day minus 1µs
+        # so timestamps on that day pass the <= check.
+        end_ts += 86_400.0 - 1e-6
+    return start_ts, end_ts
+
+
+def _equity_points_from_result(
+    result: BacktestResult,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> list[StrategyEquityPoint]:
+    """Extract portfolio equity points from any persisted backtest result."""
+    if not result.equity_curve:
+        return []
+    points = []
+    start_ts, end_ts = _equity_window_bounds(start_date, end_date)
+    for point in result.equity_curve:
+        time_ts = _try_parse_time_to_ts(point.time)
+        if time_ts is None or not math.isfinite(time_ts):
+            raise ValueError(f"unparseable equity point time: {point.time!r}")
+        if start_ts is not None and time_ts < start_ts:
+            continue
+        if end_ts is not None and time_ts > end_ts:
+            continue
+        if math.isfinite(float(point.equity)):
+            points.append(StrategyEquityPoint(time=int(time_ts), equity=float(point.equity)))
+    return points
+
+
 def _load_strategy_equity(
     backtest_id: str,
     start_date: str | None = None,
@@ -206,22 +260,23 @@ def _load_strategy_equity(
         ) from exc
     if result is None:
         raise ValueError(f"Unknown backtest id {backtest_id!r}: no stored result")
-    if not result.equity_curve:
-        return []
-    points = []
-    start_ts = _parse_time_to_ts(start_date) if start_date else None
-    end_ts = _parse_time_to_ts(end_date) if end_date else None
-    if end_ts is not None and "T" not in str(end_date) and ":" not in str(end_date):
-        end_ts += 86_400.0 - 1e-6
-    for point in result.equity_curve:
-        time_ts = _parse_time_to_ts(point.time)
-        if start_ts is not None and time_ts < start_ts:
-            continue
-        if end_ts is not None and time_ts > end_ts:
-            continue
-        if math.isfinite(time_ts) and math.isfinite(float(point.equity)):
-            points.append(StrategyEquityPoint(time=int(time_ts), equity=float(point.equity)))
-    return points
+    return _equity_points_from_result(result, start_date=start_date, end_date=end_date)
+
+
+def _load_job_result_equity(
+    job: JobResult,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> list[StrategyEquityPoint]:
+    """Load the equity curve a ``run_job`` artifact persisted."""
+    label = job.directory.name
+    try:
+        result = BacktestResult.load(job.result_path)
+    except Exception as exc:  # except-kind: propagate - wrapped in ValueError with job label
+        raise ValueError(
+            f"Could not load equity curve for job {label!r}: {exc}"
+        ) from exc
+    return _equity_points_from_result(result, start_date=start_date, end_date=end_date)
 
 
 def _normalize_weights(weights: np.ndarray) -> np.ndarray:
@@ -578,6 +633,7 @@ def _build_optimization_result(
     test_end: str | None = None,
     oos_daily_observations: int = 0,
     min_oos_daily_observations: int = MIN_OOS_DAILY_OBSERVATIONS,
+    equity_window: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Build the persisted result and its output path."""
     now = datetime.now(timezone.utc)
@@ -611,6 +667,8 @@ def _build_optimization_result(
         "target_met": bool(sharpe >= target_sharpe),
         "target_shortfall": max(0.0, float(target_sharpe) - float(sharpe)),
     }
+    if equity_window:
+        result["equity_window"] = equity_window
 
     oos_sharpe, oos_max_drawdown = oos_metrics
     # #87: oos_status is always persisted — missing OOS must be
@@ -652,13 +710,40 @@ def _build_optimization_result(
     return result, output_path
 
 
+def _equity_window_boundary(value: str | None, label: str) -> float | None:
+    """Strict parse for equity-window bounds: an unparseable date must
+    raise, not silently become epoch (0.0) and filter the wrong side of
+    the curve."""
+    if not value:
+        return None
+    parsed = _try_parse_time_to_ts(value)
+    if parsed is None:
+        raise ValueError(f"Invalid portfolio {label}: {value!r}")
+    return parsed
+
+
+def _is_date_only_end(value: Any) -> bool:
+    """True when ``value`` spells a bare date (``YYYY-MM-DD``), not a
+    timestamp — only these get the inclusive end-of-day nudge. Anything
+    that parses as a number is a Unix timestamp, including a negative
+    (pre-1970) one: ``"-1704067200"`` must not be read as a date."""
+    if isinstance(value, (int, float)):
+        return False
+    raw = str(value).strip()
+    try:
+        float(raw)
+    except ValueError:
+        pass
+    else:
+        return False
+    return "T" not in raw and ":" not in raw
+
+
 def _explicit_boundary(value: str, *, is_end: bool = False) -> float:
     timestamp = _parse_time_to_ts(value)
     if timestamp <= 0:
         raise ValueError(f"Invalid portfolio boundary: {value!r}")
-    raw = str(value).strip()
-    numeric_boundary = isinstance(value, (int, float)) or raw.replace(".", "", 1).isdigit()
-    if is_end and not numeric_boundary and "T" not in raw and ":" not in raw:
+    if is_end and _is_date_only_end(value):
         timestamp += 86_400.0 - 1e-6
     return timestamp
 
@@ -709,6 +794,167 @@ def _persist_optimization_result(result: dict[str, Any], output_path: Path) -> N
     write_text_atomically(output_path, json.dumps(result, indent=2))
 
 
+def _validate_portfolio_optimizer_arguments(
+    target_sharpe: float,
+    min_oos_daily_observations: int,
+) -> float:
+    if isinstance(target_sharpe, bool):
+        raise ValueError("target_sharpe must be numeric")
+    try:
+        target = float(target_sharpe)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("target_sharpe must be numeric") from exc
+    if not math.isfinite(target) or target < 0:
+        raise ValueError("target_sharpe must be finite and >= 0")
+    if (
+        isinstance(min_oos_daily_observations, bool)
+        or not isinstance(min_oos_daily_observations, int)
+        or min_oos_daily_observations < 1
+    ):
+        raise ValueError("min_oos_daily_observations must be an int >= 1")
+    return target
+
+
+def _optimize_portfolio_curves(
+    component_ids: list[str],
+    curve_loaders: list[Callable[[], list[StrategyEquityPoint]]],
+    *,
+    target_sharpe: float,
+    n_trials: int,
+    progress_callback: Callable[[float, str], None] | None,
+    train_months: int | None,
+    test_months: int | None,
+    train_start: str | None,
+    train_end: str | None,
+    test_start: str | None,
+    test_end: str | None,
+    min_oos_daily_observations: int,
+    result_extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run the weight search over already-resolved equity-curve loaders."""
+    target = _validate_portfolio_optimizer_arguments(
+        target_sharpe, min_oos_daily_observations
+    )
+
+    # Load equity curves
+    curves = [loader() for loader in curve_loaders]
+
+    explicit_boundaries = (train_start, train_end, test_start, test_end)
+    has_explicit_boundaries = all(value is not None for value in explicit_boundaries)
+    if any(value is not None for value in explicit_boundaries) and not has_explicit_boundaries:
+        raise ValueError("All explicit portfolio train/test boundaries are required")
+    if has_explicit_boundaries:
+        train_curves, test_curves = _split_equity_curves_by_boundaries(
+            curves,
+            train_start=train_start,
+            train_end=train_end,
+            test_start=test_start,
+            test_end=test_end,
+        )
+    else:
+        train_curves, test_curves = _split_equity_curves_by_time(curves, train_months, test_months)
+
+    curves_to_optimize = train_curves if has_explicit_boundaries or train_curves else curves
+    equity_matrix = _align_equity_curves(curves_to_optimize, require_overlap=True)
+
+    # Weight sum guard: ensure we have valid, non-zero weight capacity
+    if equity_matrix.size == 0 or equity_matrix.shape[1] < 2:
+        return {
+            "status": "error",
+            "message": "Need at least 2 valid backtest equity curves with overlapping timestamps",
+            "backtest_ids": component_ids,
+        }
+
+    equity_matrix = _normalize_equity_matrix(equity_matrix)
+
+    # Overlap alignment validation: warn if insufficient common timestamps
+    n_points = equity_matrix.shape[0]
+    n_strategies = equity_matrix.shape[1]
+    fit_timestamps = _common_timestamps(curves_to_optimize, require_overlap=True)
+    _record_portfolio_timestamps(curves_to_optimize, fit_timestamps)
+    if n_points < 10:
+        return {
+            "status": "error",
+            "message": (
+                f"Insufficient overlap: only {n_points} common timestamps across "
+                f"{n_strategies} strategies (need >= 10)"
+            ),
+            "backtest_ids": component_ids,
+            "overlap_points": n_points,
+        }
+
+    returns = _period_percentage_returns(equity_matrix)
+    objective = _build_objective(
+        component_ids,
+        equity_matrix,
+        returns,
+        target_sharpe=target,
+    )
+    study = _run_optimization(objective, n_trials, progress_callback)
+    completed_trials = study.get_trials(
+        deepcopy=False,
+        states=(optuna.trial.TrialState.COMPLETE,),
+    )
+    if not completed_trials:
+        return {
+            "status": "error",
+            "message": "No optimization trial completed successfully",
+            "backtest_ids": component_ids,
+        }
+
+    best_raw = [study.best_trial.params[f"weight_{index}"] for index in range(len(component_ids))]
+    best_weights = _normalize_weights(np.array(best_raw))
+    sharpe, max_drawdown = _portfolio_sharpe_from_weights(
+        best_weights,
+        equity_matrix,
+    )
+    correlation_matrix = _compute_correlation_matrix(returns)
+    oos_timestamps = (
+        _common_timestamps(test_curves, require_overlap=True) if test_curves else []
+    )
+    oos_daily_observations = daily_observation_count(oos_timestamps)
+    oos_metrics = _compute_oos_metrics(
+        test_curves,
+        best_weights,
+        min_daily_observations=min_oos_daily_observations,
+    )
+    oos_equity_curve = _build_oos_equity_curve(test_curves, best_weights)
+    # The months arguments are relative to each curve's own span, so the
+    # persisted artifact records the window the search actually used.
+    equity_window: dict[str, str] = {}
+    if fit_timestamps:
+        equity_window["fit_first"] = _point_time_iso(min(fit_timestamps))
+        equity_window["fit_last"] = _point_time_iso(max(fit_timestamps))
+    if oos_timestamps:
+        equity_window["oos_first"] = _point_time_iso(min(oos_timestamps))
+        equity_window["oos_last"] = _point_time_iso(max(oos_timestamps))
+    result, output_path = _build_optimization_result(
+        component_ids,
+        best_weights,
+        sharpe,
+        max_drawdown,
+        correlation_matrix,
+        n_trials,
+        train_months,
+        test_months,
+        oos_metrics,
+        target_sharpe=target,
+        oos_equity_curve=oos_equity_curve,
+        train_start=train_start,
+        train_end=train_end,
+        test_start=test_start,
+        test_end=test_end,
+        oos_daily_observations=oos_daily_observations,
+        min_oos_daily_observations=min_oos_daily_observations,
+        equity_window=equity_window,
+    )
+    if result_extra:
+        result.update(result_extra)
+
+    _persist_optimization_result(result, output_path)
+    return result
+
+
 def optimize_portfolio_allocation(
     backtest_ids: list[str],
     target_sharpe: float = 1.5,
@@ -741,139 +987,124 @@ def optimize_portfolio_allocation(
         Optimization result with best weights and stats. Includes both IS (in-sample)
         and OOS (out-of-sample) Sharpe when test_months is provided.
     """
-    if isinstance(target_sharpe, bool):
-        raise ValueError("target_sharpe must be numeric")
-    try:
-        target = float(target_sharpe)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("target_sharpe must be numeric") from exc
-    if not math.isfinite(target) or target < 0:
-        raise ValueError("target_sharpe must be finite and >= 0")
-    if (
-        isinstance(min_oos_daily_observations, bool)
-        or not isinstance(min_oos_daily_observations, int)
-        or min_oos_daily_observations < 1
-    ):
-        raise ValueError("min_oos_daily_observations must be an int >= 1")
-
-    # Load equity curves
     if start_date or end_date:
-        curves = [
-            _load_strategy_equity(bt_id, start_date=start_date, end_date=end_date)
-            for bt_id in backtest_ids
+        curve_loaders = [
+            lambda backtest_id=backtest_id, sd=start_date, ed=end_date: (
+                _load_strategy_equity(
+                    backtest_id, start_date=sd, end_date=ed
+                )
+            )
+            for backtest_id in backtest_ids
         ]
     else:
-        curves = [_load_strategy_equity(bt_id) for bt_id in backtest_ids]
-
-    explicit_boundaries = (train_start, train_end, test_start, test_end)
-    has_explicit_boundaries = all(value is not None for value in explicit_boundaries)
-    if any(value is not None for value in explicit_boundaries) and not has_explicit_boundaries:
-        raise ValueError("All explicit portfolio train/test boundaries are required")
-    if has_explicit_boundaries:
-        train_curves, test_curves = _split_equity_curves_by_boundaries(
-            curves,
-            train_start=train_start,
-            train_end=train_end,
-            test_start=test_start,
-            test_end=test_end,
-        )
-    else:
-        train_curves, test_curves = _split_equity_curves_by_time(curves, train_months, test_months)
-
-    curves_to_optimize = train_curves if has_explicit_boundaries or train_curves else curves
-    equity_matrix = _align_equity_curves(curves_to_optimize, require_overlap=True)
-
-    # Weight sum guard: ensure we have valid, non-zero weight capacity
-    if equity_matrix.size == 0 or equity_matrix.shape[1] < 2:
-        return {
-            "status": "error",
-            "message": "Need at least 2 valid backtest equity curves with overlapping timestamps",
-            "backtest_ids": backtest_ids,
-        }
-
-    equity_matrix = _normalize_equity_matrix(equity_matrix)
-
-    # Overlap alignment validation: warn if insufficient common timestamps
-    n_points = equity_matrix.shape[0]
-    n_strategies = equity_matrix.shape[1]
-    _record_portfolio_timestamps(
-        curves_to_optimize,
-        _common_timestamps(curves_to_optimize, require_overlap=True),
-    )
-    if n_points < 10:
-        return {
-            "status": "error",
-            "message": (
-                f"Insufficient overlap: only {n_points} common timestamps across "
-                f"{n_strategies} strategies (need >= 10)"
-            ),
-            "backtest_ids": backtest_ids,
-            "overlap_points": n_points,
-        }
-
-    returns = _period_percentage_returns(equity_matrix)
-    objective = _build_objective(
-        backtest_ids,
-        equity_matrix,
-        returns,
-        target_sharpe=target,
-    )
-    study = _run_optimization(objective, n_trials, progress_callback)
-    completed_trials = study.get_trials(
-        deepcopy=False,
-        states=(optuna.trial.TrialState.COMPLETE,),
-    )
-    if not completed_trials:
-        return {
-            "status": "error",
-            "message": "No optimization trial completed successfully",
-            "backtest_ids": backtest_ids,
-        }
-
-    best_raw = [study.best_trial.params[f"weight_{index}"] for index in range(len(backtest_ids))]
-    best_weights = _normalize_weights(np.array(best_raw))
-    sharpe, max_drawdown = _portfolio_sharpe_from_weights(
-        best_weights,
-        equity_matrix,
-    )
-    correlation_matrix = _compute_correlation_matrix(returns)
-    oos_timestamps = (
-        _common_timestamps(test_curves, require_overlap=True) if test_curves else []
-    )
-    oos_daily_observations = daily_observation_count(oos_timestamps)
-    oos_metrics = _compute_oos_metrics(
-        test_curves,
-        best_weights,
-        min_daily_observations=min_oos_daily_observations,
-    )
-    oos_equity_curve = _build_oos_equity_curve(test_curves, best_weights)
-    result, output_path = _build_optimization_result(
-        backtest_ids,
-        best_weights,
-        sharpe,
-        max_drawdown,
-        correlation_matrix,
-        n_trials,
-        train_months,
-        test_months,
-        oos_metrics,
-        target_sharpe=target,
-        oos_equity_curve=oos_equity_curve,
+        curve_loaders = [
+            lambda backtest_id=backtest_id: _load_strategy_equity(backtest_id)
+            for backtest_id in backtest_ids
+        ]
+    return _optimize_portfolio_curves(
+        list(backtest_ids),
+        curve_loaders,
+        target_sharpe=target_sharpe,
+        n_trials=n_trials,
+        progress_callback=progress_callback,
+        train_months=train_months,
+        test_months=test_months,
         train_start=train_start,
         train_end=train_end,
         test_start=test_start,
         test_end=test_end,
-        oos_daily_observations=oos_daily_observations,
         min_oos_daily_observations=min_oos_daily_observations,
     )
 
-    _persist_optimization_result(result, output_path)
-    return result
+
+def optimize_portfolio_job_specs(
+    specs: Iterable[JobSpec | str | Path],
+    *,
+    out_dir: str | Path,
+    data_dir: str | Path = "",
+    strategies_dir: str | Path = DEFAULT_STRATEGIES_DIR,
+    target_sharpe: float = 1.5,
+    n_trials: int = 100,
+    progress_callback: Callable[[float, str], None] | None = None,
+    train_months: int | None = None,
+    test_months: int | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    train_start: str | None = None,
+    train_end: str | None = None,
+    test_start: str | None = None,
+    test_end: str | None = None,
+    min_oos_daily_observations: int = MIN_OOS_DAILY_OBSERVATIONS,
+) -> dict[str, Any]:
+    """Run a portfolio as a job set and optimize over the job equity curves.
+
+    ``specs`` are ``runner.job`` specs (or YAML/JSON paths to them). They run
+    through ``run_jobs`` into ``out_dir``; each expanded job's ``result.json``
+    supplies the equity curve, and the persisted optimization keys weights by
+    the deterministic job directory name so a weight can be traced back to
+    the exact spec that produced it.
+    """
+    _validate_portfolio_optimizer_arguments(target_sharpe, min_oos_daily_observations)
+    spec_list = [
+        item if isinstance(item, JobSpec) else load_spec(item) for item in specs
+    ]
+    if not spec_list:
+        raise ValueError("optimize_portfolio_job_specs requires at least one spec")
+
+    job_results = list(
+        run_jobs(
+            spec_list,
+            out_dir,
+            data_dir=data_dir,
+            strategies_dir=strategies_dir,
+        )
+    )
+    component_ids = [job.directory.name for job in job_results]
+    curve_loaders = [
+        lambda job=job, sd=start_date, ed=end_date: _load_job_result_equity(
+            job, start_date=sd, end_date=ed
+        )
+        for job in job_results
+    ]
+    return _optimize_portfolio_curves(
+        component_ids,
+        curve_loaders,
+        target_sharpe=target_sharpe,
+        n_trials=n_trials,
+        progress_callback=progress_callback,
+        train_months=train_months,
+        test_months=test_months,
+        train_start=train_start,
+        train_end=train_end,
+        test_start=test_start,
+        test_end=test_end,
+        min_oos_daily_observations=min_oos_daily_observations,
+        result_extra={
+            "job_out_dir": str(out_dir),
+            "job_directories": [str(job.directory) for job in job_results],
+        },
+    )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--backtest-ids", nargs="+", required=True)
+    parser.add_argument("--backtest-ids", nargs="+")
+    parser.add_argument(
+        "--spec",
+        "-s",
+        action="append",
+        help="Job spec YAML/JSON path; repeat for a portfolio job set",
+    )
+    parser.add_argument(
+        "--job-out",
+        help="Output directory for --spec job runs (required with --spec)",
+    )
+    parser.add_argument("--data-dir", default="", help="OHLCV data root for --spec")
+    parser.add_argument(
+        "--strategies-dir",
+        default=str(DEFAULT_STRATEGIES_DIR),
+        help="Strategies root for --spec name resolution",
+    )
     parser.add_argument("--trials", type=int, default=100)
     parser.add_argument(
         "--train-months",
@@ -889,10 +1120,27 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    result = optimize_portfolio_allocation(
-        args.backtest_ids,
-        n_trials=args.trials,
-        train_months=args.train_months,
-        test_months=args.test_months,
-    )
+    if args.spec:
+        if args.backtest_ids:
+            parser.error("--spec and --backtest-ids are mutually exclusive")
+        if not args.job_out:
+            parser.error("--job-out is required with --spec")
+        result = optimize_portfolio_job_specs(
+            args.spec,
+            out_dir=args.job_out,
+            data_dir=args.data_dir,
+            strategies_dir=args.strategies_dir,
+            n_trials=args.trials,
+            train_months=args.train_months,
+            test_months=args.test_months,
+        )
+    else:
+        if not args.backtest_ids:
+            parser.error("one of --backtest-ids or --spec is required")
+        result = optimize_portfolio_allocation(
+            args.backtest_ids,
+            n_trials=args.trials,
+            train_months=args.train_months,
+            test_months=args.test_months,
+        )
     print(json.dumps(result, indent=2))

@@ -14,7 +14,8 @@ from pydantic import ValidationError
 
 import runner.engines.native_adapter as native_adapter
 import runner.job as rjob
-from runner.engines.base import BacktestConfig
+from runner.daily_equity import attach_daily_equity
+from runner.engines.base import BacktestConfig, resolve_strategy_parameters
 from runner.engines.contract import LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE
 from runner.engines.native_adapter import NativeAdapter
 from runner.job import (
@@ -24,12 +25,14 @@ from runner.job import (
     expand_jobs,
     load_spec,
     manifest_sha256,
+    resolve_strategy_path,
     run_job,
     run_jobs,
     verify_manifest_pin,
 )
+from runner.run_request import EngineRunRequest, build_engine_run
 from shared import ohlcv_store
-from shared.models import Trade, TradeExit
+from shared.models import BacktestResult, Trade, TradeExit
 
 
 def _deterministic_ohlcv(periods: int = 1500) -> pd.DataFrame:
@@ -166,6 +169,132 @@ def test_single_job_spec_flag(store):
     assert len(expand_jobs(spec)) == 1
 
 
+def test_symbols_mode_together_keeps_symbol_list_in_one_job(store):
+    """Portfolio-style strategies need one job over several symbols (#556)."""
+    _data_root, sha = store
+    spec = _spec(
+        sha,
+        symbols=["PARITY", "PARITY2"],
+        symbols_mode="together",
+    )
+
+    assert spec.is_single_job is True
+    jobs = expand_jobs(spec)
+    assert len(jobs) == 1
+    assert jobs[0].symbols == ["PARITY", "PARITY2"]
+    assert jobs[0].timeframes == ["1h"]
+
+
+def test_symbols_mode_expands_by_default(store):
+    _data_root, sha = store
+    spec = _spec(sha, symbols=["PARITY", "PARITY2"])
+
+    assert spec.is_single_job is False
+    assert [job.symbols for job in expand_jobs(spec)] == [["PARITY"], ["PARITY2"]]
+
+
+def test_symbols_mode_expand_normalizes_to_none(store):
+    """An explicit ``symbols_mode: expand`` is the same spec as omitting it:
+    it normalizes to ``None`` and therefore stays out of the canonical job
+    payload — otherwise writing the default out would move every job's
+    output-dir digest, forking it from the spec that leaves the field out
+    (#566)."""
+    _data_root, sha = store
+    explicit = _spec(sha, symbols=["PARITY", "PARITY2"], symbols_mode="expand")
+    omitted = _spec(sha, symbols=["PARITY", "PARITY2"])
+
+    assert explicit.symbols_mode is None
+    # Same expansion: one single-symbol job per symbol.
+    assert [job.symbols for job in expand_jobs(explicit)] == [["PARITY"], ["PARITY2"]]
+    assert rjob._canonical_job_payload(expand_jobs(explicit)[0]) == (
+        rjob._canonical_job_payload(expand_jobs(omitted)[0])
+    )
+
+
+@pytest.mark.parametrize("mode", ["basket", "expand,together", "single", "1"])
+def test_symbols_mode_rejects_unknown_values(store, mode):
+    """Only ``expand``/``together`` (and their case/whitespace spellings)
+    are valid — an unrecognised mode must fail validation instead of being
+    silently treated as ``together`` and running a basket job."""
+    _data_root, sha = store
+    with pytest.raises(ValidationError, match="symbols_mode must be"):
+        _spec(sha, symbols=["PARITY", "PARITY2"], symbols_mode=mode)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [("TOGETHER", "together"), (" Together ", "together"), ("EXPAND", None), ("Expand ", None)],
+)
+def test_symbols_mode_is_case_and_whitespace_insensitive(store, mode, expected):
+    """The validator strips and lowercases before matching; the normalized
+    value is what the rest of the spec (and the canonical payload) sees."""
+    _data_root, sha = store
+    spec = _spec(sha, symbols=["PARITY", "PARITY2"], symbols_mode=mode)
+    assert spec.symbols_mode == expected
+
+
+def test_symbols_mode_together_normalizes_symbol_order(store):
+    """``together`` sorts the basket: [B, A] and [A, B] are the same job —
+    the dedupe marker and output digest must not fork on list order (#556)."""
+    _data_root, sha = store
+    spec_ba = _spec(sha, symbols=["PARITY2", "PARITY"], symbols_mode="together")
+    spec_ab = _spec(sha, symbols=["PARITY", "PARITY2"], symbols_mode="together")
+
+    assert spec_ba.symbols == ["PARITY", "PARITY2"]
+    assert spec_ab.symbols == ["PARITY", "PARITY2"]
+    assert rjob._canonical_job_payload(expand_jobs(spec_ba)[0]) == (
+        rjob._canonical_job_payload(expand_jobs(spec_ab)[0])
+    )
+
+
+@pytest.mark.parametrize(
+    "cap",
+    [
+        {"fixed_risk_max_total_exposure": 0.5},
+        {"fixed_risk_max_positions": 2},
+    ],
+)
+def test_symbols_mode_together_multi_symbol_refuses_fixed_risk_caps(store, cap):
+    """Each basket member gets its own engine and RiskEngine; the
+    shared-equity replay re-scales quantities but never re-imposes an
+    aggregate ceiling, so a multi-symbol ``together`` job would silently
+    exceed the declared cap. Refuse until an account-level cap exists."""
+    _data_root, sha = store
+    with pytest.raises(ValidationError, match="fixed_risk"):
+        _spec(
+            sha,
+            symbols=["PARITY", "PARITY2"],
+            symbols_mode="together",
+            **cap,
+        )
+
+
+def test_symbols_mode_together_single_symbol_allows_fixed_risk_caps(store):
+    """One symbol means one engine: the cap is exact, not per-symbol."""
+    _data_root, sha = store
+    spec = _spec(
+        sha,
+        symbols=["PARITY"],
+        symbols_mode="together",
+        fixed_risk_max_total_exposure=0.5,
+        fixed_risk_max_positions=2,
+    )
+    assert spec.fixed_risk_max_total_exposure == 0.5
+    assert spec.fixed_risk_max_positions == 2
+
+
+def test_expand_mode_multi_symbol_allows_fixed_risk_caps(store):
+    """Expand mode runs one single-symbol job per spec job — the cap applies
+    to the only engine in each job, so the combination stays legal."""
+    _data_root, sha = store
+    spec = _spec(
+        sha,
+        symbols=["PARITY", "PARITY2"],
+        fixed_risk_max_positions=2,
+    )
+    assert len(expand_jobs(spec)) == 2
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -176,6 +305,7 @@ def test_single_job_spec_flag(store):
         {"timeframes": ["bogus"]},
         {"symbols": []},
         {"symbols": ["BAD/SYMBOL"]},
+        {"modeling_resolution": "bogus"},
         {"params": [1, 2]},
         {"params": "fast=5"},
         {"fees": "lots"},
@@ -565,6 +695,9 @@ def test_run_jobs_writes_summary_and_runs_matrix(store, tmp_path):
     )
     assert len(summary["jobs"]) == 1
     assert summary["jobs"][0]["trade_count"] == results[0].trade_count
+    # Every entry names its whole symbol list; ``symbol`` stays the first.
+    assert summary["jobs"][0]["symbols"] == ["PARITY"]
+    assert summary["jobs"][0]["symbol"] == "PARITY"
 
 
 def test_cli_manifest_sha_and_expand(store, tmp_path, capsys):
@@ -685,6 +818,172 @@ def test_run_job_engine_config_carries_spec_fields(store, tmp_path, monkeypatch)
     assert model["bps"] == 5.0
     assert model["price_basis"] == "bid_ask"
     assert full["meta"]["data"]["execution_context"]["data_source"] == "testsrc"
+
+
+def test_run_job_symbols_mode_together_runs_one_multi_symbol_job(
+    store, tmp_path, monkeypatch
+):
+    data_root, _sha = store
+    ohlcv_store.write_frame(
+        data_root,
+        "testsrc",
+        "PARITY2",
+        "1h",
+        _deterministic_two_sided_ohlcv(),
+        asset_class="equities",
+    )
+    sha = manifest_sha256(data_root, "testsrc")
+    captured = _spy_on_native_run(monkeypatch)
+    spec = _spec(
+        sha,
+        symbols=["PARITY", "PARITY2"],
+        symbols_mode="together",
+        fees="zero",
+        slippage="none",
+    )
+
+    result = run_job(spec, tmp_path / "out", data_dir=data_root)
+
+    assert captured["config"].symbols == ["PARITY", "PARITY2"]
+    job_json = json.loads(result.spec_path.read_text(encoding="utf-8"))
+    assert job_json["symbols"] == ["PARITY", "PARITY2"]
+    assert job_json["symbols_mode"] == "together"
+
+
+def test_run_job_symbols_mode_together_publishes_broker_volume_stats(
+    store, tmp_path, monkeypatch
+):
+    """#431 on the ``together`` path: ``rules.broker_volume`` reaches the
+    engine config, the summed ``broker_volume_refusals`` count lands in
+    stats.json, and the shared-equity replay's ``broker_volume_dropped``
+    counter is published for the basket."""
+    data_root, _sha = store
+    ohlcv_store.write_frame(
+        data_root,
+        "testsrc",
+        "PARITY2",
+        "1h",
+        _deterministic_two_sided_ohlcv(),
+        asset_class="equities",
+    )
+    sha = manifest_sha256(data_root, "testsrc")
+    captured = _spy_on_native_run(monkeypatch)
+    spec = _spec(
+        sha,
+        symbols=["PARITY", "PARITY2"],
+        symbols_mode="together",
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 1e9,
+                "volume_step": 0.1,
+            }
+        },
+    )
+
+    result = run_job(spec, tmp_path / "out", data_dir=data_root)
+
+    rules = captured["config"].rules
+    assert rules is not None
+    assert rules.broker_volume is not None
+    assert rules.broker_volume.mode == "refuse"
+    stats = json.loads(result.stats_path.read_text(encoding="utf-8"))
+    # Every entry is below the absurd minimum, so each attempted entry
+    # counts as a refusal across both symbols' engines.
+    assert stats["broker_volume_refusals"] > 0
+    assert "broker_volume_dropped" in stats
+
+
+def test_run_job_symbols_mode_together_matches_direct_engine_run(
+    store, tmp_path
+):
+    """Differential (#556): a ``symbols_mode: together`` job must produce the
+    same trades and equity curve as the direct engine invocation a portfolio
+    runner would have made with the same resolved config — the spec path
+    changes plumbing and provenance, never results."""
+    data_root, _sha = store
+    ohlcv_store.write_frame(
+        data_root,
+        "testsrc",
+        "PARITY2",
+        "1h",
+        _deterministic_two_sided_ohlcv(),
+        asset_class="equities",
+    )
+    sha = manifest_sha256(data_root, "testsrc")
+    spec = _spec(
+        sha,
+        symbols=["PARITY", "PARITY2"],
+        symbols_mode="together",
+        fees="zero",
+        slippage="none",
+    )
+
+    job_result = run_job(spec, tmp_path / "job", data_dir=data_root)
+    job_full = BacktestResult.load(job_result.result_path)
+
+    # The legacy path: the same request a portfolio runner would hand to the
+    # shared builder directly — spec params + declared cost model on top of
+    # strategy defaults, JobSpec's own defaults for everything else.
+    strategy_path = resolve_strategy_path("example_sma")
+    parameters = {
+        **resolve_strategy_parameters(
+            strategy_path, {"fast_length": 5, "slow_length": 20}
+        ),
+        "fees": "zero",
+        "slippage": "none",
+    }
+    _engine, config = build_engine_run(
+        EngineRunRequest(
+            engine_name="native",
+            strategy_name="example_sma",
+            symbols=("PARITY", "PARITY2"),
+            timeframe="1h",
+            start_date="2024-01-01",
+            end_date="2024-12-31",
+            initial_capital=100_000.0,
+            risk_per_trade_pct=0.01,
+            modeling_resolution="open_close",
+            data_dir=str(data_root),
+            data_source="testsrc",
+            parameters=parameters,
+        )
+    )
+    direct = NativeAdapter().run(config, str(strategy_path))
+    # run_job's only equity-curve transformation is the shared daily-equity
+    # attachment every persisted backtest gets; apply the same step to the
+    # direct result before comparing.
+    attach_daily_equity(direct, start="2024-01-01", end="2024-12-31")
+
+    assert job_full.trades == direct.trades
+    assert job_full.equity_curve == direct.equity_curve
+    # run_job layers canonical stats and provenance over the engine's own
+    # stats; every engine stat key must still be present with its value.
+    for key, value in direct.stats.items():
+        assert job_full.stats.get(key) == value
+
+
+def test_run_job_engine_config_carries_risk_guard_fields(store, tmp_path, monkeypatch):
+    """The optimizer's runtime snapshot fields must survive the spec path."""
+    data_root, sha = store
+    captured = _spy_on_native_run(monkeypatch)
+    spec = _spec(
+        sha,
+        allow_fallback_stop=False,
+        reject_missing_stop=True,
+        require_explicit_column_roles=True,
+        fixed_risk_max_total_exposure=0.5,
+        fixed_risk_max_positions=3,
+    )
+
+    run_job(spec, tmp_path / "out", data_dir=data_root)
+
+    config = captured["config"]
+    assert config.allow_fallback_stop is False
+    assert config.reject_missing_stop is True
+    assert config.require_explicit_column_roles is True
+    assert config.fixed_risk_max_total_exposure == 0.5
+    assert config.fixed_risk_max_positions == 3
 
 
 def test_run_job_rules_reach_engine_config(store, tmp_path, monkeypatch):
@@ -1010,6 +1309,96 @@ def test_job_dir_name_digest_is_16_hex(store):
     assert re.fullmatch(r"[0-9a-f]{16}", digest), name
 
 
+def test_job_dir_name_stays_under_name_max_for_a_large_together_basket(store):
+    """A together basket joins its symbols into the directory name; a large
+    basket must not exceed NAME_MAX (255) and fail only after the engine ran.
+    The digest stays the uniqueness key."""
+    _data_root, sha = store
+    symbols = [f"SYM{index:03d}" for index in range(40)]
+    job = expand_jobs(_spec(sha, symbols=symbols, symbols_mode="together"))[0]
+    strategy_path = rjob.resolve_strategy_path(job.strategy)
+    name = rjob._job_dir_name(job, strategy_path)
+    assert len(name.encode("utf-8")) <= 255, name
+    other = expand_jobs(
+        _spec(sha, symbols=[*symbols[:-1], "SYM999"], symbols_mode="together")
+    )[0]
+    assert rjob._job_dir_name(other, strategy_path) != name
+
+
+def test_run_job_together_refuses_single_price_second_member(
+    store, tmp_path, monkeypatch
+):
+    """Every basket member is probed for ``fills: bid_ask``, not just the
+    first: a single-price second member must refuse before the engine runs."""
+    data_root, _sha = store
+    ohlcv_store.write_frame(
+        data_root,
+        "testsrc",
+        "PARITY2",
+        "1h",
+        _deterministic_ohlcv(),
+        asset_class="equities",
+    )
+    sha = manifest_sha256(data_root, "testsrc")
+
+    def _engine_must_not_run(*_a, **_k):
+        raise AssertionError("engine ran despite a single-price basket member")
+
+    monkeypatch.setattr(NativeAdapter, "run", _engine_must_not_run)
+    spec = _spec(sha, symbols=["PARITY", "PARITY2"], symbols_mode="together")
+    with pytest.raises(JobSpecError, match=r"PARITY2.*two-sided|two-sided.*PARITY2"):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
+    assert not (tmp_path / "out").exists()
+
+
+def test_run_job_together_refuses_missing_second_member_dataset(store, tmp_path):
+    """Every basket member is probed for its dataset under the pinned source."""
+    data_root, sha = store
+    spec = _spec(sha, symbols=["PARITY", "ZZMISSING"], symbols_mode="together")
+    with pytest.raises(JobSpecError, match=r"no ZZMISSING/1h dataset"):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
+    assert not (tmp_path / "out").exists()
+
+
+def test_run_job_refuses_cross_source_resolution(store, tmp_path):
+    """``find_dataset``'s ``data_source`` filter also matches asset class and
+    region, so a dataset stored under another source can win the lookup. The
+    manifest pin only covers the named source directory, so a cross-source
+    hit must refuse before the engine reads unpinned data."""
+    data_root, sha = store
+    ohlcv_store.write_frame(
+        data_root,
+        "othersrc",
+        "PARITY2",
+        "1h",
+        _deterministic_two_sided_ohlcv(),
+        asset_class="testsrc",
+    )
+    spec = _spec(sha, symbols=["PARITY2"])
+    with pytest.raises(
+        JobSpecError, match=r"resolved PARITY2 to a dataset under source 'othersrc'"
+    ):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
+    assert not (tmp_path / "out").exists()
+
+
+def test_job_dir_name_keeps_a_token_of_exactly_the_limit(store):
+    """The 120-char cap is inclusive: a joined token of exactly 120 chars
+    stays verbatim, one char more collapses to the ``..._and_N_more`` form."""
+    _data_root, sha = store
+    at_limit = [f"SYM{index:02d}" for index in range(19)] + ["SYM019"]
+    assert len("_".join(at_limit)) == 120
+    over_limit = [f"SYM{index:02d}" for index in range(19)] + ["SYM0199"]
+    assert len("_".join(over_limit)) == 121
+
+    job = expand_jobs(_spec(sha, symbols=at_limit, symbols_mode="together"))[0]
+    strategy_path = rjob.resolve_strategy_path(job.strategy)
+    assert "_".join(job.symbols) in rjob._job_dir_name(job, strategy_path)
+
+    job_over = expand_jobs(_spec(sha, symbols=over_limit, symbols_mode="together"))[0]
+    assert "_and_19_more" in rjob._job_dir_name(job_over, strategy_path)
+
+
 def test_job_payload_excludes_unset_optional_fields(store):
     """Unset optional spec fields must not enter the canonical payload:
     ``None``-valued keys would change every job's output-dir digest whenever
@@ -1070,6 +1459,7 @@ def test_run_jobs_writes_summary_on_partial_failure(store, tmp_path):
     assert failed["status"] == "failed"
     assert "manifest" in failed["error"].lower() or "mismatch" in failed["error"].lower()
     assert failed["symbol"] == "PARITY"
+    assert failed["symbols"] == ["PARITY"]
     assert failed["timeframe"] == "1h"
 
 
