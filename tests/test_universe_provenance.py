@@ -905,3 +905,46 @@ def test_contradictory_universe_flags_fail_before_the_engine_runs(monkeypatch, t
         cli.cmd_run(args)
 
     assert engine.run_calls == 0, "the engine ran before the flags were rejected"
+
+
+def test_a_segment_without_readable_bounds_makes_the_symbol_unknown(tmp_path, monkeypatch):
+    """Coverage is all-or-nothing per symbol: one segment whose timestamp
+    bounds cannot be read reports the whole symbol as "unknown" instead of
+    quietly reporting the readable segments' window as full coverage."""
+    from shared import ohlcv_store
+
+    for segment, stamp in (("2024_01", "2024-01-01T00:00:00+00:00"),
+                           ("2024_02", "2024-02-01T00:00:00+00:00")):
+        ohlcv_store.write_frame(
+            tmp_path,
+            "test",
+            "AAPL",
+            "tick",
+            pd.DataFrame(
+                {
+                    "timestamp": [stamp],
+                    "open": [100.0],
+                    "high": [101.0],
+                    "low": [99.0],
+                    "close": [100.5],
+                    "volume": [1000.0],
+                }
+            ),
+            asset_class="equities",
+            segment=segment,
+        )
+
+    real_bounds = ohlcv_store.timestamp_bounds
+
+    def bounds_without_february(path):
+        if "2024_02" in str(path):
+            return None
+        return real_bounds(path)
+
+    monkeypatch.setattr(ohlcv_store, "timestamp_bounds", bounds_without_february)
+
+    observed = observe_symbol_coverage(
+        ["AAPL"], timeframe="tick", data_dir=tmp_path, data_source="test"
+    )
+
+    assert observed["AAPL"] is None

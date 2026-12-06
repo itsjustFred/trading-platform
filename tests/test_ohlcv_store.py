@@ -1082,6 +1082,33 @@ class TestReadFrame:
             pd.Timestamp("2024-01-04", tz="UTC"),
         )
 
+    def test_timestamp_bounds_from_parquet_unparseable_timestamps_return_none(
+        self, tmp_path: Path
+    ) -> None:
+        """A timestamp column that parses to nothing must yield ``None``, not
+        ``min() arg is an empty sequence``."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "nulls.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "timestamp": pa.array([None, None, None], type=pa.timestamp("us", tz="UTC")),
+                    "close": [1.0, 2.0, 3.0],
+                }
+            ),
+            path,
+            write_statistics=False,
+        )
+        with pq.ParquetFile(str(path)) as parquet:
+            assert (
+                ohlcv_store.timestamp_bounds_from_parquet(
+                    parquet, verify_edges=False
+                )
+                is None
+            )
+
     def test_parquet_timestamp_bounds_unreadable_raises(self, tmp_path: Path) -> None:
         """The path-level helper raises on unreadable files; the store-facing
         ``timestamp_bounds`` wrapper is the one that swallows them."""
