@@ -815,15 +815,36 @@ def test_client_disconnect_clears_pending_deferreds_without_errbacking() -> None
 # ─-) the adapter seam (subprocess: the reactor must be clean) ────────────────
 
 
+def _run_adapter_script(code: str, repo: Path) -> None:
+    """Run one adapter script in its own interpreter and require it to pass.
+
+    The single place these tests spawn a child, for the reason every one of
+    them needs a subprocess: ``ctrader_open_api`` binds
+    ``twisted.internet.reactor`` at import, so a second in-process run against
+    another fake broker would reuse the first one's connection instead of the
+    one this scenario installed. The child gets ``sandboxed_env()`` - it
+    imports ``shared.constants``, which would otherwise load the checkout's
+    real ``.env`` (AGENTS.md). A non-zero exit or a missing ``ok`` fails the
+    test with the child's own output.
+    """
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=str(repo),
+        env=sandboxed_env(),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ok" in result.stdout
+
+
 def test_fake_ctrader_transport_drives_a_real_adapter_connect() -> None:
     """``connect`` must run auth -> symbols -> symbol props -> reconcile on the fake.
 
     Runs in a subprocess for the same reason the account-discovery reactor
-    tests do: ``ctrader_open_api`` binds ``twisted.internet.reactor`` at
-    import, and only a fresh interpreter guarantees the asyncio reactor the
-    adapter installs is the one the client package binds. The child gets
-    ``sandboxed_env()`` - the child imports ``shared.constants``, which would
-    otherwise load the checkout's real ``.env`` (AGENTS.md).
+    tests do: only a fresh interpreter guarantees the asyncio reactor the
+    adapter installs is the one the client package binds.
     """
     repo = Path(__file__).resolve().parents[2]
     code = textwrap.dedent(
@@ -866,16 +887,7 @@ def test_fake_ctrader_transport_drives_a_real_adapter_connect() -> None:
         print("ok")
         """
     ).format(repo=str(repo))
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        cwd=str(repo),
-        env=sandboxed_env(),
-    )
-    assert result.returncode == 0, result.stderr
-    assert "ok" in result.stdout
+    _run_adapter_script(code, repo)
 
 
 def test_the_real_adapter_submits_and_closes_through_the_fake() -> None:
@@ -951,16 +963,87 @@ def test_the_real_adapter_submits_and_closes_through_the_fake() -> None:
         print("ok")
         """
     ).format(repo=str(repo))
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        cwd=str(repo),
-        env=sandboxed_env(),
-    )
-    assert result.returncode == 0, result.stderr
-    assert "ok" in result.stdout
+    _run_adapter_script(code, repo)
+
+
+def test_flatten_symbols_scopes_the_sweep_to_the_named_symbol() -> None:
+    """``flatten_symbols`` closes only the named symbol's position (#422).
+
+    The netted shared-account STOPPED sweep names this deployment's
+    exclusive symbols: EURUSD's seeded position closes while GBPUSD's stays
+    open. Same subprocess constraint as the close test: the adapter binds
+    its event loop and the Twisted reactor at connect.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    code = textwrap.dedent(
+        """
+        import asyncio
+        import sys
+
+        sys.path.insert(0, {repo!r})
+        from tests.fakes.ctrader import (
+            FakeCTraderBroker,
+            FakeCTraderSymbol,
+            fake_ctrader_transport,
+        )
+        from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+        broker = FakeCTraderBroker(
+            account_id=46736452,
+            symbols=[
+                FakeCTraderSymbol.fx("EURUSD", 1),
+                FakeCTraderSymbol.fx("GBPUSD", 2),
+            ],
+            mark_prices={{"EURUSD": 1.1, "GBPUSD": 1.3}},
+            positions=[
+                {{
+                    "symbol": "EURUSD",
+                    "position_id": 500001,
+                    "side": 1,
+                    "volume": 50_000,
+                    "entry_price": 1.1,
+                }},
+                {{
+                    "symbol": "GBPUSD",
+                    "position_id": 500002,
+                    "side": 1,
+                    "volume": 60_000,
+                    "entry_price": 1.3,
+                    "stop_loss": 1.20,
+                    "take_profit": 1.40,
+                }},
+            ],
+        )
+        with fake_ctrader_transport(broker) as (b, client):
+            adapter = CTraderLiveAdapter(
+                app_id="app",
+                app_secret="secret",
+                access_token="token",
+                account_id="46736452",
+                demo=True,
+                connect_max_attempts=1,
+                connect_timeout_seconds=10,
+            )
+
+            async def main():
+                await adapter.connect()
+                outcome = await adapter.flatten_symbols(["EURUSD"])
+                assert outcome.failed == ()
+                assert outcome.unknown == ()
+                broker.advance(1.0)
+                positions = await adapter.get_positions()
+                symbols = sorted(str(p["symbol"]) for p in positions)
+                assert symbols == ["GBPUSD"], symbols
+                survivor = broker.positions[500002].proto
+                assert float(survivor.stopLoss) == 1.20
+                assert float(survivor.takeProfit) == 1.40
+                await adapter.disconnect()
+
+            asyncio.run(main())
+        print("ok")
+        """
+    ).format(repo=str(repo))
+    _run_adapter_script(code, repo)
 
 
 def test_the_fakes_serial_guard_refuses_parallel_spellings() -> None:
@@ -1079,3 +1162,676 @@ def test_the_serial_guard_env_vocabulary_is_pinned() -> None:
         "HOME",
     ):
         assert not _SUSPECT_ENV.search(safe), safe
+
+
+def test_still_open_wanted_symbols_reports_what_the_close_left_behind() -> None:
+    """The post-close read is the sweep's only proof a position closed.
+
+    cTrader's close has no second half to catch one the broker accepted but
+    never applied, and ``cancel_open_orders`` carries no symbol scope, so the
+    symbol-flatten sweep reads the surviving book itself. An unreadable read
+    reports every wanted symbol rather than let "could not read" read as flat.
+    """
+    from live_runner.ctrader_adapter import _still_open_wanted_symbols
+
+    still_open = _still_open_wanted_symbols(
+        {"EURUSD": [500001], "GBPUSD": [500002]}, {"EURUSD"}
+    )
+    assert still_open == ["EURUSD:still-open:500001"]
+    assert _still_open_wanted_symbols({"GBPUSD": [500002]}, {"EURUSD"}) == []
+    # A sibling's position on the same pair spelled differently is still the
+    # same symbol: the key comparison is the pair key, not the raw name.
+    assert _still_open_wanted_symbols({"BTCUSD": [7]}, {"BTC/USD"}) == [
+        "BTC/USD:still-open:7"
+    ]
+    assert _still_open_wanted_symbols(None, {"EURUSD", "GBPUSD"}) == [
+        "EURUSD:post-close-unreadable",
+        "GBPUSD:post-close-unreadable",
+    ]
+
+
+def test_flatten_symbols_reports_an_order_that_arrives_during_the_sweep() -> None:
+    """The order half of ``flatten_symbols`` is re-read after the closes.
+
+    The cancel half's snapshot is taken before the closes' round-trips. An
+    order that arrives on a wanted symbol while the sweep runs - an operator
+    placing one at the broker, the one path that holds no account order
+    lock - is in no snapshot this sweep took, so a pass that only re-read
+    positions reports ``complete`` and the caller stamps the deployment
+    stopped over a working order. Same subprocess constraint as the other
+    adapter scenarios.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    code = textwrap.dedent(
+        """
+        import asyncio
+        import sys
+        from types import SimpleNamespace
+
+        sys.path.insert(0, {repo!r})
+        from tests.fakes.ctrader import (
+            FakeCTraderBroker,
+            FakeCTraderSymbol,
+            fake_ctrader_transport,
+            _ORDER_TYPE_LIMIT,
+        )
+        from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+        class ManualOrderBroker(FakeCTraderBroker):
+            \"\"\"An operator's order, placed while the sweep was closing.\"\"\"
+
+            def _req_ClosePositionReq(self, request):
+                res = super()._req_ClosePositionReq(request)
+                spec = self._symbol_by_name["EURUSD"]
+                req = SimpleNamespace(
+                    symbolId=spec.symbol_id,
+                    volume=10_000,
+                    orderType=_ORDER_TYPE_LIMIT,
+                    limitPrice=1.05,
+                    tradeSide=1,
+                )
+                record = self._accept_order(req, spec)
+                self.orders[record.proto.orderId] = record
+                return res
+
+        broker = ManualOrderBroker(
+            account_id=46736452,
+            symbols=[FakeCTraderSymbol.fx("EURUSD", 1)],
+            mark_prices={{"EURUSD": 1.1}},
+            positions=[
+                {{
+                    "symbol": "EURUSD",
+                    "position_id": 500001,
+                    "side": 1,
+                    "volume": 50_000,
+                    "entry_price": 1.1,
+                }}
+            ],
+        )
+        with fake_ctrader_transport(broker) as (b, client):
+            adapter = CTraderLiveAdapter(
+                app_id="app",
+                app_secret="secret",
+                access_token="token",
+                account_id="46736452",
+                demo=True,
+                connect_max_attempts=1,
+                connect_timeout_seconds=10,
+            )
+
+            async def main():
+                await adapter.connect()
+                outcome = await adapter.flatten_symbols(["EURUSD"])
+                assert not outcome.complete, outcome.describe()
+                assert outcome.failed, outcome.describe()
+                assert any(
+                    item.startswith("EURUSD:order-still-working:")
+                    for item in outcome.failed
+                ), outcome.failed
+                broker.advance(1.0)
+                assert await adapter.get_positions() == []
+                await adapter.disconnect()
+
+            asyncio.run(main())
+        print("ok")
+        """
+    ).format(repo=str(repo))
+    _run_adapter_script(code, repo)
+
+
+def test_flatten_symbols_reports_every_wanted_symbol_when_the_post_close_order_read_fails() -> (
+    None
+):
+    """An unreadable post-close order book fails every wanted symbol closed.
+
+    ``_still_working_wanted_orders`` re-reads the order book after the
+    closes; when that read raises, "could not read" is not evidence the
+    book is clear, so every wanted symbol is reported
+    ``post-close-orders-unreadable`` rather than let the sweep stamp over
+    an order nobody verified - the failure the re-read exists for. Same
+    subprocess constraint as the other adapter scenarios.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    code = textwrap.dedent(
+        """
+        import asyncio
+        import sys
+
+        sys.path.insert(0, {repo!r})
+        from tests.fakes.ctrader import (
+            FakeCTraderBroker,
+            FakeCTraderSymbol,
+            fake_ctrader_transport,
+        )
+        from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+        broker = FakeCTraderBroker(
+            account_id=46736452,
+            symbols=[
+                FakeCTraderSymbol.fx("EURUSD", 1),
+                FakeCTraderSymbol.fx("GBPUSD", 2),
+            ],
+            mark_prices={{"EURUSD": 1.1, "GBPUSD": 1.3}},
+            positions=[
+                {{
+                    "symbol": "EURUSD",
+                    "position_id": 500001,
+                    "side": 1,
+                    "volume": 50_000,
+                    "entry_price": 1.1,
+                }},
+                {{
+                    "symbol": "GBPUSD",
+                    "position_id": 500002,
+                    "side": 1,
+                    "volume": 60_000,
+                    "entry_price": 1.3,
+                }},
+            ],
+        )
+        with fake_ctrader_transport(broker) as (b, client):
+            adapter = CTraderLiveAdapter(
+                app_id="app",
+                app_secret="secret",
+                access_token="token",
+                account_id="46736452",
+                demo=True,
+                connect_max_attempts=1,
+                connect_timeout_seconds=10,
+            )
+
+            async def main():
+                await adapter.connect()
+                # Fail only the order-book read inside the post-close
+                # verify: the cancel snapshot and the close reads still
+                # answer, so the closes themselves land.
+                post_close = []
+                real_reconcile = adapter._reconcile_state
+
+                async def _reconcile():
+                    if post_close:
+                        raise RuntimeError(
+                            "post-close order book unreadable"
+                        )
+                    return await real_reconcile()
+
+                adapter._reconcile_state = _reconcile
+
+                real_still = adapter._still_working_wanted_orders
+
+                async def _still(wanted):
+                    post_close.append(True)
+                    try:
+                        return await real_still(wanted)
+                    finally:
+                        post_close.clear()
+
+                adapter._still_working_wanted_orders = _still
+
+                outcome = await adapter.flatten_symbols(
+                    ["EURUSD", "GBPUSD"]
+                )
+                assert not outcome.complete, outcome.describe()
+                unreadable = sorted(
+                    item.split(":", 1)[0]
+                    for item in outcome.failed
+                    if ":post-close-orders-unreadable:" in item
+                )
+                assert unreadable == ["EURUSD", "GBPUSD"], outcome.failed
+                broker.advance(1.0)
+                assert await adapter.get_positions() == []
+                await adapter.disconnect()
+
+            asyncio.run(main())
+        print("ok")
+        """
+    ).format(repo=str(repo))
+    _run_adapter_script(code, repo)
+
+
+def test_flatten_symbols_reports_a_post_close_order_whose_symbol_cannot_be_resolved() -> (
+    None
+):
+    """A post-close order with an unresolvable symbol keeps the stamp closed.
+
+    ``_still_working_wanted_orders`` cannot prove an order whose symbol id
+    maps to nothing is foreign to the wanted symbols, so it is reported -
+    ``order:<id>:unidentified`` in ``failed`` - rather than skipped as
+    "already clear". The order arrives while the sweep is closing, so no
+    earlier snapshot saw it. Same subprocess constraint as the other
+    adapter scenarios.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    code = textwrap.dedent(
+        """
+        import asyncio
+        import sys
+        from types import SimpleNamespace
+
+        sys.path.insert(0, {repo!r})
+        from tests.fakes.ctrader import (
+            FakeCTraderBroker,
+            FakeCTraderSymbol,
+            fake_ctrader_transport,
+            _ORDER_TYPE_LIMIT,
+        )
+        from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+        class UnresolvableSymbolOrderBroker(FakeCTraderBroker):
+            \"\"\"An operator order on a symbolId the adapter cannot name.\"\"\"
+
+            def _req_ClosePositionReq(self, request):
+                res = super()._req_ClosePositionReq(request)
+                spec = FakeCTraderSymbol.fx("ZZZ", 999)
+                req = SimpleNamespace(
+                    symbolId=spec.symbol_id,
+                    volume=10_000,
+                    orderType=_ORDER_TYPE_LIMIT,
+                    limitPrice=1.05,
+                    tradeSide=1,
+                )
+                self._accept_order(req, spec)
+                return res
+
+        broker = UnresolvableSymbolOrderBroker(
+            account_id=46736452,
+            symbols=[FakeCTraderSymbol.fx("EURUSD", 1)],
+            mark_prices={{"EURUSD": 1.1, "ZZZ": 2.0}},
+            positions=[
+                {{
+                    "symbol": "EURUSD",
+                    "position_id": 500001,
+                    "side": 1,
+                    "volume": 50_000,
+                    "entry_price": 1.1,
+                }}
+            ],
+        )
+        with fake_ctrader_transport(broker) as (b, client):
+            adapter = CTraderLiveAdapter(
+                app_id="app",
+                app_secret="secret",
+                access_token="token",
+                account_id="46736452",
+                demo=True,
+                connect_max_attempts=1,
+                connect_timeout_seconds=10,
+            )
+
+            async def main():
+                await adapter.connect()
+                outcome = await adapter.flatten_symbols(["EURUSD"])
+                assert not outcome.complete, outcome.describe()
+                assert any(
+                    item.startswith("order:")
+                    and item.endswith(":unidentified")
+                    for item in outcome.failed
+                ), outcome.failed
+                broker.advance(1.0)
+                assert await adapter.get_positions() == []
+                await adapter.disconnect()
+
+            asyncio.run(main())
+        print("ok")
+        """
+    ).format(repo=str(repo))
+    _run_adapter_script(code, repo)
+
+
+def test_flatten_symbols_reports_a_position_that_arrives_during_the_closes() -> None:
+    """The position half of ``flatten_symbols`` is re-read after the closes.
+
+    cTrader's close has no second half to catch a position the broker never
+    closed, and ``cancel_open_orders`` carries no symbol scope, so the
+    symbol-flatten sweep reads the surviving book itself. This sweep's own
+    closed ids are evicted from that read - so what it can still report is a
+    position that was NOT there when the pre-close snapshot was taken: here a
+    sibling deployment opens one on the wanted symbol during the close
+    round-trips. Reporting it keeps the deployment unstamped; dropping the
+    post-close read from ``failed`` lets a position nobody verified read as
+    flat. Same subprocess constraint as the other adapter scenarios.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    code = textwrap.dedent(
+        """
+        import asyncio
+        import sys
+
+        sys.path.insert(0, {repo!r})
+        from tests.fakes.ctrader import (
+            FakeCTraderBroker,
+            FakeCTraderSymbol,
+            fake_ctrader_transport,
+        )
+        from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+        class SiblingOpensDuringTheCloseBroker(FakeCTraderBroker):
+            \"\"\"A sibling opens EURUSD while this sweep's close is in flight.\"\"\"
+
+            def _req_ClosePositionReq(self, request):
+                self._open_position(
+                    position_id=600001,
+                    symbol_name="EURUSD",
+                    symbol_id=1,
+                    side=1,
+                    volume=10_000,
+                    price=1.1,
+                )
+                return super()._req_ClosePositionReq(request)
+
+        broker = SiblingOpensDuringTheCloseBroker(
+            account_id=46736452,
+            symbols=[FakeCTraderSymbol.fx("EURUSD", 1)],
+            mark_prices={{"EURUSD": 1.1}},
+            positions=[
+                {{
+                    "symbol": "EURUSD",
+                    "position_id": 500001,
+                    "side": 1,
+                    "volume": 50_000,
+                    "entry_price": 1.1,
+                }}
+            ],
+        )
+        with fake_ctrader_transport(broker) as (b, client):
+            adapter = CTraderLiveAdapter(
+                app_id="app",
+                app_secret="secret",
+                access_token="token",
+                account_id="46736452",
+                demo=True,
+                connect_max_attempts=1,
+                connect_timeout_seconds=10,
+            )
+
+            async def main():
+                await adapter.connect()
+                outcome = await adapter.flatten_symbols(["EURUSD"])
+                assert not outcome.complete, outcome.describe()
+                assert any(
+                    item.startswith("EURUSD:still-open:600001")
+                    for item in outcome.failed
+                ), outcome.failed
+                # The sweep's own position is the one it closed; the arrival
+                # is still open, and this sweep did not claim to flatten it.
+                broker.advance(1.0)
+                positions = await adapter.get_positions()
+                assert [p["position_id"] for p in positions] == [600001], positions
+                await adapter.disconnect()
+
+            asyncio.run(main())
+        print("ok")
+        """
+    ).format(repo=str(repo))
+    _run_adapter_script(code, repo)
+
+
+def test_flatten_symbols_leaves_a_foreign_symbols_working_order_alone() -> None:
+    """The cancel half cancels only the wanted symbol's orders.
+
+    The netted shared-account sweep names a stopped deployment's exclusive
+    symbols, and its cancel half shares ``_cancel_working_detached_orders``
+    with the account-wide sweep. Scoping that shared helper to ``wanted`` is
+    the only thing stopping this sweep from cancelling a sibling's resting
+    order on a symbol it was never asked to touch - a cancelled limit is an
+    order the sibling has to replace by hand. Same subprocess constraint as
+    the other adapter scenarios.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    code = textwrap.dedent(
+        """
+        import asyncio
+        import sys
+        from types import SimpleNamespace
+
+        sys.path.insert(0, {repo!r})
+        from tests.fakes.ctrader import (
+            FakeCTraderBroker,
+            FakeCTraderSymbol,
+            fake_ctrader_transport,
+            _ORDER_TYPE_LIMIT,
+        )
+        from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+        broker = FakeCTraderBroker(
+            account_id=46736452,
+            symbols=[
+                FakeCTraderSymbol.fx("EURUSD", 1),
+                FakeCTraderSymbol.fx("GBPUSD", 2),
+            ],
+            mark_prices={{"EURUSD": 1.1, "GBPUSD": 1.3}},
+            positions=[
+                {{
+                    "symbol": "EURUSD",
+                    "position_id": 500001,
+                    "side": 1,
+                    "volume": 50_000,
+                    "entry_price": 1.1,
+                }}
+            ],
+        )
+        with fake_ctrader_transport(broker) as (b, client):
+            adapter = CTraderLiveAdapter(
+                app_id="app",
+                app_secret="secret",
+                access_token="token",
+                account_id="46736452",
+                demo=True,
+                connect_max_attempts=1,
+                connect_timeout_seconds=10,
+            )
+
+            async def main():
+                await adapter.connect()
+                # A sibling's resting limit on GBPUSD, far from the mark so it
+                # stays working: nothing in this sweep names GBPUSD.
+                spec = FakeCTraderSymbol.fx("GBPUSD", 2)
+                req = SimpleNamespace(
+                    symbolId=spec.symbol_id,
+                    volume=10_000,
+                    orderType=_ORDER_TYPE_LIMIT,
+                    limitPrice=1.05,
+                    tradeSide=1,
+                )
+                foreign = broker._accept_order(req, spec)
+                foreign_id = int(foreign.proto.orderId)
+
+                outcome = await adapter.flatten_symbols(["EURUSD"])
+                assert outcome.failed == (), outcome.describe()
+                assert outcome.unknown == (), outcome.describe()
+                broker.advance(1.0)
+                assert await adapter.get_positions() == []
+
+                # The only order still working is the sibling's: the sweep's
+                # own cancels settled, and nothing it did touched GBPUSD.
+                survivor = broker.orders[foreign_id]
+                assert int(survivor.proto.orderStatus) == 1, (
+                    "a foreign symbol's resting order must survive the sweep"
+                )
+                still_working = [
+                    int(order.proto.orderId)
+                    for order in broker.orders.values()
+                    if int(order.proto.orderStatus) == 1
+                ]
+                assert still_working == [foreign_id], still_working
+                await adapter.disconnect()
+
+            asyncio.run(main())
+        print("ok")
+        """
+    ).format(repo=str(repo))
+    _run_adapter_script(code, repo)
+
+
+def test_flatten_symbols_fails_closed_when_the_post_close_position_read_fails() -> None:
+    """An unreadable post-close position read fails every wanted symbol closed.
+
+    ``_rebuild_position_book_maps`` refetches the book after the closes ran,
+    and returns ``None`` when that fetch fails - "the book could not be read"
+    is not evidence of flat. Reading the failed fetch as an empty map instead
+    would report the sweep complete and let the caller stamp the deployment
+    enforced over positions the broker may never have closed, which is the
+    failure this re-read exists to prevent. Same subprocess constraint as the
+    other adapter scenarios.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    code = textwrap.dedent(
+        """
+        import asyncio
+        import sys
+
+        sys.path.insert(0, {repo!r})
+        from tests.fakes.ctrader import (
+            FakeCTraderBroker,
+            FakeCTraderSymbol,
+            fake_ctrader_transport,
+        )
+        from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+        broker = FakeCTraderBroker(
+            account_id=46736452,
+            symbols=[FakeCTraderSymbol.fx("EURUSD", 1)],
+            mark_prices={{"EURUSD": 1.1}},
+            positions=[
+                {{
+                    "symbol": "EURUSD",
+                    "position_id": 500001,
+                    "side": 1,
+                    "volume": 50_000,
+                    "entry_price": 1.1,
+                }}
+            ],
+        )
+        with fake_ctrader_transport(broker) as (b, client):
+            adapter = CTraderLiveAdapter(
+                app_id="app",
+                app_secret="secret",
+                access_token="token",
+                account_id="46736452",
+                demo=True,
+                connect_max_attempts=1,
+                connect_timeout_seconds=10,
+            )
+
+            async def main():
+                await adapter.connect()
+                # Fail only the position read that follows the closes: the
+                # same read inside the close half still answers, so the
+                # closes themselves land.
+                reads = 0
+                real_fetch = adapter._fetch_open_positions
+
+                async def _fetch_then_outage():
+                    nonlocal reads
+                    reads += 1
+                    if reads == 1:
+                        return await real_fetch()
+                    raise RuntimeError("post-close position book unreadable")
+
+                adapter._fetch_open_positions = _fetch_then_outage
+
+                outcome = await adapter.flatten_symbols(["EURUSD"])
+                adapter._fetch_open_positions = real_fetch
+                assert not outcome.complete, outcome.describe()
+                unreadable = [
+                    item
+                    for item in outcome.failed
+                    if ":post-close-unreadable" in item
+                ]
+                assert unreadable == ["EURUSD:post-close-unreadable"], (
+                    outcome.failed
+                )
+                broker.advance(1.0)
+                assert await adapter.get_positions() == []
+                await adapter.disconnect()
+
+            asyncio.run(main())
+        print("ok")
+        """
+    ).format(repo=str(repo))
+    _run_adapter_script(code, repo)
+
+
+def test_flatten_symbols_with_no_wanted_symbol_reads_nothing() -> None:
+    """An all-blank symbol list sweeps nothing and reads nothing.
+
+    ``crypto_pair_key`` drops every blank name, so ``flatten_symbols(["", "
+    "])`` names no symbol at all. A wanted set that is already empty has
+    nothing to cancel, nothing to close and nothing to verify: every one of
+    those steps is a broker round-trip, and the post-close book rebuild even
+    refreshes the adapter's cached position maps. The sweep must return an
+    empty outcome without touching the broker. Same subprocess constraint as
+    the other adapter scenarios.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    code = textwrap.dedent(
+        """
+        import asyncio
+        import sys
+
+        sys.path.insert(0, {repo!r})
+        from tests.fakes.ctrader import (
+            FakeCTraderBroker,
+            FakeCTraderSymbol,
+            fake_ctrader_transport,
+        )
+        from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+        broker = FakeCTraderBroker(
+            account_id=46736452,
+            symbols=[FakeCTraderSymbol.fx("EURUSD", 1)],
+            mark_prices={{"EURUSD": 1.1}},
+            positions=[
+                {{
+                    "symbol": "EURUSD",
+                    "position_id": 500001,
+                    "side": 1,
+                    "volume": 50_000,
+                    "entry_price": 1.1,
+                }}
+            ],
+        )
+        with fake_ctrader_transport(broker) as (b, client):
+            adapter = CTraderLiveAdapter(
+                app_id="app",
+                app_secret="secret",
+                access_token="token",
+                account_id="46736452",
+                demo=True,
+                connect_max_attempts=1,
+                connect_timeout_seconds=10,
+            )
+
+            async def main():
+                await adapter.connect()
+                reads = 0
+                real_fetch = adapter._fetch_open_positions
+                real_reconcile = adapter._reconcile_state
+
+                async def _fetch():
+                    nonlocal reads
+                    reads += 1
+                    return await real_fetch()
+
+                async def _reconcile():
+                    nonlocal reads
+                    reads += 1
+                    return await real_reconcile()
+
+                adapter._fetch_open_positions = _fetch
+                adapter._reconcile_state = _reconcile
+                reads = 0
+
+                outcome = await adapter.flatten_symbols(["", "  "])
+                assert outcome.failed == (), outcome.describe()
+                assert outcome.unknown == (), outcome.describe()
+                assert reads == 0, f"an empty wanted set read the broker {{reads}}x"
+                # The close half never ran, so the position is untouched.
+                assert await adapter.get_positions() != []
+                await adapter.disconnect()
+
+            asyncio.run(main())
+        print("ok")
+        """
+    ).format(repo=str(repo))
+    _run_adapter_script(code, repo)
