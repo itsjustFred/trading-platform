@@ -946,7 +946,16 @@ def backtest_duration_days(start_date: str, end_date: str) -> int:
         return 0
     # Inverted bounds are a configuration error, not a negative duration:
     # ``duration_days`` is reported in the viewer and read by consumers that
-    # treat it as a measured span, so it never goes negative.
+    # treat it as a measured span, so it never goes negative. RUN-D03 forbids
+    # failing the run over a bad date, so this degrades too - but it is not
+    # silent: a real window and a typo would otherwise both read 0.
+    if span < 0:
+        logger.warning(
+            "Inverted backtest bounds %r/%r; duration_days reports 0 instead of %d",
+            start_date,
+            end_date,
+            span,
+        )
     return max(span, 0)
 
 

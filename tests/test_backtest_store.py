@@ -153,6 +153,42 @@ def test_import_artifact_ignores_a_blank_id(isolated_db) -> None:
     assert import_artifact(result) is False
 
 
+def test_load_by_meta_id_after_a_cli_named_artifact_fails_its_row(
+    isolated_db, tmp_path: Path
+) -> None:
+    """The known id\u2194filename divergence, pinned so it cannot regress silently.
+
+    ``runner.cli run`` names the artifact ``{strategy}_{ts}.trades.json``
+    while ``meta.id`` is ``native-{strategy}-{ts}``, so a run whose SQLite
+    write failed leaves a JSON artifact that ``artifact_path(meta.id)`` does
+    not resolve: ``load(meta.id)`` returns ``None`` and the detail route 404s.
+    That is pre-existing (the contained fallback on ``main`` resolved the same
+    ``{id}.trades.json`` filename), and the viewer's run task is unaffected
+    because it parses the "Saved to:" line and loads by the *filename* stem
+    then imports under ``meta.id``.
+
+    What this test guards is the other half: importing the artifact \u2014 as the
+    run task does \u2014 writes the row under ``meta.id``, after which
+    ``load_backtest_result(meta.id)`` (the DB-first read the viewer performs)
+    serves it. So a viewer-launched run stays visible, while a direct
+    by-id artifact lookup for a *CLI-named* file is the documented gap.
+    """
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir(parents=True)
+    result = _result("native-demo-20240101-000000")
+    cli_named = backtests_dir / "demo_20240101-000000.trades.json"
+    result.save(cli_named)
+
+    assert load("native-demo-20240101-000000", backtests_dir=backtests_dir) is None
+
+    # The run/write path imports it (idempotent), which is what keeps a
+    # viewer-launched run visible when its own row write failed.
+    assert import_artifact(result) is True
+    loaded = backtest_store.load_backtest_result("native-demo-20240101-000000")
+    assert loaded is not None
+    assert loaded.meta.id == "native-demo-20240101-000000"
+
+
 def test_import_artifact_under_concurrent_calls(isolated_db, tmp_path: Path) -> None:
     """Concurrent imports of one id write exactly one row and never raise.
 
