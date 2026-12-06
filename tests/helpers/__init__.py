@@ -178,6 +178,11 @@ def tiled_two_sided_ohlcv_frame(*, periods: int = 1500) -> pd.DataFrame:
     # rather than silently re-baseline every golden built on it.
     assert len(frame) == periods
     assert {"bid_open", "ask_close"} <= set(frame.columns)
+    if periods > len(base):
+        # For ``periods > 300`` the series is REPEATED CYCLES, not one
+        # continuous path — pin the boundary so a consumer raising
+        # ``periods`` cannot silently inherit the sawtooth reset.
+        assert frame["bid_close"].iloc[len(base)] == frame["bid_close"].iloc[0]
     return frame
 
 
