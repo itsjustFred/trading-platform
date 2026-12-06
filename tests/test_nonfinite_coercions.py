@@ -1207,6 +1207,12 @@ def test_shared_ask_helpers_refuse_corrupt_cells() -> None:
     with pytest.raises(ValueError, match="spread"):
         resolve_bar_spread(inf_spread_row, "spread")
 
+    # An unparseable spread cell is corrupt data, not "no spread": it must
+    # refuse like a boolean/inf cell instead of silently pricing 0.0.
+    unparseable_spread_row = _ohlcv_row(spread="abc")
+    with pytest.raises(ValueError, match="spread"):
+        resolve_bar_spread(unparseable_spread_row, "spread")
+
 
 # ── #615 follow-up: pin the READ field, not just the refusal ─────────────────
 # Mutation testing survived wrong-field reads (``bar_price(row, "close")``

@@ -86,7 +86,9 @@ def resolve_bar_spread(row: pd.Series, raw_col: Any) -> float:
     parameter naming a data column with the spread in PRICE units. Default
     off (0.0). The configured name is normalized (strip + lowercase) the
     same way data columns are lowercased on load, so an uppercase config
-    cannot silently price 0.0 (A-L6).
+    cannot silently price 0.0 (A-L6). A present-but-corrupt cell —
+    boolean, non-finite or unparseable — refuses loudly like
+    :func:`bar_price` instead of degrading to a zero spread (#615).
     """
     if not raw_col:
         return 0.0
@@ -105,8 +107,12 @@ def resolve_bar_spread(row: pd.Series, raw_col: Any) -> float:
         )
     try:
         spread = float(raw)
-    except (TypeError, ValueError):
-        return 0.0
+    except (TypeError, ValueError) as exc:
+        # An unparseable cell is corrupt data, not "no spread": a silent
+        # 0.0 would price fills with no slippage and no warning (#615).
+        raise ValueError(
+            f"spread column {col!r} must be numeric, got {raw!r}"
+        ) from exc
     if not math.isfinite(spread):
         raise ValueError(
             f"spread column {col!r} must be finite, got {raw!r}"
