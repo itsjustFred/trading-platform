@@ -736,25 +736,14 @@ def _run_account_breaker_scenario(tmp_path, rules, strategy_src, caplog=None):
     return result, trip_logs
 
 
-def test_account_cursor_handles_multiple_bars_per_observation(tmp_path, caplog):
-    # #603: the latch's side effects are per OBSERVATION, not per bar. This
-    # pins the log count for a breach that stays latched across the rest of
-    # the run: one "tripped" log per symbol, never one per later bar. (The
-    # ``index <= cursor`` guard is belt-and-braces for a bar observed twice;
-    # ``latch_kinds_between(i, i)`` is empty, so the no-new-kinds guard alone
-    # already suppresses a repeat there.)
-    import logging
-
-    # Use daily frequency for the account curve (UTC midnight observations)
-    # but hourly bars for the symbols. The account schedule will have one
-    # observation per day, while each symbol has 24 bars per day.
+def _make_daily_account_hourly_symbol_frame():
+    """Create a frame with daily account observations (UTC midnight) and hourly symbol bars.
+    Day 1: flat at 100. Day 2: drop to 94 at first bar (-6%), breaching 5% daily limit."""
     day1_stamps = pd.date_range("2024-01-01", periods=24, freq="h", tz="UTC")
     day2_stamps = pd.date_range("2024-01-02", periods=24, freq="h", tz="UTC")
     stamps = day1_stamps.append(day2_stamps)
-
-    # Day 1: flat at 100. Day 2: drop to 94 at first bar (-6%), breaching 5% daily limit
     closes = [100.0] * 24 + [94.0] + [94.0] * 23
-    frame = pd.DataFrame(
+    return pd.DataFrame(
         {
             "timestamp": stamps,
             "open": closes,
@@ -764,6 +753,18 @@ def test_account_cursor_handles_multiple_bars_per_observation(tmp_path, caplog):
             "volume": [1000.0] * len(closes),
         }
     )
+
+
+def test_account_cursor_handles_multiple_bars_per_observation(tmp_path, caplog):
+    # #603: the latch's side effects are per OBSERVATION, not per bar. This
+    # pins the log count for a breach that stays latched across the rest of
+    # the run: one "tripped" log per symbol, never one per later bar. (The
+    # ``index <= cursor`` guard is belt-and-braces for a bar observed twice;
+    # ``latch_kinds_between(i, i)`` is empty, so the no-new-kinds guard alone
+    # already suppresses a repeat there.)
+    import logging
+
+    frame = _make_daily_account_hourly_symbol_frame()
     for symbol in ("AAA", "BBB"):
         _write_symbol(tmp_path, symbol, frame)
 
@@ -845,25 +846,7 @@ def test_account_cursor_dedupe_same_observation(tmp_path, caplog):
     # at the same timestamp (simulated) would catch the difference.
     import logging
 
-    # Use daily frequency for the account curve (UTC midnight observations)
-    # but hourly bars for the symbols. The account schedule will have one
-    # observation per day, while each symbol has 24 bars per day.
-    day1_stamps = pd.date_range("2024-01-01", periods=24, freq="h", tz="UTC")
-    day2_stamps = pd.date_range("2024-01-02", periods=24, freq="h", tz="UTC")
-    stamps = day1_stamps.append(day2_stamps)
-
-    # Day 1: flat at 100. Day 2: drop to 94 at first bar (-6%), breaching 5% daily limit
-    closes = [100.0] * 24 + [94.0] + [94.0] * 23
-    frame = pd.DataFrame(
-        {
-            "timestamp": stamps,
-            "open": closes,
-            "high": [c + 0.2 for c in closes],
-            "low": [c - 0.2 for c in closes],
-            "close": closes,
-            "volume": [1000.0] * len(closes),
-        }
-    )
+    frame = _make_daily_account_hourly_symbol_frame()
     for symbol in ("AAA", "BBB"):
         _write_symbol(tmp_path, symbol, frame)
 
