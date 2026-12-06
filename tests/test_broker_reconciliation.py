@@ -4025,6 +4025,44 @@ def test_budget_only_position_findings_stay_out_of_the_streak(
     assert halted == []
 
 
+def test_the_net_floor_recovery_is_logged_beside_a_position_finding(
+    isolated_db, tmp_path, caplog
+) -> None:
+    """The net floor's recovery signal is its OWN: a book whose net streak
+    returns to 0 still logs "recovered" while an uncleared per-position
+    finding stands. Per-position findings are report-only, so they must not
+    silence the net floor's recovery line - which is what happens while the
+    line sits inside the clean-pass branch of the position-finding alert."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101)
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 5.0)], orders=[], stops_supported=False
+    )
+    manager = _manager(tmp_path, [])
+
+    # First pass: the ledger's lot and the broker's book disagree, so the net
+    # floor drifts and the streak starts.
+    with caplog.at_level("INFO"):
+        drifted = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+        caplog.clear()
+        # Second pass: net clean (+10 vs +10), but the lot's position is gone
+        # and a position no lot claims stands in its place - a per-position
+        # finding on a book whose net streak is back to 0.
+        adapter.positions = [_position_row(102, 10.0)]
+        recovered = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[
+            ACCOUNT_ID
+        ]
+        lines = [record.getMessage() for record in caplog.records]
+
+    assert drifted.consecutive_mismatches == 1
+    assert recovered.consecutive_mismatches == 0
+    assert recovered.position_findings
+    assert "Broker reconciliation recovered" in lines
+
+
 def test_a_timestamp_bearing_error_text_does_not_re_page(
     isolated_db, tmp_path, caplog, monkeypatch
 ) -> None:
