@@ -51,7 +51,7 @@ def _golden() -> dict[str, Any]:
     }
 
 
-@pytest.fixture()
+@pytest.fixture
 def data_root(tmp_path: Path) -> Path:
     root = tmp_path / "data"
     ohlcv_store.write_frame(
@@ -95,11 +95,13 @@ def test_a_legacy_path_that_differs_fails_the_comparison(
 ) -> None:
     """Mutation: the legacy path sizes with 2% risk instead of the golden's 1%."""
     monkeypatch.setattr(module, "build_backtest_config", _bump_risk)
+    golden = _golden()
     with pytest.raises(
         AssertionError, match=f"{entry_point} diverges from run_job"
     ) as exc:
+        # One invocation possibly throwing inside the raises block.
         diff.assert_entry_point_matches_run_job(
-            entry_point, _golden(), data_root, STRATEGIES_DIR, tmp_path / "work"
+            entry_point, golden, data_root, STRATEGIES_DIR, tmp_path / "work"
         )
     # Sizing moved, so the size field must be named, not just a count.
     assert "quantity" in str(exc.value)
@@ -139,15 +141,36 @@ def test_stats_differences_allows_only_the_run_job_price_basis_extra() -> None:
     assert "total_trades" in diff.stats_differences(drifted, legacy)[0]
 
 
-@pytest.mark.parametrize("field", ["rules", "warmup_start"])
+#: Inexpressible knobs per entry point: the grid cell forbids everything
+#: ``runner.cli run`` does, plus ``signal_exit_fill``.
+_INEXPRESSIBLE: dict[str, list[str]] = {
+    "cli_run": ["rules", "warmup_start"],
+    "grid_cell": ["rules", "warmup_start", "signal_exit_fill"],
+}
+
+
+@pytest.mark.parametrize(
+    ("entry_point", "field"),
+    [
+        (entry_point, field)
+        for entry_point, fields in _INEXPRESSIBLE.items()
+        for field in fields
+    ],
+)
 def test_golden_with_inexpressible_knob_fails_loudly(
-    field: str, data_root: Path, tmp_path: Path
+    entry_point: str,
+    field: str,
+    data_root: Path,
+    tmp_path: Path,
 ) -> None:
     golden = _golden()
-    golden["job"][field] = (
-        {"broker_volume": {"min_volume": 1.0, "volume_step": 1.0}}
-        if field == "rules"
-        else "2023-12-01"
-    )
+    if field == "rules":
+        golden["job"][field] = {"broker_volume": {"min_volume": 1.0, "volume_step": 1.0}}
+    elif field == "signal_exit_fill":
+        # A valid literal that the grid cell still cannot express.
+        golden["job"][field] = "next_open"
+    else:
+        golden["job"][field] = "2023-12-01"
+    runner = diff.ENTRY_POINTS[entry_point]
     with pytest.raises(diff.UnsupportedGoldenError, match=field):
-        diff.cli_outputs(golden, data_root, STRATEGIES_DIR, tmp_path / "work")
+        runner(golden, data_root, STRATEGIES_DIR, tmp_path / "work")
