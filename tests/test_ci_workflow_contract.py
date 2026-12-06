@@ -200,6 +200,36 @@ def test_backtest_job_workflow_stamps_correlation_id_and_sanitizes_upload() -> N
     )
 
 
+def test_backtest_job_runner_override_matches_platform_pattern() -> None:
+    """#556: the runner must be switchable per dispatch. backtest-job.yml
+    takes the same `runner` input as backtest-platform.yml and resolves it
+    the same way — input, then vars.BACKTEST_RUNNER, then ubuntu-latest.
+    The value feeds runs-on only; a run: block must never see an inline
+    `${{ inputs.runner }}` (env var or nothing)."""
+    job = _workflow("backtest-job.yml")
+    platform = _workflow("backtest-platform.yml")
+
+    inputs = _on_block(job)["workflow_dispatch"]["inputs"]
+    assert "runner" in inputs, "backtest-job.yml needs the runner input"
+    platform_runner = _on_block(platform)["workflow_call"]["inputs"]["runner"]
+    runner_input = inputs["runner"]
+    assert runner_input["description"] == platform_runner["description"]
+    assert runner_input.get("default") == platform_runner.get("default") == ""
+
+    assert str(job["jobs"]["run"]["runs-on"]) == (
+        "${{ inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest' }}"
+    )
+
+    for job_def in job["jobs"].values():
+        for step in job_def.get("steps") or []:
+            run = step.get("run")
+            if isinstance(run, str):
+                assert "inputs.runner" not in run, (
+                    f"step {step.get('name', '?')!r} interpolates the runner "
+                    "input into run: — pass it via env: instead"
+                )
+
+
 def test_ci_cancels_only_superseded_pr_runs() -> None:
     workflow = _workflow("ci.yml")
     concurrency = workflow.get("concurrency")

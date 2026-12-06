@@ -457,11 +457,16 @@ dropped by default until reviewed. Exactly what ships:
 
 **Runner selection** follows the maintainer decision on #556: hosted
 runners for now, self-hosted later. The job runs on
-`${{ vars.BACKTEST_RUNNER || 'ubuntu-latest' }}` — to move to a
-self-hosted runner, set the repository variable `BACKTEST_RUNNER`
-(Settings → Secrets and variables → Actions → Variables) to the runner
-label; no workflow edit needed. `ubuntu-latest` stays the default until
-then.
+`${{ inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest' }}` — the
+`runner` workflow_dispatch input (same shape as `backtest-platform.yml`)
+overrides everything for a single dispatch, the repository variable
+`BACKTEST_RUNNER`
+(Settings → Secrets and variables → Actions → Variables) moves every run
+to a self-hosted runner with no workflow edit, and `ubuntu-latest` stays
+the default until then. `scripts/dispatch_backtest_job.py --runner
+<label>` sends the input through `gh workflow run`; the value is
+validated as a runner label (non-empty, no whitespace) before dispatch
+and the input is omitted entirely when the flag is unset.
 
 **Dispatching from a checkout** — `scripts/dispatch_backtest_job.py`
 validates the spec locally first (a spec that would fail on the runner
@@ -485,6 +490,7 @@ mismatch fails loudly leaving the destination untouched.
 ```bash
 python -m scripts.dispatch_backtest_job --spec specs/my_job.yaml
 python -m scripts.dispatch_backtest_job --spec '{"version": 1, ...}' --ref my-branch
+python -m scripts.dispatch_backtest_job --spec specs/my_job.yaml --runner self-hosted-linux
 ```
 
 A `--spec` file is read and dispatched *inline*, so it does not need to be

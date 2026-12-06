@@ -222,6 +222,56 @@ def test_file_spec_is_read_and_sent_inline(tmp_path, fake_gh, monkeypatch) -> No
     assert yaml.safe_load(payload)["strategy"] == "gold_momentum"
 
 
+def test_runner_flag_is_passed_through_to_gh(tmp_path, fake_gh) -> None:
+    fake = fake_gh()
+    rc = dj.main(
+        [
+            "--spec",
+            _spec_json(),
+            "--runner",
+            "self-hosted-linux",
+            "--out",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert rc == 0
+    argv = fake.calls_matching("workflow", "run")[0]
+    assert "runner=self-hosted-linux" in argv
+
+
+def test_runner_flag_unset_omits_the_input(tmp_path, fake_gh) -> None:
+    # No --runner: the workflow_dispatch `runner` input must not be sent at
+    # all so the workflow falls back to vars.BACKTEST_RUNNER || ubuntu-latest.
+    fake = fake_gh()
+    rc = dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
+    assert rc == 0
+    argv = fake.calls_matching("workflow", "run")[0]
+    assert not any(arg.startswith("runner=") for arg in argv)
+
+
+@pytest.mark.parametrize(
+    "bad_runner",
+    ["", "has space", "tab\there", "new\nline", "semi;colon", " lead"],
+)
+def test_invalid_runner_is_refused_before_dispatch(
+    tmp_path, fake_gh, capsys, bad_runner
+) -> None:
+    fake = fake_gh()
+    rc = dj.main(
+        [
+            "--spec",
+            _spec_json(),
+            "--runner",
+            bad_runner,
+            "--out",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert rc == 1
+    assert fake.calls == [], "runner validation must precede any gh call"
+    assert "invalid --runner" in capsys.readouterr().err
+
+
 def test_run_list_queries_display_titles(tmp_path, fake_gh) -> None:
     fake = fake_gh()
     dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
