@@ -1689,6 +1689,59 @@ def test_the_verify_window_itself_covers_papers_settle_lag() -> None:
     assert ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS / sum(sleeps) >= 24
 
 
+def test_the_verify_window_reads_before_it_first_sleeps() -> None:
+    """The first read is immediate: no interval is paid before the book is read.
+
+    ``sleeps == [interval] * (reads - 1)`` cannot tell a leading sleep from a
+    trailing one - moving the interval ahead of the first read keeps both the
+    count and the total, while making every sweep pay a full interval before
+    it learns anything about the book. The order of the two event kinds is
+    what pins it, and the last event being a read pins the other side
+    (#606 mutation survivor).
+    """
+    events: list[str] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        events.append("sleep")
+
+    async def _never_clears() -> list[object]:
+        events.append("read")
+        return [object()]
+
+    asyncio.run(
+        alpaca_module._reread_book_until_clear(
+            _never_clears, lambda book: bool(book), sleep=_record_sleep
+        )
+    )
+
+    assert events == (["read", "sleep"] * (alpaca_module._CANCEL_VERIFY_ATTEMPTS - 1)) + [
+        "read"
+    ]
+
+
+def test_list_protective_stops_drops_a_stop_with_an_unreadable_id() -> None:
+    """A stop the broker named unreadably cannot be amended, so it is not listed.
+
+    ``_control_order_id`` reads an empty or unusable id as ``None``, and
+    ``_protective_stop_of`` refuses such a candidate. Without that guard the
+    stop comes back as a ``ProtectiveStop`` keyed on ``None``: the trailing
+    path logs an amendment of nothing and the position's real protection is
+    never trailed (#606 mutation survivor).
+    """
+    client = _FakeTradingClient(
+        positions=[_FakePosition("AAPL", 10.0)],
+        orders=[
+            _FakeOrder(
+                "", "AAPL", "sell", order_type="stop", stop_price=190.0, qty=1.0
+            )
+        ],
+    )
+
+    stops = asyncio.run(_adapter(client).list_protective_stops())
+
+    assert stops == []
+
+
 def test_a_never_settling_done_for_day_leg_keeps_the_orphan_sweep_incomplete(
     monkeypatch,
 ) -> None:

@@ -5856,7 +5856,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         lock - which every one of those per-symbol sweeps runs inside - for
         the whole pass, so N stuck symbols means N verify windows back to
         back - ~3 s of sleeps each, plus the reads and cancels that also run
-        under the lock - so ~24 stuck symbols already reaches
+        under the lock - so at least 24 stuck symbols already reaches
         the bound other waiters face. They time out at
         ``ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`` (120 s), refuse rather than
         size or submit on a stale read, and are retried next tick (#574).
