@@ -111,12 +111,12 @@ def sma_crossover_strategy_text(name: str = "sma_cross", *, with_stop_loss: bool
 def deterministic_ohlcv_frame(*, periods: int = 300, start: float = 100.0) -> pd.DataFrame:
     """Alternating trend/consolidation series producing SMA-crossover trades.
 
-    Deterministic (no random component): 3 cycles of 30 up-bars (+0.5),
-    20 flat, 30 down (−0.5), 20 flat, truncated to ``periods``.
+    Deterministic (no random component): repeated 100-bar cycles (30 up-bars
+    (+0.5), 20 flat, 30 down (−0.5), 20 flat) until ``periods`` bars.
     """
     closes: list[float] = []
     price = start
-    for _ in range(3):
+    while len(closes) < periods:
         for _ in range(30):
             price += 0.5
             closes.append(price)
@@ -135,6 +135,25 @@ def deterministic_ohlcv_frame(*, periods: int = 300, start: float = 100.0) -> pd
             "low": [c - 0.25 for c in closes],
             "close": closes,
             "volume": [1000.0] * len(closes),
+        }
+    )
+
+
+def two_sided_ohlcv_frame(bid: pd.DataFrame, *, spread: float = 0.02) -> pd.DataFrame:
+    """Dukascopy-style two-sided layout: ``bid_*`` is the input OHLC, ``ask_*`` a spread above."""
+    return pd.DataFrame(
+        {
+            "timestamp": bid["timestamp"],
+            "bid_open": bid["open"],
+            "bid_high": bid["high"],
+            "bid_low": bid["low"],
+            "bid_close": bid["close"],
+            "bid_volume": bid["volume"],
+            "ask_open": bid["open"] + spread,
+            "ask_high": bid["high"] + spread,
+            "ask_low": bid["low"] + spread,
+            "ask_close": bid["close"] + spread,
+            "ask_volume": bid["volume"],
         }
     )
 

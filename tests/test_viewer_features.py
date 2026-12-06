@@ -37,6 +37,7 @@ from shared.models import (
     Trade,
     TradeExit,
 )
+from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -4150,6 +4151,461 @@ def test_backtest_run_registers_task_manager_progress(viewer_client, monkeypatch
     assert "Processing trades..." in log_text
     assert "Saving results..." in log_text
     assert "Completed - " in log_text
+
+
+def _viewer_backtest_dispatch_setup(
+    monkeypatch,
+    tmp_path,
+    *,
+    symbols: list[str],
+    spec_sink: list[dict] | None = None,
+    spec_paths: list[Path] | None = None,
+):
+    """Shared fixture for the #556 dispatch tests: a registry strategy, a
+    two-sided store for each symbol, and a Popen double capturing the child
+    command."""
+    data_dir = tmp_path / "data"
+    strategies_dir = tmp_path / "strategies"
+    strategy_dir = strategies_dir / "demo_strategy"
+    strategy_dir.mkdir(parents=True)
+    (strategy_dir / "demo_strategy.py").write_text(
+        "STRATEGY_META = {'name': 'demo_strategy', 'parameters': {}}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(viewer.http_helpers, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer.core, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", data_dir)
+    monkeypatch.setattr(viewer.http_helpers, "_dolthub_pull", lambda: None)
+    monkeypatch.setattr(
+        viewer.http_helpers, "_ensure_backtest_data_availability", lambda **kwargs: []
+    )
+
+    two_sided = two_sided_ohlcv_frame(deterministic_ohlcv_frame(periods=600))
+    for symbol in symbols:
+        _write_store_ohlcv(data_dir, "viewersrc", symbol, "1h", two_sided)
+
+    captured_cmd: list[str] = []
+    saved_line = json.dumps({"message": f"Saved to: {tmp_path}/out.trades.json"}) + "\n"
+
+    def fake_popen(cmd, *args, **kwargs):
+        captured_cmd.extend(cmd)
+        if spec_sink is not None and "--spec" in cmd:
+            spec_path = Path(cmd[cmd.index("--spec") + 1])
+            if spec_paths is not None:
+                spec_paths.append(spec_path)
+            spec_sink.append(json.loads(spec_path.read_text(encoding="utf-8")))
+        return _ImmediateExitProc([saved_line, "PROGRESS:100.00:Completed\n"])
+
+    monkeypatch.setattr(viewer.http_helpers.subprocess, "Popen", fake_popen)
+    return viewer.http_helpers, captured_cmd
+
+
+def test_backtest_run_dispatches_spec_expressible_request_to_job_viewer(
+    viewer_client, monkeypatch, tmp_path
+):
+    """#556: a request a ``JobSpec`` can express dispatches to
+    ``python -m runner.job_viewer run --spec …``; anything else keeps
+    ``runner.cli run``."""
+    viewer_app_module, captured_cmd = _viewer_backtest_dispatch_setup(
+        monkeypatch, tmp_path, symbols=["PARITY"]
+    )
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": ["PARITY"],
+            "timeframe": "1h",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+            "capital": 100000,
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
+    assert task["status"] == "completed", task.get("error")
+    assert captured_cmd[:4] == [sys.executable, "-u", "-m", "runner.job_viewer"]
+    assert "--spec" in captured_cmd
+    assert "--progress-stdout" in captured_cmd
+
+
+def test_backtest_run_spec_payload_covers_every_request_knob(
+    viewer_client, monkeypatch, tmp_path
+):
+    """#556: the ``--spec`` file the viewer writes must carry every request
+    knob. Reading it inside the Popen double proves the payload before the
+    task's ``finally`` cleanup deletes the temp file."""
+    captured_specs: list[dict] = []
+    viewer_app_module, captured_cmd = _viewer_backtest_dispatch_setup(
+        monkeypatch, tmp_path, symbols=["PARITY"], spec_sink=captured_specs
+    )
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": ["PARITY"],
+            "timeframe": "1h",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+            "capital": 250000,
+            "risk_per_trade_pct": 0.01,
+            "max_position_pct": 0.7,
+            "max_leverage": 3.0,
+            "modeling_resolution": "open_close",
+            "parameters": {
+                "fast_length": 7,
+                "slow_length": 33,
+                "fee_rate": 0.001,
+            },
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
+    assert task["status"] == "completed", task.get("error")
+    assert captured_cmd[:4] == [sys.executable, "-u", "-m", "runner.job_viewer"]
+    assert len(captured_specs) == 1
+
+    spec = captured_specs[0]
+    assert spec["strategy"] == "demo_strategy"
+    assert spec["engine"] == "platform"
+    assert spec["symbols"] == ["PARITY"]
+    assert spec["timeframes"] == ["1h"]
+    assert spec["range"] == {"from": "2024-01-01", "to": "2024-01-20"}
+    assert spec["data"]["source"] == "viewersrc"
+    assert len(spec["data"]["manifest_sha"]) == 64
+    assert spec["fills"] == "bid_ask"
+    assert spec["initial_capital"] == 250000
+    assert spec["risk_per_trade_pct"] == 0.01
+    assert spec["max_position_exposure_pct"] == 0.7
+    assert spec["max_leverage"] == 3.0
+    assert spec["modeling_resolution"] == "open_close"
+    assert spec["params"] == {
+        "fast_length": 7,
+        "slow_length": 33,
+        "fee_rate": 0.001,
+    }
+
+
+def test_backtest_run_cleans_up_temp_spec_file(
+    viewer_client, monkeypatch, tmp_path
+):
+    """#556: the ``delete=False`` temp spec must not outlive the task —
+    the ``finally`` in ``_run`` unlinks it once the child exits."""
+    captured_specs: list[dict] = []
+    spec_paths: list[Path] = []
+    viewer_app_module, captured_cmd = _viewer_backtest_dispatch_setup(
+        monkeypatch,
+        tmp_path,
+        symbols=["PARITY"],
+        spec_sink=captured_specs,
+        spec_paths=spec_paths,
+    )
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": ["PARITY"],
+            "timeframe": "1h",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+            "capital": 100000,
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
+    assert task["status"] == "completed", task.get("error")
+    assert captured_cmd[:4] == [sys.executable, "-u", "-m", "runner.job_viewer"]
+    assert len(spec_paths) == 1
+    # The unlink runs in the task's ``finally`` right after the status flip;
+    # poll briefly so the assertion does not race it.
+    deadline = time.monotonic() + 5.0
+    while spec_paths[0].exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not spec_paths[0].exists()
+
+
+def test_backtest_run_spec_gate_runs_after_data_preparation(
+    viewer_client, monkeypatch, tmp_path
+):
+    """#556: dispatch is decided AFTER ``_prepare_backtest_runner_data`` so
+    the gate pins the manifest of the store as it stands post-download. A
+    dataset that only appears during preparation must still reach
+    ``runner.job_viewer`` — deciding earlier would silently keep the
+    legacy command for freshly downloaded data."""
+    data_dir = tmp_path / "data"
+    viewer_app_module, captured_cmd = _viewer_backtest_dispatch_setup(
+        monkeypatch, tmp_path, symbols=[]
+    )
+
+    def _download_then_write_store(**kwargs):
+        two_sided = two_sided_ohlcv_frame(deterministic_ohlcv_frame(periods=600))
+        _write_store_ohlcv(data_dir, "viewersrc", "PARITY", "1h", two_sided)
+        return []
+
+    monkeypatch.setattr(
+        viewer.http_helpers,
+        "_ensure_backtest_data_availability",
+        _download_then_write_store,
+    )
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": ["PARITY"],
+            "timeframe": "1h",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+            "capital": 100000,
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
+    assert task["status"] == "completed", task.get("error")
+    assert captured_cmd[:4] == [sys.executable, "-u", "-m", "runner.job_viewer"]
+    assert "--spec" in captured_cmd
+
+
+def test_backtest_run_keeps_cli_fallback_for_intrabar_modeling_resolution(
+    viewer_client, monkeypatch, tmp_path
+):
+    """#556: intrabar modeling needs the legacy path's finer-data download and
+    source selection, so the spec gate must decline and keep ``runner.cli``."""
+    viewer_app_module, captured_cmd = _viewer_backtest_dispatch_setup(
+        monkeypatch, tmp_path, symbols=["PARITY"]
+    )
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": ["PARITY"],
+            "timeframe": "1h",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+            "capital": 100000,
+            "modeling_resolution": "1-lower",
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
+    assert task["status"] == "completed", task.get("error")
+    assert captured_cmd[:4] == [sys.executable, "-u", "-m", "runner.cli"]
+    assert "--intrabar-resolution" in captured_cmd
+
+
+def test_backtest_run_keeps_cli_fallback_for_multi_symbol_request(
+    viewer_client, monkeypatch, tmp_path
+):
+    """#556: a spec expands symbols into separate single-symbol jobs, which
+    is NOT the shared-capital multi-symbol run the viewer asked for — the
+    request must keep ``runner.cli run`` even when data and dates exist."""
+    viewer_app_module, captured_cmd = _viewer_backtest_dispatch_setup(
+        monkeypatch, tmp_path, symbols=["PARITY", "OTHER"]
+    )
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": ["PARITY", "OTHER"],
+            "timeframe": "1h",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+            "capital": 100000,
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
+    assert task["status"] == "completed", task.get("error")
+    assert captured_cmd[:4] == [sys.executable, "-u", "-m", "runner.cli"]
+
+
+def _cmd_flag_value(cmd: list[str], flag: str) -> str:
+    return cmd[cmd.index(flag) + 1]
+
+
+def test_backtest_run_rejects_data_source(viewer_client, monkeypatch, tmp_path):
+    """#556 review: ``data_source`` is accepted by the model but honoured by
+    nothing — ``runner.cli run`` has no such flag and data preparation does
+    not read it. The API refuses it with 400 instead of queueing a child
+    that dies on an unrecognized argument."""
+    _viewer_backtest_dispatch_setup(monkeypatch, tmp_path, symbols=["PARITY"])
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": ["PARITY"],
+            "timeframe": "1h",
+            "data_source": "duka",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+        },
+    )
+
+    assert response.status_code == 400, response.text
+    assert "data_source" in response.json()["detail"]
+
+
+def test_backtest_run_refuses_full_account_risk_at_the_edge(viewer_client):
+    """#556: the API edge keeps the stricter ``risk_per_trade_pct`` bound
+    (``lt=1.0``) on purpose — a 100 % risk per trade is refused before the
+    handler, so every accepted request is also a valid ``JobSpec``. Pins the
+    boundary the public OpenAPI snapshot also carries."""
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": ["PARITY"],
+            "timeframe": "1h",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+            "risk_per_trade_pct": 1.0,
+        },
+    )
+
+    assert response.status_code == 422, response.text
+
+
+def test_legacy_command_covers_every_gate_request_field(
+    viewer_client, monkeypatch, tmp_path
+):
+    """#556: the legacy ``runner.cli run`` flag list is the second
+    projection of the same request the spec payload projects. Every
+    ``ViewerJobSpecRequest`` field must land on a CLI flag, or the two
+    dispatch paths silently diverge for that knob. The gate is patched
+    to decline so the REAL ``_build_command`` argv is captured."""
+    import runner.job_viewer as job_viewer_module
+    from runner.job_viewer import ViewerJobSpecRequest
+
+    viewer_app_module, captured_cmd = _viewer_backtest_dispatch_setup(
+        monkeypatch, tmp_path, symbols=["PARITY"]
+    )
+    monkeypatch.setattr(job_viewer_module, "viewer_job_spec", lambda *a, **k: None)
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": ["PARITY"],
+            "timeframe": "1h",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+            "capital": 250000,
+            "risk_per_trade_pct": 0.01,
+            "max_position_pct": 0.7,
+            "max_leverage": 3.0,
+            "modeling_resolution": "1-lower",
+            "parameters": {"fast_length": 7, "slow_length": 33},
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
+    assert task["status"] == "completed", task.get("error")
+    assert captured_cmd[:4] == [sys.executable, "-u", "-m", "runner.cli"]
+
+    expected_flags = {
+        "strategy_path": "--strategy",
+        "engine": "--engine",
+        "symbols": "--symbols",
+        "timeframe": "--timeframe",
+        "start": "--start",
+        "end": "--end",
+        "capital": "--capital",
+        "risk_per_trade_pct": "--risk-pct",
+        "max_position_pct": "--max-position-pct",
+        "max_leverage": "--max-leverage",
+        "modeling_resolution": "--intrabar-resolution",
+        "parameters": "--params",
+    }
+    fields = set(ViewerJobSpecRequest.__dataclass_fields__)
+    assert set(expected_flags) == fields, (
+        "ViewerJobSpecRequest fields missing from the legacy-flag parity "
+        f"map: {sorted(fields - set(expected_flags))}"
+    )
+    for flag in expected_flags.values():
+        assert flag in captured_cmd, f"legacy command dropped {flag}: {captured_cmd}"
+
+    assert _cmd_flag_value(captured_cmd, "--engine") == "native"
+    assert _cmd_flag_value(captured_cmd, "--timeframe") == "1h"
+    # ``runner.cli run`` has no --data-source flag; the API rejects the
+    # field before dispatch, so the legacy command must never carry it.
+    assert "--data-source" not in captured_cmd
+    assert _cmd_flag_value(captured_cmd, "--start") == "2024-01-01"
+    assert _cmd_flag_value(captured_cmd, "--end") == "2024-01-20"
+    assert float(_cmd_flag_value(captured_cmd, "--capital")) == 250000
+    assert float(_cmd_flag_value(captured_cmd, "--risk-pct")) == 0.01
+    assert float(_cmd_flag_value(captured_cmd, "--max-position-pct")) == 0.7
+    assert float(_cmd_flag_value(captured_cmd, "--max-leverage")) == 3.0
+    assert _cmd_flag_value(captured_cmd, "--intrabar-resolution") == "1-lower"
+    assert "PARITY" in captured_cmd[captured_cmd.index("--symbols") + 1 :]
+    assert json.loads(_cmd_flag_value(captured_cmd, "--params")) == {
+        "fast_length": 7,
+        "slow_length": 33,
+    }
+
+
+def test_emit_progress_stdout_round_trips_through_runner_stage_parser(capsys):
+    """#556: ``runner.job.emit_progress_stdout`` writes the wire format and
+    ``viewer.http_helpers._backtest_runner_stage`` parses it — pin the round trip
+    so the two sides cannot drift apart silently."""
+    from runner.job import emit_progress_stdout
+
+    emit_progress_stdout(42.5, "Loading markets")
+    raw = capsys.readouterr().out.strip().splitlines()[-1]
+    assert raw == "PROGRESS:42.50:Loading markets"
+    parsed = viewer.http_helpers._backtest_runner_log_message(raw)
+    stage = viewer.http_helpers._backtest_runner_stage(parsed)
+    assert stage is not None
+    percent, _message = stage
+    assert percent == pytest.approx(45.0 + 42.5 * 0.55)
+
+
+def test_job_spec_request_covers_every_backtest_run_request_field():
+    """#556: ``ViewerJobSpecRequest`` is a hand-copied projection of
+    ``BacktestRunRequest`` — a new payload field must be forwarded to the
+    gate or named as a decline, never silently dropped."""
+    from runner.job_viewer import ViewerJobSpecRequest
+
+    request_fields = set(viewer.http_helpers.BacktestRunRequest.model_fields)
+    gate_fields = set(ViewerJobSpecRequest.__dataclass_fields__)
+    # ``strategy`` resolves to ``strategy_path`` before the gate;
+    # ``data_source`` is a gate kwarg (non-empty declines the spec path);
+    # ``intrabar_resolution`` is the legacy alias folded into
+    # ``modeling_resolution`` when the request is built.
+    documented = {"strategy", "data_source", "intrabar_resolution"}
+    assert documented <= request_fields
+    missing = request_fields - gate_fields - documented
+    assert not missing, (
+        "BacktestRunRequest fields missing from ViewerJobSpecRequest: "
+        f"{sorted(missing)}"
+    )
 
 
 def test_backtest_run_rejects_native_use_trailing_sl(viewer_client, monkeypatch, tmp_path):
