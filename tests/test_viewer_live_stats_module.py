@@ -335,3 +335,50 @@ def test_serialize_live_timestamp_reads_naive_inputs_as_utc():
         expected_epoch,
     )
     assert utils.serialize_live_timestamp("2026-01-01T10:00:00")[1] == expected_epoch
+
+
+def test_corrupt_quantity_marks_pnl_incomplete(monkeypatch):
+    """A filled_qty that is not a finite number is corrupt, not zero (G22).
+
+    safe_float would fold NaN to 0.0 and the fill would slip through the
+    quantity gate uncounted while still having moved the position.
+    """
+    rows = [
+        _row("AAPL", "buy", 100.0, float("nan"), 0),
+        _row("AAPL", "sell", 110.0, 1.0, 5),
+    ]
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+    )
+
+    payload = live_stats.live_account_stats_payload("acc-bad-qty")
+
+    assert payload["price_unknown_count"] == 1
+    assert payload["pnl_complete"] is False
+    assert payload["total_pnl"] is None
+
+
+def test_known_commission_logs_rejection(caplog):
+    """A corrupt stored commission warns once so the writer stays findable."""
+    import logging
+
+    import viewer.utils as viewer_utils
+
+    # A value no other test has warned about: the dedup set is module state.
+    with caplog.at_level(logging.WARNING, logger="viewer.utils"):
+        assert viewer_utils.known_commission("garbage-log-pin") is None
+
+    assert "known_commission rejected unreadable value" in caplog.text
+
+
+def test_rejected_commission_warnings_are_capped():
+    """The dedup set is bounded: past 1000 distinct values it stops growing."""
+    import viewer.utils as viewer_utils
+
+    viewer_utils._REJECTED_COMMISSIONS.clear()
+    try:
+        for index in range(1005):
+            viewer_utils.known_commission(f"corrupt-{index}")
+        assert len(viewer_utils._REJECTED_COMMISSIONS) == 1000
+    finally:
+        viewer_utils._REJECTED_COMMISSIONS.clear()

@@ -232,3 +232,11 @@ def test_failed_cells_emit_null_metrics_not_zero() -> None:
         "one unmeasured cell must make the trade count unknown, not a "
         "count of the measured subset"
     )
+
+
+def test_as_float_rejects_bool() -> None:
+    """A boolean is not a measurement: as_float must not read True as 1.0."""
+    module = _load_generator()
+
+    assert module.as_float(True) is None
+    assert module.as_float(False) is None
