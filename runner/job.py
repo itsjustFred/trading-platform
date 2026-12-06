@@ -913,6 +913,11 @@ def run_job(
     ``shared.ohlcv_store`` under ``data_dir`` (default ``DATA_DIR``), and the
     source's ``manifest.json`` must hash to ``spec.data.manifest_sha`` before
     any engine work starts.
+
+    ``progress_callback``, when given, is forwarded to ``engine.run`` and
+    receives ``(percent, message)`` updates; the viewer's child process
+    passes :func:`emit_progress_stdout` so its task log sees ``PROGRESS:``
+    lines.
     """
     job = _require_single_job(spec)
     if job.engine == _ENGINE_MT5:
