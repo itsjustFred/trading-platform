@@ -385,6 +385,33 @@ def test_walkforward_folds_match_the_legacy_fold_construction(
     assert traded, "the synthetic path must produce trades or the pin is vacuous"
 
 
+def test_walkforward_folds_declare_the_native_default_exit_fill(
+    store_root: Path, tmp_path: Path
+) -> None:
+    """Every fold run is built with ``signal_exit_fill`` left for the shared
+    builder to default to ``next_open`` on native (``runner/walkforward.py``
+    leaves the field unset), and the differential tests cannot catch a forced
+    fill mode because both paths build from the same request.
+    Mutation-testing survivor: forcing ``"close"`` in the fold request would
+    silently move every fold's exit prices."""
+    kwargs = _wf_kwargs(tmp_path / "wf_fill")
+    engine: NativeAdapter = kwargs["engine"]
+    fills: list[Any] = []
+    real_run = engine.run
+
+    def capture(config, strategy_path, *args, **kwargs) -> Any:
+        fills.append(config.signal_exit_fill)
+        return real_run(config, strategy_path, *args, **kwargs)
+
+    engine.run = capture  # type: ignore[method-assign]
+
+    payload = wf_module.run_walkforward(**kwargs)
+
+    assert len(payload["folds"]) >= 2
+    assert len(fills) == 2 * len(payload["folds"])
+    assert set(fills) == {"next_open"}
+
+
 def test_walkforward_is_deterministic_on_synthetic_data(
     store_root: Path, tmp_path: Path
 ) -> None:

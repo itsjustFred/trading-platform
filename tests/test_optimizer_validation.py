@@ -121,6 +121,89 @@ class TestRiskParityCovarianceSource:
             f"trade-PnL pseudo-equity columns {sorted(columns)}"
         )
 
+    def test_risk_parity_payload_marks_how_its_window_run_was_built(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        """The risk-parity payload carries the ``job_routing`` marker.
+
+        Its OOS window run trades two symbols on one account, so no single-job
+        spec can express it and the run must fall back MARKED
+        (``symbols_not_single``): dropping the key from the payload leaves the
+        audit trail with no record of how the run was built.
+        Mutation-testing survivor (``runner/optimizer.py:2500``).
+        """
+        monkeypatch.setattr(
+            optimizer_module,
+            "select_best_risk_parity_universe",
+            lambda returns_frame, candidate_universes=None: {
+                "best_symbols": list(returns_frame.columns),
+                "best_weights": {
+                    name: 1.0 / len(returns_frame.columns)
+                    for name in returns_frame.columns
+                },
+                "best_score": 1.0,
+                "best_sharpe": 1.0,
+                "best_volatility": 0.1,
+                "best_diversification_ratio": 1.0,
+                "best_avg_abs_correlation": 0.0,
+            },
+        )
+        monkeypatch.setattr(
+            optimizer_module,
+            "_asset_returns_frame_from_market_data",
+            lambda **kwargs: pd.DataFrame(),
+        )
+        monkeypatch.setattr(
+            optimizer_module,
+            "_asset_returns_frame_from_base_result",
+            lambda result: pd.DataFrame(
+                {"GOLD1": [0.01, -0.02], "GOLD2": [0.0, 0.03]}
+            ),
+        )
+        monkeypatch.setattr(
+            optimizer_module,
+            "_run_native_backtest",
+            lambda config, strategy_path: _empty_native_result(config),
+        )
+        monkeypatch.setattr(optimizer_module, "OPTIMIZATIONS_DIR", tmp_path)
+
+        # The ledger is installed by ``run_optimization``'s wrapper, so an
+        # inner-function call needs it: the payload marker is the study's
+        # routing ledger, and a call without one records nothing.
+        with optimizer_module.routing_ledger() as ledger:
+            payload = optimizer_module._run_risk_parity_covariance_optimization(
+                config=OptimizationConfig(
+                    base_backtest_id="bt_x",
+                    target_metric="sharpe_ratio",
+                    optimization_mode="risk_parity_covariance",
+                ),
+                base_result=_base_result(tmp_path),
+                strategy_identifier="golden_sma",
+                strategy_path=Path("/tmp/whatever.py"),
+                strategy_slug="golden_sma",
+                symbols=["GOLD1", "GOLD2"],
+                candidate_universes=[],
+                timeframe="1h",
+                initial_capital=100_000.0,
+                train_period={
+                    "start": "2024-01-01T00:00:00+00:00",
+                    "end": "2024-06-01T00:00:00+00:00",
+                },
+                test_period={
+                    "start": "2024-06-01T00:00:00+00:00",
+                    "end": "2024-12-31T00:00:00+00:00",
+                },
+                base_parameters={},
+                progress_callback=None,
+            )
+
+        assert payload["job_routing"] == ledger.as_payload()
+        assert payload["job_routing"] == {
+            "job_spec": 0,
+            "legacy": 1,
+            "fallback_reasons": {"symbols_not_single": 1},
+        }
+
 
 # ─── No-trade trials cannot win (AC 2) ──────────────────────────────────────
 
