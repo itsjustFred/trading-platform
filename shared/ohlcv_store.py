@@ -50,6 +50,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "DatasetEntry",
     "apply_date_filter",
+    "bound_has_time",
     "data_path",
     "dataset_bounds",
     "default_asset_class",
@@ -991,6 +992,17 @@ def _read_segment_frames(
 # ─── Date filter convention (F9) ────────────────────────────────────────────
 
 
+def bound_has_time(value: str) -> bool:
+    """Whether a date-filter bound carries a time component.
+
+    Strip a trailing zone designator first so ``+00:00``'s colon cannot
+    masquerade as a time separator and silently turn an end-of-day bound
+    into midnight.
+    """
+    zone_stripped = re.sub(r"(?:Z|z|[+-]\d{2}:?\d{2})$", "", str(value).strip())
+    return "T" in zone_stripped or "t" in zone_stripped or ":" in zone_stripped
+
+
 def parse_date_bound(value: str, *, is_end: bool) -> pd.Timestamp:
     """Parse a ``start_date``/``end_date`` value into an inclusive filter bound.
 
@@ -1016,11 +1028,10 @@ def parse_date_bound(value: str, *, is_end: bool) -> pd.Timestamp:
         raise ValueError(f"Invalid date filter value: {value!r}") from exc
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
-    # Date-only means no TIME component. Strip a trailing zone first: its
-    # colon ("2024-01-15+00:00") must not masquerade as a time separator and
-    # silently turn an end-of-day bound into midnight.
-    zone_stripped = re.sub(r"(?:Z|[+-]\d{2}:?\d{2})$", "", raw)
-    if is_end and "T" not in zone_stripped and ":" not in zone_stripped:
+    # Date-only means no TIME component; ``bound_has_time`` strips a
+    # trailing zone first so its colon cannot masquerade as a time
+    # separator.
+    if is_end and not bound_has_time(raw):
         parsed = parsed + timedelta(days=1) - timedelta(microseconds=1)
     return pd.Timestamp(parsed)
 
