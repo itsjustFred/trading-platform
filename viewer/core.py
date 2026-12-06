@@ -64,7 +64,7 @@ from shared.models import (  # noqa: F401 - re-exported for viewer/main.py and t
     Trade,
     resolve_defined_stat,
 )
-from shared.paths import PathContainmentError, safe_join
+from shared.paths import PathContainmentError, safe_join, safe_path_segment
 from shared.strategy_registry import (
     DEFAULT_STRATEGIES_DIR,
     StrategyEntry,
@@ -240,9 +240,6 @@ def _invalidate_ohlcv_cache(cache_key: tuple[str, str]) -> None:
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
 
-_SAFE_ASSET_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-
-
 def _safe_asset_id(raw_id: object) -> str:
     """Normalize a client-supplied asset id for file-backed operations.
 
@@ -251,14 +248,7 @@ def _safe_asset_id(raw_id: object) -> str:
     joined onto a fixed directory below, and the join is containment-checked
     again by :func:`_contained_asset_path`.
     """
-    normalized = str(raw_id or "").strip()
-    if not normalized:
-        return ""
-    if normalized in {".", ".."}:
-        return ""
-    if not _SAFE_ASSET_ID_RE.match(normalized):
-        return ""
-    return normalized
+    return safe_path_segment(raw_id)
 
 
 def _contained_asset_path(base_dir: Path, asset_id: object, suffix: str) -> Path | None:
