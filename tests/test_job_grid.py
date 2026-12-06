@@ -456,6 +456,9 @@ def test_probe_cell_job_spec_returns_spec_and_no_reason(store):
         ({"engine_name": "lean"}, "engine_not_expressible"),
         ({"strategy": "no_such_strategy"}, "strategy_unresolvable"),
         ({"symbol": "NOSUCH"}, "data_shape"),
+        # A timeframe the store cannot resolve is a DATA verdict
+        # (``data_shape``), not a raised store fault.
+        ({"timeframe": "bogus"}, "data_shape"),
         ({"start": "", "end": "2024-06-30"}, "window_unparseable"),
         ({"warmup_start": "not-a-date"}, "spec_invalid"),
     ],
@@ -1692,6 +1695,62 @@ def test_resume_does_not_reattach_daily_equity(store, tmp_path, monkeypatch):
     assert after.stats == stats_before
     assert after.meta.data.get("daily_equity_curve") == curve_before
     assert after.meta.data.get("equity_frequency") == freq_before
+
+
+def test_resume_of_routed_cell_stays_unflagged(store, tmp_path, monkeypatch):
+    """A routed artifact carries ``job_spec`` provenance, so ``--resume``
+    must NOT stamp ``reused_unpinned`` on the row or the artifact — the
+    cell ran pinned. This pins the
+    ``and not existing_meta.get("job_spec")`` guard in
+    ``backtest_grid._reuse_existing_cell_result``: deleting that clause
+    (verified by hand mutation — the test then fails with
+    ``record["reused_unpinned"] is True``) turns every resumed routed
+    cell into a false unpinned count."""
+    import runner.backtest_grid as bg
+    from runner.job_grid import ROUTING_MARKERS
+    from shared.models import BacktestResult
+
+    data_root, _sha = store
+    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: {})
+
+    strategy_path = str(rjob.resolve_strategy_path("example_sma"))
+    output_dir = tmp_path / "cells"
+
+    def _request() -> bg.CellRequest:
+        return bg.CellRequest(
+            strategy=strategy_path,
+            symbol="PARITY",
+            timeframe="1h",
+            start="2024-01-01",
+            end="2024-06-30",
+            engine="native",
+            capital=100_000.0,
+            risk_pct=0.01,
+            params={"fees": "zero"},
+            output_dir=output_dir,
+            data_dir=str(data_root),
+            skip_existing=True,
+            save_sqlite=False,
+        )
+
+    first = bg.run_one_backtest_in_process(_request())
+    assert first["status"] == "ok", first.get("error")
+
+    artifact = BacktestResult.load(Path(first["output"]))
+    # Routed provenance: run_job stamps job_spec on every routed artifact.
+    assert artifact.meta.data.get("job_spec")
+    stats_before = dict(artifact.stats)
+
+    record = bg._init_cell_result(_request())
+
+    assert record["status"] == "skipped_existing"
+    for marker in ROUTING_MARKERS:
+        assert marker not in record, marker
+    after = BacktestResult.load(Path(first["output"]))
+    for marker in ROUTING_MARKERS:
+        assert marker not in after.meta.data, marker
+    # Resume is a no-op on a routed artifact: identical stats.
+    assert after.stats == stats_before
 
 
 def test_venue_context_keys_cover_every_execution_context_read():

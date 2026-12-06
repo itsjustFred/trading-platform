@@ -47,7 +47,7 @@ from runner.job import (
     run_job,
 )
 from shared import ohlcv_store
-from shared.constants import DATA_DIR
+from shared.constants import DATA_DIR, STORE_TIMEFRAMES, normalize_timeframe
 from shared.strategy_registry import (
     DEFAULT_STRATEGIES_DIR,
     StrategyEntry,
@@ -95,9 +95,10 @@ ROUTING_MARKERS = (
 #:   transient, not a verdict on the data; the legacy path re-reads the
 #:   same store and reports its own error.
 #: - ``data_shape``: the data legitimately cannot carry the pin —
-#:   missing dataset, no source, a single-price frame the ``bid_ask``
-#:   fill model cannot run on, or an intrabar timeframe the pinned
-#:   source does not select.
+#:   missing dataset, no source, a timeframe ``ohlcv_store`` cannot
+#:   resolve, a single-price frame the ``bid_ask`` fill model cannot
+#:   run on, or an intrabar timeframe the pinned source does not
+#:   select.
 #: - ``spec_invalid``: the assembled ``JobSpec`` failed validation.
 
 
@@ -160,6 +161,13 @@ def _cell_data_pin(
     enforced on — lets the caller keep its legacy path and produce its
     own error/success exactly as before.
     """
+    # ``find_dataset`` raises ``ValueError`` for a timeframe it cannot
+    # resolve — that is a DATA verdict (``data_shape``), not a raised
+    # store fault, so check the coordinate BEFORE the store read with
+    # the same normalization ``_platform_timeframe`` applies. Every
+    # fault the store read itself raises stays ``store_fault``.
+    if normalize_timeframe(str(timeframe or "").strip()) not in STORE_TIMEFRAMES:
+        return None, "data_shape"
     try:
         entry = ohlcv_store.find_dataset(root, symbol, timeframe)
     except Exception:  # noqa: BLE001  # except-kind: best-effort - any store fault means inexpressible

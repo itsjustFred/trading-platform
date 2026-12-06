@@ -1177,6 +1177,73 @@ def _assert_native_strategy_parameters(engine: str, strategy: str, params: dict[
         raise ValueError("; ".join(parameter_errors))
 
 
+def _summarize_grid_rows(
+    summary: dict[str, Any], rows: list[dict[str, Any]], *, requested: int
+) -> None:
+    """Sort the cell rows into ``summary`` and fill the run counts.
+
+    Also emits the unpinned-cell WARNING/INFO lines — an unpinned grid
+    must be loud, not just countable.
+    """
+    rows.sort(key=lambda row: (row.get("symbol", ""), row.get("timeframe", "")))
+    summary["runs"] = rows
+    summary["completed_at"] = datetime.now(timezone.utc).isoformat()
+    summary["requested"] = requested
+    summary["ok"] = sum(1 for row in rows if row.get("status") == "ok")
+    summary["failed"] = sum(1 for row in rows if row.get("status") == "failed")
+    summary["skipped_existing"] = sum(1 for row in rows if row.get("status") == "skipped_existing")
+    # Cells whose manifest/content pin failed mid-run and degraded to the
+    # unpinned legacy path — a nonzero count means the grid ran partly
+    # without the #556 pin guarantee.
+    summary["pin_fallback_cells"] = sum(
+        1 for row in rows if row.get("pin_fallback")
+    )
+    # Cells the spec could not express at all — unpinned legacy path by
+    # definition (in-process cells only; failed cells report
+    # status=failed already). A nonzero count means the grid published
+    # "ok" rows without the #556 pin guarantee.
+    summary["spec_inexpressible_cells"] = sum(
+        1 for row in rows if row.get("spec_inexpressible")
+    )
+    # ``--subprocess`` cells never attempt the spec — unpinned by the
+    # requested mode, counted separately so they cannot mask (or be
+    # masked by) genuinely inexpressible in-process cells.
+    summary["subprocess_unpinned_cells"] = sum(
+        1 for row in rows if row.get("subprocess_unpinned")
+    )
+    # ``--resume`` cells whose artifact predates routing (no marker, no
+    # ``job_spec`` provenance): they ran with no manifest pin and no
+    # ``fills: bid_ask`` enforcement, so they count as unpinned too —
+    # counted separately because the run itself was not degraded, only
+    # its provenance is missing.
+    summary["reused_unpinned_cells"] = sum(
+        1 for row in rows if row.get("reused_unpinned")
+    )
+    if summary["reused_unpinned_cells"]:
+        logger.warning(
+            "backtest_grid: %d/%d cells were reused from pre-routing "
+            "artifacts with no manifest pin and no bid_ask enforcement",
+            summary["reused_unpinned_cells"],
+            requested,
+        )
+    if summary["spec_inexpressible_cells"]:
+        # An unpinned grid must be loud, not just countable.
+        logger.warning(
+            "backtest_grid: %d/%d in-process cells are "
+            "spec-inexpressible and ran unpinned (legacy path — no "
+            "manifest pin, no bid_ask enforcement)",
+            summary["spec_inexpressible_cells"],
+            requested,
+        )
+    if summary["subprocess_unpinned_cells"]:
+        logger.info(
+            "backtest_grid: %d/%d cells ran via --subprocess without a "
+            "manifest pin (requested mode — no pin, no bid_ask enforcement)",
+            summary["subprocess_unpinned_cells"],
+            requested,
+        )
+
+
 def run_backtest_grid(
     *,
     strategy: str,
@@ -1301,63 +1368,7 @@ def run_backtest_grid(
     else:
         rows = [run_one_backtest(**task) for task in tasks]
 
-    rows.sort(key=lambda row: (row.get("symbol", ""), row.get("timeframe", "")))
-    summary["runs"] = rows
-    summary["completed_at"] = datetime.now(timezone.utc).isoformat()
-    summary["requested"] = len(tasks)
-    summary["ok"] = sum(1 for row in rows if row.get("status") == "ok")
-    summary["failed"] = sum(1 for row in rows if row.get("status") == "failed")
-    summary["skipped_existing"] = sum(1 for row in rows if row.get("status") == "skipped_existing")
-    # Cells whose manifest/content pin failed mid-run and degraded to the
-    # unpinned legacy path — a nonzero count means the grid ran partly
-    # without the #556 pin guarantee.
-    summary["pin_fallback_cells"] = sum(
-        1 for row in rows if row.get("pin_fallback")
-    )
-    # Cells the spec could not express at all — unpinned legacy path by
-    # definition (in-process cells only; failed cells report
-    # status=failed already). A nonzero count means the grid published
-    # "ok" rows without the #556 pin guarantee.
-    summary["spec_inexpressible_cells"] = sum(
-        1 for row in rows if row.get("spec_inexpressible")
-    )
-    # ``--subprocess`` cells never attempt the spec — unpinned by the
-    # requested mode, counted separately so they cannot mask (or be
-    # masked by) genuinely inexpressible in-process cells.
-    summary["subprocess_unpinned_cells"] = sum(
-        1 for row in rows if row.get("subprocess_unpinned")
-    )
-    # ``--resume`` cells whose artifact predates routing (no marker, no
-    # ``job_spec`` provenance): they ran with no manifest pin and no
-    # ``fills: bid_ask`` enforcement, so they count as unpinned too —
-    # counted separately because the run itself was not degraded, only
-    # its provenance is missing.
-    summary["reused_unpinned_cells"] = sum(
-        1 for row in rows if row.get("reused_unpinned")
-    )
-    if summary["reused_unpinned_cells"]:
-        logger.warning(
-            "backtest_grid: %d/%d cells were reused from pre-routing "
-            "artifacts with no manifest pin and no bid_ask enforcement",
-            summary["reused_unpinned_cells"],
-            summary["requested"],
-        )
-    if summary["spec_inexpressible_cells"]:
-        # An unpinned grid must be loud, not just countable.
-        logger.warning(
-            "backtest_grid: %d/%d in-process cells are "
-            "spec-inexpressible and ran unpinned (legacy path — no "
-            "manifest pin, no bid_ask enforcement)",
-            summary["spec_inexpressible_cells"],
-            summary["requested"],
-        )
-    if summary["subprocess_unpinned_cells"]:
-        logger.info(
-            "backtest_grid: %d/%d cells ran via --subprocess without a "
-            "manifest pin (requested mode — no pin, no bid_ask enforcement)",
-            summary["subprocess_unpinned_cells"],
-            summary["requested"],
-        )
+    _summarize_grid_rows(summary, rows, requested=len(tasks))
     summary["matrix_csv"] = str(write_matrix_csv(output_dir, rows))
 
     summary_path = output_dir / "grid_summary.json"

@@ -481,8 +481,9 @@ def write_matrix_csv(output_dir: Path, rows: list[dict[str, Any]]) -> Path:
         "output",
         "error",
         # Routing-provenance markers — the shared list, so a marker added
-        # to ``ROUTING_MARKERS`` lands here (and in ``_init_cell_result``)
-        # instead of being dropped silently.
+        # to ``ROUTING_MARKERS`` lands here (and in
+        # ``_reuse_existing_cell_result``) instead of being dropped
+        # silently.
         *ROUTING_MARKERS,
     ]
     with path.open("w", encoding="utf-8", newline="") as f:
@@ -769,6 +770,17 @@ def run_backtest_matrix(
     matrix_csv = write_matrix_csv(output_dir, all_rows)
     daily_csv = write_daily_equity_csv(output_dir, all_daily_rows)
 
+    # Routing-provenance marker counts, derived from ``ROUTING_MARKERS``
+    # so EVERY marker the per-strategy ``grid_summary.json`` files count
+    # (``<marker>_cells`` there) lands at the top level too — a marker
+    # added to the shared list cannot be dropped silently here again,
+    # and a resumed matrix of pre-routing artifacts cannot report zero
+    # unpinned cells in the file people actually read.
+    routing_marker_counts = {
+        f"{marker}_cells": sum(1 for row in all_rows if row.get(marker))
+        for marker in ROUTING_MARKERS
+    }
+
     summary: dict[str, Any] = {
         "started_at": started_at,
         "completed_at": datetime.now(timezone.utc).isoformat(),
@@ -803,16 +815,13 @@ def run_backtest_matrix(
         "skipped_existing_cells": sum(
             1 for row in all_rows if row.get("status") == "skipped_existing"
         ),
-        # Cells degraded to the unpinned legacy path after a mid-run pin
-        # failure — see ``backtest_grid``'s ``pin_fallback_cells``.
-        "pin_fallback_cells": sum(
-            1 for row in all_rows if row.get("pin_fallback")
-        ),
-        # Cells the spec could not express at all — unpinned legacy path
-        # by definition.
-        "spec_inexpressible_cells": sum(
-            1 for row in all_rows if row.get("spec_inexpressible")
-        ),
+        # ``<marker>_cells`` for every ``ROUTING_MARKERS`` entry — see
+        # ``routing_marker_counts`` above. ``pin_fallback_cells`` counts
+        # cells degraded to the unpinned legacy path after a mid-run pin
+        # failure (``backtest_grid``'s summary reports the same); the
+        # rest count cells that ran unpinned by spec refusal,
+        # subprocess mode, or pre-routing reuse.
+        **routing_marker_counts,
         "daily_equity_rows": len(all_daily_rows),
         "matrix_csv": str(matrix_csv),
         "daily_equity_csv": str(daily_csv),
