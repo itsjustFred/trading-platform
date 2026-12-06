@@ -18,7 +18,7 @@ One source of truth for the pieces both sides must agree on:
   breaches when the current equity is far enough under its baseline.
 
 Live persists this state on ``live_loss_breaker_state`` rows
-(``shared.database``) and evaluates it in ``live_runner/loss_breaker.py``;
+(``live_runner.control_state``) and evaluates it in ``live_runner/loss_breaker.py``;
 the native backtest engine keeps the same state machine in memory
 (``runner/engine_pkg/trading_engine.py``). The DB row and the in-memory
 series deliberately share field names so the two cannot drift.

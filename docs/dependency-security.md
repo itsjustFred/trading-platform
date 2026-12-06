@@ -71,7 +71,7 @@ pins; the weekly audit will keep reporting them until then.
 
 `requires-python` is `>=3.12,<3.13`. 3.12 is the only tested interpreter:
 the CI matrix, `mypy`'s `python_version`, ruff's `target-version` and
-`viewer/main.py`'s `ThreadPoolExecutor` mirror (which validates
+`viewer/state.py`'s `_DaemonThreadPoolExecutor` (which validates
 `sys.version_info == (3, 12)` exactly) all assume it. Widening the cap
 requires a tested 3.13 CI leg first; `uv.lock` and `requirements.txt` are
 regenerated from `pyproject.toml` (`uv lock`, then

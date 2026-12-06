@@ -24,8 +24,10 @@ from uuid import UUID
 
 import pytest
 from alpaca.trading.enums import OrderSide, OrderStatus, OrderType
+from sqlmodel import select
 
 from live_runner.alpaca_adapter import AlpacaLiveAdapter
+from live_runner.control_state import list_live_control_audit
 from live_runner.ctrader_adapter import (
     CTraderApiError,
     CTraderLiveAdapter,
@@ -33,7 +35,15 @@ from live_runner.ctrader_adapter import (
     _PositionOrdersUnreadableRetentionError,
 )
 from live_runner.ledger import writer as ledger_writer
+from live_runner.ledger.store import (
+    LEDGER_RECONCILIATION_AUDIT_ACTION,
+    broker_close_signal_id,
+)
 from shared.db import core as _db_core
+from shared.db.live_models import (
+    LiveExecutionModel,
+    LiveSignalModel,
+)
 from shared.fill_keys import canonical_utc_timestamp
 from shared.models import LiveExecution, LiveSignal
 from tests.builders import make_live_signal
@@ -65,10 +75,9 @@ CTRADER_DEP = "bbbb0000-0000-4000-8000-bbbbbbbbbbbb"
 
 def _execution_rows(database) -> list[dict[str, Any]]:
     """Every ``live_executions`` row as a plain dict, in insertion order."""
-    import shared.database as db
 
     with _db_core.get_session() as session:
-        rows = session.exec(db.select(db.LiveExecutionModel)).all()
+        rows = session.exec(select(LiveExecutionModel)).all()
         return [
             {
                 "signal_id": str(row.signal_id),
@@ -90,12 +99,11 @@ def _execution_rows(database) -> list[dict[str, Any]]:
 
 def _audit_flags(database, account_id: str) -> list[dict[str, Any]]:
     """``ledger_reconciliation_required`` audit rows for one account."""
-    import shared.database as db
 
     return [
         row
-        for row in db.list_live_control_audit(limit=500)
-        if row["action"] == db.LEDGER_RECONCILIATION_AUDIT_ACTION
+        for row in list_live_control_audit(limit=500)
+        if row["action"] == LEDGER_RECONCILIATION_AUDIT_ACTION
         and str((row["detail"] or {}).get("account_id") or "") == account_id
     ]
 
@@ -336,13 +344,12 @@ def test_alpaca_leg_close_books_the_exact_close_row(alpaca_db) -> None:
 
     asyncio.run(adapter._on_trade_update(update))
 
-    import shared.database as db
 
     with _db_core.get_session() as session:
-        close_signal = session.get(db.LiveSignalModel, db.broker_close_signal_id(signal_id))
+        close_signal = session.get(LiveSignalModel, broker_close_signal_id(signal_id))
     assert close_signal is not None
     rows = _execution_rows(alpaca_db)
-    leg_rows = [row for row in rows if row["signal_id"] == db.broker_close_signal_id(signal_id)]
+    leg_rows = [row for row in rows if row["signal_id"] == broker_close_signal_id(signal_id)]
     assert len(leg_rows) == 1
     row = leg_rows[0]
     assert row["dedupe_key"] == f"alpaca:order:{leg_order_id}:leg:cum:6.00000000"
@@ -1043,9 +1050,8 @@ def test_ctrader_position_close_books_the_exact_close_row(ctrader_db) -> None:
 
     asyncio.run(adapter._persist_execution_event(_close_event(_closing_order(), _close_deal())))
 
-    import shared.database as db
 
-    close_signal_id = db.broker_close_signal_id(signal_id)
+    close_signal_id = broker_close_signal_id(signal_id)
     rows = _execution_rows(ctrader_db)
     close_rows = [row for row in rows if row["signal_id"] == close_signal_id]
     assert len(close_rows) == 1
@@ -1068,9 +1074,8 @@ def test_ctrader_redelivered_close_is_a_skip_not_a_second_row(ctrader_db) -> Non
     asyncio.run(adapter._persist_execution_event(event))
     asyncio.run(adapter._persist_execution_event(event))
 
-    import shared.database as db
 
-    close_signal_id = db.broker_close_signal_id(signal_id)
+    close_signal_id = broker_close_signal_id(signal_id)
     close_rows = [row for row in _execution_rows(ctrader_db) if row["signal_id"] == close_signal_id]
     assert len(close_rows) == 1
 

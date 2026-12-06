@@ -1,18 +1,13 @@
 """Live-deployment control helpers: confirmation gates, audit, serialization.
 
 Moved out of ``viewer/main.py`` (improvement-run proposal S07) as a pure move —
-no behaviour change. The public names below are the module's interface;
-``viewer.main`` keeps private aliases so existing callers and tests are
-unaffected.
+no behaviour change. The public names below are the module's interface.
 
-Every collaborator that used to be a ``viewer.main`` global is still resolved
-on that module at call time (``_main().<name>``), so monkeypatching
-``viewer.main`` behaves exactly as it did before the move. ``_main()`` must
-only be called inside functions — never at module level, where the lazy
-import would hit a partially initialized ``viewer.main``.
-
-The routes call the ``viewer.main._x`` aliases, so patch ``viewer.main._x``,
-not ``live_control.x``, to intercept a route.
+Collaborators are resolved at call time: shared helpers through ``_vh``
+(``viewer.http_helpers``) and router-level names through ``_live_router()``
+(``viewer.routers.live``, imported lazily because it imports this module).
+Monkeypatching those modules propagates exactly as patching ``viewer.main``
+did before the move.
 """
 
 from __future__ import annotations
@@ -27,23 +22,38 @@ from typing import TYPE_CHECKING, Any
 from fastapi import HTTPException, Request
 from pydantic import BaseModel
 
-from shared.database import LIVE_SUBMISSION_DRAIN_BUDGET_SECONDS
+from live_runner.accounts_store import ensure_live_account
+from live_runner.control_state import (
+    entries_halt_marker_is_halted,
+    get_live_kill_switch_state,
+    record_live_control_audit,
+)
+from live_runner.deployments_store import (
+    ENTRIES_HALT_SETTINGS_KEY,
+    LIVE_SUBMISSION_DRAIN_BUDGET_SECONDS,
+)
+from live_runner.kill_switch import kill_switch_payload
+from live_runner.promotion import enforce_promotion_gate, is_real_money
+from runner.promotion_gate import StrategyNotPromotedError
+from shared.db.core import (
+    utcnow_naive,
+)
+from viewer import http_helpers as _vh
 
 if TYPE_CHECKING:
-    from shared.database import LiveDeploymentSubmissionClaim
+    from live_runner.deployments_store import LiveDeploymentSubmissionClaim
     from shared.models import LiveControlConfirmation, LiveDeploymentConfig
 
 
-def _main() -> Any:
-    """The ``viewer.main`` module, resolved lazily to avoid an import cycle.
+def _live_router() -> Any:
+    """``viewer.routers.live`` resolved lazily — it imports this module.
 
-    Must return the live module on every call — never cache the result or
-    resolved collaborators — so monkeypatches on ``viewer.main`` keep
-    propagating into this module exactly as they did before the move.
+    Must return the live module on every call so monkeypatches on
+    ``viewer.routers.live`` keep propagating into this module.
     """
-    import viewer.main
+    from viewer.routers import live as live_router
 
-    return viewer.main
+    return live_router
 
 
 def live_control_actor(request: Request | None = None) -> str:
@@ -88,7 +98,7 @@ async def require_live_control_confirmation(
     payload was malformed" - the first is a deliberate step, not a bug.
     """
     if confirmation is None:
-        await _main()._audit_live_control(
+        await _live_router()._audit_live_control(
             action=action,
             target_type="live_deployment",
             target_id=deployment_id,
@@ -105,7 +115,7 @@ async def require_live_control_confirmation(
         )
     confirmed = str(confirmation.confirmed_deployment_id or "").strip()
     if confirmed != str(deployment_id).strip():
-        await _main()._audit_live_control(
+        await _live_router()._audit_live_control(
             action=action,
             target_type="live_deployment",
             target_id=deployment_id,
@@ -146,20 +156,20 @@ async def audit_live_control(
     """
     try:
         await asyncio.to_thread(
-            _main().record_live_control_audit,
+            record_live_control_audit,
             action=action,
             target_type=target_type,
             target_id=target_id,
-            actor=_main()._live_control_actor(request),
+            actor=_live_router()._live_control_actor(request),
             succeeded=succeeded,
             detail=detail or {},
         )
     except Exception as exc:  # pragma: no cover - defensive
-        _main().logger.warning("Could not audit a live control: %r", exc)
+        _vh.logger.warning("Could not audit a live control: %r", exc)
 
 
 def log_live_endpoint_request(endpoint: str, **params: Any) -> None:
-    _main().logger.debug(
+    _vh.logger.debug(
         "Live API request params",
         extra={"data": {"endpoint": endpoint, "params": params}},
     )
@@ -167,16 +177,16 @@ def log_live_endpoint_request(endpoint: str, **params: Any) -> None:
 
 def ensure_live_account_for_deployment(account_id: str) -> dict[str, Any]:
     existing_accounts = {
-        account.id: account for account in _main().list_live_accounts()
+        account.id: account for account in _vh.list_live_accounts()
     }
     current = existing_accounts.get(account_id)
     if current is not None:
-        return _main()._serialize_live_account_payload(current)
+        return _live_router()._serialize_live_account_payload(current)
 
     try:
-        discovered_payload = _main()._cached_live_accounts_payload(force_refresh=True)
+        discovered_payload = _vh._cached_live_accounts_payload(force_refresh=True)
     except Exception as exc:
-        _main().logger.warning(
+        _vh.logger.warning(
             "Could not discover broker accounts while creating deployment",
             extra={"data": {"account_id": account_id, "error": str(exc)}},
         )
@@ -197,18 +207,18 @@ def ensure_live_account_for_deployment(account_id: str) -> dict[str, Any]:
         broker_login = (
             str(discovered.get("broker_login") or discovered.get("login") or "").strip() or None
         )
-        account = _main().ensure_live_account(
+        account = ensure_live_account(
             account_id,
             broker,
             name=name,
             ctid=ctid,
             broker_login=broker_login,
         )
-        return _main()._serialize_live_account_payload(account)
+        return _live_router()._serialize_live_account_payload(account)
 
-    persisted = _main().get_live_account(account_id)
+    persisted = _vh.get_live_account(account_id)
     if persisted is not None:
-        return _main()._serialize_live_account_payload(persisted)
+        return _live_router()._serialize_live_account_payload(persisted)
 
     raise HTTPException(
         status_code=400,
@@ -244,7 +254,7 @@ def serialize_live_deployment_payload(
         and stopped_enforced_at is None
     )
     entries_halt_marker = (deployment.settings or {}).get(
-        _main().ENTRIES_HALT_SETTINGS_KEY
+        ENTRIES_HALT_SETTINGS_KEY
     )
     entries_halt_details = (
         entries_halt_marker if isinstance(entries_halt_marker, dict) else {}
@@ -263,7 +273,7 @@ def serialize_live_deployment_payload(
         # silently shortened list would read as "these are all of them" to the operator
         # deciding whether to resolve, and the halt itself is unaffected - it is decided
         # by the presence of any conflict, never by the count.
-        max_rows = _main().MAX_BROKER_ORDER_CONFLICT_ROWS
+        max_rows = _live_router().MAX_BROKER_ORDER_CONFLICT_ROWS
         conflicts = read_conflicts[:max_rows]
         conflicts_truncated = len(read_conflicts) > max_rows
     halted_for_conflict = bool(read_conflicts) and (
@@ -295,7 +305,7 @@ def serialize_live_deployment_payload(
         # The broker-reconciliation entry halt lives in ``settings``; surface
         # it as a first-class flag so a deployment that is ACTIVE-but-not-
         # trading-entries is visible without reading the settings blob (#303).
-        "entries_halted": _main().entries_halt_marker_is_halted(entries_halt_marker),
+        "entries_halted": entries_halt_marker_is_halted(entries_halt_marker),
         "entries_halted_at": (
             entries_halt_details.get("at")
             if isinstance(entries_halt_details.get("at"), str)
@@ -307,7 +317,7 @@ def serialize_live_deployment_payload(
             else None
         ),
     }
-    safe_payload = _main().redact_value(payload)
+    safe_payload = _vh.redact_value(payload)
     return safe_payload if isinstance(safe_payload, dict) else {}
 
 
@@ -370,11 +380,11 @@ def pause_non_demo_deployments(
     labels: list[str] = []
     for deployment in plan:
         demo_flag = demo_flags.get(deployment.account_id)
-        if deployment.status == "ACTIVE" and _main().is_real_money(demo_flag):
+        if deployment.status == "ACTIVE" and is_real_money(demo_flag):
             reason = (
-                _main()._PAUSE_REASON_LIVE
+                _live_router()._PAUSE_REASON_LIVE
                 if demo_flag is False
-                else _main()._PAUSE_REASON_UNKNOWN
+                else _live_router()._PAUSE_REASON_UNKNOWN
             )
             strategy_name = deployment.strategy_name
             account_id = str(deployment.account_id)
@@ -389,7 +399,7 @@ def pause_non_demo_deployments(
             deployment = deployment.model_copy(update={"status": "PAUSED"})
         deployments.append(deployment)
     if paused:
-        _main().logger.warning(
+        _vh.logger.warning(
             "cTrader top-N deploy created %d deployment(s) PAUSED instead of "
             "ACTIVE, because a non-demo account is never armed by a bulk deploy "
             "(#261): %s. Activate them by hand once reviewed.",
@@ -413,10 +423,10 @@ async def broker_reported_demo_flag(account_id: str) -> bool | None:
     """
     try:
         discovered = await asyncio.to_thread(
-            _main()._cached_live_accounts_payload, force_refresh=True
+            _vh._cached_live_accounts_payload, force_refresh=True
         )
     except Exception as exc:
-        _main().logger.warning(
+        _vh.logger.warning(
             "Broker discovery failed; the promotion gate treats the account as real money",
             extra={"data": {"account_id": account_id, "error": repr(exc)}},
         )
@@ -439,10 +449,10 @@ def promotion_gate_refusal(
     activate and the cTrader top-N deploy all go through here.
     """
     try:
-        _main().enforce_promotion_gate(
-            deployment, real_money=_main().is_real_money(demo_flag)
+        enforce_promotion_gate(
+            deployment, real_money=is_real_money(demo_flag)
         )
-    except _main().StrategyNotPromotedError as exc:
+    except StrategyNotPromotedError as exc:
         return str(exc)
     return None
 
@@ -450,7 +460,7 @@ def promotion_gate_refusal(
 def require_promotion_gate(
     deployment: LiveDeploymentConfig, *, demo_flag: bool | None
 ) -> None:
-    refusal = _main()._promotion_gate_refusal(deployment, demo_flag=demo_flag)
+    refusal = _live_router()._promotion_gate_refusal(deployment, demo_flag=demo_flag)
     if refusal is not None:
         raise HTTPException(status_code=409, detail=refusal)
 
@@ -518,11 +528,11 @@ async def drain_live_deployment_submissions(
         leases[claim.token] = claim.expires_at
         if claim.expired:
             expired_seen.add(claim.token)
-    drain_outcome = _main().LiveSubmissionDrainOutcome
-    drain_result = _main().LiveSubmissionDrainResult
+    drain_outcome = _live_router().LiveSubmissionDrainOutcome
+    drain_result = _live_router().LiveSubmissionDrainResult
     while True:
         observed = await asyncio.to_thread(
-            _main().list_live_deployment_submission_claims, deployment_id
+            _live_router().list_live_deployment_submission_claims, deployment_id
         )
         present: dict[str, datetime] = {}
         for claim in observed:
@@ -532,7 +542,7 @@ async def drain_live_deployment_submissions(
         # A lease that vanished after its own TTL lapsed was either reaped or
         # released too late to tell apart, so it can no longer vouch for a stop.
         for token, expires_at in leases.items():
-            if token not in present and _main().utcnow_naive() >= expires_at:
+            if token not in present and utcnow_naive() >= expires_at:
                 expired_seen.add(token)
         leases = present
 
@@ -581,9 +591,9 @@ async def reverify_account_against_broker(account_id: str) -> bool:
     answer returns False so the caller fails closed.
     """
     try:
-        discovered = await asyncio.to_thread(_main()._discover_live_accounts_payload)
+        discovered = await asyncio.to_thread(_vh._discover_live_accounts_payload)
     except Exception as exc:
-        _main().logger.error(
+        _vh.logger.error(
             "Broker re-verification failed; refusing activation",
             extra={"data": {"account_id": account_id, "error": repr(exc)}},
         )
@@ -593,14 +603,14 @@ async def reverify_account_against_broker(account_id: str) -> bool:
         if str(account.get("id") or "") != str(account_id):
             continue
         if not bool(account.get("is_demo")):
-            _main().logger.error(
+            _vh.logger.error(
                 "Broker reports account is not a demo account; refusing activation",
                 extra={"data": {"account_id": account_id}},
             )
             return False
         return True
 
-    _main().logger.error(
+    _vh.logger.error(
         "Broker discovery did not return the account; refusing activation",
         extra={"data": {"account_id": account_id}},
     )
@@ -654,7 +664,7 @@ async def require_kill_switch_confirmation(
     confirm this" from "your payload was malformed".
     """
     if confirmed_scope is None:
-        await _main()._audit_live_control(
+        await _live_router()._audit_live_control(
             action=action,
             target_type="live_kill_switch",
             target_id=scope,
@@ -667,7 +677,7 @@ async def require_kill_switch_confirmation(
             detail=f"'{action}' {why} Send confirmed_scope='{scope}'.",
         )
     if str(confirmed_scope).strip() != scope:
-        await _main()._audit_live_control(
+        await _live_router()._audit_live_control(
             action=action,
             target_type="live_kill_switch",
             target_id=scope,
@@ -700,9 +710,9 @@ async def kill_switch_details(state: Any) -> list[dict[str, Any]]:
     for scope in state.halted_scopes():
         mode = state.halts[scope].value
         try:
-            record = await asyncio.to_thread(_main().get_live_kill_switch_state, scope)
+            record = await asyncio.to_thread(get_live_kill_switch_state, scope)
         except Exception as exc:
-            _main().logger.warning(
+            _vh.logger.warning(
                 "Could not read the halt history for scope %s",
                 scope,
                 extra={"data": {"scope": scope, "error": repr(exc)}},
@@ -740,9 +750,9 @@ async def live_kill_switch_state_payload(state: Any = None) -> dict[str, Any]:
     resolved = (
         state
         if state is not None
-        else await asyncio.to_thread(_main().read_kill_switch_state)
+        else await asyncio.to_thread(_live_router().read_kill_switch_state)
     )
     return {
-        **_main().kill_switch_payload(resolved),
-        "halt_details": await _main()._kill_switch_details(resolved),
+        **kill_switch_payload(resolved),
+        "halt_details": await _live_router()._kill_switch_details(resolved),
     }

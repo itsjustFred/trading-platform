@@ -8,7 +8,16 @@ import {
   type NumericRange,
 } from "../lib/backtestListMetrics";
 import { formatMaintenanceDeletionResult } from "../lib/maintenanceDeletion";
-import { UNAVAILABLE_STAT_TEXT } from "../lib/statFormat";
+import { describeError } from "../lib/errorMessage";
+import {
+  formatFixed,
+  formatSignedPercent,
+  METRIC_TONE_COLORS,
+  psrTone,
+  sharpeTone,
+  signMetricTone,
+  UNAVAILABLE_STAT_TEXT,
+} from "../lib/statFormat";
 import { Link, useNavigate } from "react-router-dom";
 import { ArrowUpDown, Plus, Scale, Trash2 } from "lucide-react";
 
@@ -27,18 +36,25 @@ import type {
   BacktestMatrixStrategyOverview,
   BacktestMatrixSummary,
   BacktestMetadataItem,
-  BacktestsDuplicatesResponse,
+  BacktestsDeduplicateConfirmResponse,
   BacktestsDeduplicateDryRunResponse,
+  BacktestsDuplicatesResponse,
+  BacktestsRemoveEmptyConfirmResponse,
   BacktestsRemoveEmptyDryRunResponse,
 } from "../api/types";
 import { BacktestFromSignalsModal } from "../components/BacktestFromSignalsModal";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { CreateBacktestModal } from "../components/CreateBacktestModal";
 import { DualRangeSlider } from "../components/DualRangeSlider";
+import { DuplicateGroupsModal } from "../components/DuplicateGroupsModal";
+import { DryRunConfirmModal } from "../components/DryRunConfirmModal";
 import { FilterBar } from "../components/FilterBar";
-import { Modal } from "../components/Modal";
 import { MultiSelectDropdown } from "../components/MultiSelectDropdown";
 import { Sparkline } from "../components/Sparkline";
 import { useToast } from "../components/toastContext";
+import { useDryRunConfirm } from "../hooks/useDryRunConfirm";
+import { queryClient } from "../lib/queryClient";
+import { formatPValue, pValueColor } from "../utils/stats";
 
 type SortField =
   | "created_at"
@@ -127,61 +143,23 @@ const BULK_BAR_STYLE: React.CSSProperties = {
   alignItems: "center",
 };
 
-let backtestsAllCache: BacktestCardModel[] | null = null;
-let backtestsAllPromise: Promise<BacktestCardModel[]> | null = null;
+const BACKTESTS_ALL_QUERY_KEY = ["backtests-all"] as const;
 
-function toErrorMessage(error: unknown, fallback: string): string {
-  if (error instanceof Error && error.message.trim()) return error.message;
-  if (typeof error === "string" && error.trim()) return error;
-  return fallback;
+function signToneColor(value: number | null | undefined): string {
+  return METRIC_TONE_COLORS[signMetricTone(value)];
+}
+
+function sharpeToneColor(value: number | null | undefined): string {
+  return sharpeTone(value) ?? "var(--color-text-muted)";
+}
+
+function psrToneColor(value: number | null | undefined): string {
+  return psrTone(value) ?? "var(--color-text-muted)";
 }
 
 function metricValue(value: number | null | undefined, fallback = 0): number {
   if (value == null || !Number.isFinite(value)) return fallback;
   return value;
-}
-
-function percentage(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value)) return UNAVAILABLE_STAT_TEXT;
-  return `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`;
-}
-
-function formatNumber(value: number | null | undefined, digits = 3): string {
-  if (value == null || !Number.isFinite(value)) return UNAVAILABLE_STAT_TEXT;
-  return value.toFixed(digits);
-}
-
-function formatPValue(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value)) return UNAVAILABLE_STAT_TEXT;
-  return value.toFixed(4);
-}
-
-function statColorPositive(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value))
-    return "var(--color-text-muted)";
-  return value >= 0 ? "#3fb950" : "#f87171";
-}
-
-function sharpeColor(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value))
-    return "var(--color-text-muted)";
-  if (value >= 1) return "#3fb950";
-  if (value >= 0) return "#fbbf24";
-  return "#f87171";
-}
-
-function psrColor(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value))
-    return "var(--color-text-muted)";
-  if (value >= 0.95) return "#3fb950";
-  if (value >= 0.5) return "#fbbf24";
-  return "#f87171";
-}
-
-function pValueColor(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value))
-    return "var(--color-text-muted)";
-  return value <= 0.05 ? "#3fb950" : "#f87171";
 }
 
 function formatPeriodDate(value: string | null | undefined): string {
@@ -320,27 +298,22 @@ async function loadBacktestsAllCached(
       ),
     );
   }
-  if (force) {
-    backtestsAllCache = null;
-  }
-  // Ordering matters: this warm-cache check must stay ABOVE the
-  // `backtestsAllPromise ??=` below, or a force refresh would start a fetch
-  // and immediately return the stale cached rows instead of them.
-  if (backtestsAllCache) return cloneRows(backtestsAllCache);
-  backtestsAllPromise ??= getBacktestsAll()
-    .then((rows) => {
-      const normalized = (rows ?? []).map((row) =>
+  const rows = await queryClient.fetchQuery({
+    queryKey: BACKTESTS_ALL_QUERY_KEY,
+    // `force` marks the cached list stale rather than dropping it, so a
+    // force call still joins an in-flight fetch (the dedup the old
+    // module-level promise gave) while never serving pre-mutation rows.
+    staleTime: force ? 0 : Number.POSITIVE_INFINITY,
+    queryFn: async () => {
+      const payload = await getBacktestsAll();
+      return (payload ?? []).map((row) =>
         normalizeBacktestRow(
           row as BacktestMetadataItem & { equity_preview?: number[] },
         ),
       );
-      backtestsAllCache = cloneRows(normalized);
-      return cloneRows(backtestsAllCache);
-    })
-    .finally(() => {
-      backtestsAllPromise = null;
-    });
-  return backtestsAllPromise;
+    },
+  });
+  return cloneRows(rows);
 }
 
 function updateFilter(
@@ -367,7 +340,7 @@ function BacktestMatrixPanel() {
       const payload = await getBacktestMatrix();
       setSummary(payload);
     } catch (err) {
-      setError(toErrorMessage(err, "Matrix summary not available"));
+      setError(describeError(err, "Matrix summary not available"));
     } finally {
       setLoading(false);
     }
@@ -549,13 +522,13 @@ function MatrixOverviewRow({
         })}
       </Td>
       <Td align="right" tone={signTone(metricValue(row.avg_sharpe))}>
-        {formatNumber(row.avg_sharpe)}
+        {formatFixed(row.avg_sharpe)}
       </Td>
       <Td align="right" tone={signTone(metricValue(row.best_sharpe))}>
-        {formatNumber(row.best_sharpe)}
+        {formatFixed(row.best_sharpe)}
       </Td>
       <Td align="right" tone={signTone(metricValue(row.best_net_profit_pct))}>
-        {percentage(row.best_net_profit_pct)}
+        {formatSignedPercent(row.best_net_profit_pct)}
       </Td>
       <Td>{bestCell}</Td>
     </tr>
@@ -725,12 +698,8 @@ export function BacktestsPage() {
     useState<BacktestsDuplicatesResponse | null>(null);
   const [showDuplicatesModal, setShowDuplicatesModal] = useState(false);
   const [loadingDuplicates, setLoadingDuplicates] = useState(false);
-  const [runningDeduplicate, setRunningDeduplicate] = useState(false);
-  const [runningRemoveEmpty, setRunningRemoveEmpty] = useState(false);
-  const [showDeduplicateConfirm, setShowDeduplicateConfirm] = useState(false);
-  const [deduplicateCandidates, setDeduplicateCandidates] = useState<BacktestsDeduplicateDryRunResponse | null>(null);
-  const [showRemoveEmptyConfirm, setShowRemoveEmptyConfirm] = useState(false);
-  const [removeEmptyCandidates, setRemoveEmptyCandidates] = useState<BacktestsRemoveEmptyDryRunResponse | null>(null);
+  const [bulkDeleteIds, setBulkDeleteIds] = useState<string[] | null>(null);
+  const [bulkDeleteBusy, setBulkDeleteBusy] = useState(false);
 
   const loadAllMetadata = useCallback(
     async (force = false) => {
@@ -744,7 +713,7 @@ export function BacktestsPage() {
         setSelectedIds(new Set());
       } catch (error: unknown) {
         showToast(
-          toErrorMessage(error, "Failed to load backtests metadata."),
+          describeError(error, "Failed to load backtests metadata."),
           "error",
         );
       } finally {
@@ -950,14 +919,15 @@ export function BacktestsPage() {
     setNumericFilters(boundsToFilters(numericBounds));
   }, [numericBounds]);
 
-  const handleBulkDelete = async () => {
+  const handleBulkDelete = () => {
     if (selectedCount === 0) return;
-    const ids = [...selectedIds];
-    const confirmed = window.confirm(
-      `Delete ${ids.length} selected backtests?`,
-    );
-    if (!confirmed) return;
+    setBulkDeleteIds([...selectedIds]);
+  };
 
+  const performBulkDelete = async () => {
+    if (!bulkDeleteIds || bulkDeleteIds.length === 0) return;
+    const ids = bulkDeleteIds;
+    setBulkDeleteBusy(true);
     try {
       const result = await deleteBacktestsBulk(ids);
       const notice = formatMaintenanceDeletionResult(
@@ -968,8 +938,93 @@ export function BacktestsPage() {
       showToast(notice.message, notice.tone);
       await loadAllMetadata(true);
     } catch (error: unknown) {
-      showToast(toErrorMessage(error, "Bulk delete failed."), "error");
+      showToast(describeError(error, "Bulk delete failed."), "error");
+    } finally {
+      setBulkDeleteBusy(false);
+      setBulkDeleteIds(null);
     }
+  };
+
+  const deduplicateFlow = useDryRunConfirm<
+    BacktestsDeduplicateDryRunResponse,
+    BacktestsDeduplicateConfirmResponse
+  >({
+    runDryRun: () => deduplicateBacktests({ dry_run: true }),
+    runConfirm: (ids) => deduplicateBacktests({ dry_run: false, ids }),
+    emptyMessage: "No duplicate backtests to remove.",
+    dryRunErrorFallback: "Could not check duplicates.",
+    confirmErrorFallback: "Could not remove duplicates.",
+    formatResult: (payload) =>
+      formatMaintenanceDeletionResult(
+        "duplicate backtest(s)",
+        payload.deleted_ids.length,
+        payload.items,
+      ),
+    describeRows: (dryRun) =>
+      dryRun.items.map((item) => ({
+        key: item.id,
+        primary: (
+          <>
+            {item.display_name || item.id}
+            {item.strategy_name && <> · {item.strategy_name}</>}
+            {item.symbols && item.symbols.length > 0 && (
+              <> · {item.symbols.join(", ")}</>
+            )}
+            {item.timeframe && <> · {item.timeframe}</>}
+          </>
+        ),
+        secondary: `trades: ${item.trade_count}`,
+      })),
+    onEmpty: () => setShowDuplicatesModal(false),
+    onCandidates: () => setShowDuplicatesModal(false),
+    onSuccess: () => loadAllMetadata(true),
+    onCancel: () => setShowDuplicatesModal(true),
+  });
+
+  const removeEmptyFlow = useDryRunConfirm<
+    BacktestsRemoveEmptyDryRunResponse,
+    BacktestsRemoveEmptyConfirmResponse
+  >({
+    runDryRun: () => removeEmptyBacktests({ dry_run: true }),
+    runConfirm: (ids) => removeEmptyBacktests({ dry_run: false, ids }),
+    emptyMessage: "No empty backtests to remove.",
+    dryRunErrorFallback: "Could not check empty backtests.",
+    confirmErrorFallback: "Could not remove empty backtests.",
+    formatResult: (payload) =>
+      formatMaintenanceDeletionResult(
+        "empty backtest(s)",
+        payload.deleted,
+        payload.items,
+      ),
+    describeRows: (dryRun) =>
+      dryRun.candidates.map((candidate) => ({
+        key: candidate.id,
+        primary: (
+          <>
+            {candidate.display_name || candidate.id}
+            {candidate.strategy_name && <> · {candidate.strategy_name}</>}
+            {candidate.symbols && candidate.symbols.length > 0 && (
+              <> · {candidate.symbols.join(", ")}</>
+            )}
+            {candidate.timeframe && <> · {candidate.timeframe}</>}
+          </>
+        ),
+        secondary: `trades: ${candidate.trade_count}`,
+      })),
+    onSuccess: () => loadAllMetadata(true),
+  });
+
+  const emptyBacktestsCount = useMemo(
+    () => items.filter((item) => Number(item.trade_count || 0) <= 0).length,
+    [items],
+  );
+
+  const handleRemoveEmptyClick = () => {
+    if (emptyBacktestsCount <= 0) {
+      showToast("No empty backtests found.", "info");
+      return;
+    }
+    void removeEmptyFlow.start();
   };
 
   const handleCompare = () => {
@@ -988,117 +1043,10 @@ export function BacktestsPage() {
       setDuplicatesInfo(payload);
       setShowDuplicatesModal(true);
     } catch (error: unknown) {
-      showToast(toErrorMessage(error, "Could not check duplicates."), "error");
+      showToast(describeError(error, "Could not check duplicates."), "error");
     } finally {
       setLoadingDuplicates(false);
     }
-  };
-
-  const handleDeduplicate = async () => {
-    setRunningDeduplicate(true);
-    try {
-      // Phase 1: dry run to get candidates
-      const dryRunPayload = await deduplicateBacktests({ dry_run: true });
-      if (dryRunPayload.dry_run && dryRunPayload.candidate_ids.length === 0) {
-        showToast("No duplicate backtests to remove.", "info");
-        setShowDuplicatesModal(false);
-        return;
-      }
-      // Store candidates and show confirmation modal
-      setDeduplicateCandidates(dryRunPayload);
-      setShowDeduplicateConfirm(true);
-      setShowDuplicatesModal(false);
-    } catch (error: unknown) {
-      showToast(toErrorMessage(error, "Could not check duplicates."), "error");
-    } finally {
-      setRunningDeduplicate(false);
-    }
-  };
-
-  const handleDeduplicateConfirm = async () => {
-    if (!deduplicateCandidates || runningDeduplicate) return;
-    const candidateIds = deduplicateCandidates.candidate_ids;
-    setRunningDeduplicate(true);
-    try {
-      // Phase 2: confirm with candidate ids
-      const payload = await deduplicateBacktests({ dry_run: false, ids: candidateIds });
-      const notice = formatMaintenanceDeletionResult(
-        "duplicate backtest(s)",
-        payload.deleted_ids.length,
-        payload.items,
-      );
-      showToast(notice.message, notice.tone);
-      setShowDeduplicateConfirm(false);
-      setDeduplicateCandidates(null);
-      await loadAllMetadata(true);
-    } catch (error: unknown) {
-      showToast(toErrorMessage(error, "Could not remove duplicates."), "error");
-    } finally {
-      setRunningDeduplicate(false);
-    }
-  };
-
-  const handleDeduplicateCancel = () => {
-    setShowDeduplicateConfirm(false);
-    setDeduplicateCandidates(null);
-    setShowDuplicatesModal(true);
-  };
-
-  const emptyBacktestsCount = useMemo(
-    () => items.filter((item) => Number(item.trade_count || 0) <= 0).length,
-    [items],
-  );
-
-  const handleRemoveEmpty = async () => {
-    if (runningRemoveEmpty) return;
-    if (emptyBacktestsCount <= 0) {
-      showToast("No empty backtests found.", "info");
-      return;
-    }
-    setRunningRemoveEmpty(true);
-    try {
-      // Phase 1: dry run to get candidates
-      const dryRunPayload = await removeEmptyBacktests({ dry_run: true });
-      if (dryRunPayload.dry_run && dryRunPayload.candidate_ids.length === 0) {
-        showToast("No empty backtests to remove.", "info");
-        return;
-      }
-      // Store candidates and show confirmation modal
-      setRemoveEmptyCandidates(dryRunPayload);
-      setShowRemoveEmptyConfirm(true);
-    } catch (error: unknown) {
-      showToast(toErrorMessage(error, "Could not check empty backtests."), "error");
-    } finally {
-      setRunningRemoveEmpty(false);
-    }
-  };
-
-  const handleRemoveEmptyConfirm = async () => {
-    if (!removeEmptyCandidates || runningRemoveEmpty) return;
-    const candidateIds = removeEmptyCandidates.candidate_ids;
-    setRunningRemoveEmpty(true);
-    try {
-      // Phase 2: confirm with candidate ids
-      const payload = await removeEmptyBacktests({ dry_run: false, ids: candidateIds });
-      const notice = formatMaintenanceDeletionResult(
-        "empty backtest(s)",
-        payload.deleted,
-        payload.items,
-      );
-      showToast(notice.message, notice.tone);
-      setShowRemoveEmptyConfirm(false);
-      setRemoveEmptyCandidates(null);
-      await loadAllMetadata(true);
-    } catch (error: unknown) {
-      showToast(toErrorMessage(error, "Could not remove empty backtests."), "error");
-    } finally {
-      setRunningRemoveEmpty(false);
-    }
-  };
-
-  const handleRemoveEmptyCancel = () => {
-    setShowRemoveEmptyConfirm(false);
-    setRemoveEmptyCandidates(null);
   };
 
   const filterPanelContent = useMemo(
@@ -1493,8 +1441,8 @@ export function BacktestsPage() {
             </button>
             <button
               type="button"
-              onClick={() => void handleRemoveEmpty()}
-              disabled={runningRemoveEmpty || emptyBacktestsCount <= 0}
+              onClick={handleRemoveEmptyClick}
+              disabled={removeEmptyFlow.running || emptyBacktestsCount <= 0}
               style={{
                 borderRadius: "10px",
                 border: "1px solid rgba(245, 158, 11, 0.45)",
@@ -1503,14 +1451,14 @@ export function BacktestsPage() {
                 padding: "8px 12px",
                 fontSize: "0.76rem",
                 cursor:
-                  runningRemoveEmpty || emptyBacktestsCount <= 0
+                  removeEmptyFlow.running || emptyBacktestsCount <= 0
                     ? "not-allowed"
                     : "pointer",
                 opacity:
-                  runningRemoveEmpty || emptyBacktestsCount <= 0 ? 0.6 : 1,
+                  removeEmptyFlow.running || emptyBacktestsCount <= 0 ? 0.6 : 1,
               }}
             >
-              {runningRemoveEmpty ? "Removing..." : "Remove Empty"}
+              {removeEmptyFlow.running ? "Removing..." : "Remove Empty"}
             </button>
             <button
               type="button"
@@ -1854,13 +1802,13 @@ export function BacktestsPage() {
                 >
                   <StatBadge
                     label="Return"
-                    value={percentage(metrics.totalReturn)}
-                    color={statColorPositive(metrics.totalReturn)}
+                    value={formatSignedPercent(metrics.totalReturn)}
+                    color={signToneColor(metrics.totalReturn)}
                   />
                   <StatBadge
                     label="Sharpe (higher = better)"
-                    value={formatNumber(metrics.sharpe)}
-                    color={sharpeColor(metrics.sharpe)}
+                    value={formatFixed(metrics.sharpe)}
+                    color={sharpeToneColor(metrics.sharpe)}
                   />
                   <StatBadge
                     label="PSR (higher = better)"
@@ -1869,16 +1817,16 @@ export function BacktestsPage() {
                         ? UNAVAILABLE_STAT_TEXT
                         : `${(metrics.psr * 100).toFixed(1)}%`
                     }
-                    color={psrColor(metrics.psr)}
+                    color={psrToneColor(metrics.psr)}
                   />
                   <StatBadge
                     label="CAGR (higher = better)"
-                    value={percentage(metrics.cagr)}
-                    color={statColorPositive(metrics.cagr)}
+                    value={formatSignedPercent(metrics.cagr)}
+                    color={signToneColor(metrics.cagr)}
                   />
                   <StatBadge
                     label="Max DD (lower = better)"
-                    value={percentage(
+                    value={formatSignedPercent(
                       metrics.maxDrawdown === null ? null : -metrics.maxDrawdown,
                     )}
                     color="#f87171"
@@ -1890,7 +1838,7 @@ export function BacktestsPage() {
                         ? UNAVAILABLE_STAT_TEXT
                         : `${metrics.winRate.toFixed(1)}%`
                     }
-                    color={statColorPositive(metrics.winRate)}
+                    color={signToneColor(metrics.winRate)}
                   />
                 </div>
 
@@ -2033,7 +1981,7 @@ export function BacktestsPage() {
           </span>
           <button
             type="button"
-            onClick={() => void handleBulkDelete()}
+            onClick={handleBulkDelete}
             style={{
               borderRadius: "999px",
               border: "1px solid rgba(248, 113, 113, 0.45)",
@@ -2074,289 +2022,67 @@ export function BacktestsPage() {
         </div>
       ) : null}
 
-      <Modal
+      <DuplicateGroupsModal
         open={showDuplicatesModal}
-        onClose={() => {
-          if (runningDeduplicate) return;
-          setShowDuplicatesModal(false);
-        }}
+        onClose={() => setShowDuplicatesModal(false)}
+        onStart={() => void deduplicateFlow.start()}
+        running={deduplicateFlow.running}
         title="Remove Backtest Duplicates"
-        width="520px"
-      >
-        <div style={{ display: "grid", gap: "14px" }}>
-          <div
-            style={{
-              color: "var(--color-text-muted)",
-              fontSize: "0.84rem",
-              lineHeight: 1.45,
-            }}
-          >
-            Found <b>{duplicatesInfo?.total_groups ?? 0}</b> duplicate group(s)
-            across <b>{duplicatesInfo?.total_backtests ?? 0}</b> backtests.
-          </div>
-          {duplicatesInfo && duplicatesInfo.total_groups > 0 ? (
-            <div
-              style={{
-                maxHeight: "180px",
-                overflowY: "auto",
-                border: "1px solid var(--color-border)",
-                borderRadius: "8px",
-                padding: "8px 10px",
-                fontSize: "0.76rem",
-                color: "var(--color-text-muted)",
-              }}
-            >
-              {duplicatesInfo.groups.slice(0, 6).map((group) => (
-                <div
-                  key={group.fingerprint}
-                  style={{
-                    padding: "5px 0",
-                    borderBottom: "1px solid rgba(255,255,255,0.06)",
-                  }}
-                >
-                  {group.strategy_name || "Unknown"} ·{" "}
-                  {(group.symbols || []).join(", ") || "N/A"} ·{" "}
-                  {group.timeframe || "N/A"} · {group.backtests.length} entries
-                </div>
-              ))}
-            </div>
-          ) : null}
-          <div
-            style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}
-          >
-            <button
-              type="button"
-              onClick={() => setShowDuplicatesModal(false)}
-              disabled={runningDeduplicate}
-              style={{
-                borderRadius: "8px",
-                border: "1px solid var(--color-border)",
-                background: "transparent",
-                color: "var(--color-text-muted)",
-                padding: "8px 12px",
-                cursor: runningDeduplicate ? "not-allowed" : "pointer",
-              }}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleDeduplicate()}
-              disabled={
-                runningDeduplicate || (duplicatesInfo?.total_groups ?? 0) === 0
-              }
-              style={{
-                borderRadius: "8px",
-                border: "1px solid rgba(248,113,113,0.4)",
-                background: "rgba(127,29,29,0.24)",
-                color: "#fecaca",
-                padding: "8px 12px",
-                cursor: runningDeduplicate ? "not-allowed" : "pointer",
-                opacity:
-                  runningDeduplicate ||
-                  (duplicatesInfo?.total_groups ?? 0) === 0
-                    ? 0.6
-                    : 1,
-              }}
-            >
-              {runningDeduplicate ? "Removing..." : "Confirm Remove Duplicates"}
-            </button>
-          </div>
-        </div>
-      </Modal>
+        totalGroups={duplicatesInfo?.total_groups ?? 0}
+        totalItems={duplicatesInfo?.total_backtests ?? 0}
+        itemNoun="backtests"
+        groups={(duplicatesInfo?.groups ?? []).slice(0, 6).map((group) => ({
+          key: group.fingerprint,
+          text: (
+            <>
+              {group.strategy_name || "Unknown"} ·{" "}
+              {(group.symbols || []).join(", ") || "N/A"} ·{" "}
+              {group.timeframe || "N/A"} · {group.backtests.length} entries
+            </>
+          ),
+        }))}
+      />
 
-      <Modal
-        open={showDeduplicateConfirm}
-        onClose={handleDeduplicateCancel}
+      <DryRunConfirmModal
+        open={deduplicateFlow.confirmOpen}
+        onClose={deduplicateFlow.cancel}
+        onConfirm={() => void deduplicateFlow.confirm()}
+        running={deduplicateFlow.running}
         title="Confirm Remove Duplicate Backtests"
-        width="600px"
-      >
-        {deduplicateCandidates && (
-          <div style={{ display: "grid", gap: "14px" }}>
-            <div
-              style={{
-                color: "var(--color-text-muted)",
-                fontSize: "0.84rem",
-                lineHeight: 1.45,
-              }}
-            >
-              The following <b>{deduplicateCandidates.candidate_ids.length}</b>
-              duplicate backtest(s) will be deleted (newest kept):
-            </div>
-            <div
-              style={{
-                maxHeight: "240px",
-                overflowY: "auto",
-                border: "1px solid var(--color-border)",
-                borderRadius: "8px",
-                padding: "8px 10px",
-                fontSize: "0.76rem",
-                color: "var(--color-text)",
-              }}
-            >
-              {deduplicateCandidates.items.map((item) => (
-                <div
-                  key={item.id}
-                  style={{
-                    padding: "5px 0",
-                    borderBottom:
-                      "1px solid rgba(255,255,255,0.06)",
-                    display: "flex",
-                    justifyContent: "space-between",
-                    gap: "10px",
-                  }}
-                >
-                  <span>
-                    {item.display_name || item.id}
-                    {item.strategy_name && (
-                      <> · {item.strategy_name}</>
-                    )}
-                    {item.symbols && item.symbols.length > 0 && (
-                      <> · {item.symbols.join(", ")}</>
-                    )}
-                    {item.timeframe && <> · {item.timeframe}</>}
-                  </span>
-                  <span style={{ color: "var(--color-text-muted)" }}>
-                    trades: {item.trade_count}
-                  </span>
-                </div>
-              ))}
-            </div>
-            <div
-              style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}
-            >
-              <button
-                type="button"
-                onClick={handleDeduplicateCancel}
-                disabled={runningDeduplicate}
-                style={{
-                  borderRadius: "8px",
-                  border: "1px solid var(--color-border)",
-                  background: "transparent",
-                  color: "var(--color-text-muted)",
-                  padding: "8px 12px",
-                  cursor: runningDeduplicate ? "not-allowed" : "pointer",
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleDeduplicateConfirm()}
-                disabled={runningDeduplicate}
-                style={{
-                  borderRadius: "8px",
-                  border: "1px solid rgba(248,113,113,0.4)",
-                  background: "rgba(127,29,29,0.24)",
-                  color: "#fecaca",
-                  padding: "8px 12px",
-                  cursor: runningDeduplicate ? "not-allowed" : "pointer",
-                  opacity: runningDeduplicate ? 0.6 : 1,
-                }}
-              >
-                {runningDeduplicate ? "Removing..." : "Confirm Delete"}
-              </button>
-            </div>
-          </div>
-        )}
-      </Modal>
+        description={
+          <>
+            The following <b>{deduplicateFlow.candidateCount}</b> duplicate
+            backtest(s) will be deleted (newest kept):
+          </>
+        }
+        rows={deduplicateFlow.rows}
+      />
 
-      <Modal
-        open={showRemoveEmptyConfirm}
-        onClose={handleRemoveEmptyCancel}
+      <DryRunConfirmModal
+        open={removeEmptyFlow.confirmOpen}
+        onClose={removeEmptyFlow.cancel}
+        onConfirm={() => void removeEmptyFlow.confirm()}
+        running={removeEmptyFlow.running}
         title="Confirm Remove Empty Backtests"
-        width="600px"
-      >
-        {removeEmptyCandidates && (
-          <div style={{ display: "grid", gap: "14px" }}>
-            <div
-              style={{
-                color: "var(--color-text-muted)",
-                fontSize: "0.84rem",
-                lineHeight: 1.45,
-              }}
-            >
-              The following <b>{removeEmptyCandidates.candidate_ids.length}</b>
-              empty backtest(s) will be deleted:
-            </div>
-            <div
-              style={{
-                maxHeight: "240px",
-                overflowY: "auto",
-                border: "1px solid var(--color-border)",
-                borderRadius: "8px",
-                padding: "8px 10px",
-                fontSize: "0.76rem",
-                color: "var(--color-text)",
-              }}
-            >
-              {removeEmptyCandidates.candidates.map((candidate) => (
-                <div
-                  key={candidate.id}
-                  style={{
-                    padding: "5px 0",
-                    borderBottom:
-                      "1px solid rgba(255,255,255,0.06)",
-                    display: "flex",
-                    justifyContent: "space-between",
-                    gap: "10px",
-                  }}
-                >
-                  <span>
-                    {candidate.display_name || candidate.id}
-                    {candidate.strategy_name && (
-                      <> · {candidate.strategy_name}</>
-                    )}
-                    {candidate.symbols && candidate.symbols.length > 0 && (
-                      <> · {candidate.symbols.join(", ")}</>
-                    )}
-                    {candidate.timeframe && <> · {candidate.timeframe}</>}
-                  </span>
-                  <span style={{ color: "var(--color-text-muted)" }}>
-                    trades: {candidate.trade_count}
-                  </span>
-                </div>
-              ))}
-            </div>
-            <div
-              style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}
-            >
-              <button
-                type="button"
-                onClick={handleRemoveEmptyCancel}
-                disabled={runningRemoveEmpty}
-                style={{
-                  borderRadius: "8px",
-                  border: "1px solid var(--color-border)",
-                  background: "transparent",
-                  color: "var(--color-text-muted)",
-                  padding: "8px 12px",
-                  cursor: runningRemoveEmpty ? "not-allowed" : "pointer",
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleRemoveEmptyConfirm()}
-                disabled={runningRemoveEmpty}
-                style={{
-                  borderRadius: "8px",
-                  border: "1px solid rgba(248,113,113,0.4)",
-                  background: "rgba(127,29,29,0.24)",
-                  color: "#fecaca",
-                  padding: "8px 12px",
-                  cursor: runningRemoveEmpty ? "not-allowed" : "pointer",
-                  opacity: runningRemoveEmpty ? 0.6 : 1,
-                }}
-              >
-                {runningRemoveEmpty ? "Removing..." : "Confirm Delete"}
-              </button>
-            </div>
-          </div>
-        )}
-      </Modal>
+        description={
+          <>
+            The following <b>{removeEmptyFlow.candidateCount}</b> empty
+            backtest(s) will be deleted:
+          </>
+        }
+        rows={removeEmptyFlow.rows}
+      />
 
+      <ConfirmDialog
+        open={bulkDeleteIds !== null}
+        onClose={() => setBulkDeleteIds(null)}
+        onConfirm={() => void performBulkDelete()}
+        title={`Delete ${bulkDeleteIds?.length ?? 0} selected backtests?`}
+        message="This cannot be undone."
+        confirmLabel="Delete"
+        busy={bulkDeleteBusy}
+        busyLabel="Deleting..."
+      />
       <CreateBacktestModal
         open={showCreateModal}
         onClose={() => setShowCreateModal(false)}

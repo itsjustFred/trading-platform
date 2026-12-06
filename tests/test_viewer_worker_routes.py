@@ -23,20 +23,21 @@ _BLOCKING_ROUTES = [
 ]
 
 
-def _read_main_source() -> str:
-    return (Path(__file__).resolve().parents[1] / "viewer" / "main.py").read_text(
-        encoding="utf-8"
-    )
+def _viewer_sources() -> list[str]:
+    viewer_dir = Path(__file__).resolve().parents[1] / "viewer"
+    paths = [viewer_dir / "main.py", *sorted((viewer_dir / "routers").glob("*.py"))]
+    return [path.read_text(encoding="utf-8") for path in paths]
 
 
-def _find_function(tree: ast.AST, name: str):
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name == name
-        ):
-            return node
-    raise AssertionError(f"route {name} not found in viewer/main.py")
+def _find_function(trees: list[ast.AST], name: str):
+    for tree in trees:
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == name
+            ):
+                return node
+    raise AssertionError(f"route {name} not found in viewer/main.py or viewer/routers/")
 
 
 def _called_names(fn) -> set[str]:
@@ -56,11 +57,11 @@ def _called_names(fn) -> set[str]:
 
 
 def test_blocking_routes_delegate_to_worker_threads():
-    tree = ast.parse(_read_main_source())
+    trees = [ast.parse(source) for source in _viewer_sources()]
     offenders: list[str] = []
 
     for route_name in _BLOCKING_ROUTES:
-        route = _find_function(tree, route_name)
+        route = _find_function(trees, route_name)
         calls = _called_names(route)
         if "to_thread" not in calls and "gather" not in calls:
             offenders.append(route_name)

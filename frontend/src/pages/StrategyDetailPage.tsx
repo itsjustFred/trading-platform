@@ -5,6 +5,7 @@ import { ArrowLeft, PencilLine, Plus, ScrollText } from "lucide-react";
 import { getStrategyDetail, renameStrategy } from "../api/client";
 import type { StrategyDetail } from "../api/types";
 import { CreateBacktestModal } from "../components/CreateBacktestModal";
+import { describeError } from "../lib/errorMessage";
 import { psrTone } from "../lib/statFormat";
 import { RenameModal } from "../components/RenameModal";
 
@@ -212,9 +213,7 @@ export function StrategyDetailPage() {
       setShowRenameModal(false);
     } catch (error: unknown) {
       setRenameError(
-        error instanceof Error && error.message
-          ? error.message
-          : "Could not rename strategy",
+        describeError(error, "Could not rename strategy"),
       );
     } finally {
       setSavingRename(false);
@@ -654,7 +653,7 @@ export function StrategyDetailPage() {
                         padding: "3px 8px",
                         fontSize: "0.7rem",
                         fontFamily: '"SFMono-Regular", "Cascadia Code", ui-monospace, monospace',
-                        color: psrTone(Number(backtest.psr)),
+                        color: psrTone(Number(backtest.psr)) ?? "var(--color-text-muted)",
                       }}
                     >
                       PSR {(Number(backtest.psr) * 100).toFixed(0)}%

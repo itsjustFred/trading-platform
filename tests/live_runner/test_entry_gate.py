@@ -24,7 +24,9 @@ from sqlmodel import select
 
 import live_runner.daemon as daemon
 from live_runner.base_adapter import LivePipValue, LiveQuote
+from live_runner.control_state import set_live_kill_switch
 from live_runner.deployment_validation import DeploymentValidationError
+from live_runner.deployments_store import get_live_deployment
 from live_runner.entry_gate import Allow, EntryGate, Reject
 from live_runner.kill_switch import KILL_SWITCH_GLOBAL_SCOPE, KillSwitchMode, LiveHaltError
 from live_runner.loss_breaker import LossBreakerBreachError, LossBreakerLimits
@@ -32,13 +34,11 @@ from live_runner.pre_submit_caps import PreSubmitCapViolation
 from risk import TradeSignal
 from risk.signal_levels import UnknownSignalLevelKeysError
 from runner.promotion_gate import StrategyNotPromotedError
-from shared.database import (
+from shared.db import core as _db_core
+from shared.db.live_models import (
     LiveAccountModel,
     LiveSignalRejectionModel,
-    get_live_deployment,
-    set_live_kill_switch,
 )
-from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig, LiveSignal
 from tests.helpers.adapter import FakeLiveAdapter
 

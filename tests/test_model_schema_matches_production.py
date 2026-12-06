@@ -97,7 +97,9 @@ def model_built_db(tmp_path_factory: pytest.TempPathFactory) -> Path:
     Built from `SQLModel.metadata` in a throwaway file. Production is never opened for writing, and
     the fixture asserts the file it created is the one it inspects.
     """
-    from shared.database import SQLModel as _SM  # noqa: F401  (ensures metadata is populated)
+    import shared.db.core  # noqa: F401  (registers backtest/task models)
+    import shared.db.live_models  # noqa: F401  (ensures metadata is populated)
+    import shared.services_store  # noqa: F401
 
     db_file = tmp_path_factory.mktemp("model-built") / "schema.db"
     engine = create_engine(f"sqlite:///{db_file.as_posix()}")

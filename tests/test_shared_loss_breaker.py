@@ -1,7 +1,7 @@
 """``shared/loss_breaker.py`` — the live/backtest shared breaker semantics (#431).
 
 The live control plane (``live_runner/loss_breaker.py`` and the persisted
-rows in ``shared/database.py``) and the backtest ``rules.loss_breaker`` rule
+rows in ``live_runner/control_state.py``) and the backtest ``rules.loss_breaker`` rule
 both run this one module, so every threshold, parser and day-key decision
 here is a live-money decision: the same inputs must give the same breach
 on both sides.

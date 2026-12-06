@@ -126,6 +126,15 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # The .accounts.env resolution/loading/redaction module every live
         # reader shares; a silent skip would hide credential-path breakage.
         r"^tests\.test_accounts_env",
+        # Live ledger/control/deployment store coverage: the stores these
+        # tests drive moved under live_runner/ (S01p2), so they import the
+        # money path directly now.
+        r"^tests\.test_database_control_plane",
+        r"^tests\.test_database_migrations",
+        r"^tests\.test_repair_ctrader_close_attribution",
+        r"^tests\.test_signal_deployment_referential_integrity",
+        r"^tests\.test_viewer_live_control",
+        r"^tests\.test_viewer_live_stats_module",
         r"^tests\.test_market_data_stream",
         r"^tests\.test_shutdown_budget",
         # Live signal-level resolution shared by the broker adapters

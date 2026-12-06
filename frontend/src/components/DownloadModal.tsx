@@ -11,6 +11,7 @@ import type {
   DukascopyGenesisResponse,
   DukascopyInstrument,
 } from "../api/types";
+import { describeError } from "../lib/errorMessage";
 import { isTerminalTaskStatus } from "../lib/taskStatus";
 import { LiveTerminal } from "./LiveTerminal";
 import { Modal } from "./Modal";
@@ -918,11 +919,7 @@ export function DownloadModal({
         "success",
       );
     } catch (err: unknown) {
-      setError(
-        err instanceof Error && err.message
-          ? err.message
-          : "Failed to start download.",
-      );
+      setError(describeError(err, "Failed to start download."));
     }
   };
 

@@ -426,7 +426,7 @@ def test_the_probe_scans_only_first_party_modules() -> None:
         assert not _is_first_party(third_party), third_party
     for first_party in (
         "live_runner/daemon.py",
-        "shared/database.py",
+        "shared/db/core.py",
         "risk/sizing.py",
     ):
         assert _is_first_party(first_party), first_party

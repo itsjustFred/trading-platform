@@ -2,6 +2,8 @@ import { useState } from "react";
 import { OctagonX } from "lucide-react";
 
 import { haltLiveKillSwitch, resumeLiveKillSwitch } from "../api/client";
+import { describeError } from "../lib/errorMessage";
+import { liveAccountOptionLabel } from "../lib/liveAccount";
 import type {
   LiveAccount,
   LiveKillSwitchHaltDetail,
@@ -45,14 +47,6 @@ const HALT_MODES: ReadonlyArray<{
     title: "Refuse new entries, cancel working orders, close every open position and sweep orphaned protections. Moves money at the broker. Requires confirmation.",
   },
 ];
-
-function accountLabel(account: LiveAccount): string {
-  const resolved = account.name.trim();
-  if (resolved) {
-    return resolved;
-  }
-  return `${account.broker} ${account.is_demo ? "Demo" : "Live"}`;
-}
 
 function haltDetailFor(
   state: LiveKillSwitchState,
@@ -177,7 +171,7 @@ export function LiveKillSwitchPanel({
         { scope: state.global_scope, label: "All accounts (global)", isGlobal: true },
         ...accounts.map((account) => ({
           scope: account.id,
-          label: `${accountLabel(account)} · ${account.broker} · ${account.is_demo ? "Demo" : "Live"}`,
+          label: liveAccountOptionLabel(account),
           isGlobal: false,
         })),
         ...unlistedHaltedScopes(state, accounts),
@@ -222,8 +216,10 @@ export function LiveKillSwitchPanel({
       showToast(`Kill switch halt written for ${label} (${mode}).`, "success");
       setPending(null);
     } catch (error_: unknown) {
-      const message =
-        error_ instanceof Error ? error_.message : "Failed to write the kill switch halt";
+      const message = describeError(
+        error_,
+        "Failed to write the kill switch halt",
+      );
       showToast(message, "error");
     } finally {
       setBusy(false);
@@ -244,8 +240,10 @@ export function LiveKillSwitchPanel({
       );
       setPending(null);
     } catch (error_: unknown) {
-      const message =
-        error_ instanceof Error ? error_.message : "Failed to lift the kill switch halt";
+      const message = describeError(
+        error_,
+        "Failed to lift the kill switch halt",
+      );
       showToast(message, "error");
     } finally {
       setBusy(false);

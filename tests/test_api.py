@@ -109,16 +109,9 @@ def isolated_viewer(monkeypatch, tmp_path):
     """
     import viewer.main as viewer_main_module
     import viewer.state as state_module
+    from tests.conftest import patch_viewer_dir_constants
 
-    legacy_module = viewer_main_module.legacy_viewer
-
-    for module in (viewer_main_module, legacy_module):
-        monkeypatch.setattr(module, "DATA_DIR", tmp_path)
-        monkeypatch.setattr(module, "BACKTESTS_DIR", tmp_path / "backtests")
-        monkeypatch.setattr(module, "LOGS_DIR", tmp_path / "logs")
-        monkeypatch.setattr(module, "TASK_LOGS_DIR", tmp_path / "logs" / "tasks")
-        monkeypatch.setattr(module, "OPTIMIZATIONS_DIR", tmp_path / "optimizations")
-        monkeypatch.setattr(module, "PORTFOLIOS_DIR", tmp_path / "portfolios")
+    patch_viewer_dir_constants(monkeypatch, tmp_path)
 
     engine = _db_core.create_engine(
         f"sqlite:///{(tmp_path / 'viewer-tests.db').as_posix()}",

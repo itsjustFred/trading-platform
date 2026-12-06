@@ -1,6 +1,6 @@
 """Unit tests for the extracted backtest-runner helpers (pre-mortem hardening)."""
 
-from viewer.main import (
+from viewer.http_helpers import (
     _backtest_runner_stage,
     _consume_backtest_line,
 )
