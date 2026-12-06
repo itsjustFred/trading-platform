@@ -137,6 +137,19 @@ test("matrix_grid cells match the artifact producer's units", async () => {
   assert.equal(requireMetricScale("matrix_grid", "psr"), "fraction");
 });
 
+test("live_account_stats cells match the live_stats producer's units", async () => {
+  // viewer/live_stats.py computes win_rate already in percent and drawdown as
+  // ((peak - balance) / peak) * 100 - percent points, not fractions. A drift
+  // to canonical fractions would render live figures 100x off.
+  const { requireMetricScale } = await import("../src/api/metricScale.ts");
+
+  assert.equal(requireMetricScale("live_account_stats", "win_rate"), "points");
+  assert.equal(
+    requireMetricScale("live_account_stats", "max_drawdown_pct"),
+    "points",
+  );
+});
+
 test("reading a key a payload does not emit is a hard error", async () => {
   // The two ways out are both wrong: `undefined` falls back to "points" in
   // StatCard, and a guessed unit renders 100x off. Throwing keeps the wiring

@@ -758,13 +758,20 @@ def test_viewer_live_trades_keep_unknown_commission_unknown(monkeypatch):
         "signal_metadata": {},
     }
     monkeypatch.setattr(viewer.http_helpers, "list_live_deployments_for_account", lambda _a: [])
-    monkeypatch.setattr(
-        viewer.http_helpers, "list_live_signal_executions_for_deployments", lambda _ids: [row]
-    )
 
-    payload = asyncio.run(viewer.http_helpers._live_trades_payload(ACCOUNT))
+    for corrupt in (None, float("nan"), "garbage", True, -1.0):
+        row["commission"] = corrupt
+        monkeypatch.setattr(
+            viewer.http_helpers,
+            "list_live_signal_executions_for_deployments",
+            lambda _ids, _row=row: [_row],
+        )
 
-    assert payload["trades"][0]["commission"] is None
+        payload = asyncio.run(viewer.http_helpers._live_trades_payload(ACCOUNT))
+
+        assert payload["trades"][0]["commission"] is None, (
+            f"corrupt commission {corrupt!r} must stay unknown, not $0"
+        )
 
 
 def _stats_row(action: str, price: float, qty: float, minute: int, commission: float | None):

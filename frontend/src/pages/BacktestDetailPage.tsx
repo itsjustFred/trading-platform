@@ -57,6 +57,12 @@ function profitFactorTone(value: number | null | undefined): string | undefined 
   return value > 1 ? "#3fb950" : "#f85149";
 }
 
+/** Green above 50%, red below; neutral when the rate was not measured. */
+function winRateTone(value: number | null | undefined): string | undefined {
+  if (value == null) return undefined;
+  return value > 50 ? "#3fb950" : "#f85149";
+}
+
 /** Accepts the untyped equity payloads the API returns and coerces them to numbers. */
 function normalizeEquityPoints(points: unknown): EquityPoint[] {
   if (!Array.isArray(points)) return [];
@@ -738,12 +744,14 @@ export function BacktestDetailPage() {
             value={stats.win_rate}
             format="percent"
             percentScale={requireMetricScale("backtest_stats", "win_rate")}
-            color={stats.win_rate > 50 ? "#3fb950" : "#f85149"}
+            color={winRateTone(stats.win_rate)}
+            title={missingReasonFor(stats.missing_reasons, "win_rate") ?? undefined}
           />
           <StatCard
             label="Profit Factor"
             value={stats.profit_factor?.toFixed(2)}
             color={profitFactorTone(stats.profit_factor)}
+            title={missingReasonFor(stats.missing_reasons, "profit_factor") ?? undefined}
           />
           <StatCard
             label="Calmar"

@@ -652,6 +652,8 @@ def test_stats_payload_total_return_present_null_stays_null():
     payload = core._stats_payload_from_result(result)
 
     assert payload["total_return"] is None
+    # And the null carries its reason: recorded-as-unmeasured, not a bare dash.
+    assert payload["missing_reasons"]["total_return"] == "recorded as unmeasured"
 
 
 def test_stats_payload_missing_reasons_explain_null_stats():

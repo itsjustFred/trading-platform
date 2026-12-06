@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from datetime import datetime, timezone
 
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 
 def safe_float(value: object, default: float = 0.0) -> float:
@@ -33,8 +36,10 @@ def known_commission(value: object) -> float | None:
     try:
         commission = float(value)
     except (TypeError, ValueError, OverflowError):
+        logger.debug("known_commission rejected unparseable value %r", value)
         return None
     if not math.isfinite(commission) or commission < 0.0:
+        logger.debug("known_commission rejected non-finite/negative value %r", value)
         return None
     return commission
 

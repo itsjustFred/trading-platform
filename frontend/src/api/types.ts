@@ -516,7 +516,9 @@ export interface BacktestStats {
   sortino: number | null;
   max_drawdown_pct: number | null;
   max_drawdown_duration: string;
-  win_rate: number;
+  // null when no trades exist or the producer recorded it unmeasured; the
+  // card renders an em dash, never a coerced 0%.
+  win_rate: number | null;
   // null when the run has trades but no losers (or the producer recorded it
   // unmeasured); the card renders an em dash, never a red "0.00".
   profit_factor: number | null;

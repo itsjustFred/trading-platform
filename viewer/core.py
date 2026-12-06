@@ -1746,6 +1746,8 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
 
 
 # Payload key -> the producer metric name ``undefined_metrics`` uses for it.
+# The right-hand spellings are owned by runner/stats.py; a rename there must
+# update this map or the reason silently degrades to "not measured".
 _STATS_PAYLOAD_TO_METRIC = {
     "sharpe": "sharpe_ratio",
     "sortino": "sortino_ratio",
