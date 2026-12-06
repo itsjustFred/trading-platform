@@ -376,6 +376,15 @@ def probe_cell_job_spec(
     """
     if str(engine_name or "").strip().lower() not in _JOB_EXPRESSIBLE_ENGINES:
         return None, "engine_not_expressible"
+    # Canonicalise the coordinate ONCE, before the pin, the intrabar parity
+    # probe and the spec read it. ``H1``/``M1`` are accepted store aliases:
+    # ``find_dataset`` and ``JobSpec`` both resolve them to ``1h``/``1m``,
+    # but ``resolve_intrabar_timeframe`` matches ``TIMEFRAME_ORDER``
+    # literally — a raw alias resolved to "no intrabar frame" and skipped
+    # the intrabar parity probe while the spec still ran on the canonical
+    # timeframe, silently dropping an intrabar dataset pinned under another
+    # source.
+    timeframe = normalize_timeframe(str(timeframe or "").strip())
     entry = _spec_strategy_entry(strategy)
     if entry is None:
         return None, "strategy_unresolvable"

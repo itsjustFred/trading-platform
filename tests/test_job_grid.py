@@ -496,6 +496,36 @@ def test_probe_cell_job_spec_reason_intrabar_other_source(tmp_path):
     assert reason == "data_shape"
 
 
+def test_cell_job_spec_alias_timeframe_keeps_intrabar_parity_check(tmp_path):
+    """An alias spelling must not skip the intrabar parity probe.
+
+    ``H1`` is an accepted store alias of ``1h``: the data pin resolves it
+    through ``find_dataset`` and ``JobSpec`` canonicalises it, so the
+    routed job runs on ``1h``. ``resolve_intrabar_timeframe`` matches
+    ``TIMEFRAME_ORDER`` literally, so a raw ``H1`` used to resolve to "no
+    intrabar frame" and the 1m dataset stored only under another source
+    was silently dropped on the job path — while the same cell spelled
+    ``1h`` correctly stayed on the legacy path.
+    """
+    data_root = _intrabar_store(tmp_path, "other_src")
+    spec, reason = job_grid.probe_cell_job_spec(
+        **_cell_kwargs(data_root, timeframe="H1", modeling_resolution="1m")
+    )
+    assert spec is None
+    assert reason == "data_shape"
+
+
+def test_cell_job_spec_alias_timeframe_routes_when_intrabar_is_pinned(tmp_path):
+    """The same alias spelling still routes when the intrabar frame sits
+    under the pinned source — the check must tighten, not refuse aliases."""
+    data_root = _intrabar_store(tmp_path, "base_src")
+    spec = cell_job_spec(
+        **_cell_kwargs(data_root, timeframe="H1", modeling_resolution="1m")
+    )
+    assert spec is not None
+    assert spec.timeframes == ["1h"]
+
+
 def test_probe_cell_job_spec_reason_store_fault(store, monkeypatch):
     """A RAISED store/probe fault is ``store_fault`` — degraded pin
     coverage, NOT a data verdict and NOT a cell failure (the decided
