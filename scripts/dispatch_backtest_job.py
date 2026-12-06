@@ -15,12 +15,14 @@ stamped into the workflow's ``run-name``), watches it to completion and
 downloads the ``backtest-job-results`` artifact into ``--out`` — the same
 layout ``python -m runner.job run --spec ... --out DIR`` writes locally
 (job directories plus ``summary.json``). Every downloaded result
-directory must carry both ``job.json`` and ``result.json`` — a partial
-tree from a killed run is refused — and every ``job.json`` is verified
-against the dispatched spec BEFORE anything is copied into
-``--out``, and a non-empty ``--out`` is refused up front so stale job
-directories can never merge with a fresh download. A failed run still
-uploads its partial tree, so the script downloads it, prints the
+directory must carry the full ``run_job`` output set — a directory a
+killed run was still writing is refused, and then nothing is kept — and
+every ``job.json`` is verified against the dispatched spec BEFORE
+anything is copied into ``--out``; unless ``summary.json`` reports a
+failed run, every job the spec expands to must be present. A non-empty
+``--out`` is refused up front so stale job directories can never merge
+with a fresh download. A failed run still uploads the jobs that finished
+before the failure, so the script downloads them, prints the
 ``failed_jobs`` summary and exits non-zero. The default ``--out`` is
 ``<DATA_DIR>/backtest_jobs/<spec-name>``.
 
@@ -278,7 +280,9 @@ def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
     output set (a run killed mid-write leaves partial directories —
     #604), the set of result directories must match the ``summary.json``
     jobs index, and every ``job.json`` must re-validate to a job
-    ``expand_jobs(spec)`` produces.
+    ``expand_jobs(spec)`` produces. Unless ``summary.json`` reports a
+    failed run, the artifact must hold every job ``expand_jobs(spec)``
+    produces, not just a self-consistent subset.
     Both sides are compared as canonical ``model_dump_json`` payloads, the
     same serialization ``run_job`` writes. Runs on the extracted artifact
     inside the temp dir, before anything is copied into ``--out``.
@@ -290,6 +294,7 @@ def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
     # partial tree killed before either marker was written is just as
     # unverified as one killed between them (#604).
     result_dirs = _result_dirs_in(root)
+    found_jobs: set[str] = set()
     for directory in sorted(result_dirs):
         missing = [
             name
@@ -318,12 +323,14 @@ def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
                 "(strategy/symbol/timeframe/params differ) — refusing to "
                 "keep results that may belong to another run"
             )
+        found_jobs.add(canonical)
     # Every directory the run reported in summary.json must have arrived,
     # and nothing else may be present: a truncated upload that dropped a
     # whole result directory would otherwise pass as a complete result
     # set. summary.json is written atomically by run_jobs, so its jobs
     # index is authoritative for both completed and failed runs.
-    summary_dirs = _summary_job_dirs(root)
+    summary = _read_summary(root)
+    summary_dirs = _summary_job_dirs(summary)
     found_dirs = {directory.name for directory in result_dirs}
     if found_dirs != summary_dirs:
         raise JobSpecError(
@@ -331,18 +338,35 @@ def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
             f"match the {SUMMARY_JSON} jobs index {sorted(summary_dirs)} "
             "— refusing to keep an incomplete or foreign result tree"
         )
-
-
-def _summary_job_dirs(root: Path) -> set[str]:
-    """The job directory names ``summary.json`` reports for this artifact."""
-    try:
-        payload = json.loads(
-            (root / SUMMARY_JSON).read_text(encoding="utf-8")
+    # A self-consistent artifact can still be a subset of the dispatched
+    # spec: the run at --ref may expand or deduplicate it differently.
+    # run_jobs is fail-fast, so only a run that reports "failed" may hold
+    # fewer jobs than expand_jobs(spec); any other run_status must hold
+    # every one of them before the dispatch exits 0.
+    run_status = (
+        summary.get("run_status") if isinstance(summary, dict) else None
+    )
+    if run_status != "failed" and found_jobs != expected:
+        raise JobSpecError(
+            f"downloaded artifact holds {len(found_jobs)} of "
+            f"{len(expected)} jobs the dispatched spec expands to, but "
+            f"{SUMMARY_JSON} reports run_status {run_status!r} — refusing "
+            "to keep a result set that does not cover the spec"
         )
+
+
+def _read_summary(root: Path) -> object:
+    """The parsed ``summary.json`` of a downloaded artifact."""
+    try:
+        return json.loads((root / SUMMARY_JSON).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise JobSpecError(
             f"downloaded {SUMMARY_JSON} is not valid JSON: {exc}"
         ) from exc
+
+
+def _summary_job_dirs(payload: object) -> set[str]:
+    """The job directory names ``summary.json`` reports for this artifact."""
     jobs = payload.get("jobs") if isinstance(payload, dict) else None
     if not isinstance(jobs, list):
         raise JobSpecError(

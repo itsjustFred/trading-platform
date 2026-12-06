@@ -475,6 +475,54 @@ def test_missing_job_dir_is_refused(tmp_path, fake_gh, capsys) -> None:
     assert not out.exists() or not any(out.iterdir())
 
 
+def _subset_artifact(status: str) -> tuple[dict, dict[str, str]]:
+    """A self-consistent artifact holding only the first of two expanded jobs."""
+    spec = dict(_VALID_SPEC)
+    spec["params"] = [{"lookback": 20}, {"lookback": 50}]
+    jobs = expand_jobs(JobSpec.model_validate(spec))
+    assert len(jobs) == 2
+    files = {
+        "summary.json": _summary("job__a", status=status),
+        "job__a/job.json": jobs[0].model_dump_json(by_alias=True),
+        "job__a/result.json": "{}",
+        "job__a/stats.json": "{}",
+        "job__a/trades.parquet": "PAR1",
+    }
+    return spec, files
+
+
+@pytest.mark.parametrize("status", ["completed", "unknown"])
+def test_completed_run_missing_an_expanded_job_is_refused(
+    tmp_path, fake_gh, capsys, status
+) -> None:
+    # The artifact agrees with its own summary.json, yet the run claims it
+    # completed while one job the dispatched spec expands to is missing
+    # (e.g. --ref expands or dedups the spec differently). Every expanded
+    # job must be present before a completed run exits 0. A summary whose
+    # run_status is not "failed" is held to the same rule.
+    spec, files = _subset_artifact(status)
+    fake_gh(artifact_files=files)
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", json.dumps(spec), "--out", str(out)])
+    assert rc == 1
+    assert "1 of 2" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_failed_run_may_hold_a_subset_of_the_expanded_jobs(
+    tmp_path, fake_gh, capsys
+) -> None:
+    # run_jobs is fail-fast: a failed run keeps the jobs that finished
+    # before the failure, so a subset is the expected partial result.
+    spec, files = _subset_artifact("failed")
+    fake_gh(artifact_files=files, watch_fails=True)
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", json.dumps(spec), "--out", str(out)])
+    assert rc == 1
+    assert (out / "job__a" / "job.json").is_file()
+    assert "partial results" in capsys.readouterr().err
+
+
 def test_unexpected_dir_not_in_summary_is_refused(tmp_path, fake_gh, capsys) -> None:
     # The mirror case: a result directory the run never reported in
     # summary.json is foreign to this artifact and must not be kept.
