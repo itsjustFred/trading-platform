@@ -607,13 +607,13 @@ def _resting(order: object) -> bool:
     )
 
 
-def _poll_count(client: _FakeTradingClient) -> int:
-    """How many times the sweeps re-listed the working book (open pages).
+def _open_listing_count(client: _FakeTradingClient) -> int:
+    """How many ``status=open`` listings the sweeps paid for.
 
     ``_working_book_on_symbol`` and ``_list_working_book`` each make one
-    ``status=open`` page per poll of their verify window, so this counts the
-    polls a flatten or sweep actually paid for rather than one read and a
-    verdict (#606 mutation survivor).
+    ``status=open`` page (and one ``status=all`` page) per poll of their
+    verify window, so this counts how many polls a flatten or sweep actually
+    ran rather than one read and a verdict (#606 mutation survivor).
     """
     return len(
         [
@@ -1679,7 +1679,7 @@ def test_flatten_waits_out_a_single_legs_cancel_to_settle(monkeypatch) -> None:
     # way, but the abandon only counts as "waited out" if the book was
     # re-read once per poll. One read and a verdict would #569 a cancel
     # whose settle lands a poll later.
-    assert _poll_count(client) >= alpaca_module._CANCEL_VERIFY_ATTEMPTS
+    assert _open_listing_count(client) >= alpaca_module._CANCEL_VERIFY_ATTEMPTS
 
 
 def test_flatten_waits_out_a_take_profit_legs_cancel_to_settle(monkeypatch) -> None:
@@ -1703,7 +1703,7 @@ def test_flatten_waits_out_a_take_profit_legs_cancel_to_settle(monkeypatch) -> N
     assert problem.startswith("AAPL:orders-still-working:")
     assert client.close_calls == []
     assert client.submitted == []
-    assert _poll_count(client) >= alpaca_module._CANCEL_VERIFY_ATTEMPTS
+    assert _open_listing_count(client) >= alpaca_module._CANCEL_VERIFY_ATTEMPTS
 
 
 def test_the_orphan_sweep_waits_for_a_single_legs_cancel_to_settle(
