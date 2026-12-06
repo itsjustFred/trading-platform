@@ -15,6 +15,8 @@ interface StatCardProps {
   format?: "currency" | "percent" | "number" | "none";
   /** Required whenever format="percent": the scale the value arrives in. */
   percentScale?: PercentScale;
+  /** Tooltip on the value, e.g. the payload's missing reason for an em dash. */
+  title?: string;
 }
 
 const NEUTRAL_COLOR = "#c9d1d9";
@@ -42,6 +44,7 @@ export const StatCard = memo(function StatCard({
   color,
   format = "none",
   percentScale = "points",
+  title,
 }: StatCardProps) {
   const numVal = typeof value === "number" ? value : parseFloat(String(value ?? ""));
   // `Number.isFinite`, not `!Number.isNaN`: `Infinity` is not NaN, so the NaN
@@ -54,14 +57,19 @@ export const StatCard = memo(function StatCard({
   // Delegate to the shared formatter so this card cannot drift from the rest of
   // the UI. Formatting here directly meant a deliberate non-numeric label such
   // as "n/a" reached Math.abs/toLocaleString as NaN and rendered "$NaN".
-  const formatted =
-    format === "percent" && finite
-      ? `${(toPercentPoints(numVal, percentScale) ?? 0).toFixed(2)}%`
-      : format === "none"
-        ? unavailable
-          ? UNAVAILABLE_STAT_TEXT
-          : String(value)
-        : formatStatCardValue(value, format);
+  const percentPoints =
+    format === "percent" && finite ? toPercentPoints(numVal, percentScale) : null;
+  let formatted: string;
+  if (format === "percent") {
+    formatted =
+      percentPoints == null
+        ? UNAVAILABLE_STAT_TEXT
+        : `${percentPoints.toFixed(2)}%`;
+  } else if (format === "none") {
+    formatted = unavailable ? UNAVAILABLE_STAT_TEXT : String(value);
+  } else {
+    formatted = formatStatCardValue(value, format);
+  }
 
   return (
     <div
@@ -84,6 +92,7 @@ export const StatCard = memo(function StatCard({
         {label}
       </div>
       <div
+        title={title}
         style={{
           fontSize: "1.25rem",
           fontWeight: 700,

@@ -58,9 +58,12 @@ test("portfolio contributions render an absent win rate as a dash, not 0.00%", a
     ),
   );
 
-  // The neighbouring PSR, max-drawdown and CAGR cells all branch on `!= null`
-  // and print an em dash. Win rate fell through to `?? 0`, so a portfolio whose
-  // win rate could not be computed was listed as a measured 0.00% - a losing
-  // result that was never observed.
-  assert.match(source, /\{row\.win_rate != null[\s\S]{0,160}: "—"\}/);
+  // The neighbouring PSR, max-drawdown and CAGR cells print an em dash for an
+  // absent value. Win rate fell through to `?? 0`, so a portfolio whose win
+  // rate could not be computed was listed as a measured 0.00% - a losing
+  // result that was never observed. The cell now routes through
+  // formatContributionPercent, which returns "—" when the declared-scale
+  // conversion yields null.
+  assert.match(source, /formatContributionPercent\(row\.win_rate, "win_rate"/);
+  assert.match(source, /points == null\) return "—"/);
 });
