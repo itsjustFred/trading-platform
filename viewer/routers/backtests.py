@@ -754,7 +754,11 @@ def _delete_backtest_with_artifacts(backtest_id: str) -> dict[str, Any]:
             "database": "absent",
             "artifact": "absent",
         }
-    json_path = _vh._contained_asset_path(_vh.BACKTESTS_DIR, normalized_id, _vh.BACKTEST_TRADES_SUFFIX)
+    # The store owns the backtests path (#230 containment, same
+    # ``safe_path_segment`` + ``safe_join(..., refuse_symlinks=True)`` contract
+    # ``_contained_asset_path`` applies), so the delete route resolves its
+    # artifact through it too rather than keeping a second implementation.
+    json_path = backtest_store.artifact_path(normalized_id, backtests_dir=_vh.BACKTESTS_DIR)
     result = _vh._delete_asset_with_artifacts(
         normalized_id,
         kind="backtest",

@@ -180,6 +180,11 @@ _SAFE_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 def safe_path_segment(raw_id: object) -> str:
     """Normalize a client-supplied id to a single safe path segment.
 
+    The return value is a *segment* (never a ``Path``), and an **empty string
+    means "refused"** — not "no id given". Callers treat ``""`` as "build no
+    path" (:func:`shared.backtest_store.artifact_path` returns ``None`` for
+    it), so an empty result is a security decision, not a value.
+
     Returns ``""`` for blank ids and for anything that could participate in
     path traversal: separators, ``.``/``..`` segments, and characters outside
     ``[A-Za-z0-9._-]``. The result is still only a *segment* — callers join it
