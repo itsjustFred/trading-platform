@@ -594,15 +594,14 @@ def test_viewer_job_spec_declines_internal_gap_like_cmd_run(tmp_path):
     _write_gapped_parity_store(tmp_path)
     params = {**_VIEWER_PARAMS, "fee_rate": 0.001}
 
+    namespace = _cli_namespace(
+        data_dir=str(tmp_path),
+        output=str(tmp_path / "old.trades.json"),
+        fee_rate=None,
+        params=json.dumps(params),
+    )
     with pytest.raises(RuntimeError, match="internal gaps"):
-        cmd_run(
-            _cli_namespace(
-                data_dir=str(tmp_path),
-                output=str(tmp_path / "old.trades.json"),
-                fee_rate=None,
-                params=json.dumps(params),
-            )
-        )
+        cmd_run(namespace)
 
     assert (
         viewer_job_spec(_request(parameters=params), data_dir=tmp_path)

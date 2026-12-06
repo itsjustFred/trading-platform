@@ -4469,6 +4469,27 @@ def test_backtest_run_rejects_data_source(viewer_client, monkeypatch, tmp_path):
     assert "data_source" in response.json()["detail"]
 
 
+def test_backtest_run_refuses_full_account_risk_at_the_edge(viewer_client):
+    """#556: the API edge keeps the stricter ``risk_per_trade_pct`` bound
+    (``lt=1.0``) on purpose — a 100 % risk per trade is refused before the
+    handler, so every accepted request is also a valid ``JobSpec``. Pins the
+    boundary the public OpenAPI snapshot also carries."""
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": ["PARITY"],
+            "timeframe": "1h",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+            "risk_per_trade_pct": 1.0,
+        },
+    )
+
+    assert response.status_code == 422, response.text
+
+
 def test_legacy_command_covers_every_gate_request_field(
     viewer_client, monkeypatch, tmp_path
 ):
