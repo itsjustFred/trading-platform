@@ -70,6 +70,16 @@ runs:
         R2_ACCESS_KEY_ID: ${{ inputs.r2-access-key-id }}
         R2_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-access-key }}
         R2_ENDPOINT: ${{ inputs.r2-endpoint }}
+        # Every caller-supplied input reaches the script through the
+        # environment, never through ${{ }} interpolation inside run: —
+        # a metacharacter in an input would otherwise be shell code in the
+        # step that holds the R2 credentials.
+        FETCH_SYMBOLS: ${{ inputs.symbols }}
+        FETCH_TIMEFRAMES: ${{ inputs.timeframes }}
+        FETCH_PAIRS: ${{ inputs.pairs }}
+        FETCH_DEST: ${{ inputs.dest }}
+        FETCH_SOURCE: ${{ inputs.source }}
+        FETCH_BUCKET: ${{ inputs.bucket }}
       run: |
         set -euo pipefail
         # fetch_ohlcv imports shared.ohlcv_store, which needs the project's
@@ -81,21 +91,25 @@ runs:
           python_bin="${{ github.workspace }}/.venv/bin/python"
         fi
         fetch_args=(
-          --dest "${{ inputs.dest }}"
-          --source "${{ inputs.source }}"
-          --bucket "${{ inputs.bucket }}"
+          --dest "$FETCH_DEST"
+          --source "$FETCH_SOURCE"
+          --bucket "$FETCH_BUCKET"
         )
-        if [ -n "${{ inputs.pairs }}" ] && { [ -n "${{ inputs.symbols }}" ] || [ -n "${{ inputs.timeframes }}" ]; }; then
+        if [ -n "$FETCH_PAIRS" ] && { [ -n "$FETCH_SYMBOLS" ] || [ -n "$FETCH_TIMEFRAMES" ]; }; then
           echo "error: 'pairs' is mutually exclusive with 'symbols'/'timeframes'; pass one selection style only" >&2
           exit 1
         fi
-        if [ -n "${{ inputs.pairs }}" ]; then
-          fetch_args+=(--pairs "${{ inputs.pairs }}")
+        if [ -n "$FETCH_PAIRS" ]; then
+          fetch_args+=(--pairs "$FETCH_PAIRS")
         else
           fetch_args+=(
-            --symbols "${{ inputs.symbols }}"
-            --timeframes "${{ inputs.timeframes }}"
+            --symbols "$FETCH_SYMBOLS"
+            --timeframes "$FETCH_TIMEFRAMES"
           )
         fi
         data_root="$("$python_bin" -m scripts.ci.fetch_ohlcv "${fetch_args[@]}")"
+        case "$data_root" in
+          *$'\n'*|*$'\r'*) echo "fetch_ohlcv returned a multi-line data root" >&2; exit 1 ;;
+          *) ;;
+        esac
         echo "data-root=${data_root}" >> "$GITHUB_OUTPUT"
