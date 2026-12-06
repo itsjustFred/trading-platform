@@ -103,8 +103,12 @@ def test_core_stats_payload_handles_empty_trade_list():
 
     payload = core._stats_payload_from_result(_result([]))
 
-    assert payload["best_trade"] == 0
-    assert payload["worst_trade"] == 0
+    # No closed trades: the extremes and averages are unmeasured (null),
+    # while the win/loss counts are measured zeros (G22).
+    assert payload["best_trade"] is None
+    assert payload["worst_trade"] is None
+    assert payload["avg_winner"] is None
+    assert payload["avg_loser"] is None
     assert payload["winners"] == 0
     assert payload["losers"] == 0
 
@@ -528,6 +532,22 @@ def test_quick_stats_keep_undefined_ratios_absent():
     assert payload["max_drawdown_pct"] == 0
 
 
+def test_quick_stats_zero_capital_keeps_return_unknown():
+    """``initial_capital <= 0`` makes the return ratio unmeasurable (G22).
+
+    Dividing by a non-positive capital is not a measured 0% return: both
+    ``total_return`` and ``net_profit_pct`` must publish null.
+    """
+    from viewer import core
+
+    payload = core._quick_stats_and_equity(
+        [{"net_pnl": 50.0}], 0.0, "2021-01-01", "2021-02-01"
+    )
+
+    assert payload["total_return"] is None
+    assert payload["net_profit_pct"] is None
+
+
 def test_quick_stats_keep_undefined_drawdown_absent():
     """A null ``max_drawdown_pct`` is unmeasured, not a measured 0% drawdown.
 
@@ -593,6 +613,330 @@ def test_backtest_all_item_keeps_unmeasured_return_and_drawdown_null():
 
     assert item["total_return"] is None
     assert item["max_drawdown"] is None
+
+
+def test_backtest_list_items_carry_the_ruined_flag():
+    """`/api/backtests` and `/api/backtests/all` must not drop `ruined`.
+
+    `shared/backtest_store` records `ruined` in the meta so list consumers can
+    tell a liquidated run from a measured one; both output mappers used to
+    drop the field, so a ruined run ranked like a normal result (HR-K11).
+    """
+
+    meta = {
+        "id": "ruined-list",
+        "symbols": ["X"],
+        "timeframe": "1d",
+        "ruined": True,
+        "total_return": None,
+        "sharpe_ratio": None,
+    }
+
+    summary = viewer.routers.backtests._backtest_summary_from_meta(meta)
+    assert summary["ruined"] is True
+
+    item = viewer.routers.backtests._backtest_all_item_from_meta(meta)
+    assert item["ruined"] is True
+
+    # A run without the flag (legacy artifact) reads as not ruined — on both
+    # mappers, not just the "all" one.
+    legacy_meta = {"id": "legacy", "symbols": ["X"], "timeframe": "1d"}
+    legacy_summary = viewer.routers.backtests._backtest_summary_from_meta(legacy_meta)
+    assert legacy_summary["ruined"] is False
+    legacy = viewer.routers.backtests._backtest_all_item_from_meta(legacy_meta)
+    assert legacy["ruined"] is False
+
+
+def test_stats_payload_total_return_present_null_stays_null():
+    """A recorded ``total_return: null`` is unmeasured, not a cue to recompute.
+
+    The net/capital fallback exists only for artifacts that never recorded
+    the key; a producer that wrote an explicit null (e.g. a ruined run whose
+    return is undefined) must keep it null rather than get a computed guess
+    published as if it were measured (hist-cubic-2-172).
+    """
+    from viewer import core
+
+    result = _result(_trades())
+    result.stats = {
+        "total_pnl": 1000.0,
+        "total_return": None,
+        # Canonical keys present so the persisted stats are used as-is: the
+        # producer recorded an explicit null without naming the metric in
+        # ``undefined_metrics``.
+        "sharpe_ratio": 0.5,
+        "cagr": 0.1,
+        "max_drawdown_pct": 0.2,
+    }
+
+    payload = core._stats_payload_from_result(result)
+
+    assert payload["total_return"] is None
+    # And the null carries its reason: recorded-as-unmeasured, not a bare dash.
+    assert payload["missing_reasons"]["total_return"] == "recorded as unmeasured"
+
+
+def test_stats_payload_missing_reasons_explain_null_stats():
+    """Every null stat carries why it is missing (G22 value-or-reason)."""
+    from viewer import core
+
+    result = _result(_trades())
+    result.stats = {
+        "total_pnl": 0.0,
+        "total_return": 0.0,
+        "cagr": None,
+        "max_drawdown_pct": 0.0,
+        "sharpe_ratio": None,
+        "sortino_ratio": None,
+        "calmar_ratio": None,
+        "psr": None,
+        "p_value": None,
+        "undefined_metrics": [
+            "cagr",
+            "sharpe_ratio",
+            "sortino_ratio",
+            "calmar_ratio",
+            "psr",
+            "p_value",
+        ],
+    }
+
+    payload = core._stats_payload_from_result(result)
+    reasons = payload["missing_reasons"]
+
+    for key in ("sharpe", "sortino", "calmar", "cagr", "psr", "p_value"):
+        assert reasons[key] == "the engine could not compute this metric"
+    # Measured stats get no reason.
+    assert "net_profit" not in reasons
+    assert "win_rate" not in reasons
+
+
+def test_stats_payload_missing_reasons_name_the_ruin():
+    from viewer import core
+
+    result = _result(_trades())
+    result.stats = {
+        "total_pnl": 0.0,
+        "total_return": None,
+        "cagr": None,
+        "max_drawdown_pct": 0.0,
+        "sharpe_ratio": None,
+        "psr": None,
+        "ruined": True,
+        "undefined_metrics": ["sharpe_ratio", "psr", "total_return"],
+    }
+
+    payload = core._stats_payload_from_result(result)
+    reasons = payload["missing_reasons"]
+
+    assert "ruined run" in reasons["sharpe"]
+    assert "ruined run" in reasons["total_return"]
+
+
+def test_stats_payload_total_return_falls_back_only_when_key_absent():
+    """The net/capital fallback still serves artifacts without the key."""
+    from viewer import core
+
+    result = _result([])
+    result.stats = {
+        "total_pnl": 1000.0,
+        "sharpe_ratio": 0.5,
+        "cagr": 0.1,
+        "max_drawdown_pct": 0.2,
+    }
+    result.meta.initial_capital = 100000.0
+
+    payload = core._stats_payload_from_result(result)
+
+    assert payload["total_return"] == 0.01
+
+
+def test_stats_payload_total_return_non_finite_stays_null():
+    """A recorded but unreadable total_return is unmeasured, not a guess (G22)."""
+    from viewer import core
+
+    for bad in (float("nan"), float("inf"), "not-a-number", True):
+        result = _result(_trades())
+        result.stats = {
+            "total_pnl": 1000.0,
+            "total_return": bad,
+            "sharpe_ratio": 0.5,
+            "cagr": 0.1,
+            "max_drawdown_pct": 0.2,
+        }
+        result.meta.initial_capital = 100000.0
+
+        payload = core._stats_payload_from_result(result)
+
+        assert payload["total_return"] is None, f"{bad!r} must not become a guess"
+
+
+def test_stats_payload_to_metric_map_is_pinned():
+    """Pin the payload->producer spelling map against silent drift (G22).
+
+    ``runner/stats.py`` owns the ``undefined_metrics`` spellings; this map is
+    the only link between a null payload key and its reason. Pinning the whole
+    dict means an accidental edit fails here instead of degrading every
+    reason to "not measured".
+    """
+    from viewer import core
+
+    assert core._STATS_PAYLOAD_TO_METRIC == {
+        "sharpe": "sharpe_ratio",
+        "sortino": "sortino_ratio",
+        "calmar": "calmar_ratio",
+        "cagr": "cagr",
+        "max_drawdown_pct": "max_drawdown_pct",
+        "psr": "psr",
+        "p_value": "p_value",
+        "win_rate": "win_rate",
+        "profit_factor": "profit_factor",
+        "total_return": "total_return",
+        "net_profit": "total_pnl",
+        "net_profit_pct": "total_pnl",
+        "avg_trade_pnl": "total_pnl",
+        "expectancy": "total_pnl",
+        "best_trade": "total_pnl",
+        "worst_trade": "total_pnl",
+        "avg_winner": "total_pnl",
+        "avg_loser": "total_pnl",
+    }
+
+    # Producer-side pin: every mapped spelling must be a canonical
+    # ``BacktestStats`` field — a name ``runner/stats.py`` can actually write
+    # and name in ``undefined_metrics``. A rename there would otherwise
+    # degrade every reason to "not measured" while the dict-equality assert
+    # above still passes.
+    from dataclasses import fields
+
+    from shared.models import BacktestStats
+
+    canonical = {f.name for f in fields(BacktestStats)}
+    assert set(core._STATS_PAYLOAD_TO_METRIC.values()) <= canonical
+
+    # Producer-side pin: every mapped spelling must appear in
+    # ``runner/stats.py`` — as an ``undefined_metrics`` literal or a
+    # ``BacktestStats`` kwarg — so a rename there fails here instead of
+    # silently degrading every reason to "not measured".
+    import pathlib
+    import re
+
+    stats_source = pathlib.Path("runner/stats.py").read_text(encoding="utf-8")
+    for spelling in core._STATS_PAYLOAD_TO_METRIC.values():
+        assert re.search(rf"\b{re.escape(spelling)}\b", stats_source), (
+            f"{spelling} is not emitted by runner/stats.py"
+        )
+
+
+def test_stats_payload_win_rate_and_profit_factor_stay_unknown():
+    """No-trade runs must not publish coerced 0 for unmeasured ratios (G22)."""
+    from viewer import core
+
+    result = _result([])
+    result.stats = {
+        "total_pnl": 0.0,
+        "total_return": 0.0,
+        # Canonical keys present so the persisted stats are used as-is.
+        "sharpe_ratio": None,
+        "cagr": None,
+        "max_drawdown_pct": None,
+        "win_rate": None,
+        "profit_factor": None,
+        "undefined_metrics": ["win_rate", "profit_factor"],
+    }
+
+    payload = core._stats_payload_from_result(result)
+
+    assert payload["win_rate"] is None
+    assert payload["profit_factor"] is None
+    reasons = payload["missing_reasons"]
+    assert reasons["win_rate"] == "the engine could not compute this metric"
+    assert reasons["profit_factor"] == "the engine could not compute this metric"
+
+
+def test_stats_payload_no_trade_run_keeps_ratios_unknown():
+    """A real no-trade run must not publish the producer's coerced 0 (G22).
+
+    ``runner/stats.py``'s no-trades branch sets ``win_rate = 0.0`` /
+    ``profit_factor = 0.0`` without naming them in ``undefined_metrics``, so
+    the payload cannot rely on the producer's refusal list: zero closed
+    trades is itself the reason they are unmeasured.
+    """
+    from viewer import core
+
+    result = _result([])
+    result.stats = {
+        "total_trades": 0,
+        "total_pnl": 0.0,
+        "total_return": 0.0,
+        # Exactly what compute_stats publishes for a run that never traded.
+        "win_rate": 0.0,
+        "profit_factor": 0.0,
+    }
+
+    payload = core._stats_payload_from_result(result)
+
+    assert payload["win_rate"] is None
+    assert payload["profit_factor"] is None
+    assert payload["expectancy"] is None
+    # Trade extremes and win/loss averages are closed-trade derived too:
+    # a no-trade run must not publish the producer's coerced 0 for them.
+    for key in ("best_trade", "worst_trade", "avg_winner", "avg_loser"):
+        assert payload[key] is None, key
+    reasons = payload["missing_reasons"]
+    assert reasons["win_rate"] == "no closed trades to measure"
+    assert reasons["profit_factor"] == "no closed trades to measure"
+    assert reasons["expectancy"] == "no closed trades to measure"
+    for key in ("best_trade", "worst_trade", "avg_winner", "avg_loser"):
+        assert reasons[key] == "no closed trades to measure", key
+
+
+def test_stats_payload_all_winners_profit_factor_is_unbounded():
+    """Trades but no losers: profit factor is unbounded, not unmeasured (S2)."""
+    from viewer import core
+
+    result = _result([_trade(1, 100.0), _trade(2, 50.0)])
+    result.stats = {
+        "total_trades": 2,
+        "total_pnl": 150.0,
+        "total_return": 0.0015,
+        "sharpe_ratio": 1.0,
+        "cagr": 0.1,
+        "max_drawdown_pct": -1.0,
+    }
+
+    payload = core._stats_payload_from_result(result)
+
+    assert payload["profit_factor"] is None
+    assert (
+        payload["missing_reasons"]["profit_factor"]
+        == "no losing trades: profit factor unbounded"
+    )
+
+
+def test_stats_payload_missing_trade_rows_get_their_own_reason():
+    """Producer counted trades but no rows loaded: not "no trades" (S3)."""
+    from viewer import core
+
+    result = _result([])
+    result.stats = {
+        "total_trades": 4,
+        "total_pnl": 120.0,
+        "total_return": 0.0012,
+        "sharpe_ratio": None,
+        "cagr": None,
+        "max_drawdown_pct": None,
+    }
+
+    payload = core._stats_payload_from_result(result)
+
+    assert payload["total_trades"] == 4
+    assert payload["win_rate"] is None
+    assert payload["profit_factor"] is None
+    for key in ("win_rate", "profit_factor", "expectancy", "best_trade"):
+        assert payload["missing_reasons"][key] == (
+            "closed trades were recorded but their rows are unavailable"
+        ), key
 
 
 def test_backtest_all_item_keeps_measured_return_and_drawdown():
