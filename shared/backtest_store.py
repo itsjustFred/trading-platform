@@ -3,6 +3,13 @@
 Split out of ``shared/database.py`` by owner: everything that reads or writes
 the backtest/portfolio/grid tables lives here. Engine, session and migrations
 stay in ``shared.db.core``; live-state storage lives under ``live_runner/``.
+
+Concurrency assumption: one writer per backtest id. ``save``,
+``save_result_to_sqlite`` and ``import_artifact`` all write whole rows, and
+the JSON→SQLite imports are check-then-act, so two concurrent writers for the
+same id can both pass a "does the row exist" check and both write. The
+outcome is a correct row either way (the writes are upserts) at the cost of
+duplicate work; nothing here enforces mutual exclusion.
 """
 
 from __future__ import annotations

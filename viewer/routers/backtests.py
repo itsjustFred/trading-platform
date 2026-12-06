@@ -3541,7 +3541,20 @@ async def run_backtest_signals(payload: BacktestRunSignalsRequest) -> dict[str, 
                 report_stage(handle, percent=96.0, message=_vh.SAVING_RESULTS_MESSAGE)
                 _vh.BACKTESTS_DIR.mkdir(parents=True, exist_ok=True)
                 output_path = _vh.BACKTESTS_DIR / f"{result.meta.id}.trades.json"
-                backtest_store.save(result, path=output_path)
+                try:
+                    backtest_store.save(result, path=output_path)
+                except backtest_store.BacktestSqlitePersistError as exc:
+                    # The artifact landed; only the row is missing. Same rule as
+                    # the CLI and grid paths: a transient SQLite lock must not
+                    # fail a replay that succeeded — the store is JSON-only
+                    # until the next import, and the viewer's read path serves
+                    # the artifact.
+                    logger.warning(
+                        "Signal replay %s persisted to JSON but not SQLite: %s",
+                        result.meta.id,
+                        exc,
+                        exc_info=True,
+                    )
                 _vh._upsert_backtest_meta_cache(result.meta.id)
                 compact_result = {
                     "output_path": str(output_path),

@@ -538,7 +538,15 @@ def _load_result(backtest_id: str) -> BacktestResult | None:
     try:
         return backtest_store.load(backtest_id, backtests_dir=BACKTESTS_DIR)
     except Exception as exc:
-        logger.warning("Could not load fallback JSON backtest %s: %s", backtest_id, exc)
+        # The type name rides along: a ``ValueError`` (path escape), an
+        # ``OSError`` (disk) and a ``JSONDecodeError`` (corrupt artifact) all
+        # end up here, and the message alone does not tell them apart.
+        logger.warning(
+            "Could not load fallback JSON backtest %s: %s: %s",
+            backtest_id,
+            type(exc).__name__,
+            exc,
+        )
         return None
 
 def _validated_task_id(task_id: str) -> str:

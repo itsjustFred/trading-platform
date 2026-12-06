@@ -395,10 +395,21 @@ def cmd_run(args):
         )
     except backtest_store.BacktestSqlitePersistError as exc:
         logger.warning("Could not persist backtest to SQLite: %s", exc, exc_info=True)
-    logger.info(
-        "Result: %d trades, total PnL: $%.2f", len(result.trades), sum(t.pnl for t in result.trades)
-    )
-    logger.info("Saved to: %s", output_path)
+        # The artifact is on disk; the row is not. A standalone CLI user reads
+        # "Saved to:" as a fully persisted run, and the corpus scripts treat
+        # this same error as a failure, so say what actually persisted. The
+        # line still starts with a path the viewer's parser recognises — it
+        # needs the artifact, not the row.
+        logger.info(
+            "Saved to: %s (SQLite persistence failed - run `migrate_json_to_sqlite` "
+            "to back-fill the row)",
+            output_path,
+        )
+    else:
+        logger.info(
+            "Result: %d trades, total PnL: $%.2f", len(result.trades), sum(t.pnl for t in result.trades)
+        )
+        logger.info("Saved to: %s", output_path)
     _emit_progress(progress_callback, 100.0, f"Completed - {len(result.trades)} trades found")
 
 

@@ -779,6 +779,43 @@ def test_cmd_run_native_defaults_signal_exit_fill_next_open(monkeypatch, tmp_pat
     assert payload["meta"]["signal_exit_fill"] == "next_open"
 
 
+def test_cmd_run_survives_sqlite_persist_failure(monkeypatch, tmp_path: Path, caplog):
+    """A locked SQLite must not fail a CLI run that wrote its artifact.
+
+    ``backtest_store.save`` writes the artifact first, so a failing row write
+    raises ``BacktestSqlitePersistError`` with the JSON already on disk. The
+    CLI keeps the pre-S04 semantics (best-effort SQLite): it warns, completes,
+    and its "Saved to:" line says the row is missing so a standalone user does
+    not read it as a fully persisted run.
+    """
+    output_path = tmp_path / "cli-demo.trades.json"
+    monkeypatch.setattr(runner_cli, "get_engine", lambda _: _DummyEngine())
+    monkeypatch.setattr(runner_cli, "ensure_backtest_data", lambda **_kwargs: [])
+
+    real_save = runner_cli.backtest_store.save
+
+    def save_without_sqlite(result, **kwargs):
+        kwargs["sqlite"] = False
+        written = real_save(result, **kwargs)
+        raise runner_cli.backtest_store.BacktestSqlitePersistError(
+            "database is locked"
+        )
+
+    monkeypatch.setattr(runner_cli.backtest_store, "save", save_without_sqlite)
+
+    with caplog.at_level("INFO", logger="runner.cli"):
+        runner_cli.cmd_run(_cmd_run_args(output_path, engine="pynecore"))
+
+    assert output_path.is_file()
+    assert any(record.levelname == "WARNING" and "database is locked" in record.message for record in caplog.records)
+    assert any(
+        record.levelname == "INFO"
+        and "SQLite persistence failed" in record.message
+        and "Saved to:" in record.message
+        for record in caplog.records
+    )
+
+
 def test_cmd_run_progress_stdout_emits_progress_lines(monkeypatch, tmp_path: Path, capsys):
     """``--progress-stdout`` must print ``PROGRESS:<pct>:<msg>`` lines —
     the viewer's task log parses them."""

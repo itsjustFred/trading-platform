@@ -648,9 +648,16 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
         )
     except backtest_store.BacktestSqlitePersistError as exc:
         logger.warning("Could not persist grid cell to SQLite: %s", exc, exc_info=True)
+        sqlite_persisted = False
+    else:
+        sqlite_persisted = True
 
     return {
         "grid_identity": identity["fingerprint"],
+        # A cell whose JSON landed but whose row did not is not a failure —
+        # the corpus scripts treat the same error as one — but the caller
+        # cannot tell from status/returncode alone, so the flag rides along.
+        "sqlite_persisted": sqlite_persisted,
         **({"auto_downloaded_data": downloaded} if downloaded else {}),
     }
 

@@ -185,6 +185,12 @@ def safe_path_segment(raw_id: object) -> str:
     ``[A-Za-z0-9._-]``. The result is still only a *segment* — callers join it
     onto a base and containment-check the join (e.g. :func:`safe_join`),
     because a segment that passes here can still name a symlink.
+
+    On the dots: ``.`` and ``..`` are refused only as *whole segments*, which
+    is all a single-segment id can be — there is no separator left for them to
+    mean "parent" or "self" with, and the join is contained anyway. A dot
+    *inside* a name (``file.name``, ``a..b``) is a legitimate character and
+    stays.
     """
     normalized = str(raw_id or "").strip()
     if not normalized or normalized in {".", ".."}:
