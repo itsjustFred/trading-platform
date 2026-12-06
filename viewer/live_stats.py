@@ -232,13 +232,14 @@ def _live_unpriced_fill_count(rows: list[dict[str, Any]]) -> int:
         if action not in ("buy", "sell"):
             continue
         qty_raw = row.get("filled_qty")
+        if qty_raw is None:
+            continue
         qty = safe_float(qty_raw, 0.0)
         # A quantity that cannot be read as a finite number is corrupt, not
         # zero: safe_float would fold it to 0.0 and the fill would slip
         # through the quantity gate uncounted while still having moved the
         # position. Count it as unpriced so pnl_complete fails closed.
-        qty_corrupt = not math.isfinite(safe_float(qty_raw, float("nan")))
-        if qty_corrupt:
+        if not math.isfinite(safe_float(qty_raw, float("nan"))):
             count += 1
             continue
         if abs(qty) <= 0.0:
