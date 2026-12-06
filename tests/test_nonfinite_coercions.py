@@ -990,6 +990,23 @@ def test_native_engine_partial_nan_close_degrades_not_aborts() -> None:
     assert math.isnan(engine._mark_to_market_equity(row))
 
 
+def test_bar_price_nan_cell_stays_unpriced_not_refused() -> None:
+    """``bar_price``'s NaN carve-out is load-bearing: the store allows a
+    NaN cell in every OHLC position (the missing-bar convention), so a NaN
+    cell returns NaN — unpriced — while bool/±inf/unparseable stay corrupt
+    and refuse. Guards the deliberate divergence from
+    ``intrabar_price``'s ``None`` convention against a future "collapse
+    ``bar_price`` into ``parse_money``" cleanup (pre-mortem
+    load-bearing-default)."""
+    from runner.engines._shared import bar_price
+
+    assert math.isnan(bar_price(_ohlcv_row(close=NAN), "close"))
+    assert math.isnan(bar_price(_ohlcv_row(high=NAN), "high"))
+    for bad in (True, np.bool_(True), INF, NINF, "abc"):
+        with pytest.raises(ValueError):
+            bar_price(_ohlcv_row(close=bad), "close")
+
+
 def _spread_engine():
     from runner.engine import TradeEngine
     from runner.engines.base import BacktestConfig
@@ -1400,6 +1417,21 @@ def test_shared_ask_helpers_refuse_corrupt_cells() -> None:
     with pytest.raises(ValueError, match="spread") as exc_info:
         resolve_bar_spread(unparseable_spread_row, "spread")
     assert "2024-01-01" in str(exc_info.value)
+
+
+def test_frame_has_ask_side_stays_two_sided_on_corrupt_cells() -> None:
+    """``frame_has_ask_side`` is deliberately a presence probe: a boolean
+    ``ask_*`` cell keeps the frame "two-sided" while the per-row
+    :func:`has_ask_side` read refuses the corrupt cell — so a future
+    try/except around ask-side resolution cannot quietly degrade the frame
+    to one-sided pricing while the frame-level predicate still advertises
+    two-sided (pre-mortem invisible-invariant)."""
+    from runner.engines._shared import frame_has_ask_side, has_ask_side
+
+    frame = pd.DataFrame([_ohlcv_row(ask_high=True), _ohlcv_row()])
+    assert frame_has_ask_side(frame) is True
+    with pytest.raises(ValueError, match="ask_high"):
+        has_ask_side(frame.iloc[0])
 
 
 # ── #615 follow-up: pin the READ field, not just the refusal ─────────────────
