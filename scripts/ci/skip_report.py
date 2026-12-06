@@ -199,6 +199,9 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # engine end-to-end (differential vs the legacy engine path), so a
         # silent skip would hide money-path breakage behind grid plumbing.
         r"^tests\.test_job_grid",
+        # test_job_viewer drives the same run_job money path through the
+        # viewer dispatch contract; a silent skip would hide engine breakage.
+        r"^tests\.test_job_viewer",
         # test_run_request pins the shared EngineRunRequest -> BacktestConfig
         # builder against each legacy call site's kwargs; a silent skip would
         # hide config drift on the money path.

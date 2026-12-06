@@ -67,6 +67,7 @@ from runner.engines._shared import frame_has_ask_side
 from runner.engines.base import (
     VALID_RESOLUTIONS,
     BacktestConfig,
+    ProgressCallback,
     resolve_strategy_parameters,
 )
 from runner.engines.rules import BacktestRuleSet
@@ -141,6 +142,15 @@ class DatasetContentDriftError(ManifestMismatchError):
     catches it, while callers that fall back to an unpinned path can tell
     data drift (the run's inputs moved under it) from a manifest race.
     """
+
+
+def emit_progress_stdout(percent: float, message: str) -> None:
+    """Emit one ``PROGRESS:<percent>:<message>`` line on stdout.
+
+    Shared by ``runner.cli run --progress-stdout`` and ``runner.job_viewer``
+    so the viewer's task-log parser sees one wire format (#556).
+    """
+    print(f"PROGRESS:{percent:.2f}:{message}", flush=True)
 
 
 def _normalize_spec_timeframe(value: Any) -> str:
@@ -913,6 +923,37 @@ def _engine_parameters(job: JobSpec, strategy_path: Path) -> dict[str, Any]:
     return {**parameters, **cost_params}
 
 
+def _engine_run_request(
+    job: JobSpec,
+    data_root: Path,
+    parameters: dict[str, Any],
+) -> EngineRunRequest:
+    """The ``EngineRunRequest`` one expanded job resolves to.
+
+    Extracted so parity checks (and the viewer dispatch tests, #556) can
+    build the spec side's request without running the engine.
+    """
+    return EngineRunRequest(
+        engine_name=_ENGINE_REGISTRY_NAMES[job.engine],
+        strategy_name=job.strategy,
+        symbols=(job.symbols[0],),
+        timeframe=job.timeframes[0],
+        start_date=job.range.start.isoformat(),
+        end_date=job.range.end.isoformat(),
+        warmup_start=job.warmup_start,
+        initial_capital=job.initial_capital,
+        risk_per_trade_pct=job.risk_per_trade_pct,
+        max_position_exposure_pct=job.max_position_exposure_pct,
+        max_leverage=job.max_leverage,
+        modeling_resolution=job.modeling_resolution,
+        signal_exit_fill=job.signal_exit_fill,
+        data_dir=str(data_root),
+        data_source=job.data.source,
+        parameters=parameters,
+        rules=job.rules,
+    )
+
+
 def _require_single_job(spec: JobSpec) -> JobSpec:
     jobs = expand_jobs(spec)
     if len(jobs) != 1:
@@ -1125,6 +1166,7 @@ def run_job(
     *,
     data_dir: str | Path = "",
     strategies_dir: str | Path = DEFAULT_STRATEGIES_DIR,
+    progress_callback: ProgressCallback | None = None,
 ) -> JobResult:
     """Run ONE expanded job spec and write ``trades.parquet`` + ``stats.json``.
 
@@ -1134,6 +1176,11 @@ def run_job(
     ``shared.ohlcv_store`` under ``data_dir`` (default ``DATA_DIR``), and the
     source's ``manifest.json`` must hash to ``spec.data.manifest_sha`` before
     any engine work starts.
+
+    ``progress_callback``, when given, is forwarded to ``engine.run`` and
+    receives ``(percent, message)`` updates; the viewer's child process
+    passes :func:`emit_progress_stdout` so its task log sees ``PROGRESS:``
+    lines.
     """
     job = _require_single_job(spec)
     if job.engine == _ENGINE_MT5:
@@ -1208,26 +1255,27 @@ def run_job(
     # ``fills: bid_ask`` is a contract, not a hope: the spec declares buys
     # fill at ask and sells at bid, which is only true when the loaded frame
     # is two-sided. Probe the exact frame the engine will load (same store
-    # entry, same window) and refuse BEFORE engine work when it carries no
-    # usable ask_* quote columns — a silent degrade to bid == ask would
-    # publish bid_ask-labelled outputs for single-price fills.
+    # entry, same window) and refuse BEFORE engine work when it is empty or
+    # carries no usable ask_* quote columns — a silent degrade to bid == ask
+    # (or a late empty-frame engine failure) would publish bid_ask-labelled
+    # outputs for single-price fills.
     if job.fills == FILLS_BID_ASK:
         probe = ohlcv_store.read_frame(
             entry,
             start=job.range.start.isoformat(),
             end=job.range.end.isoformat(),
         )
-        if not probe.empty and not frame_has_ask_side(probe):
+        if probe.empty or not frame_has_ask_side(probe):
             # ``ManifestMismatchError`` (a ``JobSpecError``) so grid cells
             # fall back to the legacy path on this data-shape race too —
             # the spec contract is unhonourable for THIS data, not wrong.
             raise ManifestMismatchError(
                 f"fills: bid_ask requires a two-sided frame for "
                 f"{symbol}/{timeframe} under source {job.data.source!r}, but "
-                "the loaded data carries no usable ask_* quote columns "
-                "(single-price feed). Point data.source at a two-sided "
-                "store or fix the dataset; run_job does not degrade fills "
-                "silently."
+                "the probed window is empty or carries no usable ask_* quote "
+                "columns (single-price feed or missing data). Point "
+                "data.source at a two-sided store or fix the dataset; "
+                "run_job does not degrade fills silently."
             )
 
     strategy_path = resolve_strategy_path(job.strategy, strategies_dir)
@@ -1240,32 +1288,16 @@ def run_job(
 
     parameters = _engine_parameters(job, strategy_path)
     engine, config = build_engine_run(
-        EngineRunRequest(
-            engine_name=_ENGINE_REGISTRY_NAMES[job.engine],
-            strategy_name=job.strategy,
-            symbols=(symbol,),
-            timeframe=timeframe,
-            start_date=job.range.start.isoformat(),
-            end_date=job.range.end.isoformat(),
-            warmup_start=job.warmup_start,
-            initial_capital=job.initial_capital,
-            risk_per_trade_pct=job.risk_per_trade_pct,
-            max_position_exposure_pct=job.max_position_exposure_pct,
-            max_leverage=job.max_leverage,
-            modeling_resolution=job.modeling_resolution,
-            signal_exit_fill=job.signal_exit_fill,
-            data_dir=str(data_root),
-            data_source=job.data.source,
-            parameters=parameters,
-            rules=job.rules,
-        )
+        _engine_run_request(job, data_root, parameters)
     )
     assert_slippage_supported(engine.name, parameters)
     errors = engine.validate_config(config)
     if errors:
         raise JobSpecError("; ".join(errors))
 
-    result = engine.run(config, str(strategy_path))
+    result = engine.run(
+        config, str(strategy_path), progress_callback=progress_callback
+    )
     # The pre-run pin above only proves the manifest at spec start; a
     # sibling grid cell's auto-download can rewrite it while the engine
     # reads frames. Re-verify before persisting so a drifted run fails

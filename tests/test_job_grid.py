@@ -21,11 +21,11 @@ from runner.engines.registry import get_engine
 from runner.job_grid import cell_job_spec, run_cell_job
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared import ohlcv_store
-from tests.helpers import tiled_two_sided_ohlcv_frame
+from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
 
 
 def _two_sided_frame(periods: int = 1500) -> pd.DataFrame:
-    return tiled_two_sided_ohlcv_frame(periods=periods)
+    return two_sided_ohlcv_frame(deterministic_ohlcv_frame(periods=periods))
 
 
 def _single_price_frame(periods: int = 800) -> pd.DataFrame:
