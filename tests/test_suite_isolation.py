@@ -1728,6 +1728,67 @@ def test_an_opted_in_child_runs_unguarded_with_a_warning(
     assert "unguarded" in warnings[0]
 
 
+def _broken_guard_env(tmp_path: Path, guard_source: str, **kwargs) -> dict[str, str]:
+    broken_repo = tmp_path / "broken-repo"
+    (broken_repo / "tests").mkdir(parents=True)
+    (broken_repo / "tests" / "conftest.py").write_text(guard_source, encoding="utf-8")
+    no_pytest = tmp_path / "no-pytest"
+    no_pytest.mkdir()
+    (no_pytest / "pytest.py").write_text(
+        "raise ImportError('pytest is unavailable in this interpreter')\n",
+        encoding="utf-8",
+    )
+    env = sandboxed_env(PYTHONPATH=str(no_pytest), **kwargs)
+    env[suite_conftest.CHILD_REPO_ROOT_ENV_VAR] = str(broken_repo)
+    return env
+
+
+def test_the_unguarded_opt_in_does_not_reach_a_grandchild(tmp_path: Path) -> None:
+    """The opt-in covers only the process the test started (#639 pre-mortem).
+
+    An opted-in child that starts another Python process must not hand it an
+    unguarded pass: the grandchild's failed guard exits 70 like any other.
+    """
+    env = _broken_guard_env(
+        tmp_path,
+        "raise ImportError('deliberately broken guard')\n",
+        allow_unguarded_child=True,
+    )
+    script = (
+        "import os, subprocess, sys\n"
+        "r = subprocess.run([sys.executable, '-c', 'print(1)'], env=dict(os.environ))\n"
+        "print('GRANDCHILD-RC', r.returncode)\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(_PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "GRANDCHILD-RC 70" in completed.stdout, completed.stdout + completed.stderr
+
+
+def test_a_guard_that_raises_system_exit_still_fails_closed(tmp_path: Path) -> None:
+    """``sys.exit()`` inside the guard is a BaseException: the shim must still
+    refuse with exit 70 instead of letting the child exit 0 unguarded."""
+    env = _broken_guard_env(tmp_path, "import sys\nsys.exit()\n")
+    completed = subprocess.run(
+        [sys.executable, "-c", "print('CHILD-RAN')"],
+        cwd=str(_PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 70, completed.stdout + completed.stderr
+    assert "CHILD-RAN" not in completed.stdout
+
+
 def test_a_failed_guard_leaves_no_half_loaded_conftest_behind(
     tmp_path: Path,
 ) -> None:

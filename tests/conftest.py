@@ -865,6 +865,13 @@ def _write_child_sandbox_shim() -> None:
         + CHILD_SANDBOX_FLAG_VALUE
         + '":\n'
         "    _shim = os.path.dirname(os.path.abspath(__file__))\n"
+        "    # The opt-in covers only the process the test started: read it once and\n"
+        "    # drop it, so no grandchild inherits an unguarded pass (#597).\n"
+        "    _allow_unguarded = os.environ.pop('"
+        + CHILD_ALLOW_UNGUARDED_ENV_VAR
+        + "', None) == '"
+        + CHILD_ALLOW_UNGUARDED_FLAG_VALUE
+        + "'\n"
         "    try:\n"
         "        _repo = os.environ['TP_TEST_REPO_ROOT']\n"
         "        _path = os.path.join(_repo, 'tests/conftest.py')\n"
@@ -873,7 +880,7 @@ def _write_child_sandbox_shim() -> None:
         "        sys.modules['tp_test_conftest'] = _module\n"
         "        sys.modules['tests.conftest'] = _module\n"
         "        _spec.loader.exec_module(_module)\n"
-        "    except Exception as _guard_error:\n"
+        "    except BaseException as _guard_error:  # SystemExit too: never run unguarded\n"
         "        # The module was registered before exec_module ran, so a guard that\n"
         "        # died partway would otherwise stay importable as a half-initialised\n"
         "        # tests.conftest for the rest of the child's life.\n"
@@ -891,13 +898,7 @@ def _write_child_sandbox_shim() -> None:
         + "', written by\n"
         "        # sandboxed_env(allow_unguarded_child=True) - which gets a warning\n"
         "        # and runs with no audit hook, no `.env` redirect and no network guard.\n"
-        "        _unguarded = (\n"
-        "            os.environ.get('"
-        + CHILD_ALLOW_UNGUARDED_ENV_VAR
-        + "') == '"
-        + CHILD_ALLOW_UNGUARDED_FLAG_VALUE
-        + "'\n"
-        "        )\n"
+        "        _unguarded = _allow_unguarded\n"
         "        _message = (\n"
         "            'tests/conftest.py failed to load in a sandboxed child '\n"
         "            f'({_guard_error!r}); '\n"
