@@ -274,6 +274,50 @@ class TestManifest:
 
 
 class TestWriteFrame:
+    def test_normalize_ohlcv_frame_fills_canonical_columns_from_the_bid_side(
+        self,
+    ) -> None:
+        """C-1: missing canonical values are filled per-value from the
+        ``bid_`` counterpart (existing values win), and the input frame is
+        never modified in place."""
+        frame = pd.DataFrame(
+            {
+                "timestamp": pd.to_datetime(["2024-01-01T00:00Z"], utc=True),
+                "close": [float("nan")],
+                "bid_close": [100.0],
+                "bid_open": [99.0],
+            }
+        )
+        original = frame.copy()
+
+        normalized = ohlcv_store.normalize_ohlcv_frame(frame)
+
+        assert normalized["close"].iloc[0] == 100.0
+        assert normalized["open"].iloc[0] == 99.0
+        pd.testing.assert_frame_equal(frame, original)
+
+    def test_dataset_bounds_prefers_the_manifest_over_segment_statistics(
+        self, tmp_path: Path
+    ) -> None:
+        """Manifest ``first``/``last`` win when both are readable: the manifest
+        is what every reader was told to trust for this dataset."""
+        path = _write(tmp_path, periods=4, freq="D", start="2024-01-01")
+        entry = ohlcv_store.entry_for_path(tmp_path, path)
+        assert entry is not None
+        manifest = ohlcv_store.read_manifest(tmp_path, "testsrc")
+        symbol = next(iter(manifest))
+        manifest[symbol]["files"][path.name]["first"] = "2020-01-01 00:00:00+00:00"
+        manifest[symbol]["files"][path.name]["last"] = "2024-12-31 00:00:00+00:00"
+        ohlcv_store.write_manifest(tmp_path, "testsrc", manifest)
+
+        entry = ohlcv_store.entry_for_path(tmp_path, path)
+        assert entry is not None
+        bounds = ohlcv_store.dataset_bounds(entry)
+        assert bounds == (
+            pd.Timestamp("2020-01-01", tz="UTC"),
+            pd.Timestamp("2024-12-31", tz="UTC"),
+        )
+
     def test_writes_expected_path_and_manifest(self, tmp_path: Path) -> None:
         path = _write(tmp_path, source="dukascopy", symbol="EURUSD", timeframe="4h")
         assert path == (

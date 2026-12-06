@@ -1246,8 +1246,9 @@ def _stats_only_bounds(
     The historical ``timestamp_bounds`` contract: a file whose *every* row
     group carries min/max statistics yields their min/max, and a file with
     incomplete statistics yields ``None`` so callers fall back to a real
-    read instead of trusting partial metadata. An unparseable statistic is
-    treated as missing.
+    read instead of trusting partial metadata. A statistic that exists but
+    does not parse counts as incomplete and takes the whole file with it —
+    partial metadata must never stand in for a real read.
     """
     lows: list[pd.Timestamp] = []
     highs: list[pd.Timestamp] = []

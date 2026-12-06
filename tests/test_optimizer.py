@@ -856,6 +856,34 @@ def test_asset_returns_frame_skips_a_symbol_without_stored_data(
     assert list(returns.columns) == ["SPY", "TLT"]
 
 
+def test_asset_returns_frame_keeps_the_end_bound_bar(tmp_path: Path, monkeypatch):
+    """The end bound is inclusive: a bar stored exactly on ``end`` belongs to
+    the window (an exclusive bound silently drops the last bar from
+    covariance inputs)."""
+    from tests.helpers import write_two_source_dataset
+
+    data_dir = tmp_path / "data"
+    windows = {"alpaca": ("2024-01-01", 3), "dukascopy": ("2024-01-01", 3)}
+    for symbol, closes in (("SPY", [10.0, 20.0, 25.0]), ("TLT", [10.0, 15.0, 25.0])):
+        write_two_source_dataset(
+            data_dir, symbol, windows,
+            {"alpaca": [1.0, 2.0, 3.0], "dukascopy": closes},
+        )
+
+    monkeypatch.setattr(optimizer_module, "ensure_backtest_data", lambda **kwargs: None)
+
+    returns = optimizer_module._asset_returns_frame_from_market_data(
+        symbols=["SPY", "TLT"],
+        timeframe="1d",
+        start="2024-01-01",
+        end="2024-01-03",
+        data_dir=str(data_dir),
+    )
+
+    # Three bars, first dropped by pct_change: the 01-03 bar must survive.
+    assert returns.index[-1] == pd.Timestamp("2024-01-03", tz="UTC")
+
+
 def test_no_trade_trials_lose_against_honest_negative_trials(monkeypatch, tmp_path: Path):
     """A no-trade trial must not return penalty 0.0 and beat honest negatives."""
     _patch_optimizer_env(monkeypatch, tmp_path, grid_choices=[1, 2], pass_through_stats=True)
