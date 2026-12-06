@@ -271,7 +271,9 @@ shared-equity replay builds the account schedule, and the engines re-run
 with that gate injected until the gate's decisions on the run's own bar
 timelines reproduce themselves (a fixed point — normally two passes; the
 first latch's timing is exact after any number of passes because every
-pass trades identically up to it). On each bar an engine maps to the
+pass trades identically up to it). A run that has not converged after the
+adapter's pass cap is a hard error, not a last-pass fallback: there is no
+self-consistent result to report. On each bar an engine maps to the
 freshest account observation at or before it — live's gate reads the
 latest equity, never a future one — and a new account latch cancels that
 symbol's resting pending entries and, under `flatten_on_trip`, closes

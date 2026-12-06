@@ -21,8 +21,11 @@ the run's own trades (the account curve only exists once every symbol
 engine has run), so ``NativeAdapter`` iterates — probe pass ungated,
 rebuild the schedule from that pass's shared-equity curve, re-run with the
 gate injected, and stop when a pass's own breaker view reproduces the
-gate that produced it (a fixed point). The FIRST latch is always exact:
-every pass trades identically up to it, so its timing cannot move.
+gate that produced it (a fixed point). A run that never reaches the fixed
+point is refused rather than reported: its last pass's trades were gated
+by a different schedule than the one the run's own curve yields. The
+FIRST latch is always exact: every pass trades identically up to it, so
+its timing cannot move.
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ import pandas as pd
 from runner.engines.mtm_equity import build_mark_to_market_curve
 from shared.loss_breaker import (
     LossBreakerLimits,
+    LossBreakerSeries,
     loss_breaker_baseline_usable,
     loss_breaker_breached_kinds,
     observe_loss_breaker_series,
@@ -49,6 +53,25 @@ def _utc(ts: pd.Timestamp) -> pd.Timestamp:
     if ts.tzinfo is None:
         return ts.tz_localize("UTC")
     return ts.tz_convert("UTC")
+
+
+def _already_latched(state: LossBreakerSeries, kind: str) -> bool:
+    return state.daily_breached if kind == "daily" else state.drawdown_breached
+
+
+def _newly_latched(
+    state: LossBreakerSeries, kinds: Sequence[str]
+) -> tuple[str, ...]:
+    """The kinds in ``kinds`` that ``state`` has not already latched."""
+    return tuple(kind for kind in kinds if not _already_latched(state, kind))
+
+
+def _mark_latched(state: LossBreakerSeries, kinds: Sequence[str]) -> None:
+    for kind in kinds:
+        if kind == "daily":
+            state.daily_breached = True
+        else:
+            state.drawdown_breached = True
 
 
 @dataclass(frozen=True)
@@ -109,38 +132,9 @@ class AccountLossBreakerSchedule:
                 state = observe_loss_breaker_series(
                     state, equity, ts.to_pydatetime()
                 )
-            if not limits.enabled:
-                # A disabled scope still observes (live always observes
-                # its account scope) but never evaluates — the per-symbol
-                # rule's gate returns False before reading equity, so an
-                # unusable mark cannot fail a disabled scope closed.
-                self._refused.append(False)
-                continue
-            if not usable:
-                # Live skips the observation on unusable equity; the gate
-                # fails CLOSED while the latest mark is unusable — the same
-                # contract the per-symbol rule keeps.
-                self._refused.append(True)
-                continue
-            if not loss_breaker_baseline_usable(state):
-                self._refused.append(True)
-                continue
-            kinds = loss_breaker_breached_kinds(state, limits)
-            newly = tuple(
-                kind
-                for kind in kinds
-                if not (
-                    state.daily_breached
-                    if kind == "daily"
-                    else state.drawdown_breached
-                )
-            )
+            refused, newly = self._classify_observation(state, usable)
             if newly:
-                for kind in newly:
-                    if kind == "daily":
-                        state.daily_breached = True
-                    else:
-                        state.drawdown_breached = True
+                _mark_latched(state, newly)
                 self._latches.append(
                     AccountBreakerLatch(
                         observation_index=index,
@@ -149,7 +143,32 @@ class AccountLossBreakerSchedule:
                     )
                 )
                 self.trips += len(newly)
-            self._refused.append(bool(kinds))
+            self._refused.append(refused)
+
+    def _classify_observation(
+        self, state: LossBreakerSeries | None, usable: bool
+    ) -> tuple[bool, tuple[str, ...]]:
+        """The gate's answer at one observation and any NEW latch kinds.
+
+        ``refused`` is fail-closed exactly like the per-symbol rule: a
+        disabled scope never refuses, an unusable mark or baseline does,
+        and otherwise any breached kind does.
+        """
+        if not self.limits.enabled:
+            # A disabled scope still observes (live always observes its
+            # account scope) but never evaluates — the per-symbol rule's
+            # gate returns False before reading equity, so an unusable
+            # mark cannot fail a disabled scope closed.
+            return False, ()
+        if not usable or state is None:
+            # Live skips the observation on unusable equity; the gate
+            # fails CLOSED while the latest mark is unusable — the same
+            # contract the per-symbol rule keeps.
+            return True, ()
+        if not loss_breaker_baseline_usable(state):
+            return True, ()
+        kinds = loss_breaker_breached_kinds(state, self.limits)
+        return bool(kinds), _newly_latched(state, kinds)
 
     @property
     def enabled(self) -> bool:

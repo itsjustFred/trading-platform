@@ -125,6 +125,14 @@ def load_ohlcv(
 #: passes (probe + one gated pass whose own breaker view matches the gate
 #: that produced it); the first latch's timing is exact after ANY number
 #: of passes because every pass trades identically up to it.
+#:
+#: Five is a safety margin three passes above the observed two, and a
+#: non-convergent run is a HARD ERROR (``run()`` raises): the last pass's
+#: trades would have been produced by a different gate than the one the
+#: run's own shared-equity curve yields, so reporting them would be a
+#: backtest no self-consistent breaker application produces. Raising
+#: rather than looping forever keeps the cost bounded; the cap is not a
+#: silent truncation point.
 _ACCOUNT_BREAKER_MAX_PASSES = 5
 
 
@@ -223,21 +231,24 @@ class NativeAdapter(EngineAdapter):
         # ungated, the shared-equity replay builds the account schedule,
         # and the engines re-run with that gate injected until the gate's
         # decisions on the run's own bar timelines reproduce themselves
-        # (a fixed point — see ``gating_signature``). Single-symbol runs
+        # (a fixed point — see ``gating_signature``). A run that has not
+        # converged after ``_ACCOUNT_BREAKER_MAX_PASSES`` is a HARD ERROR
+        # below, not a last-pass fallback: there is no self-consistent
+        # result to report. Single-symbol runs
         # keep the per-engine path only: there is no shared equity to hang
         # an account scope on, and the two scopes would observe the same
         # curve anyway.
-        account_limits: LossBreakerLimits | None = None
+        account_breaker: LossBreakerLimits | None = None
         account_flatten = False
         if rules_config is not None and len(config.symbols) > 1:
             loss_breaker_rule = getattr(rules_config, "loss_breaker", None)
             if loss_breaker_rule is not None:
-                account_limits, account_flatten = resolve_loss_breaker_rule(
+                account_breaker, account_flatten = resolve_loss_breaker_rule(
                     loss_breaker_rule
                 )
         max_passes = (
             _ACCOUNT_BREAKER_MAX_PASSES
-            if account_limits is not None and account_limits.enabled
+            if account_breaker is not None and account_breaker.enabled
             else 1
         )
         # Per-symbol inputs are pass-invariant — the frames do not depend
@@ -538,7 +549,7 @@ class NativeAdapter(EngineAdapter):
                 all_trades.sort(key=lambda trade: (trade.entry_time, trade.id))
                 for index, trade in enumerate(all_trades, start=1):
                     trade.id = index
-            if account_limits is None:
+            if account_breaker is None:
                 break
             # #603: this pass's account schedule — the portfolio
             # mark-to-market curve through the same ``shared.loss_breaker``
@@ -551,20 +562,25 @@ class NativeAdapter(EngineAdapter):
                 symbol_closes,
                 config.initial_capital,
                 curve_start,
-                account_limits,
+                account_breaker,
                 account_flatten,
             )
             signature = account_schedule.gating_signature(bar_times)
-            if not account_limits.enabled or signature == previous_signature:
+            if not account_breaker.enabled or signature == previous_signature:
                 break
             if pass_index == max_passes - 1:
-                logger.warning(
+                # Reporting the last pass's trades would be wrong TWICE: the
+                # gate that produced them is not the gate this pass's own
+                # shared-equity curve yields, so the result is neither the
+                # ungated nor the correctly gated run. Refuse instead of
+                # publishing a backtest no self-consistent breaker
+                # application produces.
+                raise RuntimeError(
                     "rules.loss_breaker account gate did not reach a fixed "
-                    "point after %d engine passes — reporting the last "
-                    "pass's trades under its own schedule",
-                    max_passes,
+                    f"point after {max_passes} engine passes: the last "
+                    "pass's trades were produced by a different account "
+                    "gate than the run's own shared-equity curve yields"
                 )
-                break
             previous_signature = signature
             emit_progress(
                 80.0,
@@ -636,11 +652,11 @@ class NativeAdapter(EngineAdapter):
         # the engines deliberately do not count account latches into
         # their own stats (the scope is account-wide — a per-engine count
         # would multiply by the symbol count).
-        if account_schedule is not None and account_limits is not None:
+        if account_schedule is not None and account_breaker is not None:
             merged_rules.setdefault("loss_breaker", {})["account"] = {
-                "enabled": account_limits.enabled,
-                "daily_loss_fraction": account_limits.daily_loss_fraction,
-                "max_drawdown_fraction": account_limits.max_drawdown_fraction,
+                "enabled": account_breaker.enabled,
+                "daily_loss_fraction": account_breaker.daily_loss_fraction,
+                "max_drawdown_fraction": account_breaker.max_drawdown_fraction,
                 "flatten_on_trip": account_flatten,
                 "trips": account_schedule.trips,
             }

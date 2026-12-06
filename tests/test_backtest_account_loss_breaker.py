@@ -17,6 +17,7 @@ parity is BOTH scopes: each symbol engine keeps its per-symbol
 """
 
 import pandas as pd
+import pytest
 
 from runner.engines.account_loss_breaker import (
     AccountLossBreakerSchedule,
@@ -268,6 +269,30 @@ def test_builder_replays_the_shared_equity_curve_for_the_account_scope():
     assert schedule.refused_at(last) is True
 
 
+def test_builder_keeps_the_utc_midnight_observation_for_the_daily_rebase():
+    # The builder must ask for the UNTHINNED curve: a flat-at-peak day is
+    # thinned to its end points, and the daily breaker would then re-base (and
+    # clear its daily latch) at the END of the flat run instead of at the
+    # first observation of the new UTC day, as live does. Pinning one
+    # observation per bar — including the 2024-01-02T00:00 boundary — is what
+    # keeps the schedule's daily window live-shaped.
+    n = 72  # three UTC days of hourly bars, never traded
+    stamps = pd.date_range("2024-01-01", periods=n, freq="h", tz="UTC")
+    closes = {"AAA": pd.Series(100.0, index=stamps)}
+    schedule = build_account_loss_breaker_schedule(
+        [],
+        closes,
+        100_000.0,
+        stamps[0].isoformat(),
+        _limits(),
+        flatten=False,
+    )
+    midnight = schedule.observation_index_at("2024-01-02T00:00:00+00:00")
+    before = schedule.observation_index_at("2024-01-01T23:00:00+00:00")
+    assert midnight is not None and before is not None
+    assert midnight == before + 1
+
+
 # ─── Adapter integration: the gate reaches every symbol's engine ────────────
 
 
@@ -397,7 +422,9 @@ def test_account_breaker_trips_on_shared_equity_the_symbols_never_reach(tmp_path
     assert account_meta["trips"] >= 1
     # Per-symbol (deployment-scope) breakers never tripped: each symbol's
     # own curve stayed under 5 %, so every counted latch is the account
-    # scope's — the stats total cannot hide a per-symbol trip behind it.
+    # scope's — the stats total cannot hide a per-symbol trip behind it,
+    # and the account scope's trips are counted ONCE (not per symbol).
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == account_meta["trips"]
     for symbol in ("AAA", "BBB"):
         symbol_trades = [t for t in result.trades if t.symbol == symbol]
         assert symbol_trades  # both symbols did trade before the trip
@@ -473,6 +500,80 @@ def test_flatten_on_trip_closes_positions_on_every_symbol(tmp_path):
     ]
     assert flattened, "expected at least one loss_breaker flatten exit"
     assert {t.symbol for t in flattened} == {"AAA", "BBB"}
+
+
+def test_account_latch_trip_side_effects_fire_exactly_once(tmp_path, caplog):
+    # #603: the account latch's side effects must fire ONCE per latch, not on
+    # every bar after it. The engine's cursor is what makes that true; without
+    # it (or without the "no new kinds" guard) every later bar would log the
+    # trip again, re-cancel pending entries and re-flatten. One position per
+    # symbol keeps the account loss around -6 %, so only the DAILY kind latches
+    # and each symbol must report exactly one trip.
+    import logging
+
+    frame = _frame(_DECLINE_TO_94)
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, frame)
+    with caplog.at_level(logging.ERROR, logger="runner.engine_pkg.trading_engine"):
+        result = _run_adapter(
+            tmp_path,
+            ["AAA", "BBB"],
+            rules={
+                "loss_breaker": {
+                    "daily_loss_fraction": 0.05,
+                    "flatten_on_trip": True,
+                }
+            },
+            fixed_risk_max_positions=1,
+        )
+    trip_logs = [
+        record
+        for record in caplog.records
+        if "Account loss breaker tripped" in record.getMessage()
+    ]
+    assert len(trip_logs) == 2  # one per symbol
+    flattened = [
+        t for t in result.trades if t.exits and t.exits[-1].reason == "loss_breaker"
+    ]
+    # Positions were flattened (once per symbol). Several positions can be
+    # open at the latch, so several TRADES flatten; the ACTION is one event —
+    # every flatten exit of a symbol sits on the same bar.
+    flatten_events = {(t.symbol, t.exits[-1].time) for t in flattened}
+    assert {symbol for symbol, _ in flatten_events} == {"AAA", "BBB"}
+    assert len(flatten_events) == 2
+
+
+def test_the_account_gate_converges_after_the_probe_and_one_gated_pass(
+    tmp_path, monkeypatch
+):
+    # #603's iteration is a fixed point: a probe pass, then ONE gated pass
+    # whose own shared-equity view reproduces the gate that gated it. Pinning
+    # the two signature computations proves the loop stops on convergence
+    # (rather than always burning the pass cap) and that the signature is
+    # taken on each symbol's REAL bar timeline — an empty timeline would make
+    # every comparison equal and stop the loop before it reproduced itself.
+    from runner.engines.account_loss_breaker import AccountLossBreakerSchedule
+
+    calls: list[dict[str, int]] = []
+    original = AccountLossBreakerSchedule.gating_signature
+
+    def spy(self, bar_times):
+        calls.append({symbol: len(times) for symbol, times in bar_times.items()})
+        return original(self, bar_times)
+
+    monkeypatch.setattr(AccountLossBreakerSchedule, "gating_signature", spy)
+    frame = _frame(_DECLINE_TO_94)
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, frame)
+    result = _run_adapter(
+        tmp_path,
+        ["AAA", "BBB"],
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+        strategy_src=_STRATEGY_CHURN,
+    )
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] >= 1
+    assert len(calls) == 2
+    assert calls[0] == calls[1] == {"AAA": len(frame), "BBB": len(frame)}
 
 
 def test_account_daily_latch_clears_at_the_utc_rollover(tmp_path):
@@ -575,3 +676,33 @@ def test_single_deployment_parity_account_scope_matches_per_symbol(tmp_path):
 # (per-account) breaker is exactly live's per-account gate there. The
 # spec-level refusal #595 added is lifted; the updated spec tests live in
 # ``tests/test_job_spec.py`` next to the payload fixtures they need.
+
+
+def test_a_non_convergent_account_gate_fails_the_run_loudly(tmp_path, monkeypatch):
+    # #603's gate is a fixed point: the pass whose trades are reported must be
+    # the pass whose own shared-equity view produced the gate that gated it.
+    # If the gate never stabilises, the reported trades correspond to NO
+    # self-consistent breaker application — the run is neither the ungated nor
+    # the correctly gated one. That must fail loudly, not fall back to "here
+    # are the last pass's trades under a schedule that did not produce them".
+    from runner.engines import native_adapter
+
+    counter = iter(range(1, 100))
+
+    def never_stable(self, bar_times):
+        return ("pass", next(counter))
+
+    monkeypatch.setattr(
+        AccountLossBreakerSchedule, "gating_signature", never_stable
+    )
+    monkeypatch.setattr(native_adapter, "_ACCOUNT_BREAKER_MAX_PASSES", 3)
+    frame = _frame(_DECLINE_TO_94)
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, frame)
+    with pytest.raises(RuntimeError, match="did not reach a fixed point"):
+        _run_adapter(
+            tmp_path,
+            ["AAA", "BBB"],
+            rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+            strategy_src=_STRATEGY_CHURN,
+        )

@@ -277,6 +277,28 @@ class TestBuilderThinning:
         # after the exit at bar 3 equity sits at its peak: only the end points remain
         assert [i for i in range(3, 20) if _stamps(20)[i] in times] == [3, 19]
 
+    def test_thin_false_keeps_the_utc_midnight_point_the_daily_rebase_needs(self):
+        # #603: the account loss breaker replays this curve and re-bases its
+        # daily baseline on the FIRST observation of each UTC day. A flat
+        # at-peak run is thinned to its end points (above), which would drop
+        # every UTC midnight inside the run and delay the re-base — and with
+        # it the daily latch reset — to wherever the flat run ends. The
+        # breaker's ``thin=False`` view must keep every bar (and so the
+        # midnight boundary) of a run that never trades.
+        n = 72  # three UTC days of hourly bars
+        stamps = _stamps(n, "h")
+        closes = {"AAA": pd.Series(100.0, index=stamps)}
+        thinned, _ = build_mark_to_market_curve(
+            [], closes, CAPITAL, start_time=stamps[0].isoformat()
+        )
+        full, _ = build_mark_to_market_curve(
+            [], closes, CAPITAL, start_time=stamps[0].isoformat(), thin=False
+        )
+        midnight = pd.Timestamp("2024-01-02T00:00:00+00:00")
+        assert midnight not in {pd.Timestamp(p.time) for p in thinned}
+        assert midnight in {pd.Timestamp(p.time) for p in full}
+        assert len(full) == n
+
 
 class TestBuilderNaNCloses:
     def test_nan_close_mid_hold_carries_the_last_valid_mark(self):
