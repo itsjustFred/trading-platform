@@ -20,6 +20,7 @@ from runner.cli import _detect_date_range
 from runner.engines.base import BacktestConfig
 from runner.engines.native_adapter import NativeAdapter
 from runner.engines.rules import BacktestRuleSet
+from runner.job_trials import active_routing_payload, route_window_config, routing_ledger
 from runner.optimization_diagnostics import (
     ThreeWaySplit,
     deflated_sharpe_ratio,
@@ -34,7 +35,6 @@ from runner.portfolio_optimizer import (
     daily_observation_count,
 )
 from runner.risk_parity_optimizer import select_best_risk_parity_universe
-from runner.job_trials import active_routing_payload, route_window_config, routing_ledger
 from runner.run_request import EngineRunRequest
 from runner.stats import compute_stats_for_result, daily_returns_moments_for_result
 from runner.universe_provenance import (
