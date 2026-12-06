@@ -3532,33 +3532,44 @@ class TradeEngine:
             return None
 
         for _, row in window.iterrows():
-            sub_high = intrabar_price(row, "high")
-            sub_low = intrabar_price(row, "low")
-            if position.direction == "SHORT":
-                sub_ask_high, sub_ask_low = self._ask_bar(row)
-                if sub_ask_high is not None:
-                    sub_high = sub_ask_high
-                if sub_ask_low is not None:
-                    sub_low = sub_ask_low
-
-            # Conformance (Cleanup 16-A, F8): with intrabar data available the
-            # actual chronological event wins — the shared helper classifies
-            # each intrabar step in time order, so the first event seen is the
-            # first event that happened, not the stop-first tie-break. An
-            # unpriced side stays NaN here exactly like the earlier float()
-            # read: its comparisons are False, so the other side can still
-            # order the event while a fully unpriced step resolves to None.
-            event = resolve_same_bar_exit(
-                direction=position.direction,
-                high=math.nan if sub_high is None else sub_high,
-                low=math.nan if sub_low is None else sub_low,
-                stop_price=stop_price,
-                take_profit_price=tp_price,
+            event = self._intrabar_step_event(
+                position, row, stop_price, tp_price
             )
             if event is not None:
                 return event
 
         return None
+
+    def _intrabar_step_event(
+        self,
+        position: Position,
+        row: pd.Series,
+        stop_price: float | None,
+        tp_price: float | None,
+    ) -> str | None:
+        sub_high = intrabar_price(row, "high")
+        sub_low = intrabar_price(row, "low")
+        if position.direction == "SHORT":
+            sub_ask_high, sub_ask_low = self._ask_bar(row)
+            if sub_ask_high is not None:
+                sub_high = sub_ask_high
+            if sub_ask_low is not None:
+                sub_low = sub_ask_low
+
+        # Conformance (Cleanup 16-A, F8): with intrabar data available the
+        # actual chronological event wins — the shared helper classifies
+        # each intrabar step in time order, so the first event seen is the
+        # first event that happened, not the stop-first tie-break. An
+        # unpriced side stays NaN here exactly like the earlier float()
+        # read: its comparisons are False, so the other side can still
+        # order the event while a fully unpriced step resolves to None.
+        return resolve_same_bar_exit(
+            direction=position.direction,
+            high=math.nan if sub_high is None else sub_high,
+            low=math.nan if sub_low is None else sub_low,
+            stop_price=stop_price,
+            take_profit_price=tp_price,
+        )
 
     def _ask_bar(self, row: pd.Series) -> tuple[float | None, float | None]:
         """Per-bar ask-side high/low in price units.

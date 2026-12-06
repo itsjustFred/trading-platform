@@ -854,8 +854,9 @@ def test_native_engine_pending_bar_reads_refuse_bad_values() -> None:
         quantity=1.0,
     )
     engine.pending_orders = [market_order]
+    bad_high_row = _ohlcv_row(high=True)
     with pytest.raises(ValueError, match="high"):
-        engine._fill_pending_orders(_ohlcv_row(high=True), 0, None)
+        engine._fill_pending_orders(bad_high_row, 0, None)
 
     limit_order = Order(
         symbol="EURUSD",
@@ -872,8 +873,9 @@ def test_native_engine_pending_bar_reads_refuse_bad_values() -> None:
         limit_order, _ohlcv_row(low=NAN)
     ) is False
     for bad in (True, INF, "abc"):
+        bad_low_row = _ohlcv_row(low=bad)
         with pytest.raises(ValueError, match="low"):
-            engine._pending_order_triggered(limit_order, _ohlcv_row(low=bad))
+            engine._pending_order_triggered(limit_order, bad_low_row)
 
     position = _native_position()
     window = pd.DataFrame([_ohlcv_row(high="abc")])
@@ -993,5 +995,6 @@ def test_signal_replay_processed_entry_price_is_refused(bad: object) -> None:
         timeframe="1m",
     )
 
+    frame = _adapter_bar()
     with pytest.raises(ValueError, match=r"processed\.entry_price"):
-        adapter._apply_signal_processor(signal, _adapter_bar())
+        adapter._apply_signal_processor(signal, frame)
