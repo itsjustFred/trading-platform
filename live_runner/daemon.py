@@ -6247,7 +6247,25 @@ async def _enforce_one_stopped_deployment_netted(
     is otherwise never noticed, and its fresh order could be flattened as
     "exclusive". Unreadable - the query raising - stays fail closed: nothing
     is touched and the pass retries next tick.
+
+    Before any of that, this deployment's own resting pending entries are
+    cancelled BY LEDGER REF - unlike a position on a netted book, a pending
+    entry is attributable exactly, so one resting on a symbol a sibling
+    also trades is retired even though that symbol's positions and orders
+    stay refused. Without it a shared-symbol pending could fill after the
+    stop, unmanaged.
     """
+    try:
+        working = {
+            str(order_id) for order_id in await adapter.working_order_ids()
+        }
+    except Exception:  # except-kind: money-decision
+        # Unprovable working list: the sweep still retires every
+        # broker-acknowledged pending and retries the rest next pass.
+        working = None
+    await _cancel_pending_entries_for_one_deployment(
+        deployment.account_id, adapter, str(deployment.id), working
+    )
     try:
         plan = await _stopped_netted_symbol_plan(deployment, siblings)
     except Exception as exc:  # except-kind: money-decision

@@ -40,6 +40,7 @@ from typing import Any
 
 from live_runner.account_order_lock import (
     AccountOrderLockTimeoutError,
+    account_lock_held_by_current_task,
     account_order_placement,
 )
 from live_runner.base_adapter import BaseLiveAdapter
@@ -772,14 +773,25 @@ async def sweep_pending_entry_cancels(
     context: dict[str, Any] = {"account_id": account_id}
     if deployment_id is not None:
         context["deployment_id"] = deployment_id
+
+    async def _run_groups() -> None:
+        nonlocal attempted, clean
+        for symbol, refs in sorted(by_symbol.items()):
+            group_attempted, group_clean = await _cancel_pending_symbol_group(
+                adapter, symbol, refs, context
+            )
+            attempted |= group_attempted
+            clean &= group_clean
+
     try:
-        async with account_order_placement(account_id):
-            for symbol, refs in sorted(by_symbol.items()):
-                group_attempted, group_clean = await _cancel_pending_symbol_group(
-                    adapter, symbol, refs, context
-                )
-                attempted |= group_attempted
-                clean &= group_clean
+        if account_lock_held_by_current_task(account_id):
+            # The caller already holds this account's order-placement lock
+            # (the netted STOPPED sweep); the lock is not reentrant, so the
+            # groups run inside the caller's critical section.
+            await _run_groups()
+        else:
+            async with account_order_placement(account_id):
+                await _run_groups()
     except AccountOrderLockTimeoutError as exc:
         logger.exception(
             "Pending-entry cancel refused: the account's order-placement "

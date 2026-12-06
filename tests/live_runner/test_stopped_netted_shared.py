@@ -45,9 +45,21 @@ class _NettedAdapter(_ControlAdapter):
     flattened_symbols: list[frozenset[str]] = field(default_factory=list)
     flatten_outcome: ControlOutcome = field(default_factory=ControlOutcome)
     flatten_error: Exception | None = None
+    working: set[str] = field(default_factory=set)
+    cancelled_refs: list[tuple[frozenset[str], str]] = field(default_factory=list)
 
     async def account_type(self) -> str | None:
         return self.account_kind
+
+    async def working_order_ids(self) -> set[str]:
+        return set(self.working)
+
+    async def cancel_orders(self, order_refs, *, symbol):
+        self.calls.append("cancel_orders")
+        self.cancelled_refs.append(
+            (frozenset(str(ref) for ref in order_refs), symbol)
+        )
+        return ControlOutcome()
 
     async def flatten_symbols(self, symbols) -> ControlOutcome:
         self.calls.append("flatten_symbols")
@@ -201,6 +213,63 @@ def test_netted_stop_sweeps_a_resting_pending_entry_symbol(
     assert "flatten" not in adapter.calls
     assert ledger == {DEPLOYMENT_ID}
     assert _stamped(database)
+
+
+def test_netted_stop_cancels_its_pending_on_a_shared_symbol_by_ref(
+    isolated_db_sandbox,
+) -> None:
+    """A resting pending entry is attributable exactly by ledger ref.
+
+    Unlike a position on a netted book, the stopped deployment's own
+    pending on a symbol a sibling also trades can be cancelled BY NAME
+    without touching the sibling: the shared-symbol refusal covers
+    symbol-scoped flattening, never this deployment's own ledger refs.
+    Without the by-ref sweep the pending stays live and can fill after
+    the stop, unmanaged.
+    """
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database, symbols=["AAPL"])
+    own_pending = persist_pending_entry(
+        database,
+        DEPLOYMENT_ID,
+        account_id=ACCOUNT_ID,
+        action="buy",
+        timestamp=datetime(2024, 1, 1, tzinfo=timezone.utc),
+        symbol="AAPL",
+        broker_order_id="BRK-PEND-OWN",
+    )
+    sibling_pending = persist_pending_entry(
+        database,
+        SIBLING_ID,
+        account_id=ACCOUNT_ID,
+        action="buy",
+        timestamp=datetime(2024, 1, 1, tzinfo=timezone.utc),
+        symbol="AAPL",
+        broker_order_id="BRK-PEND-SIB",
+    )
+    adapter = _NettedAdapter(
+        working={own_pending, "BRK-PEND-OWN", sibling_pending, "BRK-PEND-SIB"}
+    )
+
+    ledger = _enforce_shared(database, adapter)
+
+    assert ledger == set()
+    assert not _stamped(database)
+    # The shared symbol's positions/orders stay refused ...
+    assert adapter.flattened_symbols == []
+    assert "flatten" not in adapter.calls
+    # ... but the stopped deployment's own pending is cancelled by its
+    # ledger refs, and the sibling's pending on the same symbol is never
+    # named.
+    assert adapter.cancelled_refs == [
+        (frozenset({own_pending, "BRK-PEND-OWN"}), "AAPL")
+    ]
+    for _refs, _symbol in adapter.cancelled_refs:
+        assert sibling_pending not in _refs
+        assert "BRK-PEND-SIB" not in _refs
 
 
 def test_netted_stop_refuses_a_shared_symbol_and_untouched(
