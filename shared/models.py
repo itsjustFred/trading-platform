@@ -920,7 +920,17 @@ def backtest_duration_days(start_date: str, end_date: str) -> int:
     try:
         start = datetime.fromisoformat(str(start_date).strip().replace("Z", "+00:00"))
         end = datetime.fromisoformat(str(end_date).strip().replace("Z", "+00:00"))
-    except Exception:  # except-kind: best-effort - bad dates yield duration_days=0
+    except Exception as exc:  # except-kind: best-effort - bad dates yield duration_days=0
+        # The degradation is deliberate (RUN-D03: a bad date must never fail a
+        # run) but it is not invisible: the stored ``duration_days: 0`` is
+        # otherwise indistinguishable from a real zero-length window, and the
+        # viewer reports it.
+        logger.warning(
+            "Unparseable backtest bound(s) %r/%r; duration_days degrades to 0 (%s)",
+            start_date,
+            end_date,
+            exc,
+        )
         return 0
     if start.tzinfo is None:
         start = start.replace(tzinfo=timezone.utc)

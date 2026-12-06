@@ -153,6 +153,41 @@ def test_import_artifact_ignores_a_blank_id(isolated_db) -> None:
     assert import_artifact(result) is False
 
 
+def test_import_artifact_under_concurrent_calls(isolated_db, tmp_path: Path) -> None:
+    """Concurrent imports of one id write exactly one row and never raise.
+
+    The existence check and the write share a transaction
+    (``only_if_absent``), so the second caller blocks on the first one's
+    lock and then sees the row. The outcome is what matters: one row, the
+    first writer's data, no exception out of the loser.
+    """
+    import threading
+
+    result = _result("bt-concurrent")
+    result.save(backtests_dir() / "bt-concurrent.trades.json")
+
+    outcomes: list[bool] = []
+    errors: list[BaseException] = []
+    start = threading.Barrier(2)
+
+    def _import() -> None:
+        try:
+            start.wait(timeout=10)
+            outcomes.append(import_artifact(result))
+        except BaseException as exc:  # noqa: BLE001 - recorded, not swallowed
+            errors.append(exc)
+
+    workers = [threading.Thread(target=_import) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=30)
+
+    assert errors == []
+    assert sorted(outcomes) == [False, True], outcomes
+    assert backtest_store.load_backtest_result("bt-concurrent") is not None
+
+
 def test_load_missing_and_unsafe_ids_return_none(tmp_path: Path) -> None:
     base = tmp_path / "backtests"
     base.mkdir(parents=True)

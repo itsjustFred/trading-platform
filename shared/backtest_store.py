@@ -4,12 +4,14 @@ Split out of ``shared/database.py`` by owner: everything that reads or writes
 the backtest/portfolio/grid tables lives here. Engine, session and migrations
 stay in ``shared.db.core``; live-state storage lives under ``live_runner/``.
 
-Concurrency assumption: one writer per backtest id. ``save``,
-``save_result_to_sqlite`` and ``import_artifact`` all write whole rows, and
-the JSON→SQLite imports are check-then-act, so two concurrent writers for the
-same id can both pass a "does the row exist" check and both write. The
-outcome is a correct row either way (the writes are upserts) at the cost of
-duplicate work; nothing here enforces mutual exclusion.
+Concurrency: every write that needs "only if the row is missing" takes that
+decision inside its own transaction (``save_result_to_sqlite(only_if_absent=
+True)``), so two concurrent writers cannot both pass the check — the second
+blocks on the first one's lock and then sees the row. The plain
+``save_result_to_sqlite`` is an upsert, so a caller that must overwrite an
+existing row still can. What is *not* enforced here is mutual exclusion on
+the JSON artifact itself: two writers of the same id can both write the file,
+and the last one wins. Nothing in the store arbitrates that.
 """
 
 from __future__ import annotations
@@ -33,7 +35,7 @@ from sqlmodel import (
 )
 
 from shared.db import core as _db_core
-from shared.db.core import _now_iso, get_session, init_db
+from shared.db.core import _SQLITE_BEGIN_IMMEDIATE, _now_iso, get_session, init_db
 from shared.db.models import (
     BacktestRecord,
     DrawingRecord,
@@ -175,10 +177,39 @@ def _scalar_stats_for_save(
 
 
 
-def save_result_to_sqlite(result: BacktestResult) -> None:
+def _take_write_lock(session: Session) -> None:
+    """Upgrade ``session``'s transaction to a SQLite write lock.
+
+    ``BEGIN IMMEDIATE`` acquires the write lock before any statement runs,
+    which is what makes a read-then-write decision atomic under WAL. The
+    session has no transaction yet at this point, so the BEGIN is legal.
+    """
+    session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
+
+
+def save_result_to_sqlite(
+    result: BacktestResult, *, only_if_absent: bool = False
+) -> bool:
+    """Write the backtest row and its children; return whether a row was written.
+
+    With ``only_if_absent`` the existence check runs *inside* the write
+    transaction, so two concurrent writers cannot both pass it: the second
+    one blocks on the first one's write lock and then sees the row. The row
+    is still written with :meth:`session.merge`, so an ordinary call is an
+    upsert either way — ``only_if_absent`` is about not redoing work, and is
+    the JSON→SQLite import path's contract.
+    """
     init_db()
     with get_session() as session:
         backtest_id = result.meta.id
+        if only_if_absent:
+            # WAL lets a reader run beside a writer, so a plain check inside a
+            # deferred transaction does not block anyone. Take the write lock
+            # first: the second importer waits here (busy_timeout) and then
+            # sees the row the first one committed.
+            _take_write_lock(session)
+            if session.get(BacktestRecord, backtest_id) is not None:
+                return False
         session.exec(delete(TradeRecord).where(TradeRecord.backtest_id == backtest_id))
         session.exec(delete(EquityPoint).where(EquityPoint.backtest_id == backtest_id))
         session.exec(delete(DrawingRecord).where(DrawingRecord.backtest_id == backtest_id))
@@ -270,6 +301,7 @@ def save_result_to_sqlite(result: BacktestResult) -> None:
             )
 
         session.commit()
+    return True
 
 
 
@@ -295,11 +327,14 @@ def save(
     ``{backtests_dir()}/{meta.id}.trades.json`` — or under the ``backtests_dir``
     override when one is given. The parent directory is created when missing.
 
-    An explicit ``path`` is used as given: the caller owns it (the runner CLI's
-    ``--output``, the rename route's contained join), so ``backtests_dir`` does
-    not apply and no containment check is inserted in front of it. Anything
-    derived from a client-supplied id must go through :func:`artifact_path`
-    first, as the rename route does.
+    An explicit ``path`` is the caller's chosen destination and is **not**
+    containment-checked here: the runner CLI's ``--output`` and the test
+    sandboxes both write outside the resolved backtests directory on purpose.
+    Containment is applied where the path is *derived from a client-supplied
+    id*, the only place a traversal can appear — a caller that builds one goes
+    through :func:`artifact_path` first (the viewer's rename route does) and
+    hands the store a path the store already approved. A client-supplied id
+    never reaches this function as a ``path``.
 
     Error rule — the pair is deliberately **not** atomic. The artifact is
     written first: if that fails, SQLite is never touched and the original
@@ -307,7 +342,10 @@ def save(
     :class:`BacktestSqlitePersistError` is raised and the artifact remains on
     disk — the store then holds a JSON-only backtest until the next
     ``migrate_json_to_sqlite`` pass. ``sqlite=False`` writes the artifact
-    only (the ``--skip-sqlite`` escape hatch).
+    only (the ``--skip-sqlite`` escape hatch). Callers that purge the corpus
+    first (``scripts.regenerate_backtests.py``) delete the artifact on
+    ``BacktestSqlitePersistError``; callers that treat SQLite as best-effort
+    (CLI, grid, viewer replay) keep it.
     """
     if path is None:
         artifact_path = _resolve_backtests_dir(backtests_dir) / (
@@ -388,21 +426,14 @@ def import_artifact(result: BacktestResult) -> bool:
     edits (notes, tags, renames) or re-write a row the child wrote correctly.
     Reads never call this; ``migrate_json_to_sqlite`` covers the startup pass.
 
-    The check is check-then-act, so two concurrent imports of the same id
-    could both pass the check — the same shape ``migrate_json_to_sqlite``
-    has. It is only reached from a run finish that just failed its own
-    SQLite write, where no other writer for that id exists, and the write
-    is a SQLite upsert, so the outcome is a correct row either way.
+    Atomic with respect to other writers: the existence check and the write
+    share one transaction (``only_if_absent``), so two concurrent imports of
+    the same id cannot both write — the second blocks and then sees the row.
     """
     backtest_id = str(result.meta.id or "").strip()
     if not backtest_id:
         return False
-    init_db()
-    with get_session() as session:
-        if session.get(BacktestRecord, backtest_id) is not None:
-            return False
-    save_result_to_sqlite(result)
-    return True
+    return save_result_to_sqlite(result, only_if_absent=True)
 
 
 
@@ -433,6 +464,13 @@ def migrate_json_to_sqlite(*, skip_existing: bool = True) -> dict[str, int]:
     By default this is idempotent for app startup: existing backtest IDs are
     skipped instead of being re-written on every boot. Set ``skip_existing`` to
     false for an explicit repair/rebuild pass.
+
+    The per-file existence check lives inside the write transaction
+    (``only_if_absent``), not in a snapshot taken up front: a snapshot lets a
+    concurrent writer insert a row between the read and the write, and the
+    loop would then write it again. ``existing_ids`` is only the in-run cache
+    that keeps one pass from migrating the same id twice; the authoritative
+    check is transactional.
     """
     init_db()
     artifacts_dir = backtests_dir()
@@ -442,14 +480,6 @@ def migrate_json_to_sqlite(*, skip_existing: bool = True) -> dict[str, int]:
         return summary
 
     existing_ids: set[str] = set()
-    if skip_existing:
-        with get_session() as session:
-            rows = session.exec(select(BacktestRecord.id)).all()
-        existing_ids = {
-            row_id
-            for row in rows
-            if (row_id := _coerce_backtest_row_id(row)) is not None
-        }
 
     for path in sorted(artifacts_dir.glob(f"*{BACKTEST_TRADES_SUFFIX}")):
         summary["total"] += 1
@@ -462,7 +492,13 @@ def migrate_json_to_sqlite(*, skip_existing: bool = True) -> dict[str, int]:
                 else:
                     summary["skipped"] += 1
                 continue
-            save_result_to_sqlite(result)
+            wrote = save_result_to_sqlite(result, only_if_absent=skip_existing)
+            if not wrote:
+                # Another writer put the row there between this pass's read
+                # and its write: treat it as skipped, not migrated.
+                existing_ids.add(result.meta.id)
+                summary["skipped"] += 1
+                continue
             existing_ids.add(result.meta.id)
             summary["migrated"] += 1
         except Exception as exc:
