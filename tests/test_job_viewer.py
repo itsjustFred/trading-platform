@@ -535,6 +535,36 @@ def test_viewer_job_spec_inexpressible_requests_fall_back(store, overrides):
     )
 
 
+@pytest.mark.parametrize("resolution", ["1-lower", "30m", "4h"])
+def test_viewer_job_spec_declines_intrabar_resolution_with_coverage_present(
+    store, monkeypatch, resolution
+):
+    """The plain-bar gate is its own branch, not a side effect of the
+    coverage check: with the gap verdict satisfied, an intrabar
+    ``modeling_resolution`` must still decline. The fixture store carries no
+    finer frame, so without isolating the coverage check it fails first and
+    the gate branch is never exercised."""
+    import runner.job_viewer as job_viewer
+
+    data_root, _sha = store
+    monkeypatch.setattr(job_viewer, "check_backtest_data_gaps", lambda **kwargs: None)
+
+    assert (
+        job_viewer.viewer_job_spec(
+            _request(modeling_resolution=resolution), data_dir=data_root
+        )
+        is None
+    )
+    # The same request on a plain-bar resolution still passes the gate, so
+    # the decline above comes from the resolution and nothing else.
+    assert (
+        job_viewer.viewer_job_spec(
+            _request(modeling_resolution="open_close"), data_dir=data_root
+        )
+        is not None
+    )
+
+
 def test_viewer_job_spec_unknown_symbol_falls_back(store):
     from runner.job_viewer import viewer_job_spec
 
