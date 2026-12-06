@@ -16,7 +16,10 @@ import runner.engines.native_adapter as native_adapter
 import runner.job as rjob
 from runner.daily_equity import attach_daily_equity
 from runner.engines.base import BacktestConfig, resolve_strategy_parameters
-from runner.engines.contract import LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE
+from runner.engines.contract import (
+    LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE,
+    LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE,
+)
 from runner.engines.native_adapter import NativeAdapter
 from runner.job import (
     JobSpec,
@@ -297,27 +300,41 @@ def test_bad_specs_rejected(store, overrides):
         JobSpec.model_validate(payload)
 
 
-def test_loss_breaker_rule_on_a_multi_symbol_spec_expands_to_per_account_jobs(store):
-    # #603: `expand_jobs` splits a spec into ONE-symbol jobs, and each job
-    # is its own account-equivalent — the per-engine breaker IS live's
-    # per-account gate there, so a multi-symbol ruled spec is correct by
-    # construction and must validate (and expand to one ruled job per
-    # symbol). The account scope #603 added lives on `NativeAdapter`'s
-    # shared-equity replay — the path a multi-symbol `BacktestConfig`
-    # takes (a direct run, or a `symbols_mode: together` job).
+def test_loss_breaker_rule_on_a_multi_symbol_expand_spec_is_refused(store):
+    # #603: expand mode splits the spec into one-symbol jobs, each running
+    # the breaker on its standalone curve against the full capital. Combined
+    # into a portfolio (``optimize_portfolio_job_specs``) those per-job
+    # breakers under-trip the account, so the spec is refused and pointed at
+    # ``symbols_mode: together``, which gets the account scope.
     _data_root, sha = store
-    payload = _spec_payload(
-        sha,
-        symbols=["PARITY", "OTHER"],
-        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    for mode in (None, "expand"):
+        payload = _spec_payload(
+            sha,
+            symbols=["PARITY", "OTHER"],
+            rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+        )
+        if mode is not None:
+            payload["symbols_mode"] = mode
+        with pytest.raises(ValidationError) as error:
+            JobSpec.model_validate(payload)
+        assert LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE in str(error.value)
+
+
+def test_expand_jobs_rechecks_the_expand_mode_loss_breaker_refusal(store):
+    # ``model_copy`` skips validators: a spec built without them must still
+    # not expand into per-symbol breakers.
+    _data_root, sha = store
+    spec = JobSpec.model_validate(
+        _spec_payload(
+            sha,
+            symbols=["PARITY", "OTHER"],
+            rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+            symbols_mode="together",
+        )
     )
-    spec = JobSpec.model_validate(payload)
-    jobs = expand_jobs(spec)
-    assert len(jobs) == 2
-    for job in jobs:
-        assert job.rules is not None
-        assert job.rules.loss_breaker is not None
-        assert len(job.symbols) == 1
+    unvalidated = spec.model_copy(update={"symbols_mode": None})
+    with pytest.raises(ValueError, match="needs symbols_mode: together"):
+        expand_jobs(unvalidated)
 
 
 def test_loss_breaker_rule_on_a_together_spec_keeps_one_basket_job(store):
@@ -339,17 +356,17 @@ def test_loss_breaker_rule_on_a_together_spec_keeps_one_basket_job(store):
     assert jobs[0].rules.loss_breaker is not None
 
 
-def test_disabled_loss_breaker_rule_on_a_multi_symbol_spec_still_expands(store):
-    # An `enabled: false` block observes without gating — same expansion
-    # rules as the armed one.
+def test_disabled_loss_breaker_rule_on_a_multi_symbol_expand_spec_is_refused(store):
+    # An `enabled: false` block still publishes per-symbol observations as
+    # if each symbol were the account — the same shape, the same refusal.
     _data_root, sha = store
     payload = _spec_payload(
         sha,
         symbols=["PARITY", "OTHER"],
         rules={"loss_breaker": {"enabled": False}},
     )
-    spec = JobSpec.model_validate(payload)
-    assert len(expand_jobs(spec)) == 2
+    with pytest.raises(ValidationError, match="needs symbols_mode: together"):
+        JobSpec.model_validate(payload)
 
 
 def test_single_symbol_loss_breaker_spec_still_validates(store):
@@ -447,11 +464,10 @@ def test_load_spec_rejects_garbage(tmp_path):
         load_spec(bad)
 
 
-def test_load_spec_accepts_a_multi_symbol_loss_breaker(store, tmp_path):
+def test_load_spec_routes_a_multi_symbol_loss_breaker_to_together(store, tmp_path):
     # The production path a caller actually takes — a YAML spec file
-    # through ``load_spec`` — accepts the multi-symbol ``rules.loss_breaker``
-    # spec: expansion yields one ruled single-symbol job per symbol, each
-    # its own account-equivalent (#603).
+    # through ``load_spec``: expand mode is refused, ``together`` loads as
+    # one basket job carrying the rule.
     _data_root, sha = store
     payload = _spec_payload(
         sha,
@@ -460,8 +476,11 @@ def test_load_spec_accepts_a_multi_symbol_loss_breaker(store, tmp_path):
     )
     spec_path = tmp_path / "multi_symbol_breaker.yaml"
     spec_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
-    spec = load_spec(spec_path)
-    assert len(expand_jobs(spec)) == 2
+    with pytest.raises(JobSpecError, match="needs symbols_mode: together"):
+        load_spec(spec_path)
+    payload["symbols_mode"] = "together"
+    spec_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+    assert len(expand_jobs(load_spec(spec_path))) == 1
 
 
 def test_only_a_bare_multi_symbol_engine_is_refused():
@@ -832,6 +851,42 @@ def test_run_job_symbols_mode_together_runs_one_multi_symbol_job(
     job_json = json.loads(result.spec_path.read_text(encoding="utf-8"))
     assert job_json["symbols"] == ["PARITY", "PARITY2"]
     assert job_json["symbols_mode"] == "together"
+
+
+def test_run_job_symbols_mode_together_gates_the_account_loss_breaker(
+    store, tmp_path, monkeypatch
+):
+    """#603 on the ``together`` path: ``rules.loss_breaker`` reaches the
+    multi-symbol engine config, the adapter runs the ACCOUNT scope on the
+    shared-equity replay, and its trips land in result.json and are counted
+    in stats.json."""
+    data_root, _sha = store
+    ohlcv_store.write_frame(
+        data_root,
+        "testsrc",
+        "PARITY2",
+        "1h",
+        _deterministic_two_sided_ohlcv(),
+        asset_class="equities",
+    )
+    sha = manifest_sha256(data_root, "testsrc")
+    captured = _spy_on_native_run(monkeypatch)
+    spec = _spec(
+        sha,
+        symbols=["PARITY", "PARITY2"],
+        symbols_mode="together",
+        rules={"loss_breaker": {"daily_loss_fraction": 0.0001}},
+    )
+
+    result = run_job(spec, tmp_path / "out", data_dir=data_root)
+
+    assert list(captured["config"].symbols) == ["PARITY", "PARITY2"]
+    assert captured["config"].rules.loss_breaker is not None
+    payload = json.loads(result.result_path.read_text(encoding="utf-8"))
+    account = payload["meta"]["data"]["rules"]["loss_breaker"]["account"]
+    assert account["trips"] >= 1
+    stats = json.loads(result.stats_path.read_text(encoding="utf-8"))
+    assert stats["loss_breaker_trips"] >= account["trips"]
 
 
 def test_run_job_symbols_mode_together_publishes_broker_volume_stats(

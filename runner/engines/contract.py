@@ -60,6 +60,7 @@ __all__ = [
     "EngineStatsKeys",
     "TIMEFRAME_ORDER",
     "ONE_LOWER_SPELLINGS",
+    "LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE",
     "LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE",
 ]
 
@@ -611,13 +612,24 @@ LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE = (
     "shared-equity replay (#603)"
 )
 
-#: Maximum fixed-point iterations for the account loss-breaker gate.
-#: Convergence is normally two passes (probe + one gated pass whose own
-#: breaker view reproduces the gate). Five is a safety margin of three
-#: passes above the observed two; a non-convergent run raises RuntimeError
-#: rather than looping forever, since the last pass's trades would correspond
-#: to no self-consistent breaker application.
-ACCOUNT_BREAKER_MAX_PASSES: int = 5
+
+#: ``rules.loss_breaker`` on an expand-mode (``symbols_mode`` unset or
+#: ``expand``) ``JobSpec`` with more than one symbol. Expansion splits the
+#: spec into one-symbol jobs, each measuring the breaker on its standalone
+#: curve against the full ``initial_capital``; a portfolio built from those
+#: jobs (``runner/portfolio_optimizer.py::optimize_portfolio_job_specs``)
+#: then never sees an account-level trip — the #603 under-trip. A
+#: ``together`` job is one multi-symbol run whose account scope
+#: ``NativeAdapter`` evaluates on the shared-equity replay.
+LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE = (
+    "rules.loss_breaker on a multi-symbol spec needs symbols_mode: "
+    "together: expand mode splits the spec into one-symbol jobs whose "
+    "per-symbol breakers each measure against the full initial_capital, "
+    "which under-trips once the jobs are combined into a portfolio — a "
+    "together job runs the account scope on the shared-equity replay "
+    "(#603)"
+)
+
 
 #: Stats keys each configured rule MUST publish (``NativeAdapter`` refuses
 #: a run whose engine result lacks them, so a rule that publishes nothing

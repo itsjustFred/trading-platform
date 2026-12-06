@@ -48,6 +48,9 @@ from shared.loss_breaker import (
 )
 from shared.models import EquityPoint, Trade
 
+#: Per-symbol rows of ``(bar time, refused, newly-latched kinds)``.
+GatingSignature = dict[str, tuple[tuple[pd.Timestamp, bool, tuple[str, ...]], ...]]
+
 
 def _utc(ts: pd.Timestamp) -> pd.Timestamp:
     if ts.tzinfo is None:
@@ -121,6 +124,10 @@ class AccountLossBreakerSchedule:
         self._times: list[pd.Timestamp] = []
         self._refused: list[bool] = []
         self._latches: list[AccountBreakerLatch] = []
+        # Sorted (observations are appended in order) so the per-bar range
+        # query in ``latch_kinds_between`` is a bisect, not a scan of every
+        # latch — a multi-year run latches hundreds of times.
+        self._latch_indices: list[int] = []
         state = None
         for point in observations:
             ts = _utc(pd.Timestamp(point.time))
@@ -142,6 +149,7 @@ class AccountLossBreakerSchedule:
                         kinds=newly,
                     )
                 )
+                self._latch_indices.append(index)
                 self.trips += len(newly)
             self._refused.append(refused)
 
@@ -203,15 +211,27 @@ class AccountLossBreakerSchedule:
         processed, so each latch's cancel/flatten side effects fire
         exactly once no matter how many bars map to the same observation.
         """
+        if up_to_index <= after_index:
+            return ()
+        lo = bisect_right(self._latch_indices, after_index)
+        hi = bisect_right(self._latch_indices, up_to_index)
         kinds: list[str] = []
-        for latch in self._latches:
-            if after_index < latch.observation_index <= up_to_index:
-                kinds.extend(latch.kinds)
+        for latch in self._latches[lo:hi]:
+            kinds.extend(latch.kinds)
         return tuple(dict.fromkeys(kinds))
+
+    @property
+    def gates_nothing(self) -> bool:
+        """True when the schedule never refuses and never latches.
+
+        Such a schedule is indistinguishable from no gate at all, so the
+        ungated pass that produced it is already its own fixed point.
+        """
+        return not self._latches and not any(self._refused)
 
     def gating_signature(
         self, bar_times: Mapping[str, Sequence[Any]]
-    ) -> tuple:
+    ) -> GatingSignature:
         """The gate's decisions on each symbol's own bar timeline.
 
         Two schedules are interchangeable as run gates exactly when this
@@ -223,21 +243,51 @@ class AccountLossBreakerSchedule:
         with the trades), so the signature is taken on the bar timeline,
         which is data-determined and identical across passes.
         """
-        signature: list[tuple] = []
+        signature: GatingSignature = {}
         for symbol in sorted(bar_times):
+            rows: list[tuple[pd.Timestamp, bool, tuple[str, ...]]] = []
             cursor = -1
             for raw in bar_times[symbol]:
                 ts = _utc(pd.Timestamp(raw))
                 index = self.observation_index_at(ts)
                 if index is None:
-                    signature.append((symbol, ts.isoformat(), False, ()))
+                    rows.append((ts, False, ()))
                     continue
                 kinds = self.latch_kinds_between(cursor, index)
                 cursor = index
-                signature.append(
-                    (symbol, ts.isoformat(), self._refused[index], kinds)
-                )
-        return tuple(signature)
+                rows.append((ts, self._refused[index], kinds))
+            signature[symbol] = tuple(rows)
+        return signature
+
+
+def first_gating_divergence(
+    previous: GatingSignature, current: GatingSignature
+) -> pd.Timestamp | None:
+    """Earliest bar time at which two passes' gates decide differently.
+
+    ``None`` when the signatures match (the fixed point). The account
+    iteration is causal — engines, the shared-equity replay and the
+    mark-to-market curve depend only on the past — so two passes gated
+    identically before bar ``T`` trade identically before ``T``, and the
+    divergence point of consecutive passes must move strictly later each
+    pass. ``NativeAdapter`` uses that as its progress measure: a pass
+    whose divergence does not move later is genuine non-convergence (a
+    gate that flips itself at the same bar), not a slow run.
+    """
+    earliest: pd.Timestamp | None = None
+    for symbol in sorted(set(previous) | set(current)):
+        before = previous.get(symbol, ())
+        after = current.get(symbol, ())
+        if len(before) != len(after):
+            raise ValueError(
+                f"gating signatures cover different bar timelines for {symbol}"
+            )
+        for old, new in zip(before, after, strict=True):
+            if old != new:
+                if earliest is None or old[0] < earliest:
+                    earliest = old[0]
+                break
+    return earliest
 
 
 def build_account_loss_breaker_schedule(

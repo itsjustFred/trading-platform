@@ -22,6 +22,7 @@ import pytest
 from runner.engines.account_loss_breaker import (
     AccountLossBreakerSchedule,
     build_account_loss_breaker_schedule,
+    first_gating_divergence,
 )
 from runner.engines.contract import (
     LOSS_BREAKER_REFUSED_ENTRIES_KEY,
@@ -882,21 +883,17 @@ def test_account_cursor_dedupe_same_observation(tmp_path, caplog):
 def test_a_non_convergent_account_gate_fails_the_run_loudly(tmp_path, monkeypatch):
     # #603's gate is a fixed point: the pass whose trades are reported must be
     # the pass whose own shared-equity view produced the gate that gated it.
-    # If the gate never stabilises, the reported trades correspond to NO
-    # self-consistent breaker application — the run is neither the ungated nor
-    # the correctly gated one. That must fail loudly, not fall back to "here
-    # are the last pass's trades under a schedule that did not produce them".
-    from runner.engines import contract
+    # The iteration is causal, so consecutive passes must agree for strictly
+    # longer each pass; a divergence that stops moving later is a gate that
+    # flips itself at the same bar. The reported trades would then correspond
+    # to NO self-consistent breaker application — fail loudly instead of
+    # falling back to the last pass's trades.
+    from runner.engines import native_adapter
 
-    counter = iter(range(1, 100))
-
-    def never_stable(self, bar_times):
-        return ("pass", next(counter))
-
+    stuck = pd.Timestamp("2024-01-01T05:00:00Z")
     monkeypatch.setattr(
-        AccountLossBreakerSchedule, "gating_signature", never_stable
+        native_adapter, "first_gating_divergence", lambda previous, current: stuck
     )
-    monkeypatch.setattr(contract, "ACCOUNT_BREAKER_MAX_PASSES", 3)
     frame = _frame(_DECLINE_TO_94)
     for symbol in ("AAA", "BBB"):
         _write_symbol(tmp_path, symbol, frame)
@@ -907,3 +904,115 @@ def test_a_non_convergent_account_gate_fails_the_run_loudly(tmp_path, monkeypatc
             rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
             strategy_src=_STRATEGY_CHURN,
         )
+
+
+def test_first_gating_divergence_reports_the_earliest_differing_bar():
+    t = [pd.Timestamp(f"2024-01-01T0{h}:00:00Z") for h in range(4)]
+    previous = {
+        "AAA": ((t[0], False, ()), (t[1], False, ()), (t[2], True, ("daily",))),
+        "BBB": ((t[0], False, ()), (t[1], False, ()), (t[2], False, ())),
+    }
+    assert first_gating_divergence(previous, previous) is None
+    current = {
+        "AAA": ((t[0], False, ()), (t[1], False, ()), (t[2], False, ())),
+        "BBB": ((t[0], False, ()), (t[1], True, ("daily",)), (t[2], True, ())),
+    }
+    # AAA first differs at t[2], BBB at t[1]: the run diverges at the earlier.
+    assert first_gating_divergence(previous, current) == t[1]
+    with pytest.raises(ValueError, match="different bar timelines"):
+        first_gating_divergence(previous, {**current, "AAA": current["AAA"][:2]})
+
+
+def test_a_probe_that_never_gates_is_already_the_fixed_point(tmp_path, monkeypatch):
+    # A schedule that never refuses and never latches gates exactly like no
+    # gate, so the ungated probe IS the gated run: no second engine pass.
+    from runner.engines import native_adapter
+
+    built: list[object] = []
+    original = native_adapter.build_account_loss_breaker_schedule
+
+    def spy(*args, **kwargs):
+        schedule = original(*args, **kwargs)
+        built.append(schedule)
+        return schedule
+
+    monkeypatch.setattr(native_adapter, "build_account_loss_breaker_schedule", spy)
+    frame = _frame([100.0] * 52)
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, frame)
+    result = _run_adapter(
+        tmp_path,
+        ["AAA", "BBB"],
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+        strategy_src=_STRATEGY_CHURN,
+    )
+    assert len(built) == 1
+    assert built[0].gates_nothing
+    assert result.meta.data["rules"]["loss_breaker"]["account"]["trips"] == 0
+
+
+# Seeded random long/short churn on three seeded hourly random walks: dozens
+# of daily account latches over a month. Each latch moves the next pass's
+# trades, so the fixed point needs more passes than the old constant cap of
+# five allowed (this run raised under it); the progress rule converges.
+_STRATEGY_SEEDED_RANDOM = '''
+import numpy as np
+import pandas as pd
+
+def generate_signals(df, params):
+    seed = int(round(float(df["close"].iloc[0]) * 1000)) % (2**32)
+    rng = np.random.default_rng(seed)
+    n = len(df)
+    out = pd.DataFrame(index=df.index)
+    out["entries"] = rng.random(n) < 0.3
+    out["exits"] = rng.random(n) < 0.3
+    out["direction"] = np.where(rng.random(n) < 0.5, "LONG", "SHORT")
+    return out
+'''
+
+
+def _random_walk_frame(seed: int, offset: int, days: int) -> pd.DataFrame:
+    import numpy as np
+
+    rng = np.random.default_rng(seed * 10 + offset)
+    n = days * 24
+    closes = 100.0 * np.exp(np.cumsum(rng.normal(0, 0.006, n)))
+    closes[0] = 100.0 + seed + offset * 0.37
+    return pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2024-01-01", periods=n, freq="h", tz="UTC"),
+            "open": closes,
+            "high": closes * 1.002,
+            "low": closes * 0.998,
+            "close": closes,
+            "volume": 1000.0,
+        }
+    )
+
+
+def test_a_many_latch_month_converges_past_the_old_pass_cap(tmp_path, monkeypatch):
+    from runner.engines import native_adapter
+
+    passes: list[object] = []
+    original = native_adapter.build_account_loss_breaker_schedule
+
+    def spy(*args, **kwargs):
+        schedule = original(*args, **kwargs)
+        passes.append(schedule)
+        return schedule
+
+    monkeypatch.setattr(native_adapter, "build_account_loss_breaker_schedule", spy)
+    for offset, symbol in enumerate(("AAA", "BBB", "CCC")):
+        _write_symbol(tmp_path, symbol, _random_walk_frame(9, offset, 30))
+    result = _run_adapter(
+        tmp_path,
+        ["AAA", "BBB", "CCC"],
+        rules={"loss_breaker": {"daily_loss_fraction": 0.01}},
+        strategy_src=_STRATEGY_SEEDED_RANDOM,
+        end_date="2024-01-30",
+    )
+    assert len(passes) > 5
+    account = result.meta.data["rules"]["loss_breaker"]["account"]
+    assert account["trips"] >= 10
+    # The published trips are the converged (last) schedule's.
+    assert account["trips"] == passes[-1].trips

@@ -134,9 +134,11 @@ class LossBreakerRule(BaseModel):
     shared-equity replay, and the engine would measure the breaker on its
     own equity curve against the full capital, which under-trips on a
     portfolio. ``NativeAdapter`` runs the account scope on that replay
-    (#603), and a ``JobSpec`` expands to one-symbol jobs, each its own
-    account-equivalent (its own ``initial_capital``), so the per-engine
-    breaker is exact there.
+    (#603). A ``JobSpec`` with ``symbols_mode: together`` is such a
+    multi-symbol adapter run and gets the account scope; an expand-mode
+    spec with more than one symbol is refused (its one-symbol jobs would
+    each measure against the full capital and under-trip once combined
+    into a portfolio).
 
     ``enabled: false`` observes but never refuses — the stats keys are
     still published so a ruled run always reports its counters.

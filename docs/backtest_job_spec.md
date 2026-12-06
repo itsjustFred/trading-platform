@@ -112,6 +112,12 @@ Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
   `max_position_exposure_pct` are not refused but are
   likewise enforced **per symbol** in a together basket, not across it
   (see `docs/sizing-semantics.md`, "Per symbol, not per account").
+- `rules.loss_breaker` with **more than one symbol needs
+  `symbols_mode: together`**: an expand-mode spec is refused, because its
+  one-symbol jobs would each measure the breaker against the full
+  `initial_capital` and under-trip once combined into a portfolio. A
+  `together` job gets the account scope on the shared-equity replay (see
+  "Account scope on multi-symbol runs" below).
 - `strategy` must resolve to a **registered strategy under `strategies/`**:
   a registry slug/alias or the `strategies/<slug>/<slug>.py` folder
   convention. Arbitrary `.py` paths are refused — spec content must never
@@ -315,11 +321,15 @@ The account equity only exists once every symbol's trades are known, so
 the adapter iterates engine passes: a probe pass runs ungated, the
 shared-equity replay builds the account schedule, and the engines re-run
 with that gate injected until the gate's decisions on the run's own bar
-timelines reproduce themselves (a fixed point — normally two passes; the
-first latch's timing is exact after any number of passes because every
-pass trades identically up to it). A run that has not converged after the
-adapter's pass cap is a hard error, not a last-pass fallback: there is no
-self-consistent result to report. On each bar an engine maps to the
+timelines reproduce themselves (a fixed point). The iteration is causal,
+so consecutive passes agree for strictly longer each pass
+(`runner/engines/account_loss_breaker.py::first_gating_divergence`); the
+pass count grows with the number of latches that move later trades (a
+month of frequent daily latches can take six or more passes). A pass
+whose divergence from the previous one does not move later is a hard
+error, not a last-pass fallback: there is no self-consistent result to
+report. A probe whose schedule never refuses and never latches is
+already the fixed point and costs no second pass. On each bar an engine maps to the
 freshest account observation at or before it — live's gate reads the
 latest equity, never a future one — and a new account latch cancels that
 symbol's resting pending entries and, under `flatten_on_trip`, closes
@@ -338,11 +348,16 @@ across both scopes and all symbols. Single-symbol runs keep the
 per-engine path only: there is no shared equity to hang an account scope
 on, and the two scopes observe the same curve.
 
-A `JobSpec` needs no account scope: `expand_jobs` splits it into
-ONE-symbol jobs and each job is its own account-equivalent (its own
-`initial_capital` and output directory), so the per-engine breaker is
-exactly live's per-account gate there. The ONE remaining refusal is a
-bare multi-symbol `TradeEngine` constructed without the adapter
+On a `JobSpec`, `symbols_mode: together` keeps the basket in ONE
+multi-symbol run, so a ruled `together` job gets the account scope above.
+An expand-mode spec with more than one symbol and `rules.loss_breaker` is
+refused (`runner/job.py::JobSpec._loss_breaker_needs_one_account`, message
+`runner/engines/contract.py::LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE`):
+its one-symbol jobs would each measure the breaker against the full
+`initial_capital`, and a portfolio built from them
+(`runner/portfolio_optimizer.py::optimize_portfolio_job_specs`) would
+never see the account trip. A bare multi-symbol `TradeEngine`
+constructed without the adapter is refused too
 (`runner/engine_pkg/trading_engine.py::TradeEngine._resolve_loss_breaker_rule`,
 message `runner/engines/contract.py::LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE`)
 — one engine cannot see the account curve, so it must not pretend to.

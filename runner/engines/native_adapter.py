@@ -16,7 +16,9 @@ from runner.engines._drawings import _normalize_drawings
 from runner.engines._shared import frame_has_ask_side
 from runner.engines.account_loss_breaker import (
     AccountLossBreakerSchedule,
+    GatingSignature,
     build_account_loss_breaker_schedule,
+    first_gating_divergence,
 )
 from runner.engines.base import (
     NATIVE_TRAILING_SL_PARAM,
@@ -264,10 +266,10 @@ class NativeAdapter(EngineAdapter):
         # ungated, the shared-equity replay builds the account schedule,
         # and the engines re-run with that gate injected until the gate's
         # decisions on the run's own bar timelines reproduce themselves
-        # (a fixed point — see ``gating_signature``). A run that has not
-        # converged after ``contract.ACCOUNT_BREAKER_MAX_PASSES`` is a HARD ERROR
-        # below, not a last-pass fallback: there is no self-consistent
-        # result to report. Single-symbol runs
+        # (a fixed point — see ``gating_signature``). Each pass must agree
+        # with the next for strictly longer (``first_gating_divergence``);
+        # one that does not is a HARD ERROR below, not a last-pass
+        # fallback: there is no self-consistent result to report. Single-symbol runs
         # keep the per-engine path only: there is no shared equity to hang
         # an account scope on, and the two scopes would observe the same
         # curve anyway.
@@ -279,14 +281,12 @@ class NativeAdapter(EngineAdapter):
                 account_breaker, account_flatten = resolve_loss_breaker_rule(
                     loss_breaker_rule
                 )
-        max_passes = (
-            contract.ACCOUNT_BREAKER_MAX_PASSES
-            if account_breaker is not None and account_breaker.enabled
-            else 1
-        )
+        multi_pass = account_breaker is not None and account_breaker.enabled
         # Per-symbol inputs are pass-invariant — the frames do not depend
-        # on the gate — so each symbol's data loads once and only the
-        # engines re-run per pass.
+        # on the gate — so on a multi-pass run each symbol's data loads
+        # once and only the engines re-run per pass. A single-pass run
+        # does not cache: each symbol's frames are released after its
+        # engine runs, as before #603.
         symbol_inputs: dict[str, dict[str, Any]] = {}
         bar_times: dict[str, list[Any]] = {}
         used_timeframes = [config.timeframe]
@@ -307,10 +307,13 @@ class NativeAdapter(EngineAdapter):
             else set()
         )
         account_schedule: AccountLossBreakerSchedule | None = None
-        previous_signature: tuple | None = None
+        previous_signature: GatingSignature | None = None
+        previous_divergence: pd.Timestamp | None = None
         shared_summary: dict[str, Any] = {}
 
-        for pass_index in range(max_passes):
+        pass_index = -1
+        while True:
+            pass_index += 1
             all_trades: list[Any] = []
             all_drawings: list[dict[str, Any]] = []
             # #130: the slippage model each symbol's engine resolved —
@@ -397,7 +400,8 @@ class NativeAdapter(EngineAdapter):
                         "intrabar": intrabar,
                         "asset_class": asset_class,
                     }
-                    symbol_inputs[symbol] = cached
+                    if multi_pass:
+                        symbol_inputs[symbol] = cached
                 data = cached["data"]
                 intrabar = cached["intrabar"]
                 asset_class = cached["asset_class"]
@@ -599,22 +603,38 @@ class NativeAdapter(EngineAdapter):
                 account_breaker,
                 account_flatten,
             )
-            signature = account_schedule.gating_signature(bar_times)
-            if not account_breaker.enabled or signature == previous_signature:
+            if not account_breaker.enabled:
                 break
-            if pass_index == max_passes - 1:
-                # Reporting the last pass's trades would be wrong TWICE: the
-                # gate that produced them is not the gate this pass's own
-                # shared-equity curve yields, so the result is neither the
-                # ungated nor the correctly gated run. Refuse instead of
-                # publishing a backtest no self-consistent breaker
-                # application produces.
-                raise RuntimeError(
-                    "rules.loss_breaker account gate did not reach a fixed "
-                    f"point after {max_passes} engine passes: the last "
-                    "pass's trades were produced by a different account "
-                    "gate than the run's own shared-equity curve yields"
+            if previous_signature is None and account_schedule.gates_nothing:
+                # The probe's schedule never refuses and never latches: it
+                # gates exactly like no gate, so the ungated probe IS the
+                # gated run — already a fixed point.
+                break
+            signature = account_schedule.gating_signature(bar_times)
+            if previous_signature is not None:
+                divergence = first_gating_divergence(
+                    previous_signature, signature
                 )
+                if divergence is None:
+                    break
+                if previous_divergence is not None and (
+                    divergence <= previous_divergence
+                ):
+                    # The iteration is causal, so each pass must agree with
+                    # the next for strictly longer (see
+                    # ``first_gating_divergence``). A divergence that does
+                    # not move later is a gate that flips itself at the
+                    # same bar: no self-consistent breaker application
+                    # exists, and reporting the last pass's trades would
+                    # publish a backtest no gate produces.
+                    raise RuntimeError(
+                        "rules.loss_breaker account gate did not reach a "
+                        f"fixed point: pass {pass_index + 1} still diverges "
+                        f"from the previous pass at {divergence.isoformat()}, "
+                        "no later than the pass before "
+                        f"({previous_divergence.isoformat()})"
+                    )
+                previous_divergence = divergence
             previous_signature = signature
             emit_progress(
                 80.0,
