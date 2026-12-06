@@ -160,6 +160,7 @@ from live_runner.ledger.store import (
 from live_runner.pending_entries import (
     PENDING_ENTRY_BAR_OPEN_KEY,
     PENDING_ENTRY_EXPIRY_BARS_KEY,
+    PENDING_ENTRY_MAX_EXPIRY_BARS,
     PENDING_ENTRY_EXPIRY_TIME_KEY,
     PENDING_ENTRY_LEVEL_KEY,
     PENDING_ENTRY_ORDER_TYPE_KEY,
@@ -1275,10 +1276,11 @@ class InternalStrategyRunner:
     def _pending_order_refs(order: LivePendingEntryOrder) -> set[str]:
         """The refs a pending row can be matched or cancelled by (#562 pre-mortem).
 
-        Built from non-empty strings alone: an adapter whose working-order
-        listing emits ``""`` (or ``"None"``) would otherwise make every
-        acked row match the working set, so a dead row counts as resting
-        against the cap and every sweep re-cancels it forever.
+        Built from non-empty refs alone: a row with no broker id yet would
+        otherwise carry ``""``, and an adapter whose working-order listing
+        emits ``""`` would then match every such row, so a dead row counts
+        as resting against the cap and every sweep re-cancels it forever.
+        Only falsy refs are dropped; a literal ``"None"`` string is kept.
         """
         refs = {ref for ref in (order.signal_id, order.broker_order_id) if ref}
         return refs
@@ -2476,6 +2478,31 @@ class InternalStrategyRunner:
                             bar_open=_iso(open_time),
                             expires_index=expires_index,
                             position=position,
+                            level="warning",
+                        )
+                        continue
+                    if (
+                        expires_index is not None
+                        and int(expires_index - position)
+                        > PENDING_ENTRY_MAX_EXPIRY_BARS
+                    ):
+                        # A bar count above the gate's cap would overflow the
+                        # absolute expiry below (``pd.Timedelta``) and escape
+                        # this loop, discarding the symbol's already-queued
+                        # exits with it. Skip only this entry (Opus bundle
+                        # 129 B1); the engine accepts such counts, live does
+                        # not (documented divergence).
+                        self._report_once(
+                            state_key[0],
+                            f"pending_expiry_above_cap:{_iso(open_time)}",
+                            "Internal strategy pending entry's bar-count "
+                            "expiry exceeds the live cap; the signal is "
+                            "skipped",
+                            deployment_id=state_key[0],
+                            symbol=symbol,
+                            bar_open=_iso(open_time),
+                            expiry_bars=int(expires_index - position),
+                            max_expiry_bars=PENDING_ENTRY_MAX_EXPIRY_BARS,
                             level="warning",
                         )
                         continue

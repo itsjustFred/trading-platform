@@ -56,8 +56,10 @@ PENDING_ENTRY_ORDER_TYPES = frozenset({"stop", "limit"})
 
 #: The largest accepted ``pending_entry_expiry_bars``. The runner turns the
 #: bar count into ``bar_open + (expiry_bars + 1) * bar_seconds``; an unbounded
-#: count overflows that ``timedelta``/``datetime`` at submit time (#562 review).
-#: 10_000 monthly bars still lands well inside ``datetime``'s range.
+#: count overflows that ``pd.Timedelta``/``pd.Timestamp`` (#562 review). The
+#: binding range is pandas' (``Timestamp.max`` is in 2262), and the largest
+#: execution timeframe is ``1w``: 10_001 weeks from today lands around 2218.
+#: ``tests/live_runner/test_pending_entries.py`` pins that headroom.
 PENDING_ENTRY_MAX_EXPIRY_BARS = 10_000
 
 #: Every metadata key the pending-entry contract owns. The entry gate pops

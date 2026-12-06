@@ -5997,6 +5997,44 @@ def test_pending_type_the_adapter_lacks_is_skipped_with_a_warning(
     )
 
 
+def _exit_and_huge_expiry_strategy(df: pd.DataFrame, params: dict[str, Any]):
+    entries = pd.Series(False, index=df.index)
+    exits = pd.Series(False, index=df.index)
+    entries.iloc[-1] = True
+    exits.iloc[-1] = True
+    indicators = _indicators(
+        sl_price=[95.0] * 30,
+        tp_price=[110.0] * 30,
+        direction=["LONG"] * 30,
+        entry_stop=[105.0] * 30,
+        entry_expiry_bars=[10**12] * 30,
+    )
+    return entries, exits, indicators, []
+
+
+def test_a_bar_count_expiry_above_the_cap_skips_only_the_entry(
+    isolated_db, tmp_path
+) -> None:
+    """Opus bundle 129 B1: an engine ``entry_expiry_bars`` above
+    ``PENDING_ENTRY_MAX_EXPIRY_BARS`` overflowed the runner's
+    ``pd.Timedelta`` before the gate's parser ever ran, discarding the same
+    bar's exit with it. The runner skips only the pending entry."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = PendingCancelRecordingAdapter(
+        {old_id, "old-bo"},
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _exit_and_huge_expiry_strategy, isolated_db
+    )
+    assert [s.metadata.get("signal_intent") for s in sent] == ["exit"], sent
+
+
 def test_an_unsettled_exit_cancel_that_filled_refuses_the_same_bar_reentry(
     isolated_db, tmp_path
 ) -> None:

@@ -348,3 +348,22 @@ def test_the_base_adapter_declares_no_pending_capability_by_default() -> None:
     assert CTraderLiveAdapter(
         app_id="app", app_secret="secret", access_token="token", account_id="1"
     ).pending_entry_order_types == frozenset({"stop", "limit"})
+
+
+def test_the_expiry_cap_fits_pandas_range_on_every_execution_timeframe() -> None:
+    """The cap's headroom: ``(cap + 1)`` bars of the longest execution
+    timeframe from a current bar open stay inside ``pd.Timestamp``'s range,
+    so a longer timeframe added to the vocabulary trips this test rather than
+    the runner's absolute expiry."""
+    import pandas as pd
+
+    from live_runner.signal_sources.execution_timing import timeframe_seconds
+    from shared.constants import VALID_TIMEFRAMES
+
+    durations = [timeframe_seconds(tf) for tf in VALID_TIMEFRAMES]
+    longest = max(seconds for seconds in durations if seconds is not None)
+    bar_open = pd.Timestamp("2026-01-05T14:00:00", tz="UTC")
+    expiry = bar_open + pd.Timedelta(
+        seconds=(PENDING_ENTRY_MAX_EXPIRY_BARS + 1) * longest
+    )
+    assert expiry < pd.Timestamp.max.tz_localize("UTC")
