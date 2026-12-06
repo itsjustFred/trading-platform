@@ -5579,6 +5579,55 @@ def test_iter_working_items_excludes_terminal_orders(status: str) -> None:
     assert [item.id for _parent, item in items] == ["live-1"]
 
 
+def test_the_exit_cancel_reader_is_account_wide_and_the_plan_scopes_it() -> None:
+    """The re-read is not per-symbol, and the plan is what makes it safe.
+
+    ``_working_ids_for_symbol`` reads an account-wide ``status=open`` page and
+    applies no symbol filter of its own, so a foreign symbol's working id is
+    in its answer. Nothing today can act on that: both call sites intersect
+    the set with ``plan["order_ids"]``, and the plan is built from
+    ``_exit_protection_candidates`` on one symbol. Pinning both halves keeps
+    that from being read as per-symbol by a future caller (#606 pre-mortem):
+    the reader's breadth is deliberate, the plan's narrowness is the guard.
+    """
+    client = _FakeTradingClient(
+        positions=[_FakePosition("AAPL", 10.0), _FakePosition("MSFT", 4.0)],
+        orders=[
+            _FakeOrder(
+                "aapl-stop",
+                "AAPL",
+                "sell",
+                order_type="stop",
+                stop_price=190.0,
+                qty=10.0,
+            ),
+            _FakeOrder(
+                "msft-stop",
+                "MSFT",
+                "sell",
+                order_type="stop",
+                stop_price=300.0,
+                qty=4.0,
+            ),
+        ],
+    )
+    adapter = _adapter(client)
+
+    ids = asyncio.run(adapter._working_ids_for_symbol(client, "AAPL"))
+    planned = {
+        order_id
+        for candidate in adapter._exit_protection_candidates_from_orders(
+            client.orders, symbol="AAPL", side="sell"
+        )
+        for order_id in candidate["cancel_ids"]
+    }
+
+    assert "aapl-stop" in ids
+    assert "msft-stop" in ids, "the listing is account-wide; the reader does not filter"
+    assert planned == {"aapl-stop"}
+    assert set(ids) & planned == {"aapl-stop"}, "the plan is what scopes the answer"
+
+
 def test_the_held_leg_scan_is_scoped_to_the_symbols_asked_for() -> None:
     """The ``status=all`` held-leg scan reads only the symbols it was given.
 
