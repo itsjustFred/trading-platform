@@ -83,8 +83,8 @@ import runner.job as rjob
 from runner.engines._shared import frame_has_ask_side
 from runner.engines.base import BacktestConfig, EngineAdapter
 from runner.engines.contract import resolve_intrabar_timeframe
-from runner.engines.rules import BacktestRuleSet
 from runner.engines.native_adapter import NativeAdapter
+from runner.engines.rules import BacktestRuleSet
 from runner.job import JobSpec, JobSpecError, job_engine_request
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared import ohlcv_store
