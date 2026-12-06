@@ -243,6 +243,7 @@ def _live_missing_reasons(
     total_commission: float | None,
     commission_unknown_count: int,
     commission_corrupt_count: int = 0,
+    closed_commission_known: bool = True,
 ) -> dict[str, str]:
     """Why each null stat in the live stats payload is missing (G22)."""
     reasons: dict[str, str] = {}
@@ -260,9 +261,17 @@ def _live_missing_reasons(
         ):
             reasons[key] = price_reason
     if net_pnl is None:
-        reasons["net_pnl"] = reasons.get(
-            "total_pnl", "the commission of a closed round trip is unknown"
-        )
+        price_reason = reasons.get("total_pnl")
+        if price_reason and not closed_commission_known:
+            # Both legs are unknown: name the commission cause too, or the
+            # corrupt-fee signal is reported as only an unpriced fill.
+            reasons["net_pnl"] = (
+                f"{price_reason}; the commission of a closed round trip is unknown"
+            )
+        else:
+            reasons["net_pnl"] = price_reason or (
+                "the commission of a closed round trip is unknown"
+            )
     if total_commission is None:
         reasons["total_commission"] = (
             f"commission is unknown for {commission_unknown_count} execution(s)"
@@ -355,6 +364,7 @@ def _live_account_stats_payload_from_inputs(
         total_commission=total_commission,
         commission_unknown_count=commission_unknown_count,
         commission_corrupt_count=commission_corrupt_count,
+        closed_commission_known=closed_commission is not None,
     )
 
     return {

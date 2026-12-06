@@ -16,7 +16,7 @@ TF_ORDER = {'1m': 1, '5m': 2, '15m': 3, '1h': 4, '4h': 5, '1d': 6}
 
 def as_float(value, default=None):
     try:
-        if value is None:
+        if value is None or isinstance(value, bool):
             return default
         out = float(value)
     except (TypeError, ValueError):
@@ -157,6 +157,16 @@ def build_summary(rows):
         'avg_net_profit_pct': safe_round(mean(valid_profit), 4) if valid_profit else None,
         'best_net_profit_pct': safe_round(max(valid_profit), 4) if valid_profit else None,
         'best_profit_combo': {'symbol': best_profit_row['symbol'], 'timeframe': best_profit_row['timeframe']},
+        # The avg_*/best_* figures are means/extremes over the MEASURED cells
+        # only; this count says how many cells contributed so a reader cannot
+        # mistake a subset mean for the whole grid's.
+        'measured_cells': {
+            'sharpe': len(valid_sharpe),
+            'cagr': len(valid_cagr),
+            'psr': len(valid_psr),
+            'max_drawdown_pct': len(valid_dd),
+            'net_profit_pct': len(valid_profit),
+        },
     }
 
 

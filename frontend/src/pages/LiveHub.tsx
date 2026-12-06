@@ -1386,7 +1386,7 @@ function normalizeLiveHubStats(
   const totalPnl =
     stats.pnl_complete === false || stats.total_pnl === null
       ? Number.NaN
-      : asFiniteNumber(stats.total_pnl, 0);
+      : asFiniteNumber(stats.total_pnl, Number.NaN);
   return {
     tradesCount,
     winRate,

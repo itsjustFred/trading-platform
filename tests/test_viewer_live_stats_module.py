@@ -219,7 +219,15 @@ def test_malformed_commission_counts_as_unknown_not_zero():
     `commission_unknown_count` at zero and `net_pnl_complete` true while the
     fee was never measured (HR-K11).
     """
-    for bad in (float("nan"), float("inf"), "not-a-number", "1.5", True, -1.0):
+    for bad in (
+        float("nan"),
+        float("inf"),
+        "not-a-number",
+        "1.5",
+        True,
+        -1.0,
+        10**5000,  # outside float64 range; repr() itself exceeds the digit limit
+    ):
         rows = [
             _row("AAPL", "buy", 100.0, 1.0, 0, commission=bad),
             _row("AAPL", "sell", 110.0, 1.0, 5, commission=0.0),

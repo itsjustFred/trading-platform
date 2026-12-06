@@ -1647,14 +1647,7 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
         undefined_metrics, (list, tuple, set)
     ) and "total_return" in undefined_metrics
     total_return_measured = _safe_float(raw.get("total_return"), float("nan"))
-    if total_return_unmeasured or (
-        "total_return" in raw
-        and (
-            raw.get("total_return") is None
-            or isinstance(raw.get("total_return"), bool)
-            or not math.isfinite(total_return_measured)
-        )
-    ):
+    if total_return_unmeasured or _total_return_recorded_unmeasured(raw):
         # A recorded null - or a recorded value that cannot be read as a
         # finite number - is a recorded "unmeasured" too: the net/capital
         # fallback below exists only for artifacts that never recorded the
@@ -1762,6 +1755,22 @@ _STATS_PAYLOAD_TO_METRIC = {
 }
 
 
+def _total_return_recorded_unmeasured(raw: dict) -> bool:
+    """A recorded-but-unreadable ``total_return`` is "unmeasured", not absent.
+
+    Shared by the payload builder and the reason mapper so the two can never
+    disagree about whether the key was recorded (G22).
+    """
+    if "total_return" not in raw:
+        return False
+    value = raw.get("total_return")
+    return (
+        value is None
+        or isinstance(value, bool)
+        or not math.isfinite(_safe_float(value, float("nan")))
+    )
+
+
 def _stats_missing_reasons(raw: dict, stats: dict) -> dict[str, str]:
     """Why each null stat in the payload is missing (G22).
 
@@ -1794,14 +1803,7 @@ def _stats_missing_reasons(raw: dict, stats: dict) -> dict[str, str]:
             reasons[payload_key] = "no closed trades to measure"
         elif (
             payload_key == "total_return"
-            and "total_return" in raw
-            and (
-                raw.get("total_return") is None
-                or isinstance(raw.get("total_return"), bool)
-                or not math.isfinite(
-                    _safe_float(raw.get("total_return"), float("nan"))
-                )
-            )
+            and _total_return_recorded_unmeasured(raw)
         ):
             reasons[payload_key] = "recorded as unmeasured"
         else:

@@ -16,14 +16,19 @@ _REJECTED_COMMISSIONS: set[str] = set()
 
 
 def _warn_rejected_commission(value: object) -> None:
-    key = repr(value)
+    try:
+        key = repr(value)
+    except Exception:
+        # repr() itself can fail (a huge int exceeds the int->str digit
+        # limit); the type name still identifies the corrupt value.
+        key = f"<{type(value).__name__}>"
     # Bounded: the viewer is long-lived, so the dedup set is capped rather
     # than grown once per distinct corrupt value forever.
     if len(_REJECTED_COMMISSIONS) >= 1000:
         return
     if key not in _REJECTED_COMMISSIONS:
         _REJECTED_COMMISSIONS.add(key)
-        logger.warning("known_commission rejected unreadable value %r", value)
+        logger.warning("known_commission rejected unreadable value %s", key)
 
 
 def safe_float(value: object, default: float = 0.0) -> float:
@@ -54,7 +59,12 @@ def known_commission(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         _warn_rejected_commission(value)
         return None
-    commission = float(value)
+    try:
+        commission = float(value)
+    except (TypeError, ValueError, OverflowError):
+        # A stored int outside float64 range raises OverflowError here.
+        _warn_rejected_commission(value)
+        return None
     if not math.isfinite(commission) or commission < 0.0:
         _warn_rejected_commission(value)
         return None
