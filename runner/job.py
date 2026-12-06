@@ -134,6 +134,15 @@ class ManifestMismatchError(JobSpecError):
     """The OHLCV manifest on disk does not match the spec's pinned hash."""
 
 
+class DatasetContentDriftError(ManifestMismatchError):
+    """A dataset file read by the run changed while the engine ran.
+
+    A subclass so every existing ``ManifestMismatchError`` handler still
+    catches it, while callers that fall back to an unpinned path can tell
+    data drift (the run's inputs moved under it) from a manifest race.
+    """
+
+
 def _normalize_spec_timeframe(value: Any) -> str:
     """Accept platform (``15m``), alias (``m15``) and file-token (``M15``) spellings.
 
@@ -833,7 +842,7 @@ def verify_dataset_content_pin(
             for path in set(before) | set(after)
             if before.get(path) != after.get(path)
         )
-        raise ManifestMismatchError(
+        raise DatasetContentDriftError(
             f"OHLCV dataset content changed during the run for "
             f"{symbol} under source {source!r}: {changed[:3]} "
             f"(manifest declaration unchanged — an in-place rewrite "

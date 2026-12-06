@@ -16,7 +16,7 @@ from runner.approval_gate import require_generated_strategy_approval
 from runner.cli import get_engine
 from runner.engines.base import resolve_strategy_parameters
 from runner.job import ManifestMismatchError
-from runner.job_grid import cell_stats, probe_cell_job_spec, run_cell_job
+from runner.job_grid import cell_stats, log_pin_fallback, probe_cell_job_spec, run_cell_job
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared.backtest_store import get_grid_results
 from shared.constants import DATA_DIR
@@ -95,10 +95,7 @@ def _run_routed_cell(
         # ``backtest_grid``: the unpinned legacy path. Log it
         # at WARNING: the cell record cannot distinguish pinned
         # from unpinned, so a degraded pin must be loud.
-        logger.warning(
-            "Grid cell %s/%s fell back to the legacy path: %s",
-            symbol, timeframe, exc,
-        )
+        log_pin_fallback(logger, "Grid", symbol, timeframe, exc)
         return None, True, False, ""
 
 

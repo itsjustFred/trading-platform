@@ -49,6 +49,7 @@ from runner.job import ManifestMismatchError
 from runner.job_grid import (
     ROUTING_MARKERS,
     cell_stats,
+    log_pin_fallback,
     probe_cell_job_spec,
     run_cell_job,
 )
@@ -145,10 +146,7 @@ def run_strategy_grid(
                         # legacy path below. Log it at WARNING: the cell
                         # record cannot distinguish pinned from unpinned,
                         # so a degraded pin must be loud.
-                        logger.warning(
-                            "Matrix cell %s/%s fell back to the legacy path: %s",
-                            symbol, timeframe, exc,
-                        )
+                        log_pin_fallback(logger, "Matrix", symbol, timeframe, exc)
                         job_result = None
                         pin_fallback = True
                 if job_result is not None:

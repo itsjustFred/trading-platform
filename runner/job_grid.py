@@ -32,6 +32,7 @@ would abort the whole grid on the first bad cell.
 
 from __future__ import annotations
 
+import logging
 import tempfile
 from datetime import date
 from pathlib import Path
@@ -500,3 +501,29 @@ def run_cell_job(
             data_dir=data_root,
             strategies_dir=strategies_root,
         )
+
+
+def log_pin_fallback(
+    log: logging.Logger, kind: str, symbol: str, timeframe: str, exc: Exception
+) -> None:
+    """Log a cell that fell back to the legacy path after a pin failure.
+
+    A dataset that drifted mid-run (``DatasetContentDriftError``) logs at
+    ERROR: the legacy rerun re-reads the rewritten data, so its result is
+    internally consistent but no longer matches the data the cell was
+    pinned to. A manifest race logs at WARNING. Both are stamped
+    ``pin_fallback`` by the caller.
+    """
+    from runner.job import DatasetContentDriftError
+
+    if isinstance(exc, DatasetContentDriftError):
+        log.error(
+            "%s cell %s/%s: dataset content drifted mid-run; the legacy "
+            "rerun reads the rewritten data, unpinned: %s",
+            kind, symbol, timeframe, exc,
+        )
+        return
+    log.warning(
+        "%s cell %s/%s fell back to the legacy path: %s",
+        kind, symbol, timeframe, exc,
+    )

@@ -41,7 +41,7 @@ from runner.grid_identity import (
     identity_matches,
 )
 from runner.job import ManifestMismatchError, run_job
-from runner.job_grid import ROUTING_MARKERS, probe_cell_job_spec
+from runner.job_grid import ROUTING_MARKERS, log_pin_fallback, probe_cell_job_spec
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
 from runner.stats import EXECUTION_CONTEXT_CELL_KEPT_KEYS, merge_canonical_stats
@@ -650,10 +650,7 @@ def _run_routed_cell_spec(
             # WARNING, not INFO: the cell record and artifact cannot
             # distinguish a pinned from an unpinned run afterwards, so
             # a degraded (persistently mismatching) pin must be loud.
-            logger.warning(
-                "Grid cell %s/%s fell back to the legacy path: %s",
-                symbol, timeframe, exc,
-            )
+            log_pin_fallback(logger, "Grid", symbol, timeframe, exc)
             routing["pin_fallback"] = True
         else:
             backtest_result = BacktestResult.load(job_result.result_path)

@@ -2869,3 +2869,33 @@ def test_matrix_run_strategy_grid_never_calls_run_cell_job_for_fake_engine(
     cell = result["results"]["JGRID3"]["1h"]
     assert cell["status"] == "error"
     assert "fake engine marker" in cell["error"]
+
+
+def test_content_drift_is_a_distinct_manifest_mismatch_and_logs_at_error(caplog):
+    """A dataset rewritten mid-run must not look like a manifest race: the
+    drift error stays catchable as ``ManifestMismatchError`` (every cell
+    fallback still works) but its fallback logs at ERROR."""
+    import logging
+
+    from runner.job import DatasetContentDriftError, ManifestMismatchError
+    from runner.job_grid import log_pin_fallback
+
+    assert issubclass(DatasetContentDriftError, ManifestMismatchError)
+    log = logging.getLogger("test.pin_fallback")
+    with caplog.at_level(logging.WARNING, logger="test.pin_fallback"):
+        log_pin_fallback(log, "Grid", "EURUSD", "1h", DatasetContentDriftError("x"))
+        log_pin_fallback(log, "Grid", "EURUSD", "1h", ManifestMismatchError("y"))
+    levels = [(record.levelno, "drifted" in record.getMessage()) for record in caplog.records]
+    assert levels == [(logging.ERROR, True), (logging.WARNING, False)]
+
+
+def test_content_pin_check_raises_the_drift_error():
+    from runner.job import DatasetContentDriftError, verify_dataset_content_pin
+
+    with pytest.raises(DatasetContentDriftError):
+        verify_dataset_content_pin(
+            {"/a.parquet": (1, 10)},
+            {"/a.parquet": (2, 10)},
+            symbol="EURUSD",
+            source="src",
+        )
