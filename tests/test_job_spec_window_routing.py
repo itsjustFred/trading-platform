@@ -662,6 +662,37 @@ def test_malformed_request_still_fails_loudly_through_the_legacy_builder(
         job_trials.route_window_config(request, strategy=STRATEGY_FILE)
 
 
+def test_a_refused_legacy_build_is_still_counted_as_a_fallback(
+    store_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A window that fell back and was then refused still shows in the marker.
+
+    The optimizer records the refused trial and runs the next one, so a study
+    can publish a ``job_routing`` payload after some windows fell back. The
+    fallback must be counted before the builder's error propagates, or the
+    published counts under-report how many windows left the spec path.
+    """
+
+    def refusing_builder(
+        request: EngineRunRequest, *, engine: EngineAdapter | None = None
+    ) -> BacktestConfig:
+        raise ValueError("legacy builder refused the window")
+
+    monkeypatch.setattr(job_trials, "build_backtest_config", refusing_builder)
+    ledger = job_trials.RoutingLedger()
+
+    with pytest.raises(ValueError, match="legacy builder refused the window"):
+        job_trials.route_window_config(
+            _request(symbols=(SYMBOL, "OTHER")), strategy=STRATEGY_FILE, ledger=ledger
+        )
+
+    assert ledger.as_payload() == {
+        "job_spec": 0,
+        "legacy": 1,
+        "fallback_reasons": {"symbols_not_single": 1},
+    }
+
+
 def test_signal_exit_fill_outside_the_spec_falls_back_for_the_knob_reason(
     store_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

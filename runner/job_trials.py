@@ -143,20 +143,31 @@ class RoutingLedger:
         if route.route == ROUTE_JOB_SPEC:
             self.routed += 1
             return
+        self.record_legacy(route.reason, route.error)
+
+    def record_legacy(
+        self, reason: str | None, error: BaseException | None = None
+    ) -> None:
+        """Count (and log) one window kept on the legacy path.
+
+        Called with a route, and directly for a window whose legacy build
+        then raised — that window still left the spec path and the published
+        marker must not lose it.
+        """
         self.legacy += 1
-        reason = route.reason or "unknown"
-        first = reason not in self.fallback_reasons
-        self.fallback_reasons[reason] = self.fallback_reasons.get(reason, 0) + 1
+        name = reason or "unknown"
+        first = name not in self.fallback_reasons
+        self.fallback_reasons[name] = self.fallback_reasons.get(name, 0) + 1
         # Expected fallbacks log once per reason; a code bug caught on the
         # way to a fallback logs EVERY time with its traceback, so an earlier
         # expected fault of the same reason can never swallow it.
-        if first or route.error is not None:
+        if first or error is not None:
             logger.log(
-                logging.ERROR if route.error is not None else logging.WARNING,
+                logging.ERROR if error is not None else logging.WARNING,
                 "window run kept on the legacy engine-config path (%s); "
                 "see runner.job_trials for the reason codes",
-                reason,
-                exc_info=route.error,
+                name,
+                exc_info=error,
             )
 
     def as_payload(self) -> dict[str, Any]:
@@ -232,7 +243,16 @@ def route_window_config(
     :func:`routing_ledger`).
     """
     target = ledger if ledger is not None else _ACTIVE_LEDGER.get()
-    route = _route(request, strategy=strategy, engine=engine)
+    try:
+        route = _route(request, strategy=strategy, engine=engine)
+    except _LegacyBuildError as exc:
+        # The window fell back and the legacy builder then refused it. A
+        # study keeps going after a refused trial (the optimizer records the
+        # failure and runs the next one), so the fallback is counted before
+        # the builder's own error is re-raised unchanged.
+        if target is not None:
+            target.record_legacy(exc.reason)
+        raise exc.cause from None
     if target is not None:
         target.record(route)
     elif route.error is not None:
@@ -244,14 +264,31 @@ def route_window_config(
     return route
 
 
+class _LegacyBuildError(Exception):
+    """The legacy builder refused a window the router had sent to it.
+
+    Carries the fallback reason so the route can be counted before the
+    builder's own exception reaches the caller.
+    """
+
+    def __init__(self, reason: str, cause: BaseException) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.cause = cause
+
+
 def _legacy(
     request: EngineRunRequest,
     engine: EngineAdapter | None,
     reason: str,
     error: BaseException | None = None,
 ) -> WindowRoute:
+    try:
+        config = build_backtest_config(request, engine=engine)
+    except Exception as exc:  # noqa: BLE001  # except-kind: re-raised - the builder's own error, after the fallback is counted
+        raise _LegacyBuildError(reason, exc) from exc
     return WindowRoute(
-        config=build_backtest_config(request, engine=engine),
+        config=config,
         route=ROUTE_LEGACY,
         reason=reason,
         error=error,
