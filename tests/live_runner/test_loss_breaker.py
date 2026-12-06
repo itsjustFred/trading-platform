@@ -3134,6 +3134,65 @@ def test_untripped_loss_breaker_leaves_pending_entries(
     assert adapter.cancelled == []
 
 
+def test_tripped_deployment_scope_cancels_only_its_own_pending_entries(
+    isolated_db_sandbox,
+) -> None:
+    """A DEPLOYMENT scope breach retires that deployment's resting pendings.
+
+    The account scope covers every deployment on the account, but a
+    deployment-scope breach (its own trading P&L) must reach its own rows
+    alone: the account can stay healthy while one deployment bleeds, and a
+    pending that deployment left resting is exactly the exposure its breaker
+    exists to stop. The sibling's pending on the same symbol is a different
+    deployment's ledger row, so it is never named.
+    """
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    account_id = "acc-breaker-dep-scope"
+    deployment = _deployment(account_id=account_id)
+    sibling = _deployment(account_id=account_id)
+    own_signal = _persist_resting_pending(database, deployment)
+    sibling_signal = persist_pending_entry(
+        database,
+        str(sibling.id),
+        account_id=account_id,
+        action="buy",
+        timestamp=DAY1 - timedelta(minutes=5),
+        broker_order_id="bo-pending-sib",
+    )
+    from live_runner.control_state import latch_live_loss_breaker_breach
+
+    # The deployment scope writes its own row first (its own anchor, never
+    # the account's), then that scope latches on its own P&L loss.
+    observe_live_loss_breaker(
+        deployment_loss_breaker_scope(str(deployment.id)),
+        account_id,
+        100_000.0,
+        DAY1,
+    )
+    latch_live_loss_breaker_breach(
+        deployment_loss_breaker_scope(str(deployment.id)),
+        "daily",
+        {"reason": "test"},
+        DAY1,
+    )
+
+    adapter = PendingCancelRecordingAdapter(
+        {own_signal, "bo-pending", sibling_signal, "bo-pending-sib"}
+    )
+    asyncio.run(
+        daemon._cancel_pending_entries_for_tripped_loss_breakers(
+            account_id, adapter, [deployment, sibling]
+        )
+    )
+
+    assert adapter.cancelled == [{own_signal, "bo-pending"}]
+    # The sibling's scope never breached, so its resting pending stays live.
+    assert {sibling_signal, "bo-pending-sib"} <= adapter.working
+
+
 def test_unclean_pending_cancel_is_not_reported_as_cancelled(
     isolated_db_sandbox, caplog
 ) -> None:
@@ -3225,3 +3284,57 @@ def test_disabled_deployment_scope_never_latches_when_the_account_holds():
     )
     assert account_state is not None
     assert account_state.daily_breached is False
+
+
+def test_the_balance_poll_retires_resting_pendings_of_a_scope_it_trips(
+    isolated_db_sandbox,
+) -> None:
+    """The poll that TRIPS a scope is the poll that retires its pendings.
+
+    Driving ``_cancel_pending_entries_for_tripped_loss_breakers`` directly
+    pins the sweep; only the real balance poll pins the WIRING — the one line
+    after ``observe_account_loss_breaker_equity`` that hands the tripped
+    scopes to it. That is the seam #595's loss-breaker refactor moved the
+    observation behind, so a re-pointed (or dropped) call would leave a
+    resting pending filling unmanaged while the breaker is already latched
+    and refusing new entries.
+    """
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    account_id = "acc-poll-pending"
+    deployment = _deployment(account_id=account_id)
+    signal_id = _persist_resting_pending(database, deployment)
+    # Seed the account scope's start-of-day equity, so THIS poll's 6 % drop
+    # trips the 5 % daily limit on the poll itself.
+    observe_live_loss_breaker(
+        account_loss_breaker_scope(account_id), account_id, 100_000.0, DAY1
+    )
+
+    class _PollPendingAdapter(PendingCancelRecordingAdapter):
+        """Scripted equity for the poll, recording cancels for the sweep."""
+
+        def __init__(self) -> None:
+            super().__init__({signal_id, "bo-pending", "other-working"})
+            self._equity = 100_000.0
+
+        async def get_balance(self) -> tuple[float, float]:
+            # 6 % below the seeded day-start equity: the account scope trips.
+            self._equity = 94_000.0
+            return (self._equity, self._equity)
+
+    adapter = _PollPendingAdapter()
+    asyncio.run(
+        daemon._poll_adapter_balance(
+            {account_id: adapter},
+            account_id,
+            adapter,
+            DAY1 + timedelta(minutes=1),
+            current_deployments=lambda: [deployment],
+        )
+    )
+
+    state = get_live_loss_breaker_state(account_loss_breaker_scope(account_id))
+    assert state is not None and state.daily_breached is True
+    assert adapter.cancelled == [{signal_id, "bo-pending"}]
+    assert "other-working" in adapter.working

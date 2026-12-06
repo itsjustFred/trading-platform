@@ -8943,3 +8943,114 @@ def test_ensure_no_exit_in_flight_fails_closed_without_working_order_ids(
 
     with pytest.raises(ExitInFlightError, match="cannot list its working orders"):
         asyncio.run(_ensure_no_exit_in_flight(FakeLiveAdapter(), deployment, "AAPL"))
+
+
+def test_ctrader_pending_entry_expired_at_the_exact_instant_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """#562 mutation pin (mutate #13): the boundary instants.
+
+    The builder refuses an expiry at or before the moment it builds the
+    request. Clock resolution is microseconds, so "at the exact instant" is
+    reachable (a submission racing its own clock read, a replayed signal
+    whose expiry stamp is the runner's now), and dropping ``<=`` to ``<``
+    quietly lets that instant through: the broker then refuses the
+    GOOD_TILL_DATE with a generic error instead of a named reason. Frozen
+    clock so the boundary is deterministic.
+    """
+    from live_runner import ctrader_adapter as module
+
+    wire_instant = datetime(2026, 12, 6, 9, 30, 0, tzinfo=timezone.utc)
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return wire_instant
+
+    monkeypatch.setattr(module, "datetime", _FrozenDatetime)
+    adapter = _pending_ctrader_request_builder()
+    signal = _pending_live_signal(
+        {
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_time": wire_instant.isoformat(),
+        }
+    )
+
+    with pytest.raises(ValueError, match="expired at"):
+        adapter._build_new_order_request(signal, symbol_id=7, volume=1000)
+
+
+def test_alpaca_pending_entry_expired_at_the_exact_instant_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """#562 mutation pin (mutate #14): the same boundary instants as cTrader.
+
+    An Alpaca GTC parent rides no broker-side expiry, so an expiry the
+    runner's clock reaches at the exact instant the request is built must be
+    refused here rather than resting until the next sweep - and a ``<``
+    comparison would let that one instant through on both adapters.
+    """
+    from live_runner import alpaca_adapter as module
+
+    wire_instant = datetime(2026, 12, 6, 9, 30, 0, tzinfo=timezone.utc)
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return wire_instant
+
+    monkeypatch.setattr(module, "datetime", _FrozenDatetime)
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    signal = _alpaca_pending_signal(
+        {
+            "pending_entry_order_type": "limit",
+            "pending_entry_level": 99.0,
+            "pending_entry_expiry_time": wire_instant.isoformat(),
+        }
+    )
+
+    with pytest.raises(ValueError, match="expired at"):
+        adapter._build_order_request(signal, **_alpaca_request_kwargs())
+
+
+def test_dead_unfilled_entries_do_not_occupy_an_account_cap_slot(isolated_db):
+    """#562 mutation pin (mutate #22): the broker's working-order list decides
+    which ledger candidates count.
+
+    The cap's pending count must name only entries the broker still works:
+    an entry the ledger still shows as unfilled but the broker no longer
+    lists (cancelled, filled, expired) commits nothing and cannot keep a slot
+    blocked - otherwise a deployment whose entries all died while the ledger
+    kept their rows could never place another entry at all. The earlier
+    sibling test proved the count stays under a cap of 2 with two dead rows,
+    which two dead rows would satisfy either way; a cap of 1 is what tells
+    "excluded" from "counted but tolerated"."""
+    from live_runner.daemon import (
+        _account_working_pending_entries,
+        submit_order_with_risk,
+    )
+
+    database = isolated_db
+    deployment = _deployment(max_positions=1)
+    _seed_account_deployments(database, deployment)
+    signal_id = _persist_pending_entry(
+        database, str(deployment.id), broker_order_id="broker-order-1"
+    )
+    adapter = _PositionsAdapter(working=set())
+
+    by_deployment = asyncio.run(
+        _account_working_pending_entries(adapter, deployment)
+    )
+    assert by_deployment[str(deployment.id)] == []
+
+    asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+    assert adapter.submitted_signal is not None
+    # Resting again at the broker, the same row counts.
+    adapter.working = {signal_id, "broker-order-1"}
+    by_deployment = asyncio.run(
+        _account_working_pending_entries(adapter, deployment)
+    )
+    assert [order.signal_id for order in by_deployment[str(deployment.id)]] == [
+        signal_id
+    ]

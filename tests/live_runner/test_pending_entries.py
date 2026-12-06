@@ -250,3 +250,48 @@ def test_pending_cancel_targets_include_the_broker_order_id() -> None:
     assert pending_cancel_targets_by_symbol([order], None) == {
         "AAPL": {"sig-1", "broker-123"}
     }
+
+
+def test_the_base_adapter_declares_no_pending_capability_by_default() -> None:
+    """Mutation guard (#562, mutate #20): the empty capability default is the
+    fail-closed refusal for any adapter that does not override it.
+
+    A resting order needs the protective SL/TP a market entry gets, so an
+    adapter that cannot prove that must declare nothing - which refuses
+    every pending entry loudly at the gate. A permissive default (say
+    ``{"stop", "limit"}``) would let a new adapter - or a shared test double -
+    carry unprotected resting orders, and nothing downstream would name the
+    difference. ``FakeLiveAdapter`` is the double every live test builds on,
+    so it is the one that must stay empty unless a test opts in."""
+    from live_runner.base_adapter import BaseLiveAdapter
+    from tests.helpers.adapter import FakeLiveAdapter
+
+    class _BareAdapter(BaseLiveAdapter):
+        """A new adapter that has not thought about pending entries yet."""
+
+        async def connect(self) -> None:
+            return None
+
+        async def submit_order(self, signal, *, qty=None) -> str:
+            return "no-op"
+
+        async def listen_executions(self) -> None:
+            return None
+
+        async def get_balance(self) -> tuple[float, float]:
+            return (0.0, 0.0)
+
+    assert BaseLiveAdapter.pending_entry_order_types.fget(_BareAdapter()) == (
+        frozenset()
+    )
+    assert FakeLiveAdapter().pending_entry_order_types == frozenset()
+    # The two brokers name their capability explicitly, never by default.
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+    from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+    assert AlpacaLiveAdapter(
+        api_key="key", secret_key="secret", paper=True
+    ).pending_entry_order_types == frozenset({"limit"})
+    assert CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    ).pending_entry_order_types == frozenset({"stop", "limit"})

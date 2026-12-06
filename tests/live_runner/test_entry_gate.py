@@ -1391,6 +1391,73 @@ def test_gate_substitutes_stop_exactly_at_the_quote(account) -> None:
     assert metadata["pending_entry_substitution"] == "stop_level_already_crossed"
 
 
+def test_substituted_market_entry_still_faces_the_price_deviation_cap(
+    account,
+) -> None:
+    """#562 pre-mortem (moderate): a crossed stop is submitted as the MARKET
+    entry it became, so it must face the same deviation cap every market
+    entry does - nothing about the substitution exempts it.
+
+    What makes it face the cap lives in an ORDERING: the gate strips the
+    pending keys at assembly, so by the time the pre-submit caps re-derive
+    their figures the prepared signal is a plain market entry whose
+    ``entry_price`` is the substituted level. Nothing asserts that chain,
+    so a refactor that passes the raw signal to the caps (or moves the strip
+    after them) would let a drifted fill land unrefused. Here the gate
+    reads a tight quote, the market then runs away, and the caps refuse the
+    submission on their own read.
+    """
+    from live_runner.pre_submit_caps import enforce_pre_submit_caps
+    from risk.config import RiskConfig
+
+    deployment = _deployment()
+    adapter = _Adapter(
+        quote=LiveQuote(
+            bid=99.5,
+            ask=100.5,
+            timestamp=datetime.now(timezone.utc),
+            source="test",
+            timestamp_source="broker",
+        )
+    )
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    # Buy stop at 100.0 <= ask 100.5: crossed at the gate's read.
+    signal = _pending_entry_signal(
+        deployment, level=100.0, theoretical_price=100.0
+    )
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+    assert isinstance(decision, Allow)
+    prepared = decision.prepared_signal
+    assert prepared is not None
+    assert "pending_entry_order_type" not in prepared.metadata
+    assert prepared.metadata["pending_entry_substitution"] == (
+        "stop_level_already_crossed"
+    )
+
+    # The market runs 10 % between the gate's read and the pre-submit caps'.
+    drifted = _Adapter(
+        quote=LiveQuote(
+            bid=110.0,
+            ask=110.0,
+            timestamp=datetime.now(timezone.utc),
+            source="test",
+            timestamp_source="broker",
+        )
+    )
+    with pytest.raises(PreSubmitCapViolation, match="price_deviation"):
+        asyncio.run(
+            enforce_pre_submit_caps(
+                drifted,
+                deployment,
+                prepared,
+                qty=200.0,
+                risk_config=RiskConfig(max_risk_per_trade=0.01),
+            )
+        )
+    assert drifted.submitted == []
+
+
 def test_gate_keeps_uncrossed_stop_pending(account) -> None:
     """The mirror of the substitution: a buy stop ABOVE the ask still rests
     as a pending order — the default quote (100/100) vs level 105."""
