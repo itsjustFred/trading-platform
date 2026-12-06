@@ -178,10 +178,21 @@ def _intrabar_load_end(
     bound itself. A date-only ``end`` already resolves to end-of-day in
     ``parse_date_bound`` and needs no extension.
     """
-    if not ohlcv_store.bound_has_time(end) or base_frame.empty or "timestamp" not in base_frame:
+    if not ohlcv_store.bound_has_time(end):
         return end
     bar_seconds = _BASE_BAR_SECONDS.get(str(base_timeframe).lower())
     if bar_seconds is None:
+        # Skipping the extension would load the intrabar frame only up to the
+        # bound and drop the sub-bars of the last base bar — a silently
+        # different result for the same window. Every executable timeframe
+        # with a finer intrabar frame is in the table (pinned by a test), so
+        # reaching this is a vocabulary change that forgot the table.
+        raise ValueError(
+            f"no bar length is known for base timeframe {base_timeframe!r}; "
+            "cannot extend a datetime end bound over the last base bar's "
+            "intrabar span. Add it to _BASE_BAR_SECONDS."
+        )
+    if base_frame.empty or "timestamp" not in base_frame:
         return end
     last_open = pd.to_datetime(base_frame["timestamp"], utc=True).max()
     if pd.isna(last_open):

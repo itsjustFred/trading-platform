@@ -22,11 +22,12 @@ from runner.engines.base import (
     resolve_legacy_max_position_kwarg,
     resolve_strategy_parameters,
 )
+from runner.job_trials import RoutingLedger, route_window_config
 from runner.portfolio_optimizer import (
     MIN_OOS_DAILY_OBSERVATIONS,
     optimize_portfolio_allocation,
 )
-from runner.run_request import EngineRunRequest, build_backtest_config
+from runner.run_request import EngineRunRequest
 from runner.slippage import assert_slippage_supported
 from runner.stats import merge_canonical_stats
 from shared.atomic_io import write_text_atomically
@@ -138,12 +139,16 @@ def _run_fold_backtest(
     modeling_resolution: str,
     data_dir: str,
     parameters: dict[str, Any],
+    ledger: RoutingLedger | None = None,
 ) -> dict[str, Any]:
-    # Shared request->config builder (#556); ``signal_exit_fill`` stays unset
-    # so the builder declares the engine default — the legacy close fill on
-    # the frozen engines, next_open on native — same as the inline
-    # construction did.
-    config = build_backtest_config(
+    # One definition of "spec -> engine config" (#556): a native fold is
+    # expressed as a single-job spec (sub-day fold bounds use the datetime
+    # range form) and built by ``runner.job.job_engine_request``; a fold the
+    # spec cannot express keeps the legacy ``EngineRunRequest`` build and is
+    # marked on ``ledger``. ``signal_exit_fill`` stays unset so the shared
+    # builder declares the engine default — the legacy close fill on the
+    # frozen engines, next_open on native.
+    config = route_window_config(
         EngineRunRequest(
             engine_name=str(getattr(engine, "name", "") or "native"),
             strategy_name=strategy_name,
@@ -159,8 +164,10 @@ def _run_fold_backtest(
             data_dir=data_dir,
             parameters=parameters,
         ),
+        strategy=strategy,
         engine=engine,
-    )
+        ledger=ledger,
+    ).config
     errors = engine.validate_config(config)
     if errors:
         raise ValueError("; ".join(errors))
@@ -506,6 +513,7 @@ def run_walkforward(
     )
 
     folds: list[dict[str, Any]] = []
+    routing = RoutingLedger()
     for index, window in enumerate(windows, start=1):
         # One shared kwargs block for both folds of a window: train and test
         # folds must always receive IDENTICAL sizing/context parameters — a
@@ -524,6 +532,7 @@ def run_walkforward(
             "modeling_resolution": modeling_resolution,
             "data_dir": data_dir,
             "parameters": parameters,
+            "ledger": routing,
         }
         train_stats = _run_fold_backtest(
             start=window["train_start"], end=window["train_end"], **fold_kwargs
@@ -602,6 +611,9 @@ def run_walkforward(
             "parameters": parameters,
             "min_oos_daily_observations": min_oos_daily_observations,
         },
+        # How each fold built its engine config (job spec vs legacy fallback
+        # + reasons) — see runner.job_trials.
+        "job_routing": routing.as_payload(),
         "folds": folds,
         "summary": _summary_from_folds(folds),
         "oos_status": _walkforward_oos_status(folds),

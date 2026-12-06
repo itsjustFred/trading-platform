@@ -1616,3 +1616,49 @@ def test_resolve_strategy_parameters_allows_nonexistent_path(tmp_path: Path) -> 
     missing = tmp_path / "does_not_exist.py"
 
     assert engine_base.resolve_strategy_parameters(missing, {"x": 1}) == {"x": 1}
+
+
+# ─── Intrabar load end: a base timeframe without a bar length is an error ────
+
+
+def test_intrabar_load_end_refuses_a_timeframe_without_a_bar_length() -> None:
+    """A datetime ``end`` needs the base bar's length to cover its last bar.
+
+    Silently skipping the extension would load the intrabar frame only up to
+    the bound, dropping the sub-bars of the last base bar — a result that
+    differs from the same window on a known timeframe with no sign why.
+    """
+    import pandas as pd
+
+    from runner.engines import native_adapter
+
+    base_frame = pd.DataFrame(
+        {"timestamp": pd.to_datetime(["2024-01-01T10:00:00Z"], utc=True)}
+    )
+    with pytest.raises(ValueError, match="7m"):
+        native_adapter._intrabar_load_end("2024-01-01T10:30:00Z", base_frame, "7m")
+
+
+def test_every_executable_timeframe_has_a_bar_length() -> None:
+    """The bar-length table must cover the execution vocabulary.
+
+    ``tick`` has no bar length and never selects a finer intrabar frame, so
+    it is the only member allowed to be absent.
+    """
+    from runner.engines import native_adapter
+    from shared.constants import VALID_TIMEFRAMES
+
+    missing = set(VALID_TIMEFRAMES) - set(native_adapter._BASE_BAR_SECONDS) - {"tick"}
+    assert not missing, f"timeframes without a bar length: {sorted(missing)}"
+
+
+def test_intrabar_load_end_date_bound_needs_no_bar_length() -> None:
+    """A whole-date ``end`` is already end-of-day: no extension, no table lookup."""
+    import pandas as pd
+
+    from runner.engines import native_adapter
+
+    base_frame = pd.DataFrame(
+        {"timestamp": pd.to_datetime(["2024-01-01T10:00:00Z"], utc=True)}
+    )
+    assert native_adapter._intrabar_load_end("2024-01-01", base_frame, "7m") == "2024-01-01"

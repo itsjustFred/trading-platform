@@ -778,6 +778,39 @@ def _engine_parameters(job: JobSpec, strategy_path: Path) -> dict[str, Any]:
     return {**parameters, **cost_params}
 
 
+def job_engine_request(
+    job: JobSpec, *, strategy_path: Path, data_root: Path
+) -> EngineRunRequest:
+    """The one definition of "single-job spec -> engine run request" (#556).
+
+    ``run_job`` builds its engine config from this, and so do the optimizer
+    and walk-forward window runners (``runner.job_trials``): a window run
+    that is expressible as a spec resolves exactly the knobs a spec run
+    does. ``job`` must already be a single job (one symbol, one timeframe,
+    one params mapping); the caller owns the data-pin and ``fills`` checks
+    that precede an engine run.
+    """
+    return EngineRunRequest(
+        engine_name=_ENGINE_REGISTRY_NAMES[job.engine],
+        strategy_name=job.strategy,
+        symbols=(job.symbols[0],),
+        timeframe=job.timeframes[0],
+        start_date=job.range.start.isoformat(),
+        end_date=job.range.end.isoformat(),
+        warmup_start=job.warmup_start,
+        initial_capital=job.initial_capital,
+        risk_per_trade_pct=job.risk_per_trade_pct,
+        max_position_exposure_pct=job.max_position_exposure_pct,
+        max_leverage=job.max_leverage,
+        modeling_resolution=job.modeling_resolution,
+        signal_exit_fill=job.signal_exit_fill,
+        data_dir=str(data_root),
+        data_source=job.data.source,
+        parameters=_engine_parameters(job, strategy_path),
+        rules=job.rules,
+    )
+
+
 def _require_single_job(spec: JobSpec) -> JobSpec:
     jobs = expand_jobs(spec)
     if len(jobs) != 1:
@@ -1056,28 +1089,9 @@ def run_job(
             "market_data strategies only (same restriction as runner.cli run)"
         )
 
-    parameters = _engine_parameters(job, strategy_path)
-    engine, config = build_engine_run(
-        EngineRunRequest(
-            engine_name=_ENGINE_REGISTRY_NAMES[job.engine],
-            strategy_name=job.strategy,
-            symbols=(symbol,),
-            timeframe=timeframe,
-            start_date=job.range.start.isoformat(),
-            end_date=job.range.end.isoformat(),
-            warmup_start=job.warmup_start,
-            initial_capital=job.initial_capital,
-            risk_per_trade_pct=job.risk_per_trade_pct,
-            max_position_exposure_pct=job.max_position_exposure_pct,
-            max_leverage=job.max_leverage,
-            modeling_resolution=job.modeling_resolution,
-            signal_exit_fill=job.signal_exit_fill,
-            data_dir=str(data_root),
-            data_source=job.data.source,
-            parameters=parameters,
-            rules=job.rules,
-        )
-    )
+    request = job_engine_request(job, strategy_path=strategy_path, data_root=data_root)
+    parameters = dict(request.parameters)
+    engine, config = build_engine_run(request)
     assert_slippage_supported(engine.name, parameters)
     errors = engine.validate_config(config)
     if errors:
