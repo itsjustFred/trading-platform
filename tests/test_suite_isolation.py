@@ -1538,6 +1538,76 @@ def test_the_child_marker_is_one_spelling_everywhere() -> None:
     assert marker not in suite_conftest.sandboxed_env(shares_sandbox=False)
 
 
+def test_a_suite_capable_child_fails_closed_when_the_guard_cannot_load(
+    tmp_path: Path,
+) -> None:
+    """#597: a child that can import pytest must not run when the guard cannot load.
+
+    ``sitecustomize`` only prints an exception raised while importing the child
+    guards, so before this pin a broken ``tests/conftest.py`` left a venv child
+    running with no audit hook, no ``.env`` redirect and no accounts-env guard.
+    The shim now exits 70 for that interpreter instead of continuing unguarded.
+    """
+    broken_repo = tmp_path / "broken-repo"
+    (broken_repo / "tests").mkdir(parents=True)
+    (broken_repo / "tests" / "conftest.py").write_text(
+        "raise ImportError('deliberately broken guard')\n",
+        encoding="utf-8",
+    )
+    env = sandboxed_env()
+    env[suite_conftest.CHILD_REPO_ROOT_ENV_VAR] = str(broken_repo)
+    completed = subprocess.run(
+        [sys.executable, "-c", "print('CHILD-RAN')"],
+        cwd=str(_PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 70, completed.stdout + completed.stderr
+    assert "tests/conftest.py failed to load" in completed.stderr
+    assert "CHILD-RAN" not in completed.stdout
+
+
+def test_a_child_that_cannot_import_pytest_runs_unguarded_with_a_warning(
+    tmp_path: Path,
+) -> None:
+    """#597 option (b): a no-pytest child keeps running, but says so on stderr.
+
+    The workflow step scripts call the system ``python3``, which cannot import
+    the repo code that reads ``.env`` anyway. The shim warns once and lets that
+    child run rather than failing closed for an interpreter that was never
+    suite-capable. A ``pytest.py`` that raises stands in for the missing
+    package, so the pin does not depend on which system interpreter CI has.
+    """
+    no_pytest = tmp_path / "no-pytest"
+    no_pytest.mkdir()
+    (no_pytest / "pytest.py").write_text(
+        "raise ImportError('pytest is unavailable in this interpreter')\n",
+        encoding="utf-8",
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", "print('CHILD-RAN')"],
+        cwd=str(_PROJECT_ROOT),
+        env=sandboxed_env(PYTHONPATH=str(no_pytest)),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "CHILD-RAN" in completed.stdout
+    warnings = [
+        line
+        for line in completed.stderr.splitlines()
+        if "system-python children are unguarded by design" in line
+    ]
+    assert len(warnings) == 1, completed.stderr
+    assert "tests/conftest.py failed to load" in warnings[0]
+    assert "cannot import the repo code that reads `.env`" in warnings[0]
+
+
 def test_the_documented_test_opt_ins_are_on_the_allowlist() -> None:
     """Every variable the docs name as a test opt-in survives the sweep.
 
