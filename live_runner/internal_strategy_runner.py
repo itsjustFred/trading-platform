@@ -160,9 +160,9 @@ from live_runner.ledger.store import (
 from live_runner.pending_entries import (
     PENDING_ENTRY_BAR_OPEN_KEY,
     PENDING_ENTRY_EXPIRY_BARS_KEY,
-    PENDING_ENTRY_MAX_EXPIRY_BARS,
     PENDING_ENTRY_EXPIRY_TIME_KEY,
     PENDING_ENTRY_LEVEL_KEY,
+    PENDING_ENTRY_MAX_EXPIRY_BARS,
     PENDING_ENTRY_ORDER_TYPE_KEY,
     PendingEntrySpec,
     is_pending_entry_signal,
@@ -899,7 +899,8 @@ class InternalStrategyRunner:
         same deployment+symbol for the daemon's lifetime.
 
         Returns the refs this pass provably retired — only when the cancel
-        settled with nothing outstanding, the same contract
+        settled with nothing outstanding, and only refs that named a listed
+        working order (not ``ControlOutcome.unmatched``), the same contract
         ``_expire_pending_entries`` keeps for ``expired_cancelled``. An
         unsettled cancel (unknown, failed, pending_cancel or unidentified)
         can race a broker-side fill, so those refs are NOT reported as
@@ -970,7 +971,12 @@ class InternalStrategyRunner:
         # the same-bar re-entry's hook still sees the missing pending.
         if outcome.outstanding:
             return set()
-        return {str(ref) for ref in refs}
+        # A ref that named no listed working order proves nothing either: the
+        # pending may have FILLED between the pass's working read and this
+        # cancel's own listing (Opus bundle 129 B2). Only refs that named an
+        # order the cancel acted on count; a row is retired when any of its
+        # refs did.
+        return {str(ref) for ref in refs} - set(outcome.unmatched)
 
     # ── pending (resting stop/limit) entries — #527 ──────────────────────
 
@@ -1371,7 +1377,8 @@ class InternalStrategyRunner:
         """Cancel this deployment's resting pending entries past expiry (#527).
 
         Returns the refs whose cancel provably completed (nothing
-        outstanding), so the pre-submit hook does not mistake a pending this
+        outstanding, and the ref named a listed working order), so the
+        pre-submit hook does not mistake a pending this
         pass retired for one that may have filled.
 
         Expiry is wall-clock only: ``pending_entry_expiry_time`` is persisted
@@ -1414,7 +1421,10 @@ class InternalStrategyRunner:
             adapter, deployment, symbol, expired_refs, what="expiry"
         )
         if outcome is not None and not outcome.outstanding:
-            return expired_refs
+            # Refs that named no listed working order are not proven retired:
+            # the expired pending may have filled just before the cancel
+            # (Opus bundle 129 B2).
+            return expired_refs - set(outcome.unmatched)
         if outcome is not None and outcome.outstanding:
             logger.error(
                 "Internal strategy expiry left pending entry orders uncancelled",

@@ -5739,6 +5739,28 @@ def test_cancel_orders_leaves_other_symbols_working_and_dead_orders(monkeypatch)
     # The GBPUSD order is named by a ref but is not provably this symbol's to
     # cancel: it is reported, never silently skipped (#422).
     assert outcome.unidentified == ("order:1",)
+    # No ref named a listed WORKING order on EURUSD (#562 B2).
+    assert outcome.unmatched == ("1", "2", "9")
+
+
+def test_cancel_orders_reports_only_refs_that_named_nothing_as_unmatched(
+    monkeypatch,
+) -> None:
+    """The cancelled order's refs are not ``unmatched``; a ref naming no
+    listed working order is - it may have filled before the cancel, so it
+    proves no retirement (#562, Opus bundle 129 B2)."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch, [_book_order(2, order_type=2, client_order_id="sig-2")]
+    )
+
+    outcome = asyncio.run(
+        adapter.cancel_orders({"2", "sig-2", "sig-gone"}, symbol="EURUSD")
+    )
+
+    assert cancelled == [2]
+    assert outcome.completed == 1
+    assert outcome.unmatched == ("sig-gone",)
+    assert outcome.outstanding is False
 
 
 def test_cancel_orders_unresolvable_symbol_is_unidentified(monkeypatch) -> None:

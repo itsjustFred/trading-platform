@@ -6466,6 +6466,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             completed = 0
             unidentified: list[str] = []
             failed: list[str] = []
+            named: set[str] = set()
             for order in orders:
                 if _order_symbol(order) != wanted_symbol:
                     continue
@@ -6478,6 +6479,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 )
                 if not matched:
                     continue
+                named |= {ref for ref in (order_id, client_order_id) if ref in refs}
                 if order_id is None:
                     unidentified.append(
                         f"order:{client_order_id or _order_attr(order, 'id', None)!r}"
@@ -6509,6 +6511,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             completed=completed,
             unidentified=tuple(unidentified),
             failed=tuple(failed),
+            unmatched=tuple(sorted(refs - named)),
         )
 
     @staticmethod

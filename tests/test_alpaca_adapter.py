@@ -6631,6 +6631,26 @@ def test_cancel_orders_leaves_other_symbols_and_unmatched_orders() -> None:
 
     assert client.cancelled == []
     assert outcome.completed == 0
+    # None of the refs named a listed working order on AAPL: each is
+    # ``unmatched`` - "already gone", which proves no retirement (#562 B2).
+    assert outcome.unmatched == ("missing", "o1", "sig-1")
+    assert outcome.outstanding is False
+
+
+def test_cancel_orders_reports_only_refs_that_named_nothing_as_unmatched() -> None:
+    """A row's refs carry its signal id AND its broker id; the order matched
+    on one is cancelled, and only the ref naming no listed order is
+    ``unmatched`` (#562, Opus bundle 129 B2)."""
+    client = _FakeTradingClient(orders=[_FakeOrder("o1", "AAPL", "buy")])
+    client.orders[0].client_order_id = "sig-1"
+
+    outcome = asyncio.run(
+        _adapter(client).cancel_orders({"sig-1", "bo-stale", "o1"}, symbol="AAPL")
+    )
+
+    assert client.cancelled == ["o1"]
+    assert outcome.completed == 1
+    assert outcome.unmatched == ("bo-stale",)
 
 
 def test_cancel_orders_never_lists_nested_bracket_legs() -> None:

@@ -2581,6 +2581,10 @@ def test_control_outcome_outstanding_covers_every_unresolved_bucket() -> None:
     assert ControlOutcome(completed=1, unknown=("o-2",)).outstanding is True
     assert ControlOutcome(completed=1, failed=("o-3",)).outstanding is True
     assert ControlOutcome(completed=1, unidentified=("o-4",)).outstanding is True
+    # ``unmatched`` is "already gone", never outstanding: it must not block a
+    # STOPPED stamp or a kill-switch sweep (#562, Opus bundle 129 B2).
+    assert ControlOutcome(unmatched=("o-5",)).complete is True
+    assert ControlOutcome(unmatched=("o-5",)).outstanding is False
 
 
 def test_entry_cancel_refs_read_alerts_on_every_incident(
@@ -5994,6 +5998,80 @@ def test_pending_type_the_adapter_lacks_is_skipped_with_a_warning(
     assert sent == []
     assert any(
         "cannot carry" in record.getMessage() for record in caplog.records
+    )
+
+
+def test_a_no_match_exit_cancel_that_filled_refuses_the_same_bar_reentry(
+    isolated_db, tmp_path
+) -> None:
+    """Opus bundle 129 B2: the pending FILLED between the pass's working
+    read and the exit sweep's cancel, so the cancel's own listing matches
+    nothing and reports every ref ``unmatched`` with nothing outstanding.
+    That proves no retirement: the re-entry's hook must still see the
+    vanished counted pending and refuse."""
+    from live_runner.base_adapter import ControlOutcome
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    class _FilledBeforeCancel(PendingCancelRecordingAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            refs = {str(ref) for ref in order_refs}
+            self.cancelled.append(refs)
+            self.working -= refs  # it filled: no longer working
+            return ControlOutcome(unmatched=tuple(sorted(refs)))
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _FilledBeforeCancel(
+        {old_id, "old-bo"},
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _exit_and_pending_strategy, isolated_db
+    )
+    assert [s.metadata.get("signal_intent") for s in sent] == ["exit"], sent
+
+
+@pytest.mark.parametrize("old_action", ["buy", "sell"])
+def test_a_no_match_expiry_cancel_that_filled_refuses_the_same_pass_rearm(
+    isolated_db, tmp_path, old_action
+) -> None:
+    """Opus bundle 129 B2, expiry-sweep twin: the expired pending fills just
+    before the expiry cancel lists open orders, so every ref comes back
+    ``unmatched`` with nothing outstanding. It stays counted and the hook
+    refuses the same-pass re-arm."""
+    from live_runner.base_adapter import ControlOutcome
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action=old_action,
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="old-bo",
+        expiry_time="2020-01-01T00:00:00+00:00",
+    )
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    async def filled_then_no_match(order_refs, *, symbol):
+        refs = {str(ref) for ref in order_refs}
+        adapter.cancelled.append(refs)
+        adapter.working -= refs  # it filled: no longer working
+        return ControlOutcome(unmatched=tuple(sorted(refs)))
+
+    adapter.cancel_orders = filled_then_no_match  # type: ignore[method-assign]
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert adapter.cancelled, "expiry sweep never cancelled"
+    assert sent == [], (
+        f"re-arm submitted over a may-have-filled expired pending: {sent}"
     )
 
 

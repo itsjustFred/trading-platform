@@ -354,7 +354,7 @@ _CONTROL_OUTCOME_DESCRIBE_LABELS = {
 #: success count itself and the tolerated ``pending_cancel`` bucket. Named
 #: once so a future outcome bucket is classified deliberately - a new field
 #: defaults to blocking ``complete``, never to tolerated.
-_COMPLETE_NEUTRAL_FIELDS = frozenset({"completed", "pending_cancel"})
+_COMPLETE_NEUTRAL_FIELDS = frozenset({"completed", "pending_cancel", "unmatched"})
 
 
 @dataclass(frozen=True)
@@ -384,6 +384,14 @@ class ControlOutcome:
                       not refuse anything, it answered in a way that cannot be read. The
                       item is retried like a failure but an operator can tell "the broker
                       said no" from "we do not know".
+    ``unmatched``     refs a named cancel (``cancel_orders`` / ``cancel_orders_by_symbol``)
+                      was handed that named no listed working order on their symbol. Not
+                      outstanding - nothing was found to rest - so it neither makes the
+                      sweep incomplete nor blocks a stamp. It exists so a caller can tell
+                      "cancelled" from "already gone": a ref that matched nothing may have
+                      FILLED just before the cancel, so it does not prove a retirement
+                      (#562, Opus bundle 129 B2). A row's refs carry both its signal id and
+                      its broker id, so one ref of a cancelled order is often unmatched.
 
     ``complete`` is the contract: a caller may only treat the account as stopped/flat when the
     sweep was complete. A partial sweep must be retried or escalated, never recorded as enforced.
@@ -403,6 +411,7 @@ class ControlOutcome:
     failed: tuple[str, ...] = ()
     pending_cancel: tuple[str, ...] = ()
     unknown: tuple[str, ...] = ()
+    unmatched: tuple[str, ...] = ()
 
     @property
     def complete(self) -> bool:

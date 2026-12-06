@@ -6889,6 +6889,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         unidentified: list[str] = []
         failed: list[str] = []
         unknown: list[str] = []
+        # Refs that named a listed working order on their own symbol; the
+        # rest are reported ``unmatched`` (Opus bundle 129 B2).
+        named: set[str] = set()
         for order in getattr(reconcile_res, "order", []) or []:
             order_id = self._positive_int(getattr(order, "orderId", 0))
             client_order_id = str(getattr(order, "clientOrderId", "") or "").strip()
@@ -6959,6 +6962,10 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 continue
             if not is_working:
                 continue
+            if matched_by_client:
+                named.add(client_order_id)
+            if matched_by_id:
+                named.add(str(order_id))
             if order_type not in cancellable:
                 if order_type == int(
                     self._ProtoOAOrderType.STOP_LOSS_TAKE_PROFIT
@@ -7028,6 +7035,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             unidentified=tuple(unidentified),
             failed=tuple(failed),
             unknown=tuple(unknown),
+            unmatched=tuple(sorted(all_refs - named)),
         )
 
     async def cancel_orphaned_protections(self) -> ControlOutcome:
