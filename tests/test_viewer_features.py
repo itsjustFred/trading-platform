@@ -4445,6 +4445,30 @@ def _cmd_flag_value(cmd: list[str], flag: str) -> str:
     return cmd[cmd.index(flag) + 1]
 
 
+def test_backtest_run_rejects_data_source(viewer_client, monkeypatch, tmp_path):
+    """#556 review: ``data_source`` is accepted by the model but honoured by
+    nothing — ``runner.cli run`` has no such flag and data preparation does
+    not read it. The API refuses it with 400 instead of queueing a child
+    that dies on an unrecognized argument."""
+    _viewer_backtest_dispatch_setup(monkeypatch, tmp_path, symbols=["PARITY"])
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": ["PARITY"],
+            "timeframe": "1h",
+            "data_source": "duka",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+        },
+    )
+
+    assert response.status_code == 400, response.text
+    assert "data_source" in response.json()["detail"]
+
+
 def test_legacy_command_covers_every_gate_request_field(
     viewer_client, monkeypatch, tmp_path
 ):
@@ -4468,7 +4492,6 @@ def test_legacy_command_covers_every_gate_request_field(
             "engine": "native",
             "symbols": ["PARITY"],
             "timeframe": "1h",
-            "data_source": "duka",
             "start": "2024-01-01",
             "end": "2024-01-20",
             "capital": 250000,
@@ -4510,7 +4533,9 @@ def test_legacy_command_covers_every_gate_request_field(
 
     assert _cmd_flag_value(captured_cmd, "--engine") == "native"
     assert _cmd_flag_value(captured_cmd, "--timeframe") == "1h"
-    assert _cmd_flag_value(captured_cmd, "--data-source") == "duka"
+    # ``runner.cli run`` has no --data-source flag; the API rejects the
+    # field before dispatch, so the legacy command must never carry it.
+    assert "--data-source" not in captured_cmd
     assert _cmd_flag_value(captured_cmd, "--start") == "2024-01-01"
     assert _cmd_flag_value(captured_cmd, "--end") == "2024-01-20"
     assert float(_cmd_flag_value(captured_cmd, "--capital")) == 250000

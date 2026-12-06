@@ -2583,6 +2583,18 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail="; ".join(parameter_errors))
     timeframe = _vh.normalize_timeframe(str(payload.timeframe or "1d"))
     data_source = str(payload.data_source or "").strip()
+    if data_source:
+        # ``runner.cli run`` has no --data-source flag and data preparation
+        # does not consume one either — the field was a dead end that used
+        # to reach the child as an unrecognized argument. Refuse it at the
+        # edge instead of queueing a run that cannot honour it (#556 review).
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "data_source is not supported: backtests always read the "
+                "pinned OHLCV store dataset; omit the field"
+            ),
+        )
     start = str(payload.start or "")
     end = str(payload.end or "")
     capital = float(payload.capital or 100000.0)
@@ -2670,7 +2682,6 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
             *symbols,
             "--timeframe",
             timeframe,
-            *([] if not data_source else ["--data-source", data_source]),
             "--capital",
             str(capital),
             "--progress-stdout",

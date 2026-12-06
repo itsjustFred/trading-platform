@@ -46,7 +46,7 @@ import pandas as pd
 from data_tools.auto_download import check_backtest_data_gaps
 from runner import job as _job
 from runner.engines._shared import ASK_COLUMNS, frame_has_ask_side
-from runner.engines.contract import normalize_intrabar_resolution
+from runner.engines.contract import is_plain_bar_modeling_resolution
 from runner.job import (
     JobSpec,
     JobSpecError,
@@ -57,7 +57,7 @@ from runner.job import (
 )
 from shared import ohlcv_store
 from shared.backtest_store import save_result_to_sqlite
-from shared.constants import DATA_DIR, normalize_timeframe
+from shared.constants import DATA_DIR
 from shared.logging import get_logger
 from shared.models import BacktestResult, StrategyType
 from shared.paths import PathContainmentError, safe_join
@@ -219,7 +219,7 @@ def _frame_is_two_sided(entry: Any, start: str, end: str) -> bool:
         frame = ohlcv_store.read_frame(probe, start=start, end=end)
     except Exception:  # except-kind: best-effort - unreadable frame declines spec path
         return False
-    return bool(frame.empty) or frame_has_ask_side(frame)
+    return not frame.empty and frame_has_ask_side(frame)
 
 
 @dataclass(frozen=True)
@@ -246,21 +246,9 @@ def _single_clean_symbol(symbols: list[str]) -> str | None:
 
 
 def _plain_bar_modeling_resolution(modeling_resolution: Any, timeframe: str) -> bool:
-    """True only for resolutions that cannot request a different data frame.
-
-    ``open_close``/``main_timeframe`` and an explicit resolution equal to the
-    run's own timeframe all leave the engine on the pinned bar frame. Every
-    other spelling — ``1-lower`` or any explicit finer/coarser timeframe —
-    stays on ``runner.cli run``, which owns the intrabar download and the
-    unfiltered intrabar source selection the spec path cannot reproduce.
-    """
-    resolution = str(modeling_resolution or "open_close").strip()
-    if resolution in {"", "open_close", "main_timeframe"}:
-        return True
-    normalized = normalize_intrabar_resolution(resolution)
-    if normalized == "open_close":
-        return False
-    return normalized == normalize_timeframe(timeframe)
+    """Thin alias for the shared contract predicate (see
+    ``runner.engines.contract.is_plain_bar_modeling_resolution``)."""
+    return is_plain_bar_modeling_resolution(modeling_resolution, timeframe)
 
 
 def _iso_date_range(start: str, end: str) -> tuple[str, str] | None:
@@ -379,7 +367,11 @@ def viewer_job_spec(
             data_dir=data_root,
             modeling_resolution=request.modeling_resolution or "open_close",
         )
-    except Exception as exc:  # except-kind: best-effort - gap check keeps legacy path
+    except RuntimeError as exc:  # except-kind: best-effort - gap verdict keeps legacy path
+        # ``check_backtest_data_gaps`` raises RuntimeError on coverage
+        # failures; anything else (a bug in the check itself) propagates to
+        # the caller's fallback catch with a full traceback instead of being
+        # silently relabelled "inexpressible".
         return _decline(f"coverage check failed for {symbol}/{request.timeframe}: {exc}")
 
     try:

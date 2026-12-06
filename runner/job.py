@@ -954,23 +954,24 @@ def run_job(
     # ``fills: bid_ask`` is a contract, not a hope: the spec declares buys
     # fill at ask and sells at bid, which is only true when the loaded frame
     # is two-sided. Probe the exact frame the engine will load (same store
-    # entry, same window) and refuse BEFORE engine work when it carries no
-    # usable ask_* quote columns — a silent degrade to bid == ask would
-    # publish bid_ask-labelled outputs for single-price fills.
+    # entry, same window) and refuse BEFORE engine work when it is empty or
+    # carries no usable ask_* quote columns — a silent degrade to bid == ask
+    # (or a late empty-frame engine failure) would publish bid_ask-labelled
+    # outputs for single-price fills.
     if job.fills == FILLS_BID_ASK:
         probe = ohlcv_store.read_frame(
             entry,
             start=job.range.start.isoformat(),
             end=job.range.end.isoformat(),
         )
-        if not probe.empty and not frame_has_ask_side(probe):
+        if probe.empty or not frame_has_ask_side(probe):
             raise JobSpecError(
                 f"fills: bid_ask requires a two-sided frame for "
                 f"{symbol}/{timeframe} under source {job.data.source!r}, but "
-                "the loaded data carries no usable ask_* quote columns "
-                "(single-price feed). Point data.source at a two-sided "
-                "store or fix the dataset; run_job does not degrade fills "
-                "silently."
+                "the probed window is empty or carries no usable ask_* quote "
+                "columns (single-price feed or missing data). Point "
+                "data.source at a two-sided store or fix the dataset; "
+                "run_job does not degrade fills silently."
             )
 
     strategy_path = resolve_strategy_path(job.strategy, strategies_dir)

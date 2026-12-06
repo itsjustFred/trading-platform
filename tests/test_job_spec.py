@@ -894,6 +894,22 @@ def test_run_job_refuses_all_nan_ask_columns(tmp_path):
     assert not (tmp_path / "out").exists()
 
 
+def test_run_job_refuses_empty_window_frame(store, tmp_path, monkeypatch):
+    """``fills: bid_ask`` probes the exact window the engine loads: a window
+    with zero bars carries no ask side — refuse BEFORE engine work rather
+    than letting the engine fail on an empty frame."""
+    data_root, sha = store
+
+    def _engine_must_not_run(self, config, strategy_path, progress_callback=None):
+        raise AssertionError("engine.run must not be reached")
+
+    monkeypatch.setattr(NativeAdapter, "run", _engine_must_not_run)
+    spec = _spec(sha, range={"from": "2030-01-01", "to": "2030-02-01"})
+    with pytest.raises(JobSpecError, match="two-sided"):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
+    assert not (tmp_path / "out").exists()
+
+
 def test_run_job_two_sided_run_records_price_basis(store, tmp_path):
     """A completed job's stats.json carries the realized price basis — the
     fills: bid_ask claim is verifiable, not just declared."""

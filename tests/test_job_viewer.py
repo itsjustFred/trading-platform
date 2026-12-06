@@ -556,6 +556,21 @@ def test_viewer_job_spec_single_price_data_falls_back(single_price_store):
     )
 
 
+def test_viewer_job_spec_empty_window_declines(store):
+    """An empty in-window frame is NOT two-sided: the gate fails closed
+    instead of passing ``frame.empty`` through to a ``run_job`` that would
+    only fail later inside the engine."""
+    from runner.job_viewer import viewer_job_spec
+
+    data_root, _sha = store
+    request = _request(start="2030-01-01", end="2030-02-01")
+    with _capture_runner_logs() as records:
+        assert viewer_job_spec(request, data_dir=data_root) is None
+    assert any(
+        "not two-sided" in record.getMessage() for record in records
+    )
+
+
 def test_viewer_job_spec_no_pinnable_dataset_declines(store, monkeypatch):
     """The "no pinnable dataset" decline is its own gate branch with its
     own log reason — not the generic "window is not two-sided" decline
