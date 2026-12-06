@@ -270,9 +270,11 @@ def _route(
             strategy_path=rjob.resolve_strategy_path(job.strategy),
             data_root=data_root,
         )
-    except (ValidationError, JobSpecError, ValueError):
+    except (ValidationError, ValueError):
         # An invalid spec means the spec contract cannot hold this run; the
         # legacy builder then either runs it or raises its own error.
+        # ``JobSpecError`` needs no clause of its own: it derives from
+        # ``ValueError``, so the parent class catches it.
         return _legacy(request, engine, REASON_SPEC_INVALID)
     return WindowRoute(
         config=build_backtest_config(spec_request, engine=engine),
@@ -358,18 +360,30 @@ def _manifest_sha(data_root: Path, source: str) -> str:
     return cached
 
 
-_TWO_SIDED_CACHE: dict[tuple[str, str, int, str], bool] = {}
+_TWO_SIDED_CACHE: dict[tuple[str, str, int, str, str, str], bool] = {}
 
 
 def _is_two_sided(entry: ohlcv_store.DatasetEntry, start: str, end: str) -> bool:
-    """``fills: bid_ask`` probe, cached per dataset state.
+    """``fills: bid_ask`` probe, cached per dataset state and window.
 
     Same predicate ``run_job`` enforces (``frame_has_ask_side`` over the
     window's frame); an EMPTY window is not a refusal — the engine reports
     no-data itself. Only a populated verdict is cached, keyed on the manifest's
-    declared rows/last so a refreshed dataset is re-probed.
+    declared rows/last so a refreshed dataset is re-probed. The window bounds
+    are part of the key: the verdict is read off the window's slice, so a
+    dataset whose ask side exists in only part of its history (ask quotes
+    added mid-stream) must be re-probed per window — sharing one verdict
+    across windows would let the spec route a single-price window under
+    ``fills: bid_ask``, which is exactly what the legacy path never does.
     """
-    key = (str(entry.path), entry.source, entry.rows, entry.last)
+    key = (
+        str(entry.path),
+        entry.source,
+        entry.rows,
+        entry.last,
+        start,
+        end,
+    )
     cached = _TWO_SIDED_CACHE.get(key)
     if cached is not None:
         return cached
@@ -381,6 +395,41 @@ def _is_two_sided(entry: ohlcv_store.DatasetEntry, start: str, end: str) -> bool
         _TWO_SIDED_CACHE.clear()
     _TWO_SIDED_CACHE[key] = verdict
     return verdict
+
+
+def _pinned_matches_legacy(
+    data_root: Path,
+    *,
+    symbol: str,
+    source: str,
+    timeframe: str,
+    candidate: str,
+    base: ohlcv_store.DatasetEntry,
+    start: str,
+    end: str,
+) -> bool:
+    """True when the source pin selects the entry this window would load.
+
+    For every timeframe the window reads (the base one and, when modelled,
+    the intrabar one) the pinned lookup and the legacy unfiltered lookup must
+    select the same dataset, and that dataset's window slice must be
+    two-sided: the pinned spec carries ``fills: bid_ask``.
+    """
+    legacy_entry = (
+        base
+        if candidate == timeframe
+        else ohlcv_store.find_dataset(data_root, symbol, candidate)
+    )
+    if legacy_entry is None:
+        # The base timeframe always resolves above, so only an intrabar
+        # lookup lands here: both paths see no intrabar frame.
+        return True
+    pinned = ohlcv_store.find_dataset(
+        data_root, symbol, candidate, data_source=source
+    )
+    if pinned is None or pinned.path.resolve() != legacy_entry.path.resolve():
+        return False
+    return _is_two_sided(pinned, start, end)
 
 
 def _data_pin(
@@ -411,19 +460,16 @@ def _data_pin(
             return None, REASON_DATA_SHAPE
         intrabar = resolve_intrabar_timeframe(timeframe, modeling_resolution)
         for candidate in dict.fromkeys([timeframe, *([intrabar] if intrabar else [])]):
-            legacy_entry = (
-                base
-                if candidate == timeframe
-                else ohlcv_store.find_dataset(data_root, symbol, candidate)
-            )
-            if legacy_entry is None:
-                continue  # both paths see no intrabar frame
-            pinned = ohlcv_store.find_dataset(
-                data_root, symbol, candidate, data_source=source
-            )
-            if pinned is None or pinned.path.resolve() != legacy_entry.path.resolve():
-                return None, REASON_DATA_SHAPE
-            if not _is_two_sided(pinned, start, end):
+            if not _pinned_matches_legacy(
+                data_root,
+                symbol=symbol,
+                source=source,
+                timeframe=timeframe,
+                candidate=candidate,
+                base=base,
+                start=start,
+                end=end,
+            ):
                 return None, REASON_DATA_SHAPE
         return (source, _manifest_sha(data_root, source)), None
     except JobSpecError:

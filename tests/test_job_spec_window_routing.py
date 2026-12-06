@@ -630,8 +630,9 @@ def test_malformed_request_still_fails_loudly_through_the_legacy_builder(
     store_root: Path, overrides: dict[str, Any]
 ) -> None:
     """A request the legacy builder refuses is refused, not rescued, by routing."""
+    request = _request(**overrides)
     with pytest.raises(ValueError):
-        job_trials.route_window_config(_request(**overrides), strategy=STRATEGY_FILE)
+        job_trials.route_window_config(request, strategy=STRATEGY_FILE)
 
 
 def test_unregistered_strategy_path_falls_back(
@@ -670,6 +671,50 @@ def test_single_price_store_falls_back_instead_of_failing(
     route = job_trials.route_window_config(_request(), strategy=STRATEGY_FILE)
 
     assert (route.route, route.reason) == ("legacy", "data_shape")
+
+
+def test_two_sided_verdict_is_per_window_not_per_dataset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``fills: bid_ask`` is a property of the WINDOW's slice, not of a dataset.
+
+    A source that added ask quotes mid-history leaves an early window
+    single-price and a late window two-sided under one manifest. Probing the
+    two-sided half first must not pin that verdict for the single-price half:
+    the routed spec carries ``fills: bid_ask``, so routing the early window
+    would publish bid_ask-labelled fills where the legacy path (the engine's
+    own per-window probe) reports ``single_price``.
+
+    This is the divergence the differential tests cannot catch — they run on
+    uniformly two-sided data — so the cache key must carry the window bounds.
+    """
+    frame = _deterministic_two_sided_ohlcv(BARS)
+    # Ask quotes only exist for the later half of the dataset's history.
+    for column in ("ask_open", "ask_high", "ask_low", "ask_close"):
+        frame.loc[frame.index[: BARS // 2], column] = float("nan")
+    root = tmp_path / "data"
+    ohlcv_store.write_frame(
+        root, SOURCE, SYMBOL, "1h", frame, asset_class="equities"
+    )
+    monkeypatch.setattr(rjob, "DATA_DIR", root)
+
+    # The two-sided half is probed FIRST, so a per-dataset cache pins True.
+    late = _request(
+        start_date="2024-03-01T09:15:00+00:00", end_date="2024-03-20T16:45:00+00:00"
+    )
+    early = _request(
+        start_date="2024-01-05T09:15:00+00:00", end_date="2024-01-25T16:45:00+00:00"
+    )
+
+    assert job_trials.route_window_config(late, strategy=STRATEGY_FILE).route == (
+        job_trials.ROUTE_JOB_SPEC
+    )
+
+    early_route = job_trials.route_window_config(early, strategy=STRATEGY_FILE)
+    assert (early_route.route, early_route.reason) == (
+        job_trials.ROUTE_LEGACY,
+        "data_shape",
+    )
 
 
 def test_missing_dataset_falls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
