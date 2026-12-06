@@ -1,0 +1,138 @@
+name: backtest-job
+
+# Run one runner.job spec on a configurable runner (#556 part 4, #470).
+#
+# The maintainer decision on #556: platform backtests run on GitHub-hosted
+# runners for now; once self-hosted runners are set up the switch is the
+# repository variable `BACKTEST_RUNNER` (Settings -> Secrets and variables ->
+# Actions -> Variables) — one config change, no workflow edit.
+#
+# The `spec` input is inline YAML/JSON or a path to a committed spec file
+# (docs/backtest_job_spec.md). `scripts/ci/backtest_job_inputs.py` validates
+# it through runner.job and emits the (symbols, timeframes, source) the
+# fetch-ohlcv action syncs — only the slices the spec needs, read-only from
+# the tp-ohlcv R2 mirror, same secrets/environment as the parity workflows.
+#
+# Results upload as the `backtest-job-results` artifact: the run_job output
+# contract (job dirs + summary.json) rebuilt to a public allow-list —
+# `scripts/ci/sanitize_backtest_results.py` rewrites every result.json to
+# trades + scalar stats + the DAILY equity curve (intraday specs only),
+# filters stats.json/summary.json the same way, and drops the per-bar
+# equity_curve, drawings, indicators, meta and every unknown key before
+# upload. The upload is gated on the sanitize step succeeding so a failed
+# sanitize can never ship the unsanitized tree. OHLCV data, secrets and
+# env are NEVER uploaded — the repository is public.
+#
+# `correlation_id` is stamped into `run-name` so
+# scripts/dispatch_backtest_job.py can find ITS run in `gh run list`
+# instead of guessing at "the newest unseen run" — a concurrent dispatch
+# of this workflow cannot be mistaken for ours.
+
+on:
+  workflow_dispatch:
+    inputs:
+      spec:
+        description: >-
+          Job spec: inline YAML/JSON, or a path to a committed spec file
+          (e.g. specs/my_job.yaml).
+        required: true
+        type: string
+      correlation_id:
+        description: >-
+          Optional correlation token; dispatch_backtest_job.py sets it and
+          finds its run by the run-name it produces.
+        required: false
+        type: string
+        default: ""
+
+run-name: >-
+  backtest-job${{ inputs.correlation_id != '' &&
+  format(' [{0}]', inputs.correlation_id) || '' }}
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    name: backtest job
+    runs-on: ${{ vars.BACKTEST_RUNNER || 'ubuntu-latest' }}
+    environment: cloudflare_r2
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.10.4"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --frozen --all-extras --no-install-project --no-build
+
+      - name: Resolve job spec and fetch plan
+        id: spec
+        env:
+          SPEC_INPUT: ${{ inputs.spec }}
+        run: |
+          set -euo pipefail
+          uv run --no-sync --no-build python -m scripts.ci.backtest_job_inputs plan \
+            --input "$SPEC_INPUT" --spec-out job-spec.yaml \
+            --github-output >> "$GITHUB_OUTPUT"
+          # Echo the resolved spec into the log: the committed file for a
+          # path input, the materialized job-spec.yaml for inline input.
+          if [ -f "$SPEC_INPUT" ]; then
+            cat "$SPEC_INPUT"
+          elif [ -f job-spec.yaml ]; then
+            cat job-spec.yaml
+          fi
+
+      - name: Sync OHLCV slice from R2
+        id: ohlcv
+        uses: ./.github/actions/fetch-ohlcv
+        with:
+          symbols: ${{ steps.spec.outputs.symbols }}
+          timeframes: ${{ steps.spec.outputs.timeframes }}
+          dest: .cache/ohlcv
+          source: ${{ steps.spec.outputs.source }}
+          r2-access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          r2-endpoint: ${{ secrets.R2_ENDPOINT }}
+
+      - name: Run job spec
+        env:
+          DATA_ROOT: ${{ steps.ohlcv.outputs.data-root }}
+          SPEC_PATH: ${{ steps.spec.outputs.spec }}
+        run: |
+          set -euo pipefail
+          uv run --no-sync --no-build python -m runner.job run \
+            --spec "$SPEC_PATH" \
+            --out backtest-results \
+            --data-dir "$DATA_ROOT"
+
+      - name: Sanitize results for public upload
+        # always(): a failed job set still uploads its partial tree, and the
+        # public artifact must never carry per-bar price-derived series —
+        # rebuild every result.json/stats.json/summary.json to the allow-list
+        # first. The upload below is gated on THIS step's outcome so a
+        # sanitize failure fails closed instead of shipping raw results.
+        id: sanitize
+        if: always()
+        run: >-
+          uv run --no-sync --no-build python -m
+          scripts.ci.sanitize_backtest_results backtest-results
+
+      - name: Upload job results
+        # always() so a failed job set still yields its partial tree — but
+        # only after sanitize succeeded; run_jobs still writes summary.json
+        # (with failed_jobs) when a job raises.
+        if: always() && steps.sanitize.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: backtest-job-results
+          path: backtest-results
+          if-no-files-found: warn
+          retention-days: 14

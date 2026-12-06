@@ -150,6 +150,50 @@ def _is_finer(candidate: str, base: str) -> bool:
         return False
 
 
+#: Fixed bar length per execution-vocabulary timeframe. ``tick`` has no bar
+#: length and never has a finer intrabar resolution, so it is absent.
+_BASE_BAR_SECONDS = {
+    "s1": 1,
+    "1m": 60,
+    "5m": 300,
+    "15m": 900,
+    "30m": 1800,
+    "1h": 3600,
+    "4h": 14400,
+    "1d": 86400,
+    "1w": 604800,
+}
+
+
+def _intrabar_load_end(
+    end: str,
+    base_frame: pd.DataFrame,
+    base_timeframe: str,
+) -> str:
+    """End bound for the intrabar load.
+
+    A datetime ``end`` is an exact base-bar bound: the last base bar that
+    OPENS at/before it still owns its whole span, so the intrabar frame must
+    run to that bar's close (next open minus 1µs) rather than stopping at the
+    bound itself. A date-only ``end`` already resolves to end-of-day in
+    ``parse_date_bound`` and needs no extension.
+    """
+    if not ohlcv_store.bound_has_time(end) or base_frame.empty or "timestamp" not in base_frame:
+        return end
+    bar_seconds = _BASE_BAR_SECONDS.get(str(base_timeframe).lower())
+    if bar_seconds is None:
+        return end
+    last_open = pd.to_datetime(base_frame["timestamp"], utc=True).max()
+    if pd.isna(last_open):
+        return end
+    intrabar_end = (
+        last_open
+        + pd.Timedelta(seconds=bar_seconds)
+        - pd.Timedelta(microseconds=1)
+    )
+    return intrabar_end.isoformat()
+
+
 def _load_intrabar_data(
     data_root: Path,
     symbol: str,
@@ -159,6 +203,7 @@ def _load_intrabar_data(
     end: str,
     *,
     data_source: str = "",
+    base_frame: pd.DataFrame | None = None,
 ) -> pd.DataFrame | None:
     # Conformance (Cleanup 16-A, F8): resolve the spelling through the shared
     # resolver so native and vectorbt always agree on which intrabar frame a
@@ -167,7 +212,14 @@ def _load_intrabar_data(
     selected = contract.resolve_intrabar_timeframe(base_timeframe, modeling_resolution)
     if not selected:
         return None
-    return load_ohlcv(data_root, symbol, selected, start, end, data_source=data_source)
+    intrabar_end = (
+        _intrabar_load_end(end, base_frame, base_timeframe)
+        if base_frame is not None
+        else end
+    )
+    return load_ohlcv(
+        data_root, symbol, selected, start, intrabar_end, data_source=data_source
+    )
 
 
 class NativeAdapter(EngineAdapter):
@@ -312,11 +364,18 @@ class NativeAdapter(EngineAdapter):
                 load_start,
                 config.end_date,
                 data_source=config.data_source or "",
+                base_frame=data,
             )
-            if intrabar is not None and not intrabar.empty and config.modeling_resolution not in used_timeframes:
+            if (
+                intrabar is not None
+                and not intrabar.empty
+                and config.modeling_resolution not in used_timeframes
+            ):
                 used_timeframes.append(config.modeling_resolution)
 
-            symbol_config = config.model_copy(update={"symbols": [symbol], "parameters": resolved_parameters})
+            symbol_config = config.model_copy(
+                update={"symbols": [symbol], "parameters": resolved_parameters}
+            )
             # #130: classify the instrument from the manifest entry so the
             # slippage defaults apply per asset class; unclassifiable
             # datasets record "".
@@ -478,7 +537,7 @@ class NativeAdapter(EngineAdapter):
         # equities, which would multiply capital by the symbol count.
         curve_start = (
             f"{config.start_date}T00:00:00+00:00"
-            if len(config.start_date) == 10
+            if not ohlcv_store.bound_has_time(config.start_date)
             else config.start_date
         )
         shared_summary: dict[str, Any] = {}
@@ -505,7 +564,9 @@ class NativeAdapter(EngineAdapter):
         duration_days = backtest_duration_days(config.start_date, config.end_date)
 
         strategy_name = config.strategy_name
-        if hasattr(strategy_module, "STRATEGY_META") and isinstance(strategy_module.STRATEGY_META, dict):
+        if hasattr(strategy_module, "STRATEGY_META") and isinstance(
+            strategy_module.STRATEGY_META, dict
+        ):
             strategy_name = strategy_module.STRATEGY_META.get("name", strategy_name)
 
         meta = BacktestMeta(

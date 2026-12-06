@@ -16,7 +16,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
@@ -905,13 +905,33 @@ LEGACY_SIGNAL_EXIT_FILL = "close"
 
 
 def backtest_duration_days(start_date: str, end_date: str) -> int:
-    """Whole days between two ISO ``YYYY-MM-DD`` dates; 0 on any parse failure.
+    """Whole days between two configured bounds; 0 on any parse failure.
 
     Shared by the engine adapters that stamp ``BacktestMeta.duration_days`` —
     a malformed configured date must degrade to 0, never fail the run (RUN-D03).
+
+    Both bounds accept either a whole date (``YYYY-MM-DD``) or an ISO-8601 UTC
+    datetime: the elapsed span is measured, so a date-only end keeps its exact
+    historical meaning (a whole-day difference, as a date subtraction gives)
+    while a sub-day job-spec range (#556) measures its real duration instead of
+    degrading to 0. Naive datetimes are read as UTC, offsets are normalised
+    first, and the span is truncated to whole days.
     """
     try:
-        return (date.fromisoformat(end_date) - date.fromisoformat(start_date)).days
+        start = datetime.fromisoformat(str(start_date).strip().replace("Z", "+00:00"))
+        end = datetime.fromisoformat(str(end_date).strip().replace("Z", "+00:00"))
+    except Exception:  # except-kind: best-effort - bad dates yield duration_days=0
+        return 0
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    else:
+        start = start.astimezone(timezone.utc)
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    else:
+        end = end.astimezone(timezone.utc)
+    try:
+        return (end - start).days
     except Exception:  # except-kind: best-effort - bad dates yield duration_days=0
         return 0
 
