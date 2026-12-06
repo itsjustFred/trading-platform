@@ -659,11 +659,10 @@ def test_signal_exit_fill_outside_the_spec_falls_back_for_the_knob_reason(
         return real_legacy(request, engine, reason)
 
     monkeypatch.setattr(job_trials, "_legacy", recording_legacy)
+    request = _request(signal_exit_fill="open")
 
     with pytest.raises(ValueError):
-        job_trials.route_window_config(
-            _request(signal_exit_fill="open"), strategy=STRATEGY_FILE
-        )
+        job_trials.route_window_config(request, strategy=STRATEGY_FILE)
 
     assert reasons == [job_trials.REASON_KNOB]
 
