@@ -422,3 +422,19 @@ def test_no_balance_snapshots_keep_equity_figures_unknown(monkeypatch):
     ):
         assert payload[key] is None, key
         assert "no balance snapshots" in payload["missing_reasons"][key]
+
+
+def test_bool_quantity_marks_pnl_incomplete(monkeypatch):
+    """A bool filled_qty is corrupt data, not a 1.0 fill (G22)."""
+    rows = [
+        _row("AAPL", "buy", 100.0, True, 0),
+        _row("AAPL", "sell", 110.0, 1.0, 5),
+    ]
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+    )
+
+    payload = live_stats.live_account_stats_payload("acc-bool-qty")
+
+    assert payload["price_unknown_count"] == 1
+    assert payload["pnl_complete"] is False

@@ -3856,3 +3856,49 @@ def test_creating_a_deployment_with_a_discord_signal_source_is_refused(isolated_
 
     assert response.status_code == 400
     assert "retired" in response.json()["detail"]
+
+
+def test_live_dashboard_keeps_unknown_equity_unknown(monkeypatch):
+    """A null stats equity must not fold into a measured $0 (G22)."""
+    import viewer.main as viewer_main_module
+
+    account = LiveAccountConfig(id="acct-1", broker="alpaca", name="Account One")
+    deployment = LiveDeploymentConfig(
+        id="66666666-6666-6666-6666-666666666666",
+        strategy_name="live_strategy",
+        account_id="acct-1",
+        symbols=["AAPL"],
+        timeframe="1h",
+        status="ACTIVE",
+    )
+
+    monkeypatch.setattr(viewer.http_helpers, "list_live_accounts", lambda: [account])
+    monkeypatch.setattr(viewer.http_helpers, "list_live_deployments", lambda: [deployment])
+    monkeypatch.setattr(
+        viewer.live_stats,
+        "live_account_stats_payload",
+        lambda _account_id: {
+            "account_id": _account_id,
+            "current_equity": None,
+            "current_balance": None,
+            "total_trades": 0,
+            "total_pnl": None,
+        },
+    )
+
+    async def _fake_trades(_account_id):
+        return {"account_id": _account_id, "deployment_ids": [], "trades": []}
+
+    monkeypatch.setattr(viewer.http_helpers, "_live_trades_payload", _fake_trades)
+
+    client = TestClient(viewer_main_module.app)
+    response = client.get("/api/live/dashboard")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["accounts"][0]["current_equity"] is None
+    assert payload["accounts"][0]["current_balance"] is None
+    # One unknown account makes the fleet total unknown, not a smaller sum.
+    assert payload["capital"]["total_equity"] is None
+    assert payload["active_strategies"][0]["capital_allocation"] is None
+    assert payload["active_strategies"][0]["account_equity"] is None

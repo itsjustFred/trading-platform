@@ -941,12 +941,17 @@ export function LiveHubPage() {
           <span style={miniStatLabelStyle}>Capital Allocation</span>
           <strong style={telemetryValueStyle}>
             {dashboard?.active_strategies.length
-              ? `${Math.round(
-                  dashboard.active_strategies.reduce(
-                    (total, strategy) => total + strategy.capital_allocation,
-                    0,
-                  ) * 100,
-                )}%`
+              ? dashboard.active_strategies.some(
+                  (strategy) => strategy.capital_allocation == null,
+                )
+                ? "—"
+                : `${Math.round(
+                    dashboard.active_strategies.reduce(
+                      (total, strategy) =>
+                        total + (strategy.capital_allocation ?? 0),
+                      0,
+                    ) * 100,
+                  )}%`
               : "0%"}
           </strong>
         </div>

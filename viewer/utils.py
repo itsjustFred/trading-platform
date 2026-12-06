@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 # Distinct corrupt commission values already warned about: payload builders
 # run on every viewer poll, so an undeduped warning would flood the log.
 _REJECTED_COMMISSIONS: set[str] = set()
+_REJECTED_COMMISSIONS_CAP_LOGGED = False
 
 
 def _warn_rejected_commission(value: object) -> None:
@@ -28,6 +29,13 @@ def _warn_rejected_commission(value: object) -> None:
     # distinct ones are treated as unknown silently — the first occurrences
     # are what an operator needs to find the corrupt writer.
     if len(_REJECTED_COMMISSIONS) >= 1000:
+        global _REJECTED_COMMISSIONS_CAP_LOGGED
+        if not _REJECTED_COMMISSIONS_CAP_LOGGED:
+            _REJECTED_COMMISSIONS_CAP_LOGGED = True
+            logger.info(
+                "known_commission: rejected-value warnings capped at 1000 "
+                "distinct values; further corrupt values counted but not logged"
+            )
         return
     if key not in _REJECTED_COMMISSIONS:
         _REJECTED_COMMISSIONS.add(key)

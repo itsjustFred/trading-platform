@@ -191,3 +191,12 @@ test("win and loss counts are unknown, not measured, once a fill is unpriced", (
   assert.ok(Number.isNaN(stats.winningTrades));
   assert.ok(Number.isNaN(stats.losingTrades));
 });
+
+test("a fill with an unstated size fails the walk closed, not silently", () => {
+  const stats = calculateRealizedTradeStats([
+    { ...trade("buy", 100, 1, 1), filled_qty: null },
+  ]);
+
+  assert.equal(stats.complete, false);
+  assert.equal(stats.unpricedFills, 1);
+});

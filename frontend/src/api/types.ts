@@ -916,16 +916,18 @@ export interface LiveTradesResponse {
 }
 
 export interface LiveDashboardAccount extends LiveAccount {
-  current_equity: number;
-  current_balance: number;
+  /** null when no usable balance snapshot exists — unknown, not $0 (G22). */
+  current_equity: number | null;
+  current_balance: number | null;
   /** `null` when a fill price was unusable: the figure is unknown, not zero. */
   total_trades: number | null;
   total_pnl: number | null;
 }
 
 export interface LiveDashboardStrategy extends LiveDeploymentConfig {
-  capital_allocation: number;
-  account_equity: number;
+  /** null when the account's equity (or the fleet total) is unknown (G22). */
+  capital_allocation: number | null;
+  account_equity: number | null;
 }
 
 export interface LiveDashboardResponse {
@@ -933,7 +935,8 @@ export interface LiveDashboardResponse {
   accounts: LiveDashboardAccount[];
   active_strategies: LiveDashboardStrategy[];
   capital: {
-    total_equity: number;
+    /** null when any account's equity is unknown — the sum would understate (G22). */
+    total_equity: number | null;
     active_account_count: number;
     active_strategy_count: number;
   };

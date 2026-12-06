@@ -359,7 +359,15 @@ export function LiveViewerPage() {
       unknownUnrealizedCount > 0
         ? null
         : positions.reduce((sum, row) => sum + asFinite(row.unrealized_pnl, 0), 0);
-    const currentEquity = headerEquity(currentBalance, unrealizedPnl, positions.length);
+    // Positions not yet loaded (or the fetch failed) are unknown, not an
+    // empty book: equity cannot be claimed measured from the balance alone.
+    const positionsKnown = positionsPayload !== undefined;
+    const currentEquity = headerEquity(
+      currentBalance,
+      unrealizedPnl,
+      positions.length,
+      positionsKnown,
+    );
     // A trade whose exit price was unknown maps to pnl: null; summing it as
     // zero would report a smaller, wrong-looking total as if it were real
     // (#124). One unknown PnL makes the whole reduction unknown (G22).
@@ -409,7 +417,7 @@ export function LiveViewerPage() {
       dailyPnl: metricValue(dailyPnl, dailyPnlReason),
       dailyPnlPct,
     };
-  }, [account, positions, trades]);
+  }, [account, positions, positionsPayload, trades]);
 
   if (loadingHeader) {
     return (
@@ -501,7 +509,7 @@ export function LiveViewerPage() {
             value={
               headerStats.dailyPnl.value === null
                 ? formatMetricValue(headerStats.dailyPnl, (v) => formatSignedUsd(v))
-                : `${formatSignedUsd(headerStats.dailyPnl.value)} (${formatSignedPercent(headerStats.dailyPnlPct ?? 0)})`
+                : `${formatSignedUsd(headerStats.dailyPnl.value)} (${formatSignedPercent(headerStats.dailyPnlPct)})`
             }
             title={metricValueTooltip(headerStats.dailyPnl)}
             tone={pnlTone(headerStats.dailyPnl.value)}
@@ -925,8 +933,9 @@ function headerEquity(
   balance: number | null,
   unrealizedPnl: number | null,
   positionCount: number,
+  positionsKnown: boolean,
 ): number | null {
-  if (balance === null) return null;
+  if (balance === null || !positionsKnown) return null;
   if (positionCount === 0) return balance;
   if (unrealizedPnl === null) return null;
   return balance + unrealizedPnl;

@@ -151,10 +151,14 @@ export function LiveDetailPage() {
     // verdict like sent_bad/absent) has no measurable PnL: signal metadata
     // must not resurrect a number for it (#124, G22). The entry leg gets the
     // same gate LiveViewer applies — a broker-side close stores
-    // theoretical_price 0.0, which is not a price.
-    const resolvedPnl = signalPriceIsUsable(row.theoretical_price)
-      ? resolveTradePnl(row, metadataPnl, fallbackPnl)
-      : null;
+    // theoretical_price 0.0, which is not a price — and an unstated fill
+    // size makes the P&L unknown the same way (G22).
+    const sizeUsable =
+      row.filled_qty !== null && Number.isFinite(row.filled_qty);
+    const resolvedPnl =
+      sizeUsable && signalPriceIsUsable(row.theoretical_price)
+        ? resolveTradePnl(row, metadataPnl, fallbackPnl)
+        : null;
 
     const durationFromMeta = stringifyUnknownMetadata(
       metadata?.duration ?? metadata?.holding_time ?? metadata?.bars_held,

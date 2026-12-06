@@ -153,8 +153,18 @@ export function calculateRealizedTradeStats(trades: readonly PricedFill[]): Real
       continue;
     }
 
-    const rawQuantity = Number(trade.filled_qty);
-    const quantity = Number.isFinite(rawQuantity) ? Math.abs(rawQuantity) : 0;
+    // A null or non-numeric size is unknown, not zero: dropping the fill
+    // silently would publish a P&L that omits an executed trade while
+    // claiming `complete` (G22). Same fail-closed rule as an unpriced fill.
+    // (`Number(null)` is 0, so the null case must be checked explicitly.)
+    const rawQuantity =
+      trade.filled_qty === null ? Number.NaN : Number(trade.filled_qty);
+    if (!Number.isFinite(rawQuantity)) {
+      stats.unpricedFills += 1;
+      stats.complete = false;
+      continue;
+    }
+    const quantity = Math.abs(rawQuantity);
     if (quantity <= 0) {
       continue;
     }

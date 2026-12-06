@@ -249,7 +249,9 @@ async def get_live_dashboard() -> dict[str, Any]:
     account_payloads: list[dict[str, Any]] = []
     active_strategies: list[dict[str, Any]] = []
     recent_fills: list[dict[str, Any]] = []
-    total_equity = 0.0
+    # Unknown stays unknown: an account whose equity the stats payload could
+    # not measure makes the fleet total unknown too, never a smaller sum (G22).
+    total_equity: float | None = 0.0
     active_deployments = [
         deployment for deployment in deployments if str(deployment.status).upper() == "ACTIVE"
     ]
@@ -278,13 +280,16 @@ async def get_live_dashboard() -> dict[str, Any]:
     # dropped gather result into an error instead of into another account's
     # trades being shown under this one.
     for account, stats, trades_payload in zip(accounts, stats_list, trades_payloads, strict=True):
-        equity = _vh._safe_float(stats.get("current_equity"), 0.0) or 0.0
-        total_equity += equity
+        equity = _vh._optional_float(stats.get("current_equity"))
+        if equity is None:
+            total_equity = None
+        elif total_equity is not None:
+            total_equity += equity
         account_payloads.append(
             {
                 **_serialize_live_account_payload(account),
                 "current_equity": equity,
-                "current_balance": _vh._safe_float(stats.get("current_balance"), 0.0),
+                "current_balance": _vh._optional_float(stats.get("current_balance")),
                 # None means "unknown" (an unusable fill price), not zero: pass it through.
                 "total_trades": stats["total_trades"] if "total_trades" in stats else 0,
                 "total_pnl": stats["total_pnl"] if "total_pnl" in stats else 0.0,
@@ -295,16 +300,19 @@ async def get_live_dashboard() -> dict[str, Any]:
     for deployment in active_deployments:
         account_equity = next(
             (
-                float(item.get("current_equity") or 0.0)
+                item.get("current_equity")
                 for item in account_payloads
                 if item.get("id") == deployment.account_id
             ),
-            0.0,
+            None,
         )
         allocation = (
             account_equity / total_equity
-            if total_equity > 0 and account_equity > 0
-            else 0.0
+            if account_equity is not None
+            and total_equity is not None
+            and total_equity > 0
+            and account_equity > 0
+            else None
         )
         active_strategies.append(
             {
@@ -312,8 +320,12 @@ async def get_live_dashboard() -> dict[str, Any]:
                     deployment,
                     conflicts_by_deployment.get(str(deployment.id), []),
                 ),
-                "capital_allocation": round(allocation, 6),
-                "account_equity": round(account_equity, 2),
+                "capital_allocation": (
+                    round(allocation, 6) if allocation is not None else None
+                ),
+                "account_equity": (
+                    round(account_equity, 2) if account_equity is not None else None
+                ),
             }
         )
 
@@ -328,7 +340,9 @@ async def get_live_dashboard() -> dict[str, Any]:
         # the conflict has to be reported on its own or the halt is invisible.
         "broker_order_conflicts": conflict_health,
         "capital": {
-            "total_equity": round(total_equity, 2),
+            "total_equity": (
+                round(total_equity, 2) if total_equity is not None else None
+            ),
             "active_account_count": len(account_payloads),
             "active_strategy_count": len(active_strategies),
         },
