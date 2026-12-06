@@ -189,6 +189,32 @@ def _iso_bound_has_time(text: str) -> bool:
     return "T" in zone_stripped or "t" in zone_stripped or ":" in zone_stripped
 
 
+def _parse_range_bound_text(value: str, *, alias: str) -> date | datetime:
+    """Parse the string form of a range bound: strict date or ISO datetime.
+
+    The returned datetime is not yet checked for its UTC offset; the caller
+    ``_parse_range_bound`` applies that check to every datetime bound.
+    """
+    text = value.strip()
+    error = ValueError(
+        f"range.{alias} must be an ISO date (YYYY-MM-DD) or a UTC "
+        f"datetime (YYYY-MM-DDTHH:MM:SSZ), got {value!r}"
+    )
+    if _ISO_DATE_RE.fullmatch(text):
+        if text != value:
+            raise error
+        try:
+            return date.fromisoformat(text)
+        except ValueError as exc:
+            raise error from exc
+    if not _iso_bound_has_time(text):
+        raise error
+    try:
+        return datetime.fromisoformat(re.sub(r"[Zz]$", "+00:00", text))
+    except ValueError as exc:
+        raise error from exc
+
+
 def _parse_range_bound(value: Any, *, alias: str) -> date | datetime:
     """Validate one ``range.from``/``range.to`` bound (#556).
 
@@ -205,26 +231,10 @@ def _parse_range_bound(value: Any, *, alias: str) -> date | datetime:
     elif isinstance(value, date):
         return value
     elif isinstance(value, str):
-        text = value.strip()
-        error = ValueError(
-            f"range.{alias} must be an ISO date (YYYY-MM-DD) or a UTC "
-            f"datetime (YYYY-MM-DDTHH:MM:SSZ), got {value!r}"
-        )
-        if _ISO_DATE_RE.fullmatch(text):
-            if text != value:
-                raise error
-            try:
-                return date.fromisoformat(text)
-            except ValueError as exc:
-                raise error from exc
-        if not _iso_bound_has_time(text):
-            raise error
-        try:
-            parsed = datetime.fromisoformat(
-                re.sub(r"[Zz]$", "+00:00", text)
-            )
-        except ValueError as exc:
-            raise error from exc
+        parsed_text = _parse_range_bound_text(value, alias=alias)
+        if not isinstance(parsed_text, datetime):
+            return parsed_text
+        parsed = parsed_text
     else:
         raise ValueError(
             f"range.{alias} must be an ISO date or UTC datetime, got "

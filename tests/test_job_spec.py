@@ -1423,7 +1423,9 @@ def test_datetime_to_loads_subbars_for_whole_last_base_bar(tmp_path, monkeypatch
     )
     m1_rows = []
     for timestamp in pd.date_range(
-        "2024-01-10T13:00:00Z", periods=180, freq="1min"
+        # through 16:59: sub-bars past the last included base bar exist in
+        # the store, so a load that reaches into the 16:00 bar is visible.
+        "2024-01-10T13:00:00Z", periods=240, freq="1min"
     ):
         high = 100.2
         low = 99.8
@@ -1506,6 +1508,10 @@ def test_datetime_to_loads_subbars_for_whole_last_base_bar(tmp_path, monkeypatch
     assert last_hour["timestamp"].max() == pd.Timestamp(
         "2024-01-10T15:59:00Z"
     )
+    # Nothing from the next base bar is loaded (upper bound of the load).
+    assert pd.to_datetime(m1_frame["timestamp"], utc=True).max() == pd.Timestamp(
+        "2024-01-10T15:59:00Z"
+    )
 
     assert len(captured_intrabar) == 1
     intrabar = captured_intrabar[0]
@@ -1516,6 +1522,9 @@ def test_datetime_to_loads_subbars_for_whole_last_base_bar(tmp_path, monkeypatch
     ]
     assert len(intrabar_hour) == 60
     assert intrabar_hour["timestamp"].max() == pd.Timestamp(
+        "2024-01-10T15:59:00Z"
+    )
+    assert pd.to_datetime(intrabar["timestamp"], utc=True).max() == pd.Timestamp(
         "2024-01-10T15:59:00Z"
     )
 
