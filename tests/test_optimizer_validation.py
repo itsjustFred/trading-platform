@@ -104,20 +104,26 @@ class TestRiskParityCovarianceSource:
         # ``job_routing`` back out of it.
         with optimizer_module.routing_ledger():
             optimizer_module._run_risk_parity_covariance_optimization(
-            config=config,
-            base_result=base_result,
-            strategy_identifier="golden_sma",
-            strategy_path=Path("/tmp/whatever.py"),
-            strategy_slug="golden_sma",
-            symbols=["GOLD1", "GOLD2"],
-            candidate_universes=[],
-            timeframe="1h",
-            initial_capital=100_000.0,
-            train_period={"start": "2024-01-01T00:00:00+00:00", "end": "2024-06-01T00:00:00+00:00"},
-            test_period={"start": "2024-06-01T00:00:00+00:00", "end": "2024-12-31T00:00:00+00:00"},
-            base_parameters={},
-            progress_callback=None,
-        )
+                config=config,
+                base_result=base_result,
+                strategy_identifier="golden_sma",
+                strategy_path=Path("/tmp/whatever.py"),
+                strategy_slug="golden_sma",
+                symbols=["GOLD1", "GOLD2"],
+                candidate_universes=[],
+                timeframe="1h",
+                initial_capital=100_000.0,
+                train_period={
+                    "start": "2024-01-01T00:00:00+00:00",
+                    "end": "2024-06-01T00:00:00+00:00",
+                },
+                test_period={
+                    "start": "2024-06-01T00:00:00+00:00",
+                    "end": "2024-12-31T00:00:00+00:00",
+                },
+                base_parameters={},
+                progress_callback=None,
+            )
 
         columns = set(recorded["returns"].columns)
         assert columns == {"GOLD1", "GOLD2"}, (
