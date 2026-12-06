@@ -147,9 +147,10 @@ class RoutingLedger:
         reason = route.reason or "unknown"
         first = reason not in self.fallback_reasons
         self.fallback_reasons[reason] = self.fallback_reasons.get(reason, 0) + 1
-        if first:
-            # A code bug caught on the way to a fallback keeps its traceback:
-            # the reason code alone would read like a data or spec problem.
+        # Expected fallbacks log once per reason; a code bug caught on the
+        # way to a fallback logs EVERY time with its traceback, so an earlier
+        # expected fault of the same reason can never swallow it.
+        if first or route.error is not None:
             logger.log(
                 logging.ERROR if route.error is not None else logging.WARNING,
                 "window run kept on the legacy engine-config path (%s); "

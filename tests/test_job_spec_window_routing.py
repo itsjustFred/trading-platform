@@ -1050,6 +1050,30 @@ def test_unexpected_store_error_is_logged_with_its_traceback(
     assert errors[0].exc_info[0] is TypeError
 
 
+def test_a_code_bug_after_an_expected_fault_of_the_same_reason_is_still_logged(
+    store_root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The once-per-reason de-duplication must not swallow a later bug."""
+    faults = iter([OSError("store locked"), TypeError("pin logic bug")])
+
+    def flaky(*args: Any, **kwargs: Any) -> bool:
+        raise next(faults)
+
+    monkeypatch.setattr(job_trials, "_pinned_matches_legacy", flaky)
+    ledger = job_trials.RoutingLedger()
+    with caplog.at_level("WARNING", logger="runner.job_trials"):
+        for _ in range(2):
+            job_trials.route_window_config(
+                _request(), strategy=STRATEGY_FILE, ledger=ledger
+            )
+
+    assert ledger.as_payload()["fallback_reasons"] == {"store_fault": 2}
+    errors = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1
+    assert errors[0].exc_info is not None
+    assert errors[0].exc_info[0] is TypeError
+
+
 def test_expected_store_fault_is_marked_without_an_error_log(
     store_root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

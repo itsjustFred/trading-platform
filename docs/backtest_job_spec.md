@@ -374,7 +374,8 @@ supplied from outside, so it documents the run rather than gating it.
 `EngineRunRequest` build, is counted in the result payload's `job_routing`
 block (`{"job_spec": n, "legacy": m, "fallback_reasons": {reason: count}}`,
 on the optimizer result and the walk-forward report) and logged once per
-reason at WARNING. Reasons (`runner/job_trials.py`):
+reason at WARNING; a fallback caused by a routing or builder bug logs at
+ERROR with its traceback every time it happens. Reasons (`runner/job_trials.py`):
 
 | reason | when |
 | --- | --- |
@@ -384,8 +385,17 @@ reason at WARNING. Reasons (`runner/job_trials.py`):
 | `engine_knob_not_in_spec` | `allow_fallback_stop` off, `reject_missing_stop`, `require_explicit_column_roles`, `fixed_risk_*`, or a `data_source` the spec has no field for |
 | `strategy_unresolvable` | the strategy file is not a registered strategy under `strategies/` (or its slug resolves to another file) |
 | `data_shape` | no dataset, datasets under several sources, the pinned source selecting a different file than the unfiltered lookup (base or intrabar timeframe), or a single-price frame (`fills: bid_ask` cannot be honoured) |
-| `store_fault` | a store/manifest/frame read raised; the legacy path reports its own error |
-| `spec_invalid` | the assembled spec failed validation (e.g. a naive or non-UTC window bound) |
+| `store_fault` | a store/manifest/frame read raised (`OSError`/`ValueError`); the legacy path reports its own error. Any other exception type is a routing bug: still marked, but logged at ERROR with its traceback |
+| `spec_invalid` | the assembled spec failed validation (e.g. a naive or non-UTC window bound). A valid spec the shared builder then refuses is a builder bug: logged at ERROR with its traceback |
+| `request_not_canonical` | the spec cannot reproduce the request's own spelling of a carried field (`eurusd` symbol, a `...Z` window bound, a `strategy_name` that is not the registry slug), or drops one — `runner/job_trials.py::_not_echoed` compares every `EngineRunRequest` field the spec carries, so the routed config can never differ from the legacy one by spelling or by a dropped field |
+
+`tests/test_job_spec_window_routing.py::test_every_engine_run_request_field_is_carried_or_falls_back`
+walks every `EngineRunRequest` field and fails until a newly added field is
+classified as carried by the spec or as a fallback knob;
+`...::test_routed_config_equals_legacy_with_every_knob_non_default` compares the
+routed and legacy configs field by field with every spec-carried knob off its
+default. `active_routing_payload()` raises outside a
+`runner/job_trials.py::routing_ledger` block instead of publishing zero counts.
 
 A request the legacy builder refuses (unknown engine, `signal_exit_fill:
 open`, a timeframe outside the vocabulary) still fails with the legacy
