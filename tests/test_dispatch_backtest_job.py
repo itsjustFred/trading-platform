@@ -177,7 +177,8 @@ def test_dispatch_sends_spec_contents_and_downloads(tmp_path, fake_gh, capsys) -
     dispatch = fake.calls_matching("workflow", "run")
     assert len(dispatch) == 1
     argv = dispatch[0]
-    assert argv[2] == dj.WORKFLOW
+    # Literal, not dj.WORKFLOW: the constant itself is part of the contract.
+    assert argv[2] == "backtest-job.yml"
     assert "--ref" in argv
     assert "main" in argv
     spec_arg = argv[argv.index("-f") + 1]
@@ -199,7 +200,8 @@ def test_dispatch_sends_spec_contents_and_downloads(tmp_path, fake_gh, capsys) -
     download = fake.calls_matching("run", "download")
     assert download
     assert "--name" in download[0]
-    assert download[0][download[0].index("--name") + 1] == dj.ARTIFACT_NAME
+    # Literal, not dj.ARTIFACT_NAME: the artifact name is the contract.
+    assert download[0][download[0].index("--name") + 1] == "backtest-job-results"
 
     # The artifact lands in the same layout run_job writes locally.
     assert (out / "summary.json").is_file()
@@ -220,6 +222,88 @@ def test_file_spec_is_read_and_sent_inline(tmp_path, fake_gh, monkeypatch) -> No
     payload = spec_arg[spec_arg.index("-f") + 1][len("spec="):]
     # Contents, not the path: the file need not exist on the dispatched ref.
     assert yaml.safe_load(payload)["strategy"] == "gold_momentum"
+
+
+@pytest.mark.parametrize(
+    "runner_label", ["self-hosted-linux", "ubuntu-22.04", "runner_1"]
+)
+def test_runner_flag_is_passed_through_to_gh(tmp_path, fake_gh, runner_label) -> None:
+    fake = fake_gh()
+    rc = dj.main(
+        [
+            "--spec",
+            _spec_json(),
+            "--runner",
+            runner_label,
+            "--out",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert rc == 0
+    argv = fake.calls_matching("workflow", "run")[0]
+    assert f"runner={runner_label}" in argv
+
+
+def test_runner_flag_unset_omits_the_input(tmp_path, fake_gh) -> None:
+    # No --runner: the workflow_dispatch `runner` input must not be sent at
+    # all so the workflow falls back to vars.BACKTEST_RUNNER || ubuntu-latest.
+    fake = fake_gh()
+    rc = dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
+    assert rc == 0
+    argv = fake.calls_matching("workflow", "run")[0]
+    assert not any(arg.startswith("runner=") for arg in argv)
+
+
+@pytest.mark.parametrize(
+    "bad_runner",
+    ["", "has space", "tab\there", "new\nline", "semi;colon", " lead"],
+)
+def test_invalid_runner_is_refused_before_dispatch(
+    tmp_path, fake_gh, capsys, bad_runner
+) -> None:
+    fake = fake_gh()
+    rc = dj.main(
+        [
+            "--spec",
+            _spec_json(),
+            "--runner",
+            bad_runner,
+            "--out",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert rc == 1
+    assert fake.calls == [], "runner validation must precede any gh call"
+    assert "invalid --runner" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "bad_label",
+    [
+        "has space",
+        "tab\there",
+        "new\nline",
+        "semi;colon",
+        " lead",
+        "trail ",
+        "a,b",
+        "a[b]",
+        "-leading-dash",
+        "a" * 129,
+        "",
+    ],
+)
+def test_runner_label_regex_rejects_bad_labels(bad_label) -> None:
+    # The regex is the whole guard: whitespace, punctuation and
+    # over-length labels must never reach `gh workflow run -f runner=`.
+    assert dj._RUNNER_LABEL_RE.fullmatch(bad_label) is None
+
+
+@pytest.mark.parametrize("good_label", ["ubuntu-latest", "ubuntu-22.04", "a" * 128])
+def test_runner_label_regex_accepts_valid_labels(good_label) -> None:
+    # Digits, dots, underscores and dashes are all legitimate in runner
+    # labels (ubuntu-22.04, self-hosted_01, ...).
+    assert dj._RUNNER_LABEL_RE.fullmatch(good_label)
 
 
 def test_run_list_queries_display_titles(tmp_path, fake_gh) -> None:
@@ -441,6 +525,8 @@ def test_default_out_inline_spec() -> None:
     # Content-hashed so different inline specs never share the default dir.
     assert out.name.startswith("inline-spec-")
     assert out.name != "inline-spec"
+    # 8 hex chars of sha256 — enough to keep distinct specs apart.
+    assert len(out.name.rsplit("-", 1)[-1]) == 8
     other = dict(_VALID_SPEC)
     other["params"] = {"lookback": 99}
     assert dj._default_out(json.dumps(other)).name != out.name
