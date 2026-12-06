@@ -887,6 +887,28 @@ def test_a_self_sandboxing_child_removes_its_session_dir_on_the_guard_refusal(
     assert list(temp_root.glob("tp-pytest-session-*")) == []
 
 
+def test_a_sharing_childs_guard_refusal_keeps_the_parents_session_dir() -> None:
+    """The other half of the #597 session-dir fix: the removal is guarded by
+    ``not _CHILD_PROCESS``. A sharing child exits 70 with a ``_SESSION_ROOT``
+    that is the *parent's*, so the directory the parent - and every other child
+    of this session - is still using has to survive it. This pin holds on both
+    sides of the fix: it guards the invariant the new removal must not break,
+    while the test above pins the leak it fixes."""
+    env = sandboxed_env()
+    env[suite_conftest.REAL_DATA_DIRS_ENV_VAR] = "not json"
+    completed = subprocess.run(
+        [sys.executable, "-c", "import tp_test_conftest"],
+        cwd=str(_PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 70, completed.stdout + completed.stderr
+    assert suite_conftest._SESSION_ROOT.is_dir()
+
+
 def test_sandboxed_env_drops_a_caller_supplied_real_data_dirs_override(
     tmp_path: Path,
 ) -> None:
