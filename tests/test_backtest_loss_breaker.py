@@ -541,6 +541,62 @@ def test_a_market_order_from_the_previous_bar_fills_on_the_trip_bar():
     assert in_flight[0].exits[-1].price == pytest.approx(97.0)
 
 
+def test_the_observation_runs_after_the_fill_bar_stop_check():
+    # Placement pin for ``_observe_loss_breaker_mark``: it must run AFTER
+    # this bar's fills AND the fill-bar ``_check_stops`` re-check. A
+    # position that filled this bar and stopped out inside it is CLOSED
+    # by the time the close mark is observed — observing while it is
+    # still open would mark it at the close, far beyond its stop, latch
+    # the breaker on a loss that was never realized, refuse this bar's
+    # entry signal and move ``peak_equity``. ``_check_stops`` never
+    # consults the breaker, so the pin is on WHICH equity the
+    # observation sees, not on stop behaviour.
+    #
+    # Bar 2's entry fills at bar 3's open (100) with ``stop_loss=99``;
+    # bar 3 trades down to 89.8 and the fill-bar stop check books the
+    # exit at 99 — a ~1 % realized loss on the ~1000-unit position, far
+    # under the 5 % daily limit. Observed after the stop check the mark
+    # is ~99000 (no trip); observed before it the still-open position
+    # marks at the 90 close (~10 % loss, trip + refused entry).
+    closes = [100.0, 100.0, 100.0, 90.0] + [90.0] * 10
+    opens = list(closes)
+    opens[3] = 100.0
+    highs = [max(o, c) + 0.2 for o, c in zip(opens, closes)]
+    lows = [min(o, c) - 0.2 for o, c in zip(opens, closes)]
+    frame = _frame(closes, highs=highs, lows=lows)
+    frame["open"] = opens
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        out = pd.DataFrame(index=df.index)
+        out["entries"] = False
+        out["exits"] = False
+        out["direction"] = "LONG"
+        out.loc[2, "entries"] = True
+        out.loc[2, "stop_loss"] = 99.0
+        out.loc[3, "entries"] = True
+        out["stop_loss"] = pd.to_numeric(out["stop_loss"], errors="coerce")
+        return out
+
+    result = _engine(
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}}
+    ).run(frame, strategy_fn)
+    # The fill-bar stop check closed the position at 99 BEFORE the close
+    # mark was observed: the realized ~1 % loss never trips the breaker.
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 0
+    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 0
+    stopped = [
+        t for t in result.trades if t.exits[-1].reason == "stop_loss"
+    ]
+    assert len(stopped) == 1
+    assert stopped[0].entry_price == pytest.approx(100.0)
+    assert stopped[0].exits[-1].price == pytest.approx(99.0)
+    # Bar 3's own entry signal is decided AFTER the observation and is
+    # NOT refused: its market order fills at bar 4's open.
+    assert len(result.trades) == 2
+    assert result.trades[1].entry_time == "2024-01-01T04:00:00+00:00"
+    assert result.trades[1].exits[-1].reason == "end_of_data"
+
+
 def test_unreadable_equity_fails_closed():
     # Equity at or below zero is not a usable breaker observation — live
     # refuses entries (state_unreadable); the run must refuse too.
