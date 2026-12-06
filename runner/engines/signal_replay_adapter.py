@@ -32,7 +32,12 @@ from shared.models import (
     Trade,
     TradeExit,
 )
-from shared.money import MoneyParseError, parse_money, parse_optional
+from shared.money import (
+    MoneyParseError,
+    is_bool_value,
+    parse_money,
+    parse_optional,
+)
 from shared.trailing import (
     REPLAY_SUPPORTED_TRAILING_MODES,
     TRAILING_SL_CONFIG_METADATA_KEY,
@@ -278,6 +283,13 @@ class SignalReplayAdapter:
             raise ValueError("OHLCV frame requires timestamp column")
 
         frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
+        # #615: to_numeric would silently turn a boolean cell into 1.0/0.0
+        # before bar_price ever sees it — refuse the corrupt column here.
+        for column in ("open", "high", "low", "close"):
+            if column in frame.columns and frame[column].map(is_bool_value).any():
+                raise ValueError(
+                    f"{column} contains boolean values; OHLC prices must be numeric"
+                )
         frame["open"] = pd.to_numeric(frame.get("open"), errors="coerce")
         frame["high"] = pd.to_numeric(frame.get("high"), errors="coerce")
         frame["low"] = pd.to_numeric(frame.get("low"), errors="coerce")

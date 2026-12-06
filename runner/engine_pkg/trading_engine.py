@@ -2575,8 +2575,11 @@ class TradeEngine:
             up, down = buy_high, buy_low
         else:
             up, down = sub_high, sub_low
-        if up is None or down is None:
-            return False
+        # An unpriced side degrades to NaN — its comparisons stay False,
+        # exactly like the earlier float(nan) read — while the side the
+        # order type actually watches still decides the trigger.
+        up = math.nan if up is None else up
+        down = math.nan if down is None else down
         if order.order_type == OrderType.LIMIT:
             if order.limit_price is None:
                 return False

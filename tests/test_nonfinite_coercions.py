@@ -998,3 +998,203 @@ def test_signal_replay_processed_entry_price_is_refused(bad: object) -> None:
     frame = _adapter_bar()
     with pytest.raises(ValueError, match=r"processed\.entry_price"):
         adapter._apply_signal_processor(signal, frame)
+
+
+# ── #615 follow-up: wholly-unpriced bars, ask-side helpers, run-level fills ──
+
+
+def _unpriced_row() -> pd.Series:
+    return _ohlcv_row(open=NAN, high=NAN, low=NAN, close=NAN)
+
+
+def test_native_engine_wholly_unpriced_bar_keeps_skip_semantics() -> None:
+    """A bar whose four OHLC cells are ALL NaN is the documented
+    "untradable — skipped" case the reference-strategy parity tests pin:
+    reads degrade to NaN exactly like the earlier ``float()`` coercion, so
+    comparisons stay False and the fill-bar fail-closed check still fires.
+    A PARTIALLY NaN bar is corrupt instead and refuses (covered above)."""
+    engine = _native_engine()
+    engine.positions = [_native_position()]
+    row = _unpriced_row()
+
+    assert math.isnan(engine._buy_open(row))
+    engine._check_stops(row, 0, None)
+    engine._update_equity(row, 0)
+    assert math.isnan(engine._mark_to_market_equity(row))
+
+    limit_order = Order(
+        symbol="EURUSD",
+        direction="LONG",
+        order_type=OrderType.LIMIT,
+        created_index=0,
+        created_time=BAR_TIMESTAMP,
+        quantity=1.0,
+        limit_price=99.0,
+    )
+    assert engine._pending_order_triggered(limit_order, row) is False
+
+
+@pytest.mark.parametrize("field", ["high", "low"])
+@pytest.mark.parametrize("bad", BAR_BAD)
+def test_native_engine_short_excursion_and_equity_refuse_bad_range(
+    field: str, bad: object
+) -> None:
+    """The SHORT branch of ``_record_bar_excursion``/``_update_equity``
+    reads the same bar prices through the ask-aware fallback — it must
+    refuse the same bad cells the LONG branch does."""
+    engine = _native_engine()
+    position = _native_position("SHORT")
+    engine.positions = [position]
+    row = _ohlcv_row(**{field: bad})
+
+    with pytest.raises(ValueError) as exc_info:
+        engine._record_bar_excursion(position, row)
+    _assert_bar_price_refusal(exc_info, field)
+
+    with pytest.raises(ValueError) as exc_info:
+        engine._update_equity(row, 0)
+    _assert_bar_price_refusal(exc_info, field)
+
+
+@pytest.mark.parametrize("bad", BAR_BAD)
+def test_signal_replay_trailing_stop_close_refuses_bad_close(bad: object) -> None:
+    """``_apply_trailing_stop`` fed ``float(bar["close"])`` into the risk
+    engine's trailing-stop math — the same fabricated-quote hole."""
+    adapter = SignalReplayAdapter(
+        fee_params={"fees": "zero"}, slippage_params={"slippage": "none"}
+    )
+    position = _adapter_position(
+        symbol="AAPL",
+        signal_metadata={
+            "trailing_sl_config": {"mode": "percent", "percent": 0.01}
+        },
+    )
+    bar = _adapter_bar(close=bad).iloc[0]
+
+    with pytest.raises(ValueError) as exc_info:
+        adapter._apply_trailing_stop(position, bar)
+    _assert_bar_price_refusal(exc_info, "close")
+
+
+@pytest.mark.parametrize("field", ["high", "low"])
+@pytest.mark.parametrize("bad", BAR_BAD)
+def test_signal_replay_short_excursion_refuses_bad_range(
+    field: str, bad: object
+) -> None:
+    position = _adapter_position(direction="SHORT")
+    bar = _adapter_bar(**{field: bad}).iloc[0]
+
+    with pytest.raises(ValueError) as exc_info:
+        SignalReplayAdapter._update_excursions(position, bar)
+    _assert_bar_price_refusal(exc_info, field)
+
+
+def _replay_frame(closes: list[float]) -> pd.DataFrame:
+    count = len(closes)
+    return pd.DataFrame(
+        {
+            "timestamp": pd.date_range(
+                "2026-01-01T00:00:00Z", periods=count, freq="1min"
+            ),
+            "open": [100.0] * count,
+            "high": [101.0] * count,
+            "low": [99.0] * count,
+            "close": closes,
+            "volume": [1000] * count,
+        }
+    )
+
+
+def _replay_buy_signal() -> ReplaySignal:
+    return ReplaySignal.from_payload(
+        {
+            "timestamp": "2026-01-01T00:00:00Z",
+            "symbol": "AAPL",
+            "action": "buy",
+            "entry_price": 100.0,
+            "stop_loss": 50.0,
+            "take_profit": 200.0,
+            "timeframe": "1m",
+            "source": "csv:signals.csv",
+        },
+        default_timeframe="1m",
+    )
+
+
+def _replay_adapter() -> SignalReplayAdapter:
+    return SignalReplayAdapter(
+        fee_params={"fees": "zero"},
+        slippage_params={"slippage": "none"},
+        default_timeframe="1m",
+    )
+
+
+def _run_replay_frame(frame: pd.DataFrame) -> None:
+    _replay_adapter().run(
+        signals=[_replay_buy_signal()],
+        ohlcv_by_symbol={"AAPL": frame},
+        timeframe="1m",
+        backtest_start="2026-01-01",
+        backtest_end="2026-01-01",
+    )
+
+
+def test_signal_replay_fill_bar_close_refuses_non_finite() -> None:
+    """The entry fill reads ``bar_price(fill_bar, "close")`` — an inf close
+    must refuse, not size a position on a fabricated quote."""
+    with pytest.raises(ValueError, match="close"):
+        _run_replay_frame(_replay_frame([INF, 100.5, 100.5]))
+
+
+def test_signal_replay_end_of_data_close_refuses_non_finite() -> None:
+    """The end-of-data exit marks the last bar's close — an inf close must
+    refuse instead of booking an infinite PnL."""
+    with pytest.raises(ValueError, match="close"):
+        _run_replay_frame(_replay_frame([100.5, 100.5, INF]))
+
+
+def test_signal_replay_prepare_ohlcv_refuses_boolean_prices() -> None:
+    """``_prepare_ohlcv`` coerces with ``pd.to_numeric`` before any
+    ``bar_price`` read — a boolean cell would silently become 1.0/0.0, so
+    the corrupt column is refused up front (#615)."""
+    frame = _adapter_bar(close=True)
+    with pytest.raises(ValueError, match="close"):
+        SignalReplayAdapter._prepare_ohlcv(frame)
+
+
+# ── #615 follow-up: ask-side and spread helpers refuse corrupt cells ────────
+
+
+def test_shared_ask_helpers_refuse_corrupt_cells() -> None:
+    """``frame_has_ask_side`` stays a coarse presence probe, but the per-row
+    readers must agree with it: a boolean ``ask_*`` cell is corrupt data
+    (``_row_value`` raises) and a corrupt bid cell under a real ask side
+    refuses through ``bar_price`` — never a fabricated 1.0 quote."""
+    from runner.engines._shared import (
+        bar_spread_units,
+        has_ask_side,
+        resolve_ask_price,
+        resolve_bar_spread,
+    )
+
+    bool_ask = _ohlcv_row(ask_open=True)
+    with pytest.raises(ValueError, match="ask_open"):
+        has_ask_side(bool_ask)
+
+    corrupt_base = _ohlcv_row(open=True, ask_high=101.5, ask_low=98.5)
+    with pytest.raises(ValueError, match="open"):
+        resolve_ask_price(corrupt_base, "open", 0.0)
+
+    # A boolean bid cell is not a spread observation: skipping it must not
+    # fabricate an ask-minus-bid difference out of 1.0-vs-nothing.
+    bool_bid = _ohlcv_row(
+        open=True, high=101.0, low=99.0, close=100.5, ask_open=1.0001
+    )
+    assert bar_spread_units(bool_bid) is None
+
+    spread_row = _ohlcv_row(spread=True)
+    with pytest.raises(ValueError, match="spread"):
+        resolve_bar_spread(spread_row, "spread")
+    inf_spread_row = _ohlcv_row(spread=INF)
+    with pytest.raises(ValueError, match="spread"):
+        resolve_bar_spread(inf_spread_row, "spread")
