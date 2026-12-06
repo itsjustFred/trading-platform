@@ -701,31 +701,13 @@ def test_detect_date_range_uses_the_dataset_the_engines_would_load(tmp_path):
     lay outside the bars actually backtested. This test fails on the
     pre-fix code (``min(entries, key=path)``).
     """
-    import pandas as pd
-
     from shared import ohlcv_store
+    from tests.helpers import write_two_source_dataset
 
     data_dir = tmp_path / "data"
-    for source, start in (("alpaca", "2020-01-01"), ("dukascopy", "2022-01-01")):
-        stamps = pd.date_range(start, periods=250, freq="D", tz="UTC")
-        closes = [100.0] * 250
-        ohlcv_store.write_frame(
-            data_dir,
-            source,
-            "SPY",
-            "1d",
-            pd.DataFrame(
-                {
-                    "timestamp": stamps,
-                    "open": closes,
-                    "high": closes,
-                    "low": closes,
-                    "close": closes,
-                    "volume": closes,
-                }
-            ),
-            asset_class="equities",
-        )
+    write_two_source_dataset(
+        data_dir, "SPY", {"alpaca": ("2020-01-01", 250), "dukascopy": ("2022-01-01", 250)}
+    )
 
     entry = ohlcv_store.find_dataset(data_dir, "SPY", "1d")
     assert entry is not None

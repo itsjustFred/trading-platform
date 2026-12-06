@@ -791,33 +791,18 @@ def test_asset_returns_frame_uses_the_dataset_the_engines_would_load(
     symbol's covariance inputs disagreed with the bars the engine traded.
     This test fails on the pre-fix code (``min(entries, key=path)``).
     """
-    from shared import ohlcv_store
+    from tests.helpers import write_two_source_dataset
 
     data_dir = tmp_path / "data"
-    frames = {
-        "alpaca": {"SPY": [1.0, 2.0, 3.0], "TLT": [1.0, 2.0, 3.0]},
-        "dukascopy": {"SPY": [10.0, 20.0, 25.0], "TLT": [10.0, 15.0, 25.0]},
-    }
-    stamps = pd.date_range("2024-01-01", periods=3, freq="D", tz="UTC")
-    for source, closes_by_symbol in frames.items():
-        for symbol, closes in closes_by_symbol.items():
-            ohlcv_store.write_frame(
-                data_dir,
-                source,
-                symbol,
-                "1d",
-                pd.DataFrame(
-                    {
-                        "timestamp": stamps,
-                        "open": closes,
-                        "high": closes,
-                        "low": closes,
-                        "close": closes,
-                        "volume": [1000.0] * 3,
-                    }
-                ),
-                asset_class="equities",
-            )
+    windows = {"alpaca": ("2024-01-01", 3), "dukascopy": ("2024-01-01", 3)}
+    write_two_source_dataset(
+        data_dir, "SPY", windows,
+        {"alpaca": [1.0, 2.0, 3.0], "dukascopy": [10.0, 20.0, 25.0]},
+    )
+    write_two_source_dataset(
+        data_dir, "TLT", windows,
+        {"alpaca": [1.0, 2.0, 3.0], "dukascopy": [10.0, 15.0, 25.0]},
+    )
 
     monkeypatch.setattr(optimizer_module, "ensure_backtest_data", lambda **kwargs: None)
 
