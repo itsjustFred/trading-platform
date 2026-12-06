@@ -2707,6 +2707,10 @@ def test_the_mid_run_quota_skip_reports_instead_of_failing(tmp_path) -> None:
         case = tmp_path / mode
         case.mkdir()
         env = sandboxed_env(
+            # run_agent.sh drives the step's python3 helpers (quota_comment.py,
+            # parse_verdict.py) with the system interpreter: stdlib-only, no
+            # ``.env`` imports, no network - the deliberate opt-in case.
+            allow_unguarded_child=True,
             **_agent_step_env(case, head),
             PATH=os.pathsep.join([str(bindir), os.environ["PATH"]]),
             STUB_OPENCODE_MODE=mode,
@@ -2796,6 +2800,10 @@ def _run_comment_post(tmp_path, *, quota_skip: bool, prior_body: str | None):
         "# Pre-Mortem Action\n\n**Summary:** Not run: quota\n", encoding="utf-8"
     )
     env = sandboxed_env(
+        # post_comment.py runs under the system python3 and reaches the
+        # network - here only the local GitHubAPIStub - so this child is
+        # unguarded by opt-in, not by accident.
+        allow_unguarded_child=True,
         GITHUB_API_URL=api.url,
         GITHUB_REPOSITORY=REPORTER_ENV["GITHUB_REPOSITORY"],
         PR_NUMBER=REPORTER_ENV["PR_NUMBER"],
@@ -3332,7 +3340,10 @@ def _premortem_verdict(output: str, tmp_path) -> str:
         ],
         capture_output=True,
         text=True,
-        env=sandboxed_env(),
+        # The workflow runs this with the runner's system ``python3``, which
+        # cannot load the suite guards (no pytest): stdlib-only script, no
+        # ``.env`` imports, no network - the deliberate opt-in case.
+        env=sandboxed_env(allow_unguarded_child=True),
     )
     if result.returncode != 0:
         return ""
