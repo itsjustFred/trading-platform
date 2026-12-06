@@ -863,6 +863,70 @@ def test_a_malformed_handoff_still_exits_70_when_stderr_is_closed() -> None:
     assert completed.returncode == 70, completed.stdout + completed.stderr
 
 
+def test_a_self_sandboxing_child_removes_its_session_dir_on_the_guard_refusal(
+    tmp_path: Path,
+) -> None:
+    """#597 follow-up: ``os._exit`` skips atexit, so the refusal used to leak
+    the session directory a ``shares_sandbox=False`` child had just created.
+    The child now removes its own ``_SESSION_ROOT`` before exiting 70 - and
+    only its own: a sharing child's session root belongs to the parent."""
+    temp_root = tmp_path / "tmp"
+    temp_root.mkdir()
+    env = sandboxed_env(shares_sandbox=False, TMPDIR=str(temp_root))
+    env[suite_conftest.REAL_DATA_DIRS_ENV_VAR] = "not json"
+    completed = subprocess.run(
+        [sys.executable, "-c", "import tests.conftest"],
+        cwd=str(_PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 70, completed.stdout + completed.stderr
+    assert list(temp_root.glob("tp-pytest-session-*")) == []
+
+
+def test_a_sharing_childs_guard_refusal_keeps_the_parents_session_dir() -> None:
+    """The other half of the #597 session-dir fix: the removal is guarded by
+    ``not _CHILD_PROCESS``. A sharing child exits 70 with a ``_SESSION_ROOT``
+    that is the *parent's*, so the directory the parent - and every other child
+    of this session - is still using has to survive it. This pin holds on both
+    sides of the fix: it guards the invariant the new removal must not break,
+    while the test above pins the leak it fixes."""
+    env = sandboxed_env()
+    env[suite_conftest.REAL_DATA_DIRS_ENV_VAR] = "not json"
+    completed = subprocess.run(
+        [sys.executable, "-c", "import tp_test_conftest"],
+        cwd=str(_PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 70, completed.stdout + completed.stderr
+    assert suite_conftest._SESSION_ROOT.is_dir()
+
+
+def test_the_unguarded_opt_in_is_written_only_for_the_explicit_kwarg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#597 follow-up: the opt-in flag is the one variable that re-opens the
+    child guard, so it must be unreachable except through ``sandboxed_env``'s
+    own kwarg. It is deliberately outside ``CHILD_MARKER_ENV_VARS`` and the
+    allowlist, so a variable the caller's shell exported never reaches a
+    child's environment - a plain build drops it even when this process has
+    one set - and only ``allow_unguarded_child=True`` writes it. The pre-mortem
+    on this round asked for provenance the flag does not carry; this is the
+    half of that answer that holds without changing the opt-in mechanism."""
+    name = suite_conftest.CHILD_ALLOW_UNGUARDED_ENV_VAR
+    monkeypatch.setenv(name, suite_conftest.CHILD_ALLOW_UNGUARDED_FLAG_VALUE)
+    assert name not in sandboxed_env()
+    opted_in = sandboxed_env(allow_unguarded_child=True)
+    assert opted_in[name] == suite_conftest.CHILD_ALLOW_UNGUARDED_FLAG_VALUE
+
+
 def test_sandboxed_env_drops_a_caller_supplied_real_data_dirs_override(
     tmp_path: Path,
 ) -> None:
@@ -1536,6 +1600,172 @@ def test_the_child_marker_is_one_spelling_everywhere() -> None:
     )
     assert suite_conftest.sandboxed_env()[marker] == value
     assert marker not in suite_conftest.sandboxed_env(shares_sandbox=False)
+
+
+def test_a_suite_capable_child_fails_closed_when_the_guard_cannot_load(
+    tmp_path: Path,
+) -> None:
+    """#597: a child that can import pytest must not run when the guard cannot load.
+
+    ``sitecustomize`` only prints an exception raised while importing the child
+    guards, so before this pin a broken ``tests/conftest.py`` left a venv child
+    running with no audit hook, no ``.env`` redirect and no accounts-env guard.
+    The shim now exits 70 for that interpreter instead of continuing unguarded.
+    """
+    broken_repo = tmp_path / "broken-repo"
+    (broken_repo / "tests").mkdir(parents=True)
+    (broken_repo / "tests" / "conftest.py").write_text(
+        "raise ImportError('deliberately broken guard')\n",
+        encoding="utf-8",
+    )
+    env = sandboxed_env()
+    env[suite_conftest.CHILD_REPO_ROOT_ENV_VAR] = str(broken_repo)
+    completed = subprocess.run(
+        [sys.executable, "-c", "print('CHILD-RAN')"],
+        cwd=str(_PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 70, completed.stdout + completed.stderr
+    assert "tests/conftest.py failed to load" in completed.stderr
+    assert "CHILD-RAN" not in completed.stdout
+
+
+def test_a_child_without_pytest_fails_closed_when_the_guard_cannot_load(
+    tmp_path: Path,
+) -> None:
+    """#597 design fix: "cannot import pytest" is not the safety property.
+
+    A sandboxed system ``python3`` has no pytest, but it can still import
+    ``dotenv`` (a plain apt package on a dev host) and the repo code on
+    PYTHONPATH - so with a failed guard import, ``import shared.constants``
+    would load the real ``.env`` with no redirect and no audit hook. Every
+    sandboxed child whose guard cannot load now exits 70, pytest or not.
+
+    The ``pytest.py`` that raises stands in for the missing package so the pin
+    does not depend on which system interpreter runs it: what the pin needs is
+    the *guard* import failing, and the stub reaches the child as the caller
+    path ``sandboxed_env`` prepends behind the shim.
+    """
+    broken_repo = tmp_path / "broken-repo"
+    (broken_repo / "tests").mkdir(parents=True)
+    (broken_repo / "tests" / "conftest.py").write_text(
+        "raise ImportError('deliberately broken guard')\n",
+        encoding="utf-8",
+    )
+    no_pytest = tmp_path / "no-pytest"
+    no_pytest.mkdir()
+    (no_pytest / "pytest.py").write_text(
+        "raise ImportError('pytest is unavailable in this interpreter')\n",
+        encoding="utf-8",
+    )
+    env = sandboxed_env(PYTHONPATH=str(no_pytest))
+    env[suite_conftest.CHILD_REPO_ROOT_ENV_VAR] = str(broken_repo)
+    completed = subprocess.run(
+        [sys.executable, "-c", "print('CHILD-RAN')"],
+        cwd=str(_PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 70, completed.stdout + completed.stderr
+    assert "tests/conftest.py failed to load" in completed.stderr
+    assert "refusing to run unguarded" in completed.stderr
+    assert "CHILD-RAN" not in completed.stdout
+
+
+def test_an_opted_in_child_runs_unguarded_with_a_warning(
+    tmp_path: Path,
+) -> None:
+    """The deliberate exception: ``sandboxed_env(allow_unguarded_child=True)``.
+
+    A test that runs system-python workflow scripts which cannot load the
+    guards opts in per call. The child still gets exactly one stderr warning
+    naming what it lacks - the audit hook, the ``.env`` redirect and the
+    network guard - and then runs, which is what the workflow-step tests
+    need. A ``pytest.py`` that raises stands in for the missing package so
+    the pin does not depend on which system interpreter CI has: what the pin
+    needs is the *guard* import failing, and the stub reaches the child as the
+    caller path ``sandboxed_env`` prepends behind the shim.
+    """
+    broken_repo = tmp_path / "broken-repo"
+    (broken_repo / "tests").mkdir(parents=True)
+    (broken_repo / "tests" / "conftest.py").write_text(
+        "raise ImportError('deliberately broken guard')\n",
+        encoding="utf-8",
+    )
+    no_pytest = tmp_path / "no-pytest"
+    no_pytest.mkdir()
+    (no_pytest / "pytest.py").write_text(
+        "raise ImportError('pytest is unavailable in this interpreter')\n",
+        encoding="utf-8",
+    )
+    env = sandboxed_env(PYTHONPATH=str(no_pytest), allow_unguarded_child=True)
+    env[suite_conftest.CHILD_REPO_ROOT_ENV_VAR] = str(broken_repo)
+    completed = subprocess.run(
+        [sys.executable, "-c", "print('CHILD-RAN')"],
+        cwd=str(_PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "CHILD-RAN" in completed.stdout
+    warnings = [
+        line
+        for line in completed.stderr.splitlines()
+        if "tests/conftest.py failed to load" in line
+    ]
+    assert len(warnings) == 1, completed.stderr
+    assert "allow_unguarded_child" in warnings[0]
+    assert "unguarded" in warnings[0]
+
+
+def test_a_failed_guard_leaves_no_half_loaded_conftest_behind(
+    tmp_path: Path,
+) -> None:
+    """A guard that dies partway must not stay importable as ``tests.conftest``.
+
+    The shim binds ``sys.modules['tests.conftest']`` before ``exec_module``
+    runs, so a guard that raises partway leaves a half-initialised module
+    registered under both names. In an opted-in child - the only branch that
+    continues past a failed guard - a later ``import tests.conftest`` would
+    return that half module instead of re-running the real conftest and
+    failing. The shim drops both registrations when the guard import fails.
+    """
+    broken_repo = tmp_path / "broken-repo"
+    (broken_repo / "tests").mkdir(parents=True)
+    (broken_repo / "tests" / "conftest.py").write_text(
+        "raise ImportError('deliberately broken guard')\n",
+        encoding="utf-8",
+    )
+    no_pytest = tmp_path / "no-pytest"
+    no_pytest.mkdir()
+    (no_pytest / "pytest.py").write_text(
+        "raise ImportError('pytest is unavailable in this interpreter')\n",
+        encoding="utf-8",
+    )
+    env = sandboxed_env(
+        PYTHONPATH=str(no_pytest), allow_unguarded_child=True
+    )
+    env[suite_conftest.CHILD_REPO_ROOT_ENV_VAR] = str(broken_repo)
+    completed = subprocess.run(
+        [sys.executable, "-c", "import tests.conftest"],
+        cwd=str(_PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode != 0, completed.stdout + completed.stderr
 
 
 def test_the_documented_test_opt_ins_are_on_the_allowlist() -> None:

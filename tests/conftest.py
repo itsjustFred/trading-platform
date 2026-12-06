@@ -265,6 +265,13 @@ REAL_DATA_DIRS_ENV_VAR = "TP_TEST_REAL_DATA_DIRS"
 #: keep what the parent chose for it - and, because the marker must be genuine, a caller cannot
 #: use the name to push a variable past the top level's sweeps.
 CHILD_ENV_OVERRIDES_ENV_VAR = "TP_TEST_CHILD_ENV"
+#: The explicit opt-in ``sandboxed_env(allow_unguarded_child=True)`` writes for
+#: a child that must run a script the guards cannot load - the workflow-step
+#: system-``python3`` scripts. Set, the shim warns once on stderr and lets the
+#: child run with no audit hook, no ``.env`` redirect and no network guard;
+#: unset, every child whose guard import fails exits 70 (#597).
+CHILD_ALLOW_UNGUARDED_ENV_VAR = "TP_TEST_CHILD_ALLOW_UNGUARDED"
+CHILD_ALLOW_UNGUARDED_FLAG_VALUE = "1"
 CHILD_MARKER_ENV_VARS = frozenset(
     {
         CHILD_SANDBOX_ENV_VAR,
@@ -389,6 +396,11 @@ if _child_markers_are_genuine(os.environ):
                 sys.stderr.flush()
             except Exception:
                 pass
+            if not _CHILD_PROCESS:
+                # os._exit skips atexit, so the session directory this process
+                # just created would leak (#597). A sharing child's
+                # _SESSION_ROOT is the parent's and must stay.
+                shutil.rmtree(_SESSION_ROOT, ignore_errors=True)
             os._exit(70)
         _REAL_DATA_DIRS = _REAL_DATA_DIRS | frozenset(
             Path(entry) for entry in _handed_roots
@@ -672,7 +684,11 @@ CHILD_SANDBOX_SHIM_DIR = _SESSION_ROOT / "child-sandbox"
 
 
 def sandboxed_env(
-    *, shares_sandbox: bool = True, credential_override_reason: str = "", **overrides: str
+    *,
+    shares_sandbox: bool = True,
+    allow_unguarded_child: bool = False,
+    credential_override_reason: str = "",
+    **overrides: str,
 ) -> dict[str, str]:
     """The environment a subprocess a test starts must be handed.
 
@@ -691,6 +707,16 @@ def sandboxed_env(
     override is prepended rather than replaced, so a test that deliberately puts
     another tree on the path (the import-origin probe) keeps that shadowing while
     the shim stays in front of it.
+
+    If the shim cannot import this conftest, the child exits 70 rather than
+    run unguarded - for every interpreter, pytest or not: a sandboxed system
+    ``python3`` has no pytest but can still import ``dotenv`` and the repo
+    code that reads ``.env``, so interpreter capability was never the safety
+    property (#597). ``allow_unguarded_child=True`` is the explicit opt-in
+    for a test that deliberately runs such system-python scripts: the shim
+    then warns once on stderr and lets the child run with NO audit hook, NO
+    ``.env`` redirect and NO network guard, so the opting test must not let
+    that child import repo code that reads ``.env`` or reach the network.
 
     ``shares_sandbox=False`` is for a child that runs the repo's own suite as a
     pytest process: such a child loads this conftest through pytest, and sharing
@@ -776,6 +802,11 @@ def sandboxed_env(
     # JSON, not os.pathsep: a root path may itself contain the separator (#563).
     # Sorted, so the encoding is deterministic; consumers still treat it as a set.
     env[REAL_DATA_DIRS_ENV_VAR] = json.dumps(sorted(str(root) for root in _REAL_DATA_DIRS))
+    if allow_unguarded_child:
+        # Read only inside the shim's failed-guard branch: a guarded child
+        # never consults it, and it is not allowlisted, so it cannot leak into
+        # a grandchild's own sandboxed_env() unless that call opts in too.
+        env[CHILD_ALLOW_UNGUARDED_ENV_VAR] = CHILD_ALLOW_UNGUARDED_FLAG_VALUE
     if shares_sandbox:
         # The sharing flag is what makes the child inherit this session's directories instead
         # of building its own. The xdist identity belongs to the worker xdist started, never
@@ -796,6 +827,14 @@ def _write_child_sandbox_shim() -> None:
     accounts-env isolation below instead of the suite's eager one. A child that
     starts without this environment (one a test forgot to hand it to) is exactly
     the leak ``tests/test_subprocess_env_contract.py`` fails on.
+
+    If that import fails, the shim fails closed for EVERY child (#597): a
+    sandboxed system-``python3`` child has no pytest but can still import
+    ``dotenv`` and the repo code that reads ``.env``, so interpreter
+    capability is not the safety property - it exits 70. The one exception
+    is a test that opted in through ``sandboxed_env(allow_unguarded_child=True)``:
+    the shim warns once on stderr and lets that child run with no audit
+    hook, no ``.env`` redirect and no network guard.
     """
     # Only the parent writes it (see the call site): every child starts from the same bytes,
     # and a child rewriting the file another child is about to import is a race for no gain -
@@ -825,30 +864,77 @@ def _write_child_sandbox_shim() -> None:
         + '") == "'
         + CHILD_SANDBOX_FLAG_VALUE
         + '":\n'
-        "    _repo = os.environ['TP_TEST_REPO_ROOT']\n"
         "    _shim = os.path.dirname(os.path.abspath(__file__))\n"
-        "    _path = os.path.join(_repo, 'tests/conftest.py')\n"
-        "    _spec = importlib.util.spec_from_file_location('tp_test_conftest', _path)\n"
-        "    _module = importlib.util.module_from_spec(_spec)\n"
-        "    sys.modules['tp_test_conftest'] = _module\n"
-        "    sys.modules['tests.conftest'] = _module\n"
-        "    _spec.loader.exec_module(_module)\n"
-        "    # A caller-provided sitecustomize runs after the guard, never before it: this file\n"
-        "    # is first on the child's PYTHONPATH so a stray one cannot pre-empt the audit\n"
-        "    # hook, the .env redirect or the accounts-env guard. The first caller entry that\n"
-        "    # holds one gets it run here, which is the one Python itself would have imported.\n"
-        "    for _entry in os.environ.get('PYTHONPATH', '').split(os.pathsep):\n"
-        "        if _entry in (_shim, _repo):\n"
-        "            continue\n"
-        "        _candidate = os.path.join(_entry, 'sitecustomize.py')\n"
-        "        if os.path.isfile(_candidate):\n"
-        "            _spec = importlib.util.spec_from_file_location(\n"
-        "                'caller_sitecustomize', _candidate\n"
+        "    try:\n"
+        "        _repo = os.environ['TP_TEST_REPO_ROOT']\n"
+        "        _path = os.path.join(_repo, 'tests/conftest.py')\n"
+        "        _spec = importlib.util.spec_from_file_location('tp_test_conftest', _path)\n"
+        "        _module = importlib.util.module_from_spec(_spec)\n"
+        "        sys.modules['tp_test_conftest'] = _module\n"
+        "        sys.modules['tests.conftest'] = _module\n"
+        "        _spec.loader.exec_module(_module)\n"
+        "    except Exception as _guard_error:\n"
+        "        # The module was registered before exec_module ran, so a guard that\n"
+        "        # died partway would otherwise stay importable as a half-initialised\n"
+        "        # tests.conftest for the rest of the child's life.\n"
+        "        sys.modules.pop('tp_test_conftest', None)\n"
+        "        sys.modules.pop('tests.conftest', None)\n"
+        "        # sitecustomize only prints an exception and the child runs anyway,\n"
+        "        # so the fail-closed decision is made here (#597). EVERY sandboxed\n"
+        "        # child whose guard cannot load exits 70: a system-python child has\n"
+        "        # no pytest but can still import dotenv and the repo code that reads\n"
+        "        # `.env`, so interpreter capability is not the safety property. The one\n"
+        "        # exception is a test that opted in - "
+        + CHILD_ALLOW_UNGUARDED_ENV_VAR
+        + " == '"
+        + CHILD_ALLOW_UNGUARDED_FLAG_VALUE
+        + "', written by\n"
+        "        # sandboxed_env(allow_unguarded_child=True) - which gets a warning\n"
+        "        # and runs with no audit hook, no `.env` redirect and no network guard.\n"
+        "        _unguarded = (\n"
+        "            os.environ.get('"
+        + CHILD_ALLOW_UNGUARDED_ENV_VAR
+        + "') == '"
+        + CHILD_ALLOW_UNGUARDED_FLAG_VALUE
+        + "'\n"
+        "        )\n"
+        "        _message = (\n"
+        "            'tests/conftest.py failed to load in a sandboxed child '\n"
+        "            f'({_guard_error!r}); '\n"
+        "        )\n"
+        "        if _unguarded:\n"
+        "            _message += (\n"
+        "                'child runs UNGUARDED: sandboxed_env('\n"
+        "                'allow_unguarded_child=True) was set for it - no audit '\n"
+        "                'hook, no `.env` redirect, no network guard'\n"
         "            )\n"
-        "            _module = importlib.util.module_from_spec(_spec)\n"
-        "            sys.modules['caller_sitecustomize'] = _module\n"
-        "            _spec.loader.exec_module(_module)\n"
-        "            break\n",
+        "        else:\n"
+        "            _message += 'refusing to run unguarded'\n"
+        "        try:\n"
+        "            sys.stderr.write(_message + '\\n')\n"
+        "            sys.stderr.flush()\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "        if not _unguarded:\n"
+        "            os._exit(70)\n"
+        "    else:\n"
+        "        # A caller-provided sitecustomize runs after the guard, never before it:\n"
+        "        # this file is first on the child's PYTHONPATH so a stray one cannot\n"
+        "        # pre-empt the audit hook, the .env redirect or the accounts-env guard.\n"
+        "        # The first caller entry that holds one gets it run here, which is the\n"
+        "        # one Python itself would have imported.\n"
+        "        for _entry in os.environ.get('PYTHONPATH', '').split(os.pathsep):\n"
+        "            if _entry in (_shim, _repo):\n"
+        "                continue\n"
+        "            _candidate = os.path.join(_entry, 'sitecustomize.py')\n"
+        "            if os.path.isfile(_candidate):\n"
+        "                _spec = importlib.util.spec_from_file_location(\n"
+        "                    'caller_sitecustomize', _candidate\n"
+        "                )\n"
+        "                _module = importlib.util.module_from_spec(_spec)\n"
+        "                sys.modules['caller_sitecustomize'] = _module\n"
+        "                _spec.loader.exec_module(_module)\n"
+        "                break\n",
         encoding="utf-8",
     )
 
