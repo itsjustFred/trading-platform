@@ -18,6 +18,7 @@ from shared.backtest_store import (
     artifact_path,
     backtests_dir,
     load,
+    load_path,
     save,
 )
 from shared.models import BacktestMeta, BacktestResult, EquityPoint
@@ -118,17 +119,18 @@ def test_load_by_id_is_read_only(isolated_db, tmp_path: Path) -> None:
     assert backtest_store.load_backtest_result("bt-load-id") is None
 
 
-def test_load_by_explicit_path(isolated_db, tmp_path: Path) -> None:
+def test_load_path_by_explicit_path(isolated_db, tmp_path: Path) -> None:
     result = _result("bt-load-path")
     target = tmp_path / "elsewhere" / "named.trades.json"
     result.save(target)
 
-    loaded = load(target)
+    loaded = load_path(target)
 
     assert loaded is not None
     assert loaded.meta.id == "bt-load-path"
-    # A string is always an id, never a path — a path-shaped string is
-    # refused by the containment check instead of being read unconstrained.
+    # A string is always an id to ``load``, never a path — a path-shaped
+    # string is refused by the containment check instead of being read
+    # unconstrained.
     assert load(str(target)) is None
 
 

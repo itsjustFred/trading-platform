@@ -283,10 +283,9 @@ def _contained_backtest_result_path(backtest_id: object) -> Path | None:
 
 
 def _load_result(backtest_id: str) -> BacktestResult | None:
-    path = _contained_backtest_result_path(backtest_id)
-    if path is None or not path.exists():
-        return None
-    return backtest_store.load(path)
+    # The id branch of the store's loader is the same containment contract as
+    # _contained_backtest_result_path (#230), plus the root= read confinement.
+    return backtest_store.load(backtest_id, backtests_dir=BACKTESTS_DIR)
 
 
 def _optimization_path(optimization_id: str) -> Path | None:

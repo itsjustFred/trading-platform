@@ -337,39 +337,39 @@ def artifact_path(
         return None
 
 
-def _is_path_ref(ref: str | Path) -> bool:
-    """Whether ``ref`` names a filesystem path rather than a backtest id.
-
-    Only a ``Path`` is a path — a ``str`` is always a backtest id. The viewer
-    hands user-controlled ids here, so a string must never reach
-    ``BacktestResult.load`` unconstrained: an id-shaped string is confined
-    through :func:`artifact_path`, and anything else is refused there.
-    """
-    return isinstance(ref, Path)
-
-
 def load(
-    ref: str | Path, *, backtests_dir: Path | None = None
+    backtest_id: str, *, backtests_dir: Path | None = None
 ) -> BacktestResult | None:
-    """Read a stored backtest artifact. **Never writes anywhere.**
+    """Read a stored backtest artifact by id. **Never writes anywhere.**
 
-    ``ref`` is either an explicit path (a ``Path``, loaded as given — the
-    same contract as ``BacktestResult.load`` without a root) or a backtest id
-    resolved through :func:`artifact_path` under ``backtests_dir`` (default
-    :func:`backtests_dir`). An unsafe id or an id with no artifact returns
-    ``None``; filesystem and parse errors on an explicit path propagate.
+    The id resolves through :func:`artifact_path` under ``backtests_dir``
+    (default :func:`backtests_dir`) — a single safe path segment joined under
+    the resolved base with ``root=`` confinement, so a client-supplied id can
+    never read outside the backtests tree (#230). An unsafe id or an id with
+    no artifact returns ``None``; filesystem and parse errors on the artifact
+    propagate.
 
     This is the artifact reader only: the SQLite row is
     :func:`load_backtest_result`'s job, and callers that want "DB first,
     artifact fallback" compose the two — which is exactly what the viewer's
-    ``_load_result`` does.
+    ``_load_result`` does. For an explicit filesystem path (operator/CLI
+    callers that already own the path) use :func:`load_path`.
     """
-    if _is_path_ref(ref):
-        return BacktestResult.load(ref)
-    path = artifact_path(ref, backtests_dir=backtests_dir)
+    path = artifact_path(backtest_id, backtests_dir=backtests_dir)
     if path is None or not path.is_file():
         return None
     return BacktestResult.load(path, root=_resolve_backtests_dir(backtests_dir))
+
+
+def load_path(path: str | Path) -> BacktestResult:
+    """Read a backtest artifact from an explicit path.
+
+    The same contract as ``BacktestResult.load`` without a ``root``: the
+    caller owns the path (CLI/operator use). Anything derived from a
+    client-supplied id must go through :func:`load` instead, which confines
+    the read to the backtests tree.
+    """
+    return BacktestResult.load(path)
 
 
 
