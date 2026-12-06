@@ -362,7 +362,12 @@ export function LiveViewerPage() {
     const unknownPnlCount = closedSummary.unknownCount;
     const missingReasons: string[] = [];
     if (unknownPnlCount > 0) {
-      missingReasons.push(`${unknownPnlCount} closed trade(s) have an unknown exit price`);
+      const legs = closedSummary.unknownLegs;
+      const legLabel =
+        legs.length > 1 ? "entry or exit price" : `${legs[0] ?? "exit"} price`;
+      missingReasons.push(
+        `${unknownPnlCount} closed trade(s) have an unknown ${legLabel}`,
+      );
     }
     if (unknownUnrealizedCount > 0) {
       missingReasons.push(

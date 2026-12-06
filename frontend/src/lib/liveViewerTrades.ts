@@ -10,6 +10,8 @@ export type ViewerTrade = {
   entry: number;
   exit: number | null;
   pnl: number | null;
+  /** Which leg made pnl unknown, so the tooltip can name the real cause. */
+  pnlUnknownLeg: "entry" | "exit" | null;
   exitReason: string;
   time: string;
   /** Unix seconds of the exit fill; falls back to the signal time when no execution exists. */
@@ -46,7 +48,9 @@ export function toTradeHistoryRows(rows: LiveTradeSlippage[]): ViewerTrade[] {
       actual_price: row.theoretical_price,
       actual_price_observed: null,
     });
-    const pnl = entryUsable && fillPriceIsUsable(row) ? computedPnl : null;
+    const exitUsable = fillPriceIsUsable(row);
+    const pnlUnknownLeg = !entryUsable ? "entry" : !exitUsable ? "exit" : null;
+    const pnl = pnlUnknownLeg === null ? computedPnl : null;
     return {
       id: `${row.execution_id || row.signal_id}`,
       symbol: row.symbol,
@@ -55,6 +59,7 @@ export function toTradeHistoryRows(rows: LiveTradeSlippage[]): ViewerTrade[] {
       entry,
       exit,
       pnl,
+      pnlUnknownLeg,
       exitReason:
         row.exit_reason ||
         stringifyUnknownValue(row.signal_metadata?.exit_reason),
@@ -71,12 +76,27 @@ export function toTradeHistoryRows(rows: LiveTradeSlippage[]): ViewerTrade[] {
  * (#124, G22).
  */
 export function closedTradePnlSummary(
-  rows: readonly { pnl: number | null }[],
-): { total: number | null; unknownCount: number } {
-  const unknownCount = rows.filter((row) => row.pnl === null).length;
-  if (unknownCount > 0) return { total: null, unknownCount };
+  rows: readonly {
+    pnl: number | null;
+    pnlUnknownLeg?: "entry" | "exit" | null;
+  }[],
+): {
+  total: number | null;
+  unknownCount: number;
+  unknownLegs: ("entry" | "exit")[];
+} {
+  const unknownLegs: ("entry" | "exit")[] = [];
+  let unknownCount = 0;
+  for (const row of rows) {
+    if (row.pnl !== null) continue;
+    unknownCount += 1;
+    const leg = row.pnlUnknownLeg ?? "exit";
+    if (!unknownLegs.includes(leg)) unknownLegs.push(leg);
+  }
+  if (unknownCount > 0) return { total: null, unknownCount, unknownLegs };
   return {
     total: rows.reduce((sum, row) => sum + asFinite(row.pnl, 0), 0),
     unknownCount,
+    unknownLegs,
   };
 }

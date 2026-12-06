@@ -816,6 +816,35 @@ def test_stats_payload_win_rate_and_profit_factor_stay_unknown():
     assert reasons["profit_factor"] == "the engine could not compute this metric"
 
 
+def test_stats_payload_no_trade_run_keeps_ratios_unknown():
+    """A real no-trade run must not publish the producer's coerced 0 (G22).
+
+    ``runner/stats.py``'s no-trades branch sets ``win_rate = 0.0`` /
+    ``profit_factor = 0.0`` without naming them in ``undefined_metrics``, so
+    the payload cannot rely on the producer's refusal list: zero closed
+    trades is itself the reason they are unmeasured.
+    """
+    from viewer import core
+
+    result = _result([])
+    result.stats = {
+        "total_trades": 0,
+        "total_pnl": 0.0,
+        "total_return": 0.0,
+        # Exactly what compute_stats publishes for a run that never traded.
+        "win_rate": 0.0,
+        "profit_factor": 0.0,
+    }
+
+    payload = core._stats_payload_from_result(result)
+
+    assert payload["win_rate"] is None
+    assert payload["profit_factor"] is None
+    reasons = payload["missing_reasons"]
+    assert reasons["win_rate"] == "no closed trades to measure"
+    assert reasons["profit_factor"] == "no closed trades to measure"
+
+
 def test_backtest_all_item_keeps_measured_return_and_drawdown():
 
     item = viewer.routers.backtests._backtest_all_item_from_meta(

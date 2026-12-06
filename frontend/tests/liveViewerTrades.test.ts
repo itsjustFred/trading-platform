@@ -47,6 +47,7 @@ test("a stored 0.0 exit price is not a price: pnl stays unknown", () => {
   ]);
 
   assert.equal(row.pnl, null);
+  assert.equal(row.pnlUnknownLeg, "exit");
 });
 
 test("a stored 0.0 entry price is not a price either", () => {
@@ -57,6 +58,7 @@ test("a stored 0.0 entry price is not a price either", () => {
   ]);
 
   assert.equal(row.pnl, null);
+  assert.equal(row.pnlUnknownLeg, "entry");
 });
 
 test("a negative or rejected-verdict price stays unknown too", () => {
@@ -85,6 +87,7 @@ test("one unknown closed trade makes the header total unknown, not smaller", () 
 
   assert.equal(summary.unknownCount, 1);
   assert.equal(summary.total, null);
+  assert.deepEqual(summary.unknownLegs, ["exit"]);
 });
 
 test("all-known closed trades still sum to a measured total", () => {

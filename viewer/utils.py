@@ -17,6 +17,10 @@ _REJECTED_COMMISSIONS: set[str] = set()
 
 def _warn_rejected_commission(value: object) -> None:
     key = repr(value)
+    # Bounded: the viewer is long-lived, so the dedup set is capped rather
+    # than grown once per distinct corrupt value forever.
+    if len(_REJECTED_COMMISSIONS) >= 1000:
+        return
     if key not in _REJECTED_COMMISSIONS:
         _REJECTED_COMMISSIONS.add(key)
         logger.warning("known_commission rejected unreadable value %r", value)

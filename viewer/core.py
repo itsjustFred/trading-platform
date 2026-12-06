@@ -1690,17 +1690,11 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
             raw, "max_drawdown_pct", scale=100.0, digits=2
         ),
         # Same unknown-stays-unknown rule as the ratios above: with no closed
-        # trades the stored figure is used only when the producer actually
-        # measured it - `undefined_metrics`, a null or a non-finite value all
-        # publish null, never a computed or coerced 0 (G22).
-        "win_rate": (
-            round(win_rate * 100, 1)
-            if net_pnls
-            else _defined_stat_value(raw, "win_rate", scale=100.0, digits=1)
-        ),
-        "profit_factor": (
-            profit_factor if net_pnls else _defined_stat_value(raw, "profit_factor")
-        ),
+        # trades there is nothing to measure, so publish null even when the
+        # producer stored its no-trades coercion (runner/stats.py sets 0.0
+        # without naming the metrics undefined) (G22).
+        "win_rate": round(win_rate * 100, 1) if net_pnls else None,
+        "profit_factor": profit_factor if net_pnls else None,
         "total_trades": len(net_pnls) if net_pnls else raw.get("total_trades", 0),
         "winners": winners if net_pnls else raw.get("winners", 0),
         "losers": losers if net_pnls else raw.get("losers", 0),
@@ -1793,6 +1787,11 @@ def _stats_missing_reasons(raw: dict, stats: dict) -> dict[str, str]:
             )
         elif metric_key in undefined_metrics:
             reasons[payload_key] = "the engine could not compute this metric"
+        elif (
+            payload_key in ("win_rate", "profit_factor")
+            and raw.get("total_trades") == 0
+        ):
+            reasons[payload_key] = "no closed trades to measure"
         elif (
             payload_key == "total_return"
             and "total_return" in raw
