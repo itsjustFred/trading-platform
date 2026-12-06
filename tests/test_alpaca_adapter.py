@@ -7069,6 +7069,53 @@ def test_reprotect_waits_for_bracket_legs_to_read_terminal(
     )
 
 
+@pytest.mark.parametrize(
+    "leg_status",
+    sorted(
+        alpaca_module._TERMINAL_ORDER_STATUSES
+        - alpaca_module._SWEEP_GONE_LEG_STATUSES
+    ),
+)
+def test_reprotect_does_not_treat_a_resumable_leg_as_gone(
+    monkeypatch, caplog, leg_status: str
+) -> None:
+    """A bracket leg that reads ``done_for_day`` after the parent's cancel
+    resumes with the next session, beside the re-protection OCO - two
+    reducing stops over the same shares (#606's boundary). The leg check uses
+    ``_SWEEP_GONE_LEG_STATUSES``, so it keeps waiting, alerts and places
+    nothing (#562 review, Opus bundle 129 B3)."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+
+    class _LegsResumableClient(_FakeTradingClient):
+        def cancel_order_by_id(self, order_id: str) -> None:
+            for order in self.orders:
+                if order.id == order_id:
+                    order.status = "canceled"
+                    for leg in getattr(order, "legs", None) or []:
+                        leg.status = leg_status
+                    self.orders.remove(order)
+                    self.history[order.id] = order
+                    return
+            super().cancel_order_by_id(order_id)
+
+    client = _LegsResumableClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+
+    with caplog.at_level("CRITICAL"):
+        asyncio.run(_adapter(client).cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert client.submitted == []
+    assert any(
+        record.levelname == "CRITICAL" and "bracket legs" in record.getMessage()
+        for record in caplog.records
+    )
+
+
 def test_reprotect_flat_only_leg_reads_place_no_oco(monkeypatch, caplog) -> None:
     """#562 pin: when the settled parent's nested re-reads come back FLAT -
     no legs at all, e.g. a client or broker that cannot serve the nested

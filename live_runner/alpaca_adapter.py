@@ -6775,7 +6775,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
     async def _settled_pending_legs(
         self, client: Any, parent: Any, order_id: Any, symbol: str
     ) -> bool:
-        """Whether every bracket leg of the settled parent reads terminal.
+        """Whether every bracket leg of the settled parent reads gone.
 
         The parent's cancel cascades onto its legs asynchronously, so a
         parent that already reads ``canceled`` can still list ``held`` or
@@ -6787,12 +6787,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         when the legs never all read terminal or cannot be read at all: the
         caller then places nothing rather than guess at protection that may
         still be live (#562 review).
+
+        "Gone" is the sweeps' boundary, ``_SWEEP_GONE_LEG_STATUSES``, not
+        ``_TERMINAL_ORDER_STATUSES``: a ``done_for_day`` leg resumes with the
+        next session and would sit beside the re-protection OCO as a second
+        reducing stop over the same shares (#606, Opus bundle 129 B3).
         """
         for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
             detail = await self._order_with_nested_legs(client, parent)
             legs = _order_legs(detail)
             if legs and all(
-                _order_status(leg) in _TERMINAL_ORDER_STATUSES for leg in legs
+                _order_status(leg) in _SWEEP_GONE_LEG_STATUSES for leg in legs
             ):
                 return True
             if attempt + 1 < _CANCEL_VERIFY_ATTEMPTS:
