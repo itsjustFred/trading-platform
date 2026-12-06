@@ -352,6 +352,12 @@ clean-up.
   (`live_runner/alpaca_adapter.py::_order_book_lock`) for up to ~7 s
   (2 × 7 × 0.5 s); that is the accepted cost of never sizing the
   re-protection OCO on a guess (#562).
+  The named entry cancel (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter.cancel_orders`,
+  used by the strategy exit, expiry and supersede sweeps, the kill switch's `entries` halt and
+  the scoped STOPPED sweep) re-reads its cancels inside the same bound too, adding up to ~3 s
+  of lock hold per call: an order still listed `pending_cancel` afterwards is reported as
+  `pending_cancel`, anything else still listed as `failed`, so none of those callers reads an
+  unsettled cancel as a retirement (#562).
 - That verification is scoped to the symbols the sweep cancelled, and the scope is those
   symbols however many cancels it took to clear them - both legs of one orphaned bracket, or two
   brackets on one symbol, do not widen it, because the daemon runs this sweep every sync tick

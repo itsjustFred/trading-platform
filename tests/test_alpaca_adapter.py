@@ -6653,6 +6653,26 @@ def test_cancel_orders_reports_only_refs_that_named_nothing_as_unmatched() -> No
     assert outcome.unmatched == ("bo-stale",)
 
 
+def test_cancel_orders_reports_an_unsettled_cancel_as_pending_cancel(
+    monkeypatch,
+) -> None:
+    """An accepted cancel still listed ``pending_cancel`` can still fill, so
+    ``cancel_orders`` must not report it as a settled completion: it is
+    ``pending_cancel`` and the outcome is outstanding (#562, Opus bundle 130
+    C3)."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    client = _FakeTradingClient(
+        orders=[_FakeOrder("entry-1", "AAPL", "buy")], cancel_settles=False
+    )
+
+    outcome = asyncio.run(
+        _adapter(client).cancel_orders({"entry-1"}, symbol="AAPL")
+    )
+
+    assert outcome.outstanding, outcome
+    assert outcome.pending_cancel == ("entry-1",)
+
+
 def test_cancel_orders_never_lists_nested_bracket_legs() -> None:
     """A bracket leg's id in the refs must not reach it: legs are position
     protection, listed only under their parent - never by the open-orders
@@ -6685,6 +6705,9 @@ def test_cancel_orders_reports_a_refused_cancel_as_failed() -> None:
         client.cancelled.append(order_id)
         if order_id == "o1":
             raise RuntimeError("broker refused the cancel")
+        # An accepted cancel settles: the order leaves the open listing, which
+        # the post-cancel re-read checks (#562 bundle 130 C3).
+        client.orders = [order for order in client.orders if order.id != order_id]
 
     client.cancel_order_by_id = _cancel
 
@@ -7089,12 +7112,34 @@ def test_reprotect_waits_for_bracket_legs_to_read_terminal(
     )
 
 
+#: Every Alpaca order status (alpaca-py ``OrderStatus``), fixed here so a
+#: change to either status set in the adapter cannot shrink the test below.
+_ALPACA_ORDER_STATUSES = frozenset(
+    {
+        "new",
+        "partially_filled",
+        "filled",
+        "done_for_day",
+        "canceled",
+        "expired",
+        "replaced",
+        "pending_cancel",
+        "pending_replace",
+        "accepted",
+        "pending_new",
+        "accepted_for_bidding",
+        "stopped",
+        "rejected",
+        "suspended",
+        "calculated",
+        "held",
+    }
+)
+
+
 @pytest.mark.parametrize(
     "leg_status",
-    sorted(
-        alpaca_module._TERMINAL_ORDER_STATUSES
-        - alpaca_module._SWEEP_GONE_LEG_STATUSES
-    ),
+    sorted(_ALPACA_ORDER_STATUSES - alpaca_module._SWEEP_GONE_LEG_STATUSES),
 )
 def test_reprotect_does_not_treat_a_resumable_leg_as_gone(
     monkeypatch, caplog, leg_status: str

@@ -1483,9 +1483,12 @@ class InternalStrategyRunner:
         symbol (same side: replace; opposite side: the new direction
         supersedes). A market entry cancels only opposite-side pendings —
         the engine never lets a MARKET order replace a same-side pending.
-        Returns ``False`` when the supersede could not be proven complete:
-        the caller must skip the entry rather than risk two resting entries
-        the engine would never have allowed to coexist.
+        Returns ``False`` when the supersede could not be proven complete -
+        an outcome with anything outstanding, or a target whose refs all came
+        back ``unmatched`` (it may have filled before the cancel listed open
+        orders): the caller must skip the entry rather than risk two resting
+        entries, or an entry beside a fill, the engine would never have
+        allowed to coexist.
         """
         metadata = signal.metadata or {}
         new_is_pending = is_pending_entry_signal(metadata)
@@ -1510,6 +1513,34 @@ class InternalStrategyRunner:
             order_lock_held=order_lock_held,
         )
         if outcome is None or outcome.outstanding:
+            return False
+        # A target whose every ref came back ``unmatched`` was not found
+        # working by the cancel's own listing: it may have FILLED after the
+        # hook's fresh read, so its retirement is unproven and the new entry
+        # would sit beside a real lot the cap already subtracted (Opus
+        # bundle 130 C2). Same rule as the exit and expiry sweeps: a row is
+        # retired only when one of its refs named an order the cancel acted
+        # on.
+        unmatched = set(outcome.unmatched)
+        unproven = [
+            order
+            for order in targets
+            if self._pending_order_refs(order) <= unmatched
+        ]
+        if unproven:
+            logger.error(
+                "Pending-entry supersede matched no working order for a "
+                "target; it may have filled, so the entry is refused",
+                extra={
+                    "data": {
+                        "deployment_id": str(deployment.id),
+                        "symbol": symbol,
+                        "signal_ids": sorted(
+                            str(order.signal_id) for order in unproven
+                        ),
+                    }
+                },
+            )
             return False
         resting[:] = [order for order in resting if order not in targets]
         return True

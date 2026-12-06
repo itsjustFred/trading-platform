@@ -5763,6 +5763,23 @@ def test_cancel_orders_reports_only_refs_that_named_nothing_as_unmatched(
     assert outcome.outstanding is False
 
 
+def test_a_filled_pendings_protection_echo_is_not_a_named_match(monkeypatch) -> None:
+    """The pending FILLED before the cancel; its position's
+    ``STOP_LOSS_TAKE_PROFIT`` order echoes the entry's clientOrderId (#519).
+    The cancel acts on nothing, so every ref of the row is ``unmatched`` -
+    otherwise the runner counts the filled pending as retired (#562, Opus
+    bundle 130 C1)."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch, [_book_order(7, order_type=5, client_order_id="sig-1")]
+    )
+
+    outcome = asyncio.run(adapter.cancel_orders({"sig-1", "55"}, symbol="EURUSD"))
+
+    assert cancelled == []
+    assert not outcome.outstanding
+    assert set(outcome.unmatched) == {"sig-1", "55"}, outcome
+
+
 def test_cancel_orders_unresolvable_symbol_is_unidentified(monkeypatch) -> None:
     adapter, cancelled = _cancel_test_adapter(monkeypatch, [_book_order(9, symbol_id=999)])
 

@@ -6962,10 +6962,6 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 continue
             if not is_working:
                 continue
-            if matched_by_client:
-                named.add(client_order_id)
-            if matched_by_id:
-                named.add(str(order_id))
             if order_type not in cancellable:
                 if order_type == int(
                     self._ProtoOAOrderType.STOP_LOSS_TAKE_PROFIT
@@ -6981,6 +6977,15 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     f"order:{order_id if order_id is not None else client_order_id}"
                 )
                 continue
+            # Named only once the order is one this cancel acts on: an
+            # attached STOP_LOSS_TAKE_PROFIT that echoes a FILLED pending's
+            # clientOrderId (#519) must leave the row's refs ``unmatched``,
+            # or the runner counts the filled pending as retired (Opus bundle
+            # 130 C1).
+            if matched_by_client:
+                named.add(client_order_id)
+            if matched_by_id:
+                named.add(str(order_id))
             if matched_by_id and not matched_by_client:
                 # Reaching here with an id-only match means the order's
                 # clientOrderId is empty, so nothing on the order itself

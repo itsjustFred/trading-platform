@@ -6467,6 +6467,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             unidentified: list[str] = []
             failed: list[str] = []
             named: set[str] = set()
+            cancel_accepted: set[str] = set()
             for order in orders:
                 if _order_symbol(order) != wanted_symbol:
                     continue
@@ -6499,6 +6500,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     )
                     continue
                 completed += 1
+                cancel_accepted.add(order_id)
                 if reprotect_plan is not None:
                     settled_plan = await self._settled_pending_fill_plan(
                         client, order, reprotect_plan, wanted_symbol
@@ -6507,10 +6509,45 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                         await self._place_pending_fill_protection(
                             client, settled_plan
                         )
+            pending_cancel: list[str] = []
+            if cancel_accepted:
+                # Alpaca keeps an accepted cancel listed until it settles -
+                # ``new`` on paper for ~0.5-1.0 s (#569), ``pending_cancel``
+                # elsewhere - and such an order can still fill. Callers read a
+                # ref that is neither outstanding nor ``unmatched`` as a
+                # proven retirement, so the cancels are re-read inside the
+                # shared settle bound (``_reread_book_until_clear``), and one
+                # still listed afterwards is reported: ``pending_cancel`` when
+                # it says so, otherwise ``failed`` (#562, Opus bundle 130 C3).
+                def _still_listed(listing: list[Any]) -> list[Any]:
+                    return [
+                        item
+                        for item in listing
+                        if _control_order_id(_order_attr(item, "id"))
+                        in cancel_accepted
+                    ]
+
+                async def _read() -> list[Any]:
+                    return list(await self._list_open_orders(client))
+
+                try:
+                    remaining, _cleared = await _reread_book_until_clear(
+                        _read, _still_listed
+                    )
+                except Exception as exc:  # except-kind: money-decision
+                    failed.append(f"verify:{exc}")
+                else:
+                    for item in _still_listed(remaining):
+                        item_id = str(_control_order_id(_order_attr(item, "id")))
+                        if _order_status(item) == "pending_cancel":
+                            pending_cancel.append(item_id)
+                        else:
+                            failed.append(item_id)
         return ControlOutcome(
             completed=completed,
             unidentified=tuple(unidentified),
             failed=tuple(failed),
+            pending_cancel=tuple(sorted(pending_cancel)),
             unmatched=tuple(sorted(refs - named)),
         )
 

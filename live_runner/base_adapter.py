@@ -385,7 +385,8 @@ class ControlOutcome:
                       item is retried like a failure but an operator can tell "the broker
                       said no" from "we do not know".
     ``unmatched``     refs a named cancel (``cancel_orders`` / ``cancel_orders_by_symbol``)
-                      was handed that named no listed working order on their symbol. Not
+                      was handed that named no listed working order this cancel could act
+                      on, on their symbol (attached position protections excluded). Not
                       outstanding - nothing was found to rest - so it neither makes the
                       sweep incomplete nor blocks a stamp. It exists so a caller can tell
                       "cancelled" from "already gone": a ref that matched nothing may have
@@ -1032,6 +1033,13 @@ class BaseLiveAdapter(ABC):
         protections are never touched. Raises NotImplementedError when the
         broker cannot cancel a named subset, so a caller cannot mistake a
         silent no-op for "the orders are gone".
+
+        An implementation MUST report every ref that named no listed working
+        order it could act on in ``ControlOutcome.unmatched``, and an
+        accepted cancel still listed as cancelling in ``pending_cancel``. The
+        internal strategy runner treats a ref that is neither unmatched nor
+        outstanding as a proven retirement (#562, Opus bundle 130), so an
+        adapter that leaves ``unmatched`` empty fails open there.
         """
         raise NotImplementedError(
             f"{type(self).__name__} cannot cancel named orders"

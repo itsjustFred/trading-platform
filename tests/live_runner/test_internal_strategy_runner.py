@@ -6075,6 +6075,36 @@ def test_a_no_match_expiry_cancel_that_filled_refuses_the_same_pass_rearm(
     )
 
 
+def test_a_supersede_cancel_that_matched_nothing_refuses_the_entry(
+    isolated_db, tmp_path
+) -> None:
+    """Opus bundle 130 C2: the resting pending is still working at the
+    hook's fresh read but FILLS before the supersede cancel lists open
+    orders, so the cancel matches nothing (every ref ``unmatched``, nothing
+    outstanding). That proves no retirement: the hook refuses the new entry
+    instead of submitting it beside the fill."""
+    from live_runner.base_adapter import ControlOutcome
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    async def filled_then_no_match(order_refs, *, symbol):
+        refs = {str(ref) for ref in order_refs}
+        adapter.cancelled.append(refs)
+        adapter.working -= refs  # it filled: no longer working
+        return ControlOutcome(unmatched=tuple(sorted(refs)))
+
+    adapter.cancel_orders = filled_then_no_match  # type: ignore[method-assign]
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert adapter.cancelled, "supersede never cancelled"
+    assert sent == [], f"new pending submitted beside a filled one: {sent}"
+
+
 def _exit_and_huge_expiry_strategy(df: pd.DataFrame, params: dict[str, Any]):
     entries = pd.Series(False, index=df.index)
     exits = pd.Series(False, index=df.index)
