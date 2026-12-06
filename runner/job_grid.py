@@ -487,8 +487,11 @@ def run_cell_job(
     ``JobResult`` artifact paths (``result_path``, ``stats_path``,
     ``trades_path``) point into the temporary directory, which is deleted
     before this function returns. Callers that need the persisted
-    artifacts should call :func:`run_job` themselves with their own
-    ``out_dir`` — ``runner.backtest_grid`` does exactly that.
+    artifacts call :func:`run_job` themselves into their own directory and
+    re-save the result where their artifact layout expects it — that is
+    the pattern ``runner.backtest_grid`` already follows: ``run_job``
+    writes into a scratch directory and the cell re-persists the same
+    result at its own grid path.
     """
     with tempfile.TemporaryDirectory(prefix="tp_grid_job_") as scratch:
         return run_job(
