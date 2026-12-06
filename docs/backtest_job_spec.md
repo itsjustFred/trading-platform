@@ -28,7 +28,7 @@ engine: platform                          # platform | mt5
 params: {lookback: 20}                    # mapping, or a LIST of mappings
 symbols: [EURUSD, XAUUSD]
 timeframes: [M15, H1]                     # platform, alias or file-token spellings
-range: {from: 2022-01-01, to: 2025-12-31} # inclusive dates, from <= to
+range: {from: 2022-01-01, to: 2025-12-31} # inclusive bounds, from <= to
 data: {source: dukascopy, manifest_sha: <64-hex sha256>}
 fills: bid_ask                            # only accepted value
 ```
@@ -63,6 +63,20 @@ Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
   output. The realized per-symbol `price_basis` is recorded in the result
   meta under `slippage.models` and copied into `stats.json` as
   `price_basis`.
+- `range.from`/`range.to` accept either a whole date (`2024-01-01`) or an
+  ISO-8601 UTC datetime (`2024-01-01T13:30:00Z` or `+00:00`) for sub-day
+  windows — the shape the optimizer/walk-forward train/test slices need
+  (#556). Datetimes must carry an explicit UTC designator: naive
+  datetimes and non-UTC offsets are refused at load. A date bound keeps
+  its exact historical meaning (a date `to` covers its whole day,
+  end-of-day inclusive), its serialised form and its job hash; a
+  datetime bound is exact. Bars are selected by their open `timestamp`
+  within the inclusive window — the same convention dates already use —
+  so a datetime `to` of `13:30:00Z` includes the bar that OPENS at
+  13:30 (it covers 13:30–14:00 on H1) and excludes the next one. Mixed
+  date/datetime bounds are allowed and ordered by instant; a window
+  that resolves to a single instant is refused (`attach_daily_equity`
+  needs a non-empty span). `warmup_start` stays a whole ISO date.
 - `symbols`/`timeframes` are non-empty lists; entries are normalized
   (symbols uppercased, timeframes resolved to the execution vocabulary —
   `M15`→`15m`, `H1`→`1h`; store-only `mn1` is refused) and deduplicated.

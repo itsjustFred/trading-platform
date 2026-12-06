@@ -44,7 +44,7 @@ import math
 import re
 import sys
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final, Iterable, Literal
@@ -56,6 +56,7 @@ from pydantic import (
     ConfigDict,
     Field,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -181,20 +182,108 @@ def _dedupe(values: list[str]) -> list[str]:
     return out
 
 
+def _parse_range_bound(value: Any, *, alias: str) -> date | datetime:
+    """Validate one ``range.from``/``range.to`` bound (#556).
+
+    A whole date stays a ``date`` — the serialised form, canonical payload
+    and job-dir digest of a date-only spec are byte-identical to before.
+    A datetime must be ISO-8601 with an explicit UTC designator (``Z`` or
+    ``+00:00``) and is normalised to UTC; naive datetimes and non-UTC
+    offsets are refused rather than guessed.
+    """
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, date):
+        return value
+    elif isinstance(value, str):
+        text = value.strip()
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            pass
+        try:
+            parsed = datetime.fromisoformat(
+                re.sub(r"[Zz]$", "+00:00", text)
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"range.{alias} must be an ISO date (YYYY-MM-DD) or a UTC "
+                f"datetime (YYYY-MM-DDTHH:MM:SSZ), got {value!r}"
+            ) from exc
+    else:
+        raise ValueError(
+            f"range.{alias} must be an ISO date or UTC datetime, got "
+            f"{type(value).__name__}"
+        )
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(
+            f"range.{alias} datetime {value!r} carries no UTC offset — "
+            "sub-day bounds must be UTC (suffix Z or +00:00); naive "
+            "datetimes are refused"
+        )
+    if parsed.utcoffset() != timedelta(0):
+        raise ValueError(
+            f"range.{alias} datetime {value!r} is not UTC — sub-day bounds "
+            "must be written in UTC (suffix Z or +00:00)"
+        )
+    return parsed.astimezone(timezone.utc)
+
+
+def _range_bound_instant(bound: date | datetime) -> datetime:
+    """The UTC instant a range bound denotes (a whole date is its midnight)."""
+    if isinstance(bound, datetime):
+        return bound
+    return datetime(bound.year, bound.month, bound.day, tzinfo=timezone.utc)
+
+
 class JobDateRange(BaseModel):
-    """The ``range: {from, to}`` block; both bounds are inclusive dates."""
+    """The ``range: {from, to}`` block; bounds are inclusive.
+
+    Each bound is either a whole date (``2024-01-01``) or an ISO-8601 UTC
+    datetime (``2024-01-01T13:30:00Z`` or ``+00:00``) for the sub-day
+    windows the optimizer/walk-forward produce (#556). Bars are selected by
+    their open ``timestamp`` within the window — the same convention dates
+    already use — so a datetime ``to`` includes the bar that OPENS exactly
+    at that instant, and a date ``to`` still covers its whole day
+    (end-of-day bound, ``ohlcv_store.parse_date_bound``). Naive datetimes
+    and non-UTC offsets are refused at validation.
+    """
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    start: date = Field(alias="from")
-    end: date = Field(alias="to")
+    start: date | datetime = Field(alias="from")
+    end: date | datetime = Field(alias="to")
+
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def _bound_is_iso(cls, value: Any, info: ValidationInfo) -> Any:
+        alias = cls.model_fields[info.field_name].alias or info.field_name
+        return _parse_range_bound(value, alias=str(alias))
 
     @model_validator(mode="after")
     def _ordered(self) -> "JobDateRange":
-        if self.start > self.end:
+        start_instant = _range_bound_instant(self.start)
+        end_instant = _range_bound_instant(self.end)
+        # A date-only ``to`` covers its whole day (the F9 end-of-day bound
+        # in ``ohlcv_store.parse_date_bound``); a datetime ``to`` is exact.
+        # The window must be non-empty: ``attach_daily_equity`` refuses
+        # equal bounds, so a range collapsing to a single instant is a
+        # spec error here rather than a late crash.
+        effective_end = (
+            end_instant
+            if isinstance(self.end, datetime)
+            else end_instant + timedelta(days=1) - timedelta(microseconds=1)
+        )
+        if start_instant > effective_end:
             raise ValueError(
                 f"range.from ({self.start.isoformat()}) must not be after "
                 f"range.to ({self.end.isoformat()})"
+            )
+        if start_instant >= effective_end:
+            raise ValueError(
+                f"range.from ({self.start.isoformat()}) and range.to "
+                f"({self.end.isoformat()}) resolve to the same instant — "
+                "the window must be non-empty"
             )
         return self
 
@@ -364,11 +453,19 @@ class JobSpec(BaseModel):
 
     @model_validator(mode="after")
     def _warmup_not_after_range_start(self) -> "JobSpec":
-        if self.warmup_start and date.fromisoformat(self.warmup_start) > self.range.start:
-            raise ValueError(
-                f"warmup_start ({self.warmup_start}) must not be after "
-                f"range.from ({self.range.start.isoformat()})"
+        if self.warmup_start:
+            warmup_day = date.fromisoformat(self.warmup_start)
+            warmup_instant = datetime(
+                warmup_day.year,
+                warmup_day.month,
+                warmup_day.day,
+                tzinfo=timezone.utc,
             )
+            if warmup_instant > _range_bound_instant(self.range.start):
+                raise ValueError(
+                    f"warmup_start ({self.warmup_start}) must not be after "
+                    f"range.from ({self.range.start.isoformat()})"
+                )
         return self
 
     @model_validator(mode="after")

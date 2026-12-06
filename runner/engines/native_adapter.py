@@ -3,7 +3,7 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import logging
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -504,7 +504,15 @@ class NativeAdapter(EngineAdapter):
         now = datetime.now(timezone.utc)
         duration_days = 0
         try:
-            duration_days = (date.fromisoformat(config.end_date) - date.fromisoformat(config.start_date)).days
+            # start_date/end_date may carry a time of day (job-spec
+            # sub-day ranges, #556): measure the elapsed span, not a
+            # date subtraction that cannot parse them.
+            duration_days = int(
+                (
+                    pd.to_datetime(config.end_date, utc=True)
+                    - pd.to_datetime(config.start_date, utc=True)
+                ).days
+            )
         except Exception:  # except-kind: best-effort - bad dates yield duration_days=0
             duration_days = 0
 
