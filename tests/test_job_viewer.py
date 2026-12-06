@@ -38,7 +38,7 @@ from runner.job import (
 )
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared import ohlcv_store
-from shared.models import BacktestResult
+from shared.models import BacktestResult, IndicatorSeries
 from shared.strategy_registry import DEFAULT_STRATEGIES_DIR
 from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
 
@@ -556,6 +556,22 @@ def test_viewer_job_spec_single_price_data_falls_back(single_price_store):
     )
 
 
+def test_viewer_job_spec_no_pinnable_dataset_declines(store, monkeypatch):
+    """The "no pinnable dataset" decline is its own gate branch with its
+    own log reason — not the generic "window is not two-sided" decline
+    the ``_frame_is_two_sided(None, ...)`` fallthrough would produce."""
+    import runner.job_viewer as job_viewer
+
+    data_root, _sha = store
+    monkeypatch.setattr(job_viewer, "_pinned_source", lambda *a, **k: None)
+    with _capture_runner_logs() as records:
+        assert job_viewer.viewer_job_spec(_request(), data_dir=data_root) is None
+    assert any(
+        "no pinnable two-sided dataset" in record.getMessage()
+        for record in records
+    )
+
+
 def test_viewer_job_spec_declines_internal_gap_like_cmd_run(tmp_path):
     """The spec gate must not route around ``cmd_run``'s coverage-gap guard."""
     from runner.job_viewer import viewer_job_spec
@@ -801,6 +817,119 @@ def test_run_spec_backtest_rejects_multi_job_spec(store, tmp_path):
             strategies_dir=DEFAULT_STRATEGIES_DIR,
             progress_stdout=False,
         )
+
+
+def test_run_spec_backtest_rejects_non_plain_bar_modeling_resolution(
+    store, tmp_path
+):
+    """The child's own plain-bar re-check must fire on a hand-written spec —
+    the viewer gate is not the only line of defence (#556)."""
+    import runner.job_viewer as job_viewer
+
+    data_root, sha = store
+    spec = JobSpec.model_validate(
+        {
+            "version": 1,
+            "strategy": STRATEGY_SLUG,
+            "engine": "platform",
+            "params": dict(_VIEWER_PARAMS),
+            "symbols": ["PARITY"],
+            "timeframes": ["1h"],
+            "range": {"from": "2024-01-01", "to": "2024-03-01"},
+            "data": {"source": "testsrc", "manifest_sha": sha},
+            "fills": "bid_ask",
+            "initial_capital": 50_000.0,
+            "modeling_resolution": "1-lower",
+        }
+    )
+    spec_path = _write_spec_file(spec, tmp_path / "intrabar.json")
+    with pytest.raises(job_viewer.JobSpecError, match="plain-bar"):
+        job_viewer.run_spec_backtest(
+            spec_path,
+            name="example_sma",
+            data_dir=data_root,
+            backtests_dir=tmp_path / "backtests",
+            strategies_dir=DEFAULT_STRATEGIES_DIR,
+            progress_stdout=False,
+        )
+
+
+def test_run_spec_backtest_forwards_progress_callback(store, tmp_path, monkeypatch):
+    """The engine's ``progress_callback`` must receive what ``run_job``
+    was given — the viewer's ``PROGRESS:`` lines depend on the callback
+    surviving both hops (``run_spec_backtest`` → ``run_job`` → ``engine.run``)."""
+    import runner.job_viewer as job_viewer
+    from runner.engines.native_adapter import NativeAdapter
+    from runner.job_viewer import viewer_job_spec
+
+    data_root, _sha = store
+    spec = viewer_job_spec(
+        _request(parameters={**_VIEWER_PARAMS, "fee_rate": 0.001}),
+        data_dir=data_root,
+    )
+    assert spec is not None
+    spec_path = _write_spec_file(spec, tmp_path / "job.json")
+    monkeypatch.setattr(job_viewer, "BACKTESTS_DIR", tmp_path / "backtests")
+    monkeypatch.setattr(job_viewer, "save_result_to_sqlite", lambda result: None)
+
+    seen: dict[str, Any] = {}
+    original_run = NativeAdapter.run
+
+    def _spy(self, config, strategy_path, progress_callback=None):
+        seen["progress_callback"] = progress_callback
+        return original_run(self, config, strategy_path, progress_callback)
+
+    monkeypatch.setattr(NativeAdapter, "run", _spy)
+
+    job_viewer.run_spec_backtest(
+        spec_path,
+        name="example_sma",
+        data_dir=data_root,
+        backtests_dir=tmp_path / "backtests",
+        strategies_dir=DEFAULT_STRATEGIES_DIR,
+        progress_stdout=True,
+    )
+    assert seen["progress_callback"] is job_viewer.emit_progress_stdout
+
+
+def test_run_spec_backtest_strips_indicators(store, tmp_path, monkeypatch):
+    """Same persisted-artifact rule as ``runner.cli run``: indicator
+    series never reach the viewer's ``*.trades.json`` even if the engine
+    result carries them."""
+    import runner.job_viewer as job_viewer
+    from runner.job_viewer import viewer_job_spec
+
+    data_root, _sha = store
+    spec = viewer_job_spec(
+        _request(parameters={**_VIEWER_PARAMS, "fee_rate": 0.001}),
+        data_dir=data_root,
+    )
+    assert spec is not None
+    spec_path = _write_spec_file(spec, tmp_path / "job.json")
+    monkeypatch.setattr(job_viewer, "BACKTESTS_DIR", tmp_path / "backtests")
+    monkeypatch.setattr(job_viewer, "save_result_to_sqlite", lambda result: None)
+
+    real_load = BacktestResult.load.__func__
+
+    def _load_with_indicators(cls, path, **kwargs):
+        result = real_load(cls, path, **kwargs)
+        result.indicators = [
+            IndicatorSeries(name="spy", type="overlay", data=[{"time": "t", "value": 1.0}])
+        ]
+        return result
+
+    monkeypatch.setattr(BacktestResult, "load", classmethod(_load_with_indicators))
+
+    output_path = job_viewer.run_spec_backtest(
+        spec_path,
+        name="example_sma",
+        data_dir=data_root,
+        backtests_dir=tmp_path / "backtests",
+        strategies_dir=DEFAULT_STRATEGIES_DIR,
+        progress_stdout=False,
+    )
+    persisted = real_load(BacktestResult, output_path)
+    assert persisted.indicators == []
 
 
 def test_run_spec_backtest_rejects_backtests_dir_outside_data_root(store, tmp_path):

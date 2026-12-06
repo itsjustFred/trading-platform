@@ -4154,7 +4154,12 @@ def test_backtest_run_registers_task_manager_progress(viewer_client, monkeypatch
 
 
 def _viewer_backtest_dispatch_setup(
-    monkeypatch, tmp_path, *, symbols: list[str], spec_sink: list[dict] | None = None
+    monkeypatch,
+    tmp_path,
+    *,
+    symbols: list[str],
+    spec_sink: list[dict] | None = None,
+    spec_paths: list[Path] | None = None,
 ):
     """Shared fixture for the #556 dispatch tests: a registry strategy, a
     two-sided store for each symbol, and a Popen double capturing the child
@@ -4186,6 +4191,8 @@ def _viewer_backtest_dispatch_setup(
         captured_cmd.extend(cmd)
         if spec_sink is not None and "--spec" in cmd:
             spec_path = Path(cmd[cmd.index("--spec") + 1])
+            if spec_paths is not None:
+                spec_paths.append(spec_path)
             spec_sink.append(json.loads(spec_path.read_text(encoding="utf-8")))
         return _ImmediateExitProc([saved_line, "PROGRESS:100.00:Completed\n"])
 
@@ -4284,6 +4291,93 @@ def test_backtest_run_spec_payload_covers_every_request_knob(
         "slow_length": 33,
         "fee_rate": 0.001,
     }
+
+
+def test_backtest_run_cleans_up_temp_spec_file(
+    viewer_client, monkeypatch, tmp_path
+):
+    """#556: the ``delete=False`` temp spec must not outlive the task —
+    the ``finally`` in ``_run`` unlinks it once the child exits."""
+    captured_specs: list[dict] = []
+    spec_paths: list[Path] = []
+    viewer_app_module, captured_cmd = _viewer_backtest_dispatch_setup(
+        monkeypatch,
+        tmp_path,
+        symbols=["PARITY"],
+        spec_sink=captured_specs,
+        spec_paths=spec_paths,
+    )
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": ["PARITY"],
+            "timeframe": "1h",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+            "capital": 100000,
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
+    assert task["status"] == "completed", task.get("error")
+    assert captured_cmd[:4] == [sys.executable, "-u", "-m", "runner.job_viewer"]
+    assert len(spec_paths) == 1
+    # The unlink runs in the task's ``finally`` right after the status flip;
+    # poll briefly so the assertion does not race it.
+    deadline = time.monotonic() + 5.0
+    while spec_paths[0].exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not spec_paths[0].exists()
+
+
+def test_backtest_run_spec_gate_runs_after_data_preparation(
+    viewer_client, monkeypatch, tmp_path
+):
+    """#556: dispatch is decided AFTER ``_prepare_backtest_runner_data`` so
+    the gate pins the manifest of the store as it stands post-download. A
+    dataset that only appears during preparation must still reach
+    ``runner.job_viewer`` — deciding earlier would silently keep the
+    legacy command for freshly downloaded data."""
+    data_dir = tmp_path / "data"
+    viewer_app_module, captured_cmd = _viewer_backtest_dispatch_setup(
+        monkeypatch, tmp_path, symbols=[]
+    )
+
+    def _download_then_write_store(**kwargs):
+        two_sided = two_sided_ohlcv_frame(deterministic_ohlcv_frame(periods=600))
+        _write_store_ohlcv(data_dir, "viewersrc", "PARITY", "1h", two_sided)
+        return []
+
+    monkeypatch.setattr(
+        viewer.http_helpers,
+        "_ensure_backtest_data_availability",
+        _download_then_write_store,
+    )
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": ["PARITY"],
+            "timeframe": "1h",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+            "capital": 100000,
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
+    assert task["status"] == "completed", task.get("error")
+    assert captured_cmd[:4] == [sys.executable, "-u", "-m", "runner.job_viewer"]
+    assert "--spec" in captured_cmd
 
 
 def test_backtest_run_keeps_cli_fallback_for_intrabar_modeling_resolution(
