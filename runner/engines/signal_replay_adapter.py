@@ -18,7 +18,7 @@ from risk.engine import RiskEngine
 from risk.models import TradeSignal as RiskTradeSignal
 from risk.models import realized_risk_amount, realized_risk_percent
 from runner.engines import contract
-from runner.engines._shared import frame_has_ask_side
+from runner.engines._shared import bar_price, frame_has_ask_side
 from runner.fees import resolve_fee_model
 from runner.slippage import BarSpreadSlippage, resolve_slippage_model
 from runner.stats import compute_stats_for_result
@@ -341,7 +341,7 @@ class SignalReplayAdapter:
             if frame is not None and not frame.empty:
                 bars = frame[frame["timestamp"] <= as_of]
                 if not bars.empty:
-                    mark = float(bars.iloc[-1]["close"])
+                    mark = bar_price(bars.iloc[-1], "close")
             total += float(position.quantity) * mark
         return total
 
@@ -421,7 +421,7 @@ class SignalReplayAdapter:
             bars = frame[frame["timestamp"] <= as_of]
             if bars.empty:
                 continue
-            mark = float(bars.iloc[-1]["close"])
+            mark = bar_price(bars.iloc[-1], "close")
             if position.direction == "LONG":
                 unrealized += (mark - position.entry_price) * position.quantity
             else:
@@ -430,8 +430,8 @@ class SignalReplayAdapter:
 
     @staticmethod
     def _update_excursions(position: _OpenPosition, bar: pd.Series) -> None:
-        high = float(bar["high"])
-        low = float(bar["low"])
+        high = bar_price(bar, "high")
+        low = bar_price(bar, "low")
         if position.direction == "LONG":
             favorable = (high - position.entry_price) * position.quantity
             adverse = (low - position.entry_price) * position.quantity
@@ -460,7 +460,7 @@ class SignalReplayAdapter:
             # (#601) ``float(bar["close"])`` turned a boolean close into a
             # fabricated 1.0 quote before ``_finite_number`` could refuse
             # it — parse through the shared money validator instead.
-            market_price=parse_money(bar["close"]),
+            market_price=bar_price(bar, "close"),
         )
         if next_stop is None:
             return
@@ -627,12 +627,12 @@ class SignalReplayAdapter:
         # price actually available), not at the skipped level - the gap is
         # checked BEFORE the stop-first range test, mirroring native
         # _check_stops. Intrabar touches keep filling at the level.
-        bar_open = float(bar["open"])
+        bar_open = bar_price(bar, "open")
         event, gapped = contract.resolve_protective_exit(
             direction=position.direction,
             bar_open=bar_open,
-            high=float(bar["high"]),
-            low=float(bar["low"]),
+            high=bar_price(bar, "high"),
+            low=bar_price(bar, "low"),
             stop_price=stop_level,
             take_profit_price=tp_level,
         )
@@ -713,7 +713,7 @@ class SignalReplayAdapter:
             timestamp=signal.timestamp,
             symbol=signal.symbol,
             action=_coerce_action(processed.action),
-            entry_price=float(processed.entry_price),
+            entry_price=_to_required_price(processed.entry_price, "processed.entry_price"),
             stop_loss=processed.stop_loss,
             take_profit=processed.take_profit,
             timeframe=processed.timeframe or signal.timeframe,
@@ -850,7 +850,7 @@ class SignalReplayAdapter:
             if filled is None:
                 continue
             fill_index, fill_bar = filled
-            raw_fill_price = float(fill_bar["close"])
+            raw_fill_price = bar_price(fill_bar, "close")
             fill_time = pd.Timestamp(fill_bar["timestamp"])
             target_direction = "LONG" if effective_signal.action == "buy" else "SHORT"
             # #130: the entry leg slips adversely (buy pays up, sell receives
@@ -981,7 +981,7 @@ class SignalReplayAdapter:
             closed = self._close_position(
                 position,
                 exit_time=pd.Timestamp(last_bar["timestamp"]),
-                exit_price=float(last_bar["close"]),
+                exit_price=bar_price(last_bar, "close"),
                 exit_reason="end_of_data",
                 exit_bar_index=last_index,
                 bar=last_bar,

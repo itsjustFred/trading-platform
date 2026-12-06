@@ -36,9 +36,11 @@ from runner.engine_pkg.orders import (
 from runner.engine_pkg.result import build_indicator_series, build_result
 from runner.engines import contract
 from runner.engines._shared import (
+    bar_price,
     bar_spread_units,
     frame_has_ask_side,
     has_ask_side,
+    intrabar_price,
     resolve_ask_high_low,
     resolve_ask_price,
     resolve_bar_spread,
@@ -2562,16 +2564,19 @@ class TradeEngine:
         Used for the mid-bar ``entry_expiry_time`` clip and the fill-bar
         trigger-time resolution.
         """
+        sub_high = intrabar_price(sub_row, "high")
+        sub_low = intrabar_price(sub_row, "low")
         ask_high, ask_low = self._ask_bar(sub_row)
-        buy_high = ask_high if ask_high is not None else float(sub_row["high"])
-        buy_low = ask_low if ask_low is not None else float(sub_row["low"])
+        buy_high = ask_high if ask_high is not None else sub_high
+        buy_low = ask_low if ask_low is not None else sub_low
         # LONG entries trade the ask book; SHORT entries the canonical bid
         # series. ``up``/``down`` are the sides each order type watches.
         if order.direction == "LONG":
             up, down = buy_high, buy_low
         else:
-            up = float(sub_row["high"])
-            down = float(sub_row["low"])
+            up, down = sub_high, sub_low
+        if up is None or down is None:
+            return False
         if order.order_type == OrderType.LIMIT:
             if order.limit_price is None:
                 return False
@@ -2670,9 +2675,9 @@ class TradeEngine:
             return
 
         remaining: list[Order] = []
-        bar_open = float(row["open"])
-        bar_high = float(row["high"])
-        bar_low = float(row["low"])
+        bar_open = bar_price(row, "open")
+        bar_high = bar_price(row, "high")
+        bar_low = bar_price(row, "low")
         # #472: the side each order trades on. A buy trades on the ask book,
         # a sell on the bid book; on a one-sided frame both are the canonical
         # series (ask == bid), so the values are identical there.
@@ -2718,7 +2723,7 @@ class TradeEngine:
                 sub_open = (
                     self._buy_open(expiry_row)
                     if order.direction == "LONG"
-                    else float(expiry_row["open"])
+                    else bar_price(expiry_row, "open")
                 )
                 # ``_pending_order_triggered`` only fires when the levels the
                 # order type needs are present.
@@ -3361,7 +3366,7 @@ class TradeEngine:
         # #472: a market BUY fills at the ask, a market SELL at the bid — so a
         # SHORT's close exit is the ask close on a two-sided frame, a LONG's is
         # the bid close (unchanged).
-        base_exit = float(row["close"])
+        base_exit = bar_price(row, "close")
         base_exit_short = self._buy_close(row)
         time_iso = self._to_iso(row["timestamp"])
         next_positions: list[Position] = []
@@ -3426,11 +3431,7 @@ class TradeEngine:
                 # A missing/non-finite open degrades to the close, never to a
                 # NaN fill.
                 trigger_open = self._trigger_open(position, row)
-                fill_price = (
-                    trigger_open
-                    if math.isfinite(trigger_open)
-                    else float(row["close"])
-                )
+                fill_price = trigger_open if math.isfinite(trigger_open) else base_exit
             else:
                 fill_price = (
                     base_exit_short if position.direction != "LONG" else base_exit
@@ -3531,8 +3532,8 @@ class TradeEngine:
             return None
 
         for _, row in window.iterrows():
-            sub_high = float(row["high"])
-            sub_low = float(row["low"])
+            sub_high = intrabar_price(row, "high")
+            sub_low = intrabar_price(row, "low")
             if position.direction == "SHORT":
                 sub_ask_high, sub_ask_low = self._ask_bar(row)
                 if sub_ask_high is not None:
@@ -3543,11 +3544,14 @@ class TradeEngine:
             # Conformance (Cleanup 16-A, F8): with intrabar data available the
             # actual chronological event wins — the shared helper classifies
             # each intrabar step in time order, so the first event seen is the
-            # first event that happened, not the stop-first tie-break.
+            # first event that happened, not the stop-first tie-break. An
+            # unpriced side stays NaN here exactly like the earlier float()
+            # read: its comparisons are False, so the other side can still
+            # order the event while a fully unpriced step resolves to None.
             event = resolve_same_bar_exit(
                 direction=position.direction,
-                high=sub_high,
-                low=sub_low,
+                high=math.nan if sub_high is None else sub_high,
+                low=math.nan if sub_low is None else sub_low,
                 stop_price=stop_price,
                 take_profit_price=tp_price,
             )
@@ -3597,12 +3601,12 @@ class TradeEngine:
         Falls back to the bid open on a one-sided frame, where ask == bid.
         """
         ask = self._ask_open(row)
-        return float(row["open"]) if ask is None else ask
+        return bar_price(row, "open") if ask is None else ask
 
     def _buy_close(self, row: pd.Series) -> float:
         """Close price a market BUY fills at: the ask close (#472)."""
         ask = self._ask_close(row)
-        return float(row["close"]) if ask is None else ask
+        return bar_price(row, "close") if ask is None else ask
 
     def _record_bar_excursion(
         self,
@@ -3654,8 +3658,8 @@ class TradeEngine:
         if qty <= 0:
             return
         if position.direction == "LONG":
-            high = float(row["high"])
-            low = float(row["low"])
+            high = bar_price(row, "high")
+            low = bar_price(row, "low")
             if favorable_cap is not None:
                 high = min(high, favorable_cap)
             if adverse_cap is not None:
@@ -3664,8 +3668,8 @@ class TradeEngine:
             adverse = (low - position.entry_price) * qty
         else:
             ask_high, ask_low = self._ask_bar(row)
-            ref_high = ask_high if ask_high is not None else float(row["high"])
-            ref_low = ask_low if ask_low is not None else float(row["low"])
+            ref_high = ask_high if ask_high is not None else bar_price(row, "high")
+            ref_low = ask_low if ask_low is not None else bar_price(row, "low")
             if favorable_cap is not None:
                 ref_low = max(ref_low, favorable_cap)
             if adverse_cap is not None:
@@ -3687,7 +3691,7 @@ class TradeEngine:
             ask = self._ask_open(row)
             if ask is not None:
                 return ask
-        return float(row["open"])
+        return bar_price(row, "open")
 
     def _level_fill_price(
         self,
@@ -3731,7 +3735,7 @@ class TradeEngine:
         #472: a SHORT exit buys, so it fills at the ask open; a LONG exit
         sells at the bid open.
         """
-        fill = self._buy_open(row) if position.direction != "LONG" else float(row["open"])
+        fill = self._buy_open(row) if position.direction != "LONG" else bar_price(row, "open")
         # The position is out at the open: nothing later in the bar belongs to it.
         self._record_bar_excursion(position, row, favorable_cap=fill, adverse_cap=fill)
         self._close_partial(
@@ -3754,8 +3758,8 @@ class TradeEngine:
         if not self.positions:
             return
 
-        bar_high = float(row["high"])
-        bar_low = float(row["low"])
+        bar_high = bar_price(row, "high")
+        bar_low = bar_price(row, "low")
         bar_time = pd.Timestamp(row["timestamp"])
         if bar_time.tzinfo is None:
             bar_time = bar_time.tz_localize("UTC")
@@ -3874,17 +3878,17 @@ class TradeEngine:
                 eff_high = float("-inf")
                 eff_low = float("inf")
                 for _, sub_row in entry_window.iterrows():
-                    sub_high = float(sub_row["high"])
-                    sub_low = float(sub_row["low"])
+                    sub_high = intrabar_price(sub_row, "high")
+                    sub_low = intrabar_price(sub_row, "low")
                     if position.direction != "LONG":
                         sub_ask_high, sub_ask_low = self._ask_bar(sub_row)
                         if sub_ask_high is not None:
                             sub_high = sub_ask_high
                         if sub_ask_low is not None:
                             sub_low = sub_ask_low
-                    if math.isfinite(sub_high):
+                    if sub_high is not None:
                         eff_high = max(eff_high, sub_high)
-                    if math.isfinite(sub_low):
+                    if sub_low is not None:
                         eff_low = min(eff_low, sub_low)
                 if not (math.isfinite(eff_high) and math.isfinite(eff_low)):
                     # Every eligible sub-bar was unpriced on at least one
@@ -4172,20 +4176,20 @@ class TradeEngine:
         return total
 
     def _update_equity(self, row: pd.Series, i: int) -> None:
-        close_price = float(row["close"])
+        close_price = bar_price(row, "close")
 
         for position in self.positions:
             if position.direction == "LONG":
-                high_pnl = (float(row["high"]) - position.entry_price) * position.remaining_qty
-                low_pnl = (float(row["low"]) - position.entry_price) * position.remaining_qty
+                high_pnl = (bar_price(row, "high") - position.entry_price) * position.remaining_qty
+                low_pnl = (bar_price(row, "low") - position.entry_price) * position.remaining_qty
             else:
                 # A-L5/#472: SHORT exits trigger on the ASK whenever the
                 # frame carries ask data — MAE/MFE must be measured on the
                 # same side the position would actually trade, not on bid
                 # high/low.
                 ask_high, ask_low = self._ask_bar(row)
-                ref_high = ask_high if ask_high is not None else float(row["high"])
-                ref_low = ask_low if ask_low is not None else float(row["low"])
+                ref_high = ask_high if ask_high is not None else bar_price(row, "high")
+                ref_low = ask_low if ask_low is not None else bar_price(row, "low")
                 high_pnl = (position.entry_price - ref_low) * position.remaining_qty
                 low_pnl = (position.entry_price - ref_high) * position.remaining_qty
 
@@ -4219,7 +4223,7 @@ class TradeEngine:
         return (
             self.config.initial_capital
             + self._realized_pnl
-            + self._unrealized_pnl(float(row["close"]))
+            + self._unrealized_pnl(bar_price(row, "close"))
         )
 
     def _observe_loss_breaker_mark(self, row: pd.Series, i: int) -> None:
