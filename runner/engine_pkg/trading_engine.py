@@ -3900,9 +3900,13 @@ class TradeEngine:
                             sub_high = sub_ask_high
                         if sub_ask_low is not None:
                             sub_low = sub_ask_low
-                    if sub_high is not None:
+                    # The ask-side fallback can hand back NaN (a NaN bid
+                    # cell is unpriced, not corrupt) — skip it explicitly
+                    # rather than leaning on ``max(x, nan)`` returning the
+                    # first argument (bundle32 nit 2).
+                    if sub_high is not None and math.isfinite(sub_high):
                         eff_high = max(eff_high, sub_high)
-                    if sub_low is not None:
+                    if sub_low is not None and math.isfinite(sub_low):
                         eff_low = min(eff_low, sub_low)
                 if not (math.isfinite(eff_high) and math.isfinite(eff_low)):
                     # Every eligible sub-bar was unpriced on at least one

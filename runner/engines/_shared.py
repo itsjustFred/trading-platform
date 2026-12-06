@@ -103,7 +103,8 @@ def resolve_bar_spread(row: pd.Series, raw_col: Any) -> float:
         return 0.0
     if is_bool_value(raw):
         raise ValueError(
-            f"spread column {col!r} must be numeric, got boolean {raw!r}"
+            f"spread column {col!r} at {_row_timestamp(row)!r} must be "
+            f"numeric, got boolean {raw!r}"
         )
     try:
         spread = float(raw)
@@ -111,11 +112,13 @@ def resolve_bar_spread(row: pd.Series, raw_col: Any) -> float:
         # An unparseable cell is corrupt data, not "no spread": a silent
         # 0.0 would price fills with no slippage and no warning (#615).
         raise ValueError(
-            f"spread column {col!r} must be numeric, got {raw!r}"
+            f"spread column {col!r} at {_row_timestamp(row)!r} must be "
+            f"numeric, got {raw!r}"
         ) from exc
     if not math.isfinite(spread):
         raise ValueError(
-            f"spread column {col!r} must be finite, got {raw!r}"
+            f"spread column {col!r} at {_row_timestamp(row)!r} must be "
+            f"finite, got {raw!r}"
         )
     return max(0.0, spread)
 
@@ -162,37 +165,19 @@ def _bar_price_error(column: str, row: Any, raw: Any) -> ValueError:
     )
 
 
-def _ohlcv_unpriced(row: Any) -> bool:
-    """True when every OHLC cell on ``row`` is present-but-NaN.
-
-    The documented contract for a wholly unpriced bar is "untradable —
-    skipped": every price read degrades to NaN exactly like the earlier
-    ``float()`` read, so comparisons stay False and the fill-bar fail-closed
-    check still fires. A bar with only SOME NaN cells is corrupt instead and
-    :func:`bar_price` refuses it.
-    """
-    for column in ("open", "high", "low", "close"):
-        cell = _row_cell(row, column)
-        if cell is None:
-            return False
-        try:
-            if not bool(pd.isna(cell)):
-                return False
-        except (TypeError, ValueError):
-            return False
-    return True
-
-
 def bar_price(row: Any, column: str) -> float:
     """Required OHLC price cell as a finite float, refusing bad coercions.
 
-    ``float(True)`` is ``1.0`` and ``float("nan")``/``float("inf")`` pass
+    ``float(True)`` is ``1.0`` and ``float("inf")``/``float("abc")`` pass
     every downstream ``> 0``/``isfinite`` comparison trap on the exit and
     mark-to-market paths, so a present-but-unusable bar price raises a
     ``ValueError`` naming the field and bar timestamp instead of filling,
-    sizing or marking on a fabricated number (#615). The single exception
-    is a WHOLLY unpriced bar (all four OHLC cells NaN): that bar is skipped
-    by contract, so its NaN cells keep propagating as NaN.
+    sizing or marking on a fabricated number (#615). NaN is the one
+    exception: ``shared/ohlcv_store.py::_validate_ohlc_values`` documents
+    NaN as the missing-bar convention, allowed in every position, so a NaN
+    cell is "unpriced", not corrupt — it propagates NaN exactly like the
+    earlier ``float()`` read, comparisons stay False and the fill-bar
+    fail-closed check still refuses a non-finite fill.
     """
     raw = _row_cell(row, column)
     if is_bool_value(raw):
@@ -203,11 +188,9 @@ def bar_price(row: Any, column: str) -> float:
         except (TypeError, ValueError):
             is_na = False
         if is_na:
-            if _ohlcv_unpriced(row):
-                return float("nan")
-            # Outside the parse try below: this refusal must never be
-            # swallowed by a broadened except clause.
-            raise _bar_price_error(column, row, raw)
+            # NaN is the missing-bar convention, not corruption: the cell
+            # is unpriced and degrades to NaN like the float() read did.
+            return float("nan")
     try:
         return parse_money(raw)
     except MoneyParseError as exc:

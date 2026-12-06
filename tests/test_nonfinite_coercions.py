@@ -735,7 +735,10 @@ def test_caller_fraction_limit_accepts_inf_as_uncapped() -> None:
 
 # ── #615: backtest exit / mark-to-market bar-price coercions ─────────────────
 
-BAR_BAD = [True, np.bool_(True), NAN, INF, NINF, "abc"]
+#: Values that must never size, stop or fill anything. NaN is NOT here: it
+#: is the store's missing-bar convention, so NaN cells degrade to "unpriced"
+#: (bundle32) — the NaN-specific expectations live in their own tests.
+BAR_BAD = [True, np.bool_(True), INF, NINF, "abc"]
 BAR_TIMESTAMP = "2024-01-01T00:00:00Z"
 
 
@@ -888,6 +891,173 @@ def test_native_engine_pending_bar_reads_refuse_bad_values() -> None:
     )
 
 
+# ── bundle32: NaN is the missing-bar convention, not corruption ──────────────
+
+
+def _run_bars(closes: list[float]) -> pd.DataFrame:
+    count = len(closes)
+    return pd.DataFrame(
+        {
+            "timestamp": pd.date_range(
+                "2024-01-01T00:00:00Z", periods=count, freq="1h"
+            ),
+            "open": [100.0] * count,
+            "high": [101.0] * count,
+            "low": [99.0] * count,
+            "close": closes,
+            "volume": [1000] * count,
+        }
+    )
+
+
+def test_native_engine_run_survives_partial_nan_close_while_flat() -> None:
+    """``shared/ohlcv_store.py::_validate_ohlc_values`` documents NaN as
+    the missing-bar convention, allowed in every position — a flat run over
+    a bar with a NaN close (finite open/high/low) must complete with zero
+    trades instead of aborting (bundle32 blocker 1)."""
+    from runner.engine import TradeEngine
+    from runner.engines.base import BacktestConfig
+
+    closes = [100.0] * 20
+    closes[5] = NAN
+    data = _run_bars(closes)
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        return entries, exits, {}, []
+
+    cfg = BacktestConfig(
+        strategy_name="flat-nan",
+        symbols=["TEST"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-02",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        parameters={"fees": "zero", "slippage": "none"},
+    )
+    result = TradeEngine(cfg, symbol="TEST").run(data, strategy_fn)
+    assert result.trades == []
+
+
+def test_native_engine_run_survives_partial_nan_close_in_position() -> None:
+    """Same convention while a position is open: the NaN close is not an
+    observation, so the run keeps going (the mark degrades to NaN exactly
+    like the pre-#615 ``float()`` read) and the later finite exit still
+    books the trade (bundle32 blocker 1)."""
+    from runner.engine import TradeEngine
+    from runner.engines.base import BacktestConfig
+
+    closes = [100.0] * 20
+    closes[8] = NAN
+    data = _run_bars(closes)
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[2] = True
+        exits.iloc[12] = True
+        return entries, exits, {}, []
+
+    cfg = BacktestConfig(
+        strategy_name="nan-mark",
+        symbols=["TEST"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-02",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        parameters={"fees": "zero", "slippage": "none"},
+    )
+    result = TradeEngine(cfg, symbol="TEST").run(data, strategy_fn)
+    assert len(result.trades) == 1
+    assert any(math.isnan(point.equity) for point in result.equity_curve)
+
+
+def test_native_engine_partial_nan_close_degrades_not_aborts() -> None:
+    """Direct reads: a flat ``_update_equity`` keeps finite equity and an
+    in-position mark degrades to NaN — neither raises (bundle32 blocker 1)."""
+    engine = _native_engine()
+    row = _ohlcv_row(close=NAN)
+
+    engine._update_equity(row, 0)
+    assert engine.equity == 100_000.0
+
+    engine.positions = [_native_position()]
+    engine._update_equity(row, 0)
+    assert math.isnan(engine.equity)
+    assert math.isnan(engine._mark_to_market_equity(row))
+
+
+def _spread_engine():
+    from runner.engine import TradeEngine
+    from runner.engines.base import BacktestConfig
+
+    config = BacktestConfig(
+        strategy_name="test",
+        symbols=["EURUSD"],
+        timeframe="1m",
+        start_date="2024-01-01",
+        end_date="2024-01-02",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        parameters={
+            "fees": "zero",
+            "slippage": "none",
+            "spread_price_col": "spread",
+        },
+    )
+    return TradeEngine(config, symbol="EURUSD")
+
+
+def _long_limit_order(limit_price: float = 98.0) -> Order:
+    return Order(
+        symbol="EURUSD",
+        direction="LONG",
+        order_type=OrderType.LIMIT,
+        created_index=0,
+        created_time=BAR_TIMESTAMP,
+        quantity=1.0,
+        limit_price=limit_price,
+    )
+
+
+def test_pending_order_triggered_nan_subbar_is_unpriced_on_spread_frame() -> None:
+    """Sub-bars with a NaN cell on the ask/spread path are unpriced, as
+    before #636: the NaN side's comparisons go False instead of raising —
+    including a NaN cell on the side the order does not even watch
+    (bundle32 blocker 2)."""
+    engine = _spread_engine()
+    order = _long_limit_order()
+
+    assert engine._pending_order_triggered(order, _ohlcv_row(low=NAN, spread=0.5)) is False
+    assert engine._pending_order_triggered(order, _ohlcv_row(high=NAN, spread=0.5)) is False
+
+
+def test_intrabar_window_nan_subbar_ask_side_is_unpriced_short() -> None:
+    """The SHORT window walk over a NaN-high sub-bar on a spread frame
+    resolves to "no event" instead of raising (bundle32 blocker 2)."""
+    engine = _spread_engine()
+    position = _native_position("SHORT")
+    window = pd.DataFrame([_ohlcv_row(high=NAN, spread=0.5)])
+
+    assert engine._intrabar_first_trigger_in_window(position, 105.0, 95.0, window) is None
+
+
+def test_pending_order_triggered_two_sided_partial_ask_nan_is_unpriced() -> None:
+    """A two-sided sub-bar with NaN high/ask_high but usable other ask
+    cells: the missing side degrades instead of raising (bundle32
+    blocker 2)."""
+    engine = _native_engine()
+    order = _long_limit_order()
+    row = _ohlcv_row(
+        high=NAN, ask_high=NAN, ask_open=100.4, ask_low=99.4, ask_close=100.5
+    )
+
+    assert engine._pending_order_triggered(order, row) is False
+
+
 # ── signal replay: mark/equity, protective bars, processed entry price ───────
 
 
@@ -1014,7 +1184,8 @@ def test_native_engine_wholly_unpriced_bar_keeps_skip_semantics() -> None:
     "untradable — skipped" case the reference-strategy parity tests pin:
     reads degrade to NaN exactly like the earlier ``float()`` coercion, so
     comparisons stay False and the fill-bar fail-closed check still fires.
-    A PARTIALLY NaN bar is corrupt instead and refuses (covered above)."""
+    A bar with only SOME NaN cells follows the same convention (the store
+    allows NaN in every position — see the bundle32 tests above)."""
     engine = _native_engine()
     engine.positions = [_native_position()]
     row = _unpriced_row()
@@ -1208,10 +1379,12 @@ def test_shared_ask_helpers_refuse_corrupt_cells() -> None:
         resolve_bar_spread(inf_spread_row, "spread")
 
     # An unparseable spread cell is corrupt data, not "no spread": it must
-    # refuse like a boolean/inf cell instead of silently pricing 0.0.
+    # refuse like a boolean/inf cell instead of silently pricing 0.0 — and
+    # name the bar timestamp like every other price refusal (bundle32 nit 1).
     unparseable_spread_row = _ohlcv_row(spread="abc")
-    with pytest.raises(ValueError, match="spread"):
+    with pytest.raises(ValueError, match="spread") as exc_info:
         resolve_bar_spread(unparseable_spread_row, "spread")
+    assert "2024-01-01" in str(exc_info.value)
 
 
 # ── #615 follow-up: pin the READ field, not just the refusal ─────────────────
@@ -1295,6 +1468,6 @@ def test_resolve_ask_high_low_fallback_refuses_corrupt_base() -> None:
     with pytest.raises(ValueError, match="high"):
         resolve_ask_high_low(bad_high, 0.1)
 
-    bad_low = _ohlcv_row(low=NAN, ask_high=101.5)
+    bad_low = _ohlcv_row(low=True, ask_high=101.5)
     with pytest.raises(ValueError, match="low"):
         resolve_ask_high_low(bad_low, 0.1)
