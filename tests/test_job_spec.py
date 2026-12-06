@@ -807,6 +807,50 @@ def test_run_job_symbols_mode_together_runs_one_multi_symbol_job(
     assert job_json["symbols_mode"] == "together"
 
 
+def test_run_job_symbols_mode_together_publishes_broker_volume_stats(
+    store, tmp_path, monkeypatch
+):
+    """#431 on the ``together`` path: ``rules.broker_volume`` reaches the
+    engine config, the summed ``broker_volume_refusals`` count lands in
+    stats.json, and the shared-equity replay's ``broker_volume_dropped``
+    counter is published for the basket."""
+    data_root, _sha = store
+    ohlcv_store.write_frame(
+        data_root,
+        "testsrc",
+        "PARITY2",
+        "1h",
+        _deterministic_two_sided_ohlcv(),
+        asset_class="equities",
+    )
+    sha = manifest_sha256(data_root, "testsrc")
+    captured = _spy_on_native_run(monkeypatch)
+    spec = _spec(
+        sha,
+        symbols=["PARITY", "PARITY2"],
+        symbols_mode="together",
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 1e9,
+                "volume_step": 0.1,
+            }
+        },
+    )
+
+    result = run_job(spec, tmp_path / "out", data_dir=data_root)
+
+    rules = captured["config"].rules
+    assert rules is not None
+    assert rules.broker_volume is not None
+    assert rules.broker_volume.mode == "refuse"
+    stats = json.loads(result.stats_path.read_text(encoding="utf-8"))
+    # Every entry is below the absurd minimum, so each attempted entry
+    # counts as a refusal across both symbols' engines.
+    assert stats["broker_volume_refusals"] > 0
+    assert "broker_volume_dropped" in stats
+
+
 def test_run_job_symbols_mode_together_matches_direct_engine_run(
     store, tmp_path
 ):

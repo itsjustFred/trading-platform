@@ -93,10 +93,10 @@ def _record_portfolio_timestamps(curves: list[list[StrategyEquityPoint]], times:
         )
 
 
-def _parse_time_to_ts(time_str: str | int) -> float:
-    """Parse time string (ISO or Unix timestamp) to Unix timestamp (seconds)."""
-    if not time_str:
-        return 0.0
+def _try_parse_time_to_ts(time_str: str | int) -> float | None:
+    """Parse time string (ISO or Unix timestamp) to Unix seconds, or None."""
+    if time_str is None or time_str == "":
+        return None
     # Try ISO format first
     try:
         from datetime import datetime
@@ -121,14 +121,21 @@ def _parse_time_to_ts(time_str: str | int) -> float:
             return parsed_timestamp.timestamp()
     except (ValueError, TypeError, OverflowError):
         pass
-    return 0.0
+    return None
+
+
+def _parse_time_to_ts(time_str: str | int) -> float:
+    """Parse time string (ISO or Unix timestamp) to Unix timestamp (seconds)."""
+    parsed = _try_parse_time_to_ts(time_str)
+    return 0.0 if parsed is None else parsed
 
 
 def _point_time_iso(timestamp: Any) -> str:
     """ISO-8601 UTC rendering of an equity-point timestamp (epoch or ISO)."""
-    return datetime.fromtimestamp(
-        _parse_time_to_ts(timestamp), tz=timezone.utc
-    ).isoformat()
+    parsed = _try_parse_time_to_ts(timestamp)
+    if parsed is None or not math.isfinite(parsed):
+        raise ValueError(f"unparseable equity timestamp: {timestamp!r}")
+    return datetime.fromtimestamp(parsed, tz=timezone.utc).isoformat()
 
 
 def _split_equity_curves_by_time(
@@ -207,7 +214,7 @@ def _equity_points_from_result(
     points = []
     start_ts = _parse_time_to_ts(start_date) if start_date else None
     end_ts = _parse_time_to_ts(end_date) if end_date else None
-    if end_ts is not None and "T" not in str(end_date) and ":" not in str(end_date):
+    if end_ts is not None and _is_date_only_end(end_date):
         # A date-only end_date is inclusive: nudge to end-of-day minus 1µs
         # so timestamps on that day pass the <= check.
         end_ts += 86_400.0 - 1e-6
@@ -693,13 +700,20 @@ def _build_optimization_result(
     return result, output_path
 
 
+def _is_date_only_end(value: Any) -> bool:
+    """True when ``value`` spells a bare date (``YYYY-MM-DD``), not a
+    timestamp — only these get the inclusive end-of-day nudge. A numeric
+    string is a Unix timestamp, not a date."""
+    raw = str(value).strip()
+    numeric = isinstance(value, (int, float)) or raw.replace(".", "", 1).isdigit()
+    return not numeric and "T" not in raw and ":" not in raw
+
+
 def _explicit_boundary(value: str, *, is_end: bool = False) -> float:
     timestamp = _parse_time_to_ts(value)
     if timestamp <= 0:
         raise ValueError(f"Invalid portfolio boundary: {value!r}")
-    raw = str(value).strip()
-    numeric_boundary = isinstance(value, (int, float)) or raw.replace(".", "", 1).isdigit()
-    if is_end and not numeric_boundary and "T" not in raw and ":" not in raw:
+    if is_end and _is_date_only_end(value):
         timestamp += 86_400.0 - 1e-6
     return timestamp
 

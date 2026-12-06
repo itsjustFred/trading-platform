@@ -10,11 +10,13 @@ from runner.portfolio_optimizer import (
     _build_optimization_result,
     _compute_correlation_matrix,
     _compute_oos_metrics,
+    _equity_points_from_result,
     _normalize_equity_matrix,
     _normalize_weights,
     _parse_time_to_ts,
     _period_percentage_returns,
     _persist_optimization_result,
+    _point_time_iso,
     _portfolio_sharpe_from_weights,
     _split_equity_curves_by_boundaries,
     _split_equity_curves_by_time,
@@ -870,6 +872,38 @@ def test_optimization_result_records_actual_equity_window(monkeypatch, tmp_path)
     assert window["fit_last"] == _iso(base_ts + 308 * seconds_per_day)
     assert window["oos_first"] == _iso(base_ts + 309 * seconds_per_day)
     assert window["oos_last"] == _iso(base_ts + 399 * seconds_per_day)
+
+
+def test_equity_points_from_result_numeric_end_date_is_not_day_nudged() -> None:
+    """A numeric-string ``end_date`` is a Unix timestamp, not a date-only
+    ISO string — it must not get the inclusive-day nudge that would pull
+    the following day's equity points into the window."""
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="numeric_end",
+            created_at="2026-01-01T00:00:00+00:00",
+            engine="native",
+            strategies=["s"],
+        ),
+        trades=[],
+        equity_curve=[
+            EquityPoint(time="2024-01-01T00:00:00+00:00", equity=1.0),
+            EquityPoint(time="2024-01-01T12:00:00+00:00", equity=2.0),
+        ],
+    )
+    # 1704067200 == 2024-01-01T00:00:00Z: the cutoff is exact, so the
+    # noon point is out. With the bug the cutoff becomes ~2024-01-02 and
+    # both points pass.
+    points = _equity_points_from_result(result, end_date="1704067200")
+    assert [point.equity for point in points] == [1.0]
+
+
+def test_point_time_iso_rejects_unparseable_timestamp() -> None:
+    """``equity_window`` must never silently render epoch for a timestamp
+    the parser could not read."""
+    with pytest.raises(ValueError, match="unparseable"):
+        _point_time_iso("not-a-timestamp")
+    assert _point_time_iso(1704067200) == "2024-01-01T00:00:00+00:00"
 
 
 def test_load_strategy_equity_surfaces_load_errors(monkeypatch) -> None:

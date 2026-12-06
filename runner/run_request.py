@@ -137,17 +137,17 @@ def build_backtest_config(
     ):
         # #556 maintainer decision: a multi-symbol run — ``runner.cli run
         # --symbols A B`` or a ``symbols_mode: together`` job — gives every
-        # symbol its own engine and ``RiskEngine``, and the shared-equity
-        # replay re-scales quantities without re-imposing an aggregate cap,
-        # so a declared fixed-risk ceiling would bind per symbol, never to
-        # the basket. ``JobSpec`` refuses the same combination at spec
-        # validation; this seam refuses it for every other caller
-        # (defence in depth, like the ``rules.loss_breaker`` check in
-        # ``expand_jobs``).
+        # symbol its own ``RiskEngine`` (the native engine instantiates one
+        # per symbol), and the shared-equity replay re-scales quantities
+        # without re-imposing an aggregate cap, so a declared fixed-risk
+        # ceiling would bind per symbol, never to the basket. ``JobSpec``
+        # refuses the same combination at spec validation; this seam refuses
+        # it for every other caller (defence in depth, like the
+        # ``rules.loss_breaker`` check in ``expand_jobs``).
         raise ValueError(
             "fixed_risk_max_total_exposure/fixed_risk_max_positions cannot "
-            "be set on a multi-symbol run: each symbol runs its own engine "
-            "and RiskEngine, and the shared-equity replay re-scales "
+            "be set on a multi-symbol run: each symbol is sized by its own "
+            "RiskEngine, and the shared-equity replay re-scales "
             "quantities without re-imposing an aggregate cap — the declared "
             "ceiling would apply per symbol, not to the basket. Run one "
             "symbol per backtest or drop the fixed-risk caps until an "
