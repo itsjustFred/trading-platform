@@ -920,9 +920,11 @@ export function LiveHubPage() {
         <div style={telemetryCardStyle}>
           <span style={miniStatLabelStyle}>Total Equity</span>
           <strong style={telemetryValueStyle}>
-            ${Number(dashboard?.capital.total_equity ?? 0).toLocaleString("en-US", {
-              maximumFractionDigits: 2,
-            })}
+            {dashboard?.capital.total_equity == null
+              ? "—"
+              : `$${Number(dashboard.capital.total_equity).toLocaleString("en-US", {
+                  maximumFractionDigits: 2,
+                })}`}
           </strong>
         </div>
         <div style={telemetryCardStyle}>

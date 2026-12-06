@@ -65,7 +65,8 @@ def test_win_rate_counts_each_closed_round_trip(monkeypatch):
     assert payload["win_rate"] == 50.0
 
 
-def test_win_rate_zero_when_no_closed_trades(monkeypatch):
+def test_win_rate_unknown_when_no_closed_trades(monkeypatch):
+    """Zero closed round trips: win_rate is null with a reason, not 0.0 (G22)."""
     import viewer.live_stats as live_stats
 
     rows = [_row("AAPL", "buy", 100.0, 1.0, 0)]
@@ -76,7 +77,8 @@ def test_win_rate_zero_when_no_closed_trades(monkeypatch):
     payload = live_stats.live_account_stats_payload("acc-1")
 
     assert payload["total_trades"] == 0
-    assert payload["win_rate"] == 0.0
+    assert payload["win_rate"] is None
+    assert payload["missing_reasons"]["win_rate"]
     assert payload["total_pnl"] == 0.0
 
 

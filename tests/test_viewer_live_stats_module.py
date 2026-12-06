@@ -384,3 +384,41 @@ def test_rejected_commission_warnings_are_capped():
         assert len(viewer_utils._REJECTED_COMMISSIONS) == 1000
     finally:
         viewer_utils._REJECTED_COMMISSIONS.clear()
+
+
+def test_zero_closed_round_trips_keeps_win_rate_unknown(monkeypatch):
+    """Zero closed round trips is a measured count, not a measured 0% (G22)."""
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], [])
+    )
+
+    payload = live_stats.live_account_stats_payload("acc-flat")
+
+    assert payload["total_trades"] == 0
+    assert payload["win_rate"] is None
+    assert (
+        payload["missing_reasons"]["win_rate"]
+        == "no closed round trips to measure"
+    )
+
+
+def test_no_balance_snapshots_keep_equity_figures_unknown(monkeypatch):
+    """No balance rows means equity/drawdown were never measured (G22)."""
+    rows = [
+        _row("AAPL", "buy", 100.0, 1.0, 0),
+        _row("AAPL", "sell", 110.0, 1.0, 5),
+    ]
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+    )
+
+    payload = live_stats.live_account_stats_payload("acc-no-balances")
+
+    for key in (
+        "current_balance",
+        "current_equity",
+        "max_drawdown",
+        "max_drawdown_pct",
+    ):
+        assert payload[key] is None, key
+        assert "no balance snapshots" in payload["missing_reasons"][key]

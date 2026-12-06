@@ -56,7 +56,7 @@ import { TradeTable, type TradeTableRow } from "../components/TradeTable";
 type ViewerTone = "neutral" | "positive" | "negative";
 
 type AccountHeaderStats = {
-  balance: number;
+  balance: number | null;
   equity: number | null;
   totalPnl: MetricValue;
   dailyPnl: MetricValue;
@@ -344,7 +344,10 @@ export function LiveViewerPage() {
   );
 
   const headerStats = useMemo<AccountHeaderStats>(() => {
-    const currentBalance = account?.balance ?? 0;
+    // The account may not be loaded (or the fetch failed): an unknown
+    // balance is null, never a measured $0.00 — and it must not become the
+    // base of the daily percent either (G22).
+    const currentBalance = account?.balance ?? null;
     // An open position whose unrealized P&L the broker did not state is
     // unknown, not zero: it makes equity and the P&L totals unknown too
     // (G22), the same rule the closed-trade leg already follows.
@@ -388,8 +391,10 @@ export function LiveViewerPage() {
     });
     const dailySummary = closedTradePnlSummary(dailyTrades);
     const dailyPnl = dailySummary.total;
-    const base = Math.max(1, currentBalance - (dailyPnl ?? 0));
-    const dailyPnlPct = dailyPnl === null ? null : (dailyPnl / base) * 100;
+    const dailyPnlPct =
+      dailyPnl === null || currentBalance === null
+        ? null
+        : (dailyPnl / Math.max(1, currentBalance - dailyPnl)) * 100;
     // The daily card's reason counts only the trades inside its own window;
     // reusing the all-time count would name trades the figure does not cover.
     const dailyLegs = dailySummary.unknownLegs;
@@ -612,8 +617,12 @@ export function LiveViewerPage() {
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <strong style={{ fontSize: "0.9rem" }}>{position.symbol}</strong>
-                    <span style={sideBadgeStyle(position.qty)}>
-                      {position.qty >= 0 ? "LONG" : "SHORT"}
+                    <span style={sideBadgeStyle(position.qty ?? 0)}>
+                      {position.qty === null
+                        ? "—"
+                        : position.qty >= 0
+                          ? "LONG"
+                          : "SHORT"}
                     </span>
                   </div>
                   <div style={positionGridStyle}>
@@ -922,10 +931,11 @@ function LiveCandlestickChart({
 
 /** Equity is balance + unrealized P&L; unknown stays unknown (G22). */
 function headerEquity(
-  balance: number,
+  balance: number | null,
   unrealizedPnl: number | null,
   positionCount: number,
 ): number | null {
+  if (balance === null) return null;
   if (positionCount === 0) return balance;
   if (unrealizedPnl === null) return null;
   return balance + unrealizedPnl;
@@ -1267,15 +1277,17 @@ function asFinite(value: unknown, fallback: number): number {
   return fallback;
 }
 
-function formatPrice(value: number): string {
-  return asFinite(value, 0).toLocaleString("en-US", {
+function formatPrice(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return "—";
+  return value.toLocaleString("en-US", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 5,
   });
 }
 
-function formatQty(value: number): string {
-  return asFinite(value, 0).toLocaleString("en-US", {
+function formatQty(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return "—";
+  return value.toLocaleString("en-US", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 4,
   });

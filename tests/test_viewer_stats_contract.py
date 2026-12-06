@@ -891,6 +891,54 @@ def test_stats_payload_no_trade_run_keeps_ratios_unknown():
         assert reasons[key] == "no closed trades to measure", key
 
 
+def test_stats_payload_all_winners_profit_factor_is_unbounded():
+    """Trades but no losers: profit factor is unbounded, not unmeasured (S2)."""
+    from viewer import core
+
+    result = _result([_trade(1, 100.0), _trade(2, 50.0)])
+    result.stats = {
+        "total_trades": 2,
+        "total_pnl": 150.0,
+        "total_return": 0.0015,
+        "sharpe_ratio": 1.0,
+        "cagr": 0.1,
+        "max_drawdown_pct": -1.0,
+    }
+
+    payload = core._stats_payload_from_result(result)
+
+    assert payload["profit_factor"] is None
+    assert (
+        payload["missing_reasons"]["profit_factor"]
+        == "no losing trades: profit factor unbounded"
+    )
+
+
+def test_stats_payload_missing_trade_rows_get_their_own_reason():
+    """Producer counted trades but no rows loaded: not "no trades" (S3)."""
+    from viewer import core
+
+    result = _result([])
+    result.stats = {
+        "total_trades": 4,
+        "total_pnl": 120.0,
+        "total_return": 0.0012,
+        "sharpe_ratio": None,
+        "cagr": None,
+        "max_drawdown_pct": None,
+    }
+
+    payload = core._stats_payload_from_result(result)
+
+    assert payload["total_trades"] == 4
+    assert payload["win_rate"] is None
+    assert payload["profit_factor"] is None
+    for key in ("win_rate", "profit_factor", "expectancy", "best_trade"):
+        assert payload["missing_reasons"][key] == (
+            "closed trades were recorded but their rows are unavailable"
+        ), key
+
+
 def test_backtest_all_item_keeps_measured_return_and_drawdown():
 
     item = viewer.routers.backtests._backtest_all_item_from_meta(

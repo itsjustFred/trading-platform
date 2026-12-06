@@ -206,7 +206,8 @@ def test_live_endpoints_return_expected_payloads(monkeypatch, isolated_db):
     assert stats_payload["total_trades"] == 0
     assert stats_payload["winning_trades"] == 0
     assert stats_payload["losing_trades"] == 0
-    assert stats_payload["win_rate"] == 0.0
+    assert stats_payload["win_rate"] is None
+    assert stats_payload["missing_reasons"]["win_rate"]
     assert stats_payload["total_pnl"] == 0.0
     assert stats_payload["max_drawdown"] == 0.0
     assert stats_payload["max_drawdown_pct"] == 0.0
@@ -1379,12 +1380,14 @@ def test_live_stats_endpoint_returns_defaults_for_missing_data(monkeypatch):
     assert payload["total_trades"] == 0
     assert payload["winning_trades"] == 0
     assert payload["losing_trades"] == 0
-    assert payload["win_rate"] == 0.0
+    assert payload["win_rate"] is None
+    assert payload["missing_reasons"]["win_rate"]
     assert payload["total_pnl"] == 0.0
-    assert payload["current_balance"] == 0.0
-    assert payload["current_equity"] == 0.0
-    assert payload["max_drawdown"] == 0.0
-    assert payload["max_drawdown_pct"] == 0.0
+    # No balance snapshots and no closed trades: unknown, not a measured 0 (G22).
+    assert payload["current_balance"] is None
+    assert payload["current_equity"] is None
+    assert payload["max_drawdown"] is None
+    assert payload["max_drawdown_pct"] is None
 
 
 def test_live_stats_endpoint_uses_realized_pnl_and_balance_drawdown(monkeypatch):

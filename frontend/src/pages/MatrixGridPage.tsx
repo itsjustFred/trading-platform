@@ -384,10 +384,22 @@ export function MatrixGridPage() {
         cmp =
           (TIMEFRAME_ORDER[a.timeframe] ?? 99) -
           (TIMEFRAME_ORDER[b.timeframe] ?? 99);
+      } else if (
+        (av === null || av === undefined) &&
+        (bv === null || bv === undefined)
+      ) {
+        // Both unknown: equal, keep them together.
+        cmp = 0;
+      } else if (av === null || av === undefined) {
+        // Unknown sorts last in BOTH directions — a null is not a zero and
+        // must never lead a descending "worst first" view either (G22).
+        return 1;
+      } else if (bv === null || bv === undefined) {
+        return -1;
       } else if (typeof av === "number" && typeof bv === "number") {
         cmp = av - bv;
       } else {
-        cmp = String(av ?? "").localeCompare(String(bv ?? ""));
+        cmp = String(av).localeCompare(String(bv));
       }
       return sortDir === "asc" ? cmp : -cmp;
     });

@@ -849,10 +849,11 @@ export interface LiveAccountStats {
   net_pnl_complete?: boolean;
   /** Why each null stat is missing, keyed by payload field name (G22). */
   missing_reasons?: Record<string, string>;
-  current_balance: number;
-  current_equity: number;
-  max_drawdown: number;
-  max_drawdown_pct: number;
+  /** null when no balance snapshots exist yet — never a measured 0 (G22). */
+  current_balance: number | null;
+  current_equity: number | null;
+  max_drawdown: number | null;
+  max_drawdown_pct: number | null;
 }
 
 export interface LiveTradeSlippage {
@@ -862,7 +863,8 @@ export interface LiveTradeSlippage {
   account_id: string;
   symbol: string;
   action: string;
-  theoretical_price: number;
+  /** null: the signal price was not stated or is not usable (G22). */
+  theoretical_price: number | null;
   /** null: the fill's price is unknown (not stated, or not derivable); never a fill at 0. */
   actual_price: number | null;
   /** observed | derived | sent_bad | absent | derived_unavailable; null for legacy rows. */
@@ -886,7 +888,8 @@ export interface LiveTradeSlippage {
   message_received_at?: string | null;
   order_submitted_at?: string | null;
   broker_ack_at?: string | null;
-  filled_qty: number;
+  /** null: the filled size was not stated or is not usable (G22). */
+  filled_qty: number | null;
   /** null: the fee is not known yet (Alpaca posts crypto fees end of day); not a zero fee. */
   commission: number | null;
   position_size?: number | null;
@@ -958,9 +961,10 @@ export interface LiveQuoteResponse {
 
 export interface LivePosition {
   symbol: string;
-  qty: number;
-  entry_price: number;
-  current_price: number;
+  /** null: the broker did not state a usable size/price (G22). */
+  qty: number | null;
+  entry_price: number | null;
+  current_price: number | null;
   /** null: the broker did not state an unrealized P&L, or it was non-finite; not a measured zero. */
   unrealized_pnl: number | null;
 }

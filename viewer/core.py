@@ -1744,7 +1744,9 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
     # for "not computed". Legacy artifacts predate the flag and read as not ruined.
     stats["ruined"] = bool(raw.get("ruined", False))
     stats["ruin_time"] = raw.get("ruin_time")
-    stats["missing_reasons"] = _stats_missing_reasons(raw, stats)
+    stats["missing_reasons"] = _stats_missing_reasons(
+        raw, stats, closed_trades_measured=bool(net_pnls)
+    )
     return stats
 
 
@@ -1795,13 +1797,16 @@ def _total_return_recorded_unmeasured(raw: dict) -> bool:
     )
 
 
-def _stats_missing_reasons(raw: dict, stats: dict) -> dict[str, str]:
+def _stats_missing_reasons(
+    raw: dict, stats: dict, *, closed_trades_measured: bool
+) -> dict[str, str]:
     """Why each null stat in the payload is missing (G22).
 
     A null alone says "unknown"; the reason says *why*, so the client can
     show it on the tile instead of a bare dash. The causes mirror the ones
     the payload already encodes: a ruined run, a metric the producer named
-    in ``undefined_metrics``, or an explicitly recorded null.
+    in ``undefined_metrics``, no closed trades, or — when the producer
+    recorded trades whose rows were not loaded — unavailable trade rows.
     """
     reasons: dict[str, str] = {}
     undefined = raw.get("undefined_metrics")
@@ -1811,6 +1816,17 @@ def _stats_missing_reasons(raw: dict, stats: dict) -> dict[str, str]:
         else set()
     )
     ruined = bool(raw.get("ruined", False))
+    closed_trade_keys = {
+        "win_rate",
+        "profit_factor",
+        "expectancy",
+        "best_trade",
+        "worst_trade",
+        "avg_winner",
+        "avg_loser",
+    }
+    producer_trades = _safe_float(raw.get("total_trades"), float("nan"))
+    producer_has_trades = math.isfinite(producer_trades) and producer_trades > 0
     for payload_key, metric_key in _STATS_PAYLOAD_TO_METRIC.items():
         if payload_key not in stats or stats[payload_key] is not None:
             continue
@@ -1821,19 +1837,23 @@ def _stats_missing_reasons(raw: dict, stats: dict) -> dict[str, str]:
         elif metric_key in undefined_metrics:
             reasons[payload_key] = "the engine could not compute this metric"
         elif (
-            payload_key
-            in (
-                "win_rate",
-                "profit_factor",
-                "expectancy",
-                "best_trade",
-                "worst_trade",
-                "avg_winner",
-                "avg_loser",
-            )
+            payload_key == "profit_factor"
+            and closed_trades_measured
+            and stats.get("losers") == 0
+            and (stats.get("winners") or 0) > 0
+        ):
+            # Every closed trade won: the ratio of gains to losses has no
+            # finite value, which is "unbounded", not "unmeasured".
+            reasons[payload_key] = "no losing trades: profit factor unbounded"
+        elif (
+            payload_key in closed_trade_keys
             and raw.get("total_trades") == 0
         ):
             reasons[payload_key] = "no closed trades to measure"
+        elif payload_key in closed_trade_keys and producer_has_trades:
+            reasons[payload_key] = (
+                "closed trades were recorded but their rows are unavailable"
+            )
         elif (
             payload_key == "total_return"
             and _total_return_recorded_unmeasured(raw)

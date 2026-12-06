@@ -72,7 +72,8 @@ export interface PricedFill {
   symbol?: string | null;
   actual_price: number | null;
   actual_price_observed?: string | null;
-  filled_qty: number;
+  /** null: the broker did not state a usable size; the fill is skipped, not zero-sized (G22). */
+  filled_qty: number | null;
   execution_time: number;
 }
 

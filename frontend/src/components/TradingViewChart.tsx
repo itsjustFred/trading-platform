@@ -646,7 +646,7 @@ export function TradingViewChart({
           return;
         }
         const isFinal = exitIndex === exits.length - 1;
-        const pnlValue = exit.pnl ?? trade.pnl ?? 0;
+        const pnlValue = exit.pnl ?? trade.pnl ?? null;
         const exitColor = "#f85149";
         const exitId = `exit-${tradeKey}-${exitIndex}`;
         const reasonLabel = normalizeExitReason(
@@ -700,7 +700,12 @@ export function TradingViewChart({
       if (exitPrice !== undefined && Number.isFinite(exitPrice)) {
         exitPriceLineRef.current = candleSeries.createPriceLine({
           price: exitPrice,
-          color: (activeTrade.pnl ?? 0) >= 0 ? "#3fb950" : "#f85149",
+          color:
+            activeTrade.pnl == null
+              ? "#8b949e"
+              : activeTrade.pnl >= 0
+                ? "#3fb950"
+                : "#f85149",
           lineWidth: 1,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,

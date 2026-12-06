@@ -258,6 +258,8 @@ def _live_missing_reasons(
     commission_unknown_count: int,
     commission_corrupt_count: int = 0,
     closed_commission_known: bool = True,
+    total_trades: int = 0,
+    has_balances: bool = True,
 ) -> dict[str, str]:
     """Why each null stat in the live stats payload is missing (G22)."""
     reasons: dict[str, str] = {}
@@ -295,6 +297,16 @@ def _live_missing_reasons(
                 else ""
             )
         )
+    if total_trades == 0 and "win_rate" not in reasons:
+        reasons["win_rate"] = "no closed round trips to measure"
+    if not has_balances:
+        for key in (
+            "current_balance",
+            "current_equity",
+            "max_drawdown",
+            "max_drawdown_pct",
+        ):
+            reasons[key] = "no balance snapshots recorded yet"
     return reasons
 
 
@@ -342,7 +354,9 @@ def _live_account_stats_payload_from_inputs(
             "total_trades": total_trades,
             "winning_trades": wins,
             "losing_trades": losses,
-            "win_rate": round(win_rate, 2),
+            # Zero closed round trips is a measured count but an unmeasured
+            # ratio: publish null, not the 0.0 the empty division would give.
+            "win_rate": round(win_rate, 2) if total_trades else None,
         }
         if pnl_complete
         else {
@@ -379,6 +393,8 @@ def _live_account_stats_payload_from_inputs(
         commission_unknown_count=commission_unknown_count,
         commission_corrupt_count=commission_corrupt_count,
         closed_commission_known=closed_commission is not None,
+        total_trades=total_trades,
+        has_balances=bool(balances),
     )
 
     return {
@@ -402,10 +418,12 @@ def _live_account_stats_payload_from_inputs(
         # still-open position does not block it (it is not netted anyway);
         # `commission_unknown_count` still reports it.
         "net_pnl_complete": net_pnl is not None,
-        "max_drawdown": round(max_drawdown, 2),
-        "max_drawdown_pct": round(max_drawdown_pct, 2),
-        "current_balance": round(current_balance, 2),
-        "current_equity": round(current_equity, 2),
+        # No balance snapshots means equity/drawdown were never measured —
+        # publish null, not the 0.0 the empty walk would fabricate (G22).
+        "max_drawdown": round(max_drawdown, 2) if balances else None,
+        "max_drawdown_pct": round(max_drawdown_pct, 2) if balances else None,
+        "current_balance": round(current_balance, 2) if balances else None,
+        "current_equity": round(current_equity, 2) if balances else None,
     }
 
 
