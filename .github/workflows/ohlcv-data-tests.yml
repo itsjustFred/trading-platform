@@ -135,6 +135,7 @@ jobs:
             --junitxml=ohlcv-strategy-junit.xml \
             tests/strategies \
             --ignore=tests/strategies/test_native_goldens.py \
+            --ignore=tests/strategies/test_native_golden_entrypoints.py \
             "${ignore_args[@]}"
       - name: Native golden tests on the synced dataset
         env:
@@ -147,6 +148,18 @@ jobs:
           uv run --no-sync --no-build pytest -q -p no:cacheprovider
           --junitxml=ohlcv-golden-junit.xml
           tests/strategies/test_native_goldens.py
+      - name: Native golden entry-point differential on the synced dataset
+        env:
+          TP_TEST_OHLCV_DIR: ${{ steps.ohlcv.outputs.data-root }}/ohlcv
+          # Same strict gate as the golden step above: the legacy entry
+          # points (runner.cli run, grid cell) are compared with run_job on
+          # exactly the synced golden slices (#556), so a missing dataset
+          # must fail rather than skip.
+          FAIL_ON_MISSING_DATA: "1"
+        run: >-
+          uv run --no-sync --no-build pytest -q -p no:cacheprovider
+          --junitxml=ohlcv-golden-entrypoints-junit.xml
+          tests/strategies/test_native_golden_entrypoints.py
       - name: Real-data engine smoke test
         env:
           TP_TEST_OHLCV_DIR: ${{ steps.ohlcv.outputs.data-root }}/ohlcv
@@ -161,5 +174,6 @@ jobs:
         # is money-path, so a silent skip there must fail loudly.
         run: >-
           uv run --no-sync --no-build python scripts/ci/skip_report.py
-          --also-money-path '(?:^|\.)test_native_goldens'
-          ohlcv-strategy-junit.xml ohlcv-golden-junit.xml ohlcv-smoke-junit.xml
+          --also-money-path '(?:^|\.)test_native_golden(?:s|_entrypoints)'
+          ohlcv-strategy-junit.xml ohlcv-golden-junit.xml
+          ohlcv-golden-entrypoints-junit.xml ohlcv-smoke-junit.xml
