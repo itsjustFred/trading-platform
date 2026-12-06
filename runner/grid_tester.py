@@ -16,7 +16,7 @@ from runner.approval_gate import require_generated_strategy_approval
 from runner.cli import get_engine
 from runner.engines.base import resolve_strategy_parameters
 from runner.job import ManifestMismatchError
-from runner.job_grid import cell_job_spec, cell_stats, run_cell_job
+from runner.job_grid import cell_stats, probe_cell_job_spec, run_cell_job
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared.backtest_store import get_grid_results
 from shared.constants import DATA_DIR
@@ -54,24 +54,28 @@ def _run_routed_cell(
     end: str,
     capital: float,
     risk_per_trade_pct: float,
-) -> tuple[Any | None, bool, bool]:
+) -> tuple[Any | None, bool, bool, str]:
     """Try the job-spec path for one cell.
 
-    Returns ``(job_result, pin_fallback, spec_inexpressible)``:
-    ``job_result`` is the completed ``JobResult`` or ``None`` when the
-    legacy path must run; ``pin_fallback`` marks a spec whose pin failed
-    mid-run (degraded); ``spec_inexpressible`` marks a cell the spec
-    cannot express at all (legacy by design). Any non-``ManifestMismatchError``
+    Returns ``(job_result, pin_fallback, spec_inexpressible,
+    spec_inexpressible_reason)``: ``job_result`` is the completed
+    ``JobResult`` or ``None`` when the legacy path must run;
+    ``pin_fallback`` marks a spec whose pin failed mid-run (degraded);
+    ``spec_inexpressible`` marks a cell the spec cannot express at all
+    (legacy by design) and ``spec_inexpressible_reason`` records WHY
+    (``store_fault`` vs ``data_shape`` vs ``engine_not_expressible`` —
+    see ``runner.job_grid``). Any non-``ManifestMismatchError``
     failure — including store faults, which are NOT pin races — propagates
     so the cell fails loudly instead of degrading silently.
     """
     # Expressible cells run through the job-spec entry point (#556):
     # same manifest pinning, fills enforcement and canonical stats as
-    # every other platform backtest. ``cell_job_spec`` returns None for
-    # runs the spec cannot express (non-native engine, unresolvable
-    # strategy, missing/single-price data) — those keep the legacy
-    # direct engine path.
-    spec = cell_job_spec(
+    # every other platform backtest. ``probe_cell_job_spec`` returns
+    # ``(None, reason)`` for runs the spec cannot express (non-native
+    # engine, unresolvable strategy, missing/single-price data) — those
+    # keep the legacy direct engine path, with the reason recorded next
+    # to the marker.
+    spec, inexpressible_reason = probe_cell_job_spec(
         engine_name=engine_name,
         strategy=strategy_slug,
         symbol=symbol,
@@ -82,9 +86,9 @@ def _run_routed_cell(
         risk_per_trade_pct=risk_per_trade_pct,
     )
     if spec is None:
-        return None, False, True
+        return None, False, True, inexpressible_reason or ""
     try:
-        return run_cell_job(spec, data_root=DATA_DIR), False, False
+        return run_cell_job(spec, data_root=DATA_DIR), False, False, ""
     except ManifestMismatchError as exc:
         # A concurrent data refresh rewrote the manifest between
         # the spec pin and run_job's re-verify — same fallback as
@@ -95,11 +99,15 @@ def _run_routed_cell(
             "Grid cell %s/%s fell back to the legacy path: %s",
             symbol, timeframe, exc,
         )
-        return None, True, False
+        return None, True, False, ""
 
 
 def _stamp_routing_markers(
-    cell: dict[str, Any], *, pin_fallback: bool, spec_inexpressible: bool
+    cell: dict[str, Any],
+    *,
+    pin_fallback: bool,
+    spec_inexpressible: bool,
+    spec_inexpressible_reason: str = "",
 ) -> dict[str, Any]:
     """Copy the routing markers onto a cell record.
 
@@ -110,12 +118,16 @@ def _stamp_routing_markers(
     could not express this cell at all, so it ran unpinned by
     definition. Mutually exclusive with ``pin_fallback``. Markers are
     kept on error rows too — a degraded or inexpressible cell that then
-    fails must still count as unpinned.
+    fails must still count as unpinned. ``spec_inexpressible_reason``
+    records WHY the spec refused (store fault vs data shape vs
+    non-native engine) next to the marker.
     """
     if pin_fallback:
         cell["pin_fallback"] = True
     if spec_inexpressible:
         cell["spec_inexpressible"] = True
+        if spec_inexpressible_reason:
+            cell["spec_inexpressible_reason"] = spec_inexpressible_reason
     return cell
 
 
@@ -134,9 +146,15 @@ def _run_grid_cell(
     """Run a single grid cell and classify it as success / no_trades / error."""
     pin_fallback = False
     spec_inexpressible = False
+    spec_inexpressible_reason = ""
     try:
         require_generated_strategy_approval(strategy_path)
-        job_result, pin_fallback, spec_inexpressible = _run_routed_cell(
+        (
+            job_result,
+            pin_fallback,
+            spec_inexpressible,
+            spec_inexpressible_reason,
+        ) = _run_routed_cell(
             engine_name=str(getattr(engine, "name", "") or ""),
             strategy_slug=strategy_slug,
             symbol=symbol,
@@ -188,6 +206,7 @@ def _run_grid_cell(
             {"status": "error", "error": str(exc)},
             pin_fallback=pin_fallback,
             spec_inexpressible=spec_inexpressible,
+            spec_inexpressible_reason=spec_inexpressible_reason,
         )
 
     cell = _cell_from_stats(
@@ -196,7 +215,10 @@ def _run_grid_cell(
         trade_count=len(result.trades),
     )
     return _stamp_routing_markers(
-        cell, pin_fallback=pin_fallback, spec_inexpressible=spec_inexpressible
+        cell,
+        pin_fallback=pin_fallback,
+        spec_inexpressible=spec_inexpressible,
+        spec_inexpressible_reason=spec_inexpressible_reason,
     )
 
 

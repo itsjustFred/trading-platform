@@ -728,6 +728,53 @@ def test_resume_row_carries_unpinned_markers_from_the_artifact(tmp_path):
     assert record["subprocess_unpinned"] is True
 
 
+def test_resume_counts_a_markerless_legacy_artifact_as_unpinned(tmp_path):
+    """A pre-routing artifact carries NO routing marker and NO ``job_spec``
+    provenance — ``--resume`` must not launder it into a pinned cell: the
+    reused row has to carry ``reused_unpinned`` and the artifact keeps the
+    stamp so the NEXT resume still counts it."""
+    from shared.models import BacktestResult
+
+    request, artifact, _parquet = _identity_fixture(tmp_path)
+
+    record = _cell_record(request)
+
+    assert record["status"] == "skipped_existing"
+    assert record["reused_unpinned"] is True
+    persisted = BacktestResult.load(artifact)
+    assert persisted.meta.data["reused_unpinned"] is True
+
+
+def test_grid_summary_counts_reused_unpinned_cells(tmp_path, monkeypatch):
+    """The row marker must reach ``grid_summary.json``: a resumed grid
+    whose only cell is a pre-routing artifact reports
+    ``reused_unpinned_cells=1``, not zero unpinned cells."""
+    request, _artifact, _parquet = _identity_fixture(tmp_path)
+    monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda s: None)
+
+    summary = run_backtest_grid(
+        strategy=request.strategy,
+        symbols=["AAPL"],
+        timeframes=["1d"],
+        start="2024-01-01",
+        end="2024-01-05",
+        engine="native",
+        capital=10_000.0,
+        risk_pct=0.01,
+        output_dir=bg.Path(request.output_dir),
+        data_dir=request.data_dir,
+        skip_existing=True,
+        save_sqlite=False,
+    )
+
+    assert summary["reused_unpinned_cells"] == 1
+    assert summary["runs"][0]["reused_unpinned"] is True
+    # A marker-carrying or routed artifact must NOT be double-counted.
+    assert summary["pin_fallback_cells"] == 0
+    assert summary["spec_inexpressible_cells"] == 0
+    assert summary["subprocess_unpinned_cells"] == 0
+
+
 def test_subprocess_cell_is_marked_unpinned(monkeypatch, tmp_path):
     """The subprocess path never attempts ``cell_job_spec`` — every such
     cell ran without a manifest pin BY REQUESTED MODE, so its row AND its

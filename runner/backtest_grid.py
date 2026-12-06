@@ -41,7 +41,7 @@ from runner.grid_identity import (
     identity_matches,
 )
 from runner.job import ManifestMismatchError, run_job
-from runner.job_grid import ROUTING_MARKERS, cell_job_spec
+from runner.job_grid import ROUTING_MARKERS, probe_cell_job_spec
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
 from runner.stats import EXECUTION_CONTEXT_CELL_KEPT_KEYS, merge_canonical_stats
@@ -459,16 +459,41 @@ def _reuse_existing_cell_result(
                 backtest_result, start=resolved_start, end=resolved_end
             )
         merge_canonical_stats(backtest_result)
+        # An artifact carrying NO routing marker and NO routed provenance
+        # (``job_spec`` is stamped by ``run_job`` on every routed cell —
+        # see ``docs/backtest_job_spec.md``) predates routing or was
+        # written by a legacy writer: the cell ran with no manifest pin
+        # and no ``fills: bid_ask`` enforcement. Stamp
+        # ``reused_unpinned`` on the artifact BEFORE the re-save so the
+        # next ``--resume`` still counts it, and let the marker loop
+        # below copy it onto this row — otherwise a resumed grid reports
+        # zero unpinned cells for artifacts that ran entirely unpinned.
+        reused_unpinned = not any(
+            existing_meta.get(marker) for marker in ROUTING_MARKERS
+        ) and not existing_meta.get("job_spec")
+        if reused_unpinned:
+            backtest_result.meta.data = {
+                **existing_meta,
+                "reused_unpinned": True,
+            }
+            existing_meta = backtest_result.meta.data
         backtest_result.save(path)
         result.update(read_backtest_stats(path))
         # Routing provenance lives on the artifact (``pin_fallback``
         # and ``spec_inexpressible`` are stamped by the cell body,
-        # ``subprocess_unpinned`` by the subprocess stamp) — copy it
+        # ``subprocess_unpinned`` by the subprocess stamp, and
+        # ``reused_unpinned`` by the reuse decision above) — copy it
         # onto the reused row or a resumed grid would report zero
         # unpinned cells for artifacts that ran unpinned.
         for marker in ROUTING_MARKERS:
             if existing_meta.get(marker):
                 result[marker] = True
+        # ``spec_inexpressible_reason`` is provenance DETAIL, not a
+        # marker — copy it next to the marker it explains.
+        if existing_meta.get("spec_inexpressible_reason"):
+            result["spec_inexpressible_reason"] = existing_meta[
+                "spec_inexpressible_reason"
+            ]
         result.update(
             {
                 "status": "skipped_existing",
@@ -713,6 +738,7 @@ def _stamp_cell_provenance(
     *,
     pin_fallback: bool,
     spec_inexpressible: bool,
+    spec_inexpressible_reason: str = "",
 ) -> None:
     """Stamp the routing markers and the #130 slippage note on the artifact."""
     if pin_fallback:
@@ -725,6 +751,13 @@ def _stamp_cell_provenance(
         # must show the cell ran without a manifest pin, and ``--resume``
         # rebuilds the row marker from it.
         backtest_result.meta.data["spec_inexpressible"] = True
+        # WHY the spec refused — next to the marker, so a store/probe
+        # fault stays distinguishable from a designed legacy engine or
+        # an unpinnable data shape after the fact.
+        if spec_inexpressible_reason:
+            backtest_result.meta.data["spec_inexpressible_reason"] = (
+                spec_inexpressible_reason
+            )
     # #130: engines outside the slippage scope record an explicit "not
     # modeled" note on every cell artifact — the same record `runner.cli
     # run` writes — never silence. Slippage-capable engines (native)
@@ -771,6 +804,9 @@ def _finalize_cell_artifact(
         request.engine,
         pin_fallback=bool(routing.get("pin_fallback")),
         spec_inexpressible=bool(routing.get("spec_inexpressible")),
+        spec_inexpressible_reason=str(
+            routing.get("spec_inexpressible_reason") or ""
+        ),
     )
     # ``attach_daily_equity`` is NOT idempotent: a second pass feeds the
     # curve the first pass adopted (calendar fill or reconciled engine
@@ -817,7 +853,7 @@ def _resolve_cell_dates(request: CellRequest, normalized_timeframe: str) -> tupl
 
 
 def _run_backtest_in_process_body(
-    request: CellRequest, routing: dict[str, bool] | None = None
+    request: CellRequest, routing: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """Run the engine for one cell and persist the result.
 
@@ -864,7 +900,7 @@ def _run_backtest_in_process_body(
     # itself (``_engine_parameters``), exactly like ``resolve_strategy_
     # parameters`` does for the legacy config.
     logger.info("Running grid cell: engine=%s strategy=%s symbol=%s timeframe=%s", request.engine, strategy, symbol, timeframe)
-    spec = cell_job_spec(
+    spec, inexpressible_reason = probe_cell_job_spec(
         engine_name=request.engine,
         strategy=strategy,
         symbol=symbol,
@@ -882,6 +918,9 @@ def _run_backtest_in_process_body(
     spec_inexpressible = spec is None
     if spec_inexpressible:
         routing["spec_inexpressible"] = True
+        # WHY the spec refused — ``store_fault`` is a degraded pin
+        # guarantee, not the same design decision as ``data_shape``.
+        routing["spec_inexpressible_reason"] = inexpressible_reason
     backtest_result = (
         None
         if spec is None
@@ -918,6 +957,14 @@ def _run_backtest_in_process_body(
         # spec — a distinct marker so --subprocess grids do not inflate
         # this count).
         **({"spec_inexpressible": True} if spec_inexpressible else {}),
+        # Recorded next to the marker on BOTH the row and the artifact —
+        # a store/probe fault must be distinguishable from a designed
+        # legacy engine or an unpinnable data shape.
+        **(
+            {"spec_inexpressible_reason": routing["spec_inexpressible_reason"]}
+            if spec_inexpressible
+            else {}
+        ),
     }
 
 
@@ -934,7 +981,7 @@ def run_one_backtest_in_process(request: CellRequest, cell: dict[str, Any] | Non
         return result
 
     # Routing markers survive a failed row, like grid_tester/backtest_matrix.
-    routing: dict[str, bool] = {}
+    routing: dict[str, Any] = {}
     try:
         result.update(_run_backtest_in_process_body(request, routing))
         result.update(read_backtest_stats(Path(result["output"])))
@@ -1280,6 +1327,21 @@ def run_backtest_grid(
     summary["subprocess_unpinned_cells"] = sum(
         1 for row in rows if row.get("subprocess_unpinned")
     )
+    # ``--resume`` cells whose artifact predates routing (no marker, no
+    # ``job_spec`` provenance): they ran with no manifest pin and no
+    # ``fills: bid_ask`` enforcement, so they count as unpinned too —
+    # counted separately because the run itself was not degraded, only
+    # its provenance is missing.
+    summary["reused_unpinned_cells"] = sum(
+        1 for row in rows if row.get("reused_unpinned")
+    )
+    if summary["reused_unpinned_cells"]:
+        logger.warning(
+            "backtest_grid: %d/%d cells were reused from pre-routing "
+            "artifacts with no manifest pin and no bid_ask enforcement",
+            summary["reused_unpinned_cells"],
+            summary["requested"],
+        )
     if summary["spec_inexpressible_cells"]:
         # An unpinned grid must be loud, not just countable.
         logger.warning(

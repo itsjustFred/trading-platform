@@ -440,6 +440,94 @@ def test_cell_job_spec_none_for_unparseable_window(store, start, end):
     assert cell_job_spec(**_cell_kwargs(data_root, start=start, end=end)) is None
 
 
+# ─── spec_inexpressible_reason ───────────────────────────────────────────────
+
+
+def test_probe_cell_job_spec_returns_spec_and_no_reason(store):
+    data_root, _sha = store
+    spec, reason = job_grid.probe_cell_job_spec(**_cell_kwargs(data_root))
+    assert spec is not None
+    assert reason is None
+
+
+@pytest.mark.parametrize(
+    "overrides,expected",
+    [
+        ({"engine_name": "lean"}, "engine_not_expressible"),
+        ({"strategy": "no_such_strategy"}, "strategy_unresolvable"),
+        ({"symbol": "NOSUCH"}, "data_shape"),
+        ({"start": "", "end": "2024-06-30"}, "window_unparseable"),
+        ({"warmup_start": "not-a-date"}, "spec_invalid"),
+    ],
+)
+def test_probe_cell_job_spec_reason_per_refusal(store, overrides, expected):
+    """Every ``cell_job_spec`` refusal carries its reason code — a store
+    or probe fault must stay distinguishable from a designed legacy
+    engine or an unpinnable data shape on the cell row and artifact."""
+    data_root, _sha = store
+    spec, reason = job_grid.probe_cell_job_spec(
+        **_cell_kwargs(data_root, **overrides)
+    )
+    assert spec is None
+    assert reason == expected
+
+
+def test_probe_cell_job_spec_reason_single_price_store(single_price_store):
+    """A populated frame ``fills: bid_ask`` cannot run on is a DATA
+    verdict, not a fault."""
+    spec, reason = job_grid.probe_cell_job_spec(
+        **_cell_kwargs(single_price_store)
+    )
+    assert spec is None
+    assert reason == "data_shape"
+
+
+def test_probe_cell_job_spec_reason_intrabar_other_source(tmp_path):
+    """The pinned ``data.source`` cannot express an intrabar dataset
+    stored only under another source — again a data verdict."""
+    data_root = _intrabar_store(tmp_path, "other_src")
+    spec, reason = job_grid.probe_cell_job_spec(
+        **_cell_kwargs(data_root, modeling_resolution="1m")
+    )
+    assert spec is None
+    assert reason == "data_shape"
+
+
+def test_probe_cell_job_spec_reason_store_fault(store, monkeypatch):
+    """A RAISED store/probe fault is ``store_fault`` — degraded pin
+    coverage, NOT a data verdict and NOT a cell failure (the decided
+    disposition: the cell still marks inexpressible and runs legacy)."""
+    data_root, _sha = store
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("unexpected store fault")
+
+    monkeypatch.setattr(job_grid.ohlcv_store, "find_dataset", _boom)
+    spec, reason = job_grid.probe_cell_job_spec(**_cell_kwargs(data_root))
+    assert spec is None
+    assert reason == "store_fault"
+
+
+def test_probe_cell_job_spec_reason_parity_probe_fault(store, monkeypatch):
+    """The pinned-source parity probe faulting AFTER the data pin
+    succeeded is still ``store_fault`` — the cell keeps its legacy path
+    (decided disposition) but the reason records the degradation."""
+    data_root, _sha = store
+    real_find = job_grid.ohlcv_store.find_dataset
+    calls = {"n": 0}
+
+    def _flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] > 1:  # pin probe passed; parity probe faults
+            raise RuntimeError("parity probe fault")
+        return real_find(*args, **kwargs)
+
+    monkeypatch.setattr(job_grid.ohlcv_store, "find_dataset", _flaky)
+    spec, reason = job_grid.probe_cell_job_spec(**_cell_kwargs(data_root))
+    assert spec is None
+    assert reason == "store_fault"
+
+
 # ─── Differential: job path vs legacy engine path ────────────────────────────
 
 
@@ -623,12 +711,17 @@ def test_grid_cell_payload_matches_legacy(monkeypatch):
     assert len(stats_calls) == 1
     assert "spec_inexpressible" not in routed
 
-    monkeypatch.setattr(grid_tester_module, "cell_job_spec", lambda **kw: None)
+    monkeypatch.setattr(
+        grid_tester_module, "probe_cell_job_spec",
+        lambda **kw: (None, "test_forced"),
+    )
     legacy = grid_tester_module._run_grid_cell(engine, strategy_path, **kwargs)
 
     # ``spec_inexpressible`` is routing provenance, not market data — the
-    # forced-legacy cell carries it, the routed one does not.
+    # forced-legacy cell carries it (and the probe's reason next to it),
+    # the routed one does not.
     assert legacy.pop("spec_inexpressible") is True
+    assert legacy.pop("spec_inexpressible_reason") == "test_forced"
     assert routed == legacy
 
 
@@ -710,15 +803,18 @@ def test_grid_cell_engine_run_request_matches_between_paths(monkeypatch):
     legacy_requests, routed_requests = _capture_engine_run_requests(
         monkeypatch, grid_tester_module
     )
-    real_cell_job_spec = grid_tester_module.cell_job_spec
+    real_cell_job_spec = grid_tester_module.probe_cell_job_spec
 
     routed = grid_tester_module._run_grid_cell(engine, strategy_path, **kwargs)
     assert routed["status"] == "success", routed
 
-    monkeypatch.setattr(grid_tester_module, "cell_job_spec", lambda **kw: None)
+    monkeypatch.setattr(
+        grid_tester_module, "probe_cell_job_spec",
+        lambda **kw: (None, "test_forced"),
+    )
     legacy = grid_tester_module._run_grid_cell(engine, strategy_path, **kwargs)
     assert legacy["status"] == "success", legacy
-    monkeypatch.setattr(grid_tester_module, "cell_job_spec", real_cell_job_spec)
+    monkeypatch.setattr(grid_tester_module, "probe_cell_job_spec", real_cell_job_spec)
 
     assert len(legacy_requests) == len(routed_requests) == 1
     _assert_engine_run_requests_match(legacy_requests[0], routed_requests[0])
@@ -767,13 +863,15 @@ def test_matrix_cell_payloads_match_legacy(monkeypatch, tmp_path):
     assert routed["spec_inexpressible_cells"] == 0
     assert "spec_inexpressible" not in routed_cell
 
-    monkeypatch.setattr(matrix_module, "cell_job_spec", lambda **kw: None)
+    monkeypatch.setattr(matrix_module, "probe_cell_job_spec", lambda **kw: (None, "test_forced"))
     legacy = _run_grid()
     legacy_cell = legacy["results"]["JGRIDMX"]["1h"]
 
-    # ``spec_inexpressible`` is routing provenance, not market data.
+    # ``spec_inexpressible`` is routing provenance, not market data —
+    # same for the recorded reason next to it.
     assert legacy["spec_inexpressible_cells"] == 1
     assert legacy_cell.pop("spec_inexpressible") is True
+    assert legacy_cell.pop("spec_inexpressible_reason") == "test_forced"
     assert routed_cell == legacy_cell
 
 
@@ -799,7 +897,7 @@ def test_matrix_cell_engine_run_request_matches_between_paths(
     legacy_requests, routed_requests = _capture_engine_run_requests(
         monkeypatch, matrix_module
     )
-    real_cell_job_spec = matrix_module.cell_job_spec
+    real_cell_job_spec = matrix_module.probe_cell_job_spec
 
     def _run_grid():
         return matrix_module.run_strategy_grid(
@@ -815,11 +913,11 @@ def test_matrix_cell_engine_run_request_matches_between_paths(
     routed_cell = routed["results"]["JGRIDMXREQ"]["1h"]
     assert routed_cell["status"] == "success", routed_cell
 
-    monkeypatch.setattr(matrix_module, "cell_job_spec", lambda **kw: None)
+    monkeypatch.setattr(matrix_module, "probe_cell_job_spec", lambda **kw: (None, "test_forced"))
     legacy = _run_grid()
     legacy_cell = legacy["results"]["JGRIDMXREQ"]["1h"]
     assert legacy_cell["status"] == "success", legacy_cell
-    monkeypatch.setattr(matrix_module, "cell_job_spec", real_cell_job_spec)
+    monkeypatch.setattr(matrix_module, "probe_cell_job_spec", real_cell_job_spec)
 
     assert len(legacy_requests) == len(routed_requests) == 1
     _assert_engine_run_requests_match(legacy_requests[0], routed_requests[0])
@@ -1520,7 +1618,7 @@ def test_backtest_grid_cell_attaches_daily_equity_exactly_once(
     assert "equity_frequency" in routed_payload["meta"]["data"]
 
     # Legacy path: the cell body owns the single attach.
-    monkeypatch.setattr(bg, "cell_job_spec", lambda **kwargs: None)
+    monkeypatch.setattr(bg, "probe_cell_job_spec", lambda **kwargs: (None, "test_forced"))
     legacy = _run_cell(tmp_path / "legacy")
     assert legacy["status"] == "ok", legacy.get("error")
     assert calls == 1
@@ -1832,19 +1930,26 @@ def test_no_runner_reads_canonical_stats_off_a_job_result():
 
     import runner.backtest_grid as grid_module
 
-    # Scan EVERY runner module that can hold a JobResult — a hard-coded
+    # Scan EVERY package that can hold a JobResult — a hard-coded
     # module list is exactly how a fourth cell runner would slip past,
-    # and so is a non-recursive scan: a consumer in a runner SUBpackage
-    # (runner/engines/, runner/engine_pkg/) would otherwise be invisible
-    # (pre-mortem on #589).
-    runner_dir = Path(grid_module.__file__).resolve().parent
+    # and so is a scan limited to ``runner/``: a consumer in
+    # ``scheduler/``, ``scripts/`` or ``viewer/`` would otherwise be
+    # invisible (pre-mortem on #589).
+    repo_root = Path(grid_module.__file__).resolve().parent.parent
     modules = []
-    for path in sorted(runner_dir.rglob("*.py")):
-        if "__pycache__" in path.parts:
+    scanned_roots = []
+    for package in ("runner", "scheduler", "scripts", "viewer"):
+        package_dir = repo_root / package
+        if not package_dir.is_dir():
             continue
-        source = path.read_text()
-        if re.search(r"\b(run_job|run_cell_job|JobResult)\b", source):
-            modules.append((path.stem, source))
+        scanned_roots.append(package)
+        for path in sorted(package_dir.rglob("*.py")):
+            if "__pycache__" in path.parts:
+                continue
+            source = path.read_text()
+            if re.search(r"\b(run_job|run_cell_job|JobResult)\b", source):
+                modules.append((path.stem, source))
+    assert set(scanned_roots) >= {"runner"}
     assert {name for name, _ in modules} >= {
         "backtest_grid",
         "backtest_matrix",
@@ -2029,7 +2134,7 @@ def test_backtest_grid_cell_marks_spec_inexpressible(
 
     data_root, _sha = store
     monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: {})
-    monkeypatch.setattr(bg, "cell_job_spec", lambda **kw: None)
+    monkeypatch.setattr(bg, "probe_cell_job_spec", lambda **kw: (None, "test_forced"))
 
     strategy_path = str(rjob.resolve_strategy_path("example_sma"))
     request = bg.CellRequest(
@@ -2050,13 +2155,17 @@ def test_backtest_grid_cell_marks_spec_inexpressible(
 
     assert record["status"] == "ok", record.get("error")
     assert record["spec_inexpressible"] is True
+    assert record["spec_inexpressible_reason"] == "test_forced"
     assert "pin_fallback" not in record
     # The artifact carries the same stamp so a later ``--resume`` can
-    # rebuild the row marker instead of reporting the cell as pinned.
+    # rebuild the row marker instead of reporting the cell as pinned —
+    # and the reason next to it, so a store fault stays distinguishable
+    # from a designed legacy engine after the fact.
     from shared.models import BacktestResult
 
     artifact = BacktestResult.load(Path(record["output"]))
     assert artifact.meta.data["spec_inexpressible"] is True
+    assert artifact.meta.data["spec_inexpressible_reason"] == "test_forced"
 
 
 def test_routed_and_legacy_cells_build_identical_engine_run_requests(
@@ -2077,7 +2186,7 @@ def test_routed_and_legacy_cells_build_identical_engine_run_requests(
     legacy_requests, routed_requests = _capture_engine_run_requests(
         monkeypatch, bg
     )
-    real_cell_job_spec = bg.cell_job_spec
+    real_cell_job_spec = bg.probe_cell_job_spec
 
     strategy_path = str(rjob.resolve_strategy_path("example_sma"))
 
@@ -2099,11 +2208,11 @@ def test_routed_and_legacy_cells_build_identical_engine_run_requests(
             save_sqlite=False,
         )
 
-    monkeypatch.setattr(bg, "cell_job_spec", lambda **kw: None)
+    monkeypatch.setattr(bg, "probe_cell_job_spec", lambda **kw: (None, "test_forced"))
     legacy_record = bg.run_one_backtest_in_process(_request(tmp_path / "legacy"))
     assert legacy_record["status"] == "ok", legacy_record.get("error")
 
-    monkeypatch.setattr(bg, "cell_job_spec", real_cell_job_spec)
+    monkeypatch.setattr(bg, "probe_cell_job_spec", real_cell_job_spec)
     routed_record = bg.run_one_backtest_in_process(_request(tmp_path / "routed"))
     assert routed_record["status"] == "ok", routed_record.get("error")
 
@@ -2371,7 +2480,7 @@ def test_matrix_grid_warns_on_spec_inexpressible_cells(
             return SimpleNamespace(stats={"total_trades": 0}, trades=[])
 
     engine = FakeEngine()
-    monkeypatch.setattr(matrix_module, "cell_job_spec", lambda **kw: None)
+    monkeypatch.setattr(matrix_module, "probe_cell_job_spec", lambda **kw: (None, "test_forced"))
     monkeypatch.setattr(matrix_module, "get_engine", lambda name: engine)
     monkeypatch.setattr(
         matrix_module, "GRID_RESULTS_DIR", tmp_path / "grid_results"
@@ -2495,10 +2604,10 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
         return bg.run_one_backtest_in_process(request)
 
     run_id = bg.build_run_id(strategy_path, symbol, "1h")
-    real_cell_job_spec = bg.cell_job_spec
+    real_cell_job_spec = bg.probe_cell_job_spec
 
     # ── Legacy path ────────────────────────────────────────────────────
-    monkeypatch.setattr(bg, "cell_job_spec", lambda **kwargs: None)
+    monkeypatch.setattr(bg, "probe_cell_job_spec", lambda **kwargs: (None, "test_forced"))
     legacy_record = _run_cell(tmp_path / "legacy")
     assert legacy_record["status"] == "ok", legacy_record.get("error")
     legacy_payload = json.loads(Path(legacy_record["output"]).read_text())
@@ -2507,7 +2616,7 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
     # ── Job path ───────────────────────────────────────────────────────
     # Re-set the real adapter (NOT monkeypatch.undo(): that would also
     # revert the isolated_db engine swap this test depends on).
-    monkeypatch.setattr(bg, "cell_job_spec", real_cell_job_spec)
+    monkeypatch.setattr(bg, "probe_cell_job_spec", real_cell_job_spec)
     job_record = _run_cell(tmp_path / "job")
     assert job_record["status"] == "ok", job_record.get("error")
     job_payload = json.loads(Path(job_record["output"]).read_text())
@@ -2545,8 +2654,15 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
     job_data = job_meta.pop("data")
     # Routing-provenance stamps are cell-runner metadata, not market data:
     # the forced-legacy run is spec-inexpressible by construction while
-    # the routed run is pinned, so the markers legitimately differ.
-    for marker in ("pin_fallback", "spec_inexpressible", "subprocess_unpinned"):
+    # the routed run is pinned, so the markers — and the inexpressibility
+    # reason recorded next to them — legitimately differ.
+    for marker in (
+        "pin_fallback",
+        "spec_inexpressible",
+        "spec_inexpressible_reason",
+        "subprocess_unpinned",
+        "reused_unpinned",
+    ):
         legacy_data.pop(marker, None)
         job_data.pop(marker, None)
     assert legacy_meta == job_meta
@@ -2578,7 +2694,13 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
     ) = job_sqlite
     assert legacy_trades == job_trades
     assert legacy_equity == job_equity
-    for marker in ("pin_fallback", "spec_inexpressible", "subprocess_unpinned"):
+    for marker in (
+        "pin_fallback",
+        "spec_inexpressible",
+        "spec_inexpressible_reason",
+        "subprocess_unpinned",
+        "reused_unpinned",
+    ):
         legacy_row_data.pop(marker, None)
         job_row_data.pop(marker, None)
     for key, value in legacy_row_data.items():

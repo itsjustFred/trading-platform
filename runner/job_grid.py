@@ -66,12 +66,39 @@ from shared.strategy_registry import (
 _JOB_EXPRESSIBLE_ENGINES = frozenset({"native", "platform"})
 
 #: Routing-provenance markers a grid cell artifact/row may carry — ONE
-#: list every consumer reads: ``backtest_grid._init_cell_result`` copies
-#: them onto ``--resume`` rows, ``backtest_matrix.write_matrix_csv``
+#: list every consumer reads: ``backtest_grid._reuse_existing_cell_result``
+#: copies them onto ``--resume`` rows, ``backtest_matrix.write_matrix_csv``
 #: emits them as columns, and the grid summaries count the spec-failure
 #: pair. Adding a marker here without wiring it everywhere fails the
 #: round-trip guard test, not a ``DictWriter`` at summary time.
-ROUTING_MARKERS = ("pin_fallback", "spec_inexpressible", "subprocess_unpinned")
+#: ``reused_unpinned`` is the odd one out: it is stamped at REUSE time on
+#: an artifact that predates routing (no marker, no ``job_spec``
+#: provenance), never by a cell run.
+ROUTING_MARKERS = (
+    "pin_fallback",
+    "spec_inexpressible",
+    "subprocess_unpinned",
+    "reused_unpinned",
+)
+
+#: ``spec_inexpressible_reason`` values ``probe_cell_job_spec`` reports —
+#: WHY the spec refused the cell, recorded next to the
+#: ``spec_inexpressible`` marker so a degraded pin guarantee (a store or
+#: probe fault) is distinguishable from a design decision (non-native
+#: engine) or a data verdict (single-price frame, missing dataset):
+#:
+#: - ``engine_not_expressible``: engine outside ``_JOB_EXPRESSIBLE_ENGINES``.
+#: - ``strategy_unresolvable``: no registry entry, path outside the
+#:   strategies tree, or a slug round-trip collision.
+#: - ``window_unparseable``: ``start``/``end`` are not ISO dates.
+#: - ``store_fault``: an ``ohlcv_store``/manifest/frame read RAISED —
+#:   transient, not a verdict on the data; the legacy path re-reads the
+#:   same store and reports its own error.
+#: - ``data_shape``: the data legitimately cannot carry the pin —
+#:   missing dataset, no source, a single-price frame the ``bid_ask``
+#:   fill model cannot run on, or an intrabar timeframe the pinned
+#:   source does not select.
+#: - ``spec_invalid``: the assembled ``JobSpec`` failed validation.
 
 
 def _spec_strategy_entry(strategy: str) -> StrategyEntry | None:
@@ -120,37 +147,44 @@ def _cell_data_pin(
     timeframe: str,
     range_start: date,
     range_end: date,
-) -> tuple[str, str] | None:
+) -> tuple[tuple[str, str] | None, str | None]:
     """The ``(source, manifest_sha)`` pin for one cell's dataset, or ``None``.
 
-    Returns ``None`` for every data-shape problem the spec would refuse —
-    missing dataset, unreadable manifest, or a frame ``fills: bid_ask``
-    cannot be enforced on — so the caller keeps its legacy path and lets it
-    produce its own error/success exactly as before.
+    Returns ``((source, manifest_sha), None)`` on success and
+    ``(None, reason)`` for every refusal — the reason is one of the
+    ``spec_inexpressible_reason`` codes above (``store_fault`` for a
+    raised store/probe fault, ``data_shape`` for a dataset the pin
+    legitimately cannot cover). Returning ``None`` for every
+    data-shape problem the spec would refuse — missing dataset,
+    unreadable manifest, or a frame ``fills: bid_ask`` cannot be
+    enforced on — lets the caller keep its legacy path and produce its
+    own error/success exactly as before.
     """
     try:
         entry = ohlcv_store.find_dataset(root, symbol, timeframe)
     except Exception:  # noqa: BLE001  # except-kind: best-effort - any store fault means inexpressible
-        return None
+        return None, "store_fault"
     if entry is None:
-        return None
+        return None, "data_shape"
     source = str(entry.source or "").strip()
     if not source:
-        return None
+        return None, "data_shape"
     try:
         manifest_sha = manifest_sha256(root, source)
     except JobSpecError:
-        return None
+        # An unreadable manifest is a store fault, not a data verdict —
+        # the same transient class the parity probe reports.
+        return None, "store_fault"
     # ``fills: bid_ask`` is enforced by run_job; probe the same frame now so
     # a single-price feed keeps the legacy path instead of failing the cell.
     # An empty frame is not a refusal (the engine reports no-data itself).
     try:
         two_sided = _frame_has_two_sided_prices(entry, range_start, range_end)
     except Exception:  # noqa: BLE001  # except-kind: best-effort - any read fault means inexpressible
-        return None
+        return None, "store_fault"
     if not two_sided:
-        return None
-    return source, manifest_sha
+        return None, "data_shape"
+    return (source, manifest_sha), None
 
 
 def _frame_has_two_sided_prices(
@@ -182,6 +216,30 @@ def _pinned_source_matches_legacy(
 ) -> bool:
     """Whether the pinned ``source`` selects the same datasets the legacy cell loads.
 
+    Boolean wrapper over :func:`_pinned_source_mismatch_reason` — kept for
+    callers/tests that only need the verdict.
+    """
+    return (
+        _pinned_source_mismatch_reason(
+            root, symbol, timeframe, modeling_resolution, source,
+            range_start, range_end,
+        )
+        is None
+    )
+
+
+def _pinned_source_mismatch_reason(
+    root: Path,
+    symbol: str,
+    timeframe: str,
+    modeling_resolution: str,
+    source: str,
+    range_start: date,
+    range_end: date,
+) -> str | None:
+    """``None`` when the pinned ``source`` selects the same datasets the
+    legacy cell loads, else the ``spec_inexpressible_reason`` code.
+
     A job spec pins ONE data source; the legacy cell resolves every
     timeframe unfiltered. The spec can only express the run when the
     pinned source selects the SAME dataset the legacy path would load -
@@ -208,16 +266,16 @@ def _pinned_source_matches_legacy(
                 pinned_entry is None
                 or pinned_entry.path.resolve() != legacy_entry.path.resolve()
             ):
-                return False
+                return "data_shape"
             if candidate == timeframe:
                 continue  # two-sidedness already probed by ``_cell_data_pin``
             if not _frame_has_two_sided_prices(
                 pinned_entry, range_start, range_end
             ):
-                return False
+                return "data_shape"
     except Exception:  # noqa: BLE001  # except-kind: best-effort - any store fault means inexpressible
-        return False
-    return True
+        return "store_fault"
+    return None
 
 
 def cell_job_spec(
@@ -239,6 +297,54 @@ def cell_job_spec(
 ) -> JobSpec | None:
     """Express one grid cell as a single-job spec, or ``None``.
 
+    Thin wrapper over :func:`probe_cell_job_spec` for callers that only
+    need the verdict; cell runners that record WHY a cell is
+    inexpressible call the probe directly.
+    """
+    return probe_cell_job_spec(
+        engine_name=engine_name,
+        strategy=strategy,
+        symbol=symbol,
+        timeframe=timeframe,
+        start=start,
+        end=end,
+        params=params,
+        capital=capital,
+        risk_per_trade_pct=risk_per_trade_pct,
+        max_position_exposure_pct=max_position_exposure_pct,
+        max_leverage=max_leverage,
+        modeling_resolution=modeling_resolution,
+        warmup_start=warmup_start,
+        data_root=data_root,
+    )[0]
+
+
+def probe_cell_job_spec(
+    *,
+    engine_name: str,
+    strategy: str,
+    symbol: str,
+    timeframe: str,
+    start: str,
+    end: str,
+    params: dict[str, Any] | None = None,
+    capital: float = 100_000.0,
+    risk_per_trade_pct: float | None = None,
+    max_position_exposure_pct: float | None = None,
+    max_leverage: float | None = None,
+    modeling_resolution: str = "main_timeframe",
+    warmup_start: str = "",
+    data_root: str | Path = "",
+) -> tuple[JobSpec | None, str | None]:
+    """Express one grid cell as a single-job spec, or ``None`` + reason.
+
+    Returns ``(spec, None)`` when the cell is expressible and
+    ``(None, reason)`` otherwise — ``reason`` is one of the
+    ``spec_inexpressible_reason`` codes documented at
+    ``ROUTING_MARKERS`` so the cell row and artifact can record WHY the
+    spec refused (a ``store_fault`` is a degraded pin guarantee, NOT the
+    same design decision as ``engine_not_expressible``/``data_shape``).
+
     ``None`` means "the spec cannot express this run" — the caller must
     keep its legacy direct engine path. Data-shape problems the spec
     WOULD refuse (missing dataset, single-price frame, unreadable
@@ -255,14 +361,14 @@ def cell_job_spec(
     ``EngineRunRequest`` omits the field), ``backtest_grid`` through its
     own explicit ``intrabar_resolution or "open_close"`` argument.
     ``warmup_start`` passes through to the spec verbatim; an invalid value
-    fails validation and returns ``None`` (the cell keeps its legacy path,
-    which has no warmup knob either).
+    fails validation and returns ``(None, "spec_invalid")`` (the cell
+    keeps its legacy path, which has no warmup knob either).
     """
     if str(engine_name or "").strip().lower() not in _JOB_EXPRESSIBLE_ENGINES:
-        return None
+        return None, "engine_not_expressible"
     entry = _spec_strategy_entry(strategy)
     if entry is None:
-        return None
+        return None, "strategy_unresolvable"
     # The spec carries only the slug; ``run_job`` resolves it through
     # ``find_strategy_entry``, which returns the FIRST alias match. Two
     # same-stem files in different directories share a slug — without
@@ -276,57 +382,63 @@ def cell_job_spec(
         # dir cannot fake a slug collision (or hide a real one).
         or resolved_entry.file_path.resolve() != entry.file_path.resolve()
     ):
-        return None
+        return None, "strategy_unresolvable"
     slug = entry.slug
     range_start = _iso_date(start)
     range_end = _iso_date(end)
     if range_start is None or range_end is None:
-        return None
+        return None, "window_unparseable"
 
     root = Path(data_root) if str(data_root or "").strip() else DATA_DIR
-    pin = _cell_data_pin(root, symbol, timeframe, range_start, range_end)
+    pin, pin_reason = _cell_data_pin(
+        root, symbol, timeframe, range_start, range_end
+    )
     if pin is None:
-        return None
+        return None, pin_reason
     source, manifest_sha = pin
 
-    if not _pinned_source_matches_legacy(
+    parity_reason = _pinned_source_mismatch_reason(
         root, symbol, timeframe, modeling_resolution, source,
         range_start, range_end,
-    ):
-        return None
+    )
+    if parity_reason is not None:
+        return None, parity_reason
 
     try:
-        return JobSpec.model_validate(
-            {
-                "version": 1,
-                "strategy": slug,
-                "engine": "platform",
-                "params": dict(params or {}),
-                "symbols": [str(symbol)],
-                "timeframes": [str(timeframe)],
-                "range": {
-                    "from": range_start.isoformat(),
-                    "to": range_end.isoformat(),
-                },
-                # ``root`` records the store the pin was taken against;
-                # ``run_job`` refuses the spec if it is run against a
-                # different root, so pin-root and run-root cannot diverge.
-                "data": {
-                    "source": source,
-                    "manifest_sha": manifest_sha,
-                    "root": str(root),
-                },
-                "fills": "bid_ask",
-                "initial_capital": float(capital),
-                "risk_per_trade_pct": risk_per_trade_pct,
-                "max_position_exposure_pct": max_position_exposure_pct,
-                "max_leverage": max_leverage,
-                "modeling_resolution": modeling_resolution,
-                "warmup_start": warmup_start,
-            }
+        return (
+            JobSpec.model_validate(
+                {
+                    "version": 1,
+                    "strategy": slug,
+                    "engine": "platform",
+                    "params": dict(params or {}),
+                    "symbols": [str(symbol)],
+                    "timeframes": [str(timeframe)],
+                    "range": {
+                        "from": range_start.isoformat(),
+                        "to": range_end.isoformat(),
+                    },
+                    # ``root`` records the store the pin was taken against;
+                    # ``run_job`` refuses the spec if it is run against a
+                    # different root, so pin-root and run-root cannot diverge.
+                    "data": {
+                        "source": source,
+                        "manifest_sha": manifest_sha,
+                        "root": str(root),
+                    },
+                    "fills": "bid_ask",
+                    "initial_capital": float(capital),
+                    "risk_per_trade_pct": risk_per_trade_pct,
+                    "max_position_exposure_pct": max_position_exposure_pct,
+                    "max_leverage": max_leverage,
+                    "modeling_resolution": modeling_resolution,
+                    "warmup_start": warmup_start,
+                }
+            ),
+            None,
         )
     except (ValueError, TypeError):
-        return None
+        return None, "spec_invalid"
 
 
 def cell_stats(job_result: JobResult) -> dict[str, Any]:

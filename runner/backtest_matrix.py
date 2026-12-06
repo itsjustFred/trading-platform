@@ -46,7 +46,12 @@ from runner.engines.base import (
     resolve_strategy_parameters,
 )
 from runner.job import ManifestMismatchError
-from runner.job_grid import ROUTING_MARKERS, cell_job_spec, cell_stats, run_cell_job
+from runner.job_grid import (
+    ROUTING_MARKERS,
+    cell_stats,
+    probe_cell_job_spec,
+    run_cell_job,
+)
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import assert_slippage_supported
 from shared.backtest_store import save_grid_result
@@ -112,10 +117,12 @@ def run_strategy_grid(
             # Try to run backtest
             pin_fallback = False
             spec_inexpressible = False
+            spec_inexpressible_reason = ""
             try:
                 # Expressible cells run through the job-spec entry point
-                # (#556); inexpressible ones keep the direct engine path.
-                spec = cell_job_spec(
+                # (#556); inexpressible ones keep the direct engine path,
+                # with the probe's reason recorded next to the marker.
+                spec, inexpressible_reason = probe_cell_job_spec(
                     engine_name=engine_name,
                     strategy=strategy_slug,
                     symbol=symbol,
@@ -127,6 +134,7 @@ def run_strategy_grid(
                 )
                 job_result = None
                 spec_inexpressible = spec is None
+                spec_inexpressible_reason = inexpressible_reason or ""
                 if spec is not None:
                     try:
                         job_result = run_cell_job(spec, data_root=DATA_DIR)
@@ -165,11 +173,15 @@ def run_strategy_grid(
                             end_date=end,
                             initial_capital=capital,
                             risk_per_trade_pct=risk_per_trade_pct,
-                            # Same resolution ``run_job`` applies for a
-                            # routed cell — STRATEGY_META.parameters
+                            # The parameter resolution the grid runners
+                            # have always used — STRATEGY_META.parameters
                             # defaults merged under the (empty) cell
-                            # params — so routed and legacy cells hand
-                            # the engine identical parameters.
+                            # params — which ``probe_cell_job_spec``
+                            # reproduces for a routed cell (raw params
+                            # forwarded, ``modeling_resolution`` pinned to
+                            # the historical ``"main_timeframe"``), so
+                            # routed and legacy cells hand the engine
+                            # identical parameters.
                             parameters=resolve_strategy_parameters(
                                 entry.file_path, {}
                             ),
@@ -212,9 +224,15 @@ def run_strategy_grid(
                     cell["pin_fallback"] = True
                 # Routing provenance: the spec could not express this
                 # cell at all, so it ran unpinned by definition.
-                # Mutually exclusive with ``pin_fallback``.
+                # Mutually exclusive with ``pin_fallback``. The reason
+                # (store fault vs data shape vs non-native engine) is
+                # recorded next to the marker.
                 if spec_inexpressible:
                     cell["spec_inexpressible"] = True
+                    if spec_inexpressible_reason:
+                        cell["spec_inexpressible_reason"] = (
+                            spec_inexpressible_reason
+                        )
                 results_matrix[symbol][timeframe] = cell
             except Exception as e:  # except-kind: loop-survival - error recorded in output
                 logger.exception("Matrix cell failed: %s/%s", symbol, timeframe)
@@ -229,6 +247,10 @@ def run_strategy_grid(
                     error_cell["pin_fallback"] = True
                 if spec_inexpressible:
                     error_cell["spec_inexpressible"] = True
+                    if spec_inexpressible_reason:
+                        error_cell["spec_inexpressible_reason"] = (
+                            spec_inexpressible_reason
+                        )
                 results_matrix[symbol][timeframe] = error_cell
 
     inexpressible = sum(
