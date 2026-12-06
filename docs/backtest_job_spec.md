@@ -422,6 +422,15 @@ not assume key-set equality across routed and legacy cells in one grid;
 the venue-context keys inside `execution_context` are stripped before
 the cell's stats are computed so both paths annualise identically.
 
+This holds for in-process grids only. A `--subprocess` cell runs through
+`runner.cli`, which writes `execution_context` under the full CLI
+persisted-meta contract — venue keys (`data_dir`, `data_source`) intact,
+no strip is applied — so a subprocess cell annualises Sharpe/Sortino
+under the manifest asset class where a routed in-process cell falls back
+to the symbol-shape heuristics the legacy path uses. Such cells are
+stamped `subprocess_unpinned` (below), so a consumer can tell them
+apart; #596 tracks the deliberate reconciliation.
+
 Routing provenance is what lets a grid summary count its unpinned
 cells: `pin_fallback`, `spec_inexpressible` (with the reason the spec
 refused — `store_fault`, `data_shape`, `engine_not_expressible`,
