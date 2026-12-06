@@ -299,15 +299,12 @@ class TestBuilderThinning:
         assert midnight in {pd.Timestamp(p.time) for p in full}
         assert len(full) == n
 
-
-
     def test_thinning_boundary_with_exactly_two_points(self):
-        # Mutation survivor: the thinning condition `len(grid) > 2` mutated to
-        # `len(grid) >= 2` would attempt to thin a 2-point grid, which has no
-        # interior points. The behavior should be identical (no-op), but the
-        # condition must correctly handle this edge case.
-        # Create a curve with exactly 2 grid points by using 2 bars and no trades
-        # (the thinning logic only runs when len(grid) > 2)
+        # Boundary pin for the thinning condition: a 2-point grid has no
+        # interior point to drop, so it must come through unthinned; a flat
+        # 3-point grid thins to its end points. (``> 2`` vs ``>= 2`` is
+        # behaviourally equivalent here, so this is an edge-case pin rather
+        # than a mutation kill.)
         closes = {"AAA": _closes([100.0, 100.0], "D")}
         curve, _ = build_mark_to_market_curve(
             [], closes, CAPITAL, start_time=_stamps(2, "D")[0].isoformat()

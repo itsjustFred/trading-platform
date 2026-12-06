@@ -289,7 +289,8 @@ def test_builder_keeps_the_utc_midnight_observation_for_the_daily_rebase():
     )
     midnight = schedule.observation_index_at("2024-01-02T00:00:00+00:00")
     before = schedule.observation_index_at("2024-01-01T23:00:00+00:00")
-    assert midnight is not None and before is not None
+    assert midnight is not None
+    assert before is not None
     assert midnight == before + 1
 
 
@@ -669,15 +670,13 @@ def test_single_deployment_parity_account_scope_matches_per_symbol(tmp_path):
     assert schedule.trips == result.stats[LOSS_BREAKER_TRIPS_KEY]
 
 
-
-
 def test_account_cursor_handles_multiple_bars_per_observation(tmp_path, caplog):
-    # #603: when the account schedule has fewer observations than bars
-    # (e.g., daily rebase observations with hourly bars), the engine's cursor
-    # must ensure the "Account loss breaker tripped" log and cancel/flatten
-    # side effects fire exactly ONCE per latch, not on every bar that maps
-    # to the same observation. The mutant `index < cursor` would re-trigger
-    # on the second bar of the same observation.
+    # #603: the latch's side effects are per OBSERVATION, not per bar. This
+    # pins the log count for a breach that stays latched across the rest of
+    # the run: one "tripped" log per symbol, never one per later bar. (The
+    # ``index <= cursor`` guard is belt-and-braces for a bar observed twice;
+    # ``latch_kinds_between(i, i)`` is empty, so the no-new-kinds guard alone
+    # already suppresses a repeat there.)
     import logging
 
     # Use daily frequency for the account curve (UTC midnight observations)
@@ -711,16 +710,15 @@ def test_account_cursor_handles_multiple_bars_per_observation(tmp_path, caplog):
             fixed_risk_max_positions=1,
         )
 
-    # The account schedule has 2 observations (2024-01-01 00:00 and 2024-01-02 00:00)
-    # The breach happens at the second observation. Multiple hourly bars on
-    # 2024-01-02 map to that same observation.
+    # The breach appears on the first bar of day 2 and stays latched for the
+    # rest of the run (the daily latch clears only on the next UTC rollover).
     trip_logs = [
         record
         for record in caplog.records
         if "Account loss breaker tripped" in record.getMessage()
     ]
     # Exactly one trip log per symbol (2 symbols = 2 logs), NOT one per bar
-    assert len(trip_logs) == 2, f"Expected 2 trip logs (one per symbol), got {len(trip_logs)}"
+    assert len(trip_logs) == 2
 
 
 # ─── Job-spec seam: covered in tests/test_job_spec.py ───────────────────────
