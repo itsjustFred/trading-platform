@@ -28,7 +28,7 @@ engine: platform                          # platform | mt5
 params: {lookback: 20}                    # mapping, or a LIST of mappings
 symbols: [EURUSD, XAUUSD]
 timeframes: [M15, H1]                     # platform, alias or file-token spellings
-range: {from: 2022-01-01, to: 2025-12-31} # inclusive dates, from <= to
+range: {from: 2022-01-01, to: 2025-12-31} # inclusive bounds, from <= to
 data: {source: dukascopy, manifest_sha: <64-hex sha256>}
 fills: bid_ask                            # only accepted value
 ```
@@ -63,6 +63,26 @@ Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
   output. The realized per-symbol `price_basis` is recorded in the result
   meta under `slippage.models` and copied into `stats.json` as
   `price_basis`.
+- `range.from`/`range.to` accept either a whole date (`2024-01-01`) or an
+  ISO-8601 UTC datetime (`2024-01-01T13:30:00Z` or `+00:00`; a space
+  separator is also accepted) for sub-day windows — the shape the
+  optimizer/walk-forward train/test slices need
+  (#556). Date bounds are exactly `YYYY-MM-DD`: compact (`20240101`),
+  ISO-week and padded spellings are refused. Datetimes must carry an
+  explicit UTC designator: naive datetimes and non-UTC offsets are refused
+  at load. A date bound keeps its exact historical meaning (a date `to`
+  covers its whole day, end-of-day inclusive), its serialised form and its
+  job hash; a datetime bound is exact — a midnight datetime is an instant,
+  not a whole day, so write `YYYY-MM-DD` when the intent is a full day.
+  Bars are selected by their open `timestamp` within the inclusive window —
+  the same convention dates already use — so a datetime `to` of
+  `15:00:00Z` on H1 includes the bar that OPENS at 15:00 (it covers
+  15:00–16:00) and excludes the 16:00 bar. When `modeling_resolution`
+  loads a finer intrabar frame, that last base bar's sub-bars are loaded
+  through the bar's close rather than stopping at the `to` instant. Mixed
+  date/datetime bounds are allowed and ordered by instant; a window
+  that resolves to a single instant is refused (`attach_daily_equity`
+  needs a non-empty span). `warmup_start` stays a whole ISO date.
 - `symbols`/`timeframes` are non-empty lists; entries are normalized
   (symbols uppercased, timeframes resolved to the execution vocabulary —
   `M15`→`15m`, `H1`→`1h`; store-only `mn1` is refused) and deduplicated.
