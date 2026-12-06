@@ -141,9 +141,10 @@ test("sortableMetric treats an unmeasured win rate as unmeasured, not as -1", as
 
   assert.equal(sortableMetric(item({ win_rate: null }), "win_rate"), null);
   assert.equal(sortableMetric(item({ win_rate: 0 }), "win_rate"), 0);
-  // Mixed scales (fraction vs percent points) normalize to the same unit.
+  // Sorting is scale-invariant: the raw measured value orders correctly and
+  // no fraction/points guess is applied (G22).
   assert.equal(sortableMetric(item({ win_rate: 0.55 }), "win_rate"), 0.55);
-  assert.equal(sortableMetric(item({ win_rate: 55 }), "win_rate"), 0.55);
+  assert.equal(sortableMetric(item({ win_rate: 55 }), "win_rate"), 55);
   assert.equal(sortableMetric(item({ p_value: null }), "p_value"), null);
   assert.equal(sortableMetric(item({ sharpe_ratio: null }), "sharpe_ratio"), null);
 });

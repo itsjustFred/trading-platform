@@ -148,6 +148,9 @@ from viewer import (
 )
 from viewer.tasks import recovery as _task_recovery
 from viewer.utils import (
+    known_commission as _known_commission,
+)
+from viewer.utils import (
     safe_float as _safe_float,
 )
 from viewer.utils import (
@@ -639,11 +642,13 @@ def _optional_float(value: object) -> float | None:
     shared/database.py now lets that None through; this keeps it intact on the
     way to the client, where the UI already renders "N/A" for it.
     """
-    if value is None:
+    # A bool is corrupt data here, not 1.0/0.0 — same rule as
+    # viewer.utils.known_commission (G22).
+    if value is None or isinstance(value, bool):
         return None
     try:
         numeric = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return numeric if math.isfinite(numeric) else None
 
@@ -5349,7 +5354,9 @@ async def _live_trades_payload(account_id: str) -> dict[str, Any]:
                 "account_id": account_id,
                 "symbol": row.get("symbol", ""),
                 "action": row.get("action", ""),
-                "theoretical_price": float(row.get("theoretical_price", 0.0)),
+                # _optional_float: a missing/corrupt price or size is unknown,
+                # and a NaN here would reach JSONResponse and 500 (G22).
+                "theoretical_price": _optional_float(row.get("theoretical_price")),
                 # None is "no usable price" (#124, review of #143), never a fill at 0.0.
                 "actual_price": _optional_float(row.get("actual_price")),
                 "actual_price_observed": row.get("actual_price_observed"),
@@ -5383,7 +5390,7 @@ async def _live_trades_payload(account_id: str) -> dict[str, Any]:
                 ),
                 "broker_ack_at": _serialize_live_timestamp(row.get("broker_ack_at"))[0]
                 or None,
-                "filled_qty": float(row.get("filled_qty", 0.0)),
+                "filled_qty": _optional_float(row.get("filled_qty")),
                 "position_size": _execution_risk_value(row, metadata, "position_size"),
                 "risk_amount": _execution_risk_value(row, metadata, "risk_amount"),
                 "risk_percent": _execution_risk_value(row, metadata, "risk_percent"),
@@ -5392,12 +5399,9 @@ async def _live_trades_payload(account_id: str) -> dict[str, Any]:
                     if row.get("exit_reason") not in (None, "")
                     else None
                 ),
-                # None is "fee not known yet" (#124), never a zero fee.
-                "commission": (
-                    _safe_float(row.get("commission"))
-                    if row.get("commission") is not None
-                    else None
-                ),
+                # None is "fee not known yet" (#124), never a zero fee; a
+                # corrupt stored value is unknown too, not a measured $0 (G22).
+                "commission": _known_commission(row.get("commission")),
                 "signal_timestamp": signal_iso,
                 "signal_time": signal_unix,
                 "execution_timestamp": execution_iso,
@@ -5471,11 +5475,7 @@ async def _live_signals_payload(account_id: str, *, limit: int = 200) -> dict[st
                     if row.get("filled_qty") is not None
                     else None
                 ),
-                "commission": (
-                    _safe_float(row.get("commission"))
-                    if row.get("commission") is not None
-                    else None
-                ),
+                "commission": _known_commission(row.get("commission")),
                 "broker_order_id": (
                     str(row.get("broker_order_id") or "")
                     if row.get("broker_order_id") is not None
@@ -5525,10 +5525,17 @@ async def _live_positions_payload(account_id: str) -> dict[str, Any]:
     positions = [
         {
             "symbol": str(row.get("symbol") or ""),
-            "qty": _safe_float(row.get("qty"), 0.0),
-            "entry_price": _safe_float(row.get("entry_price"), 0.0),
-            "current_price": _safe_float(row.get("current_price"), 0.0),
-            "unrealized_pnl": _safe_float(row.get("unrealized_pnl"), 0.0),
+            # _optional_float, not _safe_float: an absent or corrupt value is
+            # unknown, not a measured 0.00 — and a NaN would reach JSONResponse
+            # and 500 the endpoint (G22).
+            "qty": _optional_float(row.get("qty")),
+            "entry_price": _optional_float(row.get("entry_price")),
+            "current_price": _optional_float(row.get("current_price")),
+            # _optional_float, not _safe_float: an absent unrealized P&L is
+            # unknown, not a measured 0.0 — the viewer header must be able to
+            # say "one open position is unpriced" instead of understating the
+            # total (G22).
+            "unrealized_pnl": _optional_float(row.get("unrealized_pnl")),
         }
         for row in rows
     ]

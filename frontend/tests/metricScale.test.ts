@@ -15,14 +15,20 @@ test("metric scale contract converts fractions and points explicitly", async () 
   assert.equal(toPercentPoints(Number.NaN, "points"), null);
 });
 
-test("normalizeWinRate accepts both scales without double conversion", async () => {
-  const { normalizeWinRate } = await import("../src/api/metricScale.ts");
+test("the declared payload scales convert fractions and points explicitly", async () => {
+  const { toPercentPointsForKey } = await import("../src/api/metricScale.ts");
 
-  assert.equal(normalizeWinRate(0.55), 0.55);
-  assert.equal(normalizeWinRate(55), 0.55);
-  assert.equal(normalizeWinRate(-1), 0);
-  assert.equal(normalizeWinRate(150), 1);
-  assert.equal(normalizeWinRate(null), null);
+  // backtest_list serves canonical stats: win_rate is a fraction there and
+  // percent points in backtest_stats. Sorting/filtering only needs the
+  // declared scale, never a magnitude guess.
+  assert.equal(
+    toPercentPointsForKey("backtest_list", "win_rate", 0.625),
+    62.5,
+  );
+  assert.equal(
+    toPercentPointsForKey("backtest_stats", "win_rate", 62.5),
+    62.5,
+  );
 });
 
 test("formatPercentPoints renders signed percent strings", async () => {
@@ -115,6 +121,55 @@ test("the unit belongs to the payload, not to the key", async () => {
   assert.equal(requireMetricScale("portfolio_summary", "win_rate"), "points");
 });
 
+test("matrix_grid cells match the artifact producer's units", async () => {
+  // scripts/generate_matrix_grid_overview.py serves runner/backtest_grid.py
+  // canonical stats unscaled: net_profit_pct is total_return * 100 (percent
+  // points) while win_rate, cagr, max_drawdown_pct and psr stay canonical
+  // fractions / 0-1 ratios. tests/test_backtest_grid.py pins the producer
+  // half of this contract; a unit drift on either side renders the
+  // strategy-selection grid 100x off with no error.
+  const { requireMetricScale } = await import("../src/api/metricScale.ts");
+
+  assert.equal(requireMetricScale("matrix_grid", "net_profit_pct"), "points");
+  assert.equal(requireMetricScale("matrix_grid", "win_rate"), "fraction");
+  assert.equal(requireMetricScale("matrix_grid", "cagr"), "fraction");
+  assert.equal(requireMetricScale("matrix_grid", "max_drawdown_pct"), "fraction");
+  assert.equal(requireMetricScale("matrix_grid", "psr"), "fraction");
+});
+
+test("every percent key the grid formatter binds is declared for matrix_grid", async () => {
+  // MatrixGridPage.formatGridPercent routes these keys through the declared
+  // matrix_grid scales; a key bound without a declared cell would render "—"
+  // for a value the artifact does serve.
+  const { metricScale } = await import("../src/api/metricScale.ts");
+
+  for (const key of [
+    "net_profit_pct",
+    "max_drawdown_pct",
+    "win_rate",
+    "cagr",
+  ] as const) {
+    assert.notEqual(
+      metricScale("matrix_grid", key),
+      undefined,
+      `${key} must have a declared matrix_grid scale`,
+    );
+  }
+});
+
+test("live_account_stats cells match the live_stats producer's units", async () => {
+  // viewer/live_stats.py computes win_rate already in percent and drawdown as
+  // ((peak - balance) / peak) * 100 - percent points, not fractions. A drift
+  // to canonical fractions would render live figures 100x off.
+  const { requireMetricScale } = await import("../src/api/metricScale.ts");
+
+  assert.equal(requireMetricScale("live_account_stats", "win_rate"), "points");
+  assert.equal(
+    requireMetricScale("live_account_stats", "max_drawdown_pct"),
+    "points",
+  );
+});
+
 test("reading a key a payload does not emit is a hard error", async () => {
   // The two ways out are both wrong: `undefined` falls back to "points" in
   // StatCard, and a guessed unit renders 100x off. Throwing keeps the wiring
@@ -155,7 +210,7 @@ test("every payload declares every key, and every cell is a decision", async () 
       );
     }
     // A key no payload emits cannot be held to a unit, so it must not be
-    // declared. tests/test_metric_scale_contract.py enforces the backend half.
+    // declared.
     assert.equal(
       Object.hasOwn(table, "total_return_raw"),
       false,
@@ -170,6 +225,7 @@ test("every payload declares every key, and every cell is a decision", async () 
       "backtest_page",
       "backtest_stats",
       "live_account_stats",
+      "matrix_grid",
       "optimization_panel_stats",
       "portfolio_combined_stats",
       "portfolio_contributions",
