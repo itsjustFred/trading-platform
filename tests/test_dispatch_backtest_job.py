@@ -42,6 +42,7 @@ _ARTIFACT_FILES = {
     "summary.json": '{"run_status": "completed"}\n',
     "gold_momentum__EURUSD__H1__abcdef/stats.json": "{}\n",
     "gold_momentum__EURUSD__H1__abcdef/trades.parquet": "PAR1",
+    "gold_momentum__EURUSD__H1__abcdef/result.json": "{}\n",
     "gold_momentum__EURUSD__H1__abcdef/job.json": _job_json_payload(),
 }
 
@@ -326,6 +327,7 @@ def test_downloaded_job_json_must_match_dispatched_spec(tmp_path, fake_gh, capsy
         artifact_files={
             "summary.json": '{"run_status": "completed"}\n',
             "other_strategy__EURUSD__H1__abcdef/job.json": foreign_job_json,
+            "other_strategy__EURUSD__H1__abcdef/result.json": "{}\n",
         }
     )
     out = tmp_path / "out"
@@ -354,6 +356,7 @@ def test_failed_run_rejects_mismatched_jobs(tmp_path, fake_gh, capsys) -> None:
             )
             + "\n",
             "other_strategy__EURUSD__H1__abcdef/job.json": foreign_job_json,
+            "other_strategy__EURUSD__H1__abcdef/result.json": "{}\n",
         },
     )
     rc = dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
@@ -378,6 +381,40 @@ def test_result_dir_without_job_json_is_refused(tmp_path, fake_gh, capsys) -> No
     assert not out.exists() or not any(out.iterdir())
 
 
+def test_result_dir_with_only_trades_is_refused(tmp_path, fake_gh, capsys) -> None:
+    # #604: run_job writes trades.parquet/stats.json BEFORE result.json and
+    # job.json, so a run killed early leaves a directory carrying neither
+    # marker. Every result directory must have BOTH spec files — checking
+    # only dirs that already have one of them copies partial trees.
+    fake_gh(
+        artifact_files={
+            "summary.json": '{"run_status": "failed"}\n',
+            "gold_momentum__EURUSD__H1__abcdef/trades.parquet": "PAR1",
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "no job.json" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_result_dir_without_result_json_is_refused(tmp_path, fake_gh, capsys) -> None:
+    # The mirror case: a dir with job.json but no result.json is just as
+    # partial — both marker files are required of every result directory.
+    fake_gh(
+        artifact_files={
+            "summary.json": '{"run_status": "failed"}\n',
+            "gold_momentum__EURUSD__H1__abcdef/job.json": _job_json_payload(),
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "no result.json" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
 def test_missing_artifact_summary_is_an_error(tmp_path, fake_gh, capsys) -> None:
     fake_gh(artifact_files={"unrelated.txt": "x"})
     out = tmp_path / "out"
@@ -392,6 +429,8 @@ def test_artifact_with_top_level_dir_still_resolves(tmp_path, fake_gh) -> None:
         artifact_files={
             "backtest-results/summary.json": "{}\n",
             "backtest-results/job/stats.json": "{}",
+            "backtest-results/job/result.json": "{}",
+            "backtest-results/job/job.json": _job_json_payload(),
         }
     )
     out = tmp_path / "out"

@@ -478,7 +478,10 @@ merge with a fresh download. A
 failed run still uploads its partial tree (the upload is gated on the
 sanitize step succeeding), so the script
 downloads it, prints the `failed_jobs` summary and exits non-zero; every
-downloaded `job.json` is verified against the dispatched spec inside the
+result directory in the artifact must carry both `job.json` and
+`result.json` — a directory left partial by a killed `run_job` is
+refused — and every downloaded `job.json` is verified against the
+dispatched spec inside the
 download temp dir — before anything is copied into `--out` — and a
 mismatch fails loudly leaving the destination untouched.
 

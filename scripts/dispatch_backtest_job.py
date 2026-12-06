@@ -14,8 +14,10 @@ correlation id (a random token passed as the ``correlation_id`` input and
 stamped into the workflow's ``run-name``), watches it to completion and
 downloads the ``backtest-job-results`` artifact into ``--out`` — the same
 layout ``python -m runner.job run --spec ... --out DIR`` writes locally
-(job directories plus ``summary.json``). Every downloaded ``job.json`` is
-verified against the dispatched spec BEFORE anything is copied into
+(job directories plus ``summary.json``). Every downloaded result
+directory must carry both ``job.json`` and ``result.json`` — a partial
+tree from a killed run is refused — and every ``job.json`` is verified
+against the dispatched spec BEFORE anything is copied into
 ``--out``, and a non-empty ``--out`` is refused up front so stale job
 directories can never merge with a fresh download. A failed run still
 uploads its partial tree, so the script downloads it, prints the
@@ -76,6 +78,17 @@ _RUN_APPEAR_POLLS = 60
 _RUN_APPEAR_INTERVAL = 3.0
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+#: The files ``run_job`` writes into each job directory. Any directory
+#: holding one of them is a result directory and must carry BOTH marker
+#: files (``job.json`` and ``result.json``): ``run_job`` writes
+#: ``trades.parquet``/``stats.json`` first and ``result.json`` before
+#: ``job.json``, so a run killed mid-write leaves a partial directory
+#: that carries neither marker — globbing only for dirs that already have
+#: one of the two would copy it into ``--out`` unverified (#604).
+_JOB_OUTPUT_NAMES = frozenset(
+    {"job.json", "result.json", "stats.json", "trades.parquet"}
+)
 
 
 def _gh(args: list[str]) -> str:
@@ -224,34 +237,43 @@ def _download(run_id: int, out_dir: Path, repo: str, spec: JobSpec) -> Path:
 
 
 def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
-    """Fail loudly when a downloaded ``job.json`` is not one of our jobs.
+    """Fail loudly on a partial or foreign downloaded result tree.
 
     The correlation id already ties the artifact to this dispatch, but the
     check is cheap insurance against a mislabeled or hand-copied result
-    tree: every ``job.json`` under ``root`` must re-validate to a job
-    ``expand_jobs(spec)`` produces. Both sides are compared as canonical
-    ``model_dump_json`` payloads, the same serialization ``run_job`` writes.
-    Runs on the extracted artifact inside the temp dir, before anything is
-    copied into ``--out``.
+    tree: EVERY directory holding ``run_job`` output files must carry both
+    ``job.json`` and ``result.json`` (a run killed mid-write leaves partial
+    directories that carry neither — #604), and every ``job.json`` under
+    ``root`` must re-validate to a job ``expand_jobs(spec)`` produces.
+    Both sides are compared as canonical ``model_dump_json`` payloads, the
+    same serialization ``run_job`` writes. Runs on the extracted artifact
+    inside the temp dir, before anything is copied into ``--out``.
     """
     expected = {
         job.model_dump_json(by_alias=True) for job in expand_jobs(spec)
     }
-    # Every directory carrying a result.json must have a job.json sibling:
-    # run_job writes result.json BEFORE job.json, so a run killed in
-    # between leaves a result-carrying dir that glob("*/job.json") alone
-    # would skip — copying a full BacktestResult with no verification.
-    job_jsons = {
-        path.parent / "job.json" for path in root.glob("*/result.json")
+    # EVERY directory holding run_job output files is a result directory
+    # and must carry both job.json and result.json — a partial tree killed
+    # before either marker was written is just as unverified as one killed
+    # between them (#604).
+    result_dirs = {
+        path.parent
+        for name in _JOB_OUTPUT_NAMES
+        for path in root.rglob(name)
     }
-    job_jsons.update(root.glob("*/job.json"))
-    for job_json in sorted(job_jsons):
-        if not job_json.is_file():
+    for directory in sorted(result_dirs):
+        missing = [
+            name
+            for name in ("job.json", "result.json")
+            if not (directory / name).is_file()
+        ]
+        if missing:
             raise JobSpecError(
-                f"downloaded result directory {job_json.parent.name} has "
-                "result files but no job.json — refusing to keep an "
-                "unverified partial tree"
+                f"downloaded result directory {directory.name} has result "
+                f"files but no {' or '.join(missing)} — refusing to keep "
+                "an unverified partial tree"
             )
+        job_json = directory / "job.json"
         try:
             payload = json.loads(job_json.read_text(encoding="utf-8"))
             canonical = JobSpec.model_validate(payload).model_dump_json(
