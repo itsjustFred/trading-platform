@@ -305,9 +305,11 @@ clean-up.
 - The same leg, on the same account and shape, is what the STOPPED sweeps have to cancel: the
   flatten (`close_all_positions`) and the orphan-protection sweep (`cancel_orphaned_protections`)
   now read the identical `status=all`, `nested=true` listing (the flatten for the position's
-  symbol, the orphan sweep account-wide), a leg in any status the sweeps do not count as gone
-  counts as resting - `done_for_day` included, because it resumes the next session (paper keeps
-  an accepted cancel's leg listed as `new` until it settles, #322) - and a
+  symbol, the orphan sweep account-wide), a leg in any status the sweeps do not count as gone counts
+  as resting - the boundary is `live_runner/alpaca_adapter.py::_SWEEP_GONE_LEG_STATUSES`, which keeps
+  `done_for_day` because it resumes the next session while
+  `live_runner/alpaca_adapter.py::_TERMINAL_ORDER_STATUSES` sends it for the order-state readers
+  (paper keeps an accepted cancel's leg listed as `new` until it settles, #322) - and a
   refused cancel is excused only for an order that is no longer resting *and* left without
   executing (#245; before it the flatten returned
   `orders-still-working ... NO-STOP-RESTORED` on every bracket position and an orphaned stop leg
