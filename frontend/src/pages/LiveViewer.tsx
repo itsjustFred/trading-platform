@@ -36,6 +36,7 @@ import {
   closedTradePnlSummary,
   positionPnlPercent,
   toTradeHistoryRows,
+  unknownLegLabel,
   type ViewerTrade,
 } from "../lib/liveViewerTrades";
 import {
@@ -115,7 +116,7 @@ function exitMarker(trade: ViewerTrade): TradeMarker | null {
     position: trade.side === "BUY" ? "aboveBar" : "belowBar",
     color: "#eab308",
     shape: trade.side === "BUY" ? "arrowDown" : "arrowUp",
-    text: `EXIT ${trade.size.toFixed(2)} @ ${formatPrice(trade.exit)} · ${trade.exitReason}`,
+    text: `EXIT ${trade.size === null ? "—" : trade.size.toFixed(2)} @ ${formatPrice(trade.exit)} · ${trade.exitReason}`,
   };
 }
 
@@ -367,10 +368,8 @@ export function LiveViewerPage() {
     const missingReasons: string[] = [];
     if (unknownPnlCount > 0) {
       const legs = closedSummary.unknownLegs;
-      const legLabel =
-        legs.length > 1 ? "entry or exit price" : `${legs[0] ?? "exit"} price`;
       missingReasons.push(
-        `${unknownPnlCount} closed trade(s) have an unknown ${legLabel}`,
+        `${unknownPnlCount} closed trade(s) have an unknown ${unknownLegLabel(legs)}`,
       );
     }
     if (unknownUnrealizedCount > 0) {
@@ -398,13 +397,9 @@ export function LiveViewerPage() {
     // The daily card's reason counts only the trades inside its own window;
     // reusing the all-time count would name trades the figure does not cover.
     const dailyLegs = dailySummary.unknownLegs;
-    const dailyLegLabel =
-      dailyLegs.length > 1
-        ? "entry or exit price"
-        : `${dailyLegs[0] ?? "exit"} price`;
     const dailyPnlReason =
       dailySummary.unknownCount > 0
-        ? `${dailySummary.unknownCount} closed trade(s) in the last 24h have an unknown ${dailyLegLabel}`
+        ? `${dailySummary.unknownCount} closed trade(s) in the last 24h have an unknown ${unknownLegLabel(dailyLegs)}`
         : pnlMissingReason;
 
     return {

@@ -6,13 +6,14 @@ export type ViewerTrade = {
   id: string;
   symbol: string;
   side: "BUY" | "SELL";
-  size: number;
+  /** null when the broker did not state a usable fill size (G22). */
+  size: number | null;
   /** null when the stored theoretical price is not a usable price (G22). */
   entry: number | null;
   exit: number | null;
   pnl: number | null;
   /** Which leg made pnl unknown, so the tooltip can name the real cause. */
-  pnlUnknownLeg: "entry" | "exit" | null;
+  pnlUnknownLeg: "entry" | "exit" | "size" | null;
   exitReason: string;
   time: string;
   /** Unix seconds of the exit fill; falls back to the signal time when no execution exists. */
@@ -47,18 +48,24 @@ export function toTradeHistoryRows(rows: LiveTradeSlippage[]): ViewerTrade[] {
     // 0.0, which would price the fill from a notional-scale entry.
     const entryUsable = signalPriceIsUsable(row.theoretical_price);
     const exitUsable = fillPriceIsUsable(row);
+    // An unstated fill size is unknown too: (exit - entry) * 0 would read as
+    // a measured flat trade, not "we do not know the size" (G22).
+    const sizeUsable =
+      row.filled_qty !== null && Number.isFinite(row.filled_qty);
     let pnlUnknownLeg: ViewerTrade["pnlUnknownLeg"] = null;
     if (!entryUsable) {
       pnlUnknownLeg = "entry";
     } else if (!exitUsable) {
       pnlUnknownLeg = "exit";
+    } else if (!sizeUsable) {
+      pnlUnknownLeg = "size";
     }
     const pnl = pnlUnknownLeg === null ? computedPnl : null;
     return {
       id: `${row.execution_id || row.signal_id}`,
       symbol: row.symbol,
       side,
-      size: asFinite(row.filled_qty, 0),
+      size: sizeUsable ? asFinite(row.filled_qty, 0) : null,
       entry: entryUsable ? entry : null,
       exit,
       pnl,
@@ -95,17 +102,31 @@ export function positionPnlPercent(position: LivePosition): number | null {
  * the whole total unknown rather than a smaller, wrong-looking number
  * (#124, G22).
  */
+export type PnlUnknownLeg = "entry" | "exit" | "size";
+
+/** Human label for the legs that made a P&L unknown, for tooltip text. */
+export function unknownLegLabel(legs: readonly PnlUnknownLeg[]): string {
+  const phrases: Record<PnlUnknownLeg, string> = {
+    entry: "entry price",
+    exit: "exit price",
+    size: "fill size",
+  };
+  const named = legs.map((leg) => phrases[leg]);
+  if (named.length <= 1) return named[0] ?? "exit price";
+  return `${named.slice(0, -1).join(", ")} or ${named[named.length - 1]}`;
+}
+
 export function closedTradePnlSummary(
   rows: readonly {
     pnl: number | null;
-    pnlUnknownLeg?: "entry" | "exit" | null;
+    pnlUnknownLeg?: PnlUnknownLeg | null;
   }[],
 ): {
   total: number | null;
   unknownCount: number;
-  unknownLegs: ("entry" | "exit")[];
+  unknownLegs: PnlUnknownLeg[];
 } {
-  const unknownLegs: ("entry" | "exit")[] = [];
+  const unknownLegs: PnlUnknownLeg[] = [];
   let unknownCount = 0;
   for (const row of rows) {
     if (row.pnl !== null) continue;

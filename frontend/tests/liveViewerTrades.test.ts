@@ -128,3 +128,11 @@ test("positionPnlPercent is unknown, not 0%, when entry or size is unstated", ()
     assert.equal(positionPnlPercent(position), null);
   }
 });
+
+test("an unstated fill size makes P&L unknown and size renders null", () => {
+  const [row] = toTradeHistoryRows([fill({ filled_qty: null })]);
+
+  assert.equal(row.size, null);
+  assert.equal(row.pnl, null);
+  assert.equal(row.pnlUnknownLeg, "size");
+});
