@@ -1716,6 +1716,63 @@ def list_live_deployment_order_refs_by_symbol(
     return refs_by_symbol, unattributed_refs
 
 
+def list_live_deployment_signal_symbols(
+    deployment_ids: Collection[str],
+) -> tuple[dict[str, set[str]], set[str]]:
+    """Distinct signal symbols per deployment, plus unattributed deployments.
+
+    One grouped query for the netted shared-account STOPPED sweep (#422):
+    the stopped deployment's own symbols are "every symbol it ever
+    signalled", and each trading sibling's signal symbols union with its
+    configured ``symbols`` to decide which of those are shared. A signal
+    row whose symbol is blank cannot be grouped, so its deployment id comes
+    back in the second set - the caller MUST fail closed on it rather than
+    let an unnamed symbol through as "exclusive".
+
+    Returns ``({deployment_id: {SYMBOL, ...}}, {deployment_id with a
+    blank-symbol signal row})``. Deployment ids with no signals are absent
+    from the first map.
+
+    Every symbol comes back in ``crypto_pair_key`` form - one comparable key
+    per crypto pair (``BTC/USD`` and ``BTCUSD`` are the same key), and an
+    unchanged ``BRK.B``/``EURUSD`` for everything else. Stored signal symbols
+    and broker symbols spell crypto differently, so the netted shared-account
+    sweep that reads these sets has to compare like
+    ``open_live_entry_counts`` does, at the source rather than in each caller.
+    """
+    normalized_ids = sorted(
+        {str(deployment_id).strip() for deployment_id in deployment_ids}
+        - {""}
+    )
+    if not normalized_ids:
+        return {}, set()
+    init_db()
+    with get_session() as session:
+        rows = session.exec(
+            select(LiveSignalModel.deployment_id, LiveSignalModel.symbol).where(
+                LiveSignalModel.deployment_id.in_(normalized_ids)
+            )
+        ).all()
+    symbols_by_deployment: dict[str, set[str]] = {}
+    unattributed: set[str] = set()
+    for deployment_id, symbol in rows:
+        # The id as the query was issued with, stripped: a map keyed by the
+        # raw stored id would not be found by a caller holding the
+        # deployment's own normalised id.
+        normalized_deployment_id = str(deployment_id).strip()
+        # The pair key, not ``str().strip().upper()``: a blank symbol stays
+        # blank (the key of ``""`` is ``""``), so the unattributed bucket
+        # below still sees it.
+        normalized_symbol = crypto_pair_key(symbol)
+        if not normalized_symbol:
+            unattributed.add(normalized_deployment_id)
+            continue
+        symbols_by_deployment.setdefault(normalized_deployment_id, set()).add(
+            normalized_symbol
+        )
+    return symbols_by_deployment, unattributed
+
+
 def list_live_deployment_entry_signal_ids(deployment_id: str) -> set[str]:
     """Every entry signal id the deployment ever persisted (#422).
 
