@@ -111,6 +111,38 @@ def load_ohlcv(
     return df if not df.empty else None
 
 
+#: Why ``rules.loss_breaker`` is single-symbol only (#431, follow-up
+#: #603): each symbol's engine runs the breaker on its OWN standalone
+#: equity curve against the FULL ``initial_capital`` — a per-symbol
+#: approximation of what is really a per-ACCOUNT limit (prop-firm
+#: daily/total rules bind the account, and live gates per account). On a
+#: portfolio the approximation under-trips: three symbols each down 2 %
+#: is a 6 % account loss with no trip. Until the breaker is evaluated on
+#: the shared-equity replay, a ruled multi-symbol run is a config error,
+#: not a silently optimistic backtest. The message itself lives in
+#: ``runner.engines.contract`` so every seam raising it says the same
+#: words.
+
+
+def _loss_breaker_needs_single_symbol(config: BacktestConfig) -> bool:
+    """Whether ``config`` carries a ruled ``loss_breaker`` over MULTIPLE symbols.
+
+    The adapter-side half of the single-symbol refusal: ``True`` means
+    ``validate_config`` reports the shared message and ``run()`` raises
+    it. The other three seams carry the same refusal with the same
+    message — the job spec and ``expand_jobs``
+    (``runner.job``) and the engine's own resolver
+    (``TradeEngine._resolve_loss_breaker_rule``) — so a ruled
+    multi-symbol run cannot slip through the seam a caller happens to
+    use.
+    """
+    rules_config = getattr(config, "rules", None)
+    return (
+        getattr(rules_config, "loss_breaker", None) is not None
+        and len(config.symbols) > 1
+    )
+
+
 def _is_finer(candidate: str, base: str) -> bool:
     try:
         return TIMEFRAME_ORDER.index(candidate) < TIMEFRAME_ORDER.index(base)
@@ -141,10 +173,12 @@ def _load_intrabar_data(
 class NativeAdapter(EngineAdapter):
     #: #431: ``TradeEngine`` resolves and enforces ``config.rules``.
     supports_rules: bool = True
-    #: The only ``BacktestRuleSet`` field implemented today; a configured
-    #: sibling rule fails in ``build_backtest_config`` until an engine
-    #: actually applies it.
-    supported_rule_names: frozenset[str] = frozenset({"broker_volume"})
+    #: The ``BacktestRuleSet`` fields ``TradeEngine`` implements; a
+    #: configured sibling rule fails in ``build_backtest_config`` until an
+    #: engine actually applies it.
+    supported_rule_names: frozenset[str] = frozenset(
+        {"broker_volume", "loss_breaker"}
+    )
 
     @property
     def name(self) -> str:
@@ -153,6 +187,11 @@ class NativeAdapter(EngineAdapter):
     def validate_config(self, config: BacktestConfig) -> list[str]:
         errors = super().validate_config(config)
         errors.extend(native_parameter_errors(config.parameters))
+        # Same refusal ``run()`` raises, at the seam ``run_job`` validates
+        # on: a validate-only caller must not get a ruled multi-symbol
+        # config that ``run()`` would refuse after work has been done.
+        if _loss_breaker_needs_single_symbol(config):
+            errors.append(contract.LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE)
         return errors
 
     def run(
@@ -161,6 +200,9 @@ class NativeAdapter(EngineAdapter):
         strategy_path: str,
         progress_callback: ProgressCallback | None = None,
     ) -> BacktestResult:
+        if _loss_breaker_needs_single_symbol(config):
+            raise ValueError(contract.LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE)
+        rules_config = getattr(config, "rules", None)
         require_generated_strategy_approval(strategy_path)
         signal_key_errors = native_unsupported_signal_key_errors(strategy_path)
         if signal_key_errors:
@@ -206,14 +248,18 @@ class NativeAdapter(EngineAdapter):
             contract.PENDING_ENTRY_STAT_KEYS, 0
         )
         pending_entry_fill_bar_fallback = 0
-        # #431: broker_volume refusals, summed across symbols like the
-        # pending-entry counters so multi-symbol runs report the total.
+        # #431: broker_volume refusals and loss_breaker counters, summed
+        # across symbols like the pending-entry counters so multi-symbol
+        # runs report the totals. (``loss_breaker`` is refused above on
+        # multi-symbol runs today — the sum stays correct for the
+        # single-symbol case and for the account-level follow-up.)
         broker_volume_refusals = 0
+        loss_breaker_trips = 0
+        loss_breaker_refused_entries = 0
         # The engine publishes a rule's counter/provenance only under a
         # configured rule — remember which rules are configured so a
         # symbol whose result lacks them fails loudly below instead of
         # silently reporting a ruled run as rule-clean.
-        rules_config = getattr(config, "rules", None)
         configured_rule_names = (
             {
                 name
@@ -321,15 +367,20 @@ class NativeAdapter(EngineAdapter):
                     'meta.data["rules"] — refusing to report a ruled run '
                     "as rule-clean"
                 )
-            if "broker_volume" in configured_rule_names and (
-                contract.BROKER_VOLUME_REFUSALS_KEY not in symbol_stats
-            ):
-                raise RuntimeError(
-                    f"rules.broker_volume is configured but {symbol}'s "
-                    f"engine result lacks "
-                    f"{contract.BROKER_VOLUME_REFUSALS_KEY} — refusing to "
-                    "report an all-skip run as rule-clean"
-                )
+            # Per-rule table, not per-rule ``if`` blocks: a rule added to
+            # ``supported_rule_names`` must also list its stats keys here,
+            # so a rule that publishes nothing (or only meta) fails loudly
+            # instead of passing the declared-support gate silently. The
+            # table is INDEXED, not ``.get``: an unlisted rule raises here
+            # rather than yielding no keys and publishing a silent 0.
+            for rule_name in sorted(configured_rule_names):
+                for key in contract.RULE_STAT_KEYS[rule_name]:
+                    if key not in symbol_stats:
+                        raise RuntimeError(
+                            f"rules.{rule_name} is configured but "
+                            f"{symbol}'s engine result lacks {key} — "
+                            "refusing to report a ruled run as rule-clean"
+                        )
             symbol_pending = (
                 symbol_stats.get(contract.PENDING_ENTRY_ORDERS_KEY) or {}
             )
@@ -381,6 +432,21 @@ class NativeAdapter(EngineAdapter):
                     "sum a corrupted refusal count as zero"
                 )
             broker_volume_refusals += raw_refusals
+            for key in (
+                contract.LOSS_BREAKER_TRIPS_KEY,
+                contract.LOSS_BREAKER_REFUSED_ENTRIES_KEY,
+            ):
+                raw = symbol_stats.get(key, 0)
+                if not isinstance(raw, int):
+                    raise RuntimeError(
+                        f"{symbol}'s {key} stat is {raw!r}, not an int — "
+                        "refusing to sum a corrupted loss-breaker count "
+                        "as zero"
+                    )
+                if key == contract.LOSS_BREAKER_TRIPS_KEY:
+                    loss_breaker_trips += raw
+                else:
+                    loss_breaker_refused_entries += raw
 
             all_trades.extend(symbol_result.trades)
             # Normalize exactly as the vectorbt adapter does. The native engine
@@ -485,6 +551,16 @@ class NativeAdapter(EngineAdapter):
         # meta (golden fixtures pin that).
         if merged_rules:
             meta.data["rules"] = merged_rules
+        # The CONFIGURED rule set verbatim (each engine publishes it too;
+        # the adapter result's meta is rebuilt here, so it is set from the
+        # run config). ``rules`` above holds resolved per-symbol grids
+        # with provenance keys the rule models forbid — consumers that
+        # rebuild a run (the optimizer's trials) need THIS block to
+        # round-trip through ``BacktestRuleSet``.
+        if rules_config is not None:
+            configured_rules = rules_config.model_dump(exclude_none=True)
+            if configured_rules:
+                meta.data["rules_config"] = configured_rules
 
         result = BacktestResult(
             meta=meta,
@@ -515,4 +591,11 @@ class NativeAdapter(EngineAdapter):
                 result.stats[contract.BROKER_VOLUME_DROPPED_KEY] = int(
                     shared_summary.get("broker_volume_dropped", 0)
                 )
+        # Same publish-only-when-configured contract: multi-symbol runs
+        # report the summed trips/refusals across every symbol's engine.
+        if "loss_breaker" in configured_rule_names:
+            result.stats[contract.LOSS_BREAKER_TRIPS_KEY] = loss_breaker_trips
+            result.stats[contract.LOSS_BREAKER_REFUSED_ENTRIES_KEY] = (
+                loss_breaker_refused_entries
+            )
         return result

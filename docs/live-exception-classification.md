@@ -34,10 +34,12 @@ Handlers in files owned by open PRs #192, #271, #272, #274, #277, #313, #316, an
 | `live_runner/alpaca_adapter.py::_cancel_open_orders_locked` | money decision (must fail closed) | yes — verify failure reported |
 | `live_runner/alpaca_adapter.py::_restore_stop` | money decision (must fail closed) | no — after PR #274 |
 | `live_runner/alpaca_adapter.py::_restore_stop` | money decision (must fail closed) | yes — critical log + False |
-| `live_runner/alpaca_adapter.py::_flatten_symbol_locked` | money decision (must fail closed) | yes — abandon + restore/report |
-| `live_runner/alpaca_adapter.py::_flatten_symbol_locked` | money decision (must fail closed) | yes — abandon + restore/report |
+| `live_runner/alpaca_adapter.py::_disarm_symbol_orders` | money decision (must fail closed) | yes — problem reported, stop restored by the caller |
+| `live_runner/alpaca_adapter.py::_disarm_symbol_orders` | money decision (must fail closed) | yes — problem reported, stop restored by the caller |
 | `live_runner/alpaca_adapter.py::_flatten_symbol_locked` | money decision (must fail closed) | yes — abandon + restore/report |
 | `live_runner/alpaca_adapter.py::_cancel_orphaned_protections_locked` | money decision (must fail closed) | yes — failure recorded |
+| `live_runner/alpaca_adapter.py::_still_holding_symbols` | money decision (must fail closed) | yes — symbol reported failed, stamp refused |
+| `live_runner/ctrader_adapter.py::_still_working_wanted_orders` | money decision (must fail closed) | yes — every wanted symbol reported failed, stamp refused |
 | `live_runner/alpaca_adapter.py::_alpaca_order_state` | money decision (must fail closed) | yes — order stays unproven, returns None |
 | `live_runner/alpaca_adapter.py::_alpaca_order_state` | money decision (must fail closed) | yes — order stays unproven, returns None |
 | `live_runner/alpaca_adapter.py::_on_trade_update` | money decision (must fail closed) | no — after PR #277 |
@@ -65,6 +67,8 @@ Handlers in files owned by open PRs #192, #271, #272, #274, #277, #313, #316, an
 | `live_runner/ctrader_adapter.py::_teardown_client` | loop survival (log and continue) | yes — teardown cleanup |
 | `live_runner/ctrader_adapter.py::_unsubscribe_spot` | loop survival (log and continue) | yes — best-effort unsubscribe |
 | `live_runner/ctrader_adapter.py::_asset_name_map` | loop survival (log and continue) | yes — names are log-only |
+| `live_runner/ctrader_adapter.py::_rebuild_position_book_maps` | money decision (must fail closed) | yes — maps cleared, exits fail closed until refresh |
+| `live_runner/ctrader_adapter.py::_rebuild_position_book_maps` | money decision (must fail closed) | yes — row dropped from maps, sweep's closes still evicted |
 | `live_runner/ctrader_adapter.py::listen_executions` | money decision (must fail closed) | yes — requeue or raise |
 | `live_runner/ctrader_adapter.py::_run_pending_reconciliation` | money decision (must fail closed) | yes — retry scheduled, flag kept |
 | `live_runner/daemon.py::_live_account_broker_login` | money decision (must fail closed) | yes — returns empty broker login |
@@ -87,7 +91,11 @@ Handlers in files owned by open PRs #192, #271, #272, #274, #277, #313, #316, an
 | `live_runner/daemon.py::_enforce_stopped_deployments` | money decision (must fail closed) | yes — no stamp, flatten still runs |
 | `live_runner/daemon.py::_enforce_stopped_deployments` | money decision (must fail closed) | yes — no stamp, retried |
 | `live_runner/daemon.py::_enforce_stopped_deployments` | money decision (must fail closed) | yes — no stamp, retried |
+| `live_runner/daemon.py::_enforce_stopped_deployments` | money decision (must fail closed) | yes — no stamp, symbol plan unreadable, retried |
 | `live_runner/daemon.py::_enforce_stopped_deployments` | money decision (must fail closed) | yes — no stamp, retried |
+| `live_runner/daemon.py::_flatten_exclusive_symbols` | money decision (must fail closed) | yes — no stamp, orphan sweep still runs, retried |
+| `live_runner/daemon.py::_stopped_shared_account_stop` | money decision (must fail closed) | yes — this deployment refused, sweep and kill switch continue |
+| `live_runner/daemon.py::_sibling_set_changed` | money decision (must fail closed) | yes — reports changed, whole netted sweep refused |
 | `live_runner/daemon.py::_ensure_adapter_for_active_account` | money decision (must fail closed) | yes — not ready / terminal removed |
 | `live_runner/daemon.py::sync_deployments_loop` | money decision (must fail closed) | yes — re-enforce rather than skip |
 | `live_runner/daemon.py::sync_deployments_loop` | loop survival (log and continue) | yes — next tick retries, no stamp |

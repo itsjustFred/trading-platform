@@ -64,7 +64,6 @@ import asyncio
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -89,12 +88,18 @@ from live_runner.ledger.store import (
     list_untrusted_fill_references,
 )
 from shared.logging import get_logger
+from shared.loss_breaker import (
+    DEFAULT_DAILY_LOSS_FRACTION,
+    DEFAULT_MAX_DRAWDOWN_FRACTION,
+    LossBreakerLimits,
+    LossBreakerSeries,
+    loss_breaker_breached_kinds,
+    strict_bool,
+    strict_fraction,
+)
 from shared.models import LiveDeploymentConfig, LiveLossBreakerRecord
 
 logger = get_logger("live-runner")
-
-DEFAULT_DAILY_LOSS_FRACTION = 0.05
-DEFAULT_MAX_DRAWDOWN_FRACTION = 0.20
 
 #: A breaker equity observation older than this is too stale to anchor or
 #: re-base on (the ``re-anchor`` CLI's freshness bound; also the bound on
@@ -172,36 +177,10 @@ class LossBreakerBreachError(RuntimeError):
 # ─── Configuration ────────────────────────────────────────────────────────────
 
 
-@dataclass(frozen=True)
-class LossBreakerLimits:
-    """Validated breaker thresholds of one scope; fractions of equity in (0, 1]."""
-
-    enabled: bool
-    daily_loss_fraction: float
-    max_drawdown_fraction: float
-
-
-def _strict_bool(value: object, *, field_name: str) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int) and value in {0, 1}:
-        return bool(value)
-    if isinstance(value, str) and value.strip().lower() in {"true", "false"}:
-        return value.strip().lower() == "true"
-    raise ValueError(f"{field_name} must be boolean, got {value!r}")
-
-
-def _strict_fraction(value: object, *, field_name: str) -> float:
-    if value is None or isinstance(value, bool):
-        raise ValueError(f"{field_name} must be a number in (0, 1], got {value!r}")
-    try:
-        # `value` is untyped config input: a TypeError/ValueError here is the refusal below.
-        parsed = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"{field_name} must be a number in (0, 1], got {value!r}") from exc
-    if not math.isfinite(parsed) or not 0.0 < parsed <= 1.0:
-        raise ValueError(f"{field_name} must be in (0, 1], got {value!r}")
-    return parsed
+# ``LossBreakerLimits``, ``DEFAULT_*`` and the ``strict_bool`` /
+# ``strict_fraction`` parsers are imported from ``shared.loss_breaker`` —
+# the one source of truth the backtest ``rules.loss_breaker`` rule shares
+# (#431).
 
 
 def _env_lookup(env_values: Mapping[str, str], key: str) -> str | None:
@@ -269,7 +248,7 @@ def _env_fraction(
         raw = _env_lookup(env_values, key)
         if raw is None:
             continue
-        return _strict_fraction(raw, field_name=key)
+        return strict_fraction(raw, field_name=key)
     return default
 
 
@@ -315,13 +294,13 @@ def deployment_loss_breaker_limits(
     settings = deployment.settings or {}
     enabled = account_limits.enabled
     if _SETTINGS_ENABLED in settings:
-        enabled = _strict_bool(settings[_SETTINGS_ENABLED], field_name=_SETTINGS_ENABLED)
+        enabled = strict_bool(settings[_SETTINGS_ENABLED], field_name=_SETTINGS_ENABLED)
     daily = account_limits.daily_loss_fraction
     if _SETTINGS_DAILY in settings:
-        daily = _strict_fraction(settings[_SETTINGS_DAILY], field_name=_SETTINGS_DAILY)
+        daily = strict_fraction(settings[_SETTINGS_DAILY], field_name=_SETTINGS_DAILY)
     drawdown = account_limits.max_drawdown_fraction
     if _SETTINGS_DRAWDOWN in settings:
-        drawdown = _strict_fraction(
+        drawdown = strict_fraction(
             settings[_SETTINGS_DRAWDOWN], field_name=_SETTINGS_DRAWDOWN
         )
     return LossBreakerLimits(
@@ -584,14 +563,17 @@ def _evaluate_kinds(
             deployment_id=deployment_id,
             state_unreadable=True,
         )
-    current_equity = float(record.last_equity or 0.0)
-    daily_loss = (record.day_start_equity - current_equity) / record.day_start_equity
-    drawdown = (record.peak_equity - current_equity) / record.peak_equity
-    kinds: list[str] = []
-    if record.daily_breached or daily_loss >= limits.daily_loss_fraction:
-        kinds.append("daily")
-    if record.drawdown_breached or drawdown >= limits.max_drawdown_fraction:
-        kinds.append("drawdown")
+    # The breach test itself lives in ``shared.loss_breaker`` — the same
+    # state machine the backtest ``rules.loss_breaker`` rule runs (#431).
+    series = LossBreakerSeries(
+        utc_day=record.utc_day,
+        day_start_equity=record.day_start_equity,
+        peak_equity=record.peak_equity,
+        daily_breached=record.daily_breached,
+        drawdown_breached=record.drawdown_breached,
+        last_equity=record.last_equity,
+    )
+    kinds = loss_breaker_breached_kinds(series, limits)
     for kind in kinds:
         _latch_and_alert(
             scope=scope,
