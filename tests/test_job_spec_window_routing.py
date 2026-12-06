@@ -680,11 +680,10 @@ def test_a_refused_legacy_build_is_still_counted_as_a_fallback(
 
     monkeypatch.setattr(job_trials, "build_backtest_config", refusing_builder)
     ledger = job_trials.RoutingLedger()
+    request = _request(symbols=(SYMBOL, "OTHER"))
 
     with pytest.raises(ValueError, match="legacy builder refused the window"):
-        job_trials.route_window_config(
-            _request(symbols=(SYMBOL, "OTHER")), strategy=STRATEGY_FILE, ledger=ledger
-        )
+        job_trials.route_window_config(request, strategy=STRATEGY_FILE, ledger=ledger)
 
     assert ledger.as_payload() == {
         "job_spec": 0,
