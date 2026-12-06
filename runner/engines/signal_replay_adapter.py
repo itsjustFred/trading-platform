@@ -18,7 +18,11 @@ from risk.engine import RiskEngine
 from risk.models import TradeSignal as RiskTradeSignal
 from risk.models import realized_risk_amount, realized_risk_percent
 from runner.engines import contract
-from runner.engines._shared import bar_price, frame_has_ask_side
+from runner.engines._shared import (
+    ASK_COLUMNS,
+    bar_price,
+    frame_has_ask_side,
+)
 from runner.fees import resolve_fee_model
 from runner.slippage import BarSpreadSlippage, resolve_slippage_model
 from runner.stats import compute_stats_for_result
@@ -285,10 +289,13 @@ class SignalReplayAdapter:
         frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
         # #615: to_numeric would silently turn a boolean cell into 1.0/0.0
         # before bar_price ever sees it — refuse the corrupt column here.
-        for column in ("open", "high", "low", "close"):
+        # ask_* cells skip to_numeric but _row_value refuses booleans just
+        # the same, so they are gated up front for a consistent failure
+        # point instead of a mid-run surprise.
+        for column in ("open", "high", "low", "close", *ASK_COLUMNS):
             if column in frame.columns and frame[column].map(is_bool_value).any():
                 raise ValueError(
-                    f"{column} contains boolean values; OHLC prices must be numeric"
+                    f"{column} contains boolean values; price columns must be numeric"
                 )
         frame["open"] = pd.to_numeric(frame.get("open"), errors="coerce")
         frame["high"] = pd.to_numeric(frame.get("high"), errors="coerce")

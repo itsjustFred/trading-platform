@@ -191,13 +191,17 @@ def bar_price(row: Any, column: str) -> float:
     raw = _row_cell(row, column)
     if is_bool_value(raw):
         raise _bar_price_error(column, row, raw)
-    try:
-        if raw is not None and bool(pd.isna(raw)):
+    if raw is not None:
+        try:
+            is_na = bool(pd.isna(raw))
+        except (TypeError, ValueError):
+            is_na = False
+        if is_na:
             if _ohlcv_unpriced(row):
                 return float("nan")
+            # Outside the parse try below: this refusal must never be
+            # swallowed by a broadened except clause.
             raise _bar_price_error(column, row, raw)
-    except (TypeError, ValueError):
-        pass
     try:
         return parse_money(raw)
     except MoneyParseError as exc:
@@ -279,6 +283,12 @@ def frame_has_ask_side(data: pd.DataFrame) -> bool:
     slippage re-resolution, the native adapter's ``price_basis`` and
     signal replay share, so the three can never disagree about whether a
     frame is two-sided.
+
+    Presence probe only: a boolean ``ask_*`` cell still counts as present
+    here, so the frame stays "two-sided" and the per-row :func:`_row_value`
+    read refuses the corrupt cell loudly. Returning False instead would
+    silently reprice the frame as one-sided (ask == bid) — the exact
+    silent degradation #615 removes.
     """
     column_by_lower = {str(col).lower(): col for col in data.columns}
     ask_columns = [

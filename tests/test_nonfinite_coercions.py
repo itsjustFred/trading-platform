@@ -907,6 +907,8 @@ def _adapter_position(**overrides) -> SimpleNamespace:
     position = SimpleNamespace(
         direction="LONG",
         entry_price=100.0,
+        entry_time=pd.Timestamp(BAR_TIMESTAMP),
+        entry_bar_index=0,
         quantity=1.0,
         signal_entry_price=100.0,
         stop_loss=None,
@@ -1200,3 +1202,89 @@ def test_shared_ask_helpers_refuse_corrupt_cells() -> None:
     inf_spread_row = _ohlcv_row(spread=INF)
     with pytest.raises(ValueError, match="spread"):
         resolve_bar_spread(inf_spread_row, "spread")
+
+
+# ── #615 follow-up: pin the READ field, not just the refusal ─────────────────
+# Mutation testing survived wrong-field reads (``bar_price(row, "close")``
+# where ``"open"``/``"high"``/``"low"`` belonged): refusal tests cannot tell
+# them apart, so these assert the value the engine actually used.
+
+
+def test_native_engine_open_side_reads_use_open_not_close() -> None:
+    engine = _native_engine()
+    position = _native_position()
+    row = _ohlcv_row(open=100.0, high=101.0, low=99.0, close=105.0)
+
+    assert engine._buy_open(row) == 100.0
+    assert engine._trigger_open(position, row) == 100.0
+
+    engine.positions = [position]
+    engine._close_at_open_for_signal(position, row, BAR_TIMESTAMP, 0)
+    assert position.exits[-1].price == pytest.approx(100.0)
+
+
+def test_native_engine_long_excursion_uses_high_for_favorable() -> None:
+    engine = _native_engine()
+    position = _native_position()
+    row = _ohlcv_row(open=100.0, high=105.0, low=95.0, close=101.0)
+
+    engine._record_bar_excursion(position, row)
+    assert position.mfe == pytest.approx(5.0)
+    assert position.mae == pytest.approx(-5.0)
+
+
+def test_signal_replay_protective_exit_reads_high_for_take_profit() -> None:
+    adapter = SignalReplayAdapter(
+        fee_params={"fees": "zero"}, slippage_params={"slippage": "none"}
+    )
+    position = _adapter_position(
+        symbol="AAPL", stop_loss=None, take_profit=101.5
+    )
+    bar = _adapter_bar(open=100.0, high=102.0, low=99.0, close=100.0).iloc[0]
+
+    trade = adapter._check_protective_exit_bar(position, bar, 0)
+    assert trade is not None
+    assert trade.exit_reason == "take_profit"
+
+
+def test_signal_replay_short_excursion_uses_low_for_favorable() -> None:
+    position = _adapter_position(direction="SHORT", entry_price=100.0)
+    bar = _adapter_bar(open=100.0, high=105.0, low=95.0, close=97.0).iloc[0]
+
+    SignalReplayAdapter._update_excursions(position, bar)
+    assert position.mfe == pytest.approx(5.0)
+    assert position.mae == pytest.approx(-5.0)
+
+
+def test_signal_replay_run_levels_use_close_not_open() -> None:
+    """The entry fill and the end-of-data exit both read the bar CLOSE —
+    pin the value so a wrong-field read cannot pass silently."""
+    frame = _replay_frame([100.5, 100.5, 102.0])
+    adapter = _replay_adapter()
+    result = adapter.run(
+        signals=[_replay_buy_signal()],
+        ohlcv_by_symbol={"AAPL": frame},
+        timeframe="1m",
+        backtest_start="2026-01-01",
+        backtest_end="2026-01-01",
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(100.5)
+    assert trade.exits[-1].price == pytest.approx(102.0)
+
+
+def test_resolve_ask_high_low_fallback_refuses_corrupt_base() -> None:
+    """When one ask side is explicit and the other falls back to bid +
+    spread, the bid cell goes through ``bar_price`` — a corrupt base must
+    refuse, not become ``float(True) == 1.0`` ask liquidity."""
+    from runner.engines._shared import resolve_ask_high_low
+
+    bad_high = _ohlcv_row(high=True, ask_low=98.5)
+    with pytest.raises(ValueError, match="high"):
+        resolve_ask_high_low(bad_high, 0.1)
+
+    bad_low = _ohlcv_row(low=NAN, ask_high=101.5)
+    with pytest.raises(ValueError, match="low"):
+        resolve_ask_high_low(bad_low, 0.1)
