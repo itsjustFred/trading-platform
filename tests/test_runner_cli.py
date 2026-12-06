@@ -691,6 +691,51 @@ def test_detect_date_range_allows_single_day_overlap(tmp_path):
     )
 
 
+def test_detect_date_range_uses_the_dataset_the_engines_would_load(tmp_path):
+    """The auto-detected window must come from the dataset ``find_dataset``
+    picks, not from the alphabetically-first source.
+
+    SPY is stored under two sources: ``alpaca`` sorts first by path while
+    ``selection_rank`` prefers ``dukascopy``. Detecting the alpaca window
+    while the engine loads dukascopy produced an auto-detected range that
+    lay outside the bars actually backtested. This test fails on the
+    pre-fix code (``min(entries, key=path)``).
+    """
+    import pandas as pd
+
+    from shared import ohlcv_store
+
+    data_dir = tmp_path / "data"
+    for source, start in (("alpaca", "2020-01-01"), ("dukascopy", "2022-01-01")):
+        stamps = pd.date_range(start, periods=250, freq="D", tz="UTC")
+        closes = [100.0] * 250
+        ohlcv_store.write_frame(
+            data_dir,
+            source,
+            "SPY",
+            "1d",
+            pd.DataFrame(
+                {
+                    "timestamp": stamps,
+                    "open": closes,
+                    "high": closes,
+                    "low": closes,
+                    "close": closes,
+                    "volume": closes,
+                }
+            ),
+            asset_class="equities",
+        )
+
+    entry = ohlcv_store.find_dataset(data_dir, "SPY", "1d")
+    assert entry is not None
+    assert entry.source == "dukascopy"
+    assert runner_cli._detect_date_range(["SPY"], "1d", str(data_dir)) == (
+        "2022-01-01",
+        "2022-09-07",
+    )
+
+
 class TestMaxPositionPctHelpSemantics:
     """Mutation hardening (F7/D12): the CLI help must pin the flag semantics."""
 

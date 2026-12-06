@@ -779,6 +779,66 @@ def test_run_risk_parity_covariance_optimization_saves_weights(monkeypatch, tmp_
     assert saved_payload["engine"] == "native"
 
 
+def test_asset_returns_frame_uses_the_dataset_the_engines_would_load(
+    monkeypatch, tmp_path: Path
+):
+    """Risk-parity covariance inputs must come from the dataset
+    ``find_dataset`` picks, not the alphabetically-first source.
+
+    Both symbols are stored under ``alpaca`` (sorts first by path) and
+    ``dukascopy`` (what ``selection_rank`` — and the engines — pick). The
+    pre-fix code built returns from the alpaca bars, so a multi-source
+    symbol's covariance inputs disagreed with the bars the engine traded.
+    This test fails on the pre-fix code (``min(entries, key=path)``).
+    """
+    from shared import ohlcv_store
+
+    data_dir = tmp_path / "data"
+    frames = {
+        "alpaca": {"SPY": [1.0, 2.0, 3.0], "TLT": [1.0, 2.0, 3.0]},
+        "dukascopy": {"SPY": [10.0, 20.0, 25.0], "TLT": [10.0, 15.0, 25.0]},
+    }
+    stamps = pd.date_range("2024-01-01", periods=3, freq="D", tz="UTC")
+    for source, closes_by_symbol in frames.items():
+        for symbol, closes in closes_by_symbol.items():
+            ohlcv_store.write_frame(
+                data_dir,
+                source,
+                symbol,
+                "1d",
+                pd.DataFrame(
+                    {
+                        "timestamp": stamps,
+                        "open": closes,
+                        "high": closes,
+                        "low": closes,
+                        "close": closes,
+                        "volume": [1000.0] * 3,
+                    }
+                ),
+                asset_class="equities",
+            )
+
+    monkeypatch.setattr(optimizer_module, "ensure_backtest_data", lambda **kwargs: None)
+
+    returns = optimizer_module._asset_returns_frame_from_market_data(
+        symbols=["SPY", "TLT"],
+        timeframe="1d",
+        start="2024-01-01",
+        end="2024-01-31",
+        data_dir=str(data_dir),
+    )
+
+    # dukascopy closes 10,20,25 -> returns 1.0 then 0.25; alpaca (1,2,3)
+    # would give 1.0 then 0.5.
+    assert list(returns.index) == [
+        pd.Timestamp("2024-01-02", tz="UTC"),
+        pd.Timestamp("2024-01-03", tz="UTC"),
+    ]
+    assert returns["SPY"].tolist() == pytest.approx([1.0, 0.25])
+    assert returns["TLT"].tolist() == pytest.approx([0.5, 2.0 / 3.0])
+
+
 def test_no_trade_trials_lose_against_honest_negative_trials(monkeypatch, tmp_path: Path):
     """A no-trade trial must not return penalty 0.0 and beat honest negatives."""
     _patch_optimizer_env(monkeypatch, tmp_path, grid_choices=[1, 2], pass_through_stats=True)
