@@ -34,7 +34,8 @@ from runner.portfolio_optimizer import (
     daily_observation_count,
 )
 from runner.risk_parity_optimizer import select_best_risk_parity_universe
-from runner.run_request import EngineRunRequest, build_backtest_config
+from runner.job_trials import active_routing_payload, route_window_config, routing_ledger
+from runner.run_request import EngineRunRequest
 from runner.stats import compute_stats_for_result, daily_returns_moments_for_result
 from runner.universe_provenance import (
     UNIVERSE_PROVENANCE_KEY,
@@ -526,6 +527,21 @@ def run_optimization(
     config: OptimizationConfig,
     progress_callback: ProgressCallback | None = None,
 ) -> dict[str, Any]:
+    """Run one optimization study and return (and persist) its payload.
+
+    Every window run the study makes is routed through the job spec where it
+    is expressible (``runner.job_trials``); the payload's ``job_routing``
+    block records how many runs were routed and, for the rest, why they kept
+    the legacy engine-config construction.
+    """
+    with routing_ledger():
+        return _run_optimization(config, progress_callback)
+
+
+def _run_optimization(
+    config: OptimizationConfig,
+    progress_callback: ProgressCallback | None = None,
+) -> dict[str, Any]:
     base_result = _load_base_backtest(config.base_backtest_id)
     if base_result.meta.engine != "native":
         raise ValueError(
@@ -688,7 +704,7 @@ def run_optimization(
 
         try:
             train_result = _run_native_backtest(
-                build_backtest_config(
+                _window_config(
                     EngineRunRequest(
                         engine_name="native",
                         strategy_name=strategy_slug,
@@ -699,7 +715,8 @@ def run_optimization(
                         initial_capital=initial_capital,
                         parameters=dict(combined_params),
                         **dict(base_runtime),
-                    )
+                    ),
+                    strategy_path,
                 ),
                 strategy_path,
             )
@@ -985,6 +1002,9 @@ def run_optimization(
         "file": output_path.name,
         "created_at": now.isoformat(),
         "engine": "native",
+        # How each window run built its engine config (job spec vs legacy
+        # fallback + reasons) — see runner.job_trials.
+        "job_routing": active_routing_payload(),
         "base_backtest_id": config.base_backtest_id,
         "strategy": {
             "identifier": strategy_identifier,
@@ -1253,7 +1273,7 @@ def _run_period_backtest(
 ) -> BacktestResult:
     """Run one trial's parameter set over one segment."""
     return _run_native_backtest(
-        build_backtest_config(
+        _window_config(
             EngineRunRequest(
                 engine_name="native",
                 strategy_name=strategy_slug,
@@ -1264,7 +1284,8 @@ def _run_period_backtest(
                 initial_capital=initial_capital,
                 parameters=dict(parameters),
                 **dict(base_runtime),
-            )
+            ),
+            strategy_path,
         ),
         strategy_path,
     )
@@ -2305,6 +2326,20 @@ def _backtest_rule_model_fields(rule_name: str) -> set[str]:
     return set()
 
 
+def _window_config(request: EngineRunRequest, strategy_path: Path) -> BacktestConfig:
+    """The engine config for one window run — through the job spec when expressible.
+
+    One definition of "spec -> engine config" (#556): the window is expressed
+    as a single-job spec (sub-day train/validation/test bounds use the
+    datetime range form) and built by ``runner.job.job_engine_request``, the
+    function ``run_job`` builds from. A window the spec cannot express keeps
+    the legacy ``EngineRunRequest`` build and is marked in the payload's
+    ``job_routing`` block. The engine run and the optimizer's stats pipeline
+    (``_run_native_backtest``) are unchanged.
+    """
+    return route_window_config(request, strategy=strategy_path).config
+
+
 def _run_native_backtest(config: BacktestConfig, strategy_path: Path) -> BacktestResult:
     ensure_backtest_data(
         symbols=config.symbols,
@@ -2424,7 +2459,7 @@ def _run_risk_parity_covariance_optimization(
         progress_callback, 70.0, "Running OOS backtest for selected risk parity universe."
     )
     test_result = _run_native_backtest(
-        build_backtest_config(
+        _window_config(
             EngineRunRequest(
                 engine_name="native",
                 strategy_name=strategy_slug,
@@ -2435,7 +2470,8 @@ def _run_risk_parity_covariance_optimization(
                 initial_capital=initial_capital,
                 parameters=dict(effective_best_params),
                 **dict(base_runtime),
-            )
+            ),
+            strategy_path,
         ),
         strategy_path,
     )
@@ -2459,6 +2495,9 @@ def _run_risk_parity_covariance_optimization(
         "file": output_path.name,
         "created_at": now.isoformat(),
         "engine": "native",
+        # How each window run built its engine config (job spec vs legacy
+        # fallback + reasons) — see runner.job_trials.
+        "job_routing": active_routing_payload(),
         "base_backtest_id": config.base_backtest_id,
         "strategy": {
             "identifier": strategy_identifier,

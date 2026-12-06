@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any, Callable
 
 import optuna
+import pandas as pd
 import pytest
 
 import runner.engines.native_adapter as native_adapter
@@ -400,3 +401,331 @@ def test_walkforward_is_deterministic_on_synthetic_data(
         )
 
     assert strip(first) == strip(second)
+
+
+# ─── Routed path vs legacy path, same inputs ─────────────────────────────────
+
+import runner.job_trials as job_trials  # noqa: E402  (grouped with the routing tests)
+from runner.engines.base import resolve_strategy_parameters  # noqa: E402
+
+#: ``BacktestConfig`` fields the spec path legitimately spells differently:
+#: ``parameters`` carries the strategy's declared defaults under the explicit
+#: overrides (the engine merges them itself, compared separately below);
+#: ``data_dir``/``data_source`` carry the resolved root and the pinned source
+#: where the legacy request left them blank.
+_SPELLED_DIFFERENTLY = {"parameters", "data_dir", "data_source"}
+STRATEGY_FILE = Path("strategies") / STRATEGY / f"{STRATEGY}.py"
+
+
+def _config_fields(config: BacktestConfig) -> dict[str, Any]:
+    return {
+        name: getattr(config, name)
+        for name in type(config).model_fields
+        if name not in _SPELLED_DIFFERENTLY
+    }
+
+
+def _assert_same_engine_config(routed: BacktestConfig, legacy: BacktestConfig) -> None:
+    assert _config_fields(routed) == _config_fields(legacy)
+    assert resolve_strategy_parameters(
+        STRATEGY_FILE, routed.parameters
+    ) == resolve_strategy_parameters(STRATEGY_FILE, legacy.parameters)
+    assert routed.data_source == SOURCE
+    assert legacy.data_source == ""
+
+
+def _run_optimizer_both_ways(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[
+    tuple[dict[str, Any], list[_RecordedRun]],
+    tuple[dict[str, Any], list[_RecordedRun]],
+]:
+    """One optimizer study per path on identical inputs: (routed, legacy)."""
+    outcomes = []
+    for enabled in (True, False):
+        monkeypatch.setattr(job_trials, "ROUTING_ENABLED", enabled)
+        with monkeypatch.context() as scope:
+            runs = _record_native_runs(scope)
+            payload = optimizer_module.run_optimization(_optimization_config())
+        outcomes.append((payload, list(runs)))
+    return outcomes[0], outcomes[1]
+
+
+def test_optimizer_routed_runs_are_byte_identical_to_the_legacy_path(
+    optimizer_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (routed, routed_runs), (legacy, legacy_runs) = _run_optimizer_both_ways(monkeypatch)
+
+    assert len(routed_runs) == len(legacy_runs) >= 9
+    for routed_run, legacy_run in zip(routed_runs, legacy_runs, strict=True):
+        # Trades, equity curve and stats, exactly.
+        assert routed_run.fingerprint == legacy_run.fingerprint
+        assert routed_run.fingerprint["trades"], "vacuous: this window never traded"
+        _assert_same_engine_config(routed_run.config, legacy_run.config)
+    # The whole persisted study — trial table, selection, holdout — matches.
+    assert _strip_run_identity(routed) == _strip_run_identity(legacy)
+    # And the marker says which path each run took.
+    assert routed["job_routing"] == {
+        "job_spec": len(routed_runs),
+        "legacy": 0,
+        "fallback_reasons": {},
+    }
+    assert legacy["job_routing"] == {
+        "job_spec": 0,
+        "legacy": len(legacy_runs),
+        "fallback_reasons": {"routing_disabled": len(legacy_runs)},
+    }
+
+
+def _run_walkforward_both_ways(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> list[tuple[dict[str, Any], list[BacktestConfig], list[dict[str, Any]]]]:
+    outcomes = []
+    for enabled in (True, False):
+        monkeypatch.setattr(job_trials, "ROUTING_ENABLED", enabled)
+        kwargs = _wf_kwargs(tmp_path / f"wf_{enabled}")
+        configs: list[BacktestConfig] = []
+        engine: NativeAdapter = kwargs["engine"]
+        real_run = engine.run
+
+        def capture(config, strategy_path, *args, _real=real_run, _sink=configs, **kw):
+            _sink.append(config)
+            return _real(config, strategy_path, *args, **kw)
+
+        engine.run = capture  # type: ignore[method-assign]
+        runs = _record_engine_runs(engine)
+        payload = wf_module.run_walkforward(**kwargs)
+        outcomes.append((payload, configs, runs))
+    return outcomes
+
+
+def test_walkforward_routed_folds_are_byte_identical_to_the_legacy_path(
+    store_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (routed, routed_cfgs, routed_runs), (legacy, legacy_cfgs, legacy_runs) = (
+        _run_walkforward_both_ways(tmp_path, monkeypatch)
+    )
+
+    assert len(routed["folds"]) >= 2
+    # Mid-day fold boundaries are what the datetime range form carries.
+    assert routed["folds"][0]["train_start"] == "2024-01-01T13:30:00+00:00"
+    assert routed_runs == legacy_runs
+    assert any(run["trades"] for run in routed_runs)
+    for routed_cfg, legacy_cfg in zip(routed_cfgs, legacy_cfgs, strict=True):
+        _assert_same_engine_config(routed_cfg, legacy_cfg)
+
+    def strip(payload: dict[str, Any]) -> dict[str, Any]:
+        return _normalise(
+            {
+                key: value
+                for key, value in payload.items()
+                if key not in {"created_at", "output_path", "job_routing"}
+            }
+        )
+
+    # Folds hold stats AND the OOS equity curve, so this is the equity pin too.
+    assert strip(routed) == strip(legacy)
+    fold_runs = 2 * len(routed["folds"])
+    assert routed["job_routing"] == {
+        "job_spec": fold_runs,
+        "legacy": 0,
+        "fallback_reasons": {},
+    }
+    assert legacy["job_routing"]["fallback_reasons"] == {"routing_disabled": fold_runs}
+
+
+# ─── Fallback markers: anything the spec cannot express stays legacy, marked ──
+
+
+def _request(**overrides: Any) -> EngineRunRequest:
+    fields: dict[str, Any] = {
+        "engine_name": "native",
+        "strategy_name": STRATEGY,
+        "symbols": (SYMBOL,),
+        "timeframe": "1h",
+        "start_date": "2024-01-02T09:15:00+00:00",
+        "end_date": "2024-01-20T16:45:00+00:00",
+        "initial_capital": 100000.0,
+        "risk_per_trade_pct": 0.01,
+        "modeling_resolution": "open_close",
+        "parameters": {**BASE_PARAMETERS, "fast_length": 5},
+    }
+    fields.update(overrides)
+    return EngineRunRequest(**fields)
+
+
+def test_expressible_window_is_built_from_a_job_spec(store_root: Path) -> None:
+    route = job_trials.route_window_config(_request(), strategy=STRATEGY_FILE)
+
+    assert route.route == job_trials.ROUTE_JOB_SPEC
+    assert route.reason is None
+    assert route.job is not None
+    # Sub-day bounds travel as UTC datetimes in the spec.
+    assert route.job.range.start.isoformat() == "2024-01-02T09:15:00+00:00"
+    assert route.job.range.end.isoformat() == "2024-01-20T16:45:00+00:00"
+    assert route.config.start_date == "2024-01-02T09:15:00+00:00"
+    assert route.config.end_date == "2024-01-20T16:45:00+00:00"
+
+
+def test_window_and_run_job_share_one_spec_to_request_definition(
+    store_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both entry points build their engine config from ``job_engine_request``."""
+    calls: list[str] = []
+    real = rjob.job_engine_request
+
+    def spy(job, **kwargs):
+        calls.append(job.range.start.isoformat())
+        return real(job, **kwargs)
+
+    monkeypatch.setattr(rjob, "job_engine_request", spy)
+    monkeypatch.setattr(job_trials, "job_engine_request", spy)
+
+    route = job_trials.route_window_config(_request(), strategy=STRATEGY_FILE)
+    assert route.job is not None
+    rjob.run_job(route.job, tmp_path / "out", data_dir=store_root)
+
+    assert calls == ["2024-01-02T09:15:00+00:00"] * 2
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({"engine_name": "lean"}, "engine_not_expressible"),
+        ({"symbols": (SYMBOL, "OTHER")}, "symbols_not_single"),
+        ({"allow_fallback_stop": False}, "engine_knob_not_in_spec"),
+        ({"reject_missing_stop": True}, "engine_knob_not_in_spec"),
+        ({"require_explicit_column_roles": True}, "engine_knob_not_in_spec"),
+        ({"fixed_risk_max_positions": 2}, "engine_knob_not_in_spec"),
+        ({"data_source": "elsewhere"}, "engine_knob_not_in_spec"),
+        # No UTC designator: the spec refuses naive datetimes rather than guess.
+        ({"start_date": "2024-01-02T09:15:00"}, "spec_invalid"),
+        # Valid timeframe, but the store holds no 5m dataset.
+        ({"timeframe": "5m"}, "data_shape"),
+    ],
+)
+def test_inexpressible_window_falls_back_to_legacy_with_a_reason(
+    store_root: Path, overrides: dict[str, Any], reason: str
+) -> None:
+    ledger = job_trials.RoutingLedger()
+    route = job_trials.route_window_config(
+        _request(**overrides), strategy=STRATEGY_FILE, ledger=ledger
+    )
+
+    assert route.route == job_trials.ROUTE_LEGACY
+    assert route.reason == reason
+    assert route.job is None
+    assert ledger.as_payload() == {
+        "job_spec": 0,
+        "legacy": 1,
+        "fallback_reasons": {reason: 1},
+    }
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"signal_exit_fill": "open"}, {"engine_name": "no_such_engine"}],
+)
+def test_malformed_request_still_fails_loudly_through_the_legacy_builder(
+    store_root: Path, overrides: dict[str, Any]
+) -> None:
+    """A request the legacy builder refuses is refused, not rescued, by routing."""
+    with pytest.raises(ValueError):
+        job_trials.route_window_config(_request(**overrides), strategy=STRATEGY_FILE)
+
+
+def test_unregistered_strategy_path_falls_back(
+    store_root: Path, tmp_path: Path
+) -> None:
+    copy = tmp_path / "copy_of_strategy.py"
+    copy.write_text(STRATEGY_FILE.read_text(encoding="utf-8"), encoding="utf-8")
+
+    route = job_trials.route_window_config(_request(), strategy=copy)
+
+    assert (route.route, route.reason) == ("legacy", "strategy_unresolvable")
+    assert route.config.parameters["fast_length"] == 5
+
+
+def test_non_native_engine_instance_falls_back(store_root: Path) -> None:
+    class _OtherEngine(NativeAdapter):
+        pass
+
+    route = job_trials.route_window_config(
+        _request(), strategy=STRATEGY_FILE, engine=SimpleNamespace(name="native")  # type: ignore[arg-type]
+    )
+    assert (route.route, route.reason) == ("legacy", "engine_not_expressible")
+
+
+def test_single_price_store_falls_back_instead_of_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_job_spec import _deterministic_ohlcv
+
+    root = tmp_path / "single"
+    ohlcv_store.write_frame(
+        root, SOURCE, SYMBOL, "1h", _deterministic_ohlcv(BARS), asset_class="equities"
+    )
+    monkeypatch.setattr(rjob, "DATA_DIR", root)
+
+    route = job_trials.route_window_config(_request(), strategy=STRATEGY_FILE)
+
+    assert (route.route, route.reason) == ("legacy", "data_shape")
+
+
+def test_missing_dataset_falls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rjob, "DATA_DIR", tmp_path / "empty")
+
+    route = job_trials.route_window_config(_request(), strategy=STRATEGY_FILE)
+
+    assert (route.route, route.reason) == ("legacy", "data_shape")
+
+
+def test_pinned_source_must_select_the_dataset_the_legacy_run_loads(
+    store_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An intrabar frame stored under another source cannot be dropped silently."""
+    intrabar = _deterministic_two_sided_ohlcv(100)
+    intrabar["timestamp"] = pd.date_range("2024-01-01", periods=100, freq="1min", tz="UTC")
+    ohlcv_store.write_frame(
+        store_root, "othersrc", SYMBOL, "1m", intrabar, asset_class="equities"
+    )
+
+    route = job_trials.route_window_config(
+        _request(modeling_resolution="1m"), strategy=STRATEGY_FILE
+    )
+
+    assert (route.route, route.reason) == ("legacy", "data_shape")
+
+
+def test_manifest_hash_cache_follows_the_manifest_file(
+    store_root: Path,
+) -> None:
+    first = job_trials._manifest_sha(store_root, SOURCE)
+    assert first == rjob.manifest_sha256(store_root, SOURCE)
+
+    ohlcv_store.write_frame(
+        store_root,
+        SOURCE,
+        "SECOND",
+        "1h",
+        _deterministic_two_sided_ohlcv(200),
+        asset_class="equities",
+    )
+
+    second = job_trials._manifest_sha(store_root, SOURCE)
+    assert second == rjob.manifest_sha256(store_root, SOURCE)
+    assert second != first
+
+
+def test_ledger_logs_each_fallback_reason_once(
+    store_root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    ledger = job_trials.RoutingLedger()
+    with caplog.at_level("WARNING", logger="runner.job_trials"):
+        for _ in range(3):
+            job_trials.route_window_config(
+                _request(allow_fallback_stop=False), strategy=STRATEGY_FILE, ledger=ledger
+            )
+
+    assert ledger.as_payload()["fallback_reasons"] == {"engine_knob_not_in_spec": 3}
+    assert sum("legacy engine-config path" in r.getMessage() for r in caplog.records) == 1

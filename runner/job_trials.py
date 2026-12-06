@@ -1,0 +1,432 @@
+"""Optimizer / walk-forward window runs through the job spec (#556).
+
+``runner.job.run_job`` is the single backtest entry point, but a *window run*
+— one optimizer trial on the train segment, one validation or holdout run, one
+walk-forward fold — is not a job: it needs the engine result in memory, runs
+the optimizer's or walk-forward's own stats pipeline over it, and runs
+hundreds of times per study, so a result directory per run (and
+``run_job``'s ``attach_daily_equity`` + canonical-stats pipeline, which does
+not produce the stats those callers publish) is the wrong shape.
+
+What IS shared is the definition of "spec -> engine config". This module is
+the adapter that makes it so: it expresses a window run as a single-job
+:class:`runner.job.JobSpec` (sub-day windows use the datetime range form,
+#637) and builds the engine ``BacktestConfig`` through
+:func:`runner.job.job_engine_request` — the same function ``run_job`` builds
+its own config from. The caller keeps running the engine and its own stats
+pipeline on that config.
+
+A window run is only expressible when ALL of these hold; otherwise the legacy
+``EngineRunRequest`` is built directly and the run is *marked* with the
+reason (never silently — the marker lands in the result payload and the log):
+
+``routing_disabled``
+    :data:`ROUTING_ENABLED` is off (differential tests and operator escape
+    hatch).
+``engine_not_expressible``
+    anything but the native adapter: the spec's ``platform`` engine is the
+    registry's ``native``; frozen engines and test doubles stay legacy.
+``symbols_not_single``
+    a multi-symbol window: a job spec expands to one-symbol jobs, so a run
+    that trades several symbols on one shared account is not a single job.
+``engine_knob_not_in_spec``
+    the request sets a knob the spec has no field for
+    (``allow_fallback_stop``/``reject_missing_stop``/
+    ``require_explicit_column_roles``/``fixed_risk_*``/``data_source`` or a
+    ``signal_exit_fill`` outside the spec's two values).
+``strategy_unresolvable``
+    the strategy is not a registered one under ``strategies/`` (specs refuse
+    arbitrary ``.py`` paths by design, #541), or its slug resolves to a
+    different file.
+``data_shape``
+    the dataset cannot carry the spec's data pin: no dataset, datasets under
+    more than one source, the pinned source selecting a different file than
+    the unfiltered lookup the engine would do on the legacy path, a
+    single-price frame (``fills: bid_ask`` cannot be honoured), or an
+    intrabar timeframe the pinned source does not select.
+``store_fault``
+    a store/manifest/frame read raised; the legacy path re-reads the same
+    store and reports its own error.
+``spec_invalid``
+    the assembled ``JobSpec`` failed validation (an unparseable or non-UTC
+    window bound, an out-of-range knob).
+"""
+
+from __future__ import annotations
+
+import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterator
+
+from pydantic import ValidationError
+
+import runner.job as rjob
+from runner.engines._shared import frame_has_ask_side
+from runner.engines.base import BacktestConfig, EngineAdapter
+from runner.engines.contract import resolve_intrabar_timeframe
+from runner.engines.native_adapter import NativeAdapter
+from runner.job import JobSpec, JobSpecError, job_engine_request
+from runner.run_request import EngineRunRequest, build_backtest_config
+from shared import ohlcv_store
+from shared.constants import normalize_timeframe
+from shared.models import STORE_TIMEFRAMES
+from shared.strategy_registry import (
+    DEFAULT_STRATEGIES_DIR,
+    find_strategy_entry,
+    iter_strategy_entries,
+)
+
+logger = logging.getLogger(__name__)
+
+#: Master switch. Off, every window run takes the legacy construction and is
+#: marked ``routing_disabled`` — the differential tests flip it to compare the
+#: two paths on the same inputs.
+ROUTING_ENABLED = True
+
+ROUTE_JOB_SPEC = "job_spec"
+ROUTE_LEGACY = "legacy"
+
+REASON_ROUTING_DISABLED = "routing_disabled"
+REASON_ENGINE = "engine_not_expressible"
+REASON_SYMBOLS = "symbols_not_single"
+REASON_KNOB = "engine_knob_not_in_spec"
+REASON_STRATEGY = "strategy_unresolvable"
+REASON_DATA_SHAPE = "data_shape"
+REASON_STORE_FAULT = "store_fault"
+REASON_SPEC_INVALID = "spec_invalid"
+
+_SPEC_SIGNAL_EXIT_FILLS = frozenset({"next_open", "close"})
+_EXPRESSIBLE_ENGINES = frozenset({"native", "platform"})
+
+
+@dataclass
+class RoutingLedger:
+    """What a study / walk-forward run routed where — the explicit marker."""
+
+    routed: int = 0
+    legacy: int = 0
+    fallback_reasons: dict[str, int] = field(default_factory=dict)
+
+    def record(self, route: "WindowRoute") -> None:
+        if route.route == ROUTE_JOB_SPEC:
+            self.routed += 1
+            return
+        self.legacy += 1
+        reason = route.reason or "unknown"
+        first = reason not in self.fallback_reasons
+        self.fallback_reasons[reason] = self.fallback_reasons.get(reason, 0) + 1
+        if first:
+            logger.warning(
+                "window run kept on the legacy engine-config path (%s); "
+                "see runner.job_trials for the reason codes",
+                reason,
+            )
+
+    def as_payload(self) -> dict[str, Any]:
+        return {
+            "job_spec": self.routed,
+            "legacy": self.legacy,
+            "fallback_reasons": dict(sorted(self.fallback_reasons.items())),
+        }
+
+
+_ACTIVE_LEDGER: ContextVar[RoutingLedger | None] = ContextVar(
+    "job_trials_active_ledger", default=None
+)
+
+
+@contextmanager
+def routing_ledger() -> Iterator[RoutingLedger]:
+    """Collect the routing of every window run made inside the block."""
+    ledger = RoutingLedger()
+    token = _ACTIVE_LEDGER.set(ledger)
+    try:
+        yield ledger
+    finally:
+        _ACTIVE_LEDGER.reset(token)
+
+
+def active_routing_payload() -> dict[str, Any]:
+    """The active ledger's payload (empty counts outside a ledger block)."""
+    ledger = _ACTIVE_LEDGER.get()
+    return (ledger or RoutingLedger()).as_payload()
+
+
+@dataclass(frozen=True)
+class WindowRoute:
+    """The engine config for one window run, plus how it was built."""
+
+    config: BacktestConfig
+    route: str
+    reason: str | None = None
+    job: JobSpec | None = None
+
+
+def route_window_config(
+    request: EngineRunRequest,
+    *,
+    strategy: str | Path,
+    engine: EngineAdapter | None = None,
+    ledger: RoutingLedger | None = None,
+) -> WindowRoute:
+    """Build the engine config for one window run, through the spec if possible.
+
+    ``request`` is the legacy request the caller already assembles (the
+    resolved parameters, window and sizing it would hand the shared builder);
+    ``strategy`` is the strategy file the engine will run. When the run is
+    expressible as a single-job spec the config is built from that spec via
+    :func:`runner.job.job_engine_request`; otherwise it is built from
+    ``request`` directly and the returned route carries the fallback reason.
+    The route is recorded on ``ledger`` (default: the active
+    :func:`routing_ledger`).
+    """
+    target = ledger if ledger is not None else _ACTIVE_LEDGER.get()
+    route = _route(request, strategy=strategy, engine=engine)
+    if target is not None:
+        target.record(route)
+    return route
+
+
+def _legacy(
+    request: EngineRunRequest, engine: EngineAdapter | None, reason: str
+) -> WindowRoute:
+    return WindowRoute(
+        config=build_backtest_config(request, engine=engine),
+        route=ROUTE_LEGACY,
+        reason=reason,
+    )
+
+
+def _route(
+    request: EngineRunRequest,
+    *,
+    strategy: str | Path,
+    engine: EngineAdapter | None,
+) -> WindowRoute:
+    if not ROUTING_ENABLED:
+        return _legacy(request, engine, REASON_ROUTING_DISABLED)
+    if str(request.engine_name or "").strip().lower() not in _EXPRESSIBLE_ENGINES or (
+        engine is not None and not isinstance(engine, NativeAdapter)
+    ):
+        return _legacy(request, engine, REASON_ENGINE)
+    if len(request.symbols) != 1:
+        return _legacy(request, engine, REASON_SYMBOLS)
+    if (
+        not request.allow_fallback_stop
+        or request.reject_missing_stop
+        or request.require_explicit_column_roles
+        or request.fixed_risk_max_total_exposure is not None
+        or request.fixed_risk_max_positions is not None
+        or request.data_source
+        or (
+            request.signal_exit_fill is not None
+            and request.signal_exit_fill not in _SPEC_SIGNAL_EXIT_FILLS
+        )
+    ):
+        return _legacy(request, engine, REASON_KNOB)
+
+    slug = _registered_slug(strategy)
+    if slug is None:
+        return _legacy(request, engine, REASON_STRATEGY)
+
+    data_root = Path(request.data_dir) if request.data_dir else rjob.DATA_DIR
+    pin, pin_reason = _data_pin(
+        data_root,
+        request.symbols[0],
+        request.timeframe,
+        request.modeling_resolution,
+        request.start_date,
+        request.end_date,
+    )
+    if pin is None:
+        return _legacy(request, engine, pin_reason or REASON_DATA_SHAPE)
+    source, manifest_sha = pin
+
+    payload: dict[str, Any] = {
+        "version": 1,
+        "strategy": slug,
+        "engine": "platform",
+        "params": dict(request.parameters),
+        "symbols": list(request.symbols),
+        "timeframes": [request.timeframe],
+        "range": {"from": request.start_date, "to": request.end_date},
+        "data": {"source": source, "manifest_sha": manifest_sha},
+        "initial_capital": request.initial_capital,
+        "risk_per_trade_pct": request.risk_per_trade_pct,
+        "max_position_exposure_pct": request.max_position_exposure_pct,
+        "max_leverage": request.max_leverage,
+        "modeling_resolution": request.modeling_resolution,
+        "signal_exit_fill": request.signal_exit_fill,
+        "warmup_start": request.warmup_start,
+        "rules": request.rules,
+    }
+    try:
+        job = JobSpec.model_validate(payload)
+        spec_request = job_engine_request(
+            job,
+            strategy_path=rjob.resolve_strategy_path(job.strategy),
+            data_root=data_root,
+        )
+    except (ValidationError, JobSpecError, ValueError):
+        # An invalid spec means the spec contract cannot hold this run; the
+        # legacy builder then either runs it or raises its own error.
+        return _legacy(request, engine, REASON_SPEC_INVALID)
+    return WindowRoute(
+        config=build_backtest_config(spec_request, engine=engine),
+        route=ROUTE_JOB_SPEC,
+        job=job,
+    )
+
+
+# ─── Strategy / data resolution ──────────────────────────────────────────────
+
+
+def _registered_slug(strategy: str | Path) -> str | None:
+    """The registry slug whose file is ``strategy``, or ``None``.
+
+    A job spec carries only the slug and ``run_job`` resolves it through
+    ``find_strategy_entry`` (first match wins), so a path is expressible only
+    when that slug resolves back to the SAME file.
+    """
+    text = str(strategy or "").strip()
+    if not text:
+        return None
+    candidate = Path(text).expanduser()
+    try:
+        resolved = (
+            candidate if candidate.is_absolute() else Path.cwd() / candidate
+        ).resolve()
+        if not resolved.is_file():
+            return None
+        stamp = resolved.stat().st_mtime_ns
+    except OSError:
+        return None
+    return _slug_for_file(str(resolved), stamp)
+
+
+_SLUG_CACHE: dict[tuple[str, int], str | None] = {}
+
+
+def _slug_for_file(resolved: str, stamp: int) -> str | None:
+    key = (resolved, stamp)
+    if key in _SLUG_CACHE:
+        return _SLUG_CACHE[key]
+    slug: str | None = None
+    target = Path(resolved)
+    for entry in iter_strategy_entries(DEFAULT_STRATEGIES_DIR):
+        try:
+            if entry.file_path.resolve() == target:
+                slug = entry.slug
+                break
+        except OSError:
+            continue
+    if slug is not None:
+        round_trip = find_strategy_entry(slug, DEFAULT_STRATEGIES_DIR)
+        if round_trip is None or round_trip.file_path.resolve() != target:
+            slug = None
+    if len(_SLUG_CACHE) > 256:
+        _SLUG_CACHE.clear()
+    _SLUG_CACHE[key] = slug
+    return slug
+
+
+_MANIFEST_SHA_CACHE: dict[tuple[str, str, int, int], str] = {}
+
+
+def _manifest_sha(data_root: Path, source: str) -> str:
+    """``manifest_sha256`` cached on the manifest file's (mtime, size).
+
+    A study makes hundreds of window runs against one manifest; hashing the
+    whole file each time is pure overhead, and a changed manifest changes its
+    stat, so the cache cannot serve a stale digest for an edited file.
+    """
+    path = ohlcv_store.manifest_path(data_root, source)
+    try:
+        stat = path.stat()
+    except OSError as exc:
+        raise JobSpecError(f"cannot read OHLCV manifest {path}: {exc}") from exc
+    key = (str(data_root), source, stat.st_mtime_ns, stat.st_size)
+    cached = _MANIFEST_SHA_CACHE.get(key)
+    if cached is None:
+        cached = rjob.manifest_sha256(data_root, source)
+        if len(_MANIFEST_SHA_CACHE) > 64:
+            _MANIFEST_SHA_CACHE.clear()
+        _MANIFEST_SHA_CACHE[key] = cached
+    return cached
+
+
+_TWO_SIDED_CACHE: dict[tuple[str, str, int, str], bool] = {}
+
+
+def _is_two_sided(entry: ohlcv_store.DatasetEntry, start: str, end: str) -> bool:
+    """``fills: bid_ask`` probe, cached per dataset state.
+
+    Same predicate ``run_job`` enforces (``frame_has_ask_side`` over the
+    window's frame); an EMPTY window is not a refusal — the engine reports
+    no-data itself. Only a populated verdict is cached, keyed on the manifest's
+    declared rows/last so a refreshed dataset is re-probed.
+    """
+    key = (str(entry.path), entry.source, entry.rows, entry.last)
+    cached = _TWO_SIDED_CACHE.get(key)
+    if cached is not None:
+        return cached
+    frame = ohlcv_store.read_frame(entry, start=start, end=end)
+    if frame.empty:
+        return True
+    verdict = frame_has_ask_side(frame)
+    if len(_TWO_SIDED_CACHE) > 256:
+        _TWO_SIDED_CACHE.clear()
+    _TWO_SIDED_CACHE[key] = verdict
+    return verdict
+
+
+def _data_pin(
+    data_root: Path,
+    symbol: str,
+    timeframe: str,
+    modeling_resolution: str,
+    start: str,
+    end: str,
+) -> tuple[tuple[str, str] | None, str | None]:
+    """``((source, manifest_sha), None)`` or ``(None, reason)``.
+
+    A spec pins ONE source, while the legacy window run resolves every
+    timeframe unfiltered. The run is expressible only when the pinned source
+    selects the SAME datasets the legacy run loads — for the base timeframe
+    AND the intrabar timeframe ``modeling_resolution`` selects; otherwise an
+    intrabar frame stored under another source would be silently dropped on
+    the spec path.
+    """
+    if normalize_timeframe(str(timeframe or "").strip()) not in STORE_TIMEFRAMES:
+        return None, REASON_DATA_SHAPE
+    try:
+        base = ohlcv_store.find_dataset(data_root, symbol, timeframe)
+        if base is None:
+            return None, REASON_DATA_SHAPE
+        source = str(base.source or "").strip()
+        if not source:
+            return None, REASON_DATA_SHAPE
+        intrabar = resolve_intrabar_timeframe(timeframe, modeling_resolution)
+        for candidate in dict.fromkeys([timeframe, *([intrabar] if intrabar else [])]):
+            legacy_entry = (
+                base
+                if candidate == timeframe
+                else ohlcv_store.find_dataset(data_root, symbol, candidate)
+            )
+            if legacy_entry is None:
+                continue  # both paths see no intrabar frame
+            pinned = ohlcv_store.find_dataset(
+                data_root, symbol, candidate, data_source=source
+            )
+            if pinned is None or pinned.path.resolve() != legacy_entry.path.resolve():
+                return None, REASON_DATA_SHAPE
+            if not _is_two_sided(pinned, start, end):
+                return None, REASON_DATA_SHAPE
+        return (source, _manifest_sha(data_root, source)), None
+    except JobSpecError:
+        return None, REASON_STORE_FAULT
+    except Exception:  # noqa: BLE001  # except-kind: best-effort - any store fault means inexpressible
+        return None, REASON_STORE_FAULT
