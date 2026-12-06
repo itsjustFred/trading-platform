@@ -27,8 +27,12 @@ strategy: intraday_volatility_breakout   # registered strategy only (see below)
 engine: platform                          # platform | mt5
 params: {lookback: 20}                    # mapping, or a LIST of mappings
 symbols: [EURUSD, XAUUSD]
+# omit symbols_mode or set "expand" → matrix default (one job per symbol);
+# "together" → all symbols inside ONE job (portfolio strategies, #556).
+# "expand" normalizes to None and stays out of the canonical payload, so
+# existing job digests remain stable.
 timeframes: [M15, H1]                     # platform, alias or file-token spellings
-range: {from: 2022-01-01, to: 2025-12-31} # inclusive dates, from <= to
+range: {from: 2022-01-01, to: 2025-12-31} # inclusive bounds, from <= to
 data: {source: dukascopy, manifest_sha: <64-hex sha256>}
 fills: bid_ask                            # only accepted value
 ```
@@ -43,6 +47,11 @@ Optional execution fields (all default to the `runner.cli run` defaults):
 | `max_leverage` | max notional/equity |
 | `modeling_resolution` | intrabar modeling (`open_close` default; see `runner.engines.base::VALID_RESOLUTIONS`) |
 | `signal_exit_fill` | `next_open` (default on native) or `close` — the #153/#208 signal-exit fill convention; unset resolves to the engine's declared default via the shared builder |
+| `allow_fallback_stop` | risk-engine guard passthrough (`true` default when unset) |
+| `reject_missing_stop` | risk-engine guard passthrough (`false` default when unset) |
+| `require_explicit_column_roles` | column-role guard passthrough (`false` default when unset) |
+| `fixed_risk_max_total_exposure` | open-risk ceiling for fixed-risk sizing (fraction of equity); refused on any multi-symbol run |
+| `fixed_risk_max_positions` | max concurrent positions for fixed-risk sizing; same multi-symbol refusal |
 | `fees` | `"zero"` or `{rate, flat_per_trade}` — the #84 mandatory cost declaration |
 | `slippage`, `slippage_bps`, `slippage_default_bps` | the #130 fill-price model params |
 | `rules` | optional rule-set section — see "Rule sets" below (#431) |
@@ -63,9 +72,46 @@ Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
   output. The realized per-symbol `price_basis` is recorded in the result
   meta under `slippage.models` and copied into `stats.json` as
   `price_basis`.
+- `range.from`/`range.to` accept either a whole date (`2024-01-01`) or an
+  ISO-8601 UTC datetime (`2024-01-01T13:30:00Z` or `+00:00`; a space
+  separator is also accepted) for sub-day windows — the shape the
+  optimizer/walk-forward train/test slices need
+  (#556). Date bounds are exactly `YYYY-MM-DD`: compact (`20240101`),
+  ISO-week and padded spellings are refused. Datetimes must carry an
+  explicit UTC designator: naive datetimes and non-UTC offsets are refused
+  at load. A date bound keeps its exact historical meaning (a date `to`
+  covers its whole day, end-of-day inclusive), its serialised form and its
+  job hash; a datetime bound is exact — a midnight datetime is an instant,
+  not a whole day, so write `YYYY-MM-DD` when the intent is a full day.
+  Bars are selected by their open `timestamp` within the inclusive window —
+  the same convention dates already use — so a datetime `to` of
+  `15:00:00Z` on H1 includes the bar that OPENS at 15:00 (it covers
+  15:00–16:00) and excludes the 16:00 bar. When `modeling_resolution`
+  loads a finer intrabar frame, that last base bar's sub-bars are loaded
+  through the bar's close rather than stopping at the `to` instant. Mixed
+  date/datetime bounds are allowed and ordered by instant; a window
+  that resolves to a single instant is refused (`attach_daily_equity`
+  needs a non-empty span). `warmup_start` stays a whole ISO date.
 - `symbols`/`timeframes` are non-empty lists; entries are normalized
   (symbols uppercased, timeframes resolved to the execution vocabulary —
   `M15`→`15m`, `H1`→`1h`; store-only `mn1` is refused) and deduplicated.
+  With `symbols_mode: together` the basket is additionally **sorted**, so
+  `[B, A]` and `[A, B]` are the same job (same dedupe key and output
+  digest).
+- `symbols_mode: together` with **more than one symbol refuses**
+  `fixed_risk_max_total_exposure`/`fixed_risk_max_positions`: each symbol
+  runs its own engine and `RiskEngine`, and the shared-equity replay
+  re-scales quantities without re-imposing an aggregate cap, so the
+  declared ceiling would apply per symbol rather than to the basket. Use
+  expand mode or drop the caps until an account-level cap exists (#556).
+  The same refusal is enforced for **every** multi-symbol run at the
+  shared request→config builder (`runner.run_request::build_backtest_config`),
+  so `runner.cli run --symbols A B` and any other entry point that carries
+  the caps refuses them the same way before the engine runs; a single
+  symbol keeps accepting them. `max_leverage` and
+  `max_position_exposure_pct` are not refused but are
+  likewise enforced **per symbol** in a together basket, not across it
+  (see `docs/sizing-semantics.md`, "Per symbol, not per account").
 - `strategy` must resolve to a **registered strategy under `strategies/`**:
   a registry slug/alias or the `strategies/<slug>/<slug>.py` folder
   convention. Arbitrary `.py` paths are refused — spec content must never
@@ -317,17 +363,28 @@ observation at all (results stay byte-identical, stats keys included).
 
 `expand_jobs(spec)` (`runner/job.py::expand_jobs`) produces the job list:
 params sets (outermost) × symbols × timeframes, deduplicated on
-`(symbol, timeframe, params)`. Each returned spec has exactly one symbol,
-one timeframe and one params mapping.
+`(symbol(s), timeframe, params)`. Each returned spec has exactly one
+symbol group, one timeframe and one params mapping.
 
+- By default every symbol becomes its own single-symbol job. A portfolio
+  strategy that trades a basket in ONE engine run (e.g. the risk-parity
+  strategies) sets `symbols_mode: together`: the whole `symbols` list
+  stays inside each expanded job and `run_job` passes it to the engine
+  as one multi-symbol `BacktestConfig`. `params` and `timeframes` still
+  expand; only the symbol axis collapses. Unset/`expand` keeps the
+  historical matrix semantics, and old specs' output-dir digests are
+  unchanged because unset optional fields stay out of the canonical
+  payload.
 - `params` as a **list of mappings** is how optimization grids are
   expressed: every param set becomes its own job through the same
   `run_job` entry point — no optimizer rewiring needed (#487 notes this as
-  the job-set mechanism; wiring the backend optimizer/portfolio to emit
-  specs is follow-up work).
+  the job-set mechanism; the portfolio side is wired — see
+  `runner/portfolio_optimizer.py::optimize_portfolio_job_specs`).
 - A portfolio run is a *set of specs*: pass several spec files to the CLI
-  (or a list to `run_jobs`); each expands and runs independently and the
-  existing portfolio code consumes the per-job outputs later.
+  (or a list to `run_jobs`); each expands and runs independently.
+  `optimize_portfolio_job_specs` runs that set through `run_jobs` and
+  feeds each job's persisted `result.json` equity curve into the weight
+  search, so a portfolio can be authored entirely as job specs (#556).
 - An explicit `runs:` list (per-pair symbol/timeframe combos like
   `parity.yaml`) is a planned non-breaking extension — the matrix shape
   does not preclude it, but it is not built yet.
@@ -340,7 +397,8 @@ exactly one job (use `run_jobs`/`expand_jobs` for sets). It:
 1. Rejects `engine: mt5` (`NotImplementedError`, #477).
 2. Verifies `data.manifest_sha` against
    `<data_root>/ohlcv/<source>/manifest.json` and checks the pinned source
-   actually declares the symbol/timeframe dataset.
+   actually declares the dataset for every symbol in the job (a
+   `symbols_mode: together` basket probes each member).
 3. Resolves `strategy` (registry slug/alias or
    `strategies/<slug>/<slug>.py` folder convention only — arbitrary `.py`
    paths are refused; `mt5`/`reference`/`_template`/`original_xlsx`
@@ -360,9 +418,11 @@ exactly one job (use `run_jobs`/`expand_jobs` for sets). It:
 
 ## Output contract
 
-Each job writes into `out_dir/<strategy>__<SYMBOL>__<TF_TOKEN>__<digest16>/`
-(digest covers the full single-job spec, so different params/ranges never
-collide). All artifacts are written atomically
+Each job writes into `out_dir/<strategy>__<SYMBOL[_SYMBOL...]>__<TF_TOKEN>__<digest16>/`
+(``symbols_mode: together`` joins the basket with ``_``, or writes
+``<FIRST>_and_<N>_more`` once the joined token passes 120 characters so the
+name stays under NAME_MAX; digest covers the
+full single-job spec, so different params/ranges never collide). All artifacts are written atomically
 (`shared.atomic_io::write_parquet_atomically` / `write_text_atomically`),
 so a crash mid-write never leaves a partial file behind.
 
@@ -385,13 +445,43 @@ so a crash mid-write never leaves a partial file behind.
   including the mark-to-market equity curve, meta and `job_spec` echo.
 - `job.json` — the resolved single-job spec that produced the directory.
 - `summary.json` (output root only) — `run_status` (`completed`/`failed`),
-  per-job directory, symbol, timeframe, engine, fills, realized
+  per-job directory, symbol (the first), `symbols` (the whole list, one
+  entry in expand mode), timeframe, engine, fills, realized
   `price_basis`, trade count and stats for the whole set. Jobs that
   succeeded before a failure are listed under `jobs`; the job that raised
   is listed under `failed_jobs` with its error — the file is written even
   when the set aborts, so a partial result tree is never left unindexed.
   `run_jobs` deduplicates jobs on their full canonical payload across all
   input specs: two specs expanding to an identical single job run once.
+
+## Viewer dispatch (#556)
+
+`POST /api/backtests/run` (`viewer/routers/backtests.py::run_backtest`) still spawns a
+child process per request — task bookkeeping, the stdout watchdog and the
+`PROGRESS:`/`Saved to:` contract are unchanged — but the child command is
+now chosen per request:
+
+- `runner/job_viewer.py::viewer_job_spec` is the expressibility gate. When
+  the request maps onto a spec without changing semantics — native engine,
+  exactly one symbol, explicit `start`/`end`, a registry strategy, and an
+  OHLCV source whose two-sided frame the pinned manifest covers — the
+  viewer writes the spec to a temp file and runs
+  `python -m runner.job_viewer run --spec <file> --name <slug> --data-dir
+  <dir> --backtests-dir <dir> --strategies-dir <dir> --progress-stdout`.
+  The child calls `runner.job.run_job` (with a `progress_callback` added
+  for this path) and then persists the same artifact contract
+  `runner.cli run` produces: `<name>_<ts>.trades.json` under
+  `BACKTESTS_DIR`, a best-effort SQLite row, and the `Saved to:` log line
+  the viewer parses for `backtest_id`.
+- Everything else keeps `python -m runner.cli run`. The gate declines
+  *closed*: multi-symbol requests (a spec expands symbols into separate
+  single-capital jobs — not the shared-capital run requested), non-native
+  engines, empty/auto-detected dates, a non-empty `data_source` (the `run`
+  subcommand has no such flag), single-price feeds (`fills: bid_ask` is
+  enforced, never degraded), non-registry strategy paths, signal
+  processors, and any value `JobSpec` validation rejects. Cost
+  declarations keep riding inside `parameters` verbatim on both paths —
+  `BacktestRunRequest` carries no dedicated fee/slippage fields.
 
 ## CLI
 
@@ -405,3 +495,92 @@ python -m runner.job manifest-sha --source dukascopy [--data-dir DIR]
 `--spec` is repeatable: several specs form one job set (the portfolio
 shape). `--data-dir` overrides the OHLCV root (default `DATA_DIR`); data is
 read only through `shared.ohlcv_store` — nothing downloads.
+
+## Running on GitHub Actions
+
+`.github/workflows/backtest-job.yml` runs a spec through the same
+`runner.job run` entry point on a GitHub runner (#556). It is
+`workflow_dispatch`-only: the `spec` input takes **inline YAML/JSON** or a
+**path to a spec file committed on the dispatched ref**
+(`scripts/ci/backtest_job_inputs.py::materialize_spec_input` resolves both —
+the path must stay inside the checkout, and an inline spec is written to
+`job-spec.yaml`). The workflow then:
+
+1. Validates the spec through `runner.job` and derives the fetch plan —
+   the spec's own `symbols`, `timeframes` and `data.source`, nothing more.
+2. Syncs exactly those `(symbol, timeframe)` slices plus `manifest.json`
+   from the `tp-ohlcv` R2 mirror via `.github/actions/fetch-ohlcv`, read-only,
+   with the same `cloudflare_r2` environment secrets as the parity
+   workflows. Because the full source manifest is downloaded, the spec's
+   `data.manifest_sha` pin verifies exactly as it does locally — a partial
+   sync cannot weaken it.
+3. Runs `python -m runner.job run --spec <spec> --out backtest-results
+   --data-dir <synced root>`.
+4. Rebuilds every artifact to the public allow-list
+   (`scripts/ci/sanitize_backtest_results.py`) — the artifact is public,
+   so nothing per-bar or strategy-controlled may ship.
+5. Uploads `backtest-results` as the `backtest-job-results` artifact,
+   `if: always() && steps.sanitize.outcome == 'success'` so a failed job
+   set still yields its `failed_jobs` summary but a failed sanitize
+   never ships the unsanitized tree. OHLCV data, secrets and env are
+   never uploaded — the repository is public.
+
+**Artifact contents.** Each job directory carries `trades.parquet`,
+`stats.json`, `job.json` and a rebuilt `result.json`; the output root
+carries `summary.json`. The sanitizer is an allow-list — files are
+constructed, not filtered — so a `BacktestResult` field added later is
+dropped by default until reviewed. Exactly what ships:
+
+- `job.json` and `trades.parquet` are untouched (the resolved spec echo
+  and the trades list).
+- `result.json` keeps only `trades`, scalar `stats` (plus the bounded
+  provenance keys `undefined_metrics`/`price_basis`), and — for intraday
+  spec timeframes only — `daily_equity_curve`, the DAILY series promoted
+  from `meta.data.daily_equity_curve`. The per-bar `equity_curve`,
+  `drawings`, `indicators`, `meta`, `equity_evidence_status` and every
+  unknown key are dropped. On a `1d`/`1w` spec "daily" IS per-bar, so
+  `daily_returns`/`daily_equity_curve` are dropped there too — the
+  timeframe comes from the sibling `job.json` and anything unrecognised
+  fails closed.
+- `stats.json` and each `summary.json` `jobs[]` entry's `stats` get the
+  same stats filter (`daily_returns` only for intraday specs).
+
+**Runner selection** follows the maintainer decision on #556: hosted
+runners for now, self-hosted later. The job runs on
+`${{ vars.BACKTEST_RUNNER || 'ubuntu-latest' }}` — to move to a
+self-hosted runner, set the repository variable `BACKTEST_RUNNER`
+(Settings → Secrets and variables → Actions → Variables) to the runner
+label; no workflow edit needed. `ubuntu-latest` stays the default until
+then.
+
+**Dispatching from a checkout** — `scripts/dispatch_backtest_job.py`
+validates the spec locally first (a spec that would fail on the runner
+fails here for free), then runs `gh workflow run` with a random
+`correlation_id`, waits for the run whose `run-name` carries that id —
+never "the newest unseen run", so a concurrent dispatch of the same
+workflow cannot be mistaken for ours — watches it and downloads the
+artifact into the same layout `run_job` writes locally
+(`<DATA_DIR>/backtest_jobs/<spec-name>` by default — inline specs get an
+`inline-spec-<hash>` name so different specs never share a directory — or
+`--out DIR`). `--out` must be empty or absent: a non-empty directory is
+refused before anything is dispatched, so stale job directories can never
+merge with a fresh download. A
+failed run still uploads its partial tree (the upload is gated on the
+sanitize step succeeding), so the script
+downloads it, prints the `failed_jobs` summary and exits non-zero; every
+downloaded `job.json` is verified against the dispatched spec inside the
+download temp dir — before anything is copied into `--out` — and a
+mismatch fails loudly leaving the destination untouched.
+
+```bash
+python -m scripts.dispatch_backtest_job --spec specs/my_job.yaml
+python -m scripts.dispatch_backtest_job --spec '{"version": 1, ...}' --ref my-branch
+```
+
+A `--spec` file is read and dispatched *inline*, so it does not need to be
+committed; a committed path can also be typed into the workflow_dispatch
+`spec` box directly. `workflow_dispatch` requires the workflow file on the
+default branch, so the workflow is dispatchable only after this lands on
+`main`; `--ref` selects which ref's workflow file and code run.
+
+The R2 sync in CI is described in `docs/DATA_SOURCES.md` "R2 sync in CI".

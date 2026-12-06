@@ -779,6 +779,21 @@ def test_cmd_run_native_defaults_signal_exit_fill_next_open(monkeypatch, tmp_pat
     assert payload["meta"]["signal_exit_fill"] == "next_open"
 
 
+def test_cmd_run_progress_stdout_emits_progress_lines(monkeypatch, tmp_path: Path, capsys):
+    """``--progress-stdout`` must print ``PROGRESS:<pct>:<msg>`` lines —
+    the viewer's task log parses them."""
+    output_path = tmp_path / "cli-demo.trades.json"
+    monkeypatch.setattr(runner_cli, "get_engine", lambda _: _DummyEngine())
+    monkeypatch.setattr(runner_cli, "ensure_backtest_data", lambda **_kwargs: [])
+
+    args = _cmd_run_args(output_path, engine="pynecore")
+    args.progress_stdout = True
+    runner_cli.cmd_run(args)
+
+    out = capsys.readouterr().out
+    assert "PROGRESS:" in out
+
+
 def test_cmd_run_frozen_engine_explicit_next_open_fails_loud(monkeypatch, tmp_path: Path):
     """#208: ``--engine pynecore --signal-exit-fill next_open`` must raise in
     the real adapter guard, not silently simulate the legacy fill."""
