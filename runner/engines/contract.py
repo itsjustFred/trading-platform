@@ -30,6 +30,7 @@ from typing import Any, Mapping
 import pandas as pd
 
 from shared.models import VALID_TIMEFRAMES
+from shared.money import is_bool_value
 from shared.ohlcv_store import (
     apply_date_filter,
     normalize_ohlcv_frame,
@@ -57,6 +58,7 @@ __all__ = [
     "EngineStatsKeys",
     "TIMEFRAME_ORDER",
     "ONE_LOWER_SPELLINGS",
+    "LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE",
 ]
 
 
@@ -183,9 +185,18 @@ def exit_order_type_is_present(value: Any) -> bool:
 
 
 def usable_exit_price(value: Any) -> float | None:
-    """A positive finite ``exit_price``, or ``None`` when unusable."""
+    """A positive finite ``exit_price``, or ``None`` when unusable.
+
+    A boolean is the one unusable reading that refuses instead of degrading
+    to the market fill: ``float(True)`` is ``1.0``, a level the row never
+    asked for — the same refusal ``risk.signal_levels`` applies to SL/TP
+    levels (#601). Every other unusable reading keeps the documented
+    market-fill fallback.
+    """
     if value is None:
         return None
+    if is_bool_value(value):
+        raise ValueError(f"exit_price must be a price, got boolean {value!r}")
     try:
         if bool(pd.isna(value)):
             return None
@@ -548,6 +559,42 @@ BROKER_VOLUME_REFUSALS_KEY = "broker_volume_refusals"
 #: Single-symbol ruled runs do NOT publish it (the replay only runs for
 #: ``len(symbols) > 1``) — consumers must ``.get()`` it.
 BROKER_VOLUME_DROPPED_KEY = "broker_volume_dropped"
+
+#: ``TradeEngine`` publishes the number of NEW breaker latches and the
+#: number of entry signals the ``rules.loss_breaker`` breaker refused
+#: (#431) on ``result.stats``; ``NativeAdapter`` sums both across symbols
+#: like the broker-volume counters. Present only when a ``loss_breaker``
+#: rule is configured, so rule-free runs keep byte-identical stats.
+#:
+#: ``LOSS_BREAKER_TRIPS_KEY`` counts LATCH KINDS, not episodes: one
+#: observation that breaches both the daily and the drawdown limit raises
+#: it by 2 (``test_both_breakers_can_trip_on_one_observation`` pins the
+#: arithmetic), so a sweep comparing it across runs reads latch events.
+LOSS_BREAKER_TRIPS_KEY = "loss_breaker_trips"
+LOSS_BREAKER_REFUSED_ENTRIES_KEY = "loss_breaker_refused_entries"
+
+#: The refusal a ruled multi-symbol run raises, at EVERY seam that can carry
+#: a rule (the job spec, ``expand_jobs``, ``NativeAdapter.validate_config``,
+#: ``run()`` and the engine's ``_resolve_loss_breaker_rule``). One string
+#: lives here so the wording a caller sees cannot
+#: drift between seams — the drift is silent: each copy alone reads fine, and
+#: only a caller refusing at two seams in one run would notice.
+LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE = (
+    "rules.loss_breaker requires a single-symbol run: the per-symbol "
+    "engines each measure the breaker against the full initial_capital "
+    "on their own equity curve, which under-trips on a portfolio — an "
+    "account-level breaker on the shared-equity replay is #603"
+)
+
+#: Stats keys each configured rule MUST publish (``NativeAdapter`` refuses
+#: a run whose engine result lacks them, so a rule that publishes nothing
+#: cannot pass the declared-support gate silently). A rule added to
+#: ``supported_rule_names`` must be listed here — the check is
+#: table-driven, not per-rule ``if`` blocks.
+RULE_STAT_KEYS: dict[str, tuple[str, ...]] = {
+    "broker_volume": (BROKER_VOLUME_REFUSALS_KEY,),
+    "loss_breaker": (LOSS_BREAKER_TRIPS_KEY, LOSS_BREAKER_REFUSED_ENTRIES_KEY),
+}
 
 
 # ─── Stats key set (F5) ─────────────────────────────────────────────────────

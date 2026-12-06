@@ -28,6 +28,11 @@ import pytest
 
 import live_runner.kill_switch as kill_switch
 from live_runner.base_adapter import ControlOutcome, LivePipValue, LiveQuote
+from live_runner.control_state import (
+    KILL_SWITCH_MODES,
+    clear_live_kill_switch,
+    set_live_kill_switch,
+)
 from live_runner.kill_switch import (
     KILL_SWITCH_GLOBAL_SCOPE,
     KillSwitchMode,
@@ -37,12 +42,8 @@ from live_runner.kill_switch import (
     refuse_entry_while_halted,
     strictest_kill_switch_mode,
 )
-from shared.database import (
-    KILL_SWITCH_MODES,
-    LiveAccountModel,
-    clear_live_kill_switch,
-    set_live_kill_switch,
-)
+from shared.db import core as _db_core
+from shared.db.live_models import LiveAccountModel, LiveKillSwitchModel
 from shared.models import LiveDeploymentConfig, LiveSignal
 from tests.helpers.adapter import FakeLiveAdapter
 
@@ -134,7 +135,7 @@ class _SweepAdapter(FakeLiveAdapter):
 def test_the_stored_modes_and_the_runner_modes_are_the_same_ranking() -> None:
     """The two layers cannot drift on what the modes are or how strict they are.
 
-    ``shared.database`` stores a mode and refuses one it cannot interpret, and
+    the control-state store persists a mode and refuses one it cannot interpret, and
     ``live_runner.kill_switch`` ranks them to combine a global halt with a
     per-account one. If either list changed alone, a stored mode would either be
     unreadable (fail closed, so merely loud) or - worse - be ranked as less
@@ -197,7 +198,7 @@ def _add_account(database, account_id: str) -> str:
     the refuse-a-typo check in ``set_live_kill_switch`` can only answer for an
     ``live_accounts`` row it can actually read.
     """
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(LiveAccountModel(id=account_id, broker="alpaca", name=account_id))
         session.commit()
     return account_id
@@ -207,7 +208,7 @@ def _add_account(database, account_id: str) -> str:
 def account(isolated_db_sandbox):
     """One known live account: an account-scoped halt must name a real one."""
     database, _engine, _data_dir = isolated_db_sandbox
-    database.init_db()
+    _db_core.init_db()
     return _add_account(database, ACCOUNT)
 
 
@@ -328,10 +329,9 @@ def test_a_corrupt_stored_mode_fails_closed(isolated_db_sandbox, account) -> Non
     or a bug elsewhere. Either way the safe reading is the strictest one that
     still refuses entries, and it must be loud.
     """
-    import shared.database as database
 
-    with database.get_session() as session:
-        session.add(database.LiveKillSwitchModel(scope=KILL_SWITCH_GLOBAL_SCOPE, mode="nonsense"))
+    with _db_core.get_session() as session:
+        session.add(LiveKillSwitchModel(scope=KILL_SWITCH_GLOBAL_SCOPE, mode="nonsense"))
         session.commit()
 
     state = read_kill_switch_state()
@@ -983,7 +983,7 @@ def test_a_halt_on_a_registered_account_with_no_deployment_is_enforced(
     only the accounts that happen to have a deployment row.
     """
     import live_runner.daemon as daemon
-    from shared.database import ensure_live_account
+    from live_runner.accounts_store import ensure_live_account
 
     ensure_live_account("acc-idle", "alpaca", is_demo=True)
     set_live_kill_switch(KILL_SWITCH_GLOBAL_SCOPE, "flatten", actor="operator")
@@ -1626,11 +1626,10 @@ def test_a_mode_that_cannot_be_parsed_halts_entries_and_sweeps_nothing(
     isolated_db_sandbox, account
 ) -> None:
     """A corrupt row: fail closed on entries, never guess a destructive mode."""
-    import shared.database as database
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
-            database.LiveKillSwitchModel(scope=account, mode="liquidate-everything")
+            LiveKillSwitchModel(scope=account, mode="liquidate-everything")
         )
         session.commit()
 

@@ -18,14 +18,15 @@ from pathlib import Path
 
 import pytest
 
-from scripts import live_kill_switch
-from shared.database import (
-    LiveAccountModel,
+from live_runner.control_state import (
     get_live_kill_switch_state,
-    get_session,
     list_live_control_audit,
     read_live_kill_switch_scopes,
 )
+from scripts import live_kill_switch
+from shared.db import core as _db_core
+from shared.db.core import get_session
+from shared.db.live_models import LiveAccountModel
 from tests.conftest import sandboxed_env
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -35,8 +36,8 @@ ACCOUNT = "acc-cli"
 @pytest.fixture
 def account(isolated_db_sandbox) -> str:
     """One known live account: an account-scoped halt must name a real one."""
-    database, _engine, _data_dir = isolated_db_sandbox
-    database.init_db()
+    _database, _engine, _data_dir = isolated_db_sandbox
+    _db_core.init_db()
     with get_session() as session:
         session.add(LiveAccountModel(id=ACCOUNT, broker="alpaca", name=ACCOUNT))
         session.commit()
@@ -84,10 +85,11 @@ def _seed_account(data_dir: Path) -> subprocess.CompletedProcess[str]:
         [
             sys.executable,
             "-c",
-            "import shared.database as d;"
-            "d.init_db();"
-            "session = d.get_session().__enter__();"
-            "session.add(d.LiveAccountModel(id='acc-cli', broker='alpaca',"
+            "from shared.db.core import get_session, init_db;"
+            "from shared.db.live_models import LiveAccountModel;"
+            "init_db();"
+            "session = get_session().__enter__();"
+            "session.add(LiveAccountModel(id='acc-cli', broker='alpaca',"
             " name='acc-cli'));"
             "session.commit()",
         ],

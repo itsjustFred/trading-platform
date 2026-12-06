@@ -113,9 +113,14 @@ rules:
     mode: refuse            # refuse | round_up
     min_volume: 0.01        # optional override (default: instrument spec)
     volume_step: 0.01       # optional override (default: instrument spec)
+  loss_breaker:
+    enabled: true           # default true; false observes but never refuses
+    daily_loss_fraction: 0.05    # live default
+    max_drawdown_fraction: 0.20  # live default
+    flatten_on_trip: false       # prop-firm extension, no live equivalent
 ```
 
-`broker_volume` is the only rule today. It governs how the engine treats
+`broker_volume` governs how the engine treats
 a risk-sized volume against the broker's volume grid:
 
 - `refuse` is **live parity**: the sized volume is floored onto the
@@ -214,9 +219,99 @@ are NOT in `broker_volume_refusals`, which only counts sizing-time
 refusals; `round_up` lifts a sub-minimum re-scaled volume to the minimum
 like the sizing path's pre-cap raise.
 
+`loss_breaker` replays the live loss breaker
+(`live_runner/loss_breaker.py`, state machine in
+`shared/loss_breaker.py`) inside the run. The engine observes its
+mark-to-market equity — the same equity the equity curve reports —
+twice per bar on the bar-close mark (once after the bar's fills and
+fill-bar stop check, before new entries are decided, and once at the
+close), and applies live's two breakers:
+
+- `daily_loss_fraction` (default `0.05`): equity down this fraction of
+  the start-of-day equity. "Start of day" is the last equity observed
+  before the UTC day boundary; the first observation of the new day
+  re-bases to it and clears the daily latch.
+- `max_drawdown_fraction` (default `0.20`): equity down this fraction
+  from the peak equity ever observed. The latch never resets inside a
+  run — live clears it only via the operator `reset-drawdown` command,
+  which a backtest has no equivalent of.
+
+A breach refuses NEW entries only — exits are never blocked; on a NEW
+latch every pending entry order still resting is cancelled (the same
+thing live does once #562 lands — live cancels resting pending entries
+on a breaker trip and on PAUSED) while positions stay open. Because the
+observation runs after the bar's fills, an order that triggered on the
+trip bar keeps its fill — live's fills likewise precede the poll that
+trips — and only what is still resting afterwards is dropped. Breach
+latches,
+refusals and the resolved limits are reported as `loss_breaker_trips` /
+`loss_breaker_refused_entries` in `stats.json` / `result.stats`
+(`runner/engines/contract.py` keys, published only when the rule is
+configured) and
+`result.meta.data["rules"]["loss_breaker"][symbol]`, published only when
+the rule is configured — including `enabled: false`, which observes the
+equity series but never refuses (live always observes its account scope
+even when the breaker is disabled).
+
+`loss_breaker` is **single-symbol only**, and per SPEC: one job spec is
+one account-equivalent (its own `initial_capital` and its own output
+directory), so a ruled spec may not carry more than one symbol — the
+native adapter refuses a ruled run with more than one symbol as a config
+error. Each symbol's
+engine would measure the breaker on its own equity curve against the
+full `initial_capital` — an account-level limit (prop-firm daily/total
+rules, live's per-account gate) approximated per symbol under-trips on
+a portfolio: three symbols each down 2 % is a 6 % account loss with no
+trip. An account-level breaker evaluated on the shared-equity replay is
+tracked as #603. Five seams refuse it, with the same message: the job
+spec (`runner/job.py::JobSpec`, so a spec file, the API, the CLI and an
+optimization sweep all fail before any job is expanded — a spec's
+`symbols` × `timeframes` matrix otherwise expands into one-symbol jobs
+that each slip past an adapter-only check), `expand_jobs`
+(`runner/job.py::expand_jobs`, which re-checks the copies it builds),
+`NativeAdapter.validate_config`
+(the pre-run seam `run_job` calls), `NativeAdapter.run` itself for a
+run built directly, and the engine's own resolver
+(`runner/engine_pkg/trading_engine.py::TradeEngine._resolve_loss_breaker_rule`)
+for a `TradeEngine` constructed without the adapter.
+
+Documented approximations vs live:
+
+- **Bar granularity.** Live's entry gate observes the freshest broker
+  equity; the backtest observes the current bar's mark-to-market after
+  the bar's fills and fill-bar stop check but before new entries are
+  decided, so the gate sees equity through the entry bar's own close —
+  at least as strict as live at bar close for entries decided on that
+  bar. What remains approximate is INTRABAR: live polls balance
+  continuously inside the bar, so a loss that develops and recovers
+  within one bar — or a trough below the limit that the close does not
+  show — is never observed, and this approximation can be **lenient**
+  there even though the bar-close gate itself is conservative. Each bar
+  is observed twice on the same timestamp (post-fill and end-of-bar);
+  on the first bar of a new UTC day the start-of-day re-base uses the
+  last bar-close mark before the boundary (the previous bar's end-of-bar
+  equity) — live would use its last intraday poll before midnight,
+  which differs only by the move between that bar's close and the poll.
+- **Scope.** Live gates per account AND per deployment; the backtest
+  has one equity series per symbol-engine and refuses multi-symbol
+  ruled runs outright (above) rather than approximate the account
+  level per symbol.
+- **Unusable equity.** Live skips the observation on non-positive or
+  non-finite equity and the entry gate fails closed; the backtest does
+  the same per bar — entries are refused while the latest mark is
+  unusable, and a later usable bar clears it.
+
+`flatten_on_trip` (default `false`) is the prop-firm extension live does
+not have: on a NEW breach latch every open position — including one a
+MARKET order opened at this bar's open, before the latch was observed —
+is closed at that bar's close (`exit_reason="loss_breaker"`) and every
+entry order still resting is dropped. `false` keeps live semantics
+exactly: entries blocked, everything else untouched.
+
 **Default is unchanged**: with no `rules` section the engine behaves
 exactly as before this field existed — no grid floor, no minimum raise
-beyond the strategy's `min_lot`, no refusals.
+beyond the strategy's `min_lot`, no refusals, and no loss-breaker
+observation at all (results stay byte-identical, stats keys included).
 
 ## Expansion: spec → single jobs
 
@@ -300,7 +395,7 @@ so a crash mid-write never leaves a partial file behind.
 
 ## Viewer dispatch (#556)
 
-`POST /api/backtests/run` (`viewer/main.py::run_backtest`) still spawns a
+`POST /api/backtests/run` (`viewer/routers/backtests.py::run_backtest`) still spawns a
 child process per request — task bookkeeping, the stdout watchdog and the
 `PROGRESS:`/`Saved to:` contract are unchanged — but the child command is
 now chosen per request:

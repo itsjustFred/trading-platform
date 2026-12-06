@@ -27,7 +27,9 @@ from pathlib import Path
 import pytest
 from sqlmodel import select
 
-import shared.database as database
+import shared.backtest_store as _backtest_store
+from shared.db import core as _db_core
+from shared.db import models as _db_models
 from shared.models import BacktestMeta, BacktestResult
 
 COLUMNS = ("sharpe_ratio", "psr", "cagr", "p_value")
@@ -44,14 +46,14 @@ def _result(backtest_id: str, stats: dict) -> BacktestResult:
 
 
 def _save(backtest_id: str, stats: dict) -> None:
-    database.save_result_to_sqlite(_result(backtest_id, stats))
+    _backtest_store.save_result_to_sqlite(_result(backtest_id, stats))
 
 
 def _columns(backtest_id: str) -> dict[str, float]:
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.exec(
-            select(*(getattr(database.BacktestRecord, name) for name in COLUMNS))
-            .where(database.BacktestRecord.id == backtest_id)
+            select(*(getattr(_db_models.BacktestRecord, name) for name in COLUMNS))
+            .where(_db_models.BacktestRecord.id == backtest_id)
         ).first()
     return dict(zip(COLUMNS, row, strict=True))
 
@@ -63,7 +65,7 @@ def test_the_four_columns_are_actually_mapped() -> None:
     *absence*: a test that only checked behaviour after the fix would have passed just as well with
     the columns unmapped and every value arriving from the schema default.
     """
-    mapped = set(database.BacktestRecord.model_fields)
+    mapped = set(_db_models.BacktestRecord.model_fields)
     for name in COLUMNS:
         assert name in mapped, (
             f"{name} exists in the physical table but is not mapped on BacktestRecord, so no code "
@@ -82,9 +84,9 @@ def test_a_defined_stat_reaches_the_column_and_agrees_with_the_json(isolated_db:
     values = _columns("defined-1")
     assert values == {"sharpe_ratio": 1.2345, "psr": 0.5, "cagr": 0.11, "p_value": 0.03}, values
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         record = session.exec(
-            select(database.BacktestRecord).where(database.BacktestRecord.id == "defined-1")
+            select(_db_models.BacktestRecord).where(_db_models.BacktestRecord.id == "defined-1")
         ).first()
     stored = record.stats
     assert stored["sharpe_ratio"] == values["sharpe_ratio"], (
@@ -254,7 +256,7 @@ def test_the_migration_adds_the_columns_to_a_database_that_lacks_them(
 
     The table is therefore rebuilt by hand, without the columns, and the migration run against it.
     """
-    db_path = Path(database.DB_PATH)
+    db_path = Path(_db_core.DB_PATH)
     conn = sqlite3.connect(db_path)
     try:
         conn.execute("DROP TABLE backtests")
@@ -266,8 +268,8 @@ def test_the_migration_adds_the_columns_to_a_database_that_lacks_them(
     for name in COLUMNS:
         assert name not in before, f"{name} was not actually absent, so this case proves nothing"
 
-    with database.get_engine().connect() as writable:
-        database._add_backtests_stat_columns(writable)
+    with _db_core.get_engine().connect() as writable:
+        _db_core._add_backtests_stat_columns(writable)
         writable.commit()
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
@@ -287,7 +289,7 @@ def test_the_migration_adds_the_columns_to_a_database_that_lacks_them(
 
 def test_the_migration_is_a_no_op_when_the_columns_are_present(isolated_db: tuple) -> None:
     """Re-running must not raise, because `init_db` runs on every process start."""
-    db_path = Path(database.DB_PATH)
+    db_path = Path(_db_core.DB_PATH)
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
         ddl = conn.execute(
@@ -298,8 +300,8 @@ def test_the_migration_is_a_no_op_when_the_columns_are_present(isolated_db: tupl
     for name in COLUMNS:
         assert name in ddl, f"{name} is missing from the fixture schema, so this proves nothing"
 
-    with database.get_engine().connect() as writable:
-        database._add_backtests_stat_columns(writable)
+    with _db_core.get_engine().connect() as writable:
+        _db_core._add_backtests_stat_columns(writable)
         writable.commit()
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
@@ -319,7 +321,7 @@ def test_init_db_wires_the_migration_in(isolated_db: tuple) -> None:
     So this goes through the real entry point, on a `backtests` table lacking the columns, exactly
     as an old database or a fresh sandbox would have.
     """
-    db_path = Path(database.DB_PATH)
+    db_path = Path(_db_core.DB_PATH)
     conn = sqlite3.connect(db_path)
     try:
         conn.execute("DROP TABLE backtests")
@@ -328,7 +330,7 @@ def test_init_db_wires_the_migration_in(isolated_db: tuple) -> None:
     finally:
         conn.close()
 
-    database._migrate_schema()
+    _db_core._migrate_schema()
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:

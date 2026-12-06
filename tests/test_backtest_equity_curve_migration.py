@@ -8,24 +8,19 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-import pytest
 from sqlalchemy import text
 
-from shared.database import (
-    BacktestRecord,
-    EquityPointModel,
-    _table_column_names,
-    get_engine,
-    get_session,
-    save_result_to_sqlite,
-)
+from shared.backtest_store import save_result_to_sqlite
+from shared.db import core as _db_core
+from shared.db.core import _table_column_names, get_session
+from shared.db.models import BacktestRecord
 from shared.models import BacktestMeta, BacktestResult, EquityPoint
 
 
 def test_equity_curve_column_exists_in_backtests_table(isolated_db) -> None:
     """Test that equity_curve column exists in backtests table after migration."""
-    database_module, engine, _data_dir = isolated_db
-    database_module.init_db()
+    _database_module, engine, _data_dir = isolated_db
+    _db_core.init_db()
 
     with engine.connect() as connection:
         columns = _table_column_names(connection, "backtests")
@@ -38,8 +33,8 @@ def test_equity_curve_column_exists_in_backtests_table(isolated_db) -> None:
 
 def test_backtest_record_equity_curve_can_store_list_of_dicts(isolated_db) -> None:
     """Test that equity_curve field can store and retrieve equity curve data."""
-    database_module, _engine, _data_dir = isolated_db
-    database_module.init_db()
+    _database_module, _engine, _data_dir = isolated_db
+    _db_core.init_db()
 
     # Create sample equity curve data
     equity_curve_data = [
@@ -89,8 +84,8 @@ def test_backtest_record_equity_curve_can_store_list_of_dicts(isolated_db) -> No
 
 def test_backtest_record_equity_curve_defaults_to_empty_list(isolated_db) -> None:
     """Test that equity_curve defaults to an empty list when not provided."""
-    database_module, _engine, _data_dir = isolated_db
-    database_module.init_db()
+    _database_module, _engine, _data_dir = isolated_db
+    _db_core.init_db()
 
     backtest_id = f"test_equity_curve_default_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S_%f')}"
 
@@ -121,8 +116,8 @@ def test_backtest_record_equity_curve_defaults_to_empty_list(isolated_db) -> Non
 
 def test_save_result_to_sqlite_includes_equity_curve(isolated_db) -> None:
     """Test that save_result_to_sqlite stores equity_curve data correctly."""
-    database_module, _engine, _data_dir = isolated_db
-    database_module.init_db()
+    _database_module, _engine, _data_dir = isolated_db
+    _db_core.init_db()
 
     # Create a BacktestResult with equity curve
     equity_curve = [
@@ -167,8 +162,8 @@ def test_save_result_to_sqlite_includes_equity_curve(isolated_db) -> None:
 
 def test_equity_curve_migration_on_existing_table(isolated_db) -> None:
     """Test that migration adds equity_curve column to existing backtests table."""
-    database_module, engine, _data_dir = isolated_db
-    database_module.init_db()
+    _database_module, engine, _data_dir = isolated_db
+    _db_core.init_db()
 
     # The migration runs automatically in init_db()
     with engine.connect() as connection:

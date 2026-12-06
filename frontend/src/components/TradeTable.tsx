@@ -5,6 +5,8 @@ import { AgGridReact } from "ag-grid-react";
 import "ag-grid-community/styles/ag-grid.css";
 import "ag-grid-community/styles/ag-theme-alpine.css";
 
+import { formatSignedPercent, formatSignedUsd } from "../lib/statFormat";
+
 export interface TradeTableRow {
   id: string;
   date?: string;
@@ -79,21 +81,6 @@ function formatPrice(value: unknown): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: 5,
   })}`;
-}
-
-function formatPnl(value: unknown): string {
-  const numeric = toFiniteNumber(value);
-  if (numeric == null) return "—";
-  return `${numeric >= 0 ? "+" : "-"}$${Math.abs(numeric).toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
-}
-
-function formatPercent(value: unknown): string {
-  const numeric = toFiniteNumber(value);
-  if (numeric == null) return "—";
-  return `${numeric >= 0 ? "+" : ""}${numeric.toFixed(2)}%`;
 }
 
 function formatLag(value: unknown): string {
@@ -267,7 +254,7 @@ export function TradeTable({
           flex: 0.95,
           type: "numericColumn",
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-            formatPnl(params.value),
+            formatSignedUsd(toFiniteNumber(params.value)),
           cellStyle: (params) => pnlCellStyle(params.value),
         },
         {
@@ -277,7 +264,7 @@ export function TradeTable({
           flex: 0.8,
           type: "numericColumn",
           valueFormatter: (params: ValueFormatterParams<TradeTableRow>) =>
-            formatPercent(params.value),
+            formatSignedPercent(toFiniteNumber(params.value)),
           cellStyle: (params) => pnlCellStyle(params.value),
         },
       ];

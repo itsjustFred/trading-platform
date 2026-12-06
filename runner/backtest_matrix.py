@@ -44,8 +44,8 @@ from runner.backtest_grid import (
 from runner.engines.base import resolve_legacy_max_position_kwarg
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import assert_slippage_supported
+from shared.backtest_store import save_grid_result
 from shared.constants import DATA_DIR
-from shared.database import save_grid_result
 from shared.logging import ensure_log_dir, get_logger
 from shared.strategy_registry import (
     StrategyEntry,
@@ -65,7 +65,7 @@ GRID_RESULTS_DIR = DATA_DIR / "grid_results"
 
 def load_grid_results(limit: int = 100) -> list[dict[str, Any]]:
     """Load persisted grid results from SQLite (patch seam for tests)."""
-    from shared.database import get_grid_results
+    from shared.backtest_store import get_grid_results
 
     return get_grid_results(limit=limit)
 

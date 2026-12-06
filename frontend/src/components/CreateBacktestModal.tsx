@@ -9,6 +9,7 @@ import { Play, Loader2 } from "lucide-react";
 import { useToast } from "./toastContext";
 import { useStrategiesCache } from "./strategiesContext";
 import { useStrategyDetail } from "../api/queries";
+import { describeError } from "../lib/errorMessage";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
 // Canonical timeframe order from smallest to largest (matches shared/constants.py)
@@ -260,7 +261,7 @@ export function CreateBacktestModal({
       showToast("Backtest started. Check Task Manager in the top right.", "success");
       onClose();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Failed to start backtest");
+      setError(describeError(err, "Failed to start backtest"));
     } finally {
       setRunning(false);
     }

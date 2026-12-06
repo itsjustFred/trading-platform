@@ -11,17 +11,17 @@ import {
   getLiveDashboard,
   getLiveDeployments,
   getLivePositions,
-  getSignalProcessors,
   getLiveStats,
   getLiveTrades,
   getStrategies,
-  runBacktestSignals,
   updateLiveDeploymentStatus,
 } from "../api/client";
 import { liveWinRateToPoints } from "../api/metricScale";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { LiveKillSwitchPanel } from "../components/LiveKillSwitchPanel";
 import { Modal } from "../components/Modal";
 import { Sparkline } from "../components/Sparkline";
+import { SignalReplayModal } from "../components/SignalReplayModal";
 import { SymbolInput } from "../components/SymbolInput";
 import { useLiveAccountsStream } from "../hooks/liveStreams";
 import { useLiveKillSwitch } from "../hooks/useLiveKillSwitch";
@@ -34,13 +34,14 @@ import type {
   LiveDeploymentConfig,
   LiveDeploymentStatus,
   LiveTradeSlippage,
-  SignalProcessorOption,
   StrategyMeta,
 } from "../api/types";
 import { useToast } from "../components/toastContext";
+import { describeError } from "../lib/errorMessage";
+import { liveAccountLabel, liveAccountOptionLabel } from "../lib/liveAccount";
 import { calculateRealizedTradeStats } from "../lib/livePositionMath";
 import { stringifyUnknownValue } from "../lib/unknownValue";
-import { formatSignedUsd } from "../lib/statFormat";
+import { formatPercent, formatSignedUsd } from "../lib/statFormat";
 
 type DeploymentCard = LiveDeploymentConfig & {
   broker: LiveAccount["broker"] | "unknown";
@@ -73,15 +74,6 @@ type CreateDeploymentForm = {
   signal_source: "internal";
   signal_processor: string;
   settings_json: string;
-};
-
-type ReplayFormState = {
-  account_id: string;
-  start_date: string;
-  end_date: string;
-  timeframe: string;
-  signal_processor: string;
-  auto_download: boolean;
 };
 
 type LiveHubAccountStats = {
@@ -304,10 +296,7 @@ export function LiveHubPage() {
   const [createOpenAccountId, setCreateOpenAccountId] = useState("");
   const [replayOpenAccountId, setReplayOpenAccountId] = useState("");
   const [isCreating, setIsCreating] = useState(false);
-  const [isStartingReplay, setIsStartingReplay] = useState(false);
   const [strategiesLoading, setStrategiesLoading] = useState(false);
-  const [signalProcessors, setSignalProcessors] = useState<SignalProcessorOption[]>([]);
-  const [signalProcessorsLoading, setSignalProcessorsLoading] = useState(false);
   const [createForm, setCreateForm] = useState<CreateDeploymentForm>({
     strategy_name: "",
     account_id: "",
@@ -317,15 +306,6 @@ export function LiveHubPage() {
     signal_processor: "",
     settings_json: "{}",
   });
-  const [replayForm, setReplayForm] = useState<ReplayFormState>({
-    account_id: "",
-    start_date: "",
-    end_date: "",
-    timeframe: DEFAULT_TIMEFRAME,
-    signal_processor: "",
-    auto_download: true,
-  });
-
   const refreshDeployments = useCallback(
     async (silent = true) => {
       if (!silent) {
@@ -392,7 +372,7 @@ export function LiveHubPage() {
         setError("");
       } catch (error_: unknown) {
         const message =
-          error_ instanceof Error ? error_.message : "Failed to load live deployments";
+          describeError(error_, "Failed to load live deployments");
         setError(message);
       } finally {
         if (!silent) {
@@ -418,22 +398,6 @@ export function LiveHubPage() {
       setStrategiesLoading(false);
     }
   }, [showToast, strategiesLoading]);
-
-  const refreshSignalProcessors = useCallback(async () => {
-    if (signalProcessorsLoading) {
-      return;
-    }
-    setSignalProcessorsLoading(true);
-    try {
-      const payload = await getSignalProcessors();
-      setSignalProcessors(payload);
-    } catch {
-      setSignalProcessors([]);
-      showToast("Could not load signal processors.", "warning");
-    } finally {
-      setSignalProcessorsLoading(false);
-    }
-  }, [showToast, signalProcessorsLoading]);
 
   useEffect(() => {
     if (accounts.length === 0 || createForm.account_id) {
@@ -515,14 +479,6 @@ export function LiveHubPage() {
     });
   };
 
-  const accountDisplayName = (account: LiveAccount): string => {
-    const resolved = account.name.trim();
-    if (resolved) {
-      return resolved;
-    }
-    return `${account.broker} ${account.is_demo ? "Demo" : "Live"}`;
-  };
-
   const handleControl = useCallback(async (
     action: "play" | "pause" | "stop",
     card: DeploymentCard,
@@ -569,7 +525,7 @@ export function LiveHubPage() {
       );
     } catch (error_: unknown) {
       const message =
-        error_ instanceof Error ? error_.message : "Failed to update deployment status";
+        describeError(error_, "Failed to update deployment status");
       // The request may have been applied and its response lost, in which case
       // an error toast would tell the operator a stop failed when it did not.
       // Re-read the deployment before believing the failure.
@@ -652,7 +608,7 @@ export function LiveHubPage() {
       );
     } catch (error_: unknown) {
       const message =
-        error_ instanceof Error ? error_.message : "Failed to create deployment";
+        describeError(error_, "Failed to create deployment");
       showToast(message, "error");
     } finally {
       setIsCreating(false);
@@ -672,63 +628,10 @@ export function LiveHubPage() {
     });
     setCreateOpenAccountId(account?.id ?? accountId);
     void refreshStrategies();
-    void refreshSignalProcessors();
   };
 
   const openReplayModal = (accountId: string) => {
-    const today = new Date();
-    const endDate = today.toISOString().slice(0, 10);
-    const startCandidate = new Date(today.getTime() - (30 * 24 * 60 * 60 * 1000));
-    const startDate = startCandidate.toISOString().slice(0, 10);
-    setReplayForm({
-      account_id: accountId,
-      start_date: startDate,
-      end_date: endDate,
-      timeframe: DEFAULT_TIMEFRAME,
-      signal_processor: "",
-      auto_download: true,
-    });
     setReplayOpenAccountId(accountId);
-    void refreshSignalProcessors();
-  };
-
-  const handleStartSignalReplay = async (event: React.SubmitEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const accountId = replayForm.account_id.trim();
-    if (!accountId) {
-      showToast("Please select an account for replay.", "warning");
-      return;
-    }
-    if (!replayForm.start_date || !replayForm.end_date) {
-      showToast("Please choose a start and end date.", "warning");
-      return;
-    }
-    if (replayForm.start_date > replayForm.end_date) {
-      showToast("Start date must be before end date.", "warning");
-      return;
-    }
-
-    setIsStartingReplay(true);
-    try {
-      const response = await runBacktestSignals({
-        signal_source: "discord",
-        signal_processor: replayForm.signal_processor || undefined,
-        account_id: accountId,
-        start_date: replayForm.start_date,
-        end_date: replayForm.end_date,
-        timeframe: replayForm.timeframe || DEFAULT_TIMEFRAME,
-        auto_download: replayForm.auto_download,
-      });
-      const taskId = response.task_id || response.job_id;
-      showToast(`Signal replay started (task ${taskId}).`, "success");
-      setReplayOpenAccountId("");
-      navigate("/backtests");
-    } catch (error_: unknown) {
-      const message = error_ instanceof Error ? error_.message : "Failed to start signal replay";
-      showToast(message, "error");
-    } finally {
-      setIsStartingReplay(false);
-    }
   };
 
   const handlePlayControl = useCallback((card: DeploymentCard, event: React.MouseEvent<HTMLButtonElement>) => {
@@ -743,18 +646,17 @@ export function LiveHubPage() {
     void handleControl("stop", card, event);
   }, [handleControl]);
 
-  const handleDelete = useCallback(async (card: DeploymentCard, event: React.MouseEvent<HTMLButtonElement>) => {
+  const [deleteTarget, setDeleteTarget] = useState<DeploymentCard | null>(null);
+
+  const handleDelete = useCallback((card: DeploymentCard, event: React.MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
     // The server refuses an unconfirmed delete regardless - that is the control
     // that actually holds, since the API is callable directly. This dialog is
     // here so the operator sees a deliberate step rather than discovering one.
-    if (
-      !window.confirm(
-        `Delete ${card.strategy_name}?\n\nThis removes the deployment and cannot be undone.`,
-      )
-    ) {
-      return;
-    }
+    setDeleteTarget(card);
+  }, []);
+
+  const performDeleteDeployment = useCallback(async (card: DeploymentCard) => {
     setDeploymentBusy(card.id, true);
     try {
       const result = await deleteLiveDeployment(card.id);
@@ -777,10 +679,11 @@ export function LiveHubPage() {
       showToast(`${card.strategy_name} deleted.`, "success");
     } catch (error_: unknown) {
       const message =
-        error_ instanceof Error ? error_.message : "Failed to delete deployment";
+        describeError(error_, "Failed to delete deployment");
       showToast(message, "error");
     } finally {
       setDeploymentBusy(card.id, false);
+      setDeleteTarget(null);
     }
   }, [refreshDeployments, showToast]);
 
@@ -808,7 +711,7 @@ export function LiveHubPage() {
             >
               {accounts.map((account) => (
                 <option key={account.id} value={account.id}>
-                  {accountDisplayName(account)} · {account.broker} · {account.is_demo ? "Demo" : "Live"}
+                  {liveAccountOptionLabel(account)}
                 </option>
               ))}
             </select>
@@ -941,150 +844,14 @@ export function LiveHubPage() {
         </form>
       </Modal>
 
-      <Modal
+      <SignalReplayModal
         open={Boolean(replayOpenAccountId)}
         onClose={() => setReplayOpenAccountId("")}
-        title="Backtest Signals"
-        width="520px"
-      >
-        <form onSubmit={handleStartSignalReplay} style={{ display: "grid", gap: "12px" }}>
-          <label style={fieldLabelStyle}>
-            Account{" "}
-            <select
-              value={replayForm.account_id}
-              onChange={(event) =>
-                setReplayForm((current) => ({
-                  ...current,
-                  account_id: event.target.value,
-                }))
-              }
-              style={fieldInputStyle}
-              required
-            >
-              {accounts.map((account) => (
-                <option key={account.id} value={account.id}>
-                  {accountDisplayName(account)} · {account.broker} · {account.is_demo ? "Demo" : "Live"}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "10px" }}>
-            <label style={fieldLabelStyle}>
-              Start Date{" "}
-              <input
-                type="date"
-                value={replayForm.start_date}
-                onChange={(event) =>
-                  setReplayForm((current) => ({
-                    ...current,
-                    start_date: event.target.value,
-                  }))
-                }
-                style={fieldInputStyle}
-                required
-              />
-            </label>
-            <label style={fieldLabelStyle}>
-              End Date{" "}
-              <input
-                type="date"
-                value={replayForm.end_date}
-                onChange={(event) =>
-                  setReplayForm((current) => ({
-                    ...current,
-                    end_date: event.target.value,
-                  }))
-                }
-                style={fieldInputStyle}
-                required
-              />
-            </label>
-          </div>
-
-          <label style={fieldLabelStyle}>
-            Signal Processor (optional){" "}
-            <select
-              value={replayForm.signal_processor}
-              onChange={(event) =>
-                setReplayForm((current) => ({
-                  ...current,
-                  signal_processor: event.target.value,
-                }))
-              }
-              style={fieldInputStyle}
-            >
-              <option value="">
-                {signalProcessorsLoading ? "Loading processors..." : "No processor override"}
-              </option>
-              {signalProcessors.map((option) => (
-                <option key={option.id} value={option.id}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label style={fieldLabelStyle}>
-            Replay Timeframe{" "}
-            <select
-              value={replayForm.timeframe}
-              onChange={(event) =>
-                setReplayForm((current) => ({
-                  ...current,
-                  timeframe: event.target.value,
-                }))
-              }
-              style={fieldInputStyle}
-            >
-              {LIVE_TIMEFRAMES.map((tf) => (
-                <option key={tf} value={tf}>
-                  {tf}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label
-            style={{
-              ...fieldLabelStyle,
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-            }}
-          >
-            Auto-download missing OHLCV{" "}
-            <input
-              type="checkbox"
-              checked={replayForm.auto_download}
-              onChange={(event) =>
-                setReplayForm((current) => ({
-                  ...current,
-                  auto_download: event.target.checked,
-                }))
-              }
-            />
-          </label>
-
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "4px" }}>
-            <button
-              type="button"
-              onClick={() => setReplayOpenAccountId("")}
-              style={secondaryButtonStyle}
-              disabled={isStartingReplay}
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              style={primaryButtonStyle}
-              disabled={isStartingReplay}
-            >
-              {isStartingReplay ? "Starting..." : "Start Replay"}
-            </button>
-          </div>
-        </form>
-      </Modal>
+        accounts={accounts}
+        defaultAccountId={replayOpenAccountId}
+        timeframes={LIVE_TIMEFRAMES}
+        onStarted={() => navigate("/backtests")}
+      />
 
       <div
         style={{
@@ -1226,7 +993,7 @@ export function LiveHubPage() {
             const primaryLine =
               account.broker === "ctrader"
                 ? `cTrader ${account.is_demo ? "Demo" : "Live"}`
-                : accountDisplayName(account);
+                : liveAccountLabel(account);
             return (
               <div
                 key={account.id}
@@ -1439,6 +1206,25 @@ export function LiveHubPage() {
           })}
         </div>
       )}
+
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => {
+          if (deleteTarget) {
+            void performDeleteDeployment(deleteTarget);
+          }
+        }}
+        title={deleteTarget ? `Delete ${deleteTarget.strategy_name}?` : ""}
+        message={
+          deleteTarget
+            ? "This removes the deployment and cannot be undone."
+            : ""
+        }
+        confirmLabel="Delete"
+        busy={deleteTarget !== null && updatingDeploymentIds.has(deleteTarget.id)}
+        busyLabel="Deleting..."
+      />
     </div>
   );
 }
@@ -1569,10 +1355,6 @@ function winRateBadgeStyle(rate: number): React.CSSProperties {
     fontWeight: 700,
     ...WIN_RATE_TONES[winRateTone(rate)],
   };
-}
-
-function formatPercent(value: number): string {
-  return `${value.toFixed(1)}%`;
 }
 
 function normalizeLiveHubStats(

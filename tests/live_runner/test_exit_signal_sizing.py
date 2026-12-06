@@ -27,6 +27,7 @@ import pytest
 
 from live_runner.base_adapter import LivePipValue
 from risk import TradeSignal
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.helpers.adapter import FakeLiveAdapter
 
@@ -2188,7 +2189,7 @@ def test_ledgers_refuse_a_filled_signal_with_an_unknown_action(isolated_db) -> N
     )
     # The model's column is an unconstrained string, so a row can hold any action
     # (an older writer, a manual fix) even though LiveSignal itself cannot.
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         for row in session.exec(database.select(database.LiveSignalModel)).all():
             row.action = "short"
             session.add(row)

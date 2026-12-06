@@ -25,9 +25,11 @@ import type {
   PortfolioDetail,
   PortfolioTrade,
 } from "../api/types";
+import { describeError } from "../lib/errorMessage";
 import {
   UNAVAILABLE_STAT_TEXT,
   formatRatioStat,
+  psrTone,
   sharpeTone,
   isUnavailableStatValue,
 } from "../lib/statFormat";
@@ -38,6 +40,7 @@ import {
   getPortfolioTrades,
   renamePortfolio,
 } from "../api/client";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { RenameModal } from "../components/RenameModal";
 import { StatCard } from "../components/StatCard";
 import { TradeTable, type TradeTableRow } from "../components/TradeTable";
@@ -126,6 +129,7 @@ export function PortfolioDetailPage() {
   const [trades, setTrades] = useState<PortfolioTrade[]>([]);
   const [loading, setLoading] = useState(true);
   const [deleting, setDeleting] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [showRenameModal, setShowRenameModal] = useState(false);
   const [savingRename, setSavingRename] = useState(false);
   const [renameError, setRenameError] = useState("");
@@ -157,7 +161,7 @@ export function PortfolioDetailPage() {
       .catch((error: unknown) => {
         if (!active) return;
         const message =
-          error instanceof Error ? error.message : "Failed to load portfolio";
+          describeError(error, "Failed to load portfolio");
         showToast(message, "error");
       })
       .finally(() => {
@@ -179,9 +183,7 @@ export function PortfolioDetailPage() {
       .catch((error: unknown) => {
         if (!active) return;
         const message =
-          error instanceof Error
-            ? error.message
-            : "Failed to load contributions";
+          describeError(error, "Failed to load contributions");
         showToast(message, "error");
       });
     return () => {
@@ -204,9 +206,7 @@ export function PortfolioDetailPage() {
       .catch((error: unknown) => {
         if (!active) return;
         const message =
-          error instanceof Error
-            ? error.message
-            : "Failed to load filtered trades";
+          describeError(error, "Failed to load filtered trades");
         showToast(message, "error");
       });
     return () => {
@@ -364,17 +364,16 @@ export function PortfolioDetailPage() {
 
   const handleDelete = async () => {
     if (!id || deleting) return;
-    if (!window.confirm("Delete this portfolio?")) return;
     setDeleting(true);
     try {
       await deletePortfolio(id);
       showToast("Portfolio deleted.", "success");
       navigate("/portfolios", { replace: true });
     } catch (error: unknown) {
-      const message =
-        error instanceof Error ? error.message : "Failed to delete portfolio";
+      const message = describeError(error, "Failed to delete portfolio");
       showToast(message, "error");
       setDeleting(false);
+      setConfirmDeleteOpen(false);
     }
   };
 
@@ -389,7 +388,7 @@ export function PortfolioDetailPage() {
       setShowRenameModal(false);
     } catch (error: unknown) {
       const message =
-        error instanceof Error ? error.message : "Failed to rename portfolio";
+        describeError(error, "Failed to rename portfolio");
       setRenameError(message);
     } finally {
       setSavingRename(false);
@@ -509,7 +508,7 @@ export function PortfolioDetailPage() {
           </div>
           <button
             type="button"
-            onClick={() => void handleDelete()}
+            onClick={() => setConfirmDeleteOpen(true)}
             disabled={deleting}
             style={{
               borderRadius: "8px",
@@ -558,15 +557,7 @@ export function PortfolioDetailPage() {
           value={stats.psr}
           format="percent"
           percentScale={requireMetricScale("portfolio_combined_stats", "psr")}
-          color={
-            stats.psr == null
-              ? undefined
-              : Number(stats.psr) > 0.95
-                ? "#3fb950"
-                : Number(stats.psr) > 0.5
-                  ? "#d29922"
-                  : "#f85149"
-          }
+          color={psrTone(stats.psr) ?? "var(--color-text-muted)"}
         />
         <StatCard
           label="p-Value (lower = better)"
@@ -829,6 +820,17 @@ export function PortfolioDetailPage() {
           setRenameError("");
         }}
         onSave={handleRename}
+      />
+
+      <ConfirmDialog
+        open={confirmDeleteOpen}
+        onClose={() => setConfirmDeleteOpen(false)}
+        onConfirm={() => void handleDelete()}
+        title="Delete portfolio?"
+        message="Delete this portfolio?"
+        confirmLabel="Delete Portfolio"
+        busy={deleting}
+        busyLabel="Deleting..."
       />
     </div>
   );

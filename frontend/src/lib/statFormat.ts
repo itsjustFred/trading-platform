@@ -111,10 +111,18 @@ const PSR_TONES = {
   low: "#f85149",
 } as const;
 
-/** Sign/tier color for Probability of Sharpe Ratio values (0..1). */
-export function psrTone(psr: number): string {
-  if (psr >= 0.95) return PSR_TONES.high;
-  if (psr >= 0.5) return PSR_TONES.mid;
+/**
+ * Tier color for a Probability of Sharpe Ratio value (0..1), or `undefined`
+ * when it cannot be computed - same contract as `sharpeTone`.
+ */
+export function psrTone(
+  psr: number | string | null | undefined,
+): string | undefined {
+  if (isUnavailableStatValue(psr)) return undefined;
+  const value = Number(psr);
+  if (!Number.isFinite(value)) return undefined;
+  if (value >= 0.95) return PSR_TONES.high;
+  if (value >= 0.5) return PSR_TONES.mid;
   return PSR_TONES.low;
 }
 
@@ -180,10 +188,115 @@ export function signedUsdPrefix(value: number): string {
 }
 
 /** Renders a signed USD amount with a fixed 2-decimal magnitude. */
-export function formatSignedUsd(value: number): string {
-  const sign = signedUsdPrefix(value);
-  return `${sign}$${Math.abs(value).toLocaleString("en-US", {
+export function formatSignedUsd(
+  value: number | null | undefined,
+): string {
+  if (isUnavailableStatValue(value)) {
+    return UNAVAILABLE_STAT_TEXT;
+  }
+  const numVal = Number(value);
+  if (!Number.isFinite(numVal)) {
+    return UNAVAILABLE_STAT_TEXT;
+  }
+  const sign = signedUsdPrefix(numVal);
+  return `${sign}$${Math.abs(numVal).toLocaleString("en-US", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
+}
+
+/**
+ * USD amount with a fixed number of decimals (`$1,234.50`). Unavailable
+ * values render as the shared em-dash marker, never `$NaN` or `$0`.
+ */
+export function formatUsd(
+  value: string | number | null | undefined,
+  digits = 2,
+): string {
+  if (isUnavailableStatValue(value)) {
+    return UNAVAILABLE_STAT_TEXT;
+  }
+  const numVal = toNumber(value as string | number);
+  if (!Number.isFinite(numVal)) {
+    return UNAVAILABLE_STAT_TEXT;
+  }
+  return `$${numVal.toLocaleString("en-US", {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  })}`;
+}
+
+/**
+ * Percentage with a fixed number of decimals (`12.3%`). Unavailable values
+ * render as the shared em-dash marker.
+ */
+export function formatPercent(
+  value: number | null | undefined,
+  digits = 1,
+): string {
+  if (isUnavailableStatValue(value)) {
+    return UNAVAILABLE_STAT_TEXT;
+  }
+  const numVal = Number(value);
+  if (!Number.isFinite(numVal)) {
+    return UNAVAILABLE_STAT_TEXT;
+  }
+  return `${numVal.toFixed(digits)}%`;
+}
+
+/**
+ * Signed percentage (`+12.30%`, `-4.50%`, `0.00%` at zero - no sign, matching
+ * `signedUsdPrefix`). Unavailable values render as the shared em-dash marker.
+ */
+export function formatSignedPercent(
+  value: number | null | undefined,
+  digits = 2,
+): string {
+  if (isUnavailableStatValue(value)) {
+    return UNAVAILABLE_STAT_TEXT;
+  }
+  const numVal = Number(value);
+  if (!Number.isFinite(numVal)) {
+    return UNAVAILABLE_STAT_TEXT;
+  }
+  return `${numVal > 0 ? "+" : ""}${numVal.toFixed(digits)}%`;
+}
+
+/** Fixed-decimal number (`1.234`), or the shared em-dash when unmeasured. */
+export function formatFixed(
+  value: number | null | undefined,
+  digits = 3,
+): string {
+  if (isUnavailableStatValue(value)) {
+    return UNAVAILABLE_STAT_TEXT;
+  }
+  const numVal = Number(value);
+  if (!Number.isFinite(numVal)) {
+    return UNAVAILABLE_STAT_TEXT;
+  }
+  return numVal.toFixed(digits);
+}
+
+export type MetricTone = "positive" | "negative" | "warning" | "neutral";
+
+export const METRIC_TONE_COLORS: Record<MetricTone, string> = {
+  positive: "#3fb950",
+  negative: "#f85149",
+  warning: "#d29922",
+  neutral: "var(--color-text-muted)",
+};
+
+/**
+ * Sign tone for a measured metric: non-negative is positive, negative is
+ * negative, and an unmeasured value is neutral rather than judged. Unlike
+ * `sharpeTone`, a genuine zero is non-negative here; `sharpeTone` has the
+ * three-tier rule where zero is negative.
+ */
+export function signMetricTone(
+  value: number | null | undefined,
+): MetricTone {
+  if (isUnavailableStatValue(value)) return "neutral";
+  const numVal = Number(value);
+  if (!Number.isFinite(numVal)) return "neutral";
+  return numVal >= 0 ? "positive" : "negative";
 }

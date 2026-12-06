@@ -381,6 +381,26 @@ class JobSpec(BaseModel):
             )
         return self
 
+    @model_validator(mode="after")
+    def _loss_breaker_is_single_symbol(self) -> "JobSpec":
+        """Refuse ``rules.loss_breaker`` on a multi-symbol spec (#431/#603).
+
+        ``expand_jobs`` splits a spec into ONE-symbol jobs, so the adapter's
+        own multi-symbol refusal (``NativeAdapter.run``) never fires on the
+        job path: every expansion would run the breaker on its own
+        standalone equity curve against the FULL ``initial_capital`` — the
+        per-symbol approximation of a per-ACCOUNT limit that under-trips on
+        a portfolio (three symbols each down 2 % is a 6 % account loss with
+        no trip). The rule cannot gate an account until an account-level
+        breaker runs on the shared-equity replay (#603), so a multi-symbol
+        ruled spec is a config error here, at the boundary every caller
+        (API, spec file, CLI, optimization) passes through.
+        """
+        if self.rules is not None and self.rules.loss_breaker is not None:
+            if len(self.symbols) > 1:
+                raise ValueError(engine_contract.LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE)
+        return self
+
     @field_validator("symbols", mode="before")
     @classmethod
     def _symbols_normalized(cls, value: Any) -> list[str]:
@@ -462,7 +482,20 @@ def expand_jobs(spec: JobSpec) -> list[JobSpec]:
     Order: params sets (outermost), then symbols, then timeframes. Identical
     ``(symbol, timeframe, params)`` combinations are collapsed so a repeated
     entry can never produce two jobs writing the same output directory.
+
+    ``model_copy`` runs no validators, so the spec-level
+    ``rules.loss_breaker`` single-symbol refusal cannot fire on the jobs
+    built here — this seam checks it itself. Today it only ever NARROWS
+    ``symbols`` to one entry (so the check is defence in depth); it is
+    here so a future edit that widens a copy's ``symbols`` — a
+    shared-equity replay reusing this seam to emit multi-symbol jobs, say
+    — cannot silently hand each engine its own per-symbol breaker against
+    the full ``initial_capital`` (the portfolio under-trip #431/#603
+    tracks).
     """
+    if spec.rules is not None and spec.rules.loss_breaker is not None:
+        if len(spec.symbols) != 1:
+            raise ValueError(engine_contract.LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE)
     jobs: list[JobSpec] = []
     seen: set[str] = set()
     for params in spec.param_sets:

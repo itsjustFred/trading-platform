@@ -44,6 +44,10 @@ import live_runner.daemon_supervisor as supervisor
 import live_runner.shutdown as shutdown_module
 from live_runner.base_adapter import ControlOutcome
 from live_runner.daemon_cli import EXIT_WORKER_JOIN_TIMEOUT
+from live_runner.deployments_store import (
+    get_live_deployment,
+    list_live_deployment_submission_claims,
+)
 from live_runner.kill_switch import (
     KillSwitchMode,
     KillSwitchState,
@@ -65,7 +69,7 @@ from live_runner.shutdown import (
     release_twisted_reactor_threads_bounded,
 )
 from risk import TradeSignal
-from shared.database import get_live_deployment, list_live_deployment_submission_claims
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig
 from tests.conftest import sandboxed_env
 from tests.helpers.adapter import FakeLiveAdapter
@@ -213,8 +217,8 @@ class _RecordingScheduler:
 
 
 def _seed_deployment(database: Any) -> LiveDeploymentConfig:
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(
             database.LiveAccountModel(
                 id=ACCOUNT_ID, broker="ctrader", name="demo", is_demo=True
@@ -822,8 +826,8 @@ def test_the_bounded_reactor_release_surfaces_a_failed_release(
 
 def test_idle_daemon_stops_after_the_signal_and_exits_zero(isolated_db_sandbox: Any) -> None:
     """The loops stop on the flag; no new cycle starts after the request."""
-    database, _, _ = isolated_db_sandbox
-    database.init_db()
+    _database, _, _ = isolated_db_sandbox
+    _db_core.init_db()
     coordinator = current_runtime().shutdown
     seen: dict[str, Any] = {}
 
@@ -987,8 +991,8 @@ def test_a_kill_switch_sweep_in_flight_is_drained_not_cancelled(
     broker outcome unknown. It registers on the shutdown ledger, so the drain
     waits for it exactly like an order submission.
     """
-    database, _, _ = isolated_db_sandbox
-    database.init_db()
+    _database, _, _ = isolated_db_sandbox
+    _db_core.init_db()
     coordinator = _new_coordinator()
     current_runtime().active_shutdown = coordinator
     adapter = _KillSwitchSweepAdapter(hold_flatten=True)
@@ -1086,8 +1090,8 @@ def test_the_sync_loop_starts_no_new_work_once_shutdown_is_requested(
     flag is set for this loop the iteration does nothing but sleep - the
     cleanup phases own every adapter and task from there.
     """
-    database, _, _ = isolated_db_sandbox
-    database.init_db()
+    _database, _, _ = isolated_db_sandbox
+    _db_core.init_db()
     coordinator = _new_coordinator()
     current_runtime().active_shutdown = coordinator
     calls: list[str] = []
@@ -1381,8 +1385,8 @@ def test_a_drain_that_times_out_exits_non_zero_and_keeps_the_lease(
 
 def test_process_wide_gate_is_restored_after_each_run(isolated_db_sandbox: Any) -> None:
     """A later run with the default coordinator must not inherit an injected one."""
-    database, _, _ = isolated_db_sandbox
-    database.init_db()
+    _database, _, _ = isolated_db_sandbox
+    _db_core.init_db()
     coordinator = _new_coordinator()
 
     async def _probe() -> None:

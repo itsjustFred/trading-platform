@@ -350,6 +350,166 @@ def test_buy_limit_does_not_fill_when_price_never_reaches_it() -> None:
     assert result.trades == []
 
 
+# ─── Gap-through fills on two-sided data (#472) ──────────────────────────────
+#
+# On a two-sided frame the gap-through open is the open on the order's own
+# side: the ASK open for buys, the BID open for sells. ask = bid + 0.5 on
+# these frames, so a fill on the wrong side lands 0.5 away from the asserted
+# price and fails.
+
+
+def test_buy_stop_gap_through_open_fills_at_the_ask_open() -> None:
+    """The bar's ask open (106.5) gaps above the 105 buy stop: the fill is the
+    ask open — not the bid open (106.0) and not the level (105.0)."""
+    bars = [*_flat_bars(2), (106.0, 107.0, 105.5, 106.5), *_flat_bars(2)]
+    data = _frame(bars, two_sided=True)
+    # Premise guard: the ask side must sit SPREAD above the bid, or a
+    # wrong-side fill would satisfy the price assertions vacuously.
+    assert (data["ask_open"] - data["open"]).round(6).eq(SPREAD).all()
+    result = _run(data, {0: _entry_stop_fields(105.0)})
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(106.5)
+    assert trade.meta["entry_fill"]["price"] == pytest.approx(106.5)
+    assert trade.meta["entry_fill"]["requested_price"] == pytest.approx(105.0)
+    # Sizing runs from the two-sided fill (106.5), not the level (105) or
+    # the bid open (106): |106.5 - sl 100| = 6.5 -> qty = 1000 / 6.5.
+    assert trade.quantity == pytest.approx((100_000 * 0.01) / abs(106.5 - 100.0))
+    # An open fill triggers at the bar open, so the fill-bar SL/TP re-check
+    # sees the whole post-open bar — no pessimistic whole-bar fallback.
+    assert trade.meta["entry_fill"]["trigger_time"] == (
+        data.iloc[2]["timestamp"].isoformat()
+    )
+
+
+def test_buy_limit_open_better_than_level_fills_at_the_ask_open() -> None:
+    """The bar's ask open (94.5) gaps below the 99 buy limit: the limit is
+    marketable at the open, so the fill is the ask open — not the bid open
+    (94.0) and not the level (99.0)."""
+    bars = [*_flat_bars(2), (94.0, 94.5, 93.5, 94.2), *_flat_bars(2)]
+    data = _frame(bars, two_sided=True)
+    assert (data["ask_open"] - data["open"]).round(6).eq(SPREAD).all()
+    result = _run(
+        data,
+        {0: {"entry_order_type": "limit", "entry_price": 99.0, "sl_price": 90.0}},
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(94.5)
+    assert trade.meta["entry_fill"]["price"] == pytest.approx(94.5)
+    assert trade.meta["entry_fill"]["requested_price"] == pytest.approx(99.0)
+    # Sizing base is the ask-open fill (94.5), not the level (99):
+    # |94.5 - sl 90| = 4.5 -> qty = 1000 / 4.5.
+    assert trade.quantity == pytest.approx((100_000 * 0.01) / abs(94.5 - 90.0))
+    assert trade.meta["entry_fill"]["trigger_time"] == (
+        data.iloc[2]["timestamp"].isoformat()
+    )
+
+
+def test_sell_stop_gap_through_open_fills_at_the_bid_open() -> None:
+    """Mirror on the bid side: the bar's BID open (94.0) gaps below the 95
+    sell stop -> fill at the bid open, not the ask open (94.5)."""
+    bars = [*_flat_bars(2), (94.0, 96.0, 93.0, 94.5), *_flat_bars(2)]
+    data = _frame(bars, two_sided=True)
+    assert (data["ask_open"] - data["open"]).round(6).eq(SPREAD).all()
+    result = _run(
+        data,
+        {0: {"entry_order_type": "stop", "entry_price": 95.0, "sl_price": 110.0}},
+        direction="SHORT",
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(94.0)
+    assert trade.meta["entry_fill"]["price"] == pytest.approx(94.0)
+    assert trade.meta["entry_fill"]["requested_price"] == pytest.approx(95.0)
+    # Sizing base is the bid-open fill (94.0), not the level (95):
+    # |94.0 - sl 110| = 16 -> qty = 1000 / 16.
+    assert trade.quantity == pytest.approx((100_000 * 0.01) / abs(94.0 - 110.0))
+    assert trade.meta["entry_fill"]["trigger_time"] == (
+        data.iloc[2]["timestamp"].isoformat()
+    )
+
+
+def test_sell_limit_open_better_than_level_fills_at_the_bid_open() -> None:
+    """The bar's BID open (107.0) gaps above the 105 sell limit: the limit is
+    marketable at the open -> fill at the bid open, not the ask open (107.5)."""
+    bars = [*_flat_bars(2), (107.0, 108.0, 106.0, 107.5), *_flat_bars(2)]
+    data = _frame(bars, two_sided=True)
+    assert (data["ask_open"] - data["open"]).round(6).eq(SPREAD).all()
+    result = _run(
+        data,
+        {0: {"entry_order_type": "limit", "entry_price": 105.0, "sl_price": 115.0}},
+        direction="SHORT",
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(107.0)
+    assert trade.meta["entry_fill"]["price"] == pytest.approx(107.0)
+    assert trade.meta["entry_fill"]["requested_price"] == pytest.approx(105.0)
+    # Sizing base is the bid-open fill (107.0), not the level (105):
+    # |107.0 - sl 115| = 8 -> qty = 1000 / 8.
+    assert trade.quantity == pytest.approx((100_000 * 0.01) / abs(107.0 - 115.0))
+    assert trade.meta["entry_fill"]["trigger_time"] == (
+        data.iloc[2]["timestamp"].isoformat()
+    )
+
+
+def test_sell_limit_does_not_fill_on_an_ask_only_touch() -> None:
+    """Mirror of the buy-limit bid-only-touch negative: the ASK high (101.3)
+    reaches the 101 sell limit but the BID high (100.8) does not — a sell
+    fills at the bid, so the order stays resting."""
+    bars = [
+        *_flat_bars(2),
+        (100.0, 100.8, 99.8, 100.2),  # bid_high 100.8 < 101; ask_high 101.3 >= 101
+        *_flat_bars(2),
+    ]
+    data = _frame(bars, two_sided=True)
+    # Premise guards: the BID side never reaches 101, and only the crosser's
+    # ASK does — if the flat bars' wick default ever widens past 101 the
+    # test would pass without exercising the ask-only-touch path.
+    assert data["high"].max() < 101.0
+    assert data.iloc[2]["ask_high"] >= 101.0
+    assert data["ask_high"].drop(2).max() < 101.0
+    result = _run(
+        data,
+        {0: {"entry_order_type": "limit", "entry_price": 101.0, "sl_price": 110.0}},
+        direction="SHORT",
+    )
+
+    assert result.trades == []
+    assert result.stats["pending_entry_orders"]["expired"] == 1
+
+
+def test_buy_limit_does_not_fill_when_only_the_bid_reaches_the_level() -> None:
+    """The bid open (99.5) and bid low (99.3) cross the 100 buy limit but the
+    ASK open (100.2) and ask low (100.05) never do: a buy fills at the ask,
+    so the order stays resting even though the bid book traded through."""
+    bars = [*_flat_bars(2), (99.5, 100.4, 99.3, 100.0), *_flat_bars(2)]
+    data = _frame(bars, two_sided=True)
+    # Override only the crossing bar's ask; the rest keep _frame's bid + SPREAD.
+    for column, value in zip(
+        ("ask_open", "ask_high", "ask_low", "ask_close"),
+        (100.2, 100.9, 100.05, 100.5),
+        strict=True,
+    ):
+        data.loc[2, column] = value
+    # Premise guards: pin the overridden ask bar and the invariant that no
+    # ask price reaches the 100 level while the bid book trades through it.
+    assert data.iloc[2]["ask_low"] == pytest.approx(100.05)
+    assert data["ask_low"].min() > 100.0
+    result = _run(
+        data,
+        {0: {"entry_order_type": "limit", "entry_price": 100.0, "sl_price": 90.0}},
+    )
+
+    assert result.trades == []
+    assert result.stats["pending_entry_orders"]["expired"] == 1
+
+
 # ─── Same-bar entry + protective exits ────────────────────────────────────────
 
 
@@ -888,19 +1048,26 @@ def _m1_subbars(
     specs: list[tuple[float, float, float, float]],
     *,
     freq: str = "15min",
+    ask_specs: list[tuple[float, float, float, float]] | None = None,
 ) -> pd.DataFrame:
-    """Intrabar frame covering one H1 bar; ``specs`` are (o, h, l, c)."""
+    """Intrabar frame covering one H1 bar; ``specs`` are (o, h, l, c).
+
+    ``ask_specs`` adds explicit ``ask_*`` columns (two-sided intrabar rows);
+    without them the rows are bid-only and the ask side derives to the bid.
+    """
     stamps = pd.date_range(bar_open, periods=len(specs), freq=freq, tz="UTC")
-    return pd.DataFrame(
-        {
-            "timestamp": stamps,
-            "open": [s[0] for s in specs],
-            "high": [s[1] for s in specs],
-            "low": [s[2] for s in specs],
-            "close": [s[3] for s in specs],
-            "volume": [100.0] * len(specs),
-        }
-    )
+    data: dict[str, Any] = {
+        "timestamp": stamps,
+        "open": [s[0] for s in specs],
+        "high": [s[1] for s in specs],
+        "low": [s[2] for s in specs],
+        "close": [s[3] for s in specs],
+        "volume": [100.0] * len(specs),
+    }
+    if ask_specs is not None:
+        for index, name in enumerate(("open", "high", "low", "close")):
+            data[f"ask_{name}"] = [spec[index] for spec in ask_specs]
+    return pd.DataFrame(data)
 
 
 def test_fill_bar_stop_touched_only_before_entry_survives_with_intrabar() -> None:
@@ -1045,6 +1212,85 @@ def test_fill_bar_unpriced_intrabar_window_falls_back_and_counts() -> None:
     assert len(result.trades) == 1
     assert result.trades[0].meta["exit_reason"] == "stop_loss"
     assert result.stats["pending_entry_fill_bar_fallback"] == 1
+
+
+def test_two_sided_gap_fill_scopes_fill_bar_check_with_intrabar() -> None:
+    """Two-sided gap-through fill on the ask open with intrabar data: the
+    entry triggers at the bar open, so the fill-bar SL/TP re-check is scoped
+    from ``trigger_time`` and the pessimistic whole-bar fallback is NOT
+    counted. A post-entry sub-bar trades through the SL, so the scoped
+    re-check must produce a real stop_loss on the fill bar."""
+    bars = [*_flat_bars(2), (106.0, 107.0, 105.5, 106.5), *_flat_bars(3)]
+    data = _frame(bars, two_sided=True)
+    # The fill bar is index 2 -> 2024-01-01 02:00. The third sub-bar's low
+    # (99.0) crosses the sl_price of 100 AFTER the open fill — the scoped
+    # re-check has to see it and stop the trade out at the stop.
+    intrabar = _m1_subbars(
+        "2024-01-01 02:00",
+        [
+            (106.5, 106.8, 106.2, 106.6),
+            (106.6, 106.9, 106.3, 106.7),
+            (106.7, 106.8, 99.0, 105.0),
+            (105.0, 105.5, 104.8, 105.2),
+        ],
+    )
+    result = _run(
+        data,
+        {0: _entry_stop_fields(105.0)},
+        modeling_resolution="15m",
+        intrabar=intrabar,
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(106.5)
+    assert trade.meta["entry_fill"]["trigger_time"] == (
+        data.iloc[2]["timestamp"].isoformat()
+    )
+    assert trade.meta["exit_reason"] == "stop_loss"
+    assert trade.exits[-1].price == pytest.approx(100.0)
+    assert result.stats["pending_entry_fill_bar_fallback"] == 0
+
+
+def test_two_sided_gap_fill_scopes_short_fill_bar_check_with_intrabar() -> None:
+    """SHORT mirror: the fill-bar re-check resolves exits on the ASK side of
+    the intrabar rows. The bid sub-bars never reach the 110 stop while one
+    ask sub-bar spikes through it — a bid-side resolution would miss the
+    stop-out entirely."""
+    bars = [*_flat_bars(2), (94.0, 96.0, 93.0, 94.5), *_flat_bars(3)]
+    data = _frame(bars, two_sided=True)
+    intrabar = _m1_subbars(
+        "2024-01-01 02:00",
+        [
+            (94.0, 94.4, 93.8, 94.2),
+            (94.2, 94.5, 94.0, 94.3),
+            (94.3, 94.6, 94.1, 94.4),
+            (94.4, 94.7, 94.2, 94.5),
+        ],
+        ask_specs=[
+            (94.5, 94.9, 94.3, 94.7),
+            (94.7, 111.0, 94.5, 110.6),  # ask spikes through the 110 SL
+            (94.9, 95.1, 94.6, 94.9),
+            (95.0, 95.2, 94.7, 95.0),
+        ],
+    )
+    result = _run(
+        data,
+        {0: {"entry_order_type": "stop", "entry_price": 95.0, "sl_price": 110.0}},
+        direction="SHORT",
+        modeling_resolution="15m",
+        intrabar=intrabar,
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(94.0)
+    assert trade.meta["entry_fill"]["trigger_time"] == (
+        data.iloc[2]["timestamp"].isoformat()
+    )
+    assert trade.meta["exit_reason"] == "stop_loss"
+    assert trade.exits[-1].price == pytest.approx(110.0)
+    assert result.stats["pending_entry_fill_bar_fallback"] == 0
 
 
 # ─── exits signal cancels a resting entry (#528) ────────────────────────────

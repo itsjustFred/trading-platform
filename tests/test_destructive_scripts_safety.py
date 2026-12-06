@@ -17,20 +17,24 @@ import pandas as pd
 import pytest
 from sqlmodel import select
 
-import shared.database as database
+import shared.backtest_store as _backtest_store
+from shared.db import core as _db_core
+from shared.db import models as _db_models
 from shared.models import BacktestMeta, BacktestResult, Trade, TradeExit
 
 
 @pytest.fixture
 def isolated_db(monkeypatch, tmp_path: Path):
-    engine = database.create_engine(
+    engine = _db_core.create_engine(
         f"sqlite:///{(tmp_path / 'test.db').as_posix()}",
         connect_args={"check_same_thread": False},
     )
-    monkeypatch.setattr(database, "ENGINE", engine)
-    monkeypatch.setattr(database, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(database, "_DB_INITIALIZED", False)
-    yield database
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
+    monkeypatch.setattr(_db_core, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(_db_core, "_DB_INITIALIZED", False)
+    from tests.conftest import _live_database_namespace
+
+    yield _live_database_namespace()
     engine.dispose()
 
 
@@ -74,8 +78,8 @@ def _result(backtest_id: str) -> BacktestResult:
 
 
 def _seed_corpus(database, tmp_path: Path) -> Path:
-    database.init_db()
-    database.save_result_to_sqlite(_result("bt-seed"))
+    _db_core.init_db()
+    _backtest_store.save_result_to_sqlite(_result("bt-seed"))
     backtests_dir = tmp_path / "backtests"
     backtests_dir.mkdir(parents=True, exist_ok=True)
     (backtests_dir / "bt-seed.trades.json").write_text(
@@ -92,8 +96,8 @@ def test_existing_db_path_prefers_absolute_engine_url(monkeypatch, tmp_path):
 
     db_file = tmp_path / "engine.db"
     db_file.touch()
-    engine = database.create_engine(f"sqlite:///{db_file.as_posix()}")
-    monkeypatch.setattr(database, "ENGINE", engine)
+    engine = _db_core.create_engine(f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
 
     assert script._existing_db_path() == db_file
     engine.dispose()
@@ -183,7 +187,7 @@ def test_existing_db_path_refuses_non_sqlite_engine_url(monkeypatch):
         url="postgresql://user:pass@localhost/trading",
         dialect=SimpleNamespace(name="postgresql"),
     )
-    monkeypatch.setattr(database, "ENGINE", engine)
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
 
     with pytest.raises(SystemExit, match="not SQLite"):
         script._existing_db_path()
@@ -193,8 +197,8 @@ def test_existing_db_path_refuses_non_sqlite_engine_url(monkeypatch):
 def test_existing_db_path_refuses_sqlite_url_without_file(monkeypatch, url):
     from scripts import regenerate_backtests as script
 
-    engine = database.create_engine(url)
-    monkeypatch.setattr(database, "ENGINE", engine)
+    engine = _db_core.create_engine(url)
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
 
     with pytest.raises(SystemExit, match="no database file"):
         script._existing_db_path()
@@ -204,8 +208,8 @@ def test_existing_db_path_refuses_sqlite_url_without_file(monkeypatch, url):
 def test_existing_db_path_refuses_relative_sqlite_url(monkeypatch):
     from scripts import regenerate_backtests as script
 
-    engine = database.create_engine("sqlite:///relative.db")
-    monkeypatch.setattr(database, "ENGINE", engine)
+    engine = _db_core.create_engine("sqlite:///relative.db")
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
 
     with pytest.raises(SystemExit, match="not absolute"):
         script._existing_db_path()
@@ -216,8 +220,8 @@ def test_existing_db_path_refuses_missing_sqlite_file(monkeypatch, tmp_path):
     from scripts import regenerate_backtests as script
 
     missing = tmp_path / "missing.db"
-    engine = database.create_engine(f"sqlite:///{missing.as_posix()}")
-    monkeypatch.setattr(database, "ENGINE", engine)
+    engine = _db_core.create_engine(f"sqlite:///{missing.as_posix()}")
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
 
     with pytest.raises(SystemExit, match="does not exist"):
         script._existing_db_path()
@@ -233,7 +237,7 @@ def test_regenerate_refuses_non_sqlite_engine_before_backup_or_purge(
         url="postgresql://user:pass@localhost/trading",
         dialect=SimpleNamespace(name="postgresql"),
     )
-    monkeypatch.setattr(database, "ENGINE", engine)
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
     monkeypatch.setattr(script, "DATA_DIR", tmp_path)
     monkeypatch.setattr(script, "BACKTESTS_DIR", tmp_path / "backtests")
     monkeypatch.setattr(
@@ -565,8 +569,8 @@ def test_regenerate_refuses_cost_declaring_strategy_before_purge(
 
     assert ran == []
     assert not backup_dir.exists()
-    with database.get_session() as session:
-        assert len(session.exec(select(database.BacktestRecord)).all()) == 1
+    with _db_core.get_session() as session:
+        assert len(session.exec(select(_db_models.BacktestRecord)).all()) == 1
     assert (backtests_dir / "bt-seed.trades.json").exists()
 
 
@@ -979,8 +983,8 @@ def test_regenerate_dry_run_reports_plan_without_destroying(isolated_db, monkeyp
 
     plan = script.plan_regeneration()
 
-    with database.get_session() as session:
-        assert session.exec(select(database.BacktestRecord)).all()
+    with _db_core.get_session() as session:
+        assert session.exec(select(_db_models.BacktestRecord)).all()
     assert (backtests_dir / "bt-seed.trades.json").exists()
     assert hasattr(plan, "entries")
 
@@ -1046,8 +1050,8 @@ def test_regenerate_confirmed_run_restores_corpus_when_all_runs_fail(
 
     assert outcome.successes == 0
     assert outcome.failures >= 1
-    with database.get_session() as session:
-        assert len(session.exec(select(database.BacktestRecord)).all()) == 1
+    with _db_core.get_session() as session:
+        assert len(session.exec(select(_db_models.BacktestRecord)).all()) == 1
     assert outcome.restored is True
     assert (backtests_dir / "bt-seed.trades.json").exists()
 
@@ -1105,8 +1109,8 @@ def test_regenerate_refuses_backup_dir_inside_backtests_dir(isolated_db, monkeyp
         )
 
     # Nothing was purged: the validation runs before the destructive steps.
-    with database.get_session() as session:
-        assert len(session.exec(select(database.BacktestRecord)).all()) == 1
+    with _db_core.get_session() as session:
+        assert len(session.exec(select(_db_models.BacktestRecord)).all()) == 1
     assert (backtests_dir / "bt-seed.trades.json").exists()
 
 
@@ -1122,8 +1126,8 @@ def test_regenerate_refuses_without_confirmation(isolated_db, monkeypatch, tmp_p
             dry_run=False, assume_yes=False, strategies=["s.py"], _input=lambda _p: "n"
         )
 
-    with database.get_session() as session:
-        assert len(session.exec(select(database.BacktestRecord)).all()) == 1
+    with _db_core.get_session() as session:
+        assert len(session.exec(select(_db_models.BacktestRecord)).all()) == 1
     assert (backtests_dir / "bt-seed.trades.json").exists()
 
 

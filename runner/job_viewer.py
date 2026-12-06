@@ -1,6 +1,6 @@
 """Viewer backtest dispatch through the job-spec path (#556).
 
-``viewer.main.run_backtest`` (``POST /api/backtests/run``) used to shell out
+``viewer.routers.backtests.run_backtest`` (``POST /api/backtests/run``) used to shell out
 to ``python -m runner.cli run`` for every request. Requests a ``JobSpec``
 can express — single symbol, native engine, explicit dates, a registry
 strategy, a pinned two-sided OHLCV source — now dispatch to::
@@ -56,8 +56,8 @@ from runner.job import (
     run_job,
 )
 from shared import ohlcv_store
+from shared.backtest_store import save_result_to_sqlite
 from shared.constants import DATA_DIR, normalize_timeframe
-from shared.database import save_result_to_sqlite
 from shared.logging import get_logger
 from shared.models import BacktestResult, StrategyType
 from shared.paths import PathContainmentError, safe_join
@@ -73,7 +73,7 @@ from shared.strategy_registry import (
 logger = get_logger("runner")
 
 #: Where the persisted ``*.trades.json`` lands — the same directory
-#: ``viewer.main`` scans for backtest artifacts. The viewer passes its own
+#: ``viewer`` scans for backtest artifacts. The viewer passes its own
 #: ``BACKTESTS_DIR`` explicitly so a child resolving a different ``DATA_DIR``
 #: cannot scatter results outside the tree the UI reads.
 BACKTESTS_DIR = DATA_DIR / "backtests"
