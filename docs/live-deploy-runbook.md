@@ -912,6 +912,136 @@ unreadable states keep it. Accounts holding positions or orders placed
 for them; flatten or adopt them at the broker before relying on a clean
 report.
 
+On a **proven-hedging cTrader account** (`account_type()` reports `hedged`)
+the reconciler additionally runs a per-deployment, per-position pass (#422),
+after the halt machine (so its reads can never delay an entry halt):
+the net-per-symbol check above stays the floor, and on top of it every open
+ledger lot must map to exactly one open broker position. A lot resolves its
+position through the `broker_position_id` its entry fills persisted (#577),
+falling back to the adapter's opener resolver (the #382 order-list read,
+served by its bounded cache) for rows that predate the column. The pass
+reports, per deployment and position id:
+
+- `position_lot_missing` - a ledger lot has no open broker position;
+- `position_without_ledger_lot` - an open broker position no ledger lot
+  claims, with the deployments its recorded fills attribute it to;
+- `position_lot_qty_mismatch` - the claimed position's volume/side differs
+  from the lot's residual beyond the configured tolerance;
+- `position_cross_attribution` - one position claimed by several lots, or
+  recorded under several deployments' fills;
+- `position_attribution_ambiguous` / `position_attribution_unreadable` -
+  the ledger recorded several position ids for one entry, or the opener
+  resolver could not answer (fail closed).
+
+These findings page the ops alert channel with
+`alert=broker_reconciliation_position_mismatch` when the account's finding set
+CHANGES - the alert carries a digest of the set's stable identity fields, so a
+failing read whose message carries an elapsed time or timestamp does not read
+as a change every pass.
+`live_runner/broker_reconciliation.py::_FINDING_SIGNATURE_EXCLUDED_DETAIL_KEYS`
+names those fields' exclusions - exception text, the quantities that drift by a
+dust amount on a partial fill, the configured tolerance, and `budget_cause`
+(which resolver bound - the lookup cap, the phase deadline, or a read of this
+pass still in flight - tripped first is a per-pass accident): every one of them
+stays in the finding detail the report serves, but none of them may move the
+digest, or an unchanged set reads as changed and pages at every interval.
+
+Pages are bounded per ACCOUNT, independent of the digest: at most one page
+per account per
+`live_runner/broker_reconciliation.py::POSITION_MISMATCH_MIN_PAGE_SECONDS`,
+whatever set trips it. A changed set inside the window - a second
+deployment's new drift, or a structurally oscillating set (the documented
+mid-pass fill race, a read that sometimes misses its deadline) that would
+otherwise present a fresh digest every pass - is logged at INFO with
+`findings_changed: true`, the served report carries it, and its page is owed
+to the next window edge rather than dropped. While a set repeats unchanged
+the pass logs a plain INFO line (no alert marker - a marker would bypass the
+alert sink's level floor and page every pass) and re-pages on a bounded
+wall-clock cadence
+(`live_runner/broker_reconciliation.py::POSITION_FINDING_REPAGE_SECONDS`,
+one page per hour while the set holds) so a set nobody acts on cannot go
+quiet. Disabling reconciliation for an account
+clears the alert memory with the streak, so re-enabling it re-pages the first
+drifted pass. They mark the report
+`ok: false` / `mismatches: true`, but they deliberately do **not** feed
+`consecutive_mismatches` or the entry halt: only the net-per-symbol floor
+keeps that blast radius. Netted accounts, Alpaca and
+accounts whose type cannot be proven reconcile per-symbol only.
+
+A skipped per-position pass is never silent: `ok` stays the net floor's
+verdict, and `position_check_verified: false` is what marks the skip. A
+proven-hedging account whose per-position check was skipped serves
+`position_check_verified: false` in the account's report entry (`true` also
+for an account whose per-position check cannot run at all - netted, unproven,
+Alpaca - because there is nothing to verify), and it pages one of
+`alert=broker_reconciliation_account_type_unreadable` (an unreadable account
+type), `alert=broker_reconciliation_position_check_unsupported` (an adapter
+that cannot resolve exit position targets; only cTrader runs the pass today,
+and it implements the resolver) or
+`alert=broker_reconciliation_account_type_unknown` (a type this build does not
+know, with the observed value), or
+`alert=broker_reconciliation_position_check_failed` (the check itself raised).
+Each marker is gated to one page per account
+per `live_runner/broker_reconciliation.py::POSITION_SKIP_RELOG_SECONDS`, which
+matches the cTrader adapter's own 60 s negative cache for an unreadable read. The halt-bearing report fields stay
+`consecutive_mismatches` and `entries_halted_deployment_ids`; `mismatches:
+true` on its own means this pass found drift and nothing more, and a pass
+logs its shape (open lots, attribution rows, resolver lookups, findings) at
+INFO so a growing ledger is visible.
+
+The whole per-position phase - the account-type read, both ledger reads and the
+resolver lookups - shares ONE deadline, so one account cannot spend twice the
+bound while later accounts' halts wait behind it; the pass's INFO line records
+the phase's elapsed seconds. Within it the opener resolver may read a
+position's order list at the broker, so one pass makes at most 10 resolver
+calls - one call can read several positions' order lists of that symbol, each
+bounded by its own broker timeout and the phase's shared deadline. Lots the budget cannot reach are reported as
+`position_attribution_unreadable` - named by symbol and signal id - rather
+than silently passing, and the report returns to clean once the legacy lots
+close. An open position that may belong to such an unverified lot is reported
+with a `reason` (`resolver_budget_exhausted`, `resolver_no_match` or
+`resolver_unreadable` when one candidate explains it,
+`unverified_attribution` when several do) and
+`possible_owner_signal_ids`, so it cannot
+be read as a phantom orphan an operator would close. The pass's INFO line records how many claims were answered by a
+persisted `broker_position_id` versus by the opener resolver, so a green book
+that is not opener-proven stays visible. The order is deterministic (lexicographic
+by symbol, then deployment id, then signal id - a signal id is a UUID, so "earliest"
+means lexicographically first, not the oldest open position), so the SAME lots are
+re-tried every pass and the tail lots beyond the cap stay unverified -
+and loudly reported as such - until the book shrinks. A book that shrinks
+therefore frees cap slots, but only in lexicographic order: a lot that sorts
+last among the survivors can stay unverified while an older one is re-tried,
+which is why the unverified lot is reported by signal id rather than left to
+an operator's guess about ordering.
+
+A claim is only trusted when the position it names is an open position of the
+lot's own symbol, whichever answer named it. A persisted
+`broker_position_id` pointing at another symbol's position is reported as
+`position_lot_missing` (a recording bug, or swapped ids): a same-symbol swap
+between two lots of one deployment is the documented limit of the cost rule -
+both PR body and this section name it, and an opener read is what would catch
+it. Two broker rows for one position id are reported as
+`position_attribution_unreadable` rather than letting one position vanish
+from the pass.
+
+The per-position pass runs outside the account order-placement lock and may
+run concurrently with a live fill. On an account already proven hedged, both
+ledger reads are issued right after the broker snapshot - before compare,
+the terminal-order lookups and the halt machine - so the race window is the
+snapshot read itself rather than the whole slow phase; the first pass (and
+any account whose type is not yet proven) reads them inside the phase,
+after the account-type check, and the ahead-of-the-snapshot prefetch runs
+only on an account an earlier pass already proved hedged. A finding on a
+book that is filling
+mid-pass is a lead to verify, never an action.
+
+`position_lot_qty_mismatch` compares the ledger's own residual attribution
+with the broker's position volume: on a hedged book an unattributed
+deployment-level exit reduces the OLDEST lot in the ledger while the broker
+closes whichever position it closes, so such a finding is a lead to verify
+with an opener read before acting, not proof on its own.
+
 Settings live in deployment `settings` (see `live_deployments.example.yaml`).
 Broker state is account-level, so the strictest values across an account's
 deployments win:
