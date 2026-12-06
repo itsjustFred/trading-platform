@@ -99,7 +99,11 @@ class TestRiskParityCovarianceSource:
             target_metric="sharpe_ratio",
             optimization_mode="risk_parity_covariance",
         )
-        optimizer_module._run_risk_parity_covariance_optimization(
+        # The routing ledger is installed by ``run_optimization``'s wrapper, so
+        # a direct inner-function call needs one: the risk-parity payload reads
+        # ``job_routing`` back out of it.
+        with optimizer_module.routing_ledger():
+            optimizer_module._run_risk_parity_covariance_optimization(
             config=config,
             base_result=base_result,
             strategy_identifier="golden_sma",
