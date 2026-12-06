@@ -947,6 +947,38 @@ def test_point_time_iso_rejects_unparseable_timestamp() -> None:
     assert _point_time_iso(1704067200) == "2024-01-01T00:00:00+00:00"
 
 
+def test_load_job_result_equity_surfaces_load_errors(tmp_path) -> None:
+    """A job artifact that cannot be loaded must raise with the job label
+    attached — decaying into ``[]`` would silently drop that strategy from
+    the portfolio instead of failing the optimization."""
+    from types import SimpleNamespace
+
+    import runner.portfolio_optimizer as po_module
+
+    job = SimpleNamespace(
+        directory=tmp_path / "job_missing_artifact",
+        result_path=tmp_path / "missing" / "result.json",
+    )
+    with pytest.raises(ValueError, match="job_missing_artifact"):
+        po_module._load_job_result_equity(job)
+
+
+def test_optimize_portfolio_job_specs_rejects_empty_spec_list(
+    monkeypatch, tmp_path
+) -> None:
+    """An empty spec list has no portfolio to optimize: fail fast with a
+    clear error instead of handing ``run_jobs`` nothing and reporting a
+    degenerate result later."""
+    import runner.portfolio_optimizer as po_module
+
+    def _no_run_jobs(*_args, **_kwargs):
+        raise AssertionError("run_jobs must not run for an empty spec list")
+
+    monkeypatch.setattr(po_module, "run_jobs", _no_run_jobs)
+    with pytest.raises(ValueError, match="requires at least one spec"):
+        po_module.optimize_portfolio_job_specs([], out_dir=tmp_path)
+
+
 def test_optimize_portfolio_job_specs_propagates_run_jobs_failure(
     monkeypatch, tmp_path
 ) -> None:

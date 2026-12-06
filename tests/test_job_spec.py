@@ -191,6 +191,34 @@ def test_symbols_mode_expands_by_default(store):
     assert [job.symbols for job in expand_jobs(spec)] == [["PARITY"], ["PARITY2"]]
 
 
+def test_symbols_mode_expand_normalizes_to_none(store):
+    """An explicit ``symbols_mode: expand`` is the same spec as omitting it:
+    it normalizes to ``None`` and therefore stays out of the canonical job
+    payload — otherwise writing the default out would move every job's
+    output-dir digest, forking it from the spec that leaves the field out
+    (#566)."""
+    _data_root, sha = store
+    explicit = _spec(sha, symbols=["PARITY", "PARITY2"], symbols_mode="expand")
+    omitted = _spec(sha, symbols=["PARITY", "PARITY2"])
+
+    assert explicit.symbols_mode is None
+    # Same expansion: one single-symbol job per symbol.
+    assert [job.symbols for job in expand_jobs(explicit)] == [["PARITY"], ["PARITY2"]]
+    assert rjob._canonical_job_payload(expand_jobs(explicit)[0]) == (
+        rjob._canonical_job_payload(expand_jobs(omitted)[0])
+    )
+
+
+@pytest.mark.parametrize("mode", ["basket", "expand,together", "single", "1"])
+def test_symbols_mode_rejects_unknown_values(store, mode):
+    """Only ``expand``/``together`` (and their case/whitespace spellings)
+    are valid — an unrecognised mode must fail validation instead of being
+    silently treated as ``together`` and running a basket job."""
+    _data_root, sha = store
+    with pytest.raises(ValidationError, match="symbols_mode must be"):
+        _spec(sha, symbols=["PARITY", "PARITY2"], symbols_mode=mode)
+
+
 def test_symbols_mode_together_normalizes_symbol_order(store):
     """``together`` sorts the basket: [B, A] and [A, B] are the same job —
     the dedupe marker and output digest must not fork on list order (#556)."""
