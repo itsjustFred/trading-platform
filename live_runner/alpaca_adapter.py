@@ -520,10 +520,10 @@ def _order_class_text(order: Any) -> str:
 #: drives the ancestor walk, exit markers, the heal and reprotect reconcile,
 #: ``_iter_working_items``, the exit plan's protection filter
 #: (``_add_exit_protection_candidate``), the trailing path's amendable-stop
-#: boundary (``_protective_stop_of``) and the exit's post-cancel re-read
-#: (``_working_ids_for_symbol``); it is NOT the sweeps' resting-leg boundary
-#: (``_SWEEP_GONE_LEG_STATUSES`` below), and every one of those readers is
-#: pinned against it in ``tests/test_alpaca_adapter.py``.
+#: boundary (``_protective_stop_of``); it is NOT the sweeps' resting-leg
+#: boundary (``_SWEEP_GONE_LEG_STATUSES`` below), which the exit's post-cancel
+#: re-read (``_working_ids_for_symbol``) also uses, and every one of those
+#: readers is pinned against its set in ``tests/test_alpaca_adapter.py``.
 _TERMINAL_ORDER_STATUSES = frozenset(
     {"filled", "canceled", "expired", "rejected", "done_for_day", "replaced"}
 )
@@ -538,8 +538,9 @@ _TERMINAL_ORDER_STATUSES = frozenset(
 #: settles (#322), and the cost of the conservative reading is a sweep that
 #: waits out a window, not a position closed over a leg that can still fill.
 #: ``_parents_with_resting_legs`` and ``_list_resting_legs`` keep every leg
-#: whose status is *not* here, and ``tests/test_alpaca_adapter.py`` pins the
-#: boundary status by status.
+#: whose status is *not* here, the exit's post-cancel re-read
+#: (``_working_ids_for_symbol``) counts such an item as still working, and
+#: ``tests/test_alpaca_adapter.py`` pins the boundary status by status.
 _SWEEP_GONE_LEG_STATUSES = frozenset(
     {"filled", "canceled", "expired", "rejected", "replaced"}
 )
@@ -3786,27 +3787,26 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         and OCO legs, the ``status=all`` page of filled parents sees a held
         bracket stop leg that no open listing returns (#174).
 
-        "Working" here is ``_TERMINAL_ORDER_STATUSES`` - the general
-        order-state boundary, not the sweeps' ``_SWEEP_GONE_LEG_STATUSES`` -
-        and it must stay the set the exit plan filtered its cancel ids by
-        (``_add_exit_protection_candidate``), because this result is
-        intersected with exactly those ids: a reader that disagreed about
-        ``done_for_day`` would hold the exit open on an order the plan never
-        cancelled. Nor is such an order one a cancel leaves behind - an
-        accepted cancel reads back ``canceled``/``pending_cancel`` - and a leg
-        that resumes next session on a now-flat symbol is the sweeps' job,
-        where ``_SWEEP_GONE_LEG_STATUSES`` keeps it resting.
+        "Working" here is the sweeps' boundary, ``_SWEEP_GONE_LEG_STATUSES``:
+        a settled ``canceled``/``filled``/``expired``/``rejected``/``replaced``
+        sibling drops out, but a ``done_for_day`` item stays working, because it
+        resumes with the next session. The result is intersected with the ids
+        the exit plan cancelled, so an *unplanned* ``done_for_day`` leg can
+        never hold the exit open; a *planned* leg whose refused cancel left it
+        ``done_for_day`` must, or the exit sells part of the position and
+        leaves a full-size leg to resume over the remainder (#606 review). The
+        orphan sweeps do not run after a routine strategy exit, so nothing
+        else would catch that leg.
 
         The listing itself is account-wide (``_list_open_orders`` carries no
-        symbol), so *this* set is what scopes the answer: it is the only
-        filter on the ids, and the caller's intersection with the plan is
-        what keeps another symbol's orders from holding this exit open.
+        symbol); the caller's intersection with the plan is what keeps another
+        symbol's orders from holding this exit open.
         """
         orders = await self._listed_working_orders(client, {symbol})
         ids: set[str] = set()
         for order in orders:
             for item in (order, *_order_legs(order)):
-                if _order_status(item) in _TERMINAL_ORDER_STATUSES:
+                if _order_status(item) in _SWEEP_GONE_LEG_STATUSES:
                     continue
                 order_id = _control_order_id(_order_attr(item, "id"))
                 if order_id is not None:

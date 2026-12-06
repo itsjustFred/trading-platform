@@ -5413,17 +5413,18 @@ def test_a_leg_under_a_parent_that_has_not_filled_is_not_resting() -> None:
     assert legs == []
 
 
-@pytest.mark.parametrize("status", sorted(_TERMINAL_ORDER_STATUSES))
+@pytest.mark.parametrize("status", sorted(_SWEEP_GONE_LEG_STATUSES))
 def test_working_ids_for_symbol_excludes_terminal_parents_and_legs(status: str) -> None:
     """The post-cancel re-read names only items that can still work.
 
     ``_working_ids_for_symbol`` feeds the exit plan's bounded cancel wait; a
     filled parent or a settled sibling leg is not "still working" just because
     it shares a listing with a live leg (#606 review nit). Parametrized over
-    the whole general terminal set: a filter spelled as a subset -
-    ``replaced`` is the one a hardcoded list drops - holds the exit open on an
-    order the plan never cancelled, and the live leg is asserted visible so
-    the test cannot pass by excluding everything.
+    the whole sweeps' gone set: a filter spelled as a subset - ``replaced`` is
+    the one a hardcoded list drops - holds the exit open on an order the plan
+    never cancelled, and the live leg is asserted visible so the test cannot
+    pass by excluding everything. ``done_for_day`` is NOT gone here - it
+    resumes next session (#606 review, Opus bundle 127 B1).
     """
     client = _BracketPositionClient(positions=[_FakePosition("AAPL", 10.0)])
     client.parent.legs[1].status = status
@@ -5434,26 +5435,22 @@ def test_working_ids_for_symbol_excludes_terminal_parents_and_legs(status: str) 
     assert "tp-leg" in ids
 
 
-def test_the_exits_cancel_readers_agree_on_the_terminal_boundary() -> None:
-    """The exit's plan-time filter and its post-cancel re-read read one set.
+def test_the_exits_cancel_readers_split_on_done_for_day() -> None:
+    """The exit plan skips a ``done_for_day`` leg; the post-cancel re-read keeps it.
 
-    ``_working_ids_for_symbol`` is intersected with the ids the exit plan
-    cancelled, so the two readers cannot disagree about a status without the
-    exit being held open on an order it never cancelled - or released over
-    one it did. ``done_for_day`` is the only status the sweeps keep resting
-    that this boundary does not, so it is the whole of the disagreement
-    either reader could introduce here (#606 review). The sweeps still rest
-    such a leg; this reader must not, or the exit waits on an id the plan
-    does not contain.
+    The plan-time filter (``_add_exit_protection_candidate``) reads the general
+    terminal set, so a leg that is ``done_for_day`` before the exit is not in
+    the plan's cancel ids. The re-read reads the sweeps' boundary, where
+    ``done_for_day`` is still working. The re-read is intersected with the
+    plan's ids, so:
 
-    ``stopped``/``suspended`` are NOT a second disagreement: they sit outside
-    both sets, so both readers treat them as still working. The first
-    assertion pins that arithmetic, so a status that ever lands in one set
-    only turns this file red instead of leaving the claim above as prose.
+    - an *unplanned* ``done_for_day`` leg never holds the exit open (it is not
+      in the intersection), and
+    - a *planned* leg whose refused cancel left it ``done_for_day`` does hold
+      it open (``test_an_exit_is_not_released_over_a_planned_leg_reading_done_for_day``).
+
+    The first assertions pin that the two sets differ by exactly that status.
     """
-    # The two boundaries differ on exactly one status, and it has to be
-    # spelled as a difference rather than derived: a parametrisation over the
-    # difference would silently drop its cases when the sets converge.
     assert (
         alpaca_module._TERMINAL_ORDER_STATUSES
         - alpaca_module._SWEEP_GONE_LEG_STATUSES
@@ -5475,7 +5472,7 @@ def test_the_exits_cancel_readers_agree_on_the_terminal_boundary() -> None:
     ids = asyncio.run(adapter._working_ids_for_symbol(client, "AAPL"))
 
     assert candidates == []
-    assert ids == set()
+    assert "sl-leg" in ids
 
 
 def test_the_sweep_boundaries_match_the_adapter() -> None:
@@ -12287,3 +12284,63 @@ def test_clear_check_rejects_a_side_flip_and_an_unknown_side() -> None:
     assert asyncio.run(
         adapter._exit_marker_clear_is_safe(flipped, hold_plan)
     ) is False
+
+
+class _SessionFlipCancelClient(_FakeTradingClient):
+    """The stop leg flips to ``done_for_day`` as its cancel arrives (cancel refused).
+
+    Every other cancel settles both copies of the order: the top-level twin
+    and the nested leg under its filled parent.
+    """
+
+    def cancel_order_by_id(self, order_id):
+        if order_id == "sl-1":
+            for parent in self.parents + self.orders:
+                for leg in parent.legs:
+                    if leg.id == "sl-1":
+                        leg.status = "done_for_day"
+            self.cancelled.append(order_id)
+            raise RuntimeError("422: order sl-1 is not cancelable")
+        super().cancel_order_by_id(order_id)
+        for parent in self.parents + self.orders:
+            for item in (parent, *parent.legs):
+                if item.id == order_id:
+                    item.status = "canceled"
+
+
+def test_an_exit_is_not_released_over_a_planned_leg_reading_done_for_day(
+    monkeypatch,
+) -> None:
+    """A planned protection leg that reads ``done_for_day`` after its cancel holds the exit.
+
+    The cancel of the stop leg is refused and the leg reads ``done_for_day``:
+    it is only out for the session and resumes with the next one. The exit's
+    post-cancel re-read must keep it "still working" (the sweeps' boundary,
+    ``_SWEEP_GONE_LEG_STATUSES``), or the exit sells part of the position and
+    leaves a full-size stop to resume over the remainder - an oversell into a
+    short (#606 review, Opus bundle 127 B1).
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_CONFIRM_INTERVAL_SECONDS", 0.001)
+    client = _SessionFlipCancelClient(
+        orders=_filled_bracket(), positions=[_FakePosition("AAPL", 10.0)]
+    )
+    adapter = _adapter(client)
+    _patched_signal_store(monkeypatch, [])
+    signal = _exit_signal_full().model_copy(
+        update={
+            "metadata": {
+                **_exit_signal_full().metadata,
+                "qty": 4.0,
+                "explicit_qty": 4.0,
+            }
+        }
+    )
+
+    with pytest.raises(
+        alpaca_module._ExitProtectionCancelPendingError, match="sl-1"
+    ):
+        asyncio.run(adapter.submit_order(signal, qty=4.0))
+
+    assert not any(
+        type(order).__name__ == "MarketOrderRequest" for order in client.submitted
+    ), client.submitted
