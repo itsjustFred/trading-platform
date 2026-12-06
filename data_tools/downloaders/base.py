@@ -278,16 +278,12 @@ class Downloader(ABC):
     def _read_latest_timestamp(self, output_path: Path) -> pd.Timestamp | None:
         """Read max timestamp from an existing parquet without loading full OHLCV payload.
 
-        Delegates to the shared parquet boundary reader: the newest row-group
-        max statistic is cross-checked against the last stored row of the final
-        row group, whichever is newer wins, so resume can never rewind to a
-        stale point and re-download data that is already stored.
-
-        The cross-checked max spans every row group's statistics plus the last
-        row, so for a deliberately out-of-order file it can be newer than the
-        final row group's own last row; stored files are written sorted and
-        timestamp-unique (:func:`shared.ohlcv_store.write_frame`), which makes
-        that unreachable for real store files.
+        Delegates to the shared parquet boundary reader: the final row
+        group's max statistic is cross-checked against the last stored row
+        of that same group, whichever is newer wins, so resume can never
+        rewind to a stale point and re-download data that is already stored
+        — and can never jump past a stored bar either, which would leave a
+        hole that no later download fills.
         """
         if not output_path.exists():
             return None

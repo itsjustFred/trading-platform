@@ -56,6 +56,15 @@ def load_trials() -> list[dict[str, Any]]:
 
 
 def wait_for_data(symbol: str, timeframe: str, timeout_seconds: int = 1800) -> tuple[bool, str]:
+    # A malformed trials entry (a timeframe the store does not spell) must be
+    # refused for THIS cell: ``find_dataset`` raises ``ValueError`` on it, and
+    # raising inside the poll would abort the whole grid run before its
+    # summary is written. The caller turns the reason into a skipped cell.
+    try:
+        ohlcv_store.find_dataset(DATA_DIR, symbol, timeframe, data_source="yfinance")
+    except ValueError as exc:
+        return False, f"invalid {symbol}/{timeframe}: {exc}"
+
     deadline = time.time() + timeout_seconds
     while time.time() < deadline:
         entry = ohlcv_store.find_dataset(

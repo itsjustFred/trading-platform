@@ -1238,25 +1238,6 @@ def _row_group_stat_timestamp(
     return _boundary_timestamp(stats.min if boundary == "min" else stats.max)
 
 
-def _row_group_stat_bounds(
-    metadata: Any, column_index: int
-) -> tuple[list[pd.Timestamp], list[pd.Timestamp]]:
-    """(lows, highs) collected from every row group's min/max statistics."""
-    lows: list[pd.Timestamp] = []
-    highs: list[pd.Timestamp] = []
-    for row_group_index in range(metadata.num_row_groups):
-        stats = metadata.row_group(row_group_index).column(column_index).statistics
-        if stats is None or not getattr(stats, "has_min_max", False):
-            continue
-        low = _boundary_timestamp(stats.min)
-        high = _boundary_timestamp(stats.max)
-        if low is not None:
-            lows.append(low)
-        if high is not None:
-            highs.append(high)
-    return lows, highs
-
-
 def _stats_only_bounds(
     metadata: Any, column_index: int
 ) -> tuple[pd.Timestamp, pd.Timestamp] | None:
@@ -1331,18 +1312,16 @@ def timestamp_bounds_from_parquet(
       unless every row group carries min/max statistics — the store contract
       behind :func:`timestamp_bounds`, where a partial-metadata answer must
       not replace a real read.
-    - ``verify_edges=True`` (the resume/coverage default) combines the row
-      groups' statistics with the last row of the final row group — the only
-      edge a stale statistic can understate — and reads the first row only
-      when the leading row group lacks its min statistic.
+    - ``verify_edges=True`` (the resume/coverage default) takes the max from
+      the final row group's statistic cross-checked against its actual last
+      row — the only edge a stale statistic can understate — so a resume
+      point can never sit past a stored bar. The first row is read only when
+      the leading row group lacks its min statistic.
     - ``verify_edges=False`` reads a boundary row only when that row group
       lacks the matching statistic (cheap catalog summaries).
 
     Returns ``None`` when the file has no rows or no parseable timestamp
-    bound. The combined min/max spans *all* row groups, so for a
-    deliberately out-of-order file it can exceed the first/last row-group
-    statistic; store files are written sorted and timestamp-unique
-    (:func:`write_frame`), which makes that unreachable there.
+    bound.
     """
     metadata = parquet.metadata
     if metadata is None or metadata.num_rows == 0 or metadata.num_row_groups == 0:
@@ -1356,7 +1335,17 @@ def timestamp_bounds_from_parquet(
     if stats_only:
         return _stats_only_bounds(metadata, column_index)
 
-    lows, highs = _row_group_stat_bounds(metadata, column_index)
+    last_group = metadata.num_row_groups - 1
+    lows: list[pd.Timestamp] = []
+    highs: list[pd.Timestamp] = []
+    # Only the boundary row groups count: one out-of-order row group must
+    # not inflate the coverage a resume or a gap check acts on.
+    for row_group_index, boundary in ((0, "min"), (last_group, "max")):
+        stat = _row_group_stat_timestamp(
+            metadata, column_index, row_group_index, boundary
+        )
+        if stat is not None:
+            (lows if boundary == "min" else highs).append(stat)
     first_edge = _edge_bound_timestamp(
         parquet, selected, metadata, column_index, "min", verify_edges=verify_edges
     )
