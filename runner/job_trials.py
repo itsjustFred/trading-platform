@@ -363,18 +363,28 @@ def _manifest_sha(data_root: Path, source: str) -> str:
 _TWO_SIDED_CACHE: dict[tuple[str, str, int, str, str, str], bool] = {}
 
 
-def _is_two_sided(entry: ohlcv_store.DatasetEntry, start: str, end: str) -> bool:
+def _is_two_sided(
+    data_root: Path,
+    entry: ohlcv_store.DatasetEntry,
+    start: str,
+    end: str,
+) -> bool:
     """``fills: bid_ask`` probe, cached per dataset state and window.
 
     Same predicate ``run_job`` enforces (``frame_has_ask_side`` over the
     window's frame); an EMPTY window is not a refusal — the engine reports
-    no-data itself. Only a populated verdict is cached, keyed on the manifest's
-    declared rows/last so a refreshed dataset is re-probed. The window bounds
-    are part of the key: the verdict is read off the window's slice, so a
-    dataset whose ask side exists in only part of its history (ask quotes
-    added mid-stream) must be re-probed per window — sharing one verdict
-    across windows would let the spec route a single-price window under
+    no-data itself. Only a populated verdict is cached. The window bounds are
+    part of the key: the verdict is read off the window's slice, so a dataset
+    whose ask side exists in only part of its history (ask quotes added
+    mid-stream) must be re-probed per window — sharing one verdict across
+    windows would let the spec route a single-price window under
     ``fills: bid_ask``, which is exactly what the legacy path never does.
+
+    The manifest digest is part of the key too: ``write_frame`` records the
+    dataset's columns in the manifest (the #507 two-sided marker), so a
+    dataset rewritten to gain or lose its ask side changes the manifest even
+    when its declared row count and last bar do not, and a verdict from
+    before the rewrite must never be reused.
     """
     key = (
         str(entry.path),
@@ -383,6 +393,7 @@ def _is_two_sided(entry: ohlcv_store.DatasetEntry, start: str, end: str) -> bool
         entry.last,
         start,
         end,
+        _manifest_sha(data_root, entry.source),
     )
     cached = _TWO_SIDED_CACHE.get(key)
     if cached is not None:
@@ -429,7 +440,7 @@ def _pinned_matches_legacy(
     )
     if pinned is None or pinned.path.resolve() != legacy_entry.path.resolve():
         return False
-    return _is_two_sided(pinned, start, end)
+    return _is_two_sided(data_root, pinned, start, end)
 
 
 def _data_pin(

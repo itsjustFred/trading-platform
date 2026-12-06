@@ -749,6 +749,42 @@ def test_two_sided_verdict_is_per_window_not_per_dataset(
     )
 
 
+def test_two_sided_verdict_follows_a_rewritten_dataset(store_root: Path) -> None:
+    """A dataset rewritten single-price-with-same-shape is re-probed.
+
+    ``write_frame`` records the dataset's columns in the manifest (the #507
+    two-sided marker), so a rewrite that gains or loses the ask side moves
+    the manifest WITHOUT necessarily moving the declared ``rows``/``last``.
+    A verdict cached before the rewrite must not survive it: reusing it would
+    route the window through the spec under ``fills: bid_ask`` on data that no
+    longer has an ask side — the same divergence from the legacy path (whose
+    engine re-reads the frame every run) the differential tests pin on the
+    other side.
+    """
+    request = _request(
+        start_date="2024-01-05T09:15:00+00:00", end_date="2024-01-25T16:45:00+00:00"
+    )
+    assert job_trials.route_window_config(request, strategy=STRATEGY_FILE).route == (
+        job_trials.ROUTE_JOB_SPEC
+    )
+
+    # Single-price rewrite: identical row count and bar range, different
+    # columns (no ``ask_*`` quotes at all).
+    from tests.test_job_spec import _deterministic_ohlcv
+
+    ohlcv_store.write_frame(
+        store_root,
+        SOURCE,
+        SYMBOL,
+        "1h",
+        _deterministic_ohlcv(BARS),
+        asset_class="equities",
+    )
+
+    route = job_trials.route_window_config(request, strategy=STRATEGY_FILE)
+    assert (route.route, route.reason) == (job_trials.ROUTE_LEGACY, "data_shape")
+
+
 def test_missing_dataset_falls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rjob, "DATA_DIR", tmp_path / "empty")
 
