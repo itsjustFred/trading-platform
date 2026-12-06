@@ -19,6 +19,7 @@ from live_runner.broker_reconciliation import (
     BrokerReconciliationConfig,
     BrokerReconciliationManager,
     BrokerStateSnapshot,
+    _confirmed_position_drift,
     _finding,
     load_reconciliation_report,
 )
@@ -2012,6 +2013,12 @@ def test_hedged_attribution_error_is_a_finding(isolated_db, tmp_path) -> None:
         if finding.kind == "position_attribution_unreadable"
     ]
     assert unreadable[0].detail["reason"] == "resolver_unreadable"
+    # The resolver's degraded path reports ``repr(exc)``: a class whose
+    # ``str`` is empty (a timeout) must still be named rather than served as
+    # an empty string.
+    assert unreadable[0].detail["error"] == repr(
+        ValueError("order list unreadable")
+    )
     orphan = [
         finding
         for finding in report.position_findings
@@ -2065,6 +2072,10 @@ def test_hedged_resolver_timeout_marks_the_orphan_unverified(
     ]
     assert len(unreadable) == 1
     assert unreadable[0].detail["reason"] == "resolver_unreadable"
+    # A timeout's ``str`` is empty, so this is the assertion that makes the
+    # served error name the class: the repr is what keeps a timed-out read
+    # distinguishable from a blank message.
+    assert unreadable[0].detail["error"] == "TimeoutError()"
     orphan = [
         finding
         for finding in report.position_findings
@@ -2075,6 +2086,11 @@ def test_hedged_resolver_timeout_marks_the_orphan_unverified(
     assert orphan[0].detail["reason"] == "resolver_unreadable"
     assert orphan[0].detail["possible_owner_signal_ids"] == [signal_id]
     assert report.ok is False
+    # Every finding this degraded mode produces, fed to the filter the
+    # advertised policy change must use: the helper is exercised against the
+    # REAL findings of a real pass, not only synthetic ones, and an unreadable
+    # resolver read never counts as drift.
+    assert _confirmed_position_drift([], list(report.position_findings)) is False
 
 
 def test_position_resolver_reads_are_bounded_and_fail_closed(isolated_db, tmp_path) -> None:
@@ -4202,7 +4218,13 @@ def test_a_wedged_ledger_read_fails_closed_instead_of_hanging(
     assert [f.kind for f in report.position_findings] == [
         "position_attribution_unreadable"
     ]
-    assert "ledger read failed" in report.position_findings[0].detail["error"]
+    # ``str(TimeoutError())`` is the empty string, so the served error must
+    # carry the exception's repr: an operator reading "ledger read failed: "
+    # cannot tell a timed-out read from a blank message, which is the whole
+    # point of reporting the failure at all.
+    assert report.position_findings[0].detail["error"] == (
+        "ledger read failed: TimeoutError()"
+    )
 
 
 def test_a_timed_out_prefetched_read_blocks_the_next_pass(
