@@ -6,7 +6,7 @@ import { act, createElement, type ComponentType } from "react";
 
 import {
   formatMetricValue,
-  isMissingMetricValue,
+  isUnavailableMetricValue,
   metricValue,
   metricValueTooltip,
   missingMetric,
@@ -47,8 +47,8 @@ test("missingMetric carries only the reason", () => {
     value: null,
     missingReason: "fee unknown",
   });
-  assert.equal(isMissingMetricValue(missingMetric()), true);
-  assert.equal(isMissingMetricValue(metricValue(0)), false);
+  assert.equal(isUnavailableMetricValue(missingMetric()), true);
+  assert.equal(isUnavailableMetricValue(metricValue(0)), false);
 });
 
 test("formatMetricValue renders the dash for missing and delegates for measured", () => {

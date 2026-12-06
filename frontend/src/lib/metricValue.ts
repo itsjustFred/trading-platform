@@ -44,7 +44,7 @@ export function missingMetric(
 }
 
 /** True when the metric carries no usable number. */
-export function isMissingMetricValue(metric: MetricValue): boolean {
+export function isUnavailableMetricValue(metric: MetricValue): boolean {
   return isUnavailableStatValue(metric.value);
 }
 
@@ -57,7 +57,7 @@ export function formatMetricValue(
   metric: MetricValue,
   format: (value: number) => string,
 ): string {
-  if (isMissingMetricValue(metric)) {
+  if (isUnavailableMetricValue(metric)) {
     return UNAVAILABLE_STAT_TEXT;
   }
   return format(metric.value as number);
@@ -69,7 +69,7 @@ export function formatMetricValue(
  * spread it straight onto `title`.
  */
 export function metricValueTooltip(metric: MetricValue): string | undefined {
-  if (!isMissingMetricValue(metric)) return undefined;
+  if (!isUnavailableMetricValue(metric)) return undefined;
   const reason = metric.missingReason?.trim();
   return reason || "Not measured";
 }

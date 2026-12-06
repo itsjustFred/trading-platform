@@ -775,6 +775,7 @@ def test_stats_payload_to_metric_map_is_pinned():
         "net_profit": "total_pnl",
         "net_profit_pct": "total_pnl",
         "avg_trade_pnl": "total_pnl",
+        "expectancy": "total_pnl",
     }
 
     # Producer-side pin: every mapped spelling must be a canonical
@@ -840,9 +841,11 @@ def test_stats_payload_no_trade_run_keeps_ratios_unknown():
 
     assert payload["win_rate"] is None
     assert payload["profit_factor"] is None
+    assert payload["expectancy"] is None
     reasons = payload["missing_reasons"]
     assert reasons["win_rate"] == "no closed trades to measure"
     assert reasons["profit_factor"] == "no closed trades to measure"
+    assert reasons["expectancy"] == "no closed trades to measure"
 
 
 def test_backtest_all_item_keeps_measured_return_and_drawdown():

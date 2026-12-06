@@ -1764,6 +1764,9 @@ _STATS_PAYLOAD_TO_METRIC = {
     "net_profit": "total_pnl",
     "net_profit_pct": "total_pnl",
     "avg_trade_pnl": "total_pnl",
+    # expectancy is computed in this layer from the same closed-trade PnL
+    # basis, so it borrows total_pnl's producer spelling (G22).
+    "expectancy": "total_pnl",
 }
 
 
@@ -1809,7 +1812,7 @@ def _stats_missing_reasons(raw: dict, stats: dict) -> dict[str, str]:
         elif metric_key in undefined_metrics:
             reasons[payload_key] = "the engine could not compute this metric"
         elif (
-            payload_key in ("win_rate", "profit_factor")
+            payload_key in ("win_rate", "profit_factor", "expectancy")
             and raw.get("total_trades") == 0
         ):
             reasons[payload_key] = "no closed trades to measure"

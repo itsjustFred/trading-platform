@@ -23,7 +23,10 @@ def _warn_rejected_commission(value: object) -> None:
         # limit); the type name still identifies the corrupt value.
         key = f"<{type(value).__name__}>"
     # Bounded: the viewer is long-lived, so the dedup set is capped rather
-    # than grown once per distinct corrupt value forever.
+    # than grown once per distinct corrupt value forever. Accepted
+    # trade-off: once 1000 distinct corrupt values have been seen, further
+    # distinct ones are treated as unknown silently — the first occurrences
+    # are what an operator needs to find the corrupt writer.
     if len(_REJECTED_COMMISSIONS) >= 1000:
         return
     if key not in _REJECTED_COMMISSIONS:
