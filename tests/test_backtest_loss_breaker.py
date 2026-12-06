@@ -1110,6 +1110,63 @@ def test_flatten_on_the_post_fill_observation_leaves_the_curve_correct():
     )
 
 
+def test_an_end_of_bar_latch_drops_the_same_bars_market_order():
+    # ``_flatten_for_loss_breaker``'s ``pending_orders.clear()`` has work
+    # to do ONLY on an end-of-bar latch: the post-fill observation runs
+    # after this bar's fills, so by then last bar's MARKET orders have
+    # filled and the latch's own cancel has dropped the resting entries.
+    # The remaining case is a MARKET order created on the latch bar
+    # itself — an entry signal and an exit signal on the same bar, where
+    # the exit's fees (booked at ``_update_equity``, AFTER the post-fill
+    # observation already passed) push equity over the limit. Without the
+    # clear the order survives and fills at the next bar's open —
+    # re-opening the exposure the flatten just removed.
+    #
+    # Bar 0's entry fills at bar 1's open (100) and bar 5 carries both
+    # signals: the entry creates a MARKET order, the ``"close"`` signal
+    # exit books the position's round-trip fee (6000 flat — 6 % of the
+    # 100000 day-start) at bar 5's close. The post-fill observation on
+    # bar 5 saw equity 100000 (no breach); the end-of-bar one sees 94000
+    # and latches.
+    closes = [100.0] * 10
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        out = pd.DataFrame(index=df.index)
+        out["entries"] = False
+        out["exits"] = False
+        out["direction"] = "LONG"
+        out.loc[0, "entries"] = True
+        out.loc[5, "entries"] = True
+        out.loc[5, "exits"] = True
+        return out
+
+    result = _engine(
+        rules={
+            "loss_breaker": {
+                "daily_loss_fraction": 0.05,
+                "flatten_on_trip": True,
+            }
+        },
+        parameters={
+            "fees": "zero",
+            "fee_flat_per_trade": 6000.0,
+            "slippage": "none",
+        },
+        # ``"close"`` fills the signal exit on bar 5 itself so its fees
+        # land inside bar 5's end-of-bar observation (the default
+        # ``"next_open"`` would book them on bar 6, after the latch).
+        signal_exit_fill="close",
+    ).run(_frame(closes), strategy_fn)
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 1
+    # Only the bar-0 position traded: it exited on bar 5's signal. The
+    # bar-5 MARKET entry was dropped unfilled — it must NOT open a
+    # position at bar 6's open.
+    assert len(result.trades) == 1
+    assert result.trades[0].entry_time == "2024-01-01T01:00:00+00:00"
+    assert result.trades[0].exits[-1].reason == "signal"
+    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 0
+
+
 _SINGLE_SYMBOL_ENTRY_STRATEGY = '''
 import pandas as pd
 
