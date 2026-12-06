@@ -455,7 +455,10 @@ now chosen per request:
   `slippage_bps`; `slippage: none`/`zero` with `slippage_default_bps`;
   `slippage_bps` with `slippage_default_bps`, whose fallback the fixed bps
   makes dead — the same declarations the engine refuses at run time, and
-  `JobSpec` refuses them too), or a cost also declared in `parameters` (fee keys
+  `JobSpec` refuses them too; a slippage field is also checked together with
+  the slippage keys in `parameters` through the engine's own
+  `runner/slippage.py::resolve_slippage_model`), or a cost also declared in
+  `parameters` (fee keys
   conflict as a group; every other key only with itself; refused even when
   the values are equal — neither side silently wins). Omitting every cost
   field leaves the spec and the legacy command byte-identical to before,

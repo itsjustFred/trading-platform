@@ -73,7 +73,11 @@ from runner.engines.base import (
 from runner.engines.rules import BacktestRuleSet
 from runner.fees import resolve_fee_model
 from runner.run_request import EngineRunRequest, build_engine_run
-from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
+from runner.slippage import (
+    SLIPPAGE_CAPABLE_ENGINES,
+    assert_slippage_supported,
+    resolve_slippage_model,
+)
 from runner.stats import merge_canonical_stats
 from runner.universe_provenance import (
     MEMBERSHIP_UNDECLARED,
@@ -829,6 +833,10 @@ def cost_engine_params(
     return cost_params
 
 
+#: Stand-in asset class for :func:`merge_cost_params`'s resolver check.
+_SLIPPAGE_CHECK_ASSET_CLASS = "fx"
+
+
 def merge_cost_params(
     parameters: dict[str, Any] | None, cost_params: dict[str, Any]
 ) -> dict[str, Any]:
@@ -851,7 +859,18 @@ def merge_cost_params(
             "declare each cost either as a request field or inside "
             "parameters, not both"
         )
-    return {**declared, **cost_params}
+    merged = {**declared, **cost_params}
+    if any(key.startswith("slippage") for key in cost_params):
+        # A slippage field can also clash with a DIFFERENT slippage key in
+        # ``parameters`` (a fallback a fixed bps makes dead, a gross run
+        # next to a fallback, ...). Ask the engine's own resolver, so the
+        # request is refused exactly when the run would be. Only when a
+        # slippage field is set, so a parameters-only request stays
+        # untouched. The contradiction checks do not depend on the asset
+        # class; any known class stands in for the one resolved at run time
+        # so ``auto`` does not trip the unclassified-symbol refusal here.
+        resolve_slippage_model(merged, asset_class=_SLIPPAGE_CHECK_ASSET_CLASS)
+    return merged
 
 
 def _engine_parameters(job: JobSpec, strategy_path: Path) -> dict[str, Any]:

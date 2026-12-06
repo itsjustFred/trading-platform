@@ -4869,6 +4869,29 @@ def test_backtest_run_request_refuses_dead_slippage_fallback(fields):
         )
 
 
+def test_backtest_run_request_refuses_a_cost_field_the_parameters_make_invalid():
+    """A slippage field next to a DIFFERENT slippage key in ``parameters``
+    that the engine refuses is a 422 at the request, not a failed run."""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="slippage"):
+        viewer.http_helpers.BacktestRunRequest(
+            strategy="demo",
+            symbols=["AAPL"],
+            slippage_bps=5.0,
+            parameters={"slippage_default_bps": 3.0},
+        )
+
+
+def test_backtest_run_request_accepts_auto_slippage_before_the_asset_class_is_known():
+    """``slippage: auto`` resolves per asset class at run time; the request
+    check must not refuse it for lacking a class it cannot know yet."""
+    request = viewer.http_helpers.BacktestRunRequest(
+        strategy="demo", symbols=["AAPL"], slippage="auto"
+    )
+    assert request.slippage == "auto"
+
+
 def test_backtest_run_request_cost_fields_default_to_none():
     request = viewer.http_helpers.BacktestRunRequest(strategy="demo", symbols=["AAPL"])
     assert request.fees is None

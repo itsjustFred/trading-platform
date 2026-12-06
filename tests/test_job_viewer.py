@@ -1308,9 +1308,35 @@ def test_legacy_cost_parameters_refuses_conflicting_parameters(parameters, costs
 
 
 def test_legacy_cost_parameters_allows_distinct_slippage_keys():
-    """Only the SAME key conflicts: a cost field next to an unrelated
-    declared slippage key in ``parameters`` is not a conflict."""
+    """Only the SAME key conflicts: a cost field next to an unrelated,
+    compatible slippage key in ``parameters`` is not a conflict."""
     from runner.job_viewer import legacy_cost_parameters
 
-    merged = legacy_cost_parameters({"slippage_default_bps": 3.0}, slippage_bps=5.0)
-    assert merged == {"slippage_default_bps": 3.0, "slippage_bps": 5.0}
+    merged = legacy_cost_parameters({"slippage_default_bps": 3.0}, slippage="spread")
+    assert merged == {"slippage_default_bps": 3.0, "slippage": "spread"}
+
+
+@pytest.mark.parametrize(
+    ("parameters", "costs"),
+    [
+        # slippage_bps makes a fallback in parameters dead
+        ({"slippage_default_bps": 3.0}, {"slippage_bps": 5.0}),
+        ({"slippage_defaults": {"fx": 1.0}}, {"slippage_bps": 5.0}),
+        # a gross run declared next to a fallback in parameters
+        ({"slippage_default_bps": 3.0}, {"slippage": "none"}),
+        # auto/none cannot consume a fixed bps from parameters
+        ({"slippage_bps": 3.0}, {"slippage": "auto"}),
+        # a numeric slippage in parameters already fixes the bps
+        ({"slippage": 2.0}, {"slippage_bps": 5.0}),
+    ],
+)
+def test_legacy_cost_parameters_refuses_cross_key_combinations_the_engine_refuses(
+    parameters, costs
+):
+    """A cost field combined with a DIFFERENT slippage key in ``parameters``
+    that the engine's own resolver refuses is refused up front (422 on the
+    request) instead of failing after dispatch."""
+    from runner.job_viewer import legacy_cost_parameters
+
+    with pytest.raises(ValueError, match="slippage"):
+        legacy_cost_parameters(parameters, **costs)
