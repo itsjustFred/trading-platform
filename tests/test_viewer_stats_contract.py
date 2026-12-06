@@ -790,6 +790,19 @@ def test_stats_payload_to_metric_map_is_pinned():
     canonical = {f.name for f in fields(BacktestStats)}
     assert set(core._STATS_PAYLOAD_TO_METRIC.values()) <= canonical
 
+    # Producer-side pin: every mapped spelling must appear in
+    # ``runner/stats.py`` — as an ``undefined_metrics`` literal or a
+    # ``BacktestStats`` kwarg — so a rename there fails here instead of
+    # silently degrading every reason to "not measured".
+    import pathlib
+    import re
+
+    stats_source = pathlib.Path("runner/stats.py").read_text(encoding="utf-8")
+    for spelling in core._STATS_PAYLOAD_TO_METRIC.values():
+        assert re.search(rf"\b{re.escape(spelling)}\b", stats_source), (
+            f"{spelling} is not emitted by runner/stats.py"
+        )
+
 
 def test_stats_payload_win_rate_and_profit_factor_stay_unknown():
     """No-trade runs must not publish coerced 0 for unmeasured ratios (G22)."""

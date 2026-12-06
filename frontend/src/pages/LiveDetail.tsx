@@ -37,7 +37,11 @@ import {
 import { MetricValueText } from "../components/MetricValueText";
 import { stringifyUnknownValue } from "../lib/unknownValue";
 import { formatPercent, formatSignedUsd, formatUsd } from "../lib/statFormat";
-import { calculateRealizedTradeStats, resolveTradePnl } from "../lib/livePositionMath";
+import {
+  calculateRealizedTradeStats,
+  resolveTradePnl,
+  signalPriceIsUsable,
+} from "../lib/livePositionMath";
 
 const LIVE_DETAIL_POLL_MS = 30000;
 type LiveDetailStats = {
@@ -162,8 +166,12 @@ export function LiveDetailPage() {
     const fallbackPnl = Number.isFinite(slippagePnl) ? slippagePnl : null;
     // An unpriced or mispriced fill (null price, non-positive price, or a
     // verdict like sent_bad/absent) has no measurable PnL: signal metadata
-    // must not resurrect a number for it (#124, G22).
-    const resolvedPnl = resolveTradePnl(row, metadataPnl, fallbackPnl);
+    // must not resurrect a number for it (#124, G22). The entry leg gets the
+    // same gate LiveViewer applies — a broker-side close stores
+    // theoretical_price 0.0, which is not a price.
+    const resolvedPnl = signalPriceIsUsable(row.theoretical_price)
+      ? resolveTradePnl(row, metadataPnl, fallbackPnl)
+      : null;
 
     const durationFromMeta = stringifyUnknownMetadata(
       metadata?.duration ?? metadata?.holding_time ?? metadata?.bars_held,

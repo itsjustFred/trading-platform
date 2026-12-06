@@ -19,7 +19,7 @@ def as_float(value, default=None):
         if value is None or isinstance(value, bool):
             return default
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return out if math.isfinite(out) else default
 
@@ -221,6 +221,12 @@ for item in report.get('strategies', []):
         symbols_seen.add(symbol)
         duration = parse_minutes(run.get('started_at'), run.get('finished_at'))
         psr = compute_psr_from_trades(run.get('output') or '', capital)
+        # grid_summary.json rows carry the canonical ``sharpe_ratio`` spelling
+        # (runner/backtest_grid.py::read_backtest_stats); ``sharpe`` is only a
+        # legacy fallback for artifacts written before the rename.
+        sharpe = run.get('sharpe_ratio')
+        if sharpe is None:
+            sharpe = run.get('sharpe')
         backtest_id = str(run.get('backtest_id') or '').strip() or load_backtest_id(run.get('output') or '', run.get('run_id'))
         row = {
             'strategy': strategy,
@@ -245,7 +251,7 @@ for item in report.get('strategies', []):
             # None, not 0: a failed cell never measured these, and a stored 0
             # would print "+0.00%" beside the cell's other em-dashes (G22).
             'net_profit_pct': safe_round(as_float(run.get('net_profit_pct'), None), 4),
-            'sharpe': safe_round(as_float(run.get('sharpe'), None), 4),
+            'sharpe': safe_round(as_float(sharpe, None), 4),
             'cagr': safe_round(as_float(run.get('cagr'), None), 4),
             'max_drawdown_pct': safe_round(as_float(run.get('max_drawdown_pct'), None), 4),
             'win_rate': safe_round(as_float(run.get('win_rate'), None), 4),

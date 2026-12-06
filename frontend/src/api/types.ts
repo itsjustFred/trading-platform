@@ -843,6 +843,7 @@ export interface LiveAccountStats {
   price_unknown_count?: number;
   total_commission?: number | null;
   commission_unknown_count?: number;
+  commission_corrupt_count?: number;
   net_pnl?: number | null;
   net_pnl_complete?: boolean;
   /** Why each null stat is missing, keyed by payload field name (G22). */

@@ -34,6 +34,7 @@ import {
 import { stringifyUnknownValue } from "../lib/unknownValue";
 import {
   closedTradePnlSummary,
+  positionPnlPercent,
   toTradeHistoryRows,
   type ViewerTrade,
 } from "../lib/liveViewerTrades";
@@ -600,7 +601,9 @@ export function LiveViewerPage() {
             <EmptyState label="No open positions" />
           ) : (
             <div style={{ display: "grid", gap: "8px", maxHeight: "520px", overflowY: "auto", paddingRight: "2px" }}>
-              {positions.map((position) => (
+              {positions.map((position) => {
+                const pnlPct = positionPnlPercent(position);
+                return (
                 <button
                   key={`${position.symbol}-${position.qty}`}
                   type="button"
@@ -624,12 +627,13 @@ export function LiveViewerPage() {
                     />
                     <MiniMetric
                       label="P&L%"
-                      value={formatSignedPercent(calcPnlPercent(position))}
-                      tone={unrealizedPnlTone(position.unrealized_pnl)}
+                      value={formatSignedPercent(pnlPct)}
+                      tone={unrealizedPnlTone(pnlPct)}
                     />
                   </div>
                 </button>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -1291,16 +1295,6 @@ function unrealizedPnlIsUnknown(value: unknown): boolean {
 function unrealizedPnlTone(value: number | null): ViewerTone {
   if (value === null) return "neutral";
   return value >= 0 ? "positive" : "negative";
-}
-
-function calcPnlPercent(position: LivePosition): number | null {
-  if (position.unrealized_pnl === null) return null;
-  const entry = asFinite(position.entry_price, 0);
-  const qty = Math.abs(asFinite(position.qty, 0));
-  if (entry <= 0 || qty <= 0) return 0;
-  const notional = entry * qty;
-  if (notional <= 0) return 0;
-  return (position.unrealized_pnl / notional) * 100;
 }
 
 function formatCountdown(totalSeconds: number): string {

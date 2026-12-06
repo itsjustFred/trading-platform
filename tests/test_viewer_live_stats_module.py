@@ -254,6 +254,7 @@ def test_unknown_commission_on_open_leg_keeps_net_pnl_complete(monkeypatch):
     payload = live_stats.live_account_stats_payload("acc-malformed")
 
     assert payload["commission_unknown_count"] == 1
+    assert payload["commission_corrupt_count"] == 1
     assert payload["total_commission"] is None
     # MSFT's closed round trip is fully priced, so net PnL stays complete.
     assert payload["net_pnl_complete"] is True

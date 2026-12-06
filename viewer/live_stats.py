@@ -392,6 +392,10 @@ def _live_account_stats_payload_from_inputs(
             round(total_commission, 2) if total_commission is not None else None
         ),
         "commission_unknown_count": commission_unknown_count,
+        # Corrupt stored values are still published as unknown; the count
+        # stays visible so the dedup-capped warning log is not the only
+        # signal that a writer is producing them (G22).
+        "commission_corrupt_count": commission_corrupt_count,
         "net_pnl": net_pnl,
         # Complete means the closed-round-trip basis is fully known: every
         # fee touching a CLOSED trade is priced. An unknown fee on a
