@@ -980,6 +980,7 @@ class InternalStrategyRunner:
         symbol: str,
         *,
         working_ids: set[str] | None = None,
+        require_working_proof: bool = False,
     ) -> list[LivePendingEntryOrder] | None:
         """This deployment's pending entries that may still rest at the broker.
 
@@ -992,6 +993,18 @@ class InternalStrategyRunner:
         one is a recorded per-order failure — while a row with no broker id
         is as likely a signal that never left the gate, and cancelling it
         every pass would be pure noise.
+
+        ``require_working_proof`` refuses that fallback: the caller must
+        know the resting set EXACTLY, so an unprovable working read
+        returns ``None`` — the same "cannot be proven" answer as a
+        failed ledger read. A sweep that only cancels cannot afford it
+        (an acked row that filled reads as resting there, and the cancel
+        is a no-op), but the pre-submit supersede hook must have it: its
+        fallback would let a counted pending that filled between the
+        pass read and the hook read as still resting, so the
+        counted-missing check could not catch the fill and the entry
+        would be submitted beside the lot the caps already subtracted.
+        The hook is the only such caller.
 
         ``working_ids`` is the pass-level snapshot ``run_once`` already
         fetched for the open-entry count: passing it keeps the cap's
@@ -1029,12 +1042,14 @@ class InternalStrategyRunner:
         else:
             fetched = await self._working_order_ids(adapter, deployment)
             if fetched is None:
+                if require_working_proof:
+                    # The resting set cannot be proven, so this caller
+                    # refuses — it is not allowed to substitute rows.
+                    return None
                 return [order for order in orders if order.broker_order_id]
             working = fetched
         return [
-            order
-            for order in orders
-            if {order.signal_id, order.broker_order_id} & working
+            order for order in orders if self._pending_order_refs(order) & working
         ]
 
     async def _sweep_paused_pending_entries(
@@ -1209,9 +1224,14 @@ class InternalStrategyRunner:
 
     @staticmethod
     def _pending_order_refs(order: LivePendingEntryOrder) -> set[str]:
-        refs = {order.signal_id}
-        if order.broker_order_id:
-            refs.add(order.broker_order_id)
+        """The refs a pending row can be matched or cancelled by (#562 pre-mortem).
+
+        Built from non-empty strings alone: an adapter whose working-order
+        listing emits ``""`` (or ``"None"``) would otherwise make every
+        acked row match the working set, so a dead row counts as resting
+        against the cap and every sweep re-cancels it forever.
+        """
+        refs = {ref for ref in (order.signal_id, order.broker_order_id) if ref}
         return refs
 
     @staticmethod
@@ -1496,17 +1516,26 @@ class InternalStrategyRunner:
         """
 
         async def _supersede() -> bool:
+            # ``require_working_proof``: the hook needs the resting set
+            # exactly. Its own fresh read is what a fill between the pass
+            # read and this chokepoint shows up in, so an unprovable
+            # working read here must refuse rather than fall back to
+            # every acked row (an acked row that filled would then read
+            # as still resting and the counted-missing check below could
+            # not catch it).
             resting = await self._pending_entry_orders(
-                adapter, deployment, symbol
+                adapter, deployment, symbol, require_working_proof=True
             )
             if resting is None:
-                # The ledger read failed: the resting set cannot be proven,
-                # so neither the supersede nor the counted-missing check can
-                # run — refuse like the unprovable-cancel case below.
+                # The resting set cannot be proven: the ledger read failed
+                # or the broker's working-order list is unreadable
+                # (``_working_order_ids`` reports which), so neither the
+                # supersede nor the counted-missing check can run — refuse
+                # like the unprovable-cancel case below.
                 logger.error(
-                    "Internal strategy entry refused at submit: the pending "
-                    "entry ledger is unreadable, so the supersede cannot be "
-                    "proven",
+                    "Internal strategy entry refused at submit: the resting "
+                    "pending entries cannot be proven, so the supersede "
+                    "cannot be proven",
                     extra={
                         "data": {
                             "deployment_id": str(deployment.id),

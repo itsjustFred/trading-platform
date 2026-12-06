@@ -5198,6 +5198,105 @@ def test_exit_and_pending_entry_on_one_bar_re_arms(isolated_db, tmp_path) -> Non
     assert sent[1].metadata["pending_entry_order_type"] == "stop"
 
 
+def test_an_empty_working_id_does_not_make_a_dead_pending_look_resting(
+    isolated_db,
+) -> None:
+    """#562 pre-mortem (minor): the match set is built from non-empty ids.
+
+    A third adapter whose ``working_order_ids()`` emits ``""`` would
+    otherwise make every acked row match the working list, so a dead row
+    counts as resting against the cap and every sweep re-cancels it forever.
+    An unacknowledged row (the placement never got a broker id back) is the
+    shape that proves it: with ``""`` in the working set it reads as resting
+    only if the empty id is allowed to match.
+    """
+    from live_runner.internal_strategy_runner import InternalStrategyRunner
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action="buy",
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="",
+        acknowledge=False,
+    )
+    adapter = PendingCancelRecordingAdapter(
+        {""}, pending_entry_order_types=frozenset({"stop", "limit"})
+    )
+    runner = InternalStrategyRunner(
+        submit_signal=_collect()[1],
+        load_target=lambda name: (_ for _ in ()).throw(AssertionError(name)),
+        load_module=lambda p, strategies_dir=None: {},
+    )
+
+    resting = asyncio.run(
+        runner._pending_entry_orders(
+            adapter, deployment, "AAPL", working_ids={""}
+        )
+    )
+
+    assert resting == [], f"dead row read as resting: {resting}"
+
+
+def test_an_unprovable_hook_time_working_read_refuses_the_entry(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 pre-mortem (moderate): the supersede hook's FRESH working-order
+    read is the last proof that a counted pending this signal retires is
+    still resting. The pass-level read proved the same rows moments
+    earlier; a transient broker failure on the hook's own read is what
+    makes the difference, because the unprovable answer falls back to every
+    broker-acknowledged row - and a pending that FILLED in between keeps
+    its broker id, so it stays in the fallback, is not seen missing, and the
+    entry would be submitted beside the lot the caps already subtracted.
+    Refuse instead, exactly like the unreadable ledger read above."""
+    import logging
+
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action="buy",
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="old-bo",
+    )
+
+    class _WorkingReadDownAtHook(PendingCancelRecordingAdapter):
+        """The pass-level read answers; the hook's own read does not."""
+
+        reads = 0
+
+        async def working_order_ids(self):
+            type(self).reads += 1
+            if type(self).reads > 1:
+                raise RuntimeError("working orders endpoint down")
+            return set(self.working)
+
+    adapter = _WorkingReadDownAtHook(
+        {old_id, "old-bo"},
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+    with caplog.at_level(logging.ERROR):
+        sent = _run_with_db(
+            tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+        )
+
+    assert sent == [], f"entry submitted on an unproven working read: {sent}"
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("working orders" in message for message in messages), messages
+
+
 def test_global_cap_not_over_subtracted_by_uncounted_pending(
     isolated_db, tmp_path
 ) -> None:
