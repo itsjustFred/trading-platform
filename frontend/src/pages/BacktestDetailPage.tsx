@@ -44,11 +44,24 @@ import type {
   Trade,
 } from "../api/types";
 import { requireMetricScale } from "../api/metricScale";
+import { missingReasonFor } from "../lib/metricValue";
 import { formatPValue, pValueColor } from "../utils/stats";
 import { useToast } from "../components/toastContext";
 
 const BENCHMARK_SYMBOLS = ["SPY", "QQQ", "IWM", "DIA", "GLD", "TLT", "XAUUSD"];
 const TRADE_PAGE_SIZE = 100;
+
+/** Green above 1.0, red below; neutral when the factor was not measured. */
+function profitFactorTone(value: number | null | undefined): string | undefined {
+  if (value == null) return undefined;
+  return value > 1 ? "#3fb950" : "#f85149";
+}
+
+/** Green above 50%, red below; neutral when the rate was not measured. */
+function winRateTone(value: number | null | undefined): string | undefined {
+  if (value == null) return undefined;
+  return value > 50 ? "#3fb950" : "#f85149";
+}
 
 /** Accepts the untyped equity payloads the API returns and coerces them to numbers. */
 function normalizeEquityPoints(points: unknown): EquityPoint[] {
@@ -683,28 +696,33 @@ export function BacktestDetailPage() {
           <StatCard
             label="Net Profit"
             value={stats.net_profit}
+            title={missingReasonFor(stats.missing_reasons, "net_profit") ?? undefined}
             format="currency"
           />
           <StatCard
             label="Net Profit %"
             value={stats.net_profit_pct}
+            title={missingReasonFor(stats.missing_reasons, "net_profit_pct") ?? undefined}
             format="percent"
             percentScale={requireMetricScale("backtest_stats", "net_profit_pct")}
           />
           <StatCard
             label="CAGR (higher = better)"
             value={stats.cagr}
+            title={missingReasonFor(stats.missing_reasons, "cagr") ?? undefined}
             format="percent"
             percentScale={requireMetricScale("backtest_stats", "cagr")}
           />
           <StatCard
             label="Sharpe (higher = better)"
             value={stats.sharpe?.toFixed(3)}
+            title={missingReasonFor(stats.missing_reasons, "sharpe") ?? undefined}
             color={sharpeTone(stats.sharpe)}
           />
           <StatCard
             label="Sortino Ratio"
             value={stats.sortino?.toFixed(3)}
+            title={missingReasonFor(stats.missing_reasons, "sortino") ?? undefined}
             color={
               stats.sortino == null
                 ? undefined
@@ -716,6 +734,7 @@ export function BacktestDetailPage() {
           <StatCard
             label="Max DD (lower = better)"
             value={stats.max_drawdown_pct}
+            title={missingReasonFor(stats.missing_reasons, "max_drawdown_pct") ?? undefined}
             format="percent"
             percentScale={requireMetricScale("backtest_stats", "max_drawdown_pct")}
             color={stats.max_drawdown_pct == null ? undefined : "#f85149"}
@@ -725,12 +744,14 @@ export function BacktestDetailPage() {
             value={stats.win_rate}
             format="percent"
             percentScale={requireMetricScale("backtest_stats", "win_rate")}
-            color={stats.win_rate > 50 ? "#3fb950" : "#f85149"}
+            color={winRateTone(stats.win_rate)}
+            title={missingReasonFor(stats.missing_reasons, "win_rate") ?? undefined}
           />
           <StatCard
             label="Profit Factor"
             value={stats.profit_factor?.toFixed(2)}
-            color={stats.profit_factor > 1 ? "#3fb950" : "#f85149"}
+            color={profitFactorTone(stats.profit_factor)}
+            title={missingReasonFor(stats.missing_reasons, "profit_factor") ?? undefined}
           />
           <StatCard
             label="Calmar"
@@ -746,6 +767,7 @@ export function BacktestDetailPage() {
           <StatCard
             label="PSR (higher = better)"
             value={stats.psr}
+            title={missingReasonFor(stats.missing_reasons, "psr") ?? undefined}
             format="percent"
             percentScale={requireMetricScale("backtest_stats", "psr")}
             color={psrTone(stats.psr) ?? "var(--color-text-muted)"}
@@ -753,12 +775,14 @@ export function BacktestDetailPage() {
           <StatCard
             label="p-Value (lower = better)"
             value={formatPValue(stats.p_value)}
+            title={missingReasonFor(stats.missing_reasons, "p_value") ?? undefined}
             color={pValueColor(stats.p_value)}
           />
           <StatCard
             label="Expectancy"
             value={stats.expectancy}
             format="currency"
+            title={missingReasonFor(stats.missing_reasons, "expectancy") ?? undefined}
           />
           <StatCard
             label="Total Trades"

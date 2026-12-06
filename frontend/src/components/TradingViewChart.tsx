@@ -140,6 +140,12 @@ function formatLotSize(value: number | null | undefined): string {
   });
 }
 
+/** Exit-line color: an unknown P&L is neutral, never painted green (G22). */
+function exitLineColor(pnl: number | null | undefined): string {
+  if (pnl == null || !Number.isFinite(pnl)) return "#8b949e";
+  return pnl >= 0 ? "#3fb950" : "#f85149";
+}
+
 function normalizeExitReason(reason: unknown): string {
   let raw = JSON.stringify(reason);
   if (typeof reason === "string") {
@@ -646,7 +652,7 @@ export function TradingViewChart({
           return;
         }
         const isFinal = exitIndex === exits.length - 1;
-        const pnlValue = exit.pnl ?? trade.pnl ?? 0;
+        const pnlValue = exit.pnl ?? trade.pnl ?? null;
         const exitColor = "#f85149";
         const exitId = `exit-${tradeKey}-${exitIndex}`;
         const reasonLabel = normalizeExitReason(
@@ -700,7 +706,7 @@ export function TradingViewChart({
       if (exitPrice !== undefined && Number.isFinite(exitPrice)) {
         exitPriceLineRef.current = candleSeries.createPriceLine({
           price: exitPrice,
-          color: (activeTrade.pnl ?? 0) >= 0 ? "#3fb950" : "#f85149",
+          color: exitLineColor(activeTrade.pnl),
           lineWidth: 1,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,
