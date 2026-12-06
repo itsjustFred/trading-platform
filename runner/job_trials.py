@@ -286,7 +286,7 @@ def _legacy(
 ) -> WindowRoute:
     try:
         config = build_backtest_config(request, engine=engine)
-    except Exception as exc:  # noqa: BLE001  # except-kind: re-raised - the builder's own error, after the fallback is counted
+    except Exception as exc:  # noqa: BLE001  # except-kind: propagate - the builder's own error, after the fallback is counted
         raise _LegacyBuildError(reason, exc) from exc
     return WindowRoute(
         config=config,
