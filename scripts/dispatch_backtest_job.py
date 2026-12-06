@@ -79,24 +79,20 @@ _RUN_APPEAR_INTERVAL = 3.0
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
-#: The files ``run_job`` writes into each job directory. Any directory
-#: holding one of them is a result directory and must carry BOTH marker
-#: files (``job.json`` and ``result.json``): ``run_job`` writes
+#: The files ``run_job`` writes into each job directory, in write order.
+#: Every result directory must carry ALL of them: ``run_job`` writes
 #: ``trades.parquet``/``stats.json`` first and ``result.json`` before
-#: ``job.json``, so a run killed mid-write leaves a partial directory
-#: that carries neither marker — globbing only for dirs that already have
-#: one of the two would copy it into ``--out`` unverified (#604).
+#: ``job.json``, so a run killed mid-write leaves a partial directory —
+#: and a directory carrying only the two markers but no data outputs is
+#: just as incomplete (#604).
 _JOB_JSON_NAME = "job.json"
 _RESULT_JSON_NAME = "result.json"
-_JOB_OUTPUT_NAMES = frozenset(
-    {
-        _JOB_JSON_NAME,
-        _RESULT_JSON_NAME,
-        "stats.json",
-        "trades.parquet",
-    }
+_JOB_OUTPUT_NAMES = (
+    _JOB_JSON_NAME,
+    _RESULT_JSON_NAME,
+    "stats.json",
+    "trades.parquet",
 )
-_RESULT_MARKER_NAMES = (_JOB_JSON_NAME, _RESULT_JSON_NAME)
 
 
 def _gh(args: list[str]) -> str:
@@ -278,10 +274,11 @@ def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
     check is cheap insurance against a mislabeled or hand-copied result
     tree: the artifact is an allowlist (``summary.json`` at the root and
     the ``run_job`` output names one level down — anything else is
-    refused), and every result directory must carry both ``job.json`` and
-    ``result.json`` (a run killed mid-write leaves partial directories
-    that carry neither — #604). Every ``job.json`` under ``root`` must
-    re-validate to a job ``expand_jobs(spec)`` produces.
+    refused), every result directory must carry the full ``run_job``
+    output set (a run killed mid-write leaves partial directories —
+    #604), the set of result directories must match the ``summary.json``
+    jobs index, and every ``job.json`` must re-validate to a job
+    ``expand_jobs(spec)`` produces.
     Both sides are compared as canonical ``model_dump_json`` payloads, the
     same serialization ``run_job`` writes. Runs on the extracted artifact
     inside the temp dir, before anything is copied into ``--out``.
@@ -289,13 +286,14 @@ def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
     expected = {
         job.model_dump_json(by_alias=True) for job in expand_jobs(spec)
     }
-    # Every result directory must carry both job.json and result.json — a
+    # Every result directory must carry the full run_job output set — a
     # partial tree killed before either marker was written is just as
     # unverified as one killed between them (#604).
-    for directory in sorted(_result_dirs_in(root)):
+    result_dirs = _result_dirs_in(root)
+    for directory in sorted(result_dirs):
         missing = [
             name
-            for name in _RESULT_MARKER_NAMES
+            for name in _JOB_OUTPUT_NAMES
             if not (directory / name).is_file()
         ]
         if missing:
@@ -320,6 +318,48 @@ def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
                 "(strategy/symbol/timeframe/params differ) — refusing to "
                 "keep results that may belong to another run"
             )
+    # Every directory the run reported in summary.json must have arrived,
+    # and nothing else may be present: a truncated upload that dropped a
+    # whole result directory would otherwise pass as a complete result
+    # set. summary.json is written atomically by run_jobs, so its jobs
+    # index is authoritative for both completed and failed runs.
+    summary_dirs = _summary_job_dirs(root)
+    found_dirs = {directory.name for directory in result_dirs}
+    if found_dirs != summary_dirs:
+        raise JobSpecError(
+            f"downloaded result directories {sorted(found_dirs)} do not "
+            f"match the {SUMMARY_JSON} jobs index {sorted(summary_dirs)} "
+            "— refusing to keep an incomplete or foreign result tree"
+        )
+
+
+def _summary_job_dirs(root: Path) -> set[str]:
+    """The job directory names ``summary.json`` reports for this artifact."""
+    try:
+        payload = json.loads(
+            (root / SUMMARY_JSON).read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError) as exc:
+        raise JobSpecError(
+            f"downloaded {SUMMARY_JSON} is not valid JSON: {exc}"
+        ) from exc
+    jobs = payload.get("jobs") if isinstance(payload, dict) else None
+    if not isinstance(jobs, list):
+        raise JobSpecError(
+            f"downloaded {SUMMARY_JSON} has no jobs list — refusing to "
+            "keep a result tree whose completeness cannot be verified"
+        )
+    directories: set[str] = set()
+    for entry in jobs:
+        name = entry.get("directory") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not name:
+            raise JobSpecError(
+                f"downloaded {SUMMARY_JSON} has a jobs entry without a "
+                "directory name — refusing to keep an unverifiable result "
+                "tree"
+            )
+        directories.add(name)
+    return directories
 
 
 def _report_failed_jobs(out_dir: Path) -> None:

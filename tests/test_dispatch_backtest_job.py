@@ -38,12 +38,24 @@ def _job_json_payload() -> str:
     return job.model_dump_json(by_alias=True)
 
 
+def _summary(*directories: str, status: str = "completed") -> str:
+    """A ``summary.json`` payload in the shape ``run_jobs`` writes."""
+    return json.dumps(
+        {
+            "run_status": status,
+            "jobs": [{"directory": name} for name in directories],
+        }
+    ) + "\n"
+
+
+_ARTIFACT_DIR = "gold_momentum__EURUSD__H1__abcdef"
+
 _ARTIFACT_FILES = {
-    "summary.json": '{"run_status": "completed"}\n',
-    "gold_momentum__EURUSD__H1__abcdef/stats.json": "{}\n",
-    "gold_momentum__EURUSD__H1__abcdef/trades.parquet": "PAR1",
-    "gold_momentum__EURUSD__H1__abcdef/result.json": "{}\n",
-    "gold_momentum__EURUSD__H1__abcdef/job.json": _job_json_payload(),
+    "summary.json": _summary(_ARTIFACT_DIR),
+    f"{_ARTIFACT_DIR}/stats.json": "{}\n",
+    f"{_ARTIFACT_DIR}/trades.parquet": "PAR1",
+    f"{_ARTIFACT_DIR}/result.json": "{}\n",
+    f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
 }
 
 _FAILED_ARTIFACT_FILES = {
@@ -325,9 +337,11 @@ def test_downloaded_job_json_must_match_dispatched_spec(tmp_path, fake_gh, capsy
     foreign_job_json = expand_jobs(foreign_spec)[0].model_dump_json(by_alias=True)
     fake_gh(
         artifact_files={
-            "summary.json": '{"run_status": "completed"}\n',
+            "summary.json": _summary("other_strategy__EURUSD__H1__abcdef"),
             "other_strategy__EURUSD__H1__abcdef/job.json": foreign_job_json,
             "other_strategy__EURUSD__H1__abcdef/result.json": "{}\n",
+            "other_strategy__EURUSD__H1__abcdef/stats.json": "{}\n",
+            "other_strategy__EURUSD__H1__abcdef/trades.parquet": "PAR1",
         }
     )
     out = tmp_path / "out"
@@ -357,6 +371,8 @@ def test_failed_run_rejects_mismatched_jobs(tmp_path, fake_gh, capsys) -> None:
             + "\n",
             "other_strategy__EURUSD__H1__abcdef/job.json": foreign_job_json,
             "other_strategy__EURUSD__H1__abcdef/result.json": "{}\n",
+            "other_strategy__EURUSD__H1__abcdef/stats.json": "{}\n",
+            "other_strategy__EURUSD__H1__abcdef/trades.parquet": "PAR1",
         },
     )
     rc = dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
@@ -415,6 +431,77 @@ def test_result_dir_without_result_json_is_refused(tmp_path, fake_gh, capsys) ->
     assert not out.exists() or not any(out.iterdir())
 
 
+def test_result_dir_with_only_markers_is_refused(tmp_path, fake_gh, capsys) -> None:
+    # A directory carrying both markers but missing the data outputs is
+    # just as incomplete: run_job always writes all four files, so the
+    # full output set — not only the two markers — is required.
+    fake_gh(
+        artifact_files={
+            "summary.json": _summary(_ARTIFACT_DIR, status="failed"),
+            f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
+            f"{_ARTIFACT_DIR}/result.json": "{}",
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "no stats.json" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_missing_job_dir_is_refused(tmp_path, fake_gh, capsys) -> None:
+    # A truncated upload can drop a whole result directory: every job the
+    # spec expands to — as indexed by summary.json — must be present, not
+    # just every directory that happened to arrive.
+    spec = dict(_VALID_SPEC)
+    spec["params"] = [{"lookback": 20}, {"lookback": 50}]
+    jobs = expand_jobs(JobSpec.model_validate(spec))
+    assert len(jobs) == 2
+    dir_a, dir_b = "job__a", "job__b"
+    fake_gh(
+        artifact_files={
+            "summary.json": _summary(dir_a, dir_b),
+            f"{dir_a}/job.json": jobs[0].model_dump_json(by_alias=True),
+            f"{dir_a}/result.json": "{}",
+            f"{dir_a}/stats.json": "{}",
+            f"{dir_a}/trades.parquet": "PAR1",
+            # dir_b never arrived.
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", json.dumps(spec), "--out", str(out)])
+    assert rc == 1
+    assert "summary.json" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_unexpected_dir_not_in_summary_is_refused(tmp_path, fake_gh, capsys) -> None:
+    # The mirror case: a result directory the run never reported in
+    # summary.json is foreign to this artifact and must not be kept.
+    fake_gh(
+        artifact_files={
+            "summary.json": _summary(),
+            f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
+            f"{_ARTIFACT_DIR}/result.json": "{}",
+            f"{_ARTIFACT_DIR}/stats.json": "{}",
+            f"{_ARTIFACT_DIR}/trades.parquet": "PAR1",
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "summary.json" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_job_output_names_match_sanitize_allowlist() -> None:
+    # scripts/ci/sanitize_backtest_results.py enforces the same filename
+    # contract on the upload side; the two allowlists must never drift.
+    from scripts.ci import sanitize_backtest_results as san
+
+    assert set(dj._JOB_OUTPUT_NAMES) | {dj.SUMMARY_JSON} == san._ALLOWED_FILE_NAMES
+
+
 @pytest.mark.parametrize(
     "stray",
     [
@@ -453,8 +540,9 @@ def test_missing_artifact_summary_is_an_error(tmp_path, fake_gh, capsys) -> None
 def test_artifact_with_top_level_dir_still_resolves(tmp_path, fake_gh) -> None:
     fake_gh(
         artifact_files={
-            "backtest-results/summary.json": "{}\n",
+            "backtest-results/summary.json": _summary("job"),
             "backtest-results/job/stats.json": "{}",
+            "backtest-results/job/trades.parquet": "PAR1",
             "backtest-results/job/result.json": "{}",
             "backtest-results/job/job.json": _job_json_payload(),
         }
