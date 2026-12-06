@@ -16,7 +16,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
@@ -902,6 +902,18 @@ class EquityPoint:
 #: bar's close. Reading it as ``"next_open"`` would re-run (e.g. re-optimise)
 #: a legacy result under a different exit model than its stored stats.
 LEGACY_SIGNAL_EXIT_FILL = "close"
+
+
+def backtest_duration_days(start_date: str, end_date: str) -> int:
+    """Whole days between two ISO ``YYYY-MM-DD`` dates; 0 on any parse failure.
+
+    Shared by the engine adapters that stamp ``BacktestMeta.duration_days`` —
+    a malformed configured date must degrade to 0, never fail the run (RUN-D03).
+    """
+    try:
+        return (date.fromisoformat(end_date) - date.fromisoformat(start_date)).days
+    except Exception:  # except-kind: best-effort - bad dates yield duration_days=0
+        return 0
 
 
 @dataclass

@@ -25,6 +25,7 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
+import shared.backtest_store
 import viewer.core
 import viewer.http_helpers
 import viewer.routers.backtests
@@ -866,7 +867,7 @@ def test_signal_replay_accepts_csv_inside_data_dir(
             return result
 
     monkeypatch.setattr(viewer.routers.backtests, "SignalReplayAdapter", _FakeAdapter)
-    monkeypatch.setattr(viewer.http_helpers, "save_result_to_sqlite", lambda _r: None)
+    monkeypatch.setattr(shared.backtest_store, "save_result_to_sqlite", lambda _r: None)
     monkeypatch.setattr(viewer.http_helpers, "_upsert_backtest_meta_cache", lambda _i: None)
     monkeypatch.setattr(
         viewer.http_helpers,
@@ -1675,7 +1676,6 @@ def test_main_load_result_never_reads_outside_backtests_dir(monkeypatch, tmp_pat
     backtests_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(viewer.http_helpers, "BACKTESTS_DIR", backtests_dir)
     monkeypatch.setattr(viewer.http_helpers, "load_backtest_result", lambda _id: None)
-    monkeypatch.setattr(viewer.http_helpers, "save_result_to_sqlite", lambda _r: None)
     calls = _spy_backtest_result_load(monkeypatch)
 
     _trades_result("escape").save(tmp_path / "escape.trades.json")
@@ -1688,3 +1688,30 @@ def test_main_load_result_never_reads_outside_backtests_dir(monkeypatch, tmp_pat
         assert viewer.http_helpers._load_result(bad_id) is None, bad_id
     assert viewer.http_helpers._load_result("real") is not None
     assert calls == [str((backtests_dir / "real.trades.json").resolve())]
+
+
+def test_load_result_json_fallback_never_writes_sqlite(monkeypatch, tmp_path):
+    """The ``_load_result`` JSON fallback is read-only (S04/VIEW-D02).
+
+    A GET that misses the stored row used to back-fill SQLite from the
+    artifact on every read; the write now lives only in the explicit
+    ``migrate_json_to_sqlite`` startup pass, so the spy must stay empty.
+    """
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(viewer.http_helpers, "BACKTESTS_DIR", backtests_dir)
+    monkeypatch.setattr(viewer.http_helpers, "load_backtest_result", lambda _id: None)
+    sqlite_writes: list[object] = []
+    monkeypatch.setattr(
+        shared.backtest_store,
+        "save_result_to_sqlite",
+        lambda result: sqlite_writes.append(result),
+    )
+
+    _trades_result("json-only").save(backtests_dir / "json-only.trades.json")
+
+    loaded = viewer.http_helpers._load_result("json-only")
+
+    assert loaded is not None
+    assert loaded.meta.id == "json-only"
+    assert sqlite_writes == []

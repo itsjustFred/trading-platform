@@ -46,8 +46,8 @@ from runner.universe_provenance import (
     universe_provenance,
 )
 from runner.walkforward import run_walkforward
-from shared import ohlcv_store
-from shared.backtest_store import save_result_to_sqlite
+from shared import backtest_store, ohlcv_store
+from shared.backtest_store import BACKTESTS_DIR
 from shared.constants import DATA_DIR, normalize_timeframe
 from shared.logging import ensure_log_dir, get_logger
 from shared.models import StrategyType
@@ -55,8 +55,6 @@ from shared.sentry import initialize_sentry
 from shared.strategy_registry import detect_strategy_type
 
 logger = get_logger("runner")
-
-BACKTESTS_DIR = DATA_DIR / "backtests"
 
 HELP_INITIAL_CAPITAL = "Initial capital"
 HELP_OVERRIDE_DATA_DIR = "Override data directory"
@@ -377,7 +375,6 @@ def cmd_run(args):
 
     # Save result
     _emit_progress(progress_callback, 95.0, "Saving results...")
-    BACKTESTS_DIR.mkdir(parents=True, exist_ok=True)
     if args.output:
         output_path = args.output
     else:
@@ -389,12 +386,14 @@ def cmd_run(args):
         # serialized JSON omits indicators. The flag exists only on the
         # grid/matrix commands, which opt in explicitly.
         result.indicators = []
-    result.save(output_path)
-    if not getattr(args, "skip_sqlite", False):
-        try:
-            save_result_to_sqlite(result)
-        except Exception as exc:  # except-kind: best-effort - SQLite persist is best-effort
-            logger.warning("Could not persist backtest to SQLite: %s", exc, exc_info=True)
+    try:
+        backtest_store.save(
+            result,
+            path=output_path,
+            sqlite=not getattr(args, "skip_sqlite", False),
+        )
+    except backtest_store.BacktestSqlitePersistError as exc:
+        logger.warning("Could not persist backtest to SQLite: %s", exc, exc_info=True)
     logger.info(
         "Result: %d trades, total PnL: $%.2f", len(result.trades), sum(t.pnl for t in result.trades)
     )

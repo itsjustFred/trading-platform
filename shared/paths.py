@@ -49,6 +49,7 @@ that already translate ``ValueError`` into their own error keep working.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 
@@ -171,3 +172,23 @@ def safe_join(
             f"refusing a path outside {resolved_base}: {user_path!r} resolves to {resolved}"
         )
     return resolved
+
+
+_SAFE_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def safe_path_segment(raw_id: object) -> str:
+    """Normalize a client-supplied id to a single safe path segment.
+
+    Returns ``""`` for blank ids and for anything that could participate in
+    path traversal: separators, ``.``/``..`` segments, and characters outside
+    ``[A-Za-z0-9._-]``. The result is still only a *segment* — callers join it
+    onto a base and containment-check the join (e.g. :func:`safe_join`),
+    because a segment that passes here can still name a symlink.
+    """
+    normalized = str(raw_id or "").strip()
+    if not normalized or normalized in {".", ".."}:
+        return ""
+    if not _SAFE_PATH_SEGMENT_RE.match(normalized):
+        return ""
+    return normalized

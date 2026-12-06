@@ -52,6 +52,7 @@ from runner.grid_identity import (
     data_staleness_reason,
     read_identity,
 )
+from shared import backtest_store
 from shared.backtest_store import (
     list_backtest_fingerprint_rows,
 )
@@ -1670,8 +1671,7 @@ async def rename_backtest(backtest_id: str, payload: _vh.NameUpdateRequest) -> d
     if output_path is None:
         raise HTTPException(status_code=400, detail="Invalid backtest id")
     try:
-        result.save(output_path)
-        _vh.save_result_to_sqlite(result)
+        backtest_store.save(result, path=output_path)
         _vh._upsert_backtest_meta_cache(backtest_id)
         return {
             "id": backtest_id,
@@ -3437,8 +3437,7 @@ async def run_backtest_signals(payload: BacktestRunSignalsRequest) -> dict[str, 
                 report_stage(handle, percent=96.0, message=_vh.SAVING_RESULTS_MESSAGE)
                 _vh.BACKTESTS_DIR.mkdir(parents=True, exist_ok=True)
                 output_path = _vh.BACKTESTS_DIR / f"{result.meta.id}.trades.json"
-                result.save(output_path)
-                _vh.save_result_to_sqlite(result)
+                backtest_store.save(result, path=output_path)
                 _vh._upsert_backtest_meta_cache(result.meta.id)
                 compact_result = {
                     "output_path": str(output_path),

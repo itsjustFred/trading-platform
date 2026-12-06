@@ -3,7 +3,7 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import logging
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +29,7 @@ from runner.engines.mtm_equity import (
 )
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
-from shared.models import BacktestMeta, BacktestResult
+from shared.models import BacktestMeta, BacktestResult, backtest_duration_days
 from shared.strategy_registry import engine_dead_signal_keys_for_path
 
 TIMEFRAME_ORDER = contract.TIMEFRAME_ORDER
@@ -502,11 +502,7 @@ class NativeAdapter(EngineAdapter):
         emit_progress(90.0, "Calculating statistics...")
 
         now = datetime.now(timezone.utc)
-        duration_days = 0
-        try:
-            duration_days = (date.fromisoformat(config.end_date) - date.fromisoformat(config.start_date)).days
-        except Exception:  # except-kind: best-effort - bad dates yield duration_days=0
-            duration_days = 0
+        duration_days = backtest_duration_days(config.start_date, config.end_date)
 
         strategy_name = config.strategy_name
         if hasattr(strategy_module, "STRATEGY_META") and isinstance(strategy_module.STRATEGY_META, dict):

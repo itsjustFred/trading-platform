@@ -46,7 +46,8 @@ from runner.optimizer import (
     run_optimization as execute_optimization,  # noqa: F401 - re-exported for viewer/main.py and the API surface
 )
 from runner.stats import compute_stats, compute_stats_for_result
-from shared import ohlcv_store
+from shared import backtest_store, ohlcv_store
+from shared.backtest_store import BACKTESTS_DIR
 from shared.constants import (
     DATA_DIR,
     LOG_DIR,
@@ -64,7 +65,7 @@ from shared.models import (  # noqa: F401 - re-exported for viewer/main.py and t
     Trade,
     resolve_defined_stat,
 )
-from shared.paths import PathContainmentError, safe_join
+from shared.paths import PathContainmentError, safe_join, safe_path_segment
 from shared.strategy_registry import (
     DEFAULT_STRATEGIES_DIR,
     StrategyEntry,
@@ -88,8 +89,6 @@ logger = get_logger("viewer")
 def _log_safe(value: object) -> str:
     return "".join(character if character.isprintable() else "?" for character in str(value))
 
-
-BACKTESTS_DIR = DATA_DIR / "backtests"
 
 STRATEGIES_DIR = DEFAULT_STRATEGIES_DIR
 PORTFOLIOS_DIR = DATA_DIR / "portfolios"
@@ -240,9 +239,6 @@ def _invalidate_ohlcv_cache(cache_key: tuple[str, str]) -> None:
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
 
-_SAFE_ASSET_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-
-
 def _safe_asset_id(raw_id: object) -> str:
     """Normalize a client-supplied asset id for file-backed operations.
 
@@ -251,14 +247,7 @@ def _safe_asset_id(raw_id: object) -> str:
     joined onto a fixed directory below, and the join is containment-checked
     again by :func:`_contained_asset_path`.
     """
-    normalized = str(raw_id or "").strip()
-    if not normalized:
-        return ""
-    if normalized in {".", ".."}:
-        return ""
-    if not _SAFE_ASSET_ID_RE.match(normalized):
-        return ""
-    return normalized
+    return safe_path_segment(raw_id)
 
 
 def _contained_asset_path(base_dir: Path, asset_id: object, suffix: str) -> Path | None:
@@ -294,10 +283,9 @@ def _contained_backtest_result_path(backtest_id: object) -> Path | None:
 
 
 def _load_result(backtest_id: str) -> BacktestResult | None:
-    path = _contained_backtest_result_path(backtest_id)
-    if path is None or not path.exists():
-        return None
-    return BacktestResult.load(path, root=BACKTESTS_DIR)
+    # The id branch of the store's loader is the same containment contract as
+    # _contained_backtest_result_path (#230), plus the root= read confinement.
+    return backtest_store.load(backtest_id, backtests_dir=BACKTESTS_DIR)
 
 
 def _optimization_path(optimization_id: str) -> Path | None:

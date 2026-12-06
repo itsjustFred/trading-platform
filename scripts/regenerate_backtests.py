@@ -78,8 +78,8 @@ from runner.fees import (
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_COST_PARAM_KEYS, slippage_declared
 from runner.stats import compute_stats_for_result
-from shared import ohlcv_store
-from shared.backtest_store import save_result_to_sqlite
+from shared import backtest_store, ohlcv_store
+from shared.backtest_store import BACKTESTS_DIR
 from shared.db import core as _db_core
 from shared.db.core import DB_FILENAME, get_session, init_db
 from shared.db.models import (
@@ -106,7 +106,6 @@ DATA_DIR = (
     if _data_dir_env
     else (PROJECT_ROOT / "data").resolve()
 )
-BACKTESTS_DIR = DATA_DIR / "backtests"
 TIMEFRAME_PRIORITY = ["1h", "4h", "1d", "15m", "5m", "30m", "1m"]
 
 _SQLITE_BACKUP_TABLES = (
@@ -779,9 +778,8 @@ def _run_strategy(
     try:
         result = engine.run(config, str(strategy_path))
         result.stats = {**(result.stats or {}), **compute_stats_for_result(result)}
-        save_result_to_sqlite(result)
         output_name = f"{result.meta.id}.trades.json"
-        result.save(str(backtests_dir / output_name))
+        backtest_store.save(result, path=backtests_dir / output_name)
     except (
         OSError,
         RuntimeError,

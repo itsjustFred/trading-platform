@@ -1993,13 +1993,14 @@ def viewer_client(monkeypatch, tmp_path, viewer_app):
     """Shared viewer TestClient with DATA_DIR-scoped storage paths."""
     from fastapi.testclient import TestClient as _TestClient
 
+    import shared.backtest_store
     import viewer.http_helpers
     import viewer.main as viewer_app_module
 
     patch_viewer_dir_constants(monkeypatch, tmp_path)
 
     monkeypatch.setattr(viewer.http_helpers, "load_backtest_result", lambda _backtest_id: None)
-    monkeypatch.setattr(viewer.http_helpers, "save_result_to_sqlite", lambda _result: None)
+    monkeypatch.setattr(shared.backtest_store, "save_result_to_sqlite", lambda _result: None)
     monkeypatch.setattr(
         viewer_app_module,
         "migrate_json_to_sqlite",
