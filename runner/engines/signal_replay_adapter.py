@@ -300,14 +300,18 @@ class SignalReplayAdapter:
         # before bar_price ever sees it — refuse the corrupt column here.
         # ask_* cells skip to_numeric but _row_value refuses booleans just
         # the same, so they are gated up front for a consistent failure
-        # point instead of a mid-run surprise. A bool-dtype column is
-        # boolean outright; only object-dtype columns need the per-cell
-        # scan, so numeric columns skip the O(rows) map (bundle32 nit 3).
+        # point instead of a mid-run surprise. A boolean-dtype column
+        # (numpy ``bool``, ``BooleanDtype``, arrow ``bool``, bool
+        # categorical) is boolean outright; only plain object-dtype columns
+        # need the per-cell scan, so numeric columns skip the O(rows) map
+        # (bundle32 nit 3). ``is_bool_dtype`` — not a ``kind == "b"`` check
+        # — because a bool categorical reports kind "O" and would otherwise
+        # slip past the gate into ``to_numeric``'s silent 1.0/0.0.
         for column in ("open", "high", "low", "close", *ASK_COLUMNS):
             if column not in frame.columns:
                 continue
             series = frame[column]
-            if series.dtype.kind == "b" or (
+            if pd.api.types.is_bool_dtype(series.dtype) or (
                 series.dtype == object and series.map(is_bool_value).any()
             ):
                 raise ValueError(

@@ -1341,6 +1341,21 @@ def test_signal_replay_prepare_ohlcv_refuses_boolean_prices() -> None:
         SignalReplayAdapter._prepare_ohlcv(missing)
 
 
+@pytest.mark.parametrize(
+    "dtype",
+    [bool, pd.BooleanDtype(), pd.CategoricalDtype(categories=[True, False])],
+    ids=["numpy-bool", "nullable-bool", "bool-categorical"],
+)
+def test_signal_replay_prepare_ohlcv_refuses_boolean_dtypes(dtype: object) -> None:
+    """The nit-3 fast path must not open a gate: every boolean dtype —
+    including a bool categorical, whose kind is "O" — is refused before
+    ``to_numeric`` turns it into 1.0/0.0."""
+    frame = _adapter_bar(close=True)
+    frame["close"] = frame["close"].astype(dtype)
+    with pytest.raises(ValueError, match="close"):
+        SignalReplayAdapter._prepare_ohlcv(frame)
+
+
 # ── #615 follow-up: ask-side and spread helpers refuse corrupt cells ────────
 
 
