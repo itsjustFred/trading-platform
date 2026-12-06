@@ -169,6 +169,7 @@ from live_runner.pending_entries import (
     is_pending_entry_signal,
     pending_cancel_targets_by_symbol,
     pending_entry_spec,
+    superseded_pending_signal_ids,
 )
 from live_runner.promotion import (
     STRATEGY_PARAMETERS_KEY,
@@ -1548,20 +1549,27 @@ class InternalStrategyRunner:
         # bundle 130 C2). Same rule as the exit and expiry sweeps: a row is
         # retired only when one of its refs named an order the cancel acted
         # on.
-        # A fill-less target whose order the cancel found EXECUTED
-        # (partially filled before the cancel, or filled instead of
-        # cancelling) is unproven too: the cap freed its slot as fill-less
-        # (Opus bundle 131 D1/D2). A target already booked with fills was
-        # never subtracted, so its execution hides nothing.
+        # A target whose order the cancel found EXECUTED (partially filled
+        # before the cancel, or filled instead of cancelling) is unproven
+        # when its slot was freed as fill-less (Opus bundle 131 D1/D2). That
+        # is decided from the snapshot that freed it - the signal's
+        # ``PENDING_ENTRY_SUPERSEDES_KEY`` stamp - not from this fresh row,
+        # whose fill may have been booked after the cap counted it fill-less
+        # (Opus bundle 132 E1). Without a stamp the fresh row decides: a
+        # target already booked with fills was never subtracted.
         unmatched = set(outcome.unmatched)
         executed = set(outcome.executed)
+        freed_fill_less = superseded_pending_signal_ids(metadata)
         unproven = [
             order
             for order in targets
             if self._pending_order_refs(order) <= unmatched
             or (
-                not order.has_booked_fills
-                and bool(self._pending_order_refs(order) & executed)
+                bool(self._pending_order_refs(order) & executed)
+                and (
+                    str(order.signal_id) in freed_fill_less
+                    or not order.has_booked_fills
+                )
             )
         ]
         if unproven:

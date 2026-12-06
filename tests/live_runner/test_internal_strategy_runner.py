@@ -6304,3 +6304,46 @@ def test_an_unsettled_exit_cancel_that_filled_refuses_the_same_bar_reentry(
         tmp_path, adapter, deployment, _exit_and_pending_strategy, isolated_db
     )
     assert [s.metadata.get("signal_intent") for s in sent] == ["exit"], sent
+
+
+def test_an_executed_target_booked_between_the_reads_still_refuses(
+    isolated_db, tmp_path, monkeypatch
+) -> None:
+    """Opus bundle 132 E1: the pass read counted P fill-less (its slot was
+    freed), P partially fills and is booked before the hook's fresh read, and
+    the cancel reports it executed. The exemption for booked fills must come
+    from the snapshot that freed the slot, so the hook still refuses."""
+    import dataclasses
+
+    from live_runner.base_adapter import ControlOutcome
+    from live_runner.internal_strategy_runner import InternalStrategyRunner
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    real = InternalStrategyRunner._pending_entry_orders
+
+    async def booked_on_fresh_read(self, *args, **kwargs):
+        rows = await real(self, *args, **kwargs)
+        if kwargs.get("require_working_proof") and rows is not None:
+            return [dataclasses.replace(r, filled_qty=1.0) for r in rows]
+        return rows
+
+    monkeypatch.setattr(
+        InternalStrategyRunner, "_pending_entry_orders", booked_on_fresh_read
+    )
+
+    async def executed_cancel(order_refs, *, symbol):
+        refs = {str(ref) for ref in order_refs}
+        adapter.cancelled.append(refs)
+        adapter.working -= refs
+        return ControlOutcome(completed=1, executed=tuple(sorted(refs)))
+
+    adapter.cancel_orders = executed_cancel  # type: ignore[method-assign]
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+    assert adapter.cancelled, "supersede never cancelled"
+    assert sent == [], f"new pending submitted beside an executed one: {sent}"

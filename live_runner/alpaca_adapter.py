@@ -6487,6 +6487,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             named: set[str] = set()
             cancel_accepted: set[str] = set()
             refs_by_order: dict[str, set[str]] = {}
+            listed_by_id: dict[str, Any] = {}
+            planned: set[str] = set()
             executed: set[str] = set()
             for order in orders:
                 if _order_symbol(order) != wanted_symbol:
@@ -6510,6 +6512,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     )
                     continue
                 refs_by_order[order_id] = order_refs
+                listed_by_id[order_id] = order
                 if _order_has_executed_qty(order):
                     # Partially filled before the cancel: acted on, but not a
                     # fill-less retirement (Opus bundle 131 D1).
@@ -6530,6 +6533,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 completed += 1
                 cancel_accepted.add(order_id)
                 if reprotect_plan is not None:
+                    planned.add(order_id)
                     settled_plan = await self._settled_pending_fill_plan(
                         client, order, reprotect_plan, wanted_symbol
                     )
@@ -6575,11 +6579,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                             failed.append(item_id)
                     # An order that left the listing either settled cancelled
                     # or FILLED instead - an accepted cancel can lose that
-                    # race, and both vanish alike. Each is read by id: only
-                    # ``canceled``/``expired`` with nothing executed is a
-                    # fill-less retirement; anything else is ``executed``,
-                    # and an unreadable one is ``failed`` (Opus bundle 131
-                    # D2).
+                    # race, and both vanish alike. Each is read by id (Opus
+                    # bundle 131 D2, bundle 132 E2/E3):
+                    #   * any executed quantity (``filled``, or a cancel that
+                    #     settled after a partial fill) -> ``executed``;
+                    #   * ``canceled``/``expired`` with nothing filled -> a
+                    #     fill-less retirement;
+                    #   * anything else with nothing filled may still be live
+                    #     or was replaced -> ``pending_cancel`` when it says
+                    #     so, otherwise ``failed``; an unreadable read too.
                     for cleared_id in sorted(cancel_accepted - listed):
                         try:
                             settled = await asyncio.to_thread(
@@ -6588,11 +6596,31 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                         except Exception as exc:  # except-kind: money-decision
                             failed.append(f"verify:{cleared_id}:{exc}")
                             continue
-                        if _order_status(settled) not in {
-                            "canceled",
-                            "expired",
-                        } or _order_has_executed_qty(settled):
+                        settled_status = _order_status(settled)
+                        if _order_has_executed_qty(settled) or (
+                            settled_status == "filled"
+                        ):
                             executed |= refs_by_order.get(cleared_id, set())
+                            if (
+                                settled_status in {"canceled", "expired"}
+                                and cleared_id not in planned
+                            ):
+                                # It filled partly while the cancel was in
+                                # flight and the cascade cancelled its legs:
+                                # no pre-cancel plan covered it (Opus bundle
+                                # 132 E2).
+                                await self._reprotect_fill_during_cancel(
+                                    client,
+                                    listed_by_id.get(cleared_id, settled),
+                                    wanted_symbol,
+                                )
+                            continue
+                        if settled_status in {"canceled", "expired"}:
+                            continue
+                        if settled_status == "pending_cancel":
+                            pending_cancel.append(cleared_id)
+                        else:
+                            failed.append(f"verify:{cleared_id}:{settled_status}")
         return ControlOutcome(
             completed=completed,
             unidentified=tuple(unidentified),
@@ -6720,6 +6748,48 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 },
             )
         return plan
+
+    async def _reprotect_fill_during_cancel(
+        self, client: Any, order: Any, symbol: str
+    ) -> None:
+        """Re-protect a parent that filled partly WHILE its cancel was in flight.
+
+        The pre-cancel listing showed it fill-less, so ``cancel_orders`` built
+        no plan; the cancel then cascaded onto its bracket legs and the shares
+        filled in the race are unprotected (Opus bundle 132 E2). The plan is
+        built from the settled parent read by id - the legs stay readable on a
+        terminal order - and placed through the same settle-and-size path as a
+        pre-cancel plan. A plan that cannot be built is a CRITICAL alert.
+        """
+        settled_source = await self._settled_parent_order(
+            client, _control_order_id(_order_attr(order, "id"))
+        )
+        plan = (
+            await self._pending_partial_fill_plan(client, settled_source, symbol)
+            if settled_source is not None
+            else None
+        )
+        if plan is None:
+            if _order_class_text(order) not in _ENTRY_ORDER_CLASSES:
+                return
+            logger.critical(
+                "ALERT: Alpaca pending entry on %s filled partly while its "
+                "cancel was in flight and cannot be re-protected; the filled "
+                "shares may be unprotected",
+                symbol,
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "order_id": _control_order_id(_order_attr(order, "id")),
+                    }
+                },
+            )
+            return
+        settled_plan = await self._settled_pending_fill_plan(
+            client, order, plan, symbol
+        )
+        if settled_plan is not None:
+            await self._place_pending_fill_protection(client, settled_plan)
 
     async def _settled_parent_order(self, client: Any, order_id: Any) -> Any | None:
         """The cancelled parent re-read by id once it reads terminal.

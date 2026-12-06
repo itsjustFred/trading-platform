@@ -13618,3 +13618,83 @@ def test_an_exit_is_not_released_over_a_planned_leg_reading_done_for_day(
     assert not any(
         type(order).__name__ == "MarketOrderRequest" for order in client.submitted
     ), client.submitted
+
+
+
+def test_a_partial_fill_during_the_cancel_is_reprotected(monkeypatch, caplog) -> None:
+    """Opus bundle 132 E2: listed fill-less, then partially fills while the
+    accepted cancel is in flight and settles ``canceled`` with 40 filled.
+    Alpaca cascades the parent cancel onto the bracket legs, so the 40 shares
+    are re-protected with an OCO sized from the final fill."""
+    import logging
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=0.0, client_order_id=entry_id)
+
+    class _PartialDuringCancel(_FakeTradingClient):
+        def cancel_order_by_id(self, order_id: str) -> None:
+            self.cancelled.append(order_id)
+            for order in list(self.orders):
+                if order.id == order_id:
+                    order.status = "canceled"
+                    order.filled_qty = 40.0
+                    # Alpaca cascades the parent cancel onto its legs.
+                    for leg in getattr(order, "legs", None) or []:
+                        leg.status = "canceled"
+                    self.orders = [o for o in self.orders if o is not order]
+                    self.history[order.id] = order
+
+    client = _PartialDuringCancel(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+    with caplog.at_level(logging.CRITICAL):
+        outcome = asyncio.run(_adapter(client).cancel_orders({entry_id}, symbol="NVDA"))
+    assert entry_id in outcome.executed, outcome
+    critical = [r for r in caplog.records if r.levelno >= logging.CRITICAL]
+    assert critical == [], [r.getMessage() for r in critical]
+    assert len(client.submitted) == 1, client.submitted
+    request = client.submitted[0]
+    assert _class_text(request) == "oco"
+    assert request.qty == pytest.approx(40.0)
+    assert _side_text(request) == "sell"
+
+
+@pytest.mark.parametrize(
+    ("by_id_status", "bucket"),
+    [
+        ("new", "failed"),
+        ("accepted", "failed"),
+        ("pending_cancel", "pending_cancel"),
+        ("replaced", "failed"),
+        ("done_for_day", "failed"),
+    ],
+)
+def test_a_cleared_order_read_by_id_as_still_live_is_outstanding(
+    monkeypatch, by_id_status, bucket
+) -> None:
+    """Opus bundle 132 E3: an order that left the open listing but reads by
+    id as non-cancelled with nothing filled may still be live (the endpoints
+    disagree) or was replaced: it is outstanding, never a tolerated
+    ``executed``."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+
+    class _ListingDisagrees(_FakeTradingClient):
+        def cancel_order_by_id(self, order_id: str) -> None:
+            self.cancelled.append(order_id)
+            for order in list(self.orders):
+                if order.id == order_id:
+                    order.status = by_id_status
+                    self.orders = [o for o in self.orders if o is not order]
+                    self.history[order.id] = order
+
+    client = _ListingDisagrees(orders=[_FakeOrder("entry-1", "AAPL", "buy")])
+
+    outcome = asyncio.run(
+        _adapter(client).cancel_orders({"entry-1"}, symbol="AAPL")
+    )
+
+    assert outcome.executed == ()
+    assert outcome.outstanding
+    assert any("entry-1" in item for item in getattr(outcome, bucket)), outcome
