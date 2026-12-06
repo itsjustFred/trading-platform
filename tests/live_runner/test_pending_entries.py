@@ -17,6 +17,7 @@ from live_runner.pending_entries import (
     PENDING_ENTRY_EXPIRY_BARS_KEY,
     PENDING_ENTRY_EXPIRY_TIME_KEY,
     PENDING_ENTRY_LEVEL_KEY,
+    PENDING_ENTRY_MAX_EXPIRY_BARS,
     PENDING_ENTRY_ORDER_TYPE_KEY,
     PENDING_ENTRY_ORDER_TYPES,
     is_pending_entry_signal,
@@ -161,26 +162,38 @@ def test_non_finite_timestamp_is_rejected_as_non_finite() -> None:
             pending_entry_spec(_meta(**{key: float("inf")}))
 
 
-#: One past the largest integer a float carries exactly (``2**53``): a
-#: ``float()`` round-trip rounds it to ``2**53``, which would quietly
-#: shorten a bar-count expiry expressed as a huge whole number.
-BEYOND_FLOAT_EXACT_INTEGER = 9007199254740993
+def _bars_meta(bars: object) -> dict[str, object]:
+    return {
+        "pending_entry_order_type": "stop",
+        "pending_entry_level": 105.0,
+        "pending_entry_expiry_bars": bars,
+        "pending_entry_bar_open": "2026-01-05T14:00:00+00:00",
+    }
 
 
-def test_expiry_bars_large_integer_is_parsed_exactly() -> None:
-    """Code-review should-fix: ``float()`` silently truncates whole numbers
-    above 2**53 — the parser must keep the exact integer so a huge
-    bar-count expiry is not quietly shortened."""
-    spec = pending_entry_spec(
-        {
-            "pending_entry_order_type": "stop",
-            "pending_entry_level": 105.0,
-            "pending_entry_expiry_bars": BEYOND_FLOAT_EXACT_INTEGER,
-            "pending_entry_bar_open": "2026-01-05T14:00:00+00:00",
-        }
-    )
+def test_expiry_bars_at_the_cap_is_accepted_exactly() -> None:
+    """The largest accepted bar count parses to that exact integer."""
+    spec = pending_entry_spec(_bars_meta(PENDING_ENTRY_MAX_EXPIRY_BARS))
     assert spec is not None
-    assert spec.expiry_bars == BEYOND_FLOAT_EXACT_INTEGER
+    assert spec.expiry_bars == PENDING_ENTRY_MAX_EXPIRY_BARS
+
+
+@pytest.mark.parametrize(
+    "bars",
+    [
+        PENDING_ENTRY_MAX_EXPIRY_BARS + 1,
+        # Above 2**53: a ``float()`` round-trip would round it to 2**53, so
+        # the refusal must come from the exact integer, not a rounded one.
+        9007199254740993,
+        "1e400",
+    ],
+)
+def test_expiry_bars_above_the_cap_is_rejected(bars: object) -> None:
+    """#562 review BLOCK: an unbounded bar count overflows the runner's
+    ``timedelta((expiry_bars + 1) * bar_seconds)`` expiry at submit time; the
+    parser refuses it at the gate instead."""
+    with pytest.raises(ValueError, match=PENDING_ENTRY_EXPIRY_BARS_KEY):
+        pending_entry_spec(_bars_meta(bars))
 
 
 def test_every_adapter_pending_entry_type_is_in_the_gate_vocabulary() -> None:

@@ -28,7 +28,7 @@ together):
 
 ``pending_entry_order_type``   ``"stop"`` or ``"limit"`` — required marker.
 ``pending_entry_level``        finite float > 0 — the resting trigger price.
-``pending_entry_expiry_bars``  int >= 1 — die after N closed bars following
+``pending_entry_expiry_bars``  int in [1, 10_000] — die after N closed bars following
                                the signal bar (``pending_entry_bar_open``
                                names that bar).
 ``pending_entry_expiry_time``  ISO-8601 timestamp — die at that instant.
@@ -53,6 +53,12 @@ PENDING_ENTRY_EXPIRY_TIME_KEY = "pending_entry_expiry_time"
 PENDING_ENTRY_BAR_OPEN_KEY = "pending_entry_bar_open"
 
 PENDING_ENTRY_ORDER_TYPES = frozenset({"stop", "limit"})
+
+#: The largest accepted ``pending_entry_expiry_bars``. The runner turns the
+#: bar count into ``bar_open + (expiry_bars + 1) * bar_seconds``; an unbounded
+#: count overflows that ``timedelta``/``datetime`` at submit time (#562 review).
+#: 10_000 monthly bars still lands well inside ``datetime``'s range.
+PENDING_ENTRY_MAX_EXPIRY_BARS = 10_000
 
 #: Every metadata key the pending-entry contract owns. The entry gate pops
 #: all of them when a crossed stop is substituted by a market entry (#527
@@ -157,6 +163,11 @@ def pending_entry_spec(metadata: Mapping[str, Any] | None) -> PendingEntrySpec |
             raise ValueError(
                 f"{PENDING_ENTRY_EXPIRY_BARS_KEY} must be a whole number >= 1, "
                 f"got {raw_bars!r}"
+            )
+        if bars_decimal > PENDING_ENTRY_MAX_EXPIRY_BARS:
+            raise ValueError(
+                f"{PENDING_ENTRY_EXPIRY_BARS_KEY} must be at most "
+                f"{PENDING_ENTRY_MAX_EXPIRY_BARS}, got {raw_bars!r}"
             )
         expiry_bars = int(bars_decimal)
 

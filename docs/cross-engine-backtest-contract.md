@@ -181,7 +181,9 @@ submits STOP/LIMIT parents with the same relative SL/TP distances anchored
 at the fill (a wall-clock expiry rides `GOOD_TILL_DATE`/`expirationTimestamp`;
 a bar-count expiry is converted to an absolute instant at placement —
 `bar_open + (expiry_bars + 1)` bars — so both die on the same runner-side
-wall-clock sweep), Alpaca submits LIMIT parents only — its
+wall-clock sweep; the gate refuses a bar count above
+`live_runner/pending_entries.py::PENDING_ENTRY_MAX_EXPIRY_BARS`, which would
+overflow that instant), Alpaca submits LIMIT parents only — its
 bracket/OTO classes reject stop parents, so a stop entry would open
 unprotected and is refused loudly at the gate's capability check, before
 the crossed-stop market substitution can apply (an Alpaca stop pending is
