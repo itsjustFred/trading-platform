@@ -607,6 +607,24 @@ def _resting(order: object) -> bool:
     )
 
 
+def _poll_count(client: _FakeTradingClient) -> int:
+    """How many times the sweeps re-listed the working book (open pages).
+
+    ``_working_book_on_symbol`` and ``_list_working_book`` each make one
+    ``status=open`` page per poll of their verify window, so this counts the
+    polls a flatten or sweep actually paid for rather than one read and a
+    verdict (#606 mutation survivor).
+    """
+    return len(
+        [
+            request
+            for request in client.order_filters
+            if str(getattr(getattr(request, "status", None), "value", "open")).lower()
+            != "all"
+        ]
+    )
+
+
 def _adapter(client: _FakeTradingClient) -> AlpacaLiveAdapter:
     adapter = AlpacaLiveAdapter(api_key="key", secret_key="secret", paper=True)
     adapter._connected = True
@@ -1631,6 +1649,137 @@ def test_flatten_abandons_when_the_cancel_stays_listed_past_the_verify_window(
     assert problem.startswith("AAPL:orders-still-working:")
     assert client.close_calls == []
     assert client.submitted == []
+
+
+def test_flatten_waits_out_a_single_legs_cancel_to_settle(monkeypatch) -> None:
+    """One still-listed leg holds the flatten open, however many are listed.
+
+    The cancel verify's predicate is "the working book is not empty", not
+    "more than one order is listed": a bracket whose take profit already
+    filled leaves exactly one leg to dis-arm, and a flatten that read that as
+    "nothing left" would close over the protection it had just cancelled
+    (#606 mutation survivor).
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _BracketPositionClient(
+        positions=[_FakePosition("AAPL", 10.0)],
+        take_profit_filled=True,
+        cancel_settles=False,
+    )
+
+    outcome = asyncio.run(_adapter(client).close_all_positions())
+
+    assert outcome.complete is False
+    (problem,) = outcome.failed
+    assert problem.startswith("AAPL:orders-still-working:")
+    assert client.close_calls == []
+    # The still-listed leg keeps protecting the position, so no second stop.
+    assert client.submitted == []
+    # ...and the window was paid for: the failure above is the same either
+    # way, but the abandon only counts as "waited out" if the book was
+    # re-read once per poll. One read and a verdict would #569 a cancel
+    # whose settle lands a poll later.
+    assert _poll_count(client) >= alpaca_module._CANCEL_VERIFY_ATTEMPTS
+
+
+def test_flatten_waits_out_a_take_profit_legs_cancel_to_settle(monkeypatch) -> None:
+    """A listed take-profit leg holds the flatten open on its own.
+
+    A stop that filled on a partial close leaves the take profit as the only
+    working protection, and the verify's predicate cannot narrow to stop
+    orders: what reserves the position's quantity is whatever is still
+    listed on the reducing side, and that leg is a limit (#606 mutation
+    survivor).
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _BracketPositionClient(positions=[_FakePosition("AAPL", 10.0)])
+    client.parent.legs[1].status = "filled"
+    client.cancel_settles = False
+
+    outcome = asyncio.run(_adapter(client).close_all_positions())
+
+    assert outcome.complete is False
+    (problem,) = outcome.failed
+    assert problem.startswith("AAPL:orders-still-working:")
+    assert client.close_calls == []
+    assert client.submitted == []
+    assert _poll_count(client) >= alpaca_module._CANCEL_VERIFY_ATTEMPTS
+
+
+def test_the_orphan_sweep_waits_for_a_single_legs_cancel_to_settle(
+    monkeypatch,
+) -> None:
+    """One listed cancelled leg keeps the STOPPED sweep from reporting done.
+
+    A bracket whose take profit already filled leaves one leg to cancel, and
+    the sweep's verify is "any id I cancelled is still listed": a predicate
+    that needed two orders would read that leg as gone and let the daemon
+    stamp STOPPED over a leg that can open a short (#606 mutation survivor).
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _BracketPositionClient(
+        positions=[], take_profit_filled=True, cancel_settles=False
+    )
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert outcome.complete is False
+    assert outcome.failed == ("sl-leg:still-working",)
+    assert outcome.completed == 1, "the broker did accept the cancel"
+
+
+def test_the_orphan_sweep_waits_for_the_slower_of_two_legs_to_settle(
+    monkeypatch,
+) -> None:
+    """One still-listed cancelled leg is enough to keep the sweep incomplete.
+
+    The sweep's verify predicate is "any id I cancelled is still listed", so
+    a bracket whose legs settle inside the window cannot release a second
+    bracket on the same symbol whose leg has not. Widening it to "all of them"
+    - or narrowing it to "more than one" - lets the sweep report itself
+    complete over a leg that can still open a short, and the daemon stamps
+    STOPPED over it (#606 mutation survivor).
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _BracketPositionClient(positions=[], cancel_settles=False)
+    slow_stop = _FakeOrder(
+        "slow-sl",
+        "AAPL",
+        "sell",
+        order_type="stop",
+        order_class="bracket",
+        status="held",
+        qty=1.0,
+        stop_price=90.0,
+    )
+    slow_parent = _FakeOrder(
+        "slow-parent",
+        "AAPL",
+        "buy",
+        order_type="market",
+        order_class="bracket",
+        status="filled",
+        legs=[slow_stop],
+    )
+    client.parents.append(slow_parent)
+    client.history.update({slow_parent.id: slow_parent, slow_stop.id: slow_stop})
+    real_cancel = client.cancel_order_by_id
+
+    def _settle_the_first_bracket(order_id: str) -> None:
+        real_cancel(order_id)
+        if order_id in {"tp-leg", "sl-leg"}:
+            # The first bracket's cancels land at once; the second's never do.
+            client.history[order_id].status = "canceled"
+
+    client.cancel_order_by_id = (  # type: ignore[method-assign]
+        _settle_the_first_bracket
+    )
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert outcome.complete is False
+    assert "slow-sl:still-working" in outcome.failed
+    assert "sl-leg:still-working" not in outcome.failed
 
 
 def test_the_verify_window_itself_covers_papers_settle_lag() -> None:
