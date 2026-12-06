@@ -128,9 +128,14 @@ account `max_positions` and the attributed `max_deployment_positions`
 counts do NOT subtract them — the gate has no supersede information, only
 the account's resting book. So a same-side re-signal that the engine would
 replace can be refused by the account or deployment cap, which leaves the
-old pending resting (it is nothing but conservative: the exposure it
-committed to stays counted, and the next pass cancels it when the re-signal
-is retried). The per-symbol cap remains the binding one for that signal's
+old pending resting. The refusal is NOT retried: the runner advances
+`_last_bar` before submitting, and a re-signal on a later bar meets the
+same account cap and is refused again. A strategy that moves its pending
+level can therefore leave the old pending resting — still fillable at a
+level the strategy abandoned — while the account sits at its cap, where
+the backtest engine would have replaced it. That is a live/backtest
+divergence kept only because it fails safe: the committed exposure stays
+counted. The per-symbol cap remains the binding one for that signal's
 own cancel/replace.
 
 Risk policy comes exclusively from deployment/runtime config (`RiskConfig`), state
