@@ -33,6 +33,7 @@ from runner.engines.base import (
     resolve_strategy_parameters,
 )
 from runner.engines.registry import get_engine
+from runner.job import emit_progress_stdout
 from runner.promotion_cli import add_promote_parser
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
@@ -179,7 +180,7 @@ def cmd_run(args):
     progress_callback: Callable[[float, str], None] | None = None
     if bool(getattr(args, "progress_stdout", False)):
         def _stdout_progress(percent: float, message: str) -> None:
-            print(f"PROGRESS:{percent:.2f}:{message}", flush=True)
+            emit_progress_stdout(percent, message)
 
         progress_callback = _stdout_progress
 

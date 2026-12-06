@@ -39,6 +39,7 @@ from runner.engines.contract import (
     EngineStatsKeys,
     apply_date_filter,
     flag_missing_intrabar,
+    is_plain_bar_modeling_resolution,
     level_fill_price,
     level_gapped_at_open,
     normalize_ohlcv_frame,
@@ -1474,6 +1475,24 @@ def test_intrabar_resolution_equal_to_base_resolves_to_none():
     assert resolve_intrabar_timeframe("1d", "1d") is None
     assert resolve_intrabar_timeframe("1h", "1m") == "1m"
     assert resolve_intrabar_timeframe("1h", "4h") is None
+
+
+def test_is_plain_bar_modeling_resolution_rejects_unknown_spelling():
+    """#556: only resolutions that leave the engine on the main bar frame are
+    plain-bar. An unknown spelling normalizes to ``open_close`` but must NOT
+    be treated as plain-bar — the caller that pins the bar frame declines it
+    instead of silently inheriting the conservative default."""
+    assert is_plain_bar_modeling_resolution("open_close", "1h") is True
+    assert is_plain_bar_modeling_resolution("main_timeframe", "1h") is True
+    assert is_plain_bar_modeling_resolution("", "1h") is True
+    assert is_plain_bar_modeling_resolution("1h", "1h") is True
+    assert is_plain_bar_modeling_resolution("1-lower", "1h") is False
+    assert is_plain_bar_modeling_resolution("30m", "1h") is False
+    assert is_plain_bar_modeling_resolution("4h", "1h") is False
+    assert is_plain_bar_modeling_resolution("bogus", "1h") is False
+    # The fallback normalization must not leak through when the timeframe
+    # itself normalizes to ``open_close``: an unknown spelling still declines.
+    assert is_plain_bar_modeling_resolution("bogus", "open_close") is False
 
 
 # ─── Protective-exit gap helpers (#287) ──────────────────────────────────────
