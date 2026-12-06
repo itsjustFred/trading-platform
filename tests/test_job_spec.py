@@ -30,6 +30,7 @@ from runner.job import (
 )
 from shared import ohlcv_store
 from shared.models import Trade, TradeExit
+from tests.helpers import tiled_two_sided_ohlcv_frame
 
 
 def _deterministic_ohlcv(periods: int = 1500) -> pd.DataFrame:
@@ -63,25 +64,10 @@ def _deterministic_ohlcv(periods: int = 1500) -> pd.DataFrame:
 def _deterministic_two_sided_ohlcv(periods: int = 1500) -> pd.DataFrame:
     """The same price path as ``_deterministic_ohlcv`` on the BID side, with
     ``ask_*`` quotes half a spread above — the Dukascopy-style two-sided
-    layout ``fills: bid_ask`` requires."""
-    bid = _deterministic_ohlcv(periods)
-    spread = 0.02
-    frame = pd.DataFrame(
-        {
-            "timestamp": bid["timestamp"],
-            "bid_open": bid["open"],
-            "bid_high": bid["high"],
-            "bid_low": bid["low"],
-            "bid_close": bid["close"],
-            "bid_volume": bid["volume"],
-            "ask_open": bid["open"] + spread,
-            "ask_high": bid["high"] + spread,
-            "ask_low": bid["low"] + spread,
-            "ask_close": bid["close"] + spread,
-            "ask_volume": bid["volume"],
-        }
-    )
-    return frame
+    layout ``fills: bid_ask`` requires. ``_deterministic_ohlcv`` only ever
+    emits its 3-cycle (300-bar) path, so ``periods`` above that still yields
+    300 rows — the shared helper is pinned to the same length."""
+    return tiled_two_sided_ohlcv_frame(periods=min(periods, 300))
 
 
 @pytest.fixture
@@ -469,6 +455,126 @@ def test_run_job_manifest_mismatch_before_engine(store, tmp_path):
     with pytest.raises(ManifestMismatchError):
         run_job(spec, out, data_dir=data_root)
     assert not out.exists()
+
+
+def test_run_job_detects_dataset_content_change_mid_run(
+    store, tmp_path, monkeypatch
+):
+    """The manifest pin hashes the DECLARATION only — an in-place rewrite
+    that keeps rows/bounds/columns identical passes it. ``run_job`` must
+    also fingerprint the dataset files it reads and refuse to persist
+    when they changed during ``engine.run``."""
+    data_root, sha = store
+    spec = _spec(sha)
+    entry = ohlcv_store.find_dataset(
+        data_root, "PARITY", "1h", data_source="testsrc"
+    )
+    assert entry is not None
+    paths = list(entry.segments) or [entry.path]
+
+    real_build = rjob.build_engine_run
+
+    def _build(*args, **kwargs):
+        engine, config = real_build(*args, **kwargs)
+        real_run = engine.run
+
+        def _run(cfg, strategy_path, **kw):
+            # A sibling refresh re-files the dataset in place: identical
+            # bytes, new mtime — the manifest hash cannot see it.
+            for path in paths:
+                path.write_bytes(path.read_bytes())
+            return real_run(cfg, strategy_path, **kw)
+
+        monkeypatch.setattr(engine, "run", _run)
+        return engine, config
+
+    monkeypatch.setattr(rjob, "build_engine_run", _build)
+
+    with pytest.raises(ManifestMismatchError, match="content"):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
+
+
+def test_dataset_content_pin_refuses_foreign_source_entry(
+    store, monkeypatch
+):
+    """``find_dataset`` can match by asset-class/region and return an
+    entry whose declared ``source`` differs from the pinned source — the
+    files the engine reads are then outside the pinned manifest, so the
+    content pin must refuse rather than silently skip the frame (an
+    in-place rewrite of it would pass the re-verify)."""
+    from types import SimpleNamespace
+
+    data_root, _sha = store
+    real_find = ohlcv_store.find_dataset
+
+    def _foreign(root, symbol, timeframe, *, data_source=None, **kwargs):
+        entry = real_find(
+            root, symbol, timeframe, data_source=data_source, **kwargs
+        )
+        if entry is None:
+            return None
+        return SimpleNamespace(
+            source="other-src",
+            segments=entry.segments,
+            path=entry.path,
+        )
+
+    monkeypatch.setattr(ohlcv_store, "find_dataset", _foreign)
+    with pytest.raises(ManifestMismatchError, match="cannot fingerprint"):
+        rjob._dataset_content_pin(data_root, "PARITY", "1h", "testsrc")
+
+
+def test_dataset_content_pin_fails_closed_on_find_dataset_error(
+    store, monkeypatch
+):
+    """A ``find_dataset`` error (``OSError`` — unreadable manifest, FS
+    fault) must NOT be skipped: before and after pins would both lack
+    the frame, the compare would pass, and an in-place rewrite of that
+    dataset would go undetected. Fail closed like the foreign-source
+    refusal — and as ``JobSpecError``, NOT ``ManifestMismatchError``: a
+    store fault is not a pin race, and grid cells degrade to the unpinned
+    legacy path on the latter, which would let a persistently faulty
+    store turn every routed cell into a silent unpinned "ok"."""
+    data_root, _sha = store
+
+    def _boom(*args, **kwargs):
+        raise OSError("manifest unreadable")
+
+    monkeypatch.setattr(ohlcv_store, "find_dataset", _boom)
+    with pytest.raises(JobSpecError, match="cannot resolve") as excinfo:
+        rjob._dataset_content_pin(data_root, "PARITY", "1h", "testsrc")
+    assert not isinstance(excinfo.value, ManifestMismatchError)
+
+
+def test_run_job_foreign_source_base_raises_manifest_mismatch(
+    store, tmp_path, monkeypatch
+):
+    """A base-timeframe dataset resolved via asset-class/region match to
+    a FOREIGN source is a pin failure, not a spec error: grid cells must
+    fall back to the legacy path (``ManifestMismatchError``) exactly like
+    the intrabar foreign-source refusal inside ``_dataset_content_pin`` —
+    a ``JobSpecError`` would become a hard cell failure instead."""
+    from types import SimpleNamespace
+
+    data_root, sha = store
+    real_find = ohlcv_store.find_dataset
+
+    def _foreign(root, symbol, timeframe, *, data_source=None, **kwargs):
+        entry = real_find(
+            root, symbol, timeframe, data_source=data_source, **kwargs
+        )
+        if entry is None:
+            return None
+        return SimpleNamespace(
+            source="other-src",
+            segments=entry.segments,
+            path=entry.path,
+        )
+
+    monkeypatch.setattr(ohlcv_store, "find_dataset", _foreign)
+    spec = _spec(sha)
+    with pytest.raises(ManifestMismatchError, match="not pinned source"):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
 
 
 def test_run_job_missing_dataset_under_pinned_source(store, tmp_path):
@@ -913,7 +1019,9 @@ def test_run_job_refuses_single_price_frame(single_price_store, tmp_path, monkey
 
     monkeypatch.setattr(NativeAdapter, "run", _engine_must_not_run)
     spec = _spec(sha)
-    with pytest.raises(JobSpecError, match="two-sided"):
+    # ``ManifestMismatchError`` so grid cells degrade to the legacy path
+    # on this data-shape failure (it is still a ``JobSpecError``).
+    with pytest.raises(ManifestMismatchError, match="two-sided"):
         run_job(spec, tmp_path / "out", data_dir=data_root)
     assert not (tmp_path / "out").exists()
 
@@ -929,7 +1037,7 @@ def test_run_job_refuses_all_nan_ask_columns(tmp_path):
     )
     sha = manifest_sha256(tmp_path, "testsrc")
     spec = _spec(sha)
-    with pytest.raises(JobSpecError, match="two-sided"):
+    with pytest.raises(ManifestMismatchError, match="two-sided"):
         run_job(spec, tmp_path / "out", data_dir=tmp_path)
     assert not (tmp_path / "out").exists()
 
@@ -944,6 +1052,27 @@ def test_run_job_two_sided_run_records_price_basis(store, tmp_path):
     # attach_daily_equity / canonical stats still land alongside it.
     assert "daily_return_count" in stats
     assert stats["total_trades"] == result.trade_count
+
+
+def test_run_job_never_writes_top_level_venue_keys():
+    """``_result_venue_context``/``book_asset_class`` fall back to TOP-LEVEL
+    ``meta.data`` keys (``source``/``data_dir``/``asset_class``) when
+    ``execution_context`` lacks them — a routed artifact that gained one
+    at top level would annualise under the manifest asset class where
+    legacy cells use symbol-shape heuristics, and the cell strip only
+    touches ``execution_context``. (``meta.data["source"]`` itself is
+    engine-written on BOTH paths, so it is not a routed-only input.)
+    Guard the writer side: ``run_job`` must never subscript-assign a
+    venue key at ``meta.data`` top level — venue inputs belong inside
+    ``execution_context``, where the cell strip can reach them."""
+    import re
+
+    source = Path(rjob.__file__).read_text()
+    venue_keys = "asset_class|data_dir|data_source"
+    offenders = re.findall(
+        rf'meta\.data\["(?:{venue_keys})"\]\s*=', source
+    )
+    assert offenders == []
 
 
 # ─── Output integrity (code-review SHOULD-FIX round) ─────────────────────────
@@ -1617,3 +1746,21 @@ def test_run_job_datetime_range_reports_elapsed_duration_days(store, tmp_path):
 
     full = BacktestResult.load(result.result_path)
     assert full.meta.duration_days == 2
+
+
+
+def test_data_root_is_not_part_of_the_job_identity(store):
+    """The pin root is machine-local: two jobs that differ only in
+    ``data.root`` are the same job (same digest, same dir name), and a
+    date-only job keeps its pre-``root`` digest."""
+    _data_root, _sha = store
+    plain = expand_jobs(_spec("0" * 64))[0]
+    rooted = plain.model_copy(
+        update={"data": plain.data.model_copy(update={"root": "/some/machine/path"})}
+    )
+    assert rjob._canonical_job_payload(plain) == rjob._canonical_job_payload(rooted)
+    assert "root" not in json.loads(rjob._canonical_job_payload(rooted))["data"]
+    strategy_path = rjob.resolve_strategy_path(plain.strategy)
+    assert rjob._job_dir_name(rooted, strategy_path) == rjob._job_dir_name(
+        plain, strategy_path
+    )

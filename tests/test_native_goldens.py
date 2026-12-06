@@ -18,6 +18,7 @@ from runner.job import JobSpec, manifest_sha256
 from scripts import generate_native_goldens as gen
 from scripts.ci import native_golden_requirements as requirements
 from shared import ohlcv_slice, ohlcv_store
+from tests.helpers import tiled_two_sided_ohlcv_frame
 
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_STRATEGIES = {
@@ -577,35 +578,7 @@ def test_regenerate_write_skips_identical_content(
 
 def _two_sided_frame(periods: int = 400) -> pd.DataFrame:
     """Deterministic oscillating prices, bid/ask layout like the job-spec fixture."""
-    closes: list[float] = []
-    price = 100.0
-    for _ in range(max(1, periods // 80)):
-        for _ in range(30):
-            price += 0.5
-            closes.append(price)
-        closes.extend(price for _ in range(20))
-        for _ in range(30):
-            price -= 0.5
-            closes.append(price)
-        closes.extend(price for _ in range(20))
-    closes = closes[:periods]
-    timestamps = pd.date_range("2024-01-01", periods=periods, freq="1h", tz="UTC")
-    spread = 0.02
-    return pd.DataFrame(
-        {
-            "timestamp": timestamps,
-            "bid_open": closes,
-            "bid_high": [c + 0.25 for c in closes],
-            "bid_low": [c - 0.25 for c in closes],
-            "bid_close": closes,
-            "bid_volume": [1000.0] * periods,
-            "ask_open": [c + spread for c in closes],
-            "ask_high": [c + 0.25 + spread for c in closes],
-            "ask_low": [c - 0.25 + spread for c in closes],
-            "ask_close": [c + spread for c in closes],
-            "ask_volume": [1000.0] * periods,
-        }
-    )
+    return tiled_two_sided_ohlcv_frame(periods=periods)
 
 
 def _synthetic_golden_payload() -> dict:

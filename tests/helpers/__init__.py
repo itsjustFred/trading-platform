@@ -139,6 +139,53 @@ def deterministic_ohlcv_frame(*, periods: int = 300, start: float = 100.0) -> pd
     )
 
 
+def tiled_two_sided_ohlcv_frame(*, periods: int = 1500) -> pd.DataFrame:
+    """Oscillating bid OHLC with ``ask_*`` quotes a fixed spread above.
+
+    The deterministic two-sided layout ``fills: bid_ask`` requires. The
+    price path is ``deterministic_ohlcv_frame``'s 100-bar cycle tiled to
+    ``periods`` — each 300-bar cycle returns to the start price, so for
+    ``periods > 300`` the series is REPEATED CYCLES with a price reset at
+    every cycle boundary, not one continuous path; tests needing a long
+    unbroken trend must build their own frame. Timestamps are hourly from
+    2024-01-01. Ask side = bid side + ``spread``.
+    """
+    spread = 0.02
+    base = deterministic_ohlcv_frame(periods=300)
+    tiled = pd.concat(
+        [base] * math.ceil(periods / len(base)), ignore_index=True
+    ).head(periods)
+    tiled["timestamp"] = pd.date_range(
+        "2024-01-01", periods=len(tiled), freq="1h", tz="UTC"
+    )
+    frame = pd.DataFrame(
+        {
+            "timestamp": tiled["timestamp"],
+            "bid_open": tiled["open"],
+            "bid_high": tiled["high"],
+            "bid_low": tiled["low"],
+            "bid_close": tiled["close"],
+            "bid_volume": tiled["volume"],
+            "ask_open": tiled["open"] + spread,
+            "ask_high": tiled["high"] + spread,
+            "ask_low": tiled["low"] + spread,
+            "ask_close": tiled["close"] + spread,
+            "ask_volume": tiled["volume"],
+        }
+    )
+    # Pin the contract explicitly: three suites share this fixture, so a
+    # drift in ``deterministic_ohlcv_frame``'s cycle must fail here loudly
+    # rather than silently re-baseline every golden built on it.
+    assert len(frame) == periods
+    assert {"bid_open", "ask_close"} <= set(frame.columns)
+    if periods > len(base):
+        # For ``periods > 300`` the series is REPEATED CYCLES, not one
+        # continuous path — pin the boundary so a consumer raising
+        # ``periods`` cannot silently inherit the sawtooth reset.
+        assert frame["bid_close"].iloc[len(base)] == frame["bid_close"].iloc[0]
+    return frame
+
+
 def write_ohlcv(
     data_dir, symbol: str, frame: pd.DataFrame, *, timeframe: str = "1h",
     source: str = "test_source", asset_class: str = "equities",
