@@ -1094,6 +1094,34 @@ class InternalStrategyRunner:
         if not orders:
             return False
         working = await self._working_order_ids(adapter, deployment)
+        if working is None:
+            # The working list is unprovable, so the sweep is narrowed to
+            # rows that provably reached the broker and the caller keeps the
+            # deployment unmanaged (the sweep reports not-clean, so the
+            # caller says nothing about a retirement). Name the rows the
+            # narrowing dropped: an entry whose broker ack was lost still
+            # rests at the broker and can fill into a position nothing
+            # manages, and an operator chasing that incident needs the ids
+            # without re-reading the ledger - exactly what the kill-switch
+            # halt logs for the same shape.
+            logger.warning(
+                "Pending-entry sweep of a deployment the runner no longer "
+                "manages is narrowed to broker-acknowledged rows",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "reason": reason,
+                        "unacknowledged_pending_entries": [
+                            {
+                                "symbol": str(order.symbol),
+                                "signal_id": str(order.signal_id),
+                            }
+                            for order in orders
+                            if not order.broker_order_id
+                        ],
+                    }
+                },
+            )
         by_symbol = pending_cancel_targets_by_symbol(orders, working)
         if not by_symbol:
             return False
@@ -1178,6 +1206,27 @@ class InternalStrategyRunner:
         if not orphans:
             return
         working = await self._working_order_ids(adapter, deployment)
+        if working is None:
+            # Same narrowing-and-naming as the paused sweep: an orphan whose
+            # broker ack was lost still rests on a symbol the deployment no
+            # longer configures, and nothing else names it.
+            logger.warning(
+                "Orphaned pending-entry sweep is narrowed to "
+                "broker-acknowledged rows",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "unacknowledged_pending_entries": [
+                            {
+                                "symbol": str(order.symbol),
+                                "signal_id": str(order.signal_id),
+                            }
+                            for order in orphans
+                            if not order.broker_order_id
+                        ],
+                    }
+                },
+            )
         by_symbol = pending_cancel_targets_by_symbol(orphans, working)
         if not by_symbol:
             return

@@ -5864,6 +5864,67 @@ def test_ctrader_pending_expiry_that_already_passed_refuses_before_the_wire():
         adapter._build_new_order_request(signal, symbol_id=7, volume=1000)
 
 
+def test_ctrader_pending_sl_tp_are_measured_from_the_resting_trigger() -> None:
+    """#562 pre-mortem/`code-review` blocker: the resting trigger is the
+    distance reference, not the strategy's resolved level.
+
+    The gate rounds a pending trigger onto the instrument's tick and keeps
+    the strategy's *unrounded* level in ``theoretical_price`` as the sizing
+    reference. cTrader sends SL/TP as relative distances from a reference
+    price, so measuring them from the unrounded level puts the broker's stop
+    further from the REAL fill than the sized and validated distance: a stop
+    resting at 100.00 with a stop at 95.00 must send 5.00 (500000 units),
+    not the 5.004 a 100.004 reference would produce.
+    """
+    adapter = _pending_ctrader_request_builder()
+    signal = _pending_live_signal(
+        {
+            "pending_entry_order_type": "stop",
+            # The rounded trigger the gate persisted ...
+            "pending_entry_level": 100.00,
+        },
+        theoretical_price=100.004,
+    )
+
+    request = adapter._build_new_order_request(signal, symbol_id=7, volume=1000)
+
+    assert request.stopPrice == pytest.approx(100.0)
+    assert request.relativeStopLoss == 500_000
+    assert request.relativeTakeProfit == 1_000_000
+
+
+def test_ctrader_wire_builder_refuses_an_undeclared_pending_type() -> None:
+    """Mutation guard (#562): cTrader's wire-builder capability check.
+
+    The entry gate and the runner both refuse an unsupported pending type
+    before the adapter is reached, so the builder's own refusal is defence in
+    depth and nothing else drives it. It must stay: a cTrader adapter that
+    declared no pending capability at all (or a type its bracket classes
+    cannot protect) would otherwise have a STOP/LIMIT request built straight
+    onto the wire with the resting trigger as a stop or limit price and no
+    SL/TP leg behind it.
+    """
+    from live_runner import ctrader_adapter as module
+    from live_runner.pending_entries import pending_entry_spec
+
+    signal = _pending_live_signal(
+        {"pending_entry_order_type": "stop", "pending_entry_level": 105.0}
+    )
+
+    class _NoPendingCapability(module.CTraderLiveAdapter):
+        @property
+        def pending_entry_order_types(self) -> frozenset[str]:
+            return frozenset()
+
+    _module, adapter = _make_ctrader_request_builder_adapter()
+    adapter.__class__ = _NoPendingCapability
+
+    with pytest.raises(ValueError, match="cannot carry protective SL/TP"):
+        adapter._apply_pending_order_type(
+            SimpleNamespace(), signal, pending_entry_spec(signal.metadata)
+        )
+
+
 def test_ctrader_pending_entry_request_carries_the_deployment_label() -> None:
     """#422 + #527: a resting stop/limit entry is still an entry order, so the
     deployment tag rides the wire exactly like a market entry's."""

@@ -5198,6 +5198,67 @@ def test_exit_and_pending_entry_on_one_bar_re_arms(isolated_db, tmp_path) -> Non
     assert sent[1].metadata["pending_entry_order_type"] == "stop"
 
 
+def test_paused_sweep_names_the_unacked_rows_the_narrowing_drops(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 pre-mortem (moderate): a deployment the runner stops managing
+    (here PAUSED) whose pending row never got a broker ack cannot be named
+    by a cancel when the working list is unprovable, so it would stay
+    resting - fillable into a position nothing manages - with nothing
+    saying so. The kill-switch halt already logs those rows by id; the
+    paused sweep must not be quieter than its twin.
+    """
+    import logging
+
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment(status="PAUSED")
+    acked_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action="buy",
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="acked-bo",
+    )
+    unacked_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action="buy",
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="",
+        acknowledge=False,
+    )
+
+    class _WorkingReadDown(PendingCancelRecordingAdapter):
+        async def working_order_ids(self):
+            raise RuntimeError("working orders endpoint down")
+
+    adapter = _WorkingReadDown(
+        {acked_id, "acked-bo"}, pending_entry_order_types=frozenset({"stop", "limit"})
+    )
+    with caplog.at_level(logging.WARNING):
+        _run_with_db(
+            tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+        )
+
+    named = [
+        r
+        for r in caplog.records
+        if "narrowed to broker-acknowledged rows" in r.getMessage()
+    ]
+    assert named, [r.getMessage() for r in caplog.records]
+    data = getattr(named[0], "data", None) or {}
+    assert data["unacknowledged_pending_entries"] == [
+        {"symbol": "AAPL", "signal_id": unacked_id}
+    ]
+    # The acked row is still the one the sweep targets.
+    assert adapter.cancelled == [{acked_id, "acked-bo"}]
+
+
 def test_an_empty_working_id_does_not_make_a_dead_pending_look_resting(
     isolated_db,
 ) -> None:
