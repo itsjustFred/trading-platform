@@ -1142,15 +1142,17 @@ def _run_replay_frame(frame: pd.DataFrame) -> None:
 def test_signal_replay_fill_bar_close_refuses_non_finite() -> None:
     """The entry fill reads ``bar_price(fill_bar, "close")`` — an inf close
     must refuse, not size a position on a fabricated quote."""
+    frame = _replay_frame([INF, 100.5, 100.5])
     with pytest.raises(ValueError, match="close"):
-        _run_replay_frame(_replay_frame([INF, 100.5, 100.5]))
+        _run_replay_frame(frame)
 
 
 def test_signal_replay_end_of_data_close_refuses_non_finite() -> None:
     """The end-of-data exit marks the last bar's close — an inf close must
     refuse instead of booking an infinite PnL."""
+    frame = _replay_frame([100.5, 100.5, INF])
     with pytest.raises(ValueError, match="close"):
-        _run_replay_frame(_replay_frame([100.5, 100.5, INF]))
+        _run_replay_frame(frame)
 
 
 def test_signal_replay_prepare_ohlcv_refuses_boolean_prices() -> None:
