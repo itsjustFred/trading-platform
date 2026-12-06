@@ -494,6 +494,92 @@ def test_unexpected_dir_not_in_summary_is_refused(tmp_path, fake_gh, capsys) -> 
     assert not out.exists() or not any(out.iterdir())
 
 
+def test_result_dir_without_trades_parquet_is_refused(
+    tmp_path, fake_gh, capsys
+) -> None:
+    # The full output set is required: a run killed after stats.json but
+    # before trades.parquet leaves a markers-plus-stats directory that
+    # must not reach --out.
+    fake_gh(
+        artifact_files={
+            "summary.json": _summary(_ARTIFACT_DIR, status="failed"),
+            f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
+            f"{_ARTIFACT_DIR}/result.json": "{}",
+            f"{_ARTIFACT_DIR}/stats.json": "{}",
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "no trades.parquet" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_summary_without_jobs_list_is_refused(tmp_path, fake_gh, capsys) -> None:
+    # A summary.json that cannot index its jobs cannot prove the artifact
+    # is complete — refuse rather than copy an unverifiable tree.
+    fake_gh(
+        artifact_files={
+            "summary.json": '{"run_status": "completed"}\n',
+            f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
+            f"{_ARTIFACT_DIR}/result.json": "{}",
+            f"{_ARTIFACT_DIR}/stats.json": "{}",
+            f"{_ARTIFACT_DIR}/trades.parquet": "PAR1",
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "no jobs list" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_summary_malformed_jobs_entry_is_refused(tmp_path, fake_gh, capsys) -> None:
+    # A jobs entry without a directory name means the index itself is
+    # malformed; silently dropping it could hide a missing result dir.
+    fake_gh(
+        artifact_files={
+            "summary.json": json.dumps(
+                {
+                    "run_status": "completed",
+                    "jobs": [{"directory": _ARTIFACT_DIR}, {"stats": {}}],
+                }
+            )
+            + "\n",
+            f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
+            f"{_ARTIFACT_DIR}/result.json": "{}",
+            f"{_ARTIFACT_DIR}/stats.json": "{}",
+            f"{_ARTIFACT_DIR}/trades.parquet": "PAR1",
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "without a directory name" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_job_json_formatting_is_accepted(tmp_path, fake_gh) -> None:
+    # job.json is compared as a canonical JobSpec payload, not raw text:
+    # the same spec re-serialized with different whitespace/key order is
+    # still one of ours.
+    payload = json.loads(_job_json_payload())
+    reformatted = json.dumps(payload, indent=4, sort_keys=True) + "\n"
+    fake_gh(
+        artifact_files={
+            "summary.json": _summary(_ARTIFACT_DIR),
+            f"{_ARTIFACT_DIR}/job.json": reformatted,
+            f"{_ARTIFACT_DIR}/result.json": "{}",
+            f"{_ARTIFACT_DIR}/stats.json": "{}",
+            f"{_ARTIFACT_DIR}/trades.parquet": "PAR1",
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 0
+    assert (out / _ARTIFACT_DIR / "job.json").is_file()
+
+
 def test_job_output_names_match_sanitize_allowlist() -> None:
     # scripts/ci/sanitize_backtest_results.py enforces the same filename
     # contract on the upload side; the two allowlists must never drift.
