@@ -774,6 +774,35 @@ def test_viewer_live_trades_keep_unknown_commission_unknown(monkeypatch):
         )
 
 
+def test_viewer_live_signals_keep_unknown_commission_unknown(monkeypatch):
+    """The signals payload applies the same known-commission rule as trades."""
+
+    row = {
+        "signal_id": "s",
+        "deployment_id": DEPLOYMENT,
+        "symbol": "BTC/USD",
+        "action": "buy",
+        "signal_metadata": {},
+        "signal_timestamp": datetime(2026, 11, 3, tzinfo=timezone.utc),
+        "execution_timestamp": datetime(2026, 11, 3, tzinfo=timezone.utc),
+    }
+    monkeypatch.setattr(viewer.http_helpers, "list_live_deployments_for_account", lambda _a: [])
+
+    for corrupt in (None, float("nan"), "garbage", "1.5", True, -1.0):
+        row["commission"] = corrupt
+        monkeypatch.setattr(
+            viewer.http_helpers,
+            "list_live_signals_for_deployments",
+            lambda _ids, limit=200, _row=row: [_row],
+        )
+
+        payload = asyncio.run(viewer.http_helpers._live_signals_payload(ACCOUNT))
+
+        assert payload["signals"][0]["commission"] is None, (
+            f"corrupt commission {corrupt!r} must stay unknown, not $0"
+        )
+
+
 def _stats_row(action: str, price: float, qty: float, minute: int, commission: float | None):
     return {
         "symbol": "BTC/USD",

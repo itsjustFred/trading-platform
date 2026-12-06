@@ -258,7 +258,9 @@ def test_unknown_commission_on_open_leg_keeps_net_pnl_complete(monkeypatch):
     assert payload["total_commission"] is None
     # MSFT's closed round trip is fully priced, so net PnL stays complete.
     assert payload["net_pnl_complete"] is True
-    assert payload["missing_reasons"]["total_commission"]
+    # The reason distinguishes a stored-but-unreadable fee from an
+    # unreported one, so the corrupt writer stays findable (G22).
+    assert "rejected as unreadable" in payload["missing_reasons"]["total_commission"]
 
 
 def test_unknown_commission_on_closed_leg_marks_net_pnl_incomplete(monkeypatch):

@@ -532,6 +532,22 @@ def test_quick_stats_keep_undefined_ratios_absent():
     assert payload["max_drawdown_pct"] == 0
 
 
+def test_quick_stats_zero_capital_keeps_return_unknown():
+    """``initial_capital <= 0`` makes the return ratio unmeasurable (G22).
+
+    Dividing by a non-positive capital is not a measured 0% return: both
+    ``total_return`` and ``net_profit_pct`` must publish null.
+    """
+    from viewer import core
+
+    payload = core._quick_stats_and_equity(
+        [{"net_pnl": 50.0}], 0.0, "2021-01-01", "2021-02-01"
+    )
+
+    assert payload["total_return"] is None
+    assert payload["net_profit_pct"] is None
+
+
 def test_quick_stats_keep_undefined_drawdown_absent():
     """A null ``max_drawdown_pct`` is unmeasured, not a measured 0% drawdown.
 

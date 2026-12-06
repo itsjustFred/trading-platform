@@ -1654,6 +1654,9 @@ def test_optional_float_rejects_bool_and_non_finite():
     assert viewer.http_helpers._optional_float("garbage") is None
     assert viewer.http_helpers._optional_float(None) is None
     assert viewer.http_helpers._optional_float(1.5) == 1.5
+    # An int outside float64 range raises OverflowError in float(), not
+    # ValueError: it must degrade to unknown, not crash the endpoint.
+    assert viewer.http_helpers._optional_float(10**5000) is None
 
 
 def test_live_quote_endpoint_returns_404_when_no_data(monkeypatch):
