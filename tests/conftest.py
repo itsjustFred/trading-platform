@@ -692,6 +692,11 @@ def sandboxed_env(
     another tree on the path (the import-origin probe) keeps that shadowing while
     the shim stays in front of it.
 
+    If the shim cannot import this conftest, it fails closed for a child whose
+    interpreter can import ``pytest`` (exit 70, no unguarded run). A no-pytest
+    system-python child cannot import the repo code that reads ``.env`` anyway,
+    so it warns once on stderr and runs unguarded by design (#597 option b).
+
     ``shares_sandbox=False`` is for a child that runs the repo's own suite as a
     pytest process: such a child loads this conftest through pytest, and sharing
     the parent's session directory would give it the parent's session instead of
@@ -796,6 +801,11 @@ def _write_child_sandbox_shim() -> None:
     accounts-env isolation below instead of the suite's eager one. A child that
     starts without this environment (one a test forgot to hand it to) is exactly
     the leak ``tests/test_subprocess_env_contract.py`` fails on.
+
+    If that import fails, the shim decides by interpreter (#597 option b): a
+    child that can import ``pytest`` is suite-capable, so it exits 70 rather
+    than run unguarded; a no-pytest system-python child cannot import the repo
+    code that reads ``.env`` anyway, so it warns once on stderr and runs.
     """
     # Only the parent writes it (see the call site): every child starts from the same bytes,
     # and a child rewriting the file another child is about to import is a race for no gain -
@@ -825,30 +835,63 @@ def _write_child_sandbox_shim() -> None:
         + '") == "'
         + CHILD_SANDBOX_FLAG_VALUE
         + '":\n'
-        "    _repo = os.environ['TP_TEST_REPO_ROOT']\n"
         "    _shim = os.path.dirname(os.path.abspath(__file__))\n"
-        "    _path = os.path.join(_repo, 'tests/conftest.py')\n"
-        "    _spec = importlib.util.spec_from_file_location('tp_test_conftest', _path)\n"
-        "    _module = importlib.util.module_from_spec(_spec)\n"
-        "    sys.modules['tp_test_conftest'] = _module\n"
-        "    sys.modules['tests.conftest'] = _module\n"
-        "    _spec.loader.exec_module(_module)\n"
-        "    # A caller-provided sitecustomize runs after the guard, never before it: this file\n"
-        "    # is first on the child's PYTHONPATH so a stray one cannot pre-empt the audit\n"
-        "    # hook, the .env redirect or the accounts-env guard. The first caller entry that\n"
-        "    # holds one gets it run here, which is the one Python itself would have imported.\n"
-        "    for _entry in os.environ.get('PYTHONPATH', '').split(os.pathsep):\n"
-        "        if _entry in (_shim, _repo):\n"
-        "            continue\n"
-        "        _candidate = os.path.join(_entry, 'sitecustomize.py')\n"
-        "        if os.path.isfile(_candidate):\n"
-        "            _spec = importlib.util.spec_from_file_location(\n"
-        "                'caller_sitecustomize', _candidate\n"
+        "    try:\n"
+        "        _repo = os.environ['TP_TEST_REPO_ROOT']\n"
+        "        _path = os.path.join(_repo, 'tests/conftest.py')\n"
+        "        _spec = importlib.util.spec_from_file_location('tp_test_conftest', _path)\n"
+        "        _module = importlib.util.module_from_spec(_spec)\n"
+        "        sys.modules['tp_test_conftest'] = _module\n"
+        "        sys.modules['tests.conftest'] = _module\n"
+        "        _spec.loader.exec_module(_module)\n"
+        "    except Exception as _guard_error:\n"
+        "        # sitecustomize only prints an exception and the child runs anyway,\n"
+        "        # so the fail-closed decision is made here (#597 option b). A child\n"
+        "        # that can import pytest is suite-capable and must not run\n"
+        "        # unguarded; a no-pytest system-python child cannot import the repo\n"
+        "        # code that reads `.env` anyway, so it warns once and runs.\n"
+        "        try:\n"
+        "            import pytest  # noqa: F401\n"
+        "        except Exception:\n"
+        "            _pytest_importable = False\n"
+        "        else:\n"
+        "            _pytest_importable = True\n"
+        "        _message = (\n"
+        "            'tests/conftest.py failed to load in a sandboxed child '\n"
+        "            f'({_guard_error!r}); '\n"
+        "        )\n"
+        "        if _pytest_importable:\n"
+        "            _message += 'refusing to run unguarded'\n"
+        "        else:\n"
+        "            _message += (\n"
+        "                'system-python children are unguarded by design: they cannot '\n"
+        "                'import the repo code that reads `.env`'\n"
         "            )\n"
-        "            _module = importlib.util.module_from_spec(_spec)\n"
-        "            sys.modules['caller_sitecustomize'] = _module\n"
-        "            _spec.loader.exec_module(_module)\n"
-        "            break\n",
+        "        try:\n"
+        "            sys.stderr.write(_message + '\\n')\n"
+        "            sys.stderr.flush()\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "        if _pytest_importable:\n"
+        "            os._exit(70)\n"
+        "    else:\n"
+        "        # A caller-provided sitecustomize runs after the guard, never before it:\n"
+        "        # this file is first on the child's PYTHONPATH so a stray one cannot\n"
+        "        # pre-empt the audit hook, the .env redirect or the accounts-env guard.\n"
+        "        # The first caller entry that holds one gets it run here, which is the\n"
+        "        # one Python itself would have imported.\n"
+        "        for _entry in os.environ.get('PYTHONPATH', '').split(os.pathsep):\n"
+        "            if _entry in (_shim, _repo):\n"
+        "                continue\n"
+        "            _candidate = os.path.join(_entry, 'sitecustomize.py')\n"
+        "            if os.path.isfile(_candidate):\n"
+        "                _spec = importlib.util.spec_from_file_location(\n"
+        "                    'caller_sitecustomize', _candidate\n"
+        "                )\n"
+        "                _module = importlib.util.module_from_spec(_spec)\n"
+        "                sys.modules['caller_sitecustomize'] = _module\n"
+        "                _spec.loader.exec_module(_module)\n"
+        "                break\n",
         encoding="utf-8",
     )
 
