@@ -413,6 +413,35 @@ so a crash mid-write never leaves a partial file behind.
   `run_jobs` deduplicates jobs on their full canonical payload across all
   input specs: two specs expanding to an identical single job run once.
 
+## Viewer dispatch (#556)
+
+`POST /api/backtests/run` (`viewer/routers/backtests.py::run_backtest`) still spawns a
+child process per request — task bookkeeping, the stdout watchdog and the
+`PROGRESS:`/`Saved to:` contract are unchanged — but the child command is
+now chosen per request:
+
+- `runner/job_viewer.py::viewer_job_spec` is the expressibility gate. When
+  the request maps onto a spec without changing semantics — native engine,
+  exactly one symbol, explicit `start`/`end`, a registry strategy, and an
+  OHLCV source whose two-sided frame the pinned manifest covers — the
+  viewer writes the spec to a temp file and runs
+  `python -m runner.job_viewer run --spec <file> --name <slug> --data-dir
+  <dir> --backtests-dir <dir> --strategies-dir <dir> --progress-stdout`.
+  The child calls `runner.job.run_job` (with a `progress_callback` added
+  for this path) and then persists the same artifact contract
+  `runner.cli run` produces: `<name>_<ts>.trades.json` under
+  `BACKTESTS_DIR`, a best-effort SQLite row, and the `Saved to:` log line
+  the viewer parses for `backtest_id`.
+- Everything else keeps `python -m runner.cli run`. The gate declines
+  *closed*: multi-symbol requests (a spec expands symbols into separate
+  single-capital jobs — not the shared-capital run requested), non-native
+  engines, empty/auto-detected dates, a non-empty `data_source` (the `run`
+  subcommand has no such flag), single-price feeds (`fills: bid_ask` is
+  enforced, never degraded), non-registry strategy paths, signal
+  processors, and any value `JobSpec` validation rejects. Cost
+  declarations keep riding inside `parameters` verbatim on both paths —
+  `BacktestRunRequest` carries no dedicated fee/slippage fields.
+
 ## CLI
 
 ```bash
