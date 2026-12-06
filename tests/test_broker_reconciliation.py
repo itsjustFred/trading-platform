@@ -5419,3 +5419,23 @@ def test_list_live_broker_position_attributions(isolated_db) -> None:
         {(signal_a, DEPLOYMENT_ID, 101), (signal_b, deployment_b, 102)}
     )
     assert all(triple[2] > 0 for triple in triples)
+
+
+def test_the_skip_page_gate_matches_the_adapters_negative_cache() -> None:
+    """Two constants, one cadence, pinned to each other.
+
+    ``POSITION_SKIP_RELOG_SECONDS`` bounds how often the reconciler re-pages a
+    skipped per-position pass, and ``_ACCOUNT_TYPE_RETRY_SECONDS`` bounds how
+    long the cTrader adapter negatively caches an unreadable account type. They
+    are calibrated against each other in the comments, but a comment cannot
+    hold two numbers together: retuning one alone either floods the ops channel
+    (the gate shorter than the adapter's retry window, so every retry pages
+    again) or silences a skip early (the gate longer, so an unreadable account
+    type goes quiet before the adapter asks again). Neither is a wrong trade,
+    but an operator's only signal that the per-position check has stopped
+    running arrives through exactly this page.
+    """
+    from live_runner.broker_reconciliation import POSITION_SKIP_RELOG_SECONDS
+    from live_runner.ctrader_adapter import _ACCOUNT_TYPE_RETRY_SECONDS
+
+    assert POSITION_SKIP_RELOG_SECONDS == _ACCOUNT_TYPE_RETRY_SECONDS
