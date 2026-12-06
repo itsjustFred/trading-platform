@@ -441,12 +441,24 @@ def _backup_json_files(backtests_dir: Path, backup_dir: Path) -> int:
 
 
 def _restore_json_backups(backtests_dir: Path, backup_dir: Path) -> int:
+    """Copy the snapshotted artifacts back and drop what the snapshot never had.
+
+    The corpus was purged before the run, so restoring means putting the
+    snapshot state back exactly: artifacts written after the snapshot (a
+    failed strategy's leftover) are not in the backup and must not survive,
+    or the restored corpus carries a backtest the snapshot never held — which
+    the next startup migration imports.
+    """
     source_dir = backup_dir / "backtests"
     if not source_dir.exists():
         return 0
     backtests_dir.mkdir(parents=True, exist_ok=True)
+    snapshoted_names = {entry.name for entry in source_dir.glob(TRADES_JSON_GLOB)}
+    for stale in backtests_dir.glob(TRADES_JSON_GLOB):
+        if stale.name not in snapshoted_names:
+            stale.unlink()
     restored = 0
-    for path in source_dir.glob(TRADES_JSON_GLOB):
+    for path in sorted(source_dir.glob(TRADES_JSON_GLOB)):
         shutil.copy2(path, backtests_dir / path.name)
         restored += 1
     return restored
@@ -520,7 +532,9 @@ def restore_backups(backup_dir: Path, *, data_dir: Path | None = None) -> tuple[
         print(f"Restoring SQLite snapshot: {backup_db}")
         _restore_sqlite_backup(db_path, backup_db)
         sqlite_restored = 1
-    json_restored = _restore_json_backups(resolved_data_dir / "backtests", resolved_backup_dir)
+    json_restored = _restore_json_backups(
+        resolved_data_dir / "backtests", resolved_backup_dir
+    )
     return sqlite_restored, json_restored
 
 
@@ -561,7 +575,10 @@ def plan_regeneration(
     live corpus — counting them afterwards always yields 0.
     """
     resolved_data_dir = DATA_DIR
-    backtests_dir = resolved_data_dir / "backtests"
+    # Derived from the same binding as the store's ``BACKTESTS_DIR``: a test
+    # that patches only one of the two must not split the corpus root from
+    # the artifacts it counts and purges.
+    backtests_dir = BACKTESTS_DIR
     plan = RegenerationPlan(
         sqlite_backtests=_count_sqlite_backtests(),
         json_backtests=len(list(backtests_dir.glob(TRADES_JSON_GLOB)))
@@ -779,7 +796,18 @@ def _run_strategy(
         result = engine.run(config, str(strategy_path))
         result.stats = {**(result.stats or {}), **compute_stats_for_result(result)}
         output_name = f"{result.meta.id}.trades.json"
-        backtest_store.save(result, path=backtests_dir / output_name)
+        try:
+            backtest_store.save(result, path=backtests_dir / output_name)
+        except backtest_store.BacktestSqlitePersistError as exc:
+            # The artifact lands before the row is written, so a failed
+            # SQLite half has already left a JSON file behind. The run counts
+            # as failed (the failure is reported below), so the artifact must
+            # go with it: a failed strategy's JSON would otherwise be imported
+            # by the next startup ``migrate_json_to_sqlite`` as a backtest the
+            # run never produced, and a corpus restore would keep it as an
+            # extra entry the corpus never had.
+            (backtests_dir / output_name).unlink(missing_ok=True)
+            raise BacktestRunError(f"{strategy_name}: run failed ({exc})") from exc
     except (
         OSError,
         RuntimeError,

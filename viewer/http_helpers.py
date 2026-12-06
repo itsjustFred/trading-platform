@@ -1366,6 +1366,30 @@ def _ensure_backtest_meta_cache() -> None:
             return
     _refresh_backtest_meta_cache()
 
+def _import_artifact_row(result: BacktestResult | None) -> None:
+    """Back-fill the SQLite row of a finished run whose child write failed.
+
+    A runner child writes the artifact and the SQLite row in two steps; when
+    its row write fails (most plausibly a locked database under contention
+    with the viewer) the run still succeeded, and before the explicit
+    back-fill the task's result link answered 404 and dropped out of the list
+    until the viewer restarted. Reads stay read-only, so this lives on the
+    write path only, and the store's import is a no-op once a row exists.
+
+    A failure here is logged, never fatal: the run already succeeded, and the
+    startup ``migrate_json_to_sqlite`` pass can still import the artifact.
+    """
+    if result is None:
+        return
+    try:
+        backtest_store.import_artifact(result)
+    except Exception as exc:
+        backtest_id = str(getattr(result.meta, "id", "") or "")
+        logger.warning(
+            "Could not import backtest %s into SQLite: %s", backtest_id, exc, exc_info=True
+        )
+
+
 def _resolve_backtest_output_id(output_path: str) -> tuple[str, str]:
     """Map a 'saved to' path to (output_path, backtest_id) for a trades result file."""
     if not output_path:
@@ -1380,6 +1404,9 @@ def _resolve_backtest_output_id(output_path: str) -> tuple[str, str]:
             meta_id = str(getattr(loaded_result.meta, "id", "") or "").strip()
             if meta_id:
                 backtest_id = meta_id
+            # The run wrote an artifact; if its own SQLite write failed, the
+            # row is imported here instead of on a read.
+            _import_artifact_row(loaded_result)
     return output_path, backtest_id
 
 def _update_saved_backtest(

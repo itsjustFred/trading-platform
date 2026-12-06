@@ -1690,6 +1690,39 @@ def test_main_load_result_never_reads_outside_backtests_dir(monkeypatch, tmp_pat
     assert calls == [str((backtests_dir / "real.trades.json").resolve())]
 
 
+def test_run_output_id_imports_artifact_row_when_child_write_failed(
+    isolated_db, monkeypatch, tmp_path
+):
+    """A viewer run whose child SQLite write failed stays visible (S04 fix).
+
+    ``runner.cli run`` names the artifact ``{strategy}_{ts}.trades.json``
+    while the id it stamps is ``native-{strategy}-{ts}``, so the run task
+    resolves its result link from the artifact's own meta. The child writes
+    the artifact and the SQLite row in two steps; when the row write fails
+    (most plausibly a locked database under contention with the viewer) the
+    run still succeeded, and before this fix the task's ``backtest_id``
+    answered 404 — and vanished from the list — until the viewer restarted.
+
+    The read path is read-only, so the write path back-fills the row instead.
+    """
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(viewer.http_helpers, "BACKTESTS_DIR", backtests_dir)
+
+    result = _trades_result("native-demo-20260101-120000")
+    artifact = backtests_dir / "demo_20260101-120000.trades.json"
+    result.save(artifact)
+
+    output_path, backtest_id = viewer.http_helpers._resolve_backtest_output_id(str(artifact))
+
+    assert output_path == str(artifact)
+    assert backtest_id == "native-demo-20260101-120000"
+    # The row the child failed to write is back-filled, so the result link,
+    # the trades/stats reads and the list entry all resolve instead of 404ing.
+    assert shared.backtest_store.load_backtest_metadata_row(backtest_id) is not None
+    assert viewer.http_helpers._load_result(backtest_id) is not None
+
+
 def test_load_result_json_fallback_never_writes_sqlite(isolated_db, monkeypatch, tmp_path):
     """The ``_load_result`` JSON fallback is read-only (S04/VIEW-D02).
 

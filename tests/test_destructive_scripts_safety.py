@@ -280,6 +280,89 @@ def _write_sizing_strategy(tmp_path: Path, parameters: dict) -> Path:
     return strategy_path
 
 
+def test_restore_json_backups_removes_artifacts_the_snapshot_never_had(
+    isolated_db, monkeypatch, tmp_path
+):
+    """"Previous corpus restored" must mean exactly the previous corpus.
+
+    The restore copies the snapshot back; a JSON artifact written after the
+    snapshot (a failed strategy's leftover, or a partial success before the
+    whole batch failed) is not in the backup, so leaving it in place leaves
+    the corpus with an entry the backup never had — one the next startup
+    migration imports.
+    """
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir(parents=True)
+    backup_dir = tmp_path / "backup"
+    (backup_dir / "backtests").mkdir(parents=True)
+    (backup_dir / "backtests" / "bt-seed.trades.json").write_text("{}", encoding="utf-8")
+    (backtests_dir / "bt-seed.trades.json").write_text("{}", encoding="utf-8")
+    # Written after the snapshot: a failed strategy's leftover artifact.
+    (backtests_dir / "bt-failed-orphan.trades.json").write_text("{}", encoding="utf-8")
+
+    restored = script._restore_json_backups(backtests_dir, backup_dir)
+
+    assert restored == 1
+    assert sorted(path.name for path in backtests_dir.glob("*.trades.json")) == [
+        "bt-seed.trades.json"
+    ]
+
+
+def test_regenerate_sqlite_failure_leaves_no_orphan_artifact(
+    isolated_db, monkeypatch, tmp_path
+):
+    """A SQLite failure after the artifact write must leave no orphan JSON.
+
+    The store writes the artifact first, so a failing SQLite write raises
+    ``BacktestSqlitePersistError`` with the artifact already on disk. The
+    script counts the strategy as failed — and must remove the artifact it
+    just wrote, or the run reports a failure while the next startup
+    migration imports that same artifact as a backtest.
+    """
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = tmp_path / "backtests"
+    strategy_path = _write_sizing_strategy(tmp_path, {})
+
+    monkeypatch.setattr(script, "get_engine", lambda _name: object())
+    monkeypatch.setattr(script, "build_backtest_config", lambda request, *, engine=None: object())
+    monkeypatch.setattr(script, "compute_stats_for_result", lambda _result: {})
+
+    class _FakeEngine:
+        def validate_config(self, _config):
+            return []
+
+        def run(self, _config, _strategy_path):
+            return _result("native-sized-demo-20240101-000000")
+
+    monkeypatch.setattr(script, "get_engine", lambda _name: _FakeEngine())
+
+    def boom(_result):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(_backtest_store, "save_result_to_sqlite", boom)
+
+    entry = {
+        "engine": "native",
+        "strategy": "sized_demo",
+        "symbol": "EURUSD",
+        "timeframe": "1h",
+        "start": "2024-01-01",
+        "end": "2024-01-31",
+    }
+    with pytest.raises(script.BacktestRunError, match="sized_demo: run failed"):
+        script._run_strategy(
+            entry,
+            strategy_path,
+            data_dir=tmp_path,
+            backtests_dir=backtests_dir,
+        )
+
+    assert list(backtests_dir.glob("*.trades.json")) == []
+
+
 @pytest.mark.parametrize(
     ("parameters", "expected_risk_pct"),
     [

@@ -17,8 +17,8 @@ from shared.backtest_store import (
     BacktestSqlitePersistError,
     artifact_path,
     backtests_dir,
+    import_artifact,
     load,
-    load_path,
     save,
 )
 from shared.models import BacktestMeta, BacktestResult, EquityPoint
@@ -119,19 +119,38 @@ def test_load_by_id_is_read_only(isolated_db, tmp_path: Path) -> None:
     assert backtest_store.load_backtest_result("bt-load-id") is None
 
 
-def test_load_path_by_explicit_path(isolated_db, tmp_path: Path) -> None:
-    result = _result("bt-load-path")
-    target = tmp_path / "elsewhere" / "named.trades.json"
-    result.save(target)
+def test_import_artifact_writes_row_only_when_missing(isolated_db, tmp_path: Path) -> None:
+    """The explicit JSON→SQLite back-fill: idempotent, never re-writes a row.
 
-    loaded = load_path(target)
+    A runner child writes the artifact and the SQLite row in two steps; when
+    its row write fails (a locked database under contention) the artifact is
+    the only copy left, and the run still succeeded — so the write path (never
+    a read) imports it. A row that already exists is left alone: it is the
+    authoritative copy, and an import must not overwrite database-side edits
+    or re-write a row the child wrote correctly.
+    """
+    result = _result("bt-import")
+    result.save(backtests_dir() / "bt-import.trades.json")
 
-    assert loaded is not None
-    assert loaded.meta.id == "bt-load-path"
-    # A string is always an id to ``load``, never a path — a path-shaped
-    # string is refused by the containment check instead of being read
-    # unconstrained.
-    assert load(str(target)) is None
+    assert import_artifact(result) is True
+    assert backtest_store.load_backtest_result("bt-import") is not None
+
+    assert import_artifact(result) is False
+
+    edited = _result("bt-import")
+    edited.stats = {"sharpe_ratio": 9.0}
+    assert import_artifact(edited) is False
+    reloaded = backtest_store.load_backtest_result("bt-import")
+    assert reloaded is not None
+    assert reloaded.stats["sharpe_ratio"] == 1.0
+
+
+def test_import_artifact_ignores_a_blank_id(isolated_db) -> None:
+    """Nothing to import without an id: a no-op, not a crash."""
+    result = _result("bt-blank")
+    result.meta.id = "   "
+
+    assert import_artifact(result) is False
 
 
 def test_load_missing_and_unsafe_ids_return_none(tmp_path: Path) -> None:

@@ -2026,7 +2026,13 @@ def _load_base_backtest(backtest_id: str) -> BacktestResult:
     # id resolves to None instead of joining a path outside BACKTESTS_DIR.
     loaded = backtest_store.load(backtest_id, backtests_dir=BACKTESTS_DIR)
     if loaded is None:
-        raise FileNotFoundError(f"Base backtest {backtest_id!r} not found")
+        # The resolved candidate stays in the message: an operator chasing a
+        # "not found" needs where the loader looked, not just the id. An
+        # unsafe/contained-refused id has no candidate at all — say that
+        # instead of inventing a path the store never resolved.
+        resolved = backtest_store.artifact_path(backtest_id, backtests_dir=BACKTESTS_DIR)
+        detail = f" (looked at {resolved})" if resolved is not None else ""
+        raise FileNotFoundError(f"Base backtest {backtest_id!r} not found{detail}")
     return loaded
 
 

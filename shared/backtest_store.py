@@ -65,10 +65,9 @@ from shared.paths import (
 logger = get_logger("database")
 
 
-#: The single backtests artifact directory. Bound at import like every other
-#: dir constant; callers that must follow a redirected ``DATA_DIR`` (test
-#: sandboxes, ``set_data_dir``) use :func:`backtests_dir`, which resolves it
-#: at call time.
+#: The single backtests artifact directory. Every former definition imports
+#: this one, and code that must follow a redirected ``DATA_DIR`` (test
+#: sandboxes, ``set_data_dir``) calls :func:`backtests_dir` instead.
 BACKTESTS_DIR = _db_core.DATA_DIR / "backtests"
 
 BACKTEST_TRADES_SUFFIX = ".trades.json"
@@ -352,8 +351,9 @@ def load(
     This is the artifact reader only: the SQLite row is
     :func:`load_backtest_result`'s job, and callers that want "DB first,
     artifact fallback" compose the two — which is exactly what the viewer's
-    ``_load_result`` does. For an explicit filesystem path (operator/CLI
-    callers that already own the path) use :func:`load_path`.
+    ``_load_result`` does. There is deliberately no by-path reader: everything
+    the store serves is either a row or a contained artifact, and an id that
+    resolves outside the tree is refused rather than read.
     """
     path = artifact_path(backtest_id, backtests_dir=backtests_dir)
     if path is None or not path.is_file():
@@ -361,15 +361,29 @@ def load(
     return BacktestResult.load(path, root=_resolve_backtests_dir(backtests_dir))
 
 
-def load_path(path: str | Path) -> BacktestResult:
-    """Read a backtest artifact from an explicit path.
+def import_artifact(result: BacktestResult) -> bool:
+    """Write the SQLite row for an artifact that has none; return whether it did.
 
-    The same contract as ``BacktestResult.load`` without a ``root``: the
-    caller owns the path (CLI/operator use). Anything derived from a
-    client-supplied id must go through :func:`load` instead, which confines
-    the read to the backtests tree.
+    The explicit JSON→SQLite back-fill for artifacts that appear after
+    startup. A runner child writes the artifact and the row in two steps; when
+    its row write fails (most plausibly a locked database under contention
+    with the viewer) the run still succeeded and the artifact is the only copy
+    left, so the write path — never a read — imports it here.
+
+    Idempotent and non-destructive: a row that already exists is left exactly
+    as it is, so calling it after every run cannot overwrite database-side
+    edits (notes, tags, renames) or re-write a row the child wrote correctly.
+    Reads never call this; ``migrate_json_to_sqlite`` covers the startup pass.
     """
-    return BacktestResult.load(path)
+    backtest_id = str(result.meta.id or "").strip()
+    if not backtest_id:
+        return False
+    init_db()
+    with get_session() as session:
+        if session.get(BacktestRecord, backtest_id) is not None:
+            return False
+    save_result_to_sqlite(result)
+    return True
 
 
 

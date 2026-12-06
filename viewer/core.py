@@ -274,12 +274,13 @@ def _contained_asset_path(base_dir: Path, asset_id: object, suffix: str) -> Path
 def _contained_backtest_result_path(backtest_id: object) -> Path | None:
     """The ``{id}.trades.json`` path for a client-supplied backtest id, or None.
 
-    Same contract as the viewer's asset-path containment (#222/#155): the id
-    must be a single safe path segment, and the resolved candidate must be a
-    direct child of the resolved ``BACKTESTS_DIR`` with no symlink in the way,
-    so an id can never resolve a read outside the backtests tree (#230).
+    The store owns the backtests path (#230 containment, same
+    ``safe_path_segment`` + ``safe_join(..., refuse_symlinks=True)`` contract
+    the viewer's asset-path helper applies), so backtest ids resolve through
+    ``shared.backtest_store.artifact_path`` rather than a second
+    implementation. Non-backtest assets keep :func:`_contained_asset_path`.
     """
-    return _contained_asset_path(BACKTESTS_DIR, backtest_id, ".trades.json")
+    return backtest_store.artifact_path(backtest_id, backtests_dir=BACKTESTS_DIR)
 
 
 def _load_result(backtest_id: str) -> BacktestResult | None:

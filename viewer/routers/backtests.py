@@ -1668,7 +1668,9 @@ async def rename_backtest(backtest_id: str, payload: _vh.NameUpdateRequest) -> d
     _vh.BACKTESTS_DIR.mkdir(parents=True, exist_ok=True)
     # The write side of the same id→path join the loader contains (#230): a
     # stored row loaded by id must never be written outside BACKTESTS_DIR.
-    output_path = _vh._contained_asset_path(_vh.BACKTESTS_DIR, backtest_id, _vh.BACKTEST_TRADES_SUFFIX)
+    # The store owns the backtests path, so the rename routes through it
+    # instead of a second containment implementation.
+    output_path = backtest_store.artifact_path(backtest_id, backtests_dir=_vh.BACKTESTS_DIR)
     if output_path is None:
         raise HTTPException(status_code=400, detail="Invalid backtest id")
     try:
@@ -2916,6 +2918,13 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
                     )
                 if returncode == 0:
                     report_stage(handle, percent=96.0, message=_vh.SAVING_RESULTS_MESSAGE)
+                    # Re-resolve on the finish path too: the child's SQLite
+                    # write may have failed while the artifact landed, and
+                    # the database may have been locked at the moment the
+                    # "Saved to:" line was parsed. The import is idempotent,
+                    # so a child that wrote its row correctly is untouched.
+                    if output_path:
+                        output_path, backtest_id = _vh._resolve_backtest_output_id(output_path)
                     result_payload = {
                         "output_path": output_path or None,
                         "backtest_id": backtest_id or None,
