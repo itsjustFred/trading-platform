@@ -4337,7 +4337,7 @@ def test_pending_entry_expiry_bars_one_dies_after_one_closed_bar(
     adapter = _resting_adapter([order])
     _patch_pending_ledger(monkeypatch, [order])
     path = _strategy_file(tmp_path, META)
-    sent, submit = _collect()
+    _sent, submit = _collect()
     runner = _runner(submit, path=path, module=_module_with(_pending_entry_strategy))
 
     # Inside the window (one bar later, a moment before the second bar closes)
