@@ -89,6 +89,23 @@ export function fillPriceIsUsable(
   return typeof price === "number" && Number.isFinite(price) && price > 0;
 }
 
+/**
+ * The PnL a closed-trade row may claim: the first finite candidate, but only
+ * when the fill's price is usable. An unpriced or mispriced fill
+ * (`sent_bad`/`absent`/`derived_unavailable`, or a stored 0.0) has no
+ * measurable PnL, whatever the signal metadata happens to carry (#124, G22).
+ */
+export function resolveTradePnl(
+  fill: Pick<PricedFill, "actual_price" | "actual_price_observed">,
+  ...candidates: readonly (number | null)[]
+): number | null {
+  if (!fillPriceIsUsable(fill)) return null;
+  for (const candidate of candidates) {
+    if (candidate !== null && Number.isFinite(candidate)) return candidate;
+  }
+  return null;
+}
+
 export interface RealizedTradeStats extends RealizedStats {
   /** False when any buy/sell fill has real quantity at an unknown price. */
   complete: boolean;

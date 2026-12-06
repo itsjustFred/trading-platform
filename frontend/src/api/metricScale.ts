@@ -17,9 +17,10 @@
  * Every payload declares EVERY key, either with its unit or as
  * "not-applicable" when that payload does not emit the key at all. The
  * `satisfies` clause makes a missing key a compile error, so a new key cannot
- * slip past a payload that never declared it, and
- * `tests/test_metric_scale_contract.py` parses this file and probes the
- * matching backend producer for every non-"not-applicable" cell.
+ * slip past a payload that never declared it.
+ * `frontend/tests/metricScale.test.ts` pins the declared cells, and
+ * `tests/test_backtest_grid.py` pins the matrix-grid producer's units to the
+ * `matrix_grid` row of this table.
  */
 
 export type PercentScale = "fraction" | "points";

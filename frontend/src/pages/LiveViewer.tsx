@@ -49,7 +49,7 @@ import { TradeTable, type TradeTableRow } from "../components/TradeTable";
 
 type AccountHeaderStats = {
   balance: number;
-  equity: number;
+  equity: number | null;
   totalPnl: MetricValue;
   dailyPnl: MetricValue;
   dailyPnlPct: number | null;
@@ -351,25 +351,43 @@ export function LiveViewerPage() {
 
   const headerStats = useMemo<AccountHeaderStats>(() => {
     const currentBalance = account?.balance ?? 0;
+    // An open position whose unrealized P&L the broker did not state is
+    // unknown, not zero: it makes equity and the P&L totals unknown too
+    // (G22), the same rule the closed-trade leg already follows.
+    const unknownUnrealizedCount = positions.filter(
+      (position) => position.unrealized_pnl === null,
+    ).length;
     const currentEquity =
-      positions.length > 0
-        ? currentBalance + positions.reduce((sum, item) => sum + asFinite(item.unrealized_pnl, 0), 0)
-        : currentBalance;
+      positions.length === 0
+        ? currentBalance
+        : unknownUnrealizedCount > 0
+          ? null
+          : currentBalance +
+            positions.reduce((sum, item) => sum + asFinite(item.unrealized_pnl, 0), 0);
     // A trade whose exit price was unknown maps to pnl: null; summing it as
     // zero would report a smaller, wrong-looking total as if it were real
     // (#124). One unknown PnL makes the whole reduction unknown (G22).
     const unknownPnlCount = trades.filter((row) => row.pnl === null).length;
-    const pnlMissingReason =
-      unknownPnlCount > 0
-        ? `${unknownPnlCount} closed trade(s) have an unknown exit price`
-        : null;
+    const missingReasons: string[] = [];
+    if (unknownPnlCount > 0) {
+      missingReasons.push(`${unknownPnlCount} closed trade(s) have an unknown exit price`);
+    }
+    if (unknownUnrealizedCount > 0) {
+      missingReasons.push(
+        `${unknownUnrealizedCount} open position(s) have an unknown unrealized P&L`,
+      );
+    }
+    const pnlMissingReason = missingReasons.length > 0 ? missingReasons.join("; ") : null;
     const realizedPnl =
       unknownPnlCount > 0
         ? null
         : trades.reduce((sum, row) => sum + asFinite(row.pnl, 0), 0);
-    const unrealizedPnl = positions.reduce((sum, row) => sum + asFinite(row.unrealized_pnl, 0), 0);
+    const unrealizedPnl =
+      unknownUnrealizedCount > 0
+        ? null
+        : positions.reduce((sum, row) => sum + asFinite(row.unrealized_pnl, 0), 0);
     const totalPnl =
-      realizedPnl === null ? null : realizedPnl + unrealizedPnl;
+      realizedPnl === null || unrealizedPnl === null ? null : realizedPnl + unrealizedPnl;
 
     const now = Date.now();
     const oneDayAgo = now - 24 * 60 * 60 * 1000;
@@ -470,7 +488,15 @@ export function LiveViewerPage() {
           }}
         >
           <HeaderStatCard label="Balance" value={formatUsd(headerStats.balance)} />
-          <HeaderStatCard label="Equity" value={formatUsd(headerStats.equity)} />
+          <HeaderStatCard
+            label="Equity"
+            value={formatUsd(headerStats.equity)}
+            title={
+              headerStats.equity === null
+                ? "an open position has an unknown unrealized P&L"
+                : undefined
+            }
+          />
           <HeaderStatCard
             label="Daily P&L"
             value={
@@ -596,12 +622,12 @@ export function LiveViewerPage() {
                     <MiniMetric
                       label="P&L"
                       value={formatSignedUsd(position.unrealized_pnl)}
-                      tone={position.unrealized_pnl >= 0 ? "positive" : "negative"}
+                      tone={unrealizedPnlTone(position.unrealized_pnl)}
                     />
                     <MiniMetric
                       label="P&L%"
                       value={formatSignedPercent(calcPnlPercent(position))}
-                      tone={position.unrealized_pnl >= 0 ? "positive" : "negative"}
+                      tone={unrealizedPnlTone(position.unrealized_pnl)}
                     />
                   </div>
                 </button>
@@ -1270,13 +1296,19 @@ function formatTableTime(value: string): string {
   return new Date(parsed).toISOString().slice(0, 19).replace("T", " ");
 }
 
-function calcPnlPercent(position: LivePosition): number {
+function unrealizedPnlTone(value: number | null): "neutral" | "positive" | "negative" {
+  if (value === null) return "neutral";
+  return value >= 0 ? "positive" : "negative";
+}
+
+function calcPnlPercent(position: LivePosition): number | null {
+  if (position.unrealized_pnl === null) return null;
   const entry = asFinite(position.entry_price, 0);
   const qty = Math.abs(asFinite(position.qty, 0));
   if (entry <= 0 || qty <= 0) return 0;
   const notional = entry * qty;
   if (notional <= 0) return 0;
-  return (asFinite(position.unrealized_pnl, 0) / notional) * 100;
+  return (position.unrealized_pnl / notional) * 100;
 }
 
 function formatCountdown(totalSeconds: number): string {

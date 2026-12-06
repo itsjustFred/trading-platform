@@ -437,6 +437,42 @@ def test_read_backtest_stats_exposes_canonical_keys(tmp_path):
     assert poisoned_stats["net_profit_pct"] is None
 
 
+def test_read_backtest_stats_units_match_the_matrix_grid_contract(tmp_path):
+    """Pin the units the frontend's ``matrix_grid`` payload declares (G22).
+
+    ``frontend/src/api/metricScale.ts`` declares ``net_profit_pct`` "points"
+    and ``win_rate``/``cagr``/``max_drawdown_pct``/``psr`` "fraction" for the
+    matrix-grid artifact, and ``scripts/generate_matrix_grid_overview.py``
+    passes these values through unscaled. If the producer's units drift, the
+    strategy-selection grid prints 100x-off percents as measured values with
+    no error — this is the producer half of that pin.
+    """
+    path = tmp_path / "run.trades.json"
+    path.write_text(
+        json.dumps(
+            {
+                "meta": {"id": "run-units"},
+                "trades": [{}],
+                "stats": {
+                    "total_return": 0.05,
+                    "win_rate": 0.6,
+                    "cagr": 0.1,
+                    "max_drawdown_pct": 0.2,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    stats = bg.read_backtest_stats(path)
+    # total_return stays a fraction; net_profit_pct is derived as points.
+    assert stats["total_return"] == pytest.approx(0.05)
+    assert stats["net_profit_pct"] == pytest.approx(5.0)
+    # The rest pass through as the canonical fractions the frontend declares.
+    assert stats["win_rate"] == pytest.approx(0.6)
+    assert stats["cagr"] == pytest.approx(0.1)
+    assert stats["max_drawdown_pct"] == pytest.approx(0.2)
+
+
 def test_missing_data_fails_only_that_cell(monkeypatch, tmp_path):
     """CodeRabbit (cycle 2, critical): a cell whose data cannot be resolved must
     produce a failed cell record — not raise out of run_one_backtest and abort

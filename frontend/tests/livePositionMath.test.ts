@@ -5,6 +5,7 @@ import {
   applyFillToPosition,
   calculateRealizedTradeStats,
   fillPriceIsUsable,
+  resolveTradePnl,
 } from "../src/lib/livePositionMath.ts";
 import type { PositionState } from "../src/lib/livePositionMath.ts";
 
@@ -156,6 +157,25 @@ test("fillPriceIsUsable rejects a verdict it does not know", () => {
   assert.equal(fillPriceIsUsable(trade("buy", 100, 1, 1, "observd")), false);
   assert.equal(fillPriceIsUsable(trade("buy", 100, 1, 1, "")), false);
   assert.equal(fillPriceIsUsable(trade("buy", 100, 1, 1, "something_new")), false);
+});
+
+test("resolveTradePnl takes the first finite candidate for a priced fill", () => {
+  const fill = trade("sell", 110, 1, 2);
+  assert.equal(resolveTradePnl(fill, Number.NaN, 42.5, 7), 42.5);
+  assert.equal(resolveTradePnl(fill, null, null), null);
+});
+
+test("resolveTradePnl refuses a PnL for an unusable price even with metadata", () => {
+  // A sent_bad fill stored at 0.0 passes a bare `!== null` check but is not a
+  // price: signal_metadata.pnl must not resurrect a number for it (G22).
+  for (const fill of [
+    trade("sell", null, 1, 2, "sent_bad"),
+    trade("sell", 0, 1, 2, "observed"),
+    trade("sell", -5, 1, 2, null),
+    trade("sell", 110, 1, 2, "absent"),
+  ]) {
+    assert.equal(resolveTradePnl(fill, 12.5, -3.25), null);
+  }
 });
 
 test("win and loss counts are unknown, not measured, once a fill is unpriced", () => {

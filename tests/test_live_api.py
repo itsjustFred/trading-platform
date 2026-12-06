@@ -1577,6 +1577,63 @@ def test_live_quote_and_positions_endpoints(monkeypatch):
     ]
 
 
+def test_live_positions_endpoint_keeps_unknown_unrealized_pnl_null(monkeypatch):
+    """An absent or non-finite unrealized P&L is unknown, not a measured 0 (G22)."""
+    import viewer.main as viewer_main_module
+
+    account_id = "alpaca-paper"
+    monkeypatch.setattr(
+        viewer.http_helpers,
+        "get_live_account",
+        lambda _account_id: (
+            LiveAccountConfig(
+                id=account_id,
+                broker="alpaca",
+                name="Alpaca Paper",
+                broker_login="paper-login",
+            )
+            if _account_id == account_id
+            else None
+        ),
+    )
+    monkeypatch.setattr(
+        viewer.http_helpers,
+        "resolve_alpaca_credentials",
+        lambda **kwargs: ("api-key", "secret-key", True),
+    )
+
+    class _FakeAlpacaAdapter:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        async def get_positions(self):
+            return [
+                {
+                    "symbol": "AAPL",
+                    "qty": 2.0,
+                    "entry_price": 100.0,
+                    "current_price": 101.5,
+                    # The broker did not state it: absent, not zero.
+                },
+                {
+                    "symbol": "MSFT",
+                    "qty": -1.0,
+                    "entry_price": 200.0,
+                    "current_price": 199.0,
+                    "unrealized_pnl": float("nan"),
+                },
+            ]
+
+    monkeypatch.setattr(viewer.http_helpers, "AlpacaLiveAdapter", _FakeAlpacaAdapter)
+
+    client = TestClient(viewer_main_module.app)
+    response = client.get(f"/api/live/positions/{account_id}")
+    assert response.status_code == 200
+    positions = response.json()["positions"]
+    assert positions[0]["unrealized_pnl"] is None
+    assert positions[1]["unrealized_pnl"] is None
+
+
 def test_live_quote_endpoint_returns_404_when_no_data(monkeypatch):
     import viewer.main as viewer_main_module
 

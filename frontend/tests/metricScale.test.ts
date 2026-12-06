@@ -121,6 +121,22 @@ test("the unit belongs to the payload, not to the key", async () => {
   assert.equal(requireMetricScale("portfolio_summary", "win_rate"), "points");
 });
 
+test("matrix_grid cells match the artifact producer's units", async () => {
+  // scripts/generate_matrix_grid_overview.py serves runner/backtest_grid.py
+  // canonical stats unscaled: net_profit_pct is total_return * 100 (percent
+  // points) while win_rate, cagr, max_drawdown_pct and psr stay canonical
+  // fractions / 0-1 ratios. tests/test_backtest_grid.py pins the producer
+  // half of this contract; a unit drift on either side renders the
+  // strategy-selection grid 100x off with no error.
+  const { requireMetricScale } = await import("../src/api/metricScale.ts");
+
+  assert.equal(requireMetricScale("matrix_grid", "net_profit_pct"), "points");
+  assert.equal(requireMetricScale("matrix_grid", "win_rate"), "fraction");
+  assert.equal(requireMetricScale("matrix_grid", "cagr"), "fraction");
+  assert.equal(requireMetricScale("matrix_grid", "max_drawdown_pct"), "fraction");
+  assert.equal(requireMetricScale("matrix_grid", "psr"), "fraction");
+});
+
 test("reading a key a payload does not emit is a hard error", async () => {
   // The two ways out are both wrong: `undefined` falls back to "points" in
   // StatCard, and a guessed unit renders 100x off. Throwing keeps the wiring

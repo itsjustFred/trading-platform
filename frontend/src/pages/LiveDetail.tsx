@@ -29,16 +29,15 @@ import { SignalReplayModal } from "../components/SignalReplayModal";
 import { TradeTable, type TradeTableRow } from "../components/TradeTable";
 import { describeError } from "../lib/errorMessage";
 import {
-  formatMetricValue,
   metricValue,
-  metricValueTooltip,
   missingMetric,
   missingReasonFor,
   type MetricValue,
 } from "../lib/metricValue";
+import { MetricValueText } from "../components/MetricValueText";
 import { stringifyUnknownValue } from "../lib/unknownValue";
 import { formatPercent, formatSignedUsd, formatUsd } from "../lib/statFormat";
-import { calculateRealizedTradeStats } from "../lib/livePositionMath";
+import { calculateRealizedTradeStats, resolveTradePnl } from "../lib/livePositionMath";
 
 const LIVE_DETAIL_POLL_MS = 30000;
 type LiveDetailStats = {
@@ -161,12 +160,10 @@ export function LiveDetailPage() {
         ? Number.NaN
         : -asFiniteNumber(row.slippage, 0) * asFiniteNumber(row.filled_qty, 0) * directionFactor;
     const fallbackPnl = Number.isFinite(slippagePnl) ? slippagePnl : null;
-    // An unpriced fill (actual_price null) has no measurable PnL: metadata
-    // must not resurrect a number for it (#124).
-    let resolvedPnl: number | null = null;
-    if (row.actual_price !== null) {
-      resolvedPnl = Number.isFinite(metadataPnl) ? metadataPnl : fallbackPnl;
-    }
+    // An unpriced or mispriced fill (null price, non-positive price, or a
+    // verdict like sent_bad/absent) has no measurable PnL: signal metadata
+    // must not resurrect a number for it (#124, G22).
+    const resolvedPnl = resolveTradePnl(row, metadataPnl, fallbackPnl);
 
     const durationFromMeta = stringifyUnknownMetadata(
       metadata?.duration ?? metadata?.holding_time ?? metadata?.bars_held,
@@ -550,17 +547,17 @@ const MetricCard = memo(function MetricCard({
       >
         {label}
       </div>
-      <div
-        title={metricValueTooltip(metric)}
+      <MetricValueText
+        metric={metric}
+        format={format}
         style={{
+          display: "block",
           marginTop: "6px",
           fontSize: "1.02rem",
           fontWeight: 600,
           color: valueColor ?? "#e2e8f0",
         }}
-      >
-        {formatMetricValue(metric, format)}
-      </div>
+      />
     </div>
   );
 });

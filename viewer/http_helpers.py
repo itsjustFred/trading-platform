@@ -5562,7 +5562,11 @@ async def _live_positions_payload(account_id: str) -> dict[str, Any]:
             "qty": _safe_float(row.get("qty"), 0.0),
             "entry_price": _safe_float(row.get("entry_price"), 0.0),
             "current_price": _safe_float(row.get("current_price"), 0.0),
-            "unrealized_pnl": _safe_float(row.get("unrealized_pnl"), 0.0),
+            # _optional_float, not _safe_float: an absent unrealized P&L is
+            # unknown, not a measured 0.0 — the viewer header must be able to
+            # say "one open position is unpriced" instead of understating the
+            # total (G22).
+            "unrealized_pnl": _optional_float(row.get("unrealized_pnl")),
         }
         for row in rows
     ]

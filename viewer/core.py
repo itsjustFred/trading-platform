@@ -1741,6 +1741,7 @@ _STATS_PAYLOAD_TO_METRIC = {
     "max_drawdown_pct": "max_drawdown_pct",
     "psr": "psr",
     "p_value": "p_value",
+    "profit_factor": "profit_factor",
     "total_return": "total_return",
     # net_profit/net_profit_pct/avg_trade_pnl all derive from the same PnL
     # basis, so they share total_pnl's reason rather than inventing a weaker

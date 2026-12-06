@@ -957,7 +957,8 @@ export interface LivePosition {
   qty: number;
   entry_price: number;
   current_price: number;
-  unrealized_pnl: number;
+  /** null: the broker did not state an unrealized P&L; not a measured zero. */
+  unrealized_pnl: number | null;
 }
 
 export interface LivePositionsResponse {
