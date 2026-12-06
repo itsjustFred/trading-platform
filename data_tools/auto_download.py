@@ -20,7 +20,13 @@ import pyarrow.parquet as pq
 from data_tools.path_safety import validate_dataset_component
 from shared import market_calendar, venue_calendar
 from shared.constants import DATA_DIR, STORE_TIMEFRAMES, normalize_timeframe
-from shared.ohlcv_store import DatasetEntry, dataset_bounds, list_datasets, read_frame
+from shared.ohlcv_store import (
+    DatasetEntry,
+    dataset_bounds,
+    list_datasets,
+    parquet_timestamp_bounds,
+    read_frame,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -673,89 +679,17 @@ def _fail_on_internal_gaps(data_root: Path, requirements: list[DataRequirement])
             )
 
 
-def _timestamp_column_index(parquet_file: "pq.ParquetFile") -> int | None:
-    """Index of the (case-insensitive) ``timestamp`` column, or None if absent."""
-    columns = list(parquet_file.schema_arrow.names)
-    lowered = [column.lower() for column in columns]
-    if "timestamp" not in lowered:
-        return None
-    return lowered.index("timestamp")
-
-
-def _stat_boundary(
-    metadata: "pq.FileMetaData", column_index: int, row_group_index: int, boundary: str
-) -> pd.Timestamp | None:
-    """Min/max timestamp statistic of one row group, or None when unavailable."""
-    stats = metadata.row_group(row_group_index).column(column_index).statistics
-    if stats is None or not getattr(stats, "has_min_max", False):
-        return None
-    value = stats.min if boundary == "min" else stats.max
-    parsed = pd.to_datetime(value, utc=True, errors="coerce")
-    return None if pd.isna(parsed) else pd.Timestamp(parsed)
-
-
-def _row_group_edge_timestamp(
-    parquet_file: "pq.ParquetFile",
-    columns: list[str],
-    column_index: int,
-    row_group_index: int,
-    *,
-    last: bool,
-) -> pd.Timestamp | None:
-    """First (``last=False``) or last (``last=True``) timestamp of a row group."""
-    group = parquet_file.read_row_group(row_group_index, columns=[columns[column_index]])
-    if not group.num_rows:
-        return None
-    position = group.num_rows - 1 if last else 0
-    parsed = pd.to_datetime(group.column(0)[position].as_py(), utc=True, errors="coerce")
-    return None if pd.isna(parsed) else pd.Timestamp(parsed)
-
-
 def _parquet_timestamp_bounds(path: Path) -> tuple[pd.Timestamp, pd.Timestamp] | None:
     """Read the min/max timestamp of a parquet without materializing the column.
 
-    Row-group min/max statistics are used when present; only the boundary row
-    groups are read as a fallback. This keeps repeated coverage checks cheap
-    instead of scanning the full timestamp column every time (DV-B17).
-
-    Statistics are only a *lower bound* for the true max: a writer that
-    appended rows out of order (or disabled statistics) reports a max below
-    the newest stored row. The last-group statistic is therefore
-    cross-checked against the actual last row of that group — the same rule
-    as :meth:`data_tools.downloaders.base.Downloader._read_latest_timestamp`.
+    Delegates to the shared parquet boundary reader so coverage checks use the
+    same statistics-plus-boundary-row rule as downloader resume (DV-B17).
     """
     try:
-        parquet_file = pq.ParquetFile(path)
+        return parquet_timestamp_bounds(path)
     except Exception as exc:
         logger.warning("Could not inspect OHLCV timestamps for %s: %s", path, exc)
         return None
-
-    column_index = _timestamp_column_index(parquet_file)
-    if column_index is None:
-        return None
-    columns = list(parquet_file.schema_arrow.names)
-    metadata = parquet_file.metadata
-    if metadata is None or metadata.num_rows == 0 or metadata.num_row_groups == 0:
-        return None
-
-    last_group = metadata.num_row_groups - 1
-    start = _stat_boundary(metadata, column_index, 0, "min")
-    end = _stat_boundary(metadata, column_index, last_group, "max")
-
-    # The last-group statistic understates the newest row for out-of-order
-    # appends, so it is cross-checked against the group's actual last row.
-    row_end = _row_group_edge_timestamp(
-        parquet_file, columns, column_index, last_group, last=True
-    )
-    if row_end is not None and (end is None or row_end > end):
-        end = row_end
-
-    if start is None:
-        start = _row_group_edge_timestamp(parquet_file, columns, column_index, 0, last=False)
-
-    if start is None or end is None:
-        return None
-    return start, end
 
 
 def _find_gaps_inside_file(

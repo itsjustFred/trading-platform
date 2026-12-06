@@ -107,19 +107,17 @@ def _detect_date_range(symbols: list[str], timeframe: str, data_dir: str = "") -
         )
 
     for symbol in symbols:
-        entries = ohlcv_store.list_datasets(
-            data_root, symbol=symbol, timeframe=normalized_timeframe
-        )
-        if not entries:
-            # Same fallback as the old scan: any timeframe stored for the
-            # symbol still contributes a covered period.
-            entries = ohlcv_store.list_datasets(data_root, symbol=symbol)
-        if not entries:
+        entry = ohlcv_store.find_dataset(data_root, symbol, normalized_timeframe)
+        if entry is None:
+            # Same fallback as the old scan: the best-ranked dataset at any
+            # timeframe still contributes a covered period.
+            candidates = ohlcv_store.find_datasets(data_root, symbol)
+            entry = candidates[0] if candidates else None
+        if entry is None:
             raise ValueError(
                 f"No OHLCV data found for {symbol}/{normalized_timeframe} under "
                 f"{ohlcv_root}; refusing to fabricate a backtest date range"
             )
-        entry = min(entries, key=lambda item: item.path.as_posix())
         bounds = ohlcv_store.dataset_bounds(entry)
         if bounds is None:
             logger.warning(

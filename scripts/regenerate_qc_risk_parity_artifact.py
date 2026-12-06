@@ -56,13 +56,14 @@ def _load_local_prices(data_dir: Path, source: str, start: str, end: str) -> tup
     end_ts = pd.Timestamp(end, tz="UTC")
 
     for ticker in risk_parity.TICKERS:
-        entry = ohlcv_store.find_dataset(data_dir, ticker, "1d", data_source=source)
+        entry, frame = ohlcv_store.load_dataset(
+            data_dir, ticker, "1d", data_source=source
+        )
         if entry is None:
             raise FileNotFoundError(
                 f"Missing local Risk Parity data for {ticker} "
                 f"(source={source!r}, timeframe=1d) under {data_dir}"
             )
-        frame = ohlcv_store.read_frame(entry)
         frame.columns = [str(col).lower() for col in frame.columns]
         required = {"timestamp", "close", "open"}
         missing = required.difference(frame.columns)

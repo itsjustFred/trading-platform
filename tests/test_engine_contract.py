@@ -68,6 +68,7 @@ from runner.stats import compute_stats
 from shared.models import Trade, TradeExit
 from tests.conftest import sandboxed_env
 from tests.helpers import with_zero_fees
+from tests.helpers import write_ohlcv as write_ohlcv_fixture
 
 # ─── Shared fixture builders ─────────────────────────────────────────────────
 
@@ -115,10 +116,13 @@ def _deterministic_ohlcv(
 
 
 def _write_ohlcv(data_dir: Path, symbol: str, timeframe: str, frame: pd.DataFrame) -> Path:
-    from shared import ohlcv_store
-
-    return ohlcv_store.write_frame(
-        data_dir, "test_source", symbol, timeframe, frame, asset_class="equities"
+    return write_ohlcv_fixture(
+        data_dir,
+        symbol,
+        frame,
+        timeframe=timeframe,
+        source="test_source",
+        asset_class="equities",
     )
 
 

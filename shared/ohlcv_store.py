@@ -55,10 +55,13 @@ __all__ = [
     "default_asset_class",
     "entry_for_path",
     "find_dataset",
+    "find_datasets",
     "list_datasets",
+    "load_dataset",
     "manifest_path",
     "manifest_update_lock",
     "normalize_ohlcv_frame",
+    "parquet_timestamp_bounds",
     "parse_date_bound",
     "platform_timeframe",
     "read_frame",
@@ -72,6 +75,7 @@ __all__ = [
     "store_signature",
     "tf_token",
     "timestamp_bounds",
+    "timestamp_bounds_from_parquet",
     "validate_manifest",
     "validate_write_frame",
     "write_frame",
@@ -863,6 +867,49 @@ def selection_rank(entry: DatasetEntry, symbol: str) -> tuple[Any, ...]:
     )
 
 
+def find_datasets(
+    data_root: str | Path,
+    symbol: str,
+    *,
+    timeframe: str = "",
+    data_source: str = "",
+) -> list[DatasetEntry]:
+    """Ranked dataset candidates for ``symbol``, optionally one timeframe.
+
+    ``symbol`` is required; a blank value raises ``ValueError``. ``timeframe``
+    is optional: blank lists every stored timeframe, a known spelling is
+    normalized, and an unknown spelling raises ``ValueError`` (same contract
+    as :func:`find_dataset`). ``data_source`` keeps the historical
+    ``select_ohlcv_path`` filter semantics: it matches source, asset class or
+    region and an unmatched filter yields an empty list.
+    """
+    normalized_symbol = str(symbol or "").strip().upper()
+    if not normalized_symbol:
+        raise ValueError("find_datasets requires a non-empty symbol")
+    normalized_timeframe = (
+        _platform_timeframe(timeframe) if str(timeframe or "").strip() else ""
+    )
+
+    candidates = list_datasets(
+        data_root, symbol=normalized_symbol, timeframe=normalized_timeframe
+    )
+    requested = str(data_source or "").strip().lower()
+    if requested:
+        candidates = [
+            entry
+            for entry in candidates
+            if requested
+            in {
+                str(value).lower()
+                for value in (entry.source, entry.asset_class, entry.region)
+                if value
+            }
+        ]
+    return sorted(
+        candidates, key=lambda entry: selection_rank(entry, normalized_symbol)
+    )
+
+
 def find_dataset(
     data_root: str | Path,
     symbol: str,
@@ -883,29 +930,14 @@ def find_dataset(
     are considered; otherwise every source's copy competes under the
     preserved asset-class/source ranking with ties broken by name.
     """
-    normalized_symbol = str(symbol or "").strip().upper()
-    if not normalized_symbol:
-        raise ValueError("find_dataset requires a non-empty symbol")
     normalized_timeframe = _platform_timeframe(timeframe)
-
-    candidates = list_datasets(
-        data_root, symbol=normalized_symbol, timeframe=normalized_timeframe
+    candidates = find_datasets(
+        data_root,
+        symbol,
+        timeframe=normalized_timeframe,
+        data_source=data_source,
     )
-    requested = str(data_source or "").strip().lower()
-    if requested:
-        candidates = [
-            entry
-            for entry in candidates
-            if requested
-            in {
-                str(value).lower()
-                for value in (entry.source, entry.asset_class, entry.region)
-                if value
-            }
-        ]
-    if not candidates:
-        return None
-    return min(candidates, key=lambda entry: selection_rank(entry, normalized_symbol))
+    return candidates[0] if candidates else None
 
 
 def entry_for_path(data_root: str | Path, path: str | Path) -> DatasetEntry | None:
@@ -1133,38 +1165,187 @@ def read_frame(
     return frame.reset_index(drop=True)
 
 
-def timestamp_bounds(path: str | Path) -> tuple[pd.Timestamp, pd.Timestamp] | None:
-    """(min, max) timestamp of a parquet from row-group statistics.
+def load_dataset(
+    data_root: str | Path,
+    symbol: str,
+    timeframe: str,
+    *,
+    start: str | None = None,
+    end: str | None = None,
+    data_source: str = "",
+    columns: list[str] | None = None,
+) -> tuple[DatasetEntry | None, pd.DataFrame]:
+    """Select and load the dataset ``find_dataset`` would choose.
 
-    No full read: returns None when the file or its timestamp statistics are
-    unavailable, so callers can fall back to a real read.
+    Returns ``(entry, frame)``; on a miss the entry is ``None`` and the frame
+    is empty. This is the single select+read seam engines and tools should
+    use instead of pairing ``find_dataset``/``read_frame`` at every call
+    site. ``start``/``end``/``columns`` are forwarded to :func:`read_frame`.
+    """
+    entry = find_dataset(
+        data_root, symbol, timeframe, data_source=data_source
+    )
+    if entry is None:
+        return None, pd.DataFrame()
+    return entry, read_frame(entry, start=start, end=end, columns=columns)
+
+
+_TIMESTAMP_BOUNDARY_CANDIDATES = ("timestamp", "datetime", "date", "time")
+
+
+def _timestamp_column_name(columns: list[str], requested: str | None) -> str | None:
+    lowered = {str(column).lower(): str(column) for column in columns}
+    if requested is not None:
+        return lowered.get(str(requested).lower())
+    for candidate in _TIMESTAMP_BOUNDARY_CANDIDATES:
+        if candidate in lowered:
+            return lowered[candidate]
+    return None
+
+
+def _boundary_timestamp(value: Any) -> pd.Timestamp | None:
+    parsed = pd.to_datetime(value, utc=True, errors="coerce")
+    return None if pd.isna(parsed) else pd.Timestamp(parsed)
+
+
+def _row_group_edge_timestamp(
+    parquet: Any, column_name: str, row_group_index: int, *, last: bool
+) -> pd.Timestamp | None:
+    group = parquet.read_row_group(row_group_index, columns=[column_name])
+    if not group.num_rows:
+        return None
+    position = group.num_rows - 1 if last else 0
+    return _boundary_timestamp(group.column(0)[position].as_py())
+
+
+def _row_group_stat_timestamp(
+    metadata: Any, column_index: int, row_group_index: int, boundary: str
+) -> pd.Timestamp | None:
+    stats = metadata.row_group(row_group_index).column(column_index).statistics
+    if stats is None or not getattr(stats, "has_min_max", False):
+        return None
+    return _boundary_timestamp(stats.min if boundary == "min" else stats.max)
+
+
+def _row_group_stat_bounds(
+    metadata: Any, column_index: int
+) -> tuple[list[pd.Timestamp], list[pd.Timestamp]]:
+    """(lows, highs) collected from every row group's min/max statistics."""
+    lows: list[pd.Timestamp] = []
+    highs: list[pd.Timestamp] = []
+    for row_group_index in range(metadata.num_row_groups):
+        stats = metadata.row_group(row_group_index).column(column_index).statistics
+        if stats is None or not getattr(stats, "has_min_max", False):
+            continue
+        low = _boundary_timestamp(stats.min)
+        high = _boundary_timestamp(stats.max)
+        if low is not None:
+            lows.append(low)
+        if high is not None:
+            highs.append(high)
+    return lows, highs
+
+
+def _edge_bound_timestamp(
+    parquet: Any,
+    column_name: str,
+    metadata: Any,
+    column_index: int,
+    boundary: str,
+    *,
+    verify_edges: bool,
+) -> pd.Timestamp | None:
+    """Boundary-row timestamp for ``boundary`` ("min"→first row, "max"→last).
+
+    ``verify_edges=False`` skips the read when the boundary row group already
+    carries the matching statistic — the cheap catalog-summary mode.
+    """
+    last_group = metadata.num_row_groups - 1
+    row_group_index = last_group if boundary == "max" else 0
+    stat = _row_group_stat_timestamp(metadata, column_index, row_group_index, boundary)
+    if not verify_edges and stat is not None:
+        return None
+    return _row_group_edge_timestamp(
+        parquet, column_name, row_group_index, last=boundary == "max"
+    )
+
+
+def timestamp_bounds_from_parquet(
+    parquet: Any,
+    *,
+    timestamp_column: str | None = "timestamp",
+    verify_edges: bool = True,
+) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    """(min, max) timestamp bounds from an open ``pyarrow.parquet.ParquetFile``.
+
+    ``timestamp_column`` names the column to read; ``None`` auto-selects the
+    first timestamp-like column (``timestamp``, ``datetime``, ``date``,
+    ``time``). Row-group statistics are combined with the boundary rows of the
+    first/last row groups: ``verify_edges=True`` always cross-checks both
+    edges (resume/coverage callers that must not trust stale statistics),
+    while ``verify_edges=False`` only reads an edge whose boundary row group
+    lacks the matching statistic (cheap catalog summaries). Returns ``None``
+    when the file has no rows or no parseable timestamp bound.
+    """
+    metadata = parquet.metadata
+    if metadata is None or metadata.num_rows == 0 or metadata.num_row_groups == 0:
+        return None
+    columns = [str(name) for name in parquet.schema_arrow.names]
+    selected = _timestamp_column_name(columns, timestamp_column)
+    if selected is None:
+        return None
+    column_index = columns.index(selected)
+
+    lows, highs = _row_group_stat_bounds(metadata, column_index)
+    first_edge = _edge_bound_timestamp(
+        parquet, selected, metadata, column_index, "min", verify_edges=verify_edges
+    )
+    if first_edge is not None:
+        lows.append(first_edge)
+    last_edge = _edge_bound_timestamp(
+        parquet, selected, metadata, column_index, "max", verify_edges=verify_edges
+    )
+    if last_edge is not None:
+        highs.append(last_edge)
+
+    if not lows or not highs:
+        return None
+    return min(lows), max(highs)
+
+
+def parquet_timestamp_bounds(
+    path: str | Path,
+    *,
+    timestamp_column: str | None = "timestamp",
+    verify_edges: bool = True,
+) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    """Cheap (min, max) timestamp bounds for one parquet file.
+
+    Opens the file and delegates to :func:`timestamp_bounds_from_parquet`;
+    unreadable files raise so callers can decide whether that is a warning or
+    a hard error.
     """
     import pyarrow.parquet as pq
 
+    parquet = pq.ParquetFile(str(path))
+    return timestamp_bounds_from_parquet(
+        parquet,
+        timestamp_column=timestamp_column,
+        verify_edges=verify_edges,
+    )
+
+
+def timestamp_bounds(path: str | Path) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    """(min, max) timestamp of a store parquet, or None when unavailable.
+
+    Thin store-facing wrapper over :func:`parquet_timestamp_bounds`: it keeps
+    the historical "unreadable means no bounds" contract for manifest
+    validation and coverage fallbacks.
+    """
     try:
-        parquet = pq.ParquetFile(str(path))
-    except (OSError, ValueError):
+        return parquet_timestamp_bounds(path)
+    except (OSError, ValueError, IndexError, AttributeError, KeyError):
         return None
-    try:
-        names = [str(name).lower() for name in parquet.schema_arrow.names]
-        column_index = names.index("timestamp")
-    except (ValueError, AttributeError):
-        return None
-    lows: list[pd.Timestamp] = []
-    highs: list[pd.Timestamp] = []
-    try:
-        metadata = parquet.metadata
-        for row_group in range(metadata.num_row_groups):
-            stats = metadata.row_group(row_group).column(column_index).statistics
-            if stats is None or not stats.has_min_max:
-                return None
-            lows.append(_utc_timestamp(stats.min))
-            highs.append(_utc_timestamp(stats.max))
-    except (OSError, ValueError, IndexError, AttributeError):
-        return None
-    if not lows:
-        return None
-    return min(lows), max(highs)
 
 
 def dataset_bounds(entry: DatasetEntry) -> tuple[pd.Timestamp, pd.Timestamp] | None:
@@ -1202,13 +1383,6 @@ def dataset_bounds(entry: DatasetEntry) -> tuple[pd.Timestamp, pd.Timestamp] | N
     if not lows:
         return None
     return min(lows), max(highs)
-
-
-def _utc_timestamp(value: Any) -> pd.Timestamp:
-    timestamp = pd.Timestamp(value)
-    if timestamp.tzinfo is None:
-        timestamp = timestamp.tz_localize("UTC")
-    return timestamp
 
 
 def _parquet_row_count(path: Path) -> int | None:
