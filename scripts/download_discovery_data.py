@@ -66,6 +66,13 @@ def out_path(symbol: str, timeframe: str) -> Path:
 def existing_is_sufficient(
     entry: ohlcv_store.DatasetEntry | None, timeframe: str
 ) -> bool:
+    """Enough bars already stored for ``timeframe``?
+
+    Counts rows after ``read_frame`` normalization (it used to count the raw
+    parquet rows): the two agree for files the store writer produced, and
+    rows with unparseable timestamps are dropped rather than counted as
+    bars.
+    """
     if entry is None:
         return False
     try:

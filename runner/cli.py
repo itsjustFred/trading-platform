@@ -96,6 +96,12 @@ def _detect_date_range(symbols: list[str], timeframe: str, data_dir: str = "") -
     Single-symbol callers with a plain ``data_dir`` may use the cheaper
     per-symbol facet in ``runner.backtest_grid._detect_date_range``; both share
     the same loud-failure contract (F19) over the same parquet layout.
+
+    Detection ranks datasets like ``find_dataset`` does, so with no
+    ``--data-source`` the detected window describes the dataset the engines
+    load. A ``--data-source`` filter is NOT applied here (it was not applied
+    before either), so the two can still disagree when the flag selects a
+    different source than the ranking.
     """
     data_root = Path(data_dir) if data_dir else DATA_DIR
     ohlcv_root = ohlcv_store.store_root(data_root)

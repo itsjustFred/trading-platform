@@ -230,6 +230,11 @@ def _detect_date_range(symbol: str, timeframe: str, data_dir: str) -> tuple[str,
     several symbols on top of the same parquet scan). Kept here so grid cells
     resolve dates without importing runner.cli; both share the loud-failure
     contract (F19): no fabricated range may ever flow into a backtest.
+
+    Detection ranks datasets like ``find_dataset`` does; a caller's
+    ``--data-source`` filter is not applied here (it was not applied before
+    either), so with that flag set the detected window can still describe a
+    different source than the one the engines load.
     """
     data_root = Path(data_dir) if data_dir else DATA_DIR
     ohlcv_root = ohlcv_store.store_root(data_root)
