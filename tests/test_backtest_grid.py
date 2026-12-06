@@ -97,6 +97,54 @@ def test_run_backtest_grid_runs_all_cells_with_same_risk(monkeypatch, tmp_path):
     assert json.loads((output_dir / "grid_summary.json").read_text(encoding="utf-8"))["requested"] == 4
 
 
+def test_grid_summary_counts_unpinned_cell_markers(monkeypatch, tmp_path):
+    """``run_backtest_grid`` folds each routing marker on a cell row into
+    its summary count — a grid that ran partly unpinned (mid-run pin
+    fallback, spec-inexpressible cells) is countable in the summary file,
+    not only visible in per-cell logs (mutation survivors: zeroing either
+    count survived because every existing assertion checked ``== 0``
+    against mocked marker-free rows)."""
+    strategy = tmp_path / "trend_following.py"
+    strategy.write_text("STRATEGY_META = {'name': 'trend_following'}\n", encoding="utf-8")
+
+    markers = iter([{"pin_fallback": True}, {"spec_inexpressible": True}])
+
+    def fake_run_one(**kwargs):
+        row = {
+            "symbol": kwargs["symbol"],
+            "timeframe": kwargs["timeframe"],
+            "status": "ok",
+            "total_trades": 0,
+            "total_pnl": 0.0,
+            "net_profit_pct": 0.0,
+            "sharpe_ratio": 0.0,
+            "cagr": 0.0,
+            "max_drawdown_pct": 0.0,
+            "win_rate": 0.0,
+            "output": str(kwargs["output_dir"] / "fake.trades.json"),
+        }
+        row.update(next(markers))
+        return row
+
+    monkeypatch.setattr("runner.backtest_grid.run_one_backtest", fake_run_one)
+
+    summary = run_backtest_grid(
+        strategy=str(strategy),
+        symbols=["XAUUSD", "SP500"],
+        timeframes=["1h"],
+        start="2025-01-01",
+        end="2025-01-31",
+        capital=10000.0,
+        risk_pct=0.01,
+        output_dir=tmp_path / "grid_out",
+        max_workers=1,
+    )
+
+    assert summary["pin_fallback_cells"] == 1
+    assert summary["spec_inexpressible_cells"] == 1
+    assert summary["subprocess_unpinned_cells"] == 0
+
+
 def test_subprocess_timeout_is_isolated_to_cell(monkeypatch, tmp_path):
     # A hung subprocess cell must be marked failed/timeout, not raise and abort
     # the whole grid run.

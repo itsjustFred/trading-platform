@@ -561,6 +561,43 @@ def test_probe_cell_job_spec_reason_parity_probe_fault(store, monkeypatch):
     assert reason == "store_fault"
 
 
+def test_probe_cell_job_spec_store_fault_on_unreadable_manifest(
+    store, monkeypatch
+):
+    """``manifest_sha256`` raising is a STORE fault (``store_fault``), not
+    a data verdict — the same transient class the parity probe reports.
+    The cell keeps its legacy path either way, but the reason must not
+    mislabel a transient fault as a permanent data shape (mutation
+    survivor: flipping this handler to ``data_shape`` survived)."""
+    data_root, _sha = store
+
+    def _boom(*args, **kwargs):
+        raise rjob.JobSpecError("manifest unreadable")
+
+    monkeypatch.setattr(job_grid, "manifest_sha256", _boom)
+    spec, reason = job_grid.probe_cell_job_spec(**_cell_kwargs(data_root))
+    assert spec is None
+    assert reason == "store_fault"
+
+
+def test_probe_cell_job_spec_allows_empty_window_frame(store):
+    """A dataset that exists but has NO rows in the probed window reads an
+    empty frame, and an empty frame is NOT a refusal: the probe still
+    builds the spec, ``run_job`` refuses it (main's ``probe.empty or``
+    condition) and the grid cell falls back to the legacy path, where the
+    engine's own no-data error surfaces — the decided merge disposition.
+    Refusing here as ``data_shape`` would silently reclassify those cells
+    and bypass that fallback (mutation survivor: deleting the empty-frame
+    check in ``_frame_has_two_sided_prices`` survived)."""
+    data_root, _sha = store
+    # The store's bars start 2024-01-01; a 2025 window reads zero rows.
+    spec, reason = job_grid.probe_cell_job_spec(
+        **_cell_kwargs(data_root, start="2025-06-01", end="2025-09-30")
+    )
+    assert spec is not None
+    assert reason is None
+
+
 # ─── Differential: job path vs legacy engine path ────────────────────────────
 
 
@@ -2466,6 +2503,48 @@ def test_run_job_refuses_intrabar_frame_under_a_foreign_source(tmp_path):
         }
     )
     with pytest.raises(rjob.ManifestMismatchError, match="not pinned source"):
+        rjob.run_job(spec, tmp_path / "out", data_dir=tmp_path)
+
+
+def test_run_job_refuses_base_frame_under_a_foreign_source(tmp_path):
+    """The base-timeframe foreign-source refusal in ``run_job`` raises
+    ``ManifestMismatchError`` — a PIN failure grid cells degrade to the
+    legacy path on — not ``JobSpecError`` (a hard cell failure). The
+    intrabar variant is pinned separately; this is the base-timeframe
+    sibling (mutation survivor: flipping this raise to ``JobSpecError``
+    survived)."""
+    # A real ``testsrc`` dataset for another symbol so the pinned
+    # manifest resolves, and the PARITY/1h copy under a foreign source
+    # whose asset class fuzzy-matches the pinned source name — the same
+    # trick as the intrabar test above.
+    ohlcv_store.write_frame(
+        tmp_path, "testsrc", "OTHER", "1h", _two_sided_frame(900),
+        asset_class="equities",
+    )
+    ohlcv_store.write_frame(
+        tmp_path, "othersrc", "PARITY", "1h", _two_sided_frame(900),
+        asset_class="testsrc",
+    )
+    spec = rjob.JobSpec.model_validate(
+        {
+            "version": 1,
+            "strategy": "example_sma",
+            "engine": "platform",
+            "params": {},
+            "symbols": ["PARITY"],
+            "timeframes": ["1h"],
+            "range": {"from": "2024-01-01", "to": "2024-03-31"},
+            "data": {
+                "source": "testsrc",
+                "manifest_sha": rjob.manifest_sha256(tmp_path, "testsrc"),
+                "root": str(tmp_path),
+            },
+            "fills": "bid_ask",
+        }
+    )
+    with pytest.raises(
+        rjob.ManifestMismatchError, match="not pinned source data"
+    ):
         rjob.run_job(spec, tmp_path / "out", data_dir=tmp_path)
 
 
