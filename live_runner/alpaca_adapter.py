@@ -3211,7 +3211,20 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
         metadata["qty"] = whole_qty
         metadata["explicit_qty"] = whole_qty
-        entry_price = float(signal.theoretical_price)
+        # The legs are rounded toward the price the ORDER rests or fills at:
+        # for a resting pending entry that is its ROUNDED trigger
+        # (``pending_entry_level``), not the strategy's resolved level the
+        # gate deliberately keeps in ``theoretical_price`` as the sizing
+        # reference. A sub-tick trigger (100.004 on a cent grid, resting at
+        # 100.00) whose stop is rounded against the unrounded level can land
+        # the stop exactly on the resting trigger, so the fill stops out at
+        # once - and the gate's own SL/TP guard cannot see it, because it
+        # compares the pre-rounding stop against the rounded level.
+        pending = pending_entry_spec(signal.metadata)
+        if pending is not None and math.isfinite(pending.level) and pending.level > 0:
+            entry_price = float(pending.level)
+        else:
+            entry_price = float(signal.theoretical_price)
         if not math.isfinite(entry_price) or entry_price <= 0:
             raise ValueError(
                 f"Invalid reference price for {signal.symbol}: "

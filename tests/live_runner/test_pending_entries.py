@@ -252,6 +252,46 @@ def test_pending_cancel_targets_include_the_broker_order_id() -> None:
     }
 
 
+def test_pending_cancel_targets_never_match_on_an_empty_working_id() -> None:
+    """Mutation guard (#562): the working-order match is built from non-empty
+    ids in BOTH branches.
+
+    An adapter whose ``working_order_ids()`` emits ``""`` would otherwise
+    make every row without a broker id match the working set - each sweep
+    then re-cancels a dead row every pass, and the cap that counts resting
+    pendings over-counts on phantom exposure. The unacknowledged row (the
+    broker ack was lost) is the shape that proves it, and it still matches on
+    its signal id alone.
+    """
+    from live_runner.ledger.store import LivePendingEntryOrder
+
+    order = LivePendingEntryOrder(
+        signal_id="sig-1",
+        broker_order_id="",
+        action="buy",
+        symbol="AAPL",
+        metadata={},
+        filled_qty=0.0,
+    )
+
+    assert pending_cancel_targets_by_symbol([order], {""}) == {}
+    assert pending_cancel_targets_by_symbol([order], {"sig-1"}) == {
+        "AAPL": {"sig-1"}
+    }
+    # A row the broker acked matches on either ref, never on the empty one.
+    acked = LivePendingEntryOrder(
+        signal_id="sig-1",
+        broker_order_id="broker-1",
+        action="buy",
+        symbol="AAPL",
+        metadata={},
+        filled_qty=0.0,
+    )
+    assert pending_cancel_targets_by_symbol([acked], {"", "broker-1"}) == {
+        "AAPL": {"sig-1", "broker-1"}
+    }
+
+
 def test_the_base_adapter_declares_no_pending_capability_by_default() -> None:
     """Mutation guard (#562, mutate #20): the empty capability default is the
     fail-closed refusal for any adapter that does not override it.

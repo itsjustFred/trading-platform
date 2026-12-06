@@ -5737,6 +5737,64 @@ def test_cancel_orders_unfilled_pending_cancel_places_nothing() -> None:
     assert client.submitted == []
 
 
+def test_cancel_orders_partial_fill_stuck_parent_alerts_and_places_nothing(
+    monkeypatch, caplog
+) -> None:
+    """#562 pre-mortem / review blocker: a parent whose cancel never settles.
+
+    Alpaca's cancel is asynchronous, so the re-protection OCO is sized from
+    the parent's FINAL ``filled_qty`` after the cancel reads terminal. A
+    parent that stays ``pending_cancel`` for the whole settle budget cannot
+    be read, so no OCO is placed and a CRITICAL alert fires instead: guessing
+    a size (smaller than the fill) would leave the difference silently
+    naked. The alert is the operator's signal, and the
+    ``canceled_stop_unproven`` maintenance scan is the backstop for the
+    naked shares.
+    """
+    from live_runner import alpaca_adapter as module
+
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _FakeTradingClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+
+    def _never_settles(order_id: str) -> _FakeOrder:
+        return _FakeOrder(
+            order_id,
+            "NVDA",
+            "buy",
+            order_type="limit",
+            order_class="bracket",
+            qty=135.0,
+            limit_price=150.0,
+            status="pending_cancel",
+            filled_qty=40.0,
+            client_order_id=entry_id,
+        )
+
+    client.get_order_by_id = _never_settles  # type: ignore[method-assign]
+    monkeypatch.setattr(module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+
+    with caplog.at_level("CRITICAL"):
+        outcome = asyncio.run(
+            _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+        )
+
+    # The cancel itself is reported complete ...
+    assert outcome.completed == 1
+    # ... nothing is placed on an unreadable fill ...
+    assert client.submitted == []
+    # ... and the operator is told, loudly, exactly what could not be read.
+    assert any(
+        record.levelname == "CRITICAL"
+        and "final fill could not be confirmed" in record.message
+        for record in caplog.records
+    )
+
+
 def test_cancel_orders_partial_fill_without_position_places_nothing() -> None:
     """filled_qty > 0 but the broker reports no position (the fill was already
     closed out): there is nothing to protect, so nothing is placed."""
@@ -12182,3 +12240,42 @@ def test_shutdown_requested_mid_cancel_still_reprotects_the_fill(
     assert client.cancelled, "the parent cancel went out"
     assert [float(o.qty) for o in client.submitted] == [40.0]
     assert not [r for r in caplog.records if r.levelname == "CRITICAL"]
+
+
+def test_pending_bracket_legs_round_toward_the_resting_trigger() -> None:
+    """#562 pre-mortem (moderate): a sub-tick pending trigger.
+
+    The gate rounds a pending entry's trigger onto the instrument's tick and
+    keeps the strategy's *unrounded* level in ``theoretical_price`` as the
+    sizing reference. ``_normalize_bracket_entry`` must therefore round the
+    protective legs toward the ROUNDED trigger: a buy limit resting at
+    100.00 whose stop at 99.997 is rounded against 100.004 lands on 100.00,
+    i.e. exactly on the resting trigger - the fill stops out at once and the
+    gate's SL/TP guard cannot see it, because it compares the pre-rounding
+    stop against the already-rounded level. Rounding against the resting
+    trigger refuses that leg instead.
+    """
+    from live_runner import alpaca_adapter as module
+
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    # tick 0.01: a stop at 99.997 rounds UP to 100.00 either way.
+    assert adapter.round_pending_entry_level(
+        symbol="AAPL", order_type="limit", action="buy", level=100.004
+    ) == pytest.approx(100.00)
+    signal = LiveSignal(
+        deployment_id="dep-1",
+        symbol="AAPL",
+        action="buy",
+        theoretical_price=100.004,  # the strategy level, unrounded
+        timestamp=datetime.now(timezone.utc),
+        metadata={
+            "qty": 2.0,
+            "stop_loss": 99.997,
+            "take_profit": 110.0,
+            "pending_entry_order_type": "limit",
+            "pending_entry_level": 100.00,  # the rounded resting trigger
+        },
+    )
+
+    with pytest.raises(ValueError, match="within one tick of the entry"):
+        adapter._normalize_bracket_entry(signal, 2.0)

@@ -195,6 +195,21 @@ def is_pending_entry_signal(metadata: Mapping[str, Any] | None) -> bool:
     return (metadata or {}).get(PENDING_ENTRY_ORDER_TYPE_KEY) is not None
 
 
+def _non_empty_refs(order: Any) -> set[str]:
+    """The non-empty ids a pending row can be matched by (#562).
+
+    An adapter whose working-order listing emits ``""`` would otherwise make
+    every row without a broker id match the working set - each sweep then
+    re-cancels a dead row every pass, and the caps that count resting
+    pendings over-count on phantom exposure.
+    """
+    return {
+        ref
+        for ref in (str(order.signal_id), str(order.broker_order_id or ""))
+        if ref
+    }
+
+
 def pending_cancel_targets_by_symbol(
     orders: Iterable[Any], working: set[str] | None
 ) -> dict[str, set[str]]:
@@ -208,12 +223,17 @@ def pending_cancel_targets_by_symbol(
     broker order id) is still working. ``working=None`` means the working
     list is unprovable, so only rows that provably reached the broker are
     targeted — a dead ref would fail every sweep.
+
+    The match set is built from non-empty ids in BOTH branches: an adapter
+    whose working-order listing emits ``""`` would otherwise make every
+    acked row match the working set, so a dead row counts as resting
+    against the caps and every sweep re-cancels it forever.
     """
     if working is not None:
         targets = [
             order
             for order in orders
-            if {str(order.signal_id), str(order.broker_order_id or "")} & working
+            if _non_empty_refs(order) & working
         ]
     else:
         targets = [order for order in orders if order.broker_order_id]

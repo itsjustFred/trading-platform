@@ -5243,6 +5243,52 @@ def test_an_empty_working_id_does_not_make_a_dead_pending_look_resting(
     assert resting == [], f"dead row read as resting: {resting}"
 
 
+def test_an_unreadable_pending_level_skips_the_entry_and_keeps_the_exits(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 pre-mortem (moderate): the pending level is STRATEGY data.
+
+    A level the runner cannot convert (an empty string, a list) must skip
+    that entry with the same report a missing level gets, never raise out of
+    the per-position loop: the raise discards the symbol's already-queued
+    exit intents for the tick and leaves ``_last_bar`` unadvanced, so every
+    later pass re-hits it and the symbol's exits are never evaluated again
+    while its position is left to the broker-side SL/TP alone.
+    """
+    import logging
+
+    def strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        exits.iloc[-1] = True
+        indicators = _indicators(
+            sl_price=[95.0] * 30,
+            tp_price=[110.0] * 30,
+            direction=["LONG"] * 30,
+            entry_stop=["not-a-level"] * 30,
+        )
+        return entries, exits, indicators, []
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    _persist_filled_entry(database, str(deployment.id), symbol="AAPL", qty=1.0)
+    adapter = _broker_resting_adapter(set())
+
+    with caplog.at_level(logging.WARNING):
+        sent = _run_with_db(tmp_path, adapter, deployment, strategy, isolated_db)
+
+    # No entry signal (the level could not be read) ...
+    assert [s.metadata.get("signal_intent") for s in sent] == ["exit"], sent
+    # ... and the exit went out on the same bar, so the symbol is not stalled:
+    # the engine's own parse refuses the level INSIDE the per-position guard,
+    # which skips only that entry.
+    assert any(
+        "unreadable pending-entry keys" in record.getMessage()
+        for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+
 def test_an_unprovable_hook_time_working_read_refuses_the_entry(
     isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
 ) -> None:
