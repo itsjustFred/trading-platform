@@ -57,6 +57,7 @@ from live_runner.pending_entries import (
     PENDING_ENTRY_LEVEL_KEY,
     PENDING_ENTRY_METADATA_KEYS,
     PendingEntrySpec,
+    superseded_pending_signal_ids,
 )
 
 if TYPE_CHECKING:
@@ -302,6 +303,47 @@ class EntryGate:
 
     # ── broker-read steps (reads + dependent checks, original order) ────────
 
+    def _without_superseded_pendings(
+        self, pending_entries: dict[str, list[Any]]
+    ) -> dict[str, list[Any]]:
+        """``pending_entries`` minus the own pendings this signal supersedes.
+
+        #562 decision (k)(a): the internal runner stamps the counted,
+        fill-less resting pendings the signal's pre-submit supersede retires
+        (``PENDING_ENTRY_SUPERSEDES_KEY``). Those slots are freed for the
+        account and deployment counts - engine parity for a cancel/replace
+        at the cap. Only THIS deployment's working pendings are subtracted,
+        and only ones the read actually counted, so a stamp naming a
+        sibling's order or a dead one frees nothing. Safe because the
+        pre-submit hook refuses the entry unless the supersede cancel is
+        proven (nothing outstanding, no target unmatched): a freed slot can
+        never hide a fill.
+        """
+        superseded = superseded_pending_signal_ids(self._metadata)
+        own_id = str(self.deployment.id)
+        own = pending_entries.get(own_id)
+        if not superseded or not own:
+            return pending_entries
+        kept = [order for order in own if str(order.signal_id) not in superseded]
+        if len(kept) == len(own):
+            return pending_entries
+        daemon.logger.info(
+            "Entry gate frees the cap slots of the pendings this signal "
+            "supersedes",
+            extra={
+                "data": {
+                    "deployment_id": own_id,
+                    "signal_symbol": self.signal.symbol,
+                    "superseded_signal_ids": sorted(
+                        str(order.signal_id)
+                        for order in own
+                        if str(order.signal_id) in superseded
+                    ),
+                }
+            },
+        )
+        return {**pending_entries, own_id: kept}
+
     async def _step_broker_exposure(self) -> None:
         # Feed broker truth into sizing so max_positions / max_total_exposure
         # actually bind. An unreadable broker position quantity fails closed
@@ -324,6 +366,10 @@ class EntryGate:
                 )
                 else None
             )
+            if pending_entries is not None:
+                pending_entries = self._without_superseded_pendings(
+                    pending_entries
+                )
             (
                 self._open_positions_count,
                 self._broker_exposure,

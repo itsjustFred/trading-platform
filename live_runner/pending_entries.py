@@ -62,6 +62,16 @@ PENDING_ENTRY_ORDER_TYPES = frozenset({"stop", "limit"})
 #: ``tests/live_runner/test_pending_entries.py`` pins that headroom.
 PENDING_ENTRY_MAX_EXPIRY_BARS = 10_000
 
+#: The signal ids of the counted, fill-less resting pendings an entry signal
+#: supersedes (#562 decision (k)(a)). The internal runner stamps it; the
+#: entry gate subtracts exactly those of the submitting deployment's own
+#: working pendings from the account and deployment position counts, so a
+#: cancel/replace at the cap is not refused (engine parity). Deliberately
+#: NOT in ``PENDING_ENTRY_METADATA_KEYS``: a market entry supersedes
+#: opposite-side pendings too, and a crossed stop substituted by a market
+#: entry still retires its same-side pending (decision d).
+PENDING_ENTRY_SUPERSEDES_KEY = "pending_entry_supersedes"
+
 #: Every metadata key the pending-entry contract owns. The entry gate pops
 #: all of them when a crossed stop is substituted by a market entry (#527
 #: decision d): the persisted row must read as the market order it became,
@@ -257,3 +267,19 @@ def pending_cancel_targets_by_symbol(
             refs.add(str(order.broker_order_id))
         by_symbol.setdefault(str(order.symbol).upper(), set()).update(refs)
     return by_symbol
+
+
+def superseded_pending_signal_ids(
+    metadata: Mapping[str, Any] | None,
+) -> frozenset[str]:
+    """The ``pending_entry_supersedes`` stamp as signal ids, or empty.
+
+    Anything that is not a list/tuple of non-empty strings yields an empty
+    set: a malformed stamp frees no cap slot, so the caps fail closed.
+    """
+    raw = (metadata or {}).get(PENDING_ENTRY_SUPERSEDES_KEY)
+    if not isinstance(raw, (list, tuple)):
+        return frozenset()
+    if not all(isinstance(item, str) and item.strip() for item in raw):
+        return frozenset()
+    return frozenset(item.strip() for item in raw)

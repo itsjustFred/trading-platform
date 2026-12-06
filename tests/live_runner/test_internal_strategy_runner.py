@@ -4648,6 +4648,39 @@ def test_same_side_resignal_replaces_resting_pending_with_default_cap(
     assert sent[0].metadata["pending_entry_order_type"] == "stop"
 
 
+def test_a_superseding_signal_stamps_the_counted_pendings_it_retires(
+    isolated_db, tmp_path
+) -> None:
+    """#562 decision (k)(a): the runner stamps the signal ids of the counted,
+    fill-less resting pendings the signal supersedes, so the entry gate can
+    free exactly those slots at the account and deployment caps."""
+    from live_runner.pending_entries import PENDING_ENTRY_SUPERSEDES_KEY
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    sent = _run_with_db(tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db)
+
+    assert len(sent) == 1
+    assert sent[0].metadata[PENDING_ENTRY_SUPERSEDES_KEY] == [old_id]
+
+
+def test_a_signal_superseding_nothing_carries_no_stamp(isolated_db, tmp_path) -> None:
+    """No resting pending, no stamp: the gate then frees nothing."""
+    from live_runner.pending_entries import PENDING_ENTRY_SUPERSEDES_KEY
+
+    _database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    adapter = _broker_resting_adapter(set())
+
+    sent = _run_with_db(tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db)
+
+    assert len(sent) == 1
+    assert PENDING_ENTRY_SUPERSEDES_KEY not in sent[0].metadata
+
+
 def _short_pending_strategy(df: pd.DataFrame, params: dict[str, Any]):
     entries = pd.Series(False, index=df.index)
     exits = pd.Series(False, index=df.index)

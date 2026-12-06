@@ -121,22 +121,22 @@ positions do count through the position read. An unreadable ledger or
 working-order read refuses the entry (`UnreadableWorkingOrdersError`),
 fail closed like the unreadable-quantity case.
 
-**Divergence from engine parity, on purpose:** the internal runner's
-per-symbol cap (`internal_max_open_per_symbol`) SUBTRACTS the resting
-pendings the incoming signal supersedes, exactly as the engine does. The
-account `max_positions` and the attributed `max_deployment_positions`
-counts do NOT subtract them — the gate has no supersede information, only
-the account's resting book. So a same-side re-signal that the engine would
-replace can be refused by the account or deployment cap, which leaves the
-old pending resting. The refusal is NOT retried: the runner advances
-`_last_bar` before submitting, and a re-signal on a later bar meets the
-same account cap and is refused again. A strategy that moves its pending
-level can therefore leave the old pending resting — still fillable at a
-level the strategy abandoned — while the account sits at its cap, where
-the backtest engine would have replaced it. That is a live/backtest
-divergence kept only because it fails safe: the committed exposure stays
-counted. The per-symbol cap remains the binding one for that signal's
-own cancel/replace.
+**Superseded pendings at the account and deployment caps (#562 decision
+(k)(a)):** the internal runner's per-symbol cap (`internal_max_open_per_symbol`)
+subtracts the resting pendings the incoming signal supersedes, exactly as the
+engine does, and it stamps their signal ids into the signal's metadata
+(`live_runner/pending_entries.py::PENDING_ENTRY_SUPERSEDES_KEY`). The entry
+gate (`live_runner/entry_gate.py::EntryGate._without_superseded_pendings`)
+then frees exactly those slots in the account `max_positions` and the
+attributed `max_deployment_positions` counts - but only for the submitting
+deployment's own working pendings the read actually counted, so a stamp
+naming a sibling's order or a dead one frees nothing, and a malformed stamp
+frees nothing. A cancel/replace at the cap therefore goes out as the backtest
+would replace it. It stays safe because the pre-submit supersede hook refuses
+the entry unless the cancel of every superseded pending is proven (nothing
+outstanding, and no target whose refs all came back unmatched - it may have
+filled), so a freed slot can never hide a fill. A signal without the stamp
+(any non-runner source) keeps the old, conservative count.
 
 Risk policy comes exclusively from deployment/runtime config (`RiskConfig`), state
 (`current_positions`, `current_exposure`) from the portfolio/broker source of truth. The

@@ -164,6 +164,7 @@ from live_runner.pending_entries import (
     PENDING_ENTRY_LEVEL_KEY,
     PENDING_ENTRY_MAX_EXPIRY_BARS,
     PENDING_ENTRY_ORDER_TYPE_KEY,
+    PENDING_ENTRY_SUPERSEDES_KEY,
     PendingEntrySpec,
     is_pending_entry_signal,
     pending_cancel_targets_by_symbol,
@@ -1308,18 +1309,35 @@ class InternalStrategyRunner:
         ``action`` is the signal's ``buy``/``sell`` spelling, the same
         domain ``LivePendingEntryOrder.action`` carries.
         """
+        return len(
+            InternalStrategyRunner._superseded_counted_pendings(
+                resting, is_pending_entry=is_pending_entry, action=action
+            )
+        )
+
+    @staticmethod
+    def _superseded_counted_pendings(
+        resting: list[LivePendingEntryOrder],
+        *,
+        is_pending_entry: bool,
+        action: str,
+    ) -> list[LivePendingEntryOrder]:
+        """The counted resting pendings ``_superseded_pending_count`` counts.
+
+        The same rows are stamped into the entry signal's
+        ``PENDING_ENTRY_SUPERSEDES_KEY`` so the entry gate frees exactly
+        their account/deployment cap slots (#562 decision (k)(a)).
+        """
         side = str(action or "").strip().lower()
-        count = 0
-        for order in resting:
-            if order.has_booked_fills:
-                continue
-            if (
-                not is_pending_entry
-                and str(order.action or "").strip().lower() == side
-            ):
-                continue
-            count += 1
-        return count
+        return [
+            order
+            for order in resting
+            if not order.has_booked_fills
+            and (
+                is_pending_entry
+                or str(order.action or "").strip().lower() != side
+            )
+        ]
 
     async def _cancel_pending_refs(
         self,
@@ -2741,6 +2759,20 @@ class InternalStrategyRunner:
                 entry_metadata = dict(common_metadata)
                 entry_metadata["internal_direction"] = direction
                 entry_metadata.update(pending_metadata)
+                # #562 decision (k)(a): name the counted pendings this signal
+                # supersedes so the entry gate frees exactly their account
+                # and deployment cap slots. Only when the per-symbol clamp
+                # subtracted something; the pre-submit hook still refuses
+                # unless their cancel is proven.
+                if superseded_pendings:
+                    entry_metadata[PENDING_ENTRY_SUPERSEDES_KEY] = sorted(
+                        str(order.signal_id)
+                        for order in self._superseded_counted_pendings(
+                            resting_pendings,
+                            is_pending_entry=is_pending_entry,
+                            action="buy" if direction == "LONG" else "sell",
+                        )
+                    )
                 if fallback_stop:
                     entry_metadata["internal_stop_source"] = "fallback_pct"
                 if take_profit is None:

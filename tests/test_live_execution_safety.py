@@ -2725,17 +2725,14 @@ def test_pending_filling_between_the_cap_reads_still_counts(isolated_db):
     assert adapter.submitted_signal is None
 
 
-def test_same_side_pending_replace_at_the_account_cap_is_refused(
+def test_same_side_pending_replace_without_a_supersede_stamp_is_refused(
     isolated_db,
 ):
-    """#562 documented divergence, pinned: the account cap counts the resting
-    pending the incoming same-side signal would supersede — the gate has no
-    supersede information, only the account's resting book — so a replace at
-    the cap is REFUSED. That is over-refusal (the stale pending keeps its
-    slot and the next pass retires it), never under-counting; the internal
-    runner's per-symbol cap still subtracts exactly those pendings, so the
-    re-signal is emitted and the gate refuses it. Pinned so the asymmetry
-    between the two caps is a visible contract rather than an accident."""
+    """#562: a signal that carries no ``pending_entry_supersedes`` stamp gives
+    the gate no supersede information, so the account cap counts the resting
+    pending the replace would vacate and REFUSES it - over-refusal, never
+    under-counting. Decision (k)(a): only the runner's stamp frees a slot
+    (see the stamped twin below)."""
     from live_runner.daemon import PositionLimitError, submit_order_with_risk
 
     database = isolated_db
@@ -2751,6 +2748,97 @@ def test_same_side_pending_replace_at_the_account_cap_is_refused(
     # The one slot is the resting pending the replaced order would vacate.
     assert excinfo.value.count == 1
     assert excinfo.value.limit == 1
+    assert adapter.submitted_signal is None
+
+
+def _stamped_signal(
+    deployment: LiveDeploymentConfig, supersedes: object
+) -> LiveSignal:
+    signal = _live_signal(deployment)
+    return signal.model_copy(
+        update={
+            "metadata": {
+                **signal.metadata,
+                "pending_entry_supersedes": supersedes,
+            }
+        }
+    )
+
+
+@pytest.mark.parametrize("max_deployment_positions", [None, 1])
+def test_a_supersede_stamp_frees_its_own_pending_slot_at_the_caps(
+    isolated_db, max_deployment_positions
+):
+    """#562 decision (k)(a): the runner stamps the counted resting pendings a
+    signal supersedes, and the gate subtracts exactly those of THIS
+    deployment's working pendings from the account and deployment counts -
+    engine parity for a cancel/replace at the cap. The pre-submit hook still
+    refuses the entry unless that cancel is proven, so the freed slot cannot
+    hide a fill."""
+    from live_runner.daemon import submit_order_with_risk
+
+    database = isolated_db
+    caps: dict[str, Any] = {"max_positions": 1}
+    if max_deployment_positions is not None:
+        caps["max_deployment_positions"] = max_deployment_positions
+    deployment = _deployment(**caps)
+    _seed_account_deployments(database, deployment)
+    resting_id = _persist_pending_entry(
+        database, str(deployment.id), broker_order_id="bo-1"
+    )
+    adapter = _PositionsAdapter(working={resting_id, "bo-1"})
+
+    asyncio.run(
+        submit_order_with_risk(
+            adapter, deployment, _stamped_signal(deployment, [resting_id])
+        )
+    )
+
+    assert adapter.submitted_signal is not None
+
+
+def test_a_supersede_stamp_never_frees_a_siblings_pending(isolated_db):
+    """The stamp only subtracts the submitting deployment's own pendings: a
+    stamp naming a sibling's resting pending (a bug or a forged signal) leaves
+    that slot counted, and the entry is refused."""
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=1)
+    sibling = _deployment()
+    _seed_account_deployments(database, deployment, sibling)
+    sibling_id = _persist_pending_entry(database, str(sibling.id))
+    adapter = _PositionsAdapter(working={sibling_id})
+
+    with pytest.raises(PositionLimitError) as excinfo:
+        asyncio.run(
+            submit_order_with_risk(
+                adapter, deployment, _stamped_signal(deployment, [sibling_id])
+            )
+        )
+
+    assert excinfo.value.count == 1
+    assert adapter.submitted_signal is None
+
+
+@pytest.mark.parametrize("stamp", ["not-a-list", [None, 7], {"a": 1}])
+def test_a_malformed_supersede_stamp_frees_nothing(isolated_db, stamp):
+    """A stamp that is not a list of signal ids is ignored - nothing is
+    subtracted, so the cap fails closed."""
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=1)
+    _seed_account_deployments(database, deployment)
+    resting_id = _persist_pending_entry(database, str(deployment.id))
+    adapter = _PositionsAdapter(working={resting_id})
+
+    with pytest.raises(PositionLimitError):
+        asyncio.run(
+            submit_order_with_risk(
+                adapter, deployment, _stamped_signal(deployment, stamp)
+            )
+        )
     assert adapter.submitted_signal is None
 
 
