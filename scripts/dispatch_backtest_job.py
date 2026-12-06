@@ -252,15 +252,28 @@ def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
     expected = {
         job.model_dump_json(by_alias=True) for job in expand_jobs(spec)
     }
-    # EVERY directory holding run_job output files is a result directory
-    # and must carry both job.json and result.json — a partial tree killed
-    # before either marker was written is just as unverified as one killed
-    # between them (#604).
-    result_dirs = {
-        path.parent
-        for name in _JOB_OUTPUT_NAMES
-        for path in root.rglob(name)
-    }
+    # The artifact is an allowlist, not a glob: summary.json at the root and
+    # the run_job output names one level down, nothing else. A temp file a
+    # killed write left behind, a nested or foreign file would otherwise be
+    # copied into --out unverified (#604). Every child directory is a result
+    # directory and must carry both job.json and result.json — a partial
+    # tree killed before either marker was written is just as unverified as
+    # one killed between them.
+    result_dirs: set[Path] = set()
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        if path.is_dir():
+            if len(relative.parts) == 1:
+                result_dirs.add(path)
+                continue
+        elif relative.parts == (SUMMARY_JSON,) or (
+            len(relative.parts) == 2 and relative.name in _JOB_OUTPUT_NAMES
+        ):
+            continue
+        raise JobSpecError(
+            f"downloaded artifact holds an unexpected file {relative} — "
+            "refusing to keep an unverified partial or foreign tree"
+        )
     for directory in sorted(result_dirs):
         missing = [
             name
@@ -269,8 +282,8 @@ def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
         ]
         if missing:
             raise JobSpecError(
-                f"downloaded result directory {directory.name} has result "
-                f"files but no {' or '.join(missing)} — refusing to keep "
+                f"downloaded result directory {directory.relative_to(root)} "
+                f"has no {' or '.join(missing)} — refusing to keep "
                 "an unverified partial tree"
             )
         job_json = directory / "job.json"

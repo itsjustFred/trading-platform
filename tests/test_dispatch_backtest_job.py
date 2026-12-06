@@ -415,6 +415,32 @@ def test_result_dir_without_result_json_is_refused(tmp_path, fake_gh, capsys) ->
     assert not out.exists() or not any(out.iterdir())
 
 
+@pytest.mark.parametrize(
+    "stray",
+    [
+        # a run killed while writing leaves its temp file behind (#604)
+        "gold_momentum__EURUSD__H1__abcdef/trades.parquet.tmp-1-abcd1234",
+        "gold_momentum__EURUSD__H1__abcdef/notes.txt",
+        "gold_momentum__EURUSD__H1__abcdef/Trades.parquet",
+        "gold_momentum__EURUSD__H1__abcdef/sub/x.bin",
+        "other/notes.txt",
+        "notes.txt",
+    ],
+)
+def test_unexpected_file_in_artifact_is_refused(
+    tmp_path, fake_gh, capsys, stray
+) -> None:
+    # Only summary.json at the root and the four run_job output names one
+    # level down may exist: any other file is a partial or foreign tree and
+    # must not reach --out (#604).
+    fake_gh(artifact_files={**_ARTIFACT_FILES, stray: "x"})
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "unexpected file" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
 def test_missing_artifact_summary_is_an_error(tmp_path, fake_gh, capsys) -> None:
     fake_gh(artifact_files={"unrelated.txt": "x"})
     out = tmp_path / "out"
