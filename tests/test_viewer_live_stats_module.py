@@ -224,9 +224,10 @@ def test_malformed_commission_counts_as_unknown_not_zero():
             _row("AAPL", "buy", 100.0, 1.0, 0, commission=bad),
             _row("AAPL", "sell", 110.0, 1.0, 5, commission=0.0),
         ]
-        total, unknown = live_stats._live_commission_totals(rows)
+        total, unknown, corrupt = live_stats._live_commission_totals(rows)
         assert total is None, f"commission {bad!r} must not total as known"
         assert unknown == 1, f"commission {bad!r} must count as unknown"
+        assert corrupt == 1, f"commission {bad!r} is stored-but-unreadable, not unreported"
         # The malformed fee touched a closed round trip, so net PnL is unknown.
         assert live_stats.closed_round_trip_commission(rows) is None
 

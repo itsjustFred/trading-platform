@@ -934,3 +934,60 @@ def test_subprocess_cell_that_cannot_be_stamped_is_a_failed_cell(monkeypatch, tm
         "resume is obliged to throw away"
     )
     assert "identity" in result["error"]
+
+
+def test_compute_stats_publishes_the_fractional_units_the_grid_declares():
+    """Pin the ENGINE's units, not a passthrough fixture's (G22).
+
+    ``metricScale.ts`` declares ``matrix_grid`` cells ``max_drawdown_pct``,
+    ``cagr`` and ``win_rate`` as fractions because ``runner/stats.py`` emits
+    fractions (``runner/stats.py`` docstring: "positive fraction (0.05 =
+    5%)"). A unit change in the engine must fail here — the artifact-side
+    pin feeds a hand-written fixture and cannot see it.
+    """
+    from runner.stats import compute_stats
+    from shared.models import EquityPoint, Trade, TradeExit
+
+    def trade(trade_id: int, day: str, pnl: float) -> Trade:
+        return Trade(
+            id=trade_id,
+            symbol="EURUSD",
+            direction="LONG",
+            entry_time=f"{day}T08:00:00Z",
+            entry_price=1.1,
+            quantity=1.0,
+            exits=[
+                TradeExit(
+                    time=f"{day}T16:00:00Z",
+                    price=1.1,
+                    quantity=1.0,
+                    pnl=pnl,
+                )
+            ],
+            pnl=pnl,
+            net_pnl=pnl,
+        )
+
+    trades = [
+        trade(1, "2024-01-02", 100.0),
+        trade(2, "2024-01-03", -50.0),
+        trade(3, "2024-01-04", 25.0),
+    ]
+    equity_curve = [
+        EquityPoint(time="2024-01-02T00:00:00Z", equity=100_000.0),
+        EquityPoint(time="2024-01-03T00:00:00Z", equity=100_100.0),
+        EquityPoint(time="2024-01-04T00:00:00Z", equity=100_050.0),
+        EquityPoint(time="2024-01-05T00:00:00Z", equity=100_075.0),
+    ]
+
+    stats = compute_stats(
+        trades, initial_capital=100_000.0, equity_curve=equity_curve
+    )
+
+    # Fractions, not percent points: a points convention would publish 50.0,
+    # ~0.075 and a CAGR near 4 for this curve.
+    assert stats["win_rate"] == pytest.approx(2 / 3, abs=1e-3)
+    # max_drawdown_pct is a signed fraction (peak 100100 -> trough 100050).
+    assert stats["max_drawdown_pct"] == pytest.approx(-0.0005, abs=1e-3)
+    assert stats["total_return"] == pytest.approx(0.00075, abs=1e-6)
+    assert stats["cagr"] is not None and abs(stats["cagr"]) < 1

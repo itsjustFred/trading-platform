@@ -150,7 +150,10 @@ export function sortableMetric(
   field: SortableMetricField,
 ): number | null {
   // Sorting is scale-invariant, so the raw measured value orders correctly
-  // without any fraction/points guess (G22).
+  // without any fraction/points guess (G22). It also no longer clamps: a
+  // corrupt out-of-range value (e.g. win_rate 5.0 in a fraction payload)
+  // sorts above every measured rate — expected, since it is not a measured
+  // figure the formatter may repair.
   return measuredOrNull(item[field]);
 }
 

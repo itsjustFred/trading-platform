@@ -108,23 +108,31 @@ def calculate_realized_live_pnl(
     return total_pnl, wins, losses
 
 
-def _live_commission_totals(rows: list[dict[str, Any]]) -> tuple[float | None, int]:
-    """The summed commission of ``rows`` and how many are unknown; the sum is None if any is.
+def _live_commission_totals(
+    rows: list[dict[str, Any]],
+) -> tuple[float | None, int, int]:
+    """The summed commission of ``rows``, how many are unknown, how many corrupt.
 
     An unknown (NULL or unreadable) commission is "the broker has not told us
     yet" - Alpaca posts crypto fees end of day (#124). Netting it as zero
     would overstate net PnL, so one unknown row makes the total unknown rather
-    than a smaller number that looks complete.
+    than a smaller number that looks complete. A stored value that fails
+    ``known_commission`` validation is corrupt data, not an unreported fee -
+    the third count lets the reason say so instead of blaming the broker.
     """
     total = 0.0
     unknown = 0
+    corrupt = 0
     for row in rows:
-        commission = known_commission(row.get("commission"))
+        raw = row.get("commission")
+        commission = known_commission(raw)
         if commission is None:
             unknown += 1
+            if raw is not None:
+                corrupt += 1
             continue
         total += commission
-    return (None if unknown else total), unknown
+    return (None if unknown else total), unknown, corrupt
 
 
 def closed_round_trip_commission(rows: list[dict[str, Any]]) -> float | None:
@@ -234,6 +242,7 @@ def _live_missing_reasons(
     net_pnl: float | None,
     total_commission: float | None,
     commission_unknown_count: int,
+    commission_corrupt_count: int = 0,
 ) -> dict[str, str]:
     """Why each null stat in the live stats payload is missing (G22)."""
     reasons: dict[str, str] = {}
@@ -257,6 +266,11 @@ def _live_missing_reasons(
     if total_commission is None:
         reasons["total_commission"] = (
             f"commission is unknown for {commission_unknown_count} execution(s)"
+            + (
+                f" ({commission_corrupt_count} stored value(s) rejected as unreadable)"
+                if commission_corrupt_count
+                else ""
+            )
         )
     return reasons
 
@@ -284,7 +298,11 @@ def _live_account_stats_payload_from_inputs(
     # `total_commission`/`commission_unknown_count` still describe ALL
     # executions (open legs included) for transparency; they no longer
     # gate `net_pnl`, whose completeness is `closed_commission is not None`.
-    total_commission, commission_unknown_count = _live_commission_totals(execution_rows)
+    (
+        total_commission,
+        commission_unknown_count,
+        commission_corrupt_count,
+    ) = _live_commission_totals(execution_rows)
     net_pnl = (
         round(total_pnl_realized - closed_commission, 2)
         if closed_commission is not None and pnl_complete
@@ -336,6 +354,7 @@ def _live_account_stats_payload_from_inputs(
         net_pnl=net_pnl,
         total_commission=total_commission,
         commission_unknown_count=commission_unknown_count,
+        commission_corrupt_count=commission_corrupt_count,
     )
 
     return {

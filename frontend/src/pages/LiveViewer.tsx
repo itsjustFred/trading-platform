@@ -33,6 +33,11 @@ import {
 } from "../lib/metricValue";
 import { stringifyUnknownValue } from "../lib/unknownValue";
 import {
+  closedTradePnlSummary,
+  toTradeHistoryRows,
+  type ViewerTrade,
+} from "../lib/liveViewerTrades";
+import {
   useLiveExecutionsStream,
   useLivePositionsStream,
   useLiveSignalsStream,
@@ -55,20 +60,6 @@ type AccountHeaderStats = {
   totalPnl: MetricValue;
   dailyPnl: MetricValue;
   dailyPnlPct: number | null;
-};
-
-type ViewerTrade = {
-  id: string;
-  symbol: string;
-  side: "BUY" | "SELL";
-  size: number;
-  entry: number;
-  exit: number | null;
-  pnl: number | null;
-  exitReason: string;
-  time: string;
-  /** Unix seconds of the exit fill; falls back to the signal time when no execution exists. */
-  exitTimeUnix: number;
 };
 
 type TradeMarker = {
@@ -367,7 +358,8 @@ export function LiveViewerPage() {
     // A trade whose exit price was unknown maps to pnl: null; summing it as
     // zero would report a smaller, wrong-looking total as if it were real
     // (#124). One unknown PnL makes the whole reduction unknown (G22).
-    const unknownPnlCount = trades.filter((row) => row.pnl === null).length;
+    const closedSummary = closedTradePnlSummary(trades);
+    const unknownPnlCount = closedSummary.unknownCount;
     const missingReasons: string[] = [];
     if (unknownPnlCount > 0) {
       missingReasons.push(`${unknownPnlCount} closed trade(s) have an unknown exit price`);
@@ -378,10 +370,7 @@ export function LiveViewerPage() {
       );
     }
     const pnlMissingReason = missingReasons.length > 0 ? missingReasons.join("; ") : null;
-    const realizedPnl =
-      unknownPnlCount > 0
-        ? null
-        : trades.reduce((sum, row) => sum + asFinite(row.pnl, 0), 0);
+    const realizedPnl = closedSummary.total;
     const totalPnl =
       realizedPnl === null || unrealizedPnl === null ? null : realizedPnl + unrealizedPnl;
 
@@ -391,11 +380,8 @@ export function LiveViewerPage() {
       const ts = Date.parse(trade.time);
       return Number.isFinite(ts) && ts >= oneDayAgo;
     });
-    const dailyUnknownCount = dailyTrades.filter((row) => row.pnl === null).length;
-    const dailyPnl =
-      dailyUnknownCount > 0
-        ? null
-        : dailyTrades.reduce((sum, trade) => sum + asFinite(trade.pnl, 0), 0);
+    const dailySummary = closedTradePnlSummary(dailyTrades);
+    const dailyPnl = dailySummary.total;
     const base = Math.max(1, currentBalance - (dailyPnl ?? 0));
     const dailyPnlPct = dailyPnl === null ? null : (dailyPnl / base) * 100;
 
@@ -1085,28 +1071,6 @@ const EmptyState = memo(function EmptyState({ label }: { label: string }) {
 
 function sortLiveTrades(rows: LiveTradeSlippage[]): LiveTradeSlippage[] {
   return [...rows].sort((left, right) => right.execution_time - left.execution_time);
-}
-
-function toTradeHistoryRows(rows: LiveTradeSlippage[]): ViewerTrade[] {
-  return rows.map((row) => {
-    const entry = asFinite(row.theoretical_price, 0);
-    const exit = Number.isFinite(row.actual_price) ? asFinite(row.actual_price, 0) : null;
-    const side = String(row.action || "").toLowerCase() === "sell" ? "SELL" : "BUY";
-    const sideFactor = side === "BUY" ? 1 : -1;
-    const pnl = exit == null ? null : (exit - entry) * asFinite(row.filled_qty, 0) * sideFactor;
-    return {
-      id: `${row.execution_id || row.signal_id}`,
-      symbol: row.symbol,
-      side,
-      size: asFinite(row.filled_qty, 0),
-      entry,
-      exit,
-      pnl,
-      exitReason: row.exit_reason || stringifyUnknownValue(row.signal_metadata?.exit_reason),
-      time: row.execution_timestamp || row.signal_timestamp,
-      exitTimeUnix: asFinite(row.execution_time, 0) || asFinite(row.signal_time, 0),
-    };
-  });
 }
 
 function uniqueSymbols(

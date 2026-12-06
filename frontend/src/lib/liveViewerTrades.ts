@@ -1,0 +1,76 @@
+import type { LiveTradeSlippage } from "../api/types.ts";
+import { fillPriceIsUsable } from "./livePositionMath.ts";
+import { stringifyUnknownValue } from "./unknownValue.ts";
+
+export type ViewerTrade = {
+  id: string;
+  symbol: string;
+  side: "BUY" | "SELL";
+  size: number;
+  entry: number;
+  exit: number | null;
+  pnl: number | null;
+  exitReason: string;
+  time: string;
+  /** Unix seconds of the exit fill; falls back to the signal time when no execution exists. */
+  exitTimeUnix: number;
+};
+
+function asFinite(value: unknown, fallback: number): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric)) return numeric;
+  }
+  return fallback;
+}
+
+export function toTradeHistoryRows(rows: LiveTradeSlippage[]): ViewerTrade[] {
+  return rows.map((row) => {
+    const entry = asFinite(row.theoretical_price, 0);
+    const exit = Number.isFinite(row.actual_price)
+      ? asFinite(row.actual_price, 0)
+      : null;
+    const side = String(row.action || "").toLowerCase() === "sell" ? "SELL" : "BUY";
+    const sideFactor = side === "BUY" ? 1 : -1;
+    const computedPnl =
+      exit == null
+        ? null
+        : (exit - entry) * asFinite(row.filled_qty, 0) * sideFactor;
+    // A fill whose stored price is unusable (0.0, sent_bad, absent, ...) has
+    // no measurable P&L: the header must not sum a fabricated number, the
+    // same rule LiveDetail applies through resolveTradePnl (G22).
+    const pnl = fillPriceIsUsable(row) ? computedPnl : null;
+    return {
+      id: `${row.execution_id || row.signal_id}`,
+      symbol: row.symbol,
+      side,
+      size: asFinite(row.filled_qty, 0),
+      entry,
+      exit,
+      pnl,
+      exitReason:
+        row.exit_reason ||
+        stringifyUnknownValue(row.signal_metadata?.exit_reason),
+      time: row.execution_timestamp || row.signal_timestamp,
+      exitTimeUnix:
+        asFinite(row.execution_time, 0) || asFinite(row.signal_time, 0),
+    };
+  });
+}
+
+/**
+ * The closed-trade P&L reduction the header performs: one unknown leg makes
+ * the whole total unknown rather than a smaller, wrong-looking number
+ * (#124, G22).
+ */
+export function closedTradePnlSummary(
+  rows: readonly { pnl: number | null }[],
+): { total: number | null; unknownCount: number } {
+  const unknownCount = rows.filter((row) => row.pnl === null).length;
+  if (unknownCount > 0) return { total: null, unknownCount };
+  return {
+    total: rows.reduce((sum, row) => sum + asFinite(row.pnl, 0), 0),
+    unknownCount,
+  };
+}
