@@ -205,8 +205,10 @@ for item in report.get('strategies', []):
             'finished_at': run.get('finished_at'),
             'duration_minutes': round(duration, 2) if duration is not None else None,
             'total_trades': int(run.get('total_trades') or 0),
-            'total_pnl': safe_round(as_float(run.get('total_pnl'), 0), 2),
-            'net_profit_pct': safe_round(as_float(run.get('net_profit_pct'), 0), 4),
+            'total_pnl': safe_round(as_float(run.get('total_pnl'), None), 2),
+            # None, not 0: a failed cell never measured these, and a stored 0
+            # would print "+0.00%" beside the cell's other em-dashes (G22).
+            'net_profit_pct': safe_round(as_float(run.get('net_profit_pct'), None), 4),
             'sharpe': safe_round(as_float(run.get('sharpe'), None), 4),
             'cagr': safe_round(as_float(run.get('cagr'), None), 4),
             'max_drawdown_pct': safe_round(as_float(run.get('max_drawdown_pct'), None), 4),

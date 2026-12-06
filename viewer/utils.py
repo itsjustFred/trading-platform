@@ -36,10 +36,10 @@ def known_commission(value: object) -> float | None:
     try:
         commission = float(value)
     except (TypeError, ValueError, OverflowError):
-        logger.debug("known_commission rejected unparseable value %r", value)
+        logger.warning("known_commission rejected unparseable value %r", value)
         return None
     if not math.isfinite(commission) or commission < 0.0:
-        logger.debug("known_commission rejected non-finite/negative value %r", value)
+        logger.warning("known_commission rejected non-finite/negative value %r", value)
         return None
     return commission
 

@@ -356,8 +356,8 @@ export function LiveViewerPage() {
     // An open position whose unrealized P&L the broker did not state is
     // unknown, not zero: it makes equity and the P&L totals unknown too
     // (G22), the same rule the closed-trade leg already follows.
-    const unknownUnrealizedCount = positions.filter(
-      (position) => position.unrealized_pnl === null,
+    const unknownUnrealizedCount = positions.filter((position) =>
+      unrealizedPnlIsUnknown(position.unrealized_pnl),
     ).length;
     const unrealizedPnl =
       unknownUnrealizedCount > 0
@@ -1301,6 +1301,11 @@ function formatTableTime(value: string): string {
   const parsed = Date.parse(value);
   if (!Number.isFinite(parsed)) return "—";
   return new Date(parsed).toISOString().slice(0, 19).replace("T", " ");
+}
+
+/** Anything that is not a finite number is an unstated unrealized P&L (G22). */
+function unrealizedPnlIsUnknown(value: unknown): boolean {
+  return typeof value !== "number" || !Number.isFinite(value);
 }
 
 function unrealizedPnlTone(value: number | null): ViewerTone {
