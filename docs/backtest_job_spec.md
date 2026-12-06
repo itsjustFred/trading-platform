@@ -28,7 +28,7 @@ engine: platform                          # platform | mt5
 params: {lookback: 20}                    # mapping, or a LIST of mappings
 symbols: [EURUSD, XAUUSD]
 timeframes: [M15, H1]                     # platform, alias or file-token spellings
-range: {from: 2022-01-01, to: 2025-12-31} # inclusive dates, from <= to
+range: {from: 2022-01-01, to: 2025-12-31} # inclusive bounds, from <= to
 data: {source: dukascopy, manifest_sha: <64-hex sha256>}
 fills: bid_ask                            # only accepted value
 ```
@@ -63,6 +63,26 @@ Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
   output. The realized per-symbol `price_basis` is recorded in the result
   meta under `slippage.models` and copied into `stats.json` as
   `price_basis`.
+- `range.from`/`range.to` accept either a whole date (`2024-01-01`) or an
+  ISO-8601 UTC datetime (`2024-01-01T13:30:00Z` or `+00:00`; a space
+  separator is also accepted) for sub-day windows — the shape the
+  optimizer/walk-forward train/test slices need
+  (#556). Date bounds are exactly `YYYY-MM-DD`: compact (`20240101`),
+  ISO-week and padded spellings are refused. Datetimes must carry an
+  explicit UTC designator: naive datetimes and non-UTC offsets are refused
+  at load. A date bound keeps its exact historical meaning (a date `to`
+  covers its whole day, end-of-day inclusive), its serialised form and its
+  job hash; a datetime bound is exact — a midnight datetime is an instant,
+  not a whole day, so write `YYYY-MM-DD` when the intent is a full day.
+  Bars are selected by their open `timestamp` within the inclusive window —
+  the same convention dates already use — so a datetime `to` of
+  `15:00:00Z` on H1 includes the bar that OPENS at 15:00 (it covers
+  15:00–16:00) and excludes the 16:00 bar. When `modeling_resolution`
+  loads a finer intrabar frame, that last base bar's sub-bars are loaded
+  through the bar's close rather than stopping at the `to` instant. Mixed
+  date/datetime bounds are allowed and ordered by instant; a window
+  that resolves to a single instant is refused (`attach_daily_equity`
+  needs a non-empty span). `warmup_start` stays a whole ISO date.
 - `symbols`/`timeframes` are non-empty lists; entries are normalized
   (symbols uppercased, timeframes resolved to the execution vocabulary —
   `M15`→`15m`, `H1`→`1h`; store-only `mn1` is refused) and deduplicated.
@@ -392,6 +412,35 @@ so a crash mid-write never leaves a partial file behind.
   when the set aborts, so a partial result tree is never left unindexed.
   `run_jobs` deduplicates jobs on their full canonical payload across all
   input specs: two specs expanding to an identical single job run once.
+
+## Viewer dispatch (#556)
+
+`POST /api/backtests/run` (`viewer/routers/backtests.py::run_backtest`) still spawns a
+child process per request — task bookkeeping, the stdout watchdog and the
+`PROGRESS:`/`Saved to:` contract are unchanged — but the child command is
+now chosen per request:
+
+- `runner/job_viewer.py::viewer_job_spec` is the expressibility gate. When
+  the request maps onto a spec without changing semantics — native engine,
+  exactly one symbol, explicit `start`/`end`, a registry strategy, and an
+  OHLCV source whose two-sided frame the pinned manifest covers — the
+  viewer writes the spec to a temp file and runs
+  `python -m runner.job_viewer run --spec <file> --name <slug> --data-dir
+  <dir> --backtests-dir <dir> --strategies-dir <dir> --progress-stdout`.
+  The child calls `runner.job.run_job` (with a `progress_callback` added
+  for this path) and then persists the same artifact contract
+  `runner.cli run` produces: `<name>_<ts>.trades.json` under
+  `BACKTESTS_DIR`, a best-effort SQLite row, and the `Saved to:` log line
+  the viewer parses for `backtest_id`.
+- Everything else keeps `python -m runner.cli run`. The gate declines
+  *closed*: multi-symbol requests (a spec expands symbols into separate
+  single-capital jobs — not the shared-capital run requested), non-native
+  engines, empty/auto-detected dates, a non-empty `data_source` (the `run`
+  subcommand has no such flag), single-price feeds (`fills: bid_ask` is
+  enforced, never degraded), non-registry strategy paths, signal
+  processors, and any value `JobSpec` validation rejects. Cost
+  declarations keep riding inside `parameters` verbatim on both paths —
+  `BacktestRunRequest` carries no dedicated fee/slippage fields.
 
 ## CLI
 

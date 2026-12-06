@@ -463,6 +463,10 @@ class BacktestRunRequest(SQLModel):
     start: str = ""
     end: str = ""
     capital: float = 100000.0
+    # Stricter than ``runner.job.JobSpec.risk_per_trade_pct`` (le=1.0) on
+    # purpose: the API edge refuses a 100 % risk per trade, which is safe -
+    # every request it accepts is also a valid spec. Changing it would also
+    # change the public OpenAPI snapshot.
     risk_per_trade_pct: float | None = PydanticField(default=None, ge=0.0, lt=1.0)
     # #240: above 1 is leverage; the engine bounds the notional by
     # max_leverage (1x when unset) — no upper bound here.

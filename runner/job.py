@@ -44,7 +44,7 @@ import math
 import re
 import sys
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final, Iterable, Literal
@@ -56,6 +56,7 @@ from pydantic import (
     ConfigDict,
     Field,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -66,6 +67,7 @@ from runner.engines._shared import frame_has_ask_side
 from runner.engines.base import (
     VALID_RESOLUTIONS,
     BacktestConfig,
+    ProgressCallback,
     resolve_strategy_parameters,
 )
 from runner.engines.rules import BacktestRuleSet
@@ -115,6 +117,7 @@ _ENGINE_MT5: Final = "mt5"
 _ENGINE_REGISTRY_NAMES = {_ENGINE_PLATFORM: "native"}
 
 _MANIFEST_SHA_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 #: Same shape as ``shared.ohlcv_store``'s private component rule: store
 #: symbols are canonical names, and a spec symbol must never be able to
 #: carry a path separator or ``..`` into an output directory name.
@@ -130,6 +133,15 @@ class JobSpecError(ValueError):
 
 class ManifestMismatchError(JobSpecError):
     """The OHLCV manifest on disk does not match the spec's pinned hash."""
+
+
+def emit_progress_stdout(percent: float, message: str) -> None:
+    """Emit one ``PROGRESS:<percent>:<message>`` line on stdout.
+
+    Shared by ``runner.cli run --progress-stdout`` and ``runner.job_viewer``
+    so the viewer's task-log parser sees one wire format (#556).
+    """
+    print(f"PROGRESS:{percent:.2f}:{message}", flush=True)
 
 
 def _normalize_spec_timeframe(value: Any) -> str:
@@ -181,20 +193,127 @@ def _dedupe(values: list[str]) -> list[str]:
     return out
 
 
+def _parse_range_bound_text(value: str, *, alias: str) -> date | datetime:
+    """Parse the string form of a range bound: strict date or ISO datetime.
+
+    The returned datetime is not yet checked for its UTC offset; the caller
+    ``_parse_range_bound`` applies that check to every datetime bound.
+    """
+    text = value.strip()
+    error = ValueError(
+        f"range.{alias} must be an ISO date (YYYY-MM-DD) or a UTC "
+        f"datetime (YYYY-MM-DDTHH:MM:SSZ), got {value!r}"
+    )
+    if _ISO_DATE_RE.fullmatch(text):
+        if text != value:
+            raise error
+        try:
+            return date.fromisoformat(text)
+        except ValueError as exc:
+            raise error from exc
+    if not ohlcv_store.bound_has_time(text):
+        raise error
+    try:
+        return datetime.fromisoformat(re.sub(r"[Zz]$", "+00:00", text))
+    except ValueError as exc:
+        raise error from exc
+
+
+def _parse_range_bound(value: Any, *, alias: str) -> date | datetime:
+    """Validate one ``range.from``/``range.to`` bound (#556).
+
+    A whole date stays a ``date`` — the serialised form, canonical payload
+    and job-dir digest of a date-only spec are byte-identical to before.
+    Date spellings are exactly ``YYYY-MM-DD``; Python's lenient ISO parser
+    also accepts compact, week and padded forms, which are not part of the
+    spec grammar. A datetime must be ISO-8601 with an explicit UTC
+    designator (``Z`` or ``+00:00``) and is normalised to UTC; naive
+    datetimes and non-UTC offsets are refused rather than guessed.
+    """
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, date):
+        return value
+    elif isinstance(value, str):
+        parsed_text = _parse_range_bound_text(value, alias=alias)
+        if not isinstance(parsed_text, datetime):
+            return parsed_text
+        parsed = parsed_text
+    else:
+        raise ValueError(
+            f"range.{alias} must be an ISO date or UTC datetime, got "
+            f"{type(value).__name__}"
+        )
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(
+            f"range.{alias} datetime {value!r} carries no UTC offset — "
+            "sub-day bounds must be UTC (suffix Z or +00:00); naive "
+            "datetimes are refused"
+        )
+    if parsed.utcoffset() != timedelta(0):
+        raise ValueError(
+            f"range.{alias} datetime {value!r} is not UTC — sub-day bounds "
+            "must be written in UTC (suffix Z or +00:00)"
+        )
+    return parsed.astimezone(timezone.utc)
+
+
+def _range_bound_instant(bound: date | datetime) -> datetime:
+    """The UTC instant a range bound denotes (a whole date is its midnight)."""
+    if isinstance(bound, datetime):
+        return bound
+    return datetime(bound.year, bound.month, bound.day, tzinfo=timezone.utc)
+
+
 class JobDateRange(BaseModel):
-    """The ``range: {from, to}`` block; both bounds are inclusive dates."""
+    """The ``range: {from, to}`` block; bounds are inclusive.
+
+    Each bound is either a whole date (``2024-01-01``) or an ISO-8601 UTC
+    datetime (``2024-01-01T13:30:00Z`` or ``+00:00``) for the sub-day
+    windows the optimizer/walk-forward produce (#556). Bars are selected by
+    their open ``timestamp`` within the window — the same convention dates
+    already use — so a datetime ``to`` includes the bar that OPENS exactly
+    at that instant, and a date ``to`` still covers its whole day
+    (end-of-day bound, ``ohlcv_store.parse_date_bound``). A midnight
+    datetime is an instant, not a whole day: write ``YYYY-MM-DD`` for a
+    full day. Naive datetimes and non-UTC offsets are refused at validation.
+    """
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    start: date = Field(alias="from")
-    end: date = Field(alias="to")
+    start: date | datetime = Field(alias="from")
+    end: date | datetime = Field(alias="to")
+
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def _bound_is_iso(cls, value: Any, info: ValidationInfo) -> Any:
+        alias = cls.model_fields[info.field_name].alias or info.field_name
+        return _parse_range_bound(value, alias=str(alias))
 
     @model_validator(mode="after")
     def _ordered(self) -> "JobDateRange":
-        if self.start > self.end:
+        start_instant = _range_bound_instant(self.start)
+        end_instant = _range_bound_instant(self.end)
+        # A date-only ``to`` covers its whole day (the F9 end-of-day bound
+        # in ``ohlcv_store.parse_date_bound``); a datetime ``to`` is exact.
+        # The window must be non-empty: ``attach_daily_equity`` refuses
+        # equal bounds, so a range collapsing to a single instant is a
+        # spec error here rather than a late crash.
+        effective_end = (
+            end_instant
+            if isinstance(self.end, datetime)
+            else end_instant + timedelta(days=1) - timedelta(microseconds=1)
+        )
+        if start_instant > effective_end:
             raise ValueError(
                 f"range.from ({self.start.isoformat()}) must not be after "
                 f"range.to ({self.end.isoformat()})"
+            )
+        if start_instant >= effective_end:
+            raise ValueError(
+                f"range.from ({self.start.isoformat()}) and range.to "
+                f"({self.end.isoformat()}) resolve to the same instant — "
+                "the window must be non-empty"
             )
         return self
 
@@ -364,11 +483,19 @@ class JobSpec(BaseModel):
 
     @model_validator(mode="after")
     def _warmup_not_after_range_start(self) -> "JobSpec":
-        if self.warmup_start and date.fromisoformat(self.warmup_start) > self.range.start:
-            raise ValueError(
-                f"warmup_start ({self.warmup_start}) must not be after "
-                f"range.from ({self.range.start.isoformat()})"
+        if self.warmup_start:
+            warmup_day = date.fromisoformat(self.warmup_start)
+            warmup_instant = datetime(
+                warmup_day.year,
+                warmup_day.month,
+                warmup_day.day,
+                tzinfo=timezone.utc,
             )
+            if warmup_instant > _range_bound_instant(self.range.start):
+                raise ValueError(
+                    f"warmup_start ({self.warmup_start}) must not be after "
+                    f"range.from ({self.range.start.isoformat()})"
+                )
         return self
 
     @model_validator(mode="after")
@@ -661,6 +788,37 @@ def _engine_parameters(job: JobSpec, strategy_path: Path) -> dict[str, Any]:
     return {**parameters, **cost_params}
 
 
+def _engine_run_request(
+    job: JobSpec,
+    data_root: Path,
+    parameters: dict[str, Any],
+) -> EngineRunRequest:
+    """The ``EngineRunRequest`` one expanded job resolves to.
+
+    Extracted so parity checks (and the viewer dispatch tests, #556) can
+    build the spec side's request without running the engine.
+    """
+    return EngineRunRequest(
+        engine_name=_ENGINE_REGISTRY_NAMES[job.engine],
+        strategy_name=job.strategy,
+        symbols=(job.symbols[0],),
+        timeframe=job.timeframes[0],
+        start_date=job.range.start.isoformat(),
+        end_date=job.range.end.isoformat(),
+        warmup_start=job.warmup_start,
+        initial_capital=job.initial_capital,
+        risk_per_trade_pct=job.risk_per_trade_pct,
+        max_position_exposure_pct=job.max_position_exposure_pct,
+        max_leverage=job.max_leverage,
+        modeling_resolution=job.modeling_resolution,
+        signal_exit_fill=job.signal_exit_fill,
+        data_dir=str(data_root),
+        data_source=job.data.source,
+        parameters=parameters,
+        rules=job.rules,
+    )
+
+
 def _require_single_job(spec: JobSpec) -> JobSpec:
     jobs = expand_jobs(spec)
     if len(jobs) != 1:
@@ -862,6 +1020,7 @@ def run_job(
     *,
     data_dir: str | Path = "",
     strategies_dir: str | Path = DEFAULT_STRATEGIES_DIR,
+    progress_callback: ProgressCallback | None = None,
 ) -> JobResult:
     """Run ONE expanded job spec and write ``trades.parquet`` + ``stats.json``.
 
@@ -871,6 +1030,11 @@ def run_job(
     ``shared.ohlcv_store`` under ``data_dir`` (default ``DATA_DIR``), and the
     source's ``manifest.json`` must hash to ``spec.data.manifest_sha`` before
     any engine work starts.
+
+    ``progress_callback``, when given, is forwarded to ``engine.run`` and
+    receives ``(percent, message)`` updates; the viewer's child process
+    passes :func:`emit_progress_stdout` so its task log sees ``PROGRESS:``
+    lines.
     """
     job = _require_single_job(spec)
     if job.engine == _ENGINE_MT5:
@@ -912,23 +1076,24 @@ def run_job(
     # ``fills: bid_ask`` is a contract, not a hope: the spec declares buys
     # fill at ask and sells at bid, which is only true when the loaded frame
     # is two-sided. Probe the exact frame the engine will load (same store
-    # entry, same window) and refuse BEFORE engine work when it carries no
-    # usable ask_* quote columns — a silent degrade to bid == ask would
-    # publish bid_ask-labelled outputs for single-price fills.
+    # entry, same window) and refuse BEFORE engine work when it is empty or
+    # carries no usable ask_* quote columns — a silent degrade to bid == ask
+    # (or a late empty-frame engine failure) would publish bid_ask-labelled
+    # outputs for single-price fills.
     if job.fills == FILLS_BID_ASK:
         probe = ohlcv_store.read_frame(
             entry,
             start=job.range.start.isoformat(),
             end=job.range.end.isoformat(),
         )
-        if not probe.empty and not frame_has_ask_side(probe):
+        if probe.empty or not frame_has_ask_side(probe):
             raise JobSpecError(
                 f"fills: bid_ask requires a two-sided frame for "
                 f"{symbol}/{timeframe} under source {job.data.source!r}, but "
-                "the loaded data carries no usable ask_* quote columns "
-                "(single-price feed). Point data.source at a two-sided "
-                "store or fix the dataset; run_job does not degrade fills "
-                "silently."
+                "the probed window is empty or carries no usable ask_* quote "
+                "columns (single-price feed or missing data). Point "
+                "data.source at a two-sided store or fix the dataset; "
+                "run_job does not degrade fills silently."
             )
 
     strategy_path = resolve_strategy_path(job.strategy, strategies_dir)
@@ -941,32 +1106,16 @@ def run_job(
 
     parameters = _engine_parameters(job, strategy_path)
     engine, config = build_engine_run(
-        EngineRunRequest(
-            engine_name=_ENGINE_REGISTRY_NAMES[job.engine],
-            strategy_name=job.strategy,
-            symbols=(symbol,),
-            timeframe=timeframe,
-            start_date=job.range.start.isoformat(),
-            end_date=job.range.end.isoformat(),
-            warmup_start=job.warmup_start,
-            initial_capital=job.initial_capital,
-            risk_per_trade_pct=job.risk_per_trade_pct,
-            max_position_exposure_pct=job.max_position_exposure_pct,
-            max_leverage=job.max_leverage,
-            modeling_resolution=job.modeling_resolution,
-            signal_exit_fill=job.signal_exit_fill,
-            data_dir=str(data_root),
-            data_source=job.data.source,
-            parameters=parameters,
-            rules=job.rules,
-        )
+        _engine_run_request(job, data_root, parameters)
     )
     assert_slippage_supported(engine.name, parameters)
     errors = engine.validate_config(config)
     if errors:
         raise JobSpecError("; ".join(errors))
 
-    result = engine.run(config, str(strategy_path))
+    result = engine.run(
+        config, str(strategy_path), progress_callback=progress_callback
+    )
     _annotate_result(
         result, job, config, data_root, engine.name, strategy_path,
         Path(strategies_dir),

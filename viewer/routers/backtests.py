@@ -11,6 +11,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import traceback
 import uuid
@@ -2586,6 +2587,18 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail="; ".join(parameter_errors))
     timeframe = _vh.normalize_timeframe(str(payload.timeframe or "1d"))
     data_source = str(payload.data_source or "").strip()
+    if data_source:
+        # ``runner.cli run`` has no --data-source flag and data preparation
+        # does not consume one either — the field was a dead end that used
+        # to reach the child as an unrecognized argument. Refuse it at the
+        # edge instead of queueing a run that cannot honour it (#556 review).
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "data_source is not supported: backtests always read the "
+                "pinned OHLCV store dataset; omit the field"
+            ),
+        )
     start = str(payload.start or "")
     end = str(payload.end or "")
     capital = float(payload.capital or 100000.0)
@@ -2655,7 +2668,7 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
         },
     )
 
-
+    job_spec_file: str | None = None
 
     def _build_command(env: dict[str, str]) -> list[str]:
         env["PYTHONUNBUFFERED"] = "1"
@@ -2673,7 +2686,6 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
             *symbols,
             "--timeframe",
             timeframe,
-            *([] if not data_source else ["--data-source", data_source]),
             "--capital",
             str(capital),
             "--progress-stdout",
@@ -2695,9 +2707,84 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
         _vh._update_task_fields(task_id, command=list(cmd))
         return cmd
 
+    def _job_spec_command() -> list[str] | None:
+        """``runner.job_viewer`` command for spec-expressible requests (#556).
+
+        Returns ``None`` — keeping the ``runner.cli run`` fallback — for
+        anything ``viewer_job_spec`` cannot express without changing the
+        run's semantics (see ``runner/job_viewer.py``). The gate runs AFTER
+        data preparation so the manifest pin covers freshly downloaded
+        data, and any gate failure falls back rather than breaking
+        dispatch.
+        """
+        nonlocal job_spec_file
+        try:
+            from runner.job_viewer import ViewerJobSpecRequest, viewer_job_spec
+
+            spec = viewer_job_spec(
+                ViewerJobSpecRequest(
+                    strategy_path=strategy_path,
+                    engine=engine,
+                    symbols=symbols,
+                    timeframe=timeframe,
+                    start=start,
+                    end=end,
+                    capital=capital,
+                    risk_per_trade_pct=risk_pct,
+                    max_position_pct=max_position_pct,
+                    max_leverage=max_leverage,
+                    modeling_resolution=modeling_resolution,
+                    parameters=params,
+                ),
+                data_dir=str(_vh.DATA_DIR),
+                strategies_dir=_vh.STRATEGIES_DIR,
+                data_source=data_source,
+            )
+        except Exception:  # except-kind: fallback - a gate error keeps legacy dispatch
+            logger.exception("job-spec dispatch gate failed; using runner.cli run")
+            return None
+        if spec is None:
+            return None
+        spec_file = tempfile.NamedTemporaryFile(
+            "w",
+            suffix=".job.json",
+            prefix="viewer-job-",
+            delete=False,
+            encoding="utf-8",
+        )
+        with spec_file:
+            spec_file.write(spec.model_dump_json(by_alias=True))
+        job_spec_file = spec_file.name
+        cmd = [
+            sys.executable,
+            "-u",
+            "-m",
+            "runner.job_viewer",
+            "run",
+            "--spec",
+            spec_file.name,
+            "--name",
+            strategy_path.stem,
+            "--data-dir",
+            str(_vh.DATA_DIR),
+            "--backtests-dir",
+            str(_vh.BACKTESTS_DIR),
+            "--strategies-dir",
+            str(_vh.STRATEGIES_DIR),
+            "--progress-stdout",
+        ]
+        _vh._update_task_fields(task_id, command=list(cmd))
+        return cmd
+
+    def _dispatch_command(env: dict[str, str]) -> list[str]:
+        return _job_spec_command() or _build_command(env)
+
     def _run() -> None:
         env = build_backtest_child_env()
-        cmd = _build_command(env)
+        # Publish the legacy command before data preparation so the task
+        # record carries it while downloads run; _dispatch_command may
+        # replace it with the job-spec command once the store is pinned.
+        _build_command(env)
 
         latest_message = ""
         output_path = ""
@@ -2751,6 +2838,12 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
                     report_stage=report_stage,
                     report_download_phase=report_download_phase,
                 )
+
+                # Dispatch is decided here, after data preparation: the
+                # job-spec gate pins the manifest of the store as it now
+                # stands (post-download), and inexpressible requests keep
+                # the legacy runner.cli run command (#556).
+                cmd = _dispatch_command(env)
 
                 proc, latest_message, output_path, backtest_id = _vh._run_backtest_process(
                     task_id=task_id,
@@ -2883,6 +2976,8 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
                 _vh._finish_job(task_id, status="failed", result=None, error=str(exc))
             finally:
                 _vh._update_task_fields(task_id, process=None)
+                if job_spec_file:
+                    Path(job_spec_file).unlink(missing_ok=True)
 
     thread = threading.Thread(target=_run, daemon=True)
     _vh._update_task_fields(task_id, thread=thread)
