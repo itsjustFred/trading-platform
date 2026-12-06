@@ -50,8 +50,8 @@ Optional execution fields (all default to the `runner.cli run` defaults):
 | `allow_fallback_stop` | risk-engine guard passthrough (`true` default when unset) |
 | `reject_missing_stop` | risk-engine guard passthrough (`false` default when unset) |
 | `require_explicit_column_roles` | column-role guard passthrough (`false` default when unset) |
-| `fixed_risk_max_total_exposure` | open-risk ceiling for fixed-risk sizing (fraction of equity); refused with `symbols_mode: together` + multiple symbols |
-| `fixed_risk_max_positions` | max concurrent positions for fixed-risk sizing; same `together` refusal |
+| `fixed_risk_max_total_exposure` | open-risk ceiling for fixed-risk sizing (fraction of equity); refused on any multi-symbol run |
+| `fixed_risk_max_positions` | max concurrent positions for fixed-risk sizing; same multi-symbol refusal |
 | `fees` | `"zero"` or `{rate, flat_per_trade}` — the #84 mandatory cost declaration |
 | `slippage`, `slippage_bps`, `slippage_default_bps` | the #130 fill-price model params |
 | `rules` | optional rule-set section — see "Rule sets" below (#431) |

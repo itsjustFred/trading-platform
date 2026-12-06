@@ -212,8 +212,8 @@ def _equity_points_from_result(
     if not result.equity_curve:
         return []
     points = []
-    start_ts = _parse_time_to_ts(start_date) if start_date else None
-    end_ts = _parse_time_to_ts(end_date) if end_date else None
+    start_ts = _equity_window_boundary(start_date, "start_date")
+    end_ts = _equity_window_boundary(end_date, "end_date")
     if end_ts is not None and _is_date_only_end(end_date):
         # A date-only end_date is inclusive: nudge to end-of-day minus 1µs
         # so timestamps on that day pass the <= check.
@@ -698,6 +698,18 @@ def _build_optimization_result(
         if oos_equity_curve:
             result["oos_equity_curve"] = oos_equity_curve
     return result, output_path
+
+
+def _equity_window_boundary(value: str | None, label: str) -> float | None:
+    """Strict parse for equity-window bounds: an unparseable date must
+    raise, not silently become epoch (0.0) and filter the wrong side of
+    the curve."""
+    if not value:
+        return None
+    parsed = _try_parse_time_to_ts(value)
+    if parsed is None:
+        raise ValueError(f"Invalid portfolio {label}: {value!r}")
+    return parsed
 
 
 def _is_date_only_end(value: Any) -> bool:

@@ -295,7 +295,7 @@ class JobSpec(BaseModel):
     #: ``None`` and excluded from the canonical payload so existing job
     #: digests stay stable — a spec written with ``symbols_mode: "expand"``
     #: round-trips as ``None`` and ``job.json`` shows no ``symbols_mode``.
-    symbols_mode: Literal["expand", "together"] | None = None
+    symbols_mode: Literal["together"] | None = None
     timeframes: list[str] = Field(min_length=1)
     range: JobDateRange
     #: Optional ISO date before ``range.from`` that extends the loaded data

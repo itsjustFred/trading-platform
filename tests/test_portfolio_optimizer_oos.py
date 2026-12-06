@@ -898,12 +898,54 @@ def test_equity_points_from_result_numeric_end_date_is_not_day_nudged() -> None:
     assert [point.equity for point in points] == [1.0]
 
 
+def test_equity_points_from_result_rejects_unparseable_boundary() -> None:
+    """An unparseable ``start_date``/``end_date`` must raise, not silently
+    become epoch (0.0) and filter the wrong side of the equity curve."""
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="bad_boundary",
+            created_at="2026-01-01T00:00:00+00:00",
+            engine="native",
+            strategies=["s"],
+        ),
+        trades=[],
+        equity_curve=[
+            EquityPoint(time="2024-01-01T00:00:00+00:00", equity=1.0),
+        ],
+    )
+    with pytest.raises(ValueError, match="start_date"):
+        _equity_points_from_result(result, start_date="not-a-date")
+    with pytest.raises(ValueError, match="end_date"):
+        _equity_points_from_result(result, end_date="2024-13-99")
+
+
 def test_point_time_iso_rejects_unparseable_timestamp() -> None:
     """``equity_window`` must never silently render epoch for a timestamp
     the parser could not read."""
     with pytest.raises(ValueError, match="unparseable"):
         _point_time_iso("not-a-timestamp")
     assert _point_time_iso(1704067200) == "2024-01-01T00:00:00+00:00"
+
+
+def test_optimize_portfolio_job_specs_propagates_run_jobs_failure(
+    monkeypatch, tmp_path
+) -> None:
+    """A failing job in the set must propagate — the optimizer never runs
+    over a partial job set."""
+    import runner.portfolio_optimizer as po_module
+
+    spec = _job_spec(0)
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("job exploded")
+
+    def _no_optimize(*_args, **_kwargs):
+        raise AssertionError("optimizer ran on a partial job set")
+
+    monkeypatch.setattr(po_module, "run_jobs", _boom)
+    monkeypatch.setattr(po_module, "_optimize_portfolio_curves", _no_optimize)
+    with pytest.raises(RuntimeError, match="job exploded"):
+        po_module.optimize_portfolio_job_specs([spec, spec], out_dir=tmp_path)
 
 
 def test_load_strategy_equity_surfaces_load_errors(monkeypatch) -> None:
