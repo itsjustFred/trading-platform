@@ -919,6 +919,26 @@ def test_equity_points_from_result_rejects_unparseable_boundary() -> None:
         _equity_points_from_result(result, end_date="2024-13-99")
 
 
+def test_equity_points_from_result_rejects_unparseable_point_time() -> None:
+    """A corrupt equity-point timestamp must raise, not silently become
+    epoch (0.0) and enter the curve as a 1970 point."""
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="bad_point",
+            created_at="2026-01-01T00:00:00+00:00",
+            engine="native",
+            strategies=["s"],
+        ),
+        trades=[],
+        equity_curve=[
+            EquityPoint(time="2024-01-01T00:00:00+00:00", equity=1.0),
+            EquityPoint(time="not-a-time", equity=2.0),
+        ],
+    )
+    with pytest.raises(ValueError, match="unparseable"):
+        _equity_points_from_result(result)
+
+
 def test_point_time_iso_rejects_unparseable_timestamp() -> None:
     """``equity_window`` must never silently render epoch for a timestamp
     the parser could not read."""

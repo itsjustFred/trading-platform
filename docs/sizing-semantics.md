@@ -104,9 +104,11 @@ documented here.
   the settled parity-safe default, because the MT5 EA the protocol mirrors
   applies neither cap; setting a
   field opts that one cap back in. Both fields are **refused on
-  multi-symbol runs** (`runner.run_request::build_backtest_config`, the
-  seam `runner.cli run`, `run_job` and the grid/matrix/walk-forward
-  builders share): each symbol gets its own engine and `RiskEngine`, so
+  multi-symbol runs** — at spec load by `runner.job.JobSpec`
+  (`symbols_mode: together` baskets) and, for every other entry point, at
+  `runner.run_request::build_backtest_config`, the seam `runner.cli run`,
+  `run_job` and the grid/matrix/walk-forward
+  builders share: each symbol gets its own engine and `RiskEngine`, so
   the ceiling would bind per symbol rather than to the basket (#556).
   `fixed_risk_amount = 0` is the #170
   "off" idiom: the order falls through to pct sizing like an absent key,

@@ -219,7 +219,10 @@ def _equity_points_from_result(
         # so timestamps on that day pass the <= check.
         end_ts += 86_400.0 - 1e-6
     for point in result.equity_curve:
-        time_ts = _parse_time_to_ts(point.time)
+        point_ts = _try_parse_time_to_ts(point.time)
+        if point_ts is None or not math.isfinite(point_ts):
+            raise ValueError(f"unparseable equity point time: {point.time!r}")
+        time_ts = point_ts
         if start_ts is not None and time_ts < start_ts:
             continue
         if end_ts is not None and time_ts > end_ts:
