@@ -1579,37 +1579,34 @@ def test_flatten_refreshes_curve_point_on_end_of_bar_latch():
     assert bar5_point.equity == pytest.approx(expected_equity, abs=0.01)
 
 
-def test_resolve_loss_breaker_rule_strict_fraction_rejects_out_of_range():
-    # Mutation #24: removed strict_fraction for daily_loss_fraction.
-    # The resolver re-parses fractions through shared.loss_breaker.strict_fraction
-    # as defense-in-depth against configs that bypass pydantic validation.
-    # Pydantic already bounds the field to (0,1], so a valid config never
-    # exercises the strict parser. Test with a LossBreakerRule constructed
-    # bypassing pydantic (via model_construct) carrying daily_loss_fraction=1.5.
+@pytest.mark.parametrize(
+    "field, bad_value, expected_msg",
+    [
+        (
+            "daily_loss_fraction",
+            1.5,
+            r"daily_loss_fraction.*must be in \(0, 1\]",
+        ),
+        ("enabled", "yes", "enabled must be boolean"),
+    ],
+)
+def test_resolve_loss_breaker_rule_strict_parsers_reject_invalid(field, bad_value, expected_msg):
+    # Mutations #24/#25: removed strict_fraction/strict_bool for
+    # daily_loss_fraction/enabled. The resolver re-parses through
+    # shared.loss_breaker's strict parsers as defense-in-depth against
+    # configs that bypass pydantic validation. Pydantic already bounds
+    # the fields, so a valid config never exercises the strict parsers.
+    # Test with a LossBreakerRule constructed bypassing pydantic (via
+    # model_construct) carrying an invalid value.
     from runner.engines.rules import LossBreakerRule, resolve_loss_breaker_rule
 
-    rule = LossBreakerRule.model_construct(
-        enabled=True,
-        daily_loss_fraction=1.5,  # out of range
-        max_drawdown_fraction=0.20,
-        flatten_on_trip=False,
-    )
-    with pytest.raises(ValueError, match=r"daily_loss_fraction.*must be in \(0, 1\]"):
-        resolve_loss_breaker_rule(rule)
-
-
-def test_resolve_loss_breaker_rule_strict_bool_rejects_non_bool():
-    # Mutation #25: removed strict_bool for enabled.
-    # Same defense-in-depth rationale as strict_fraction. Pydantic validates
-    # enabled as bool. Test with a LossBreakerRule carrying enabled="yes" (string).
-    # The strict_bool parser accepts "true"/"false" but rejects other strings.
-    from runner.engines.rules import LossBreakerRule, resolve_loss_breaker_rule
-
-    rule = LossBreakerRule.model_construct(
-        enabled="yes",  # not a valid boolean string
-        daily_loss_fraction=0.05,
-        max_drawdown_fraction=0.20,
-        flatten_on_trip=False,
-    )
-    with pytest.raises(ValueError, match="enabled must be boolean"):
+    kwargs = {
+        "enabled": True,
+        "daily_loss_fraction": 0.05,
+        "max_drawdown_fraction": 0.20,
+        "flatten_on_trip": False,
+    }
+    kwargs[field] = bad_value
+    rule = LossBreakerRule.model_construct(**kwargs)
+    with pytest.raises(ValueError, match=expected_msg):
         resolve_loss_breaker_rule(rule)

@@ -707,6 +707,35 @@ def test_single_deployment_parity_account_scope_matches_per_symbol(tmp_path):
     assert schedule.trips == result.stats[LOSS_BREAKER_TRIPS_KEY]
 
 
+def _run_account_breaker_scenario(tmp_path, rules, strategy_src, caplog=None):
+    """Helper to run a multi-symbol account breaker scenario and return result + logs."""
+    import logging
+    from contextlib import nullcontext
+
+    frame = _frame(_DECLINE_TO_94)
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, frame)
+    ctx = (
+        caplog.at_level(logging.ERROR, logger="runner.engine_pkg.trading_engine")
+        if caplog
+        else nullcontext()
+    )
+    with ctx:
+        result = _run_adapter(
+            tmp_path,
+            ["AAA", "BBB"],
+            rules=rules,
+            strategy_src=strategy_src,
+            fixed_risk_max_positions=1,
+        )
+    trip_logs = [
+        record
+        for record in (caplog.records if caplog else [])
+        if "Account loss breaker tripped" in record.getMessage()
+    ]
+    return result, trip_logs
+
+
 def test_account_cursor_handles_multiple_bars_per_observation(tmp_path, caplog):
     # #603: the latch's side effects are per OBSERVATION, not per bar. This
     # pins the log count for a breach that stays latched across the rest of
