@@ -477,7 +477,8 @@ refused before anything is dispatched, so stale job directories can never
 merge with a fresh download. A
 failed run still uploads the jobs that finished before the failure (the
 upload is gated on the sanitize step succeeding), so the script downloads
-them, prints the `failed_jobs` summary and exits non-zero; a job directory
+them, prints the `failed_jobs` summary and exits non-zero (also when the
+run itself concluded success but `summary.json` reports `run_status: failed`); a job directory
 the run was still writing when it died fails verification, and then
 nothing is kept. Unless `summary.json` reports `run_status: failed`, the
 artifact must hold every job the dispatched spec expands to (a run at

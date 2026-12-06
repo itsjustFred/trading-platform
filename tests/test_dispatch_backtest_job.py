@@ -284,6 +284,21 @@ def test_failed_run_downloads_partial_results_then_returns_1(
     assert "partial results" in captured.err
 
 
+def test_summary_reporting_a_failed_run_returns_1_even_if_the_run_succeeded(
+    tmp_path, fake_gh, capsys
+) -> None:
+    # The subset exemption is keyed on the artifact's own run_status, so the
+    # exit code must follow it too: a workflow that swallows the job step's
+    # failure (continue-on-error) concludes success, and a subset result set
+    # would otherwise exit 0 as if it were complete.
+    spec, files = _subset_artifact("failed")
+    fake_gh(artifact_files=files, watch_fails=False)
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", json.dumps(spec), "--out", str(out)])
+    assert rc == 1
+    assert "partial results" in capsys.readouterr().err
+
+
 def test_failed_run_without_artifact_still_returns_1(tmp_path, fake_gh, capsys) -> None:
     # watch fails AND the artifact is gone (run died before upload): the
     # download error is reported and the exit stays non-zero.

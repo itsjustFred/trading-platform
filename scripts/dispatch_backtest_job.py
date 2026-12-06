@@ -523,10 +523,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: result download failed: {exc}", file=sys.stderr)
         return 1
 
-    if watch_failed:
+    # The subset exemption in _verify_downloaded_jobs trusts the artifact's
+    # own run_status, so the exit code must honour it too: a workflow that
+    # swallows the job step's failure concludes success, and a subset
+    # result set must still never exit 0 as if it were complete.
+    summary = _read_summary(out_dir)
+    summary_failed = (
+        isinstance(summary, dict) and summary.get("run_status") == "failed"
+    )
+    if watch_failed or summary_failed:
         _report_failed_jobs(out_dir)
+        reason = (
+            "failed"
+            if watch_failed
+            else f"concluded success but its {SUMMARY_JSON} reports a failed run"
+        )
         print(
-            f"error: run {run_id} failed; partial results are in {out_dir}",
+            f"error: run {run_id} {reason}; partial results are in {out_dir}",
             file=sys.stderr,
         )
         return 1
