@@ -239,8 +239,9 @@ def route_window_config(
     expressible as a single-job spec the config is built from that spec via
     :func:`runner.job.job_engine_request`; otherwise it is built from
     ``request`` directly and the returned route carries the fallback reason.
-    The route is recorded on ``ledger`` (default: the active
-    :func:`routing_ledger`).
+    A legacy build the builder then refuses still counts as a fallback before
+    the builder's own exception propagates. The route is recorded on ``ledger``
+    (default: the active :func:`routing_ledger`).
     """
     target = ledger if ledger is not None else _ACTIVE_LEDGER.get()
     try:
