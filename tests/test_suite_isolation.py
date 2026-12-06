@@ -1608,6 +1608,44 @@ def test_a_child_that_cannot_import_pytest_runs_unguarded_with_a_warning(
     assert "cannot import the repo code that reads `.env`" in warnings[0]
 
 
+def test_a_failed_guard_leaves_no_half_loaded_conftest_behind(
+    tmp_path: Path,
+) -> None:
+    """A guard that dies partway must not stay importable as ``tests.conftest``.
+
+    The shim binds ``sys.modules['tests.conftest']`` before ``exec_module``
+    runs, so a guard that raises partway leaves a half-initialised module
+    registered under both names. In a no-pytest child - the unguarded-by-design
+    branch - a later ``import tests.conftest`` would return that half module
+    instead of re-running the real conftest and failing. The shim drops both
+    registrations when the guard import fails.
+    """
+    broken_repo = tmp_path / "broken-repo"
+    (broken_repo / "tests").mkdir(parents=True)
+    (broken_repo / "tests" / "conftest.py").write_text(
+        "raise ImportError('deliberately broken guard')\n",
+        encoding="utf-8",
+    )
+    no_pytest = tmp_path / "no-pytest"
+    no_pytest.mkdir()
+    (no_pytest / "pytest.py").write_text(
+        "raise ImportError('pytest is unavailable in this interpreter')\n",
+        encoding="utf-8",
+    )
+    env = sandboxed_env(PYTHONPATH=str(no_pytest))
+    env[suite_conftest.CHILD_REPO_ROOT_ENV_VAR] = str(broken_repo)
+    completed = subprocess.run(
+        [sys.executable, "-c", "import tests.conftest"],
+        cwd=str(_PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode != 0, completed.stdout + completed.stderr
+
+
 def test_the_documented_test_opt_ins_are_on_the_allowlist() -> None:
     """Every variable the docs name as a test opt-in survives the sweep.
 
