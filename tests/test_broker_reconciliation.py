@@ -4146,6 +4146,77 @@ def test_the_phase_deadline_stops_the_resolver_lookups(
     assert report.ok is False
 
 
+def test_a_budget_exhausted_book_reports_every_skipped_lot(
+    isolated_db, tmp_path
+) -> None:
+    """A proven-hedging book whose lots all predate ``broker_position_id``
+    and exceed the resolver cap is the degraded mode the runbook names, and
+    it is LOUD rather than silent: every lot the budget could not reach is
+    reported by symbol and signal id, every unclaimed position names its
+    possible owners, the account is ``ok: false``, the net floor stays clean
+    and ``position_check_verified`` stays ``True`` because the pass RAN - the
+    flag's own contract is "this pass verified the book" (the skip paths are
+    what make it ``False``), not "every lot was attributed".
+
+    That last point is deliberately pinned: folding an unverified lot into
+    the flag's value is a maintainer decision (it widens the served contract
+    and contradicts the runbook's "``position_check_verified: false`` is what
+    marks the skip"), not one this pass makes.
+    """
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    lots = MAX_POSITION_RESOLVER_LOOKUPS + 2
+    signals = [
+        _entry_signal(
+            DEPLOYMENT_ID,
+            qty=10.0,
+            broker_order_id=f"ord-{index}",
+            position_id=None,
+        )
+        for index in range(lots)
+    ]
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(100 + index, 10.0) for index in range(lots)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    unreadable = [
+        finding
+        for finding in report.position_findings
+        if finding.kind == "position_attribution_unreadable"
+    ]
+    # Every lot the cap could not reach is named, not just the first.
+    assert {finding.detail["signal_id"] for finding in unreadable} == set(signals)
+    assert all(
+        finding.detail["reason"]
+        in {"resolver_budget_exhausted", "resolver_no_match"}
+        for finding in unreadable
+    )
+    # Every unclaimed position names its possible owners, so no orphan reads
+    # as a position the platform does not track at all.
+    orphans = [
+        finding
+        for finding in report.position_findings
+        if finding.kind == "position_without_ledger_lot"
+    ]
+    assert len(orphans) == lots
+    for orphan in orphans:
+        assert orphan.detail["possible_owner_signal_ids"]
+        assert orphan.detail["reason"] in {"unverified_attribution", "resolver_no_match"}
+    # The pass ran, so the flag stays ``True``; the degradation is carried by
+    # the findings and by ``ok``, which is the net floor's verdict.
+    assert report.position_check_verified is True
+    assert report.ok is False
+    assert report.consecutive_mismatches == 0
+    assert report.entries_halted_deployment_ids == ()
+
+
 def test_a_timestamp_bearing_error_text_does_not_re_page(
     isolated_db, tmp_path, caplog, monkeypatch
 ) -> None:
