@@ -4991,7 +4991,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             request.label = order_label
         stop_loss, take_profit = _entry_sl_tp_levels(metadata, signal)
         relative_stop, relative_take = self._resolve_relative_sl_tp(
-            signal, stop_loss, take_profit
+            signal, stop_loss, take_profit, pending=pending
         )
         request.relativeStopLoss = relative_stop
         if relative_take is not None and relative_take > 0:
@@ -5029,7 +5029,12 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             request.limitPrice = pending.level
 
     def _resolve_relative_sl_tp(
-        self, signal: LiveSignal, stop_loss: float, take_profit: float | None
+        self,
+        signal: LiveSignal,
+        stop_loss: float,
+        take_profit: float | None,
+        *,
+        pending: PendingEntrySpec | None = None,
     ) -> tuple[int, int | None]:
         """Convert absolute SL/TP prices into cTrader relative units.
 
@@ -5054,7 +5059,18 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         ``relativeTakeProfit`` unset on the wire, because a present zero is a
         broker rejection, not "no take profit".
         """
-        reference_price = float(signal.theoretical_price)
+        # The legs are distances from the price the ORDER is at: for a resting
+        # pending entry that is its tick-rounded trigger (``pending.level``),
+        # not the strategy's resolved level the gate keeps in
+        # ``theoretical_price`` as the sizing reference. Measured from the
+        # unrounded level, a buy stop at 100.004 resting at 100.00 sends a stop
+        # 0.504 away from a reference that sits 0.004 above the real fill: the
+        # broker places the stop 0.504 below 100.00, so the actual risk exceeds
+        # the sized and validated 0.500.
+        if pending is not None:
+            reference_price = float(pending.level)
+        else:
+            reference_price = float(signal.theoretical_price)
         if not math.isfinite(reference_price) or reference_price <= 0:
             raise ValueError(
                 f"Invalid reference price for {signal.symbol}: "
