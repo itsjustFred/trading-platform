@@ -46,7 +46,8 @@ from runner.optimizer import (
     run_optimization as execute_optimization,  # noqa: F401 - re-exported for viewer/main.py and the API surface
 )
 from runner.stats import compute_stats, compute_stats_for_result
-from shared import ohlcv_store
+from shared import backtest_store, ohlcv_store
+from shared.backtest_store import BACKTESTS_DIR
 from shared.constants import (
     DATA_DIR,
     LOG_DIR,
@@ -88,8 +89,6 @@ logger = get_logger("viewer")
 def _log_safe(value: object) -> str:
     return "".join(character if character.isprintable() else "?" for character in str(value))
 
-
-BACKTESTS_DIR = DATA_DIR / "backtests"
 
 STRATEGIES_DIR = DEFAULT_STRATEGIES_DIR
 PORTFOLIOS_DIR = DATA_DIR / "portfolios"
@@ -287,7 +286,7 @@ def _load_result(backtest_id: str) -> BacktestResult | None:
     path = _contained_backtest_result_path(backtest_id)
     if path is None or not path.exists():
         return None
-    return BacktestResult.load(path, root=BACKTESTS_DIR)
+    return backtest_store.load(path)
 
 
 def _optimization_path(optimization_id: str) -> Path | None:

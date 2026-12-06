@@ -152,8 +152,10 @@ def test_contract_violating_row_never_falls_back_to_json_rewrite(monkeypatch, tm
     def no_rewrite(_result):
         raise AssertionError("save_result_to_sqlite must not run for an existing row")
 
+    import shared.backtest_store as backtest_store
+
     monkeypatch.setattr(viewer.http_helpers, "load_backtest_result", boom)
-    monkeypatch.setattr(viewer.http_helpers, "save_result_to_sqlite", no_rewrite)
+    monkeypatch.setattr(backtest_store, "save_result_to_sqlite", no_rewrite)
     assert viewer.http_helpers._load_result("legacy") is None
 
 

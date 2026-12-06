@@ -43,8 +43,9 @@ from runner.universe_provenance import (
     survivorship_bias_diagnostic,
     unknown_universe_provenance,
 )
-from shared import ohlcv_store
+from shared import backtest_store, ohlcv_store
 from shared.atomic_io import write_text_atomically
+from shared.backtest_store import BACKTESTS_DIR
 from shared.constants import DATA_DIR, OPTIMIZATIONS_DIR, normalize_timeframe
 from shared.models import LEGACY_SIGNAL_EXIT_FILL, BacktestResult, resolve_defined_stat
 from shared.strategy_registry import find_strategy_entry
@@ -78,7 +79,6 @@ MAX_CANDIDATE_SYMBOL_UNIVERSES = 256
 NO_TRADE_PENALTY = -1_000_000.0
 NO_TRADE_PENALTY_MINIMIZE = 1_000_000.0
 
-BACKTESTS_DIR = DATA_DIR / "backtests"
 TARGET_METRIC_ALIASES = {
     "sharpe": "sharpe_ratio",
     "sharpe_ratio": "sharpe_ratio",
@@ -2025,7 +2025,10 @@ def _load_base_backtest(backtest_id: str) -> BacktestResult:
     path = BACKTESTS_DIR / f"{backtest_id}.trades.json"
     if not path.exists():
         raise FileNotFoundError(f"Base backtest {backtest_id!r} not found at {path}")
-    return BacktestResult.load(path)
+    loaded = backtest_store.load(path)
+    if loaded is None:
+        raise FileNotFoundError(f"Base backtest {backtest_id!r} not found at {path}")
+    return loaded
 
 
 def _resolve_strategy_reference(result: BacktestResult) -> tuple[str, Path, str]:

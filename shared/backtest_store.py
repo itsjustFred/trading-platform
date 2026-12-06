@@ -84,6 +84,11 @@ def backtests_dir() -> Path:
     return _db_core.DATA_DIR / "backtests"
 
 
+def _resolve_backtests_dir(override: Path | None) -> Path:
+    """The ``backtests_dir`` override when given, else :func:`backtests_dir`."""
+    return Path(override) if override is not None else backtests_dir()
+
+
 
 
 # The scalar stat columns, with the default each physically carries. `p_value` defaults to 1.0
@@ -281,8 +286,8 @@ def save(
     """Persist a backtest: the JSON artifact, then the SQLite row.
 
     ``path`` is the artifact location; when omitted the result lands at
-    ``{backtests_dir or backtests_dir()}/{meta.id}.trades.json``. The parent
-    directory is created when missing.
+    ``{backtests_dir()}/{meta.id}.trades.json`` — or under the ``backtests_dir``
+    override when one is given. The parent directory is created when missing.
 
     Error rule — the pair is deliberately **not** atomic. The artifact is
     written first: if that fails, SQLite is never touched and the original
@@ -293,8 +298,9 @@ def save(
     only (the ``--skip-sqlite`` escape hatch).
     """
     if path is None:
-        base = Path(backtests_dir) if backtests_dir is not None else backtests_dir()
-        artifact_path = base / f"{result.meta.id}{BACKTEST_TRADES_SUFFIX}"
+        artifact_path = _resolve_backtests_dir(backtests_dir) / (
+            f"{result.meta.id}{BACKTEST_TRADES_SUFFIX}"
+        )
     else:
         artifact_path = Path(path)
     artifact_path.parent.mkdir(parents=True, exist_ok=True)
@@ -324,7 +330,7 @@ def artifact_path(
     segment = safe_path_segment(backtest_id)
     if not segment:
         return None
-    base = Path(backtests_dir) if backtests_dir is not None else backtests_dir()
+    base = _resolve_backtests_dir(backtests_dir)
     try:
         return safe_join(base, f"{segment}{BACKTEST_TRADES_SUFFIX}", refuse_symlinks=True)
     except PathContainmentError:
@@ -332,11 +338,14 @@ def artifact_path(
 
 
 def _is_path_ref(ref: str | Path) -> bool:
-    """Whether ``ref`` names a filesystem path rather than a backtest id."""
-    if isinstance(ref, Path):
-        return True
-    text = str(ref)
-    return "/" in text or "\\" in text or text.endswith(".json")
+    """Whether ``ref`` names a filesystem path rather than a backtest id.
+
+    Only a ``Path`` is a path — a ``str`` is always a backtest id. The viewer
+    hands user-controlled ids here, so a string must never reach
+    ``BacktestResult.load`` unconstrained: an id-shaped string is confined
+    through :func:`artifact_path`, and anything else is refused there.
+    """
+    return isinstance(ref, Path)
 
 
 def load(
@@ -344,10 +353,9 @@ def load(
 ) -> BacktestResult | None:
     """Read a stored backtest artifact. **Never writes anywhere.**
 
-    ``ref`` is either an explicit path (``Path``, or a ``str`` containing a
-    separator or ending in ``.json``) loaded as given — the same contract as
-    ``BacktestResult.load`` without a root — or a backtest id resolved through
-    :func:`artifact_path` under ``backtests_dir`` (default
+    ``ref`` is either an explicit path (a ``Path``, loaded as given — the
+    same contract as ``BacktestResult.load`` without a root) or a backtest id
+    resolved through :func:`artifact_path` under ``backtests_dir`` (default
     :func:`backtests_dir`). An unsafe id or an id with no artifact returns
     ``None``; filesystem and parse errors on an explicit path propagate.
 
@@ -361,8 +369,7 @@ def load(
     path = artifact_path(ref, backtests_dir=backtests_dir)
     if path is None or not path.is_file():
         return None
-    base = Path(backtests_dir) if backtests_dir is not None else backtests_dir()
-    return BacktestResult.load(path, root=base)
+    return BacktestResult.load(path, root=_resolve_backtests_dir(backtests_dir))
 
 
 

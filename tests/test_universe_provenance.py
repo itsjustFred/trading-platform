@@ -448,11 +448,12 @@ class _CaptureEngine:
 
 def _run_cli(monkeypatch, tmp_path: Path, *extra: str) -> dict:
     import runner.cli as runner_cli
+    import shared.backtest_store as backtest_store
 
     engine = _CaptureEngine()
     monkeypatch.setattr(runner_cli, "get_engine", lambda _: engine)
     monkeypatch.setattr(runner_cli, "ensure_backtest_data", lambda **_kwargs: [])
-    monkeypatch.setattr(runner_cli, "save_result_to_sqlite", lambda _result: None)
+    monkeypatch.setattr(backtest_store, "save_result_to_sqlite", lambda _result: None)
     monkeypatch.setattr(runner_cli, "attach_daily_equity", lambda *_a, **_k: None)
     monkeypatch.setattr(
         runner_cli, "merge_canonical_stats", lambda result: setattr(result, "stats", {})
