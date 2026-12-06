@@ -990,4 +990,5 @@ def test_compute_stats_publishes_the_fractional_units_the_grid_declares():
     # max_drawdown_pct is a signed fraction (peak 100100 -> trough 100050).
     assert stats["max_drawdown_pct"] == pytest.approx(-0.0005, abs=1e-3)
     assert stats["total_return"] == pytest.approx(0.00075, abs=1e-6)
-    assert stats["cagr"] is not None and abs(stats["cagr"]) < 1
+    assert stats["cagr"] is not None
+    assert abs(stats["cagr"]) < 1

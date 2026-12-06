@@ -264,18 +264,9 @@ def _live_missing_reasons(
     """Why each null stat in the live stats payload is missing (G22)."""
     reasons: dict[str, str] = {}
     if not pnl_complete:
-        price_reason = (
-            f"{price_unknown_count} fill(s) have an unknown price, so every "
-            "realized figure after them is incomplete"
+        reasons.update(
+            _live_price_incomplete_reasons(price_unknown_count)
         )
-        for key in (
-            "total_pnl",
-            "total_trades",
-            "winning_trades",
-            "losing_trades",
-            "win_rate",
-        ):
-            reasons[key] = price_reason
     if net_pnl is None:
         price_reason = reasons.get("total_pnl")
         if price_reason and not closed_commission_known:
@@ -308,6 +299,24 @@ def _live_missing_reasons(
         ):
             reasons[key] = "no balance snapshots recorded yet"
     return reasons
+
+
+def _live_price_incomplete_reasons(price_unknown_count: int) -> dict[str, str]:
+    """The reason an unpriced fill makes each realized stat incomplete."""
+    price_reason = (
+        f"{price_unknown_count} fill(s) have an unknown price, so every "
+        "realized figure after them is incomplete"
+    )
+    return {
+        key: price_reason
+        for key in (
+            "total_pnl",
+            "total_trades",
+            "winning_trades",
+            "losing_trades",
+            "win_rate",
+        )
+    }
 
 
 def _live_account_stats_payload_from_inputs(
@@ -347,6 +356,9 @@ def _live_account_stats_payload_from_inputs(
     # execution rows: partial fills would otherwise deflate the ratio.
     total_trades = wins + losses
     win_rate = (wins / total_trades * 100.0) if total_trades else 0.0
+    # Zero closed round trips is a measured count but an unmeasured ratio:
+    # publish null, not the 0.0 the empty division would give.
+    win_rate_value = round(win_rate, 2) if total_trades else None
     # The counts come from the same walk as `total_pnl`, so they are just as incomplete when a
     # fill's price is unknown: report them as unknown, never as a measured win or loss.
     win_loss_fields: dict[str, Any] = (
@@ -354,9 +366,7 @@ def _live_account_stats_payload_from_inputs(
             "total_trades": total_trades,
             "winning_trades": wins,
             "losing_trades": losses,
-            # Zero closed round trips is a measured count but an unmeasured
-            # ratio: publish null, not the 0.0 the empty division would give.
-            "win_rate": round(win_rate, 2) if total_trades else None,
+            "win_rate": win_rate_value,
         }
         if pnl_complete
         else {

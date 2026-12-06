@@ -47,7 +47,12 @@ export function toTradeHistoryRows(rows: LiveTradeSlippage[]): ViewerTrade[] {
     // 0.0, which would price the fill from a notional-scale entry.
     const entryUsable = signalPriceIsUsable(row.theoretical_price);
     const exitUsable = fillPriceIsUsable(row);
-    const pnlUnknownLeg = !entryUsable ? "entry" : !exitUsable ? "exit" : null;
+    let pnlUnknownLeg: ViewerTrade["pnlUnknownLeg"] = null;
+    if (!entryUsable) {
+      pnlUnknownLeg = "entry";
+    } else if (!exitUsable) {
+      pnlUnknownLeg = "exit";
+    }
     const pnl = pnlUnknownLeg === null ? computedPnl : null;
     return {
       id: `${row.execution_id || row.signal_id}`,

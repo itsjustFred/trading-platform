@@ -140,6 +140,12 @@ function formatLotSize(value: number | null | undefined): string {
   });
 }
 
+/** Exit-line color: an unknown P&L is neutral, never painted green (G22). */
+function exitLineColor(pnl: number | null | undefined): string {
+  if (pnl == null || !Number.isFinite(pnl)) return "#8b949e";
+  return pnl >= 0 ? "#3fb950" : "#f85149";
+}
+
 function normalizeExitReason(reason: unknown): string {
   let raw = JSON.stringify(reason);
   if (typeof reason === "string") {
@@ -700,12 +706,7 @@ export function TradingViewChart({
       if (exitPrice !== undefined && Number.isFinite(exitPrice)) {
         exitPriceLineRef.current = candleSeries.createPriceLine({
           price: exitPrice,
-          color:
-            activeTrade.pnl == null
-              ? "#8b949e"
-              : activeTrade.pnl >= 0
-                ? "#3fb950"
-                : "#f85149",
+          color: exitLineColor(activeTrade.pnl),
           lineWidth: 1,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,

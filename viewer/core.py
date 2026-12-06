@@ -1836,23 +1836,13 @@ def _stats_missing_reasons(
             )
         elif metric_key in undefined_metrics:
             reasons[payload_key] = "the engine could not compute this metric"
-        elif (
-            payload_key == "profit_factor"
-            and closed_trades_measured
-            and stats.get("losers") == 0
-            and (stats.get("winners") or 0) > 0
-        ):
-            # Every closed trade won: the ratio of gains to losses has no
-            # finite value, which is "unbounded", not "unmeasured".
-            reasons[payload_key] = "no losing trades: profit factor unbounded"
-        elif (
-            payload_key in closed_trade_keys
-            and raw.get("total_trades") == 0
-        ):
-            reasons[payload_key] = "no closed trades to measure"
-        elif payload_key in closed_trade_keys and producer_has_trades:
-            reasons[payload_key] = (
-                "closed trades were recorded but their rows are unavailable"
+        elif payload_key in closed_trade_keys:
+            reasons[payload_key] = _closed_trade_missing_reason(
+                payload_key,
+                stats,
+                raw,
+                closed_trades_measured=closed_trades_measured,
+                producer_has_trades=producer_has_trades,
             )
         elif (
             payload_key == "total_return"
@@ -1862,6 +1852,37 @@ def _stats_missing_reasons(
         else:
             reasons[payload_key] = "not measured"
     return reasons
+
+
+def _closed_trade_missing_reason(
+    payload_key: str,
+    stats: dict,
+    raw: dict,
+    *,
+    closed_trades_measured: bool,
+    producer_has_trades: bool,
+) -> str:
+    """Why a closed-trade-derived stat is null (G22).
+
+    The distinctions matter to the reader: an all-winners run has an
+    *unbounded* profit factor, a producer-counted run whose trade rows were
+    never loaded is *unavailable*, and only a producer ``total_trades == 0``
+    is genuinely "no closed trades".
+    """
+    if (
+        payload_key == "profit_factor"
+        and closed_trades_measured
+        and stats.get("losers") == 0
+        and (stats.get("winners") or 0) > 0
+    ):
+        # Every closed trade won: the ratio of gains to losses has no
+        # finite value, which is "unbounded", not "unmeasured".
+        return "no losing trades: profit factor unbounded"
+    if raw.get("total_trades") == 0:
+        return "no closed trades to measure"
+    if producer_has_trades:
+        return "closed trades were recorded but their rows are unavailable"
+    return "not measured"
 
 
 def _detect_indicators(strategy_file: str) -> list[dict]:

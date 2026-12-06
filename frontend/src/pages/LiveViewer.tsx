@@ -618,11 +618,7 @@ export function LiveViewerPage() {
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <strong style={{ fontSize: "0.9rem" }}>{position.symbol}</strong>
                     <span style={sideBadgeStyle(position.qty ?? 0)}>
-                      {position.qty === null
-                        ? "—"
-                        : position.qty >= 0
-                          ? "LONG"
-                          : "SHORT"}
+                      {positionSideLabel(position.qty)}
                     </span>
                   </div>
                   <div style={positionGridStyle}>
@@ -939,6 +935,12 @@ function headerEquity(
   if (positionCount === 0) return balance;
   if (unrealizedPnl === null) return null;
   return balance + unrealizedPnl;
+}
+
+/** Side badge text: an unstated size is unknown, not a direction (G22). */
+function positionSideLabel(qty: number | null): string {
+  if (qty === null) return "—";
+  return qty >= 0 ? "LONG" : "SHORT";
 }
 
 /** Sign tone for a PnL that may be unknown; unknown is neutral, never green. */

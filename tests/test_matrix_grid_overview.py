@@ -38,7 +38,7 @@ def _stubbed_paths() -> Iterator[None]:
 
     with (
         patch.object(Path, "exists", lambda self: False),
-        patch.object(Path, "mkdir", lambda self, *a, **kw: None),
+        patch.object(Path, "mkdir", return_value=None),
         patch.object(Path, "open", _fake_open),
     ):
         yield
@@ -53,7 +53,8 @@ class _Capture(io.StringIO):
 
 def _load_generator() -> Any:
     spec = importlib.util.spec_from_file_location("matrix_grid_overview_under_test", str(SCRIPT))
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     with _stubbed_paths():
         spec.loader.exec_module(module)
@@ -85,7 +86,8 @@ def test_generated_at_has_no_double_offset() -> None:
 def test_the_written_artifact_carries_the_same_stamp() -> None:
     """What lands in the artifact file is the stamped overview itself."""
     spec = importlib.util.spec_from_file_location("matrix_grid_overview_written", str(SCRIPT))
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     written = _Capture()
 
@@ -94,7 +96,7 @@ def test_the_written_artifact_carries_the_same_stamp() -> None:
 
     with (
         patch.object(Path, "exists", lambda self: False),
-        patch.object(Path, "mkdir", lambda self, *a, **kw: None),
+        patch.object(Path, "mkdir", return_value=None),
         patch.object(Path, "open", _fake_open),
     ):
         spec.loader.exec_module(module)
@@ -128,7 +130,8 @@ def test_the_stamp_comes_from_utc_not_the_machine_clock() -> None:
             return datetime(2026, 11, 20, 22, 13, 5, tzinfo=tz)
 
     spec = importlib.util.spec_from_file_location("matrix_grid_overview_utc_clock", str(SCRIPT))
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     with _stubbed_paths(), patch("datetime.datetime", _RecordingDatetime):
         spec.loader.exec_module(module)
@@ -191,7 +194,8 @@ def test_failed_cells_emit_null_metrics_not_zero() -> None:
     spec = importlib.util.spec_from_file_location(
         "matrix_grid_overview_failed_cells", str(SCRIPT)
     )
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
 
     def _fake_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
@@ -205,7 +209,7 @@ def test_failed_cells_emit_null_metrics_not_zero() -> None:
         patch.object(
             Path, "exists", lambda self: self.name == "grid_summary.json"
         ),
-        patch.object(Path, "mkdir", lambda self, *a, **kw: None),
+        patch.object(Path, "mkdir", return_value=None),
         patch.object(Path, "open", _fake_open),
     ):
         spec.loader.exec_module(module)
