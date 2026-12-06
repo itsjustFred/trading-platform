@@ -47,7 +47,8 @@ from runner.job import (
     run_job,
 )
 from shared import ohlcv_store
-from shared.constants import DATA_DIR, STORE_TIMEFRAMES, normalize_timeframe
+from shared.constants import DATA_DIR, normalize_timeframe
+from shared.models import STORE_TIMEFRAMES
 from shared.strategy_registry import (
     DEFAULT_STRATEGIES_DIR,
     StrategyEntry,
