@@ -5248,6 +5248,52 @@ def test_working_ids_for_symbol_excludes_an_unreadable_id() -> None:
     assert ids == set()
 
 
+@pytest.mark.parametrize("status", sorted(_SWEEP_GONE_LEG_STATUSES))
+def test_a_parent_whose_legs_are_all_gone_is_not_a_resting_parent(status: str) -> None:
+    """A filled bracket with nothing left to protect is not held open.
+
+    ``_parents_with_resting_legs`` keeps a filled parent only while one of its
+    legs still rests. Without that guard the flatten's verify and the orphan
+    sweep carry a settled bracket's parent around as though a leg could still
+    fill, and the sweep spends its page budget on a bracket that ended
+    (#606 mutation survivor on the N1/B1 predicate).
+    """
+    client = _BracketPositionClient(
+        positions=[_FakePosition("AAPL", 10.0)], take_profit_filled=True
+    )
+    for leg in client.parent.legs:
+        leg.status = status
+
+    parents = asyncio.run(
+        _adapter(client)._list_filled_parents_with_held_legs(client, None)
+    )
+
+    assert [parent.id for parent in parents] == []
+
+
+@pytest.mark.parametrize("status", sorted(_TERMINAL_ORDER_STATUSES))
+def test_iter_working_items_excludes_terminal_orders(status: str) -> None:
+    """The working-items iterator ends where the general terminal set does.
+
+    ``_iter_working_items`` feeds the exit marker, the heal and the reprotect
+    reconcile; a terminal item in that stream is a parent or leg the platform
+    has already settled, and treating it as working holds protection markers
+    pending over a book that is already quiet (#606 mutation survivor). The
+    live item is asserted alongside, so the test cannot pass by yielding
+    nothing.
+    """
+    terminal = _FakeOrder(
+        "dead-1", "AAPL", "sell", order_type="stop", status=status, qty=1.0
+    )
+    working = _FakeOrder(
+        "live-1", "AAPL", "sell", order_type="stop", status="held", qty=1.0
+    )
+
+    items = list(AlpacaLiveAdapter._iter_working_items([terminal, working], "AAPL"))
+
+    assert [item.id for _parent, item in items] == ["live-1"]
+
+
 def test_the_held_leg_scan_is_scoped_to_the_symbols_asked_for() -> None:
     """The ``status=all`` held-leg scan reads only the symbols it was given.
 
