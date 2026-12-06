@@ -113,7 +113,7 @@ export function unknownLegLabel(legs: readonly PnlUnknownLeg[]): string {
   };
   const named = legs.map((leg) => phrases[leg]);
   if (named.length <= 1) return named[0] ?? "exit price";
-  return `${named.slice(0, -1).join(", ")} or ${named[named.length - 1]}`;
+  return `${named.slice(0, -1).join(", ")} or ${named.at(-1)}`;
 }
 
 export function closedTradePnlSummary(

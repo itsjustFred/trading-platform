@@ -239,6 +239,39 @@ async def get_live_broker_reconciliation() -> dict[str, Any]:
     _log_live_endpoint_request("/api/live/reconciliation")
     return await asyncio.to_thread(load_reconciliation_report)
 
+def _dashboard_account_payloads(
+    accounts: list[Any],
+    stats_list: list[dict[str, Any]],
+    trades_payloads: list[dict[str, Any]],
+    account_payloads: list[dict[str, Any]],
+    recent_fills: list[dict[str, Any]],
+) -> float | None:
+    """Build per-account dashboard rows; return the fleet equity total.
+
+    Unknown stays unknown: an account whose equity the stats payload could
+    not measure makes the fleet total unknown too, never a smaller sum (G22).
+    """
+    total_equity: float | None = 0.0
+    for account, stats, trades_payload in zip(accounts, stats_list, trades_payloads, strict=True):
+        equity = _vh._optional_float(stats.get("current_equity"))
+        if equity is None:
+            total_equity = None
+        elif total_equity is not None:
+            total_equity += equity
+        account_payloads.append(
+            {
+                **_serialize_live_account_payload(account),
+                "current_equity": equity,
+                "current_balance": _vh._optional_float(stats.get("current_balance")),
+                # None means "unknown" (an unusable fill price), not zero: pass it through.
+                "total_trades": stats["total_trades"] if "total_trades" in stats else 0,
+                "total_pnl": stats["total_pnl"] if "total_pnl" in stats else 0.0,
+            }
+        )
+        recent_fills.extend(trades_payload.get("trades", [])[:10])
+    return total_equity
+
+
 @router.get("/api/live/dashboard")
 async def get_live_dashboard() -> dict[str, Any]:
     _log_live_endpoint_request("/api/live/dashboard")
@@ -249,9 +282,6 @@ async def get_live_dashboard() -> dict[str, Any]:
     account_payloads: list[dict[str, Any]] = []
     active_strategies: list[dict[str, Any]] = []
     recent_fills: list[dict[str, Any]] = []
-    # Unknown stays unknown: an account whose equity the stats payload could
-    # not measure makes the fleet total unknown too, never a smaller sum (G22).
-    total_equity: float | None = 0.0
     active_deployments = [
         deployment for deployment in deployments if str(deployment.status).upper() == "ACTIVE"
     ]
@@ -279,23 +309,9 @@ async def get_live_dashboard() -> dict[str, Any]:
     # comprehension, so all three are the same length; `strict=True` turns a
     # dropped gather result into an error instead of into another account's
     # trades being shown under this one.
-    for account, stats, trades_payload in zip(accounts, stats_list, trades_payloads, strict=True):
-        equity = _vh._optional_float(stats.get("current_equity"))
-        if equity is None:
-            total_equity = None
-        elif total_equity is not None:
-            total_equity += equity
-        account_payloads.append(
-            {
-                **_serialize_live_account_payload(account),
-                "current_equity": equity,
-                "current_balance": _vh._optional_float(stats.get("current_balance")),
-                # None means "unknown" (an unusable fill price), not zero: pass it through.
-                "total_trades": stats["total_trades"] if "total_trades" in stats else 0,
-                "total_pnl": stats["total_pnl"] if "total_pnl" in stats else 0.0,
-            }
-        )
-        recent_fills.extend(trades_payload.get("trades", [])[:10])
+    total_equity = _dashboard_account_payloads(
+        accounts, stats_list, trades_payloads, account_payloads, recent_fills
+    )
 
     for deployment in active_deployments:
         account_equity = next(

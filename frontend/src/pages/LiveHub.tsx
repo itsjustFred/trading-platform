@@ -940,19 +940,7 @@ export function LiveHubPage() {
         <div style={telemetryCardStyle}>
           <span style={miniStatLabelStyle}>Capital Allocation</span>
           <strong style={telemetryValueStyle}>
-            {dashboard?.active_strategies.length
-              ? dashboard.active_strategies.some(
-                  (strategy) => strategy.capital_allocation == null,
-                )
-                ? "—"
-                : `${Math.round(
-                    dashboard.active_strategies.reduce(
-                      (total, strategy) =>
-                        total + (strategy.capital_allocation ?? 0),
-                      0,
-                    ) * 100,
-                  )}%`
-              : "0%"}
+            {capitalAllocationLabel(dashboard)}
           </strong>
         </div>
       </div>
@@ -1246,6 +1234,17 @@ export function LiveHubPage() {
       />
     </div>
   );
+}
+
+function capitalAllocationLabel(dashboard: LiveDashboardResponse | null): string {
+  const strategies = dashboard?.active_strategies ?? [];
+  if (!strategies.length) return "0%";
+  if (strategies.some((strategy) => strategy.capital_allocation == null)) return "—";
+  const total = strategies.reduce(
+    (sum, strategy) => sum + (strategy.capital_allocation ?? 0),
+    0,
+  );
+  return `${Math.round(total * 100)}%`;
 }
 
 function controlBtnStyle(

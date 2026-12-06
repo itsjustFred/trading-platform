@@ -311,16 +311,16 @@ def _live_price_incomplete_reasons(price_unknown_count: int) -> dict[str, str]:
         f"{price_unknown_count} fill(s) have an unknown price, so every "
         "realized figure after them is incomplete"
     )
-    return {
-        key: price_reason
-        for key in (
+    return dict.fromkeys(
+        (
             "total_pnl",
             "total_trades",
             "winning_trades",
             "losing_trades",
             "win_rate",
-        )
-    }
+        ),
+        price_reason,
+    )
 
 
 def _live_account_stats_payload_from_inputs(
