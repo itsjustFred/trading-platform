@@ -587,6 +587,14 @@ def _canonical_job_payload(job: JobSpec) -> str:
         for key, value in job.model_dump(mode="python", by_alias=True).items()
         if value is not None
     }
+    # ``data.root`` is the machine-local path the pin was taken against: it
+    # guards which store ``run_job`` reads, but it is not part of WHAT the
+    # job computes (``manifest_sha`` pins the data). Keeping it out of the
+    # identity keeps every existing job's digest and dir name stable and
+    # makes the same job hash the same on every machine.
+    data = payload.get("data")
+    if isinstance(data, dict):
+        payload["data"] = {key: value for key, value in data.items() if key != "root"}
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
 
 

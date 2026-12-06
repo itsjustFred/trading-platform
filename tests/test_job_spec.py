@@ -1746,3 +1746,21 @@ def test_run_job_datetime_range_reports_elapsed_duration_days(store, tmp_path):
 
     full = BacktestResult.load(result.result_path)
     assert full.meta.duration_days == 2
+
+
+
+def test_data_root_is_not_part_of_the_job_identity(store):
+    """The pin root is machine-local: two jobs that differ only in
+    ``data.root`` are the same job (same digest, same dir name), and a
+    date-only job keeps its pre-``root`` digest."""
+    _data_root, _sha = store
+    plain = expand_jobs(_spec("0" * 64))[0]
+    rooted = plain.model_copy(
+        update={"data": plain.data.model_copy(update={"root": "/some/machine/path"})}
+    )
+    assert rjob._canonical_job_payload(plain) == rjob._canonical_job_payload(rooted)
+    assert "root" not in json.loads(rjob._canonical_job_payload(rooted))["data"]
+    strategy_path = rjob.resolve_strategy_path(plain.strategy)
+    assert rjob._job_dir_name(rooted, strategy_path) == rjob._job_dir_name(
+        plain, strategy_path
+    )
