@@ -124,6 +124,82 @@ def test_ohlcv_golden_modules_are_strict_gated() -> None:
         )
 
 
+def test_composite_actions_never_interpolate_inputs_into_run_blocks() -> None:
+    """A `${{ inputs.* }}` inside a composite action's ``run:`` is substituted
+    before bash sees it, so a metacharacter in the value is shell code in a
+    step that may hold secrets (fetch-ohlcv runs beside R2_* credentials).
+    Every input must reach the script through ``env:`` and be referenced as
+    ``$VAR`` instead. github.workspace and step outputs are runner-controlled
+    or already-validated and stay allowed."""
+    actions_dir = ROOT / ".github" / "actions"
+    action_files = sorted(actions_dir.glob("*/action.yml"))
+    assert action_files, "expected at least one composite action"
+    for action_file in action_files:
+        doc = yaml.safe_load(action_file.read_text(encoding="utf-8"))
+        runs = (doc.get("runs") or {})
+        for step in runs.get("steps") or []:
+            run = step.get("run")
+            if not isinstance(run, str):
+                continue
+            assert "${{ inputs." not in run, (
+                f"{action_file}: step {step.get('name', step.get('id', '?'))!r} "
+                "interpolates an input into run: — pass it via env: instead"
+            )
+
+
+def test_backtest_job_workflow_stamps_correlation_id_and_sanitizes_upload() -> None:
+    """The dispatch script finds its run by the correlation id in the run
+    name, and the public artifact must not carry per-bar indicator series:
+    a sanitize step has to run between `runner.job run` and upload-artifact."""
+    workflow = _workflow("backtest-job.yml")
+    on = _on_block(workflow)
+    inputs = on["workflow_dispatch"]["inputs"]
+    assert "correlation_id" in inputs, (
+        "the dispatch script correlates its run through this input"
+    )
+    run_name = str(workflow.get("run-name", ""))
+    assert "correlation_id" in run_name, (
+        "run-name must expose the correlation id so `gh run list` can match it"
+    )
+
+    steps = [
+        step
+        for job in workflow["jobs"].values()
+        for step in job.get("steps") or []
+    ]
+    names = [str(step.get("name", "")) for step in steps]
+    sanitize_at = next(
+        (i for i, n in enumerate(names) if "sanitize" in n.lower() or "strip" in n.lower()),
+        None,
+    )
+    upload_at = next(
+        (i for i, step in enumerate(steps) if "upload-artifact" in str(step.get("uses", ""))),
+        None,
+    )
+    assert sanitize_at is not None, (
+        "no step strips per-bar series from result.json before upload"
+    )
+    assert upload_at is not None, "no upload-artifact step found"
+    assert sanitize_at < upload_at, (
+        "the sanitize step must run before upload-artifact"
+    )
+    assert steps[sanitize_at].get("if") == "always()", (
+        "sanitize must run even when the job set failed, like the upload"
+    )
+    # The upload protects a PUBLIC artifact: it must fail closed. Gating on
+    # always() alone would ship the unsanitized tree whenever the sanitize
+    # step itself fails or is cancelled.
+    sanitize_id = steps[sanitize_at].get("id")
+    assert sanitize_id, "the sanitize step needs an id for the upload gate"
+    upload_if = str(steps[upload_at].get("if", ""))
+    assert "always()" in upload_if, (
+        "upload must still run after a failed job set (partial results)"
+    )
+    assert f"steps.{sanitize_id}.outcome == 'success'" in upload_if, (
+        f"upload must be gated on the sanitize step succeeding, got {upload_if!r}"
+    )
+
+
 def test_ci_cancels_only_superseded_pr_runs() -> None:
     workflow = _workflow("ci.yml")
     concurrency = workflow.get("concurrency")

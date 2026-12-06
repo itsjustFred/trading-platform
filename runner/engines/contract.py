@@ -29,6 +29,7 @@ from typing import Any, Mapping
 
 import pandas as pd
 
+from shared.constants import normalize_timeframe
 from shared.models import VALID_TIMEFRAMES
 from shared.money import is_bool_value
 from shared.ohlcv_store import (
@@ -46,6 +47,7 @@ __all__ = [
     "resolve_same_bar_exit",
     "normalize_intrabar_resolution",
     "resolve_intrabar_timeframe",
+    "is_plain_bar_modeling_resolution",
     "normalize_exit_order_type",
     "exit_order_type_is_present",
     "usable_exit_price",
@@ -140,6 +142,27 @@ def resolve_intrabar_timeframe(base_timeframe: str, intrabar_resolution: str | N
     if target_index >= base_index:
         return None
     return normalized
+
+
+def is_plain_bar_modeling_resolution(resolution: Any, timeframe: str) -> bool:
+    """True only for modeling resolutions that cannot request a different data frame.
+
+    ``open_close``/``main_timeframe`` and an explicit resolution equal to the
+    run's own timeframe all leave the engine on the main bar frame. Every
+    other spelling — ``1-lower`` or any explicit finer/coarser timeframe —
+    leaves it. This is the predicate callers that must pin the bar frame
+    (the viewer's job-spec gate, #556) share with the engine contract, so a
+    future change to the resolution vocabulary updates one place. Unknown
+    spellings normalize to ``open_close`` but are NOT plain-bar here: they
+    decline rather than silently inheriting the conservative default.
+    """
+    text = str(resolution or "open_close").strip()
+    if text in {"", "open_close", "main_timeframe"}:
+        return True
+    normalized = normalize_intrabar_resolution(text)
+    if normalized == "open_close":
+        return False
+    return normalized == normalize_timeframe(timeframe)
 
 
 # ─── Explicit exit order type ───────────────────────────────────────────────

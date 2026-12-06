@@ -531,6 +531,33 @@ def ensure_backtest_data(
     return downloaded
 
 
+def check_backtest_data_gaps(
+    *,
+    symbols: list[str],
+    timeframe: str,
+    start: str = "",
+    end: str = "",
+    data_dir: str | Path = "",
+    modeling_resolution: str = "main_timeframe",
+) -> None:
+    """Raise when stored OHLCV coverage fails the internal-gap gate.
+
+    This is the check half of :func:`ensure_backtest_data` without its
+    download half: callers that must not fetch data (the viewer's job-spec
+    dispatch, #556) still get the same fail-closed coverage verdict the CLI
+    path enforces before a backtest starts.
+    """
+    requirements = _build_requirements(
+        symbols=symbols,
+        timeframe=timeframe,
+        start=start,
+        end=end,
+        modeling_resolution=modeling_resolution,
+    )
+    if requirements:
+        _fail_on_internal_gaps(_resolve_data_root(data_dir), requirements)
+
+
 def _resolve_data_root(data_dir: str | Path) -> Path:
     if data_dir:
         return Path(data_dir).expanduser().resolve()
