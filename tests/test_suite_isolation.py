@@ -863,6 +863,30 @@ def test_a_malformed_handoff_still_exits_70_when_stderr_is_closed() -> None:
     assert completed.returncode == 70, completed.stdout + completed.stderr
 
 
+def test_a_self_sandboxing_child_removes_its_session_dir_on_the_guard_refusal(
+    tmp_path: Path,
+) -> None:
+    """#597 follow-up: ``os._exit`` skips atexit, so the refusal used to leak
+    the session directory a ``shares_sandbox=False`` child had just created.
+    The child now removes its own ``_SESSION_ROOT`` before exiting 70 - and
+    only its own: a sharing child's session root belongs to the parent."""
+    temp_root = tmp_path / "tmp"
+    temp_root.mkdir()
+    env = sandboxed_env(shares_sandbox=False, TMPDIR=str(temp_root))
+    env[suite_conftest.REAL_DATA_DIRS_ENV_VAR] = "not json"
+    completed = subprocess.run(
+        [sys.executable, "-c", "import tests.conftest"],
+        cwd=str(_PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 70, completed.stdout + completed.stderr
+    assert list(temp_root.glob("tp-pytest-session-*")) == []
+
+
 def test_sandboxed_env_drops_a_caller_supplied_real_data_dirs_override(
     tmp_path: Path,
 ) -> None:
@@ -1570,55 +1594,16 @@ def test_a_suite_capable_child_fails_closed_when_the_guard_cannot_load(
     assert "CHILD-RAN" not in completed.stdout
 
 
-def test_a_child_that_cannot_import_pytest_runs_unguarded_with_a_warning(
+def test_a_child_without_pytest_fails_closed_when_the_guard_cannot_load(
     tmp_path: Path,
 ) -> None:
-    """#597 option (b): a no-pytest child keeps running, but says so on stderr.
+    """#597 design fix: "cannot import pytest" is not the safety property.
 
-    The workflow step scripts call the system ``python3``, which cannot import
-    the repo code that reads ``.env`` anyway. The shim warns once and lets that
-    child run rather than failing closed for an interpreter that was never
-    suite-capable. A ``pytest.py`` that raises stands in for the missing
-    package, so the pin does not depend on which system interpreter CI has.
-    """
-    no_pytest = tmp_path / "no-pytest"
-    no_pytest.mkdir()
-    (no_pytest / "pytest.py").write_text(
-        "raise ImportError('pytest is unavailable in this interpreter')\n",
-        encoding="utf-8",
-    )
-    completed = subprocess.run(
-        [sys.executable, "-c", "print('CHILD-RAN')"],
-        cwd=str(_PROJECT_ROOT),
-        env=sandboxed_env(PYTHONPATH=str(no_pytest)),
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert "CHILD-RAN" in completed.stdout
-    warnings = [
-        line
-        for line in completed.stderr.splitlines()
-        if "system-python children are unguarded by design" in line
-    ]
-    assert len(warnings) == 1, completed.stderr
-    assert "tests/conftest.py failed to load" in warnings[0]
-    assert "cannot import the repo code that reads `.env`" in warnings[0]
-
-
-def test_a_failed_guard_leaves_no_half_loaded_conftest_behind(
-    tmp_path: Path,
-) -> None:
-    """A guard that dies partway must not stay importable as ``tests.conftest``.
-
-    The shim binds ``sys.modules['tests.conftest']`` before ``exec_module``
-    runs, so a guard that raises partway leaves a half-initialised module
-    registered under both names. In a no-pytest child - the unguarded-by-design
-    branch - a later ``import tests.conftest`` would return that half module
-    instead of re-running the real conftest and failing. The shim drops both
-    registrations when the guard import fails.
+    A sandboxed system ``python3`` has no pytest, but it can still import
+    ``dotenv`` (a plain apt package on a dev host) and the repo code on
+    PYTHONPATH - so with a failed guard import, ``import shared.constants``
+    would load the real ``.env`` with no redirect and no audit hook. Every
+    sandboxed child whose guard cannot load now exits 70, pytest or not.
     """
     broken_repo = tmp_path / "broken-repo"
     (broken_repo / "tests").mkdir(parents=True)
@@ -1633,6 +1618,96 @@ def test_a_failed_guard_leaves_no_half_loaded_conftest_behind(
         encoding="utf-8",
     )
     env = sandboxed_env(PYTHONPATH=str(no_pytest))
+    env[suite_conftest.CHILD_REPO_ROOT_ENV_VAR] = str(broken_repo)
+    completed = subprocess.run(
+        [sys.executable, "-c", "print('CHILD-RAN')"],
+        cwd=str(_PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 70, completed.stdout + completed.stderr
+    assert "tests/conftest.py failed to load" in completed.stderr
+    assert "refusing to run unguarded" in completed.stderr
+    assert "CHILD-RAN" not in completed.stdout
+
+
+def test_an_opted_in_child_runs_unguarded_with_a_warning(
+    tmp_path: Path,
+) -> None:
+    """The deliberate exception: ``sandboxed_env(allow_unguarded_child=True)``.
+
+    A test that runs system-python workflow scripts which cannot load the
+    guards opts in per call. The child still gets exactly one stderr warning
+    naming what it lacks - the audit hook, the ``.env`` redirect and the
+    network guard - and then runs, which is what the workflow-step tests
+    need. A ``pytest.py`` that raises stands in for the missing package, so
+    the pin does not depend on which system interpreter CI has.
+    """
+    broken_repo = tmp_path / "broken-repo"
+    (broken_repo / "tests").mkdir(parents=True)
+    (broken_repo / "tests" / "conftest.py").write_text(
+        "raise ImportError('deliberately broken guard')\n",
+        encoding="utf-8",
+    )
+    no_pytest = tmp_path / "no-pytest"
+    no_pytest.mkdir()
+    (no_pytest / "pytest.py").write_text(
+        "raise ImportError('pytest is unavailable in this interpreter')\n",
+        encoding="utf-8",
+    )
+    env = sandboxed_env(PYTHONPATH=str(no_pytest), allow_unguarded_child=True)
+    env[suite_conftest.CHILD_REPO_ROOT_ENV_VAR] = str(broken_repo)
+    completed = subprocess.run(
+        [sys.executable, "-c", "print('CHILD-RAN')"],
+        cwd=str(_PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "CHILD-RAN" in completed.stdout
+    warnings = [
+        line
+        for line in completed.stderr.splitlines()
+        if "tests/conftest.py failed to load" in line
+    ]
+    assert len(warnings) == 1, completed.stderr
+    assert "allow_unguarded_child" in warnings[0]
+    assert "unguarded" in warnings[0]
+
+
+def test_a_failed_guard_leaves_no_half_loaded_conftest_behind(
+    tmp_path: Path,
+) -> None:
+    """A guard that dies partway must not stay importable as ``tests.conftest``.
+
+    The shim binds ``sys.modules['tests.conftest']`` before ``exec_module``
+    runs, so a guard that raises partway leaves a half-initialised module
+    registered under both names. In an opted-in child - the only branch that
+    continues past a failed guard - a later ``import tests.conftest`` would
+    return that half module instead of re-running the real conftest and
+    failing. The shim drops both registrations when the guard import fails.
+    """
+    broken_repo = tmp_path / "broken-repo"
+    (broken_repo / "tests").mkdir(parents=True)
+    (broken_repo / "tests" / "conftest.py").write_text(
+        "raise ImportError('deliberately broken guard')\n",
+        encoding="utf-8",
+    )
+    no_pytest = tmp_path / "no-pytest"
+    no_pytest.mkdir()
+    (no_pytest / "pytest.py").write_text(
+        "raise ImportError('pytest is unavailable in this interpreter')\n",
+        encoding="utf-8",
+    )
+    env = sandboxed_env(
+        PYTHONPATH=str(no_pytest), allow_unguarded_child=True
+    )
     env[suite_conftest.CHILD_REPO_ROOT_ENV_VAR] = str(broken_repo)
     completed = subprocess.run(
         [sys.executable, "-c", "import tests.conftest"],

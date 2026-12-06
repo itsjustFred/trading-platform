@@ -265,6 +265,13 @@ REAL_DATA_DIRS_ENV_VAR = "TP_TEST_REAL_DATA_DIRS"
 #: keep what the parent chose for it - and, because the marker must be genuine, a caller cannot
 #: use the name to push a variable past the top level's sweeps.
 CHILD_ENV_OVERRIDES_ENV_VAR = "TP_TEST_CHILD_ENV"
+#: The explicit opt-in ``sandboxed_env(allow_unguarded_child=True)`` writes for
+#: a child that must run a script the guards cannot load - the workflow-step
+#: system-``python3`` scripts. Set, the shim warns once on stderr and lets the
+#: child run with no audit hook, no ``.env`` redirect and no network guard;
+#: unset, every child whose guard import fails exits 70 (#597).
+CHILD_ALLOW_UNGUARDED_ENV_VAR = "TP_TEST_CHILD_ALLOW_UNGUARDED"
+CHILD_ALLOW_UNGUARDED_FLAG_VALUE = "1"
 CHILD_MARKER_ENV_VARS = frozenset(
     {
         CHILD_SANDBOX_ENV_VAR,
@@ -389,6 +396,11 @@ if _child_markers_are_genuine(os.environ):
                 sys.stderr.flush()
             except Exception:
                 pass
+            if not _CHILD_PROCESS:
+                # os._exit skips atexit, so the session directory this process
+                # just created would leak (#597). A sharing child's
+                # _SESSION_ROOT is the parent's and must stay.
+                shutil.rmtree(_SESSION_ROOT, ignore_errors=True)
             os._exit(70)
         _REAL_DATA_DIRS = _REAL_DATA_DIRS | frozenset(
             Path(entry) for entry in _handed_roots
@@ -672,7 +684,11 @@ CHILD_SANDBOX_SHIM_DIR = _SESSION_ROOT / "child-sandbox"
 
 
 def sandboxed_env(
-    *, shares_sandbox: bool = True, credential_override_reason: str = "", **overrides: str
+    *,
+    shares_sandbox: bool = True,
+    allow_unguarded_child: bool = False,
+    credential_override_reason: str = "",
+    **overrides: str,
 ) -> dict[str, str]:
     """The environment a subprocess a test starts must be handed.
 
@@ -692,10 +708,15 @@ def sandboxed_env(
     another tree on the path (the import-origin probe) keeps that shadowing while
     the shim stays in front of it.
 
-    If the shim cannot import this conftest, it fails closed for a child whose
-    interpreter can import ``pytest`` (exit 70, no unguarded run). A no-pytest
-    system-python child cannot import the repo code that reads ``.env`` anyway,
-    so it warns once on stderr and runs unguarded by design (#597 option b).
+    If the shim cannot import this conftest, the child exits 70 rather than
+    run unguarded - for every interpreter, pytest or not: a sandboxed system
+    ``python3`` has no pytest but can still import ``dotenv`` and the repo
+    code that reads ``.env``, so interpreter capability was never the safety
+    property (#597). ``allow_unguarded_child=True`` is the explicit opt-in
+    for a test that deliberately runs such system-python scripts: the shim
+    then warns once on stderr and lets the child run with NO audit hook, NO
+    ``.env`` redirect and NO network guard, so the opting test must not let
+    that child import repo code that reads ``.env`` or reach the network.
 
     ``shares_sandbox=False`` is for a child that runs the repo's own suite as a
     pytest process: such a child loads this conftest through pytest, and sharing
@@ -781,6 +802,11 @@ def sandboxed_env(
     # JSON, not os.pathsep: a root path may itself contain the separator (#563).
     # Sorted, so the encoding is deterministic; consumers still treat it as a set.
     env[REAL_DATA_DIRS_ENV_VAR] = json.dumps(sorted(str(root) for root in _REAL_DATA_DIRS))
+    if allow_unguarded_child:
+        # Read only inside the shim's failed-guard branch: a guarded child
+        # never consults it, and it is not allowlisted, so it cannot leak into
+        # a grandchild's own sandboxed_env() unless that call opts in too.
+        env[CHILD_ALLOW_UNGUARDED_ENV_VAR] = CHILD_ALLOW_UNGUARDED_FLAG_VALUE
     if shares_sandbox:
         # The sharing flag is what makes the child inherit this session's directories instead
         # of building its own. The xdist identity belongs to the worker xdist started, never
@@ -802,10 +828,13 @@ def _write_child_sandbox_shim() -> None:
     starts without this environment (one a test forgot to hand it to) is exactly
     the leak ``tests/test_subprocess_env_contract.py`` fails on.
 
-    If that import fails, the shim decides by interpreter (#597 option b): a
-    child that can import ``pytest`` is suite-capable, so it exits 70 rather
-    than run unguarded; a no-pytest system-python child cannot import the repo
-    code that reads ``.env`` anyway, so it warns once on stderr and runs.
+    If that import fails, the shim fails closed for EVERY child (#597): a
+    sandboxed system-``python3`` child has no pytest but can still import
+    ``dotenv`` and the repo code that reads ``.env``, so interpreter
+    capability is not the safety property - it exits 70. The one exception
+    is a test that opted in through ``sandboxed_env(allow_unguarded_child=True)``:
+    the shim warns once on stderr and lets that child run with no audit
+    hook, no ``.env`` redirect and no network guard.
     """
     # Only the parent writes it (see the call site): every child starts from the same bytes,
     # and a child rewriting the file another child is about to import is a race for no gain -
@@ -851,33 +880,42 @@ def _write_child_sandbox_shim() -> None:
         "        sys.modules.pop('tp_test_conftest', None)\n"
         "        sys.modules.pop('tests.conftest', None)\n"
         "        # sitecustomize only prints an exception and the child runs anyway,\n"
-        "        # so the fail-closed decision is made here (#597 option b). A child\n"
-        "        # that can import pytest is suite-capable and must not run\n"
-        "        # unguarded; a no-pytest system-python child cannot import the repo\n"
-        "        # code that reads `.env` anyway, so it warns once and runs.\n"
-        "        try:\n"
-        "            import pytest  # noqa: F401\n"
-        "        except Exception:\n"
-        "            _pytest_importable = False\n"
-        "        else:\n"
-        "            _pytest_importable = True\n"
+        "        # so the fail-closed decision is made here (#597). EVERY sandboxed\n"
+        "        # child whose guard cannot load exits 70: a system-python child has\n"
+        "        # no pytest but can still import dotenv and the repo code that reads\n"
+        "        # `.env`, so interpreter capability is not the safety property. The one\n"
+        "        # exception is a test that opted in - "
+        + CHILD_ALLOW_UNGUARDED_ENV_VAR
+        + " == '"
+        + CHILD_ALLOW_UNGUARDED_FLAG_VALUE
+        + "', written by\n"
+        "        # sandboxed_env(allow_unguarded_child=True) - which gets a warning\n"
+        "        # and runs with no audit hook, no `.env` redirect and no network guard.\n"
+        "        _unguarded = (\n"
+        "            os.environ.get('"
+        + CHILD_ALLOW_UNGUARDED_ENV_VAR
+        + "') == '"
+        + CHILD_ALLOW_UNGUARDED_FLAG_VALUE
+        + "'\n"
+        "        )\n"
         "        _message = (\n"
         "            'tests/conftest.py failed to load in a sandboxed child '\n"
         "            f'({_guard_error!r}); '\n"
         "        )\n"
-        "        if _pytest_importable:\n"
-        "            _message += 'refusing to run unguarded'\n"
-        "        else:\n"
+        "        if _unguarded:\n"
         "            _message += (\n"
-        "                'system-python children are unguarded by design: they cannot '\n"
-        "                'import the repo code that reads `.env`'\n"
+        "                'child runs UNGUARDED: sandboxed_env('\n"
+        "                'allow_unguarded_child=True) was set for it - no audit '\n"
+        "                'hook, no `.env` redirect, no network guard'\n"
         "            )\n"
+        "        else:\n"
+        "            _message += 'refusing to run unguarded'\n"
         "        try:\n"
         "            sys.stderr.write(_message + '\\n')\n"
         "            sys.stderr.flush()\n"
         "        except Exception:\n"
         "            pass\n"
-        "        if _pytest_importable:\n"
+        "        if not _unguarded:\n"
         "            os._exit(70)\n"
         "    else:\n"
         "        # A caller-provided sitecustomize runs after the guard, never before it:\n"
