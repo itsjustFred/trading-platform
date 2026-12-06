@@ -1165,6 +1165,10 @@ def test_signal_replay_prepare_ohlcv_refuses_boolean_prices() -> None:
     with pytest.raises(ValueError, match="close"):
         SignalReplayAdapter._prepare_ohlcv(frame)
 
+    missing = _adapter_bar().drop(columns=["close"])
+    with pytest.raises(ValueError, match="close"):
+        SignalReplayAdapter._prepare_ohlcv(missing)
+
 
 # ── #615 follow-up: ask-side and spread helpers refuse corrupt cells ────────
 

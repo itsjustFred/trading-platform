@@ -287,6 +287,15 @@ class SignalReplayAdapter:
             raise ValueError("OHLCV frame requires timestamp column")
 
         frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
+        missing = [
+            column
+            for column in ("open", "high", "low", "close")
+            if column not in frame.columns
+        ]
+        if missing:
+            raise ValueError(
+                f"OHLCV frame requires columns: {', '.join(missing)}"
+            )
         # #615: to_numeric would silently turn a boolean cell into 1.0/0.0
         # before bar_price ever sees it — refuse the corrupt column here.
         # ask_* cells skip to_numeric but _row_value refuses booleans just
