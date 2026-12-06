@@ -1690,23 +1690,23 @@ def test_main_load_result_never_reads_outside_backtests_dir(monkeypatch, tmp_pat
     assert calls == [str((backtests_dir / "real.trades.json").resolve())]
 
 
-def test_load_result_json_fallback_never_writes_sqlite(monkeypatch, tmp_path):
+def test_load_result_json_fallback_never_writes_sqlite(isolated_db, monkeypatch, tmp_path):
     """The ``_load_result`` JSON fallback is read-only (S04/VIEW-D02).
 
     A GET that misses the stored row used to back-fill SQLite from the
     artifact on every read; the write now lives only in the explicit
-    ``migrate_json_to_sqlite`` startup pass, so the spy must stay empty.
+    ``migrate_json_to_sqlite`` startup pass and in the run-task import, so
+    the read must leave the database exactly as it found it.
+
+    The assertion is on observable database state, not on a module binding:
+    a spy on ``shared.backtest_store.save_result_to_sqlite`` cannot see a
+    caller that imported the name directly (which is exactly how the old
+    back-fill was wired), so it would pass on the unfixed code.
     """
     backtests_dir = tmp_path / "backtests"
     backtests_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(viewer.http_helpers, "BACKTESTS_DIR", backtests_dir)
     monkeypatch.setattr(viewer.http_helpers, "load_backtest_result", lambda _id: None)
-    sqlite_writes: list[object] = []
-    monkeypatch.setattr(
-        shared.backtest_store,
-        "save_result_to_sqlite",
-        lambda result: sqlite_writes.append(result),
-    )
 
     _trades_result("json-only").save(backtests_dir / "json-only.trades.json")
 
@@ -1714,4 +1714,10 @@ def test_load_result_json_fallback_never_writes_sqlite(monkeypatch, tmp_path):
 
     assert loaded is not None
     assert loaded.meta.id == "json-only"
-    assert sqlite_writes == []
+    assert shared.backtest_store.load_backtest_metadata_row("json-only") is None
+
+    # Positive control: the same assertion can see a row once something
+    # writes one, so the pass above proves "nothing wrote" rather than
+    # "the sandbox database is not the one under test".
+    shared.backtest_store.save_result_to_sqlite(loaded)
+    assert shared.backtest_store.load_backtest_metadata_row("json-only") is not None
