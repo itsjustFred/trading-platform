@@ -348,6 +348,8 @@ _CONTROL_OUTCOME_DESCRIBE_LABELS = {
     "failed": "refused",
     "pending_cancel": "pending cancel",
     "unknown": "unknown",
+    "unmatched": "matched nothing",
+    "executed": "executed (not fill-less)",
 }
 
 #: ``ControlOutcome`` fields that never count against ``complete``: the

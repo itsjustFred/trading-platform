@@ -13698,3 +13698,31 @@ def test_a_cleared_order_read_by_id_as_still_live_is_outstanding(
     assert outcome.executed == ()
     assert outcome.outstanding
     assert any("entry-1" in item for item in getattr(outcome, bucket)), outcome
+
+
+def test_a_cleared_order_read_by_id_as_filled_without_a_quantity_is_executed(
+    monkeypatch,
+) -> None:
+    """Opus bundle 132 N5: the ``filled`` status alone - with no readable
+    ``filled_qty`` - is executed, so the status half of the by-id rule is
+    pinned on its own."""
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.0)
+
+    class _FilledNoQty(_FakeTradingClient):
+        def cancel_order_by_id(self, order_id: str) -> None:
+            self.cancelled.append(order_id)
+            for order in list(self.orders):
+                if order.id == order_id:
+                    order.status = "filled"
+                    order.filled_qty = None
+                    self.orders = [o for o in self.orders if o is not order]
+                    self.history[order.id] = order
+
+    client = _FilledNoQty(orders=[_FakeOrder("entry-1", "AAPL", "buy")])
+
+    outcome = asyncio.run(
+        _adapter(client).cancel_orders({"entry-1"}, symbol="AAPL")
+    )
+
+    assert outcome.executed == ("entry-1",), outcome
+

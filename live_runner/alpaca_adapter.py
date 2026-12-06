@@ -6588,6 +6588,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     #   * anything else with nothing filled may still be live
                     #     or was replaced -> ``pending_cancel`` when it says
                     #     so, otherwise ``failed``; an unreadable read too.
+                    # Orders still listed are already reported above, so only
+                    # the ones that left the listing are read by id.
                     for cleared_id in sorted(cancel_accepted - listed):
                         try:
                             settled = await asyncio.to_thread(
