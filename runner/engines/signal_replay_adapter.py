@@ -32,6 +32,7 @@ from shared.models import (
     Trade,
     TradeExit,
 )
+from shared.money import MoneyParseError, parse_money, parse_optional
 from shared.trailing import (
     REPLAY_SUPPORTED_TRAILING_MODES,
     TRAILING_SL_CONFIG_METADATA_KEY,
@@ -60,16 +61,45 @@ def _to_timestamp(value: Any) -> pd.Timestamp:
     return pd.Timestamp(ts)
 
 
-def _to_optional_float(value: Any) -> float | None:
-    if value is None:
-        return None
+def _positive_price_or_refuse(parsed: float | None, value: Any, field: str) -> float | None:
+    """The ``> 0`` half of the payload price rule, shared by both helpers."""
+    if parsed is not None and parsed <= 0:
+        raise ValueError(f"{field} must be finite and > 0, got {value!r}")
+    return parsed
+
+
+def _to_optional_price(value: Any, field: str) -> float | None:
+    """An optional payload price level: ``None`` only when the field is absent.
+
+    (#601) a present-but-unusable level refuses — NaN used to map to "absent"
+    (a guessed fallback stop downstream), ``float(True)`` became ``1.0``,
+    and ``inf`` slipped past ``pd.isna``. A present level must be a finite
+    price ``> 0``; both callers (``stop_loss``/``take_profit``) are prices,
+    so the positivity check lives here rather than being re-guarded per
+    call site (code-review on #601). The bool/parse/finite discipline is
+    ``shared.money.parse_optional``; only the ``> 0`` price rule is local.
+    """
     try:
-        numeric = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid numeric value: {value!r}") from exc
-    if pd.isna(numeric):
-        return None
-    return numeric
+        parsed = parse_optional(value)
+    except MoneyParseError as exc:
+        raise ValueError(f"{field} must be finite and > 0, got {value!r}") from exc
+    return _positive_price_or_refuse(parsed, value, field)
+
+
+def _to_required_price(value: Any, field: str) -> float:
+    """A required positive-finite payload price (``entry_price``).
+
+    Same refusal discipline as ``_to_optional_price`` — (#601) a boolean,
+    non-finite or unparseable value raises naming the field; there is no
+    "absent" for a required price.
+    """
+    try:
+        parsed = parse_money(value)
+    except MoneyParseError as exc:
+        raise ValueError(f"{field} must be finite and > 0, got {value!r}") from exc
+    result = _positive_price_or_refuse(parsed, value, field)
+    assert result is not None  # parse_money never returns None
+    return result
 
 
 def _coerce_action(value: Any) -> str:
@@ -110,16 +140,10 @@ class ReplaySignal:
 
         timestamp = _to_timestamp(payload.get("timestamp"))
         action = _coerce_action(payload.get("action"))
-        entry_price = float(payload.get("entry_price"))
-        if not math.isfinite(entry_price) or entry_price <= 0:
-            raise ValueError("entry_price must be finite and > 0")
+        entry_price = _to_required_price(payload.get("entry_price"), "entry_price")
 
-        stop_loss = _to_optional_float(payload.get("stop_loss"))
-        take_profit = _to_optional_float(payload.get("take_profit"))
-        if stop_loss is not None and (not math.isfinite(stop_loss) or stop_loss <= 0):
-            raise ValueError("stop_loss must be finite and > 0")
-        if take_profit is not None and (not math.isfinite(take_profit) or take_profit <= 0):
-            raise ValueError("take_profit must be finite and > 0")
+        stop_loss = _to_optional_price(payload.get("stop_loss"), "stop_loss")
+        take_profit = _to_optional_price(payload.get("take_profit"), "take_profit")
 
         return cls(
             timestamp=timestamp,
@@ -433,7 +457,10 @@ class SignalReplayAdapter:
         )
         next_stop = self.risk_engine.apply_trailing_stop(
             synthetic_signal,
-            market_price=float(bar["close"]),
+            # (#601) ``float(bar["close"])`` turned a boolean close into a
+            # fabricated 1.0 quote before ``_finite_number`` could refuse
+            # it — parse through the shared money validator instead.
+            market_price=parse_money(bar["close"]),
         )
         if next_stop is None:
             return

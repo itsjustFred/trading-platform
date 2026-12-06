@@ -9,6 +9,8 @@ import {
 } from "lucide-react";
 
 import { getMatrixGrid } from "../api/client";
+import { describeError } from "../lib/errorMessage";
+import { psrTone, sharpeTone } from "../lib/statFormat";
 import { Badge } from "../components/Badge";
 import type { Trade } from "../api/types";
 
@@ -187,22 +189,6 @@ function statusColor(
   return "muted";
 }
 
-function sharpeColor(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value))
-    return "var(--color-text-muted)";
-  if (value >= 1) return "#3fb950";
-  if (value >= 0) return "#d29922";
-  return "#f85149";
-}
-
-function psrColor(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value))
-    return "var(--color-text-muted)";
-  if (value >= 0.95) return "#3fb950";
-  if (value >= 0.5) return "#d29922";
-  return "#f85149";
-}
-
 function cagrColor(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value))
     return "var(--color-text-muted)";
@@ -217,14 +203,22 @@ function drawdownColor(value: number | null | undefined): string {
   return "#f85149";
 }
 
+function sharpeToneColor(value: number | null | undefined): string {
+  return sharpeTone(value) ?? "var(--color-text-muted)";
+}
+
+function psrToneColor(value: number | null | undefined): string {
+  return psrTone(value) ?? "var(--color-text-muted)";
+}
+
 function gridMetricColor(
   value: number | null | undefined,
   metric: GridMetric,
 ): string {
   if (metric === "max_drawdown_pct") return drawdownColor(value);
-  if (metric === "psr") return psrColor(value);
+  if (metric === "psr") return psrToneColor(value);
   if (metric === "net_profit_pct") return cagrColor(value);
-  if (metric === "sharpe") return sharpeColor(value);
+  if (metric === "sharpe") return sharpeToneColor(value);
   return value == null || !Number.isFinite(value)
     ? "var(--color-text-muted)"
     : "#3fb950";
@@ -297,7 +291,7 @@ export function MatrixGridPage() {
       })
       .catch((err) => {
         if (!cancelled)
-          setError(err instanceof Error ? err.message : String(err));
+          setError(describeError(err, String(err)));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -977,7 +971,7 @@ function MatrixTableView({
                   </td>
                   <td
                     className="px-2 py-2 text-center"
-                    style={{ color: sharpeColor(summary.best_sharpe) }}
+                    style={{ color: sharpeToneColor(summary.best_sharpe) }}
                   >
                     {formatMetric(summary.best_sharpe, 2)}
                   </td>
@@ -995,7 +989,7 @@ function MatrixTableView({
                   </td>
                   <td
                     className="px-2 py-2 text-center"
-                    style={{ color: psrColor(summary.avg_psr) }}
+                    style={{ color: psrToneColor(summary.avg_psr) }}
                   >
                     {formatMetric(summary.avg_psr, 3)}
                   </td>
@@ -1173,7 +1167,7 @@ function MatrixTableView({
                   </td>
                   <td
                     className="px-2 py-2 text-right"
-                    style={{ color: sharpeColor(row.sharpe) }}
+                    style={{ color: sharpeToneColor(row.sharpe) }}
                   >
                     {formatMetric(row.sharpe, 2)}
                   </td>
@@ -1194,7 +1188,7 @@ function MatrixTableView({
                   </td>
                   <td
                     className="px-2 py-2 text-right"
-                    style={{ color: psrColor(row.psr) }}
+                    style={{ color: psrToneColor(row.psr) }}
                   >
                     {formatMetric(row.psr, 3)}
                   </td>
@@ -1333,9 +1327,9 @@ function topRowColor(
     return cagrColor(row.cagr);
   }
   if (metric === "psr") {
-    return psrColor(row.psr);
+    return psrToneColor(row.psr);
   }
-  return sharpeColor(row.sharpe);
+  return sharpeToneColor(row.sharpe);
 }
 
 function TopRows({ title, rows, metric }: Readonly<TopRowsProps>) {

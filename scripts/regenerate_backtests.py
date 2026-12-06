@@ -79,16 +79,15 @@ from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_COST_PARAM_KEYS, slippage_declared
 from runner.stats import compute_stats_for_result
 from shared import ohlcv_store
-from shared.database import (
-    DB_FILENAME,
+from shared.backtest_store import save_result_to_sqlite
+from shared.db import core as _db_core
+from shared.db.core import DB_FILENAME, get_session, init_db
+from shared.db.models import (
     BacktestRecord,
     DrawingRecord,
     EquityPoint,
     IndicatorRecord,
     TradeRecord,
-    get_session,
-    init_db,
-    save_result_to_sqlite,
 )
 from shared.models import StrategyType
 from shared.strategy_registry import (
@@ -273,7 +272,7 @@ TRADES_JSON_GLOB = "*.trades.json"
 
 def _sqlite_db_path(*, require_exists: bool) -> Path:
     """Resolve the SQLite file backing the active engine, refusing unsafe URLs."""
-    from shared.database import get_engine, sqlite_url_file
+    from shared.db.core import get_engine, sqlite_url_file
 
     engine = get_engine()
     url = str(engine.url)
@@ -312,7 +311,7 @@ def _existing_db_path() -> Path:
 def _db_path_for_data_dir(data_dir: Path, *, require_exists: bool) -> Path:
     """Resolve the SQLite file a corpus rooted at ``data_dir`` backs up to.
 
-    For the live ``shared.database.DATA_DIR`` this is the engine's own URL —
+    For the live ``_db_core.DATA_DIR`` this is the engine's own URL —
     backup, purge and restore must all hit that one file. For any other
     requested data dir the corpus is treated as standalone: its database is
     ``<data_dir>/backtests.db`` (the ``DATABASE_URL``/engine override belongs
@@ -320,13 +319,12 @@ def _db_path_for_data_dir(data_dir: Path, *, require_exists: bool) -> Path:
     JSON artifacts under ``other/backtests`` from a database written to the
     live engine.
     """
-    from shared import database as database_module
 
     resolved = Path(data_dir).expanduser().resolve()
-    live = Path(database_module.DATA_DIR).expanduser().resolve()
+    live = Path(_db_core.DATA_DIR).expanduser().resolve()
     if resolved == live:
         return _sqlite_db_path(require_exists=require_exists)
-    path = resolved / database_module.DB_FILENAME
+    path = resolved / _db_core.DB_FILENAME
     if require_exists and not path.exists():
         raise SystemExit(
             "Refusing unsafe database path: SQLite database file "
@@ -347,7 +345,6 @@ def _ensure_sqlite_schema(db_path: Path) -> None:
     from sqlalchemy import create_engine
     from sqlmodel import SQLModel
 
-    from shared import database as database_module
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
     engine = create_engine(
@@ -356,7 +353,7 @@ def _ensure_sqlite_schema(db_path: Path) -> None:
     )
     try:
         SQLModel.metadata.create_all(engine)
-        database_module._migrate_schema(engine)
+        _db_core._migrate_schema(engine)
     finally:
         engine.dispose()
 
@@ -627,7 +624,7 @@ def plan_regeneration(
 
 
 def _count_sqlite_backtests() -> int:
-    from shared.database import list_backtest_ids
+    from shared.backtest_store import list_backtest_ids
 
     return len(list_backtest_ids())
 

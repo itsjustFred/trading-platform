@@ -5,7 +5,7 @@ than the stored one means a broker order may exist that the ledger does not trac
 which can leave an unmanaged open position. The conflict is recorded on the signal
 (``metadata_json["conflicting_broker_order_ids"]``) and the affected deployment is
 paused where the conflict is detected
-(:func:`shared.database.save_live_signal`).
+(:func:`live_runner.ledger.store.save_live_signal`).
 
 This module is what makes that fail closed **and stays closed**:
 
@@ -27,10 +27,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from shared.database import (
+from live_runner.control_state import (
     CONFLICT_HALT_PAUSED,
-    deployments_with_broker_order_conflicts,
     pause_live_deployment_for_order_conflict,
+)
+from live_runner.ledger.store import (
+    deployments_with_broker_order_conflicts,
     resolve_live_signal_broker_order_conflicts,
 )
 from shared.logging import get_logger

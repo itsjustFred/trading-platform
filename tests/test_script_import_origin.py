@@ -83,6 +83,13 @@ def _divergent_site(tmp_path: Path) -> Path:
     copy.mkdir()
     for source in (REPO_ROOT / "shared").glob("*.py"):
         (copy / source.name).write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    # ``shared.db`` is a subpackage: a faithful copy needs its modules too, or
+    # ``import shared.db.core`` fails inside the divergent tree for a reason
+    # that has nothing to do with the origin guard.
+    db_copy = copy / "db"
+    db_copy.mkdir()
+    for source in (REPO_ROOT / "shared" / "db").glob("*.py"):
+        (db_copy / source.name).write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
     (site / "shared" / "__init__.py").write_text(
         '"""A different tree that still answers `import shared`."""\n', encoding="utf-8"
     )
@@ -237,8 +244,10 @@ def test_the_two_trees_really_do_differ() -> None:
     assert INSTALLED_TREE is not None
     repo_db = REPO_ROOT / "shared" / "database.py"
     installed_db = INSTALLED_TREE / "database.py"
-    if not repo_db.is_file() or not installed_db.is_file():
-        pytest.skip("one of the two trees is missing, so there is nothing to compare")
+    if repo_db.is_file() != installed_db.is_file():
+        return  # presence alone proves the trees differ (the split deleted it here)
+    if not repo_db.is_file():
+        pytest.skip("neither tree holds shared/database.py, so there is nothing to compare")
     repo_digest = hashlib.sha256(repo_db.read_bytes()).hexdigest()
     installed_digest = hashlib.sha256(installed_db.read_bytes()).hexdigest()
     if repo_digest == installed_digest:

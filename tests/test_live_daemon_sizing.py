@@ -118,13 +118,20 @@ def test_sizing_sets_qty_and_risk_figures_for_valid_risk():
 
 
 def test_sizing_blocks_when_max_positions_reached():
-    """Was test_size_live_signal_blocks_when_max_positions_reached."""
+    """Was test_size_live_signal_blocks_when_max_positions_reached.
+
+    #422: the account-wide cap refuses with a named PositionLimitError
+    (scope/count/limit) instead of the engine's anonymous zero-size result.
+    """
     deployment = _deployment(max_positions=1)
     signal = _signal({"stop_loss": 98.0})
 
-    sized = _size(signal, deployment, current_positions=1)
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _size(signal, deployment, current_positions=1)
 
-    assert sized.metadata["qty"] == 0.0
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count == 1
+    assert excinfo.value.limit == 1
 
 
 def test_sizing_ignores_payload_position_count_in_favour_of_broker_truth():
@@ -132,10 +139,11 @@ def test_sizing_ignores_payload_position_count_in_favour_of_broker_truth():
     deployment = _deployment(max_positions=1)
     signal = _signal({"stop_loss": 98.0, "current_positions": 0, "current_exposure": 0.0})
 
-    sized = _size(signal, deployment, current_positions=1)
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _size(signal, deployment, current_positions=1)
 
-    assert sized.metadata["qty"] == 0.0
-    assert sized.metadata["current_positions"] == 1
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count == 1
 
 
 def test_trusted_exposure_parameter_wins_over_payload_exposure():

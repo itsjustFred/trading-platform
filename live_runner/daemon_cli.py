@@ -1,7 +1,7 @@
 """The live daemon's command line, deliberately free of heavy imports (#310).
 
 ``python -m live_runner.daemon`` *executes* ``live_runner/daemon.py``, so every module-level
-import in that module runs before any statement in it: pandas, the broker SDKs, ``shared.database``
+import in that module runs before any statement in it: pandas, the broker SDKs, the database stores
 and the logger factory. Parsing the arguments down there would make a template
 ``python -m live_runner.daemon --help`` open the live database, run the schema and data
 migrations, and connect brokers - which is what an agent got on 2026-11-21 when it inspected the

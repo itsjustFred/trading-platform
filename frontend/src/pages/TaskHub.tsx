@@ -27,6 +27,7 @@ import {
   isTerminalTaskStatus,
   normalizeTaskStatus,
 } from "../lib/taskStatus";
+import { describeError } from "../lib/errorMessage";
 
 const TASK_POLL_MS = 3000;
 const TERMINAL_TASK_LIMIT = 100;
@@ -229,9 +230,7 @@ export function TaskHubPage() {
       showToast(success, "info");
     } catch (error: unknown) {
       showToast(
-        error instanceof Error && error.message
-          ? error.message
-          : "Task action failed.",
+        describeError(error, "Task action failed."),
         "error",
       );
     } finally {

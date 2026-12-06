@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 import pytest
 from sqlmodel import Session, create_engine, text
 
-from shared.database import save_live_execution_up_to_cumulative
+from live_runner.ledger.store import save_live_execution_up_to_cumulative
 from shared.models import LiveExecution
 
 ACCOUNT = "acct-amendment"
@@ -40,7 +40,10 @@ ACCOUNT = "acct-amendment"
 def db(monkeypatch):
     from sqlmodel import SQLModel
 
-    from shared.database import LiveAccountModel, LiveSignalModel
+    from shared.db.live_models import (
+        LiveAccountModel,
+        LiveSignalModel,
+    )
 
     engine = create_engine("sqlite://")
     SQLModel.metadata.create_all(engine)
@@ -60,8 +63,8 @@ def db(monkeypatch):
         )
         session.commit()
 
-    monkeypatch.setattr("shared.database.get_session", lambda: Session(engine))
-    monkeypatch.setattr("shared.database.init_db", lambda: None)
+    monkeypatch.setattr("live_runner.ledger.store.get_session", lambda: Session(engine))
+    monkeypatch.setattr("live_runner.ledger.store.init_db", lambda: None)
     return engine, signal_id
 
 

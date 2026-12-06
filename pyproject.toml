@@ -271,3 +271,15 @@ ignore_missing_imports = true
 # Imported-but-unchecked modules are followed so signatures resolve, but their
 # own errors are not reported (they are outside `files`).
 follow_imports = "silent"
+
+[[tool.mypy.overrides]]
+# These modules moved verbatim out of shared/database.py (S01), which lived
+# outside the checked surface; their SQLModel column-attribute typing was
+# never verified. Typing them is follow-up work, not part of the move.
+module = [
+    "live_runner.accounts_store",
+    "live_runner.control_state",
+    "live_runner.deployments_store",
+    "live_runner.ledger.store",
+]
+ignore_errors = true

@@ -52,10 +52,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, NamedTuple
 
 import pandas as pd
 
@@ -64,12 +65,13 @@ from live_runner.base_adapter import (
     ProtectiveStop,
     adapter_implements,
 )
+from live_runner.ledger.store import find_latest_filled_live_entry_signals
 from live_runner.shutdown import BrokerMutationGate
 from live_runner.signal_sources.execution_timing import timeframe_seconds
 from risk import RiskEngine, TradeSignal
-from shared.database import find_latest_filled_live_entry_signals
 from shared.logging import get_logger
 from shared.models import LiveDeploymentConfig
+from shared.money import is_bool_value
 from shared.sentry import capture_exception, capture_message
 from shared.trailing import (
     REMOVED_TRAILING_MODES,
@@ -193,6 +195,14 @@ class _Outage:
         return self.permanent or self.next_probe_at is None or moment < self.next_probe_at
 
 
+class _ClosedBars(NamedTuple):
+    """``_new_closed_bars`` result: usable ``(open_time, close)`` bars plus
+    the ``(open_time, raw_close)`` pairs skipped as unusable (#601)."""
+
+    bars: list[tuple[datetime, float]]
+    unusable: list[tuple[datetime, Any]]
+
+
 @dataclass
 class _Trail:
     """In-memory progress of one trailed position. Safe to lose."""
@@ -203,6 +213,12 @@ class _Trail:
     #: Whether the last pass found the broker's stop covering more than the
     #: position holds (#258). Losing it costs one repeated report at most.
     stop_qty_oversized: bool = False
+    #: Open times of unusable-close bars already reported, so a bad bar that
+    #: stays the newest closed bar does not warn on every pass (#601).
+    #: Bounded: a stuck trail must not grow it without limit.
+    reported_unusable_bars: deque[datetime] = field(
+        default_factory=lambda: deque(maxlen=256)
+    )
 
     @property
     def consecutive_failures(self) -> int:
@@ -243,6 +259,12 @@ def _position_qty(position: Mapping[str, Any]) -> float:
     if position.get("qty_unparseable"):
         raise _TrailingFailure(
             f"broker position qty is unparseable ({position.get('qty_raw')!r})"
+        )
+    # (#601) ``float(True)`` is ``1.0`` — a boolean broker quantity used to pass
+    # the finite check and size trailing decisions on a fabricated 1.0.
+    if is_bool_value(position.get("qty")):
+        raise _TrailingFailure(
+            f"broker position qty is a boolean ({position.get('qty')!r})"
         )
     try:
         qty = float(position.get("qty") or 0.0)
@@ -714,13 +736,40 @@ class LiveTrailingStopManager:
 
         get_market_data = self._market_data_source(adapter, timeframe)
         frame = await get_market_data(symbol, timeframe=timeframe, limit=TRAILING_BAR_LOOKBACK)
-        bars = self._new_closed_bars(
+        closed = self._new_closed_bars(
             frame,
             bar_length=timedelta(seconds=bar_seconds),
             moment=moment,
             entered_at=entry["timestamp"],
             after=trail.last_bar_time,
         )
+        bars = closed.bars
+        for bar_open_time, raw_close in closed.unusable:
+            if bar_open_time in trail.reported_unusable_bars:
+                continue
+            trail.reported_unusable_bars.append(bar_open_time)
+            logger.warning(
+                "Live trailing stop skipping a bar with an unusable close; "
+                "the trail continues on the remaining bars",
+                extra={
+                    "data": {
+                        **context,
+                        "bar_open": bar_open_time.isoformat(),
+                        "close_raw": repr(raw_close),
+                    }
+                },
+            )
+        if closed.unusable and (
+            not bars or closed.unusable[-1][0] > bars[-1][0]
+        ):
+            # The NEWEST closed bar is unusable: trailing on the older bars
+            # would gate the "never amend at or beyond the last close"
+            # check with a stale close the broker can refuse or fill at
+            # market — fail the pass so the outage path counts it and the
+            # next tick retries with fresh data (pre-mortem on #601).
+            raise _TrailingFailure(
+                f"{len(closed.unusable)} closed bar(s) had unusable closes"
+            )
         newest_seen = bars[-1][0] if bars else trail.last_bar_time
         awaiting_bar = self._is_awaiting_bar(newest_seen, moment, bar_seconds)
         if not bars:
@@ -859,8 +908,17 @@ class LiveTrailingStopManager:
         only requires a positive one, so a broker row without it falls back to the first
         bar close rather than blocking the trail.
         """
+        raw_entry_price = position.get("entry_price")
         try:
-            entry_price = float(position.get("entry_price") or 0.0)
+            # (#601) a boolean is not a price — ``float(True)`` is ``1.0``. It
+            # takes the same "no usable entry price" fallback as a missing
+            # one (the percent arithmetic never reads it; the model only
+            # requires a positive placeholder).
+            entry_price = (
+                0.0
+                if is_bool_value(raw_entry_price)
+                else float(raw_entry_price or 0.0)
+            )
         except (TypeError, ValueError):
             entry_price = 0.0
         if not math.isfinite(entry_price) or entry_price <= 0:
@@ -972,8 +1030,14 @@ class LiveTrailingStopManager:
         moment: datetime,
         entered_at: datetime,
         after: datetime | None,
-    ) -> list[tuple[datetime, float]]:
+    ) -> _ClosedBars:
         """Closed bars to trail on, oldest first, as ``(open_time, close)``.
+
+        Returns a :class:`_ClosedBars`: a bar with an unusable close is
+        skipped into ``unusable`` and reported to the caller rather than
+        failing the whole walk — one corrupt bar must not stop the trail
+        for every later bar, and must not re-fail every pass while it
+        stays the newest closed bar (#601).
 
         A bar counts once it has fully closed (``open + length <= now``) and
         only if it closed after the entry signal; bars at or before ``after``
@@ -984,6 +1048,7 @@ class LiveTrailingStopManager:
         if "timestamp" not in frame.columns or "close" not in frame.columns:
             raise _TrailingFailure("market data has no timestamp/close columns")
         bars: list[tuple[datetime, float]] = []
+        unusable: list[tuple[datetime, Any]] = []
         ordered = frame.sort_values("timestamp")
         # Both are columns of the same sorted frame, so the two are the same
         # length by construction: ``strict=True`` turns them getting out of step
@@ -1000,13 +1065,22 @@ class LiveTrailingStopManager:
                 continue
             if after is not None and open_time <= after:
                 continue
-            close = float(raw_close)
-            if not math.isfinite(close) or close <= 0:
-                raise _TrailingFailure(
-                    f"bar {open_time.isoformat()} has an unusable close ({raw_close!r})"
-                )
+            # (#601) ``float(True)`` is ``1.0`` and an unparseable close used to
+            # escape as a bare ValueError — both are the same unusable bar,
+            # skipped rather than failing the whole walk.
+            try:
+                close = float(raw_close)
+            except (TypeError, ValueError, OverflowError):
+                close = math.nan
+            if (
+                is_bool_value(raw_close)
+                or not math.isfinite(close)
+                or close <= 0
+            ):
+                unusable.append((open_time, raw_close))
+                continue
             bars.append((open_time, close))
-        return bars
+        return _ClosedBars(bars=bars, unusable=unusable)
 
     # ── failure surfacing ────────────────────────────────────────────────
 

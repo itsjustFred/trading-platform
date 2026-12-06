@@ -19,9 +19,9 @@ from uuid import uuid4
 import pytest
 
 from live_runner import alpaca_adapter as alpaca_module
+from live_runner.account_order_lock import ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS
 from live_runner.alpaca_adapter import (
     _ALPACA_HELD_LEG_LOOKUP_LIMIT,
-    _RESTING_LEG_STATUSES,
     AlpacaLiveAdapter,
     _alpaca_market_data_start,
     _covered_exit_protection_qty,
@@ -63,6 +63,40 @@ class _FakePosition:
 
 
 _TERMINAL_ORDER_STATUSES = {"filled", "canceled", "expired", "rejected", "done_for_day", "replaced"}
+
+#: The protective sweeps' "gone" boundary is narrower than the adapter's
+#: terminal set: ``done_for_day`` is terminal for order-state readers but
+#: resumes with the next session, so a leg in that state can still fill and
+#: must keep resting for the flatten verify and the orphan sweep.
+_SWEEP_GONE_LEG_STATUSES = {"filled", "canceled", "expired", "rejected", "replaced"}
+
+#: Every other status alpaca-py can report, which is every status the sweeps
+#: still treat as resting: ``done_for_day`` is terminal elsewhere but resumes
+#: next session, so it rests here too. This is the mirror of the boundary
+#: ``live_runner.alpaca_adapter`` defines (see
+#: ``test_the_sweep_boundaries_match_the_adapter``, which fails when either
+#: copy is edited alone). Written out rather than derived from the production
+#: set, so adding a status *there* has to be decided here too. The shared
+#: broker fake carries its own copy; that one is tied back to the adapter's in
+#: ``tests/fakes/test_alpaca.py``, where a contract test is allowed to import
+#: the fakes.
+_NON_TERMINAL_LEG_STATUSES = frozenset(
+    {
+        "accepted",
+        "accepted_for_bidding",
+        "calculated",
+        "done_for_day",
+        "held",
+        "new",
+        "partially_filled",
+        "pending_cancel",
+        "pending_new",
+        "pending_replace",
+        "pending_review",
+        "stopped",
+        "suspended",
+    }
+)
 
 
 def _status_text(order: object) -> str:
@@ -559,8 +593,36 @@ def _working(order: object) -> bool:
 
 
 def _resting(order: object) -> bool:
-    """Whether a bracket leg still rests at the broker (the adapter's own set)."""
-    return str(getattr(order, "status", "new")).strip().lower() in _RESTING_LEG_STATUSES
+    """Whether a leg still holds a position's quantity (the general terminal set).
+
+    This one models the *broker's* reservation rule - what a close is refused
+    over - so it reads the general ``_TERMINAL_ORDER_STATUSES``. The sweeps'
+    resting boundary is the narrower-one-status ``_SWEEP_GONE_LEG_STATUSES``
+    below: ``done_for_day`` does not reserve quantity today, but it resumes
+    next session, so the sweeps still rest it.
+    """
+    return (
+        str(getattr(order, "status", "new")).strip().lower()
+        not in _TERMINAL_ORDER_STATUSES
+    )
+
+
+def _open_listing_count(client: _FakeTradingClient) -> int:
+    """How many ``status=open`` listings the sweeps paid for.
+
+    ``_working_book_on_symbol`` and ``_list_working_book`` each make one
+    ``status=open`` page (and one ``status=all`` page) per poll of their
+    verify window, so this counts how many polls a flatten or sweep actually
+    ran rather than one read and a verdict (#606 mutation survivor).
+    """
+    return len(
+        [
+            request
+            for request in client.order_filters
+            if str(getattr(getattr(request, "status", None), "value", "open")).lower()
+            != "all"
+        ]
+    )
 
 
 def _adapter(client: _FakeTradingClient) -> AlpacaLiveAdapter:
@@ -1339,27 +1401,43 @@ def test_a_symbol_less_leg_left_working_is_reported_as_still_working(
 class _LateSettlingBracketClient(_BracketPositionClient):
     """An accepted bracket cancel stays listed for N working-book reads (#569).
 
-    Paper 2026-12-03 (#322): an accepted cancel stays listed as ``new`` for
+    Paper 2026-12-03 (#322): an accepted cancel stays listed for
     ~0.5-1.0 s, so the verify re-read that ran once, immediately after the
-    cancels, still saw the legs and refused every bracket flatten.
+    cancels, still saw the legs and refused every bracket flatten. The leg
+    kept listing as ``new`` - not ``pending_cancel`` - until the cancel
+    settled, so that is the status this double reports while it waits.
     ``settle_after_reads`` counts the ``get_orders`` calls made after the
     first cancel - each verify re-read lists the book more than once (the
     open listing and the held-leg lookup), so the count is broker reads, not
-    polls. The orders read ``pending_cancel`` until the count passes it,
-    then ``canceled``; ``None`` never settles.
+    polls. The cancelled orders read ``unsettled_status`` until the count
+    passes it, then ``canceled``; ``None`` never settles.
+
+    ``unsettled_status`` is settable so a flatten can be driven against any
+    status the sweeps count as resting, not only the one paper happened to
+    show - the boundary is the predicate, not the spelling.
     """
 
     def __init__(
-        self, *args: Any, settle_after_reads: int | None = 4, **kwargs: Any
+        self,
+        *args: Any,
+        settle_after_reads: int | None = 4,
+        unsettled_status: str = "new",
+        **kwargs: Any,
     ) -> None:
         super().__init__(*args, cancel_settles=False, **kwargs)
         self._settle_after_reads = settle_after_reads
         self._post_cancel_reads = 0
         self._cancel_seen = False
+        self._unsettled_status = unsettled_status
+        self._unsettled_cancel_ids: set[str] = set()
 
     def cancel_order_by_id(self, order_id: str) -> None:
         self._cancel_seen = True
         super().cancel_order_by_id(order_id)
+        order = self.history.get(order_id)
+        if order is not None and _status_text(order) == "pending_cancel":
+            order.status = self._unsettled_status
+            self._unsettled_cancel_ids.add(order_id)
 
     def get_orders(self, filter=None):  # noqa: A002 - mirrors alpaca-py
         if (
@@ -1368,11 +1446,60 @@ class _LateSettlingBracketClient(_BracketPositionClient):
             and self._post_cancel_reads >= self._settle_after_reads
         ):
             for resting_order in (*self.orders, *self.parent.legs):
-                if _status_text(resting_order) == "pending_cancel":
+                if (
+                    getattr(resting_order, "id", None) in self._unsettled_cancel_ids
+                    and _status_text(resting_order) == self._unsettled_status
+                ):
                     resting_order.status = "canceled"
         if self._cancel_seen:
             self._post_cancel_reads += 1
         return super().get_orders(filter)
+
+
+class _SlowFillingCloseClient(_FakeTradingClient):
+    """``close_position`` is accepted but its fill lands reads later (#591).
+
+    Paper 2026-12-04 (#322 re-test): the market close order has not filled
+    when the flatten's position re-read runs, so the just-closed symbol is
+    still listed for ~3 s after the close was accepted. The position stays
+    listed for ``close_fill_after_reads`` ``get_all_positions`` calls made
+    after the close, then is gone for good; ``None`` never fills.
+    """
+
+    def __init__(
+        self, *args: Any, close_fill_after_reads: int | None = 2, **kwargs: Any
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._close_fill_after_reads = close_fill_after_reads
+        self._close_in_flight = False
+        self._post_close_reads = 0
+        self._closed_symbols: set[str] = set()
+
+    def close_position(self, symbol: str, close_options: Any = None):
+        self.close_calls.append(symbol)
+        if self.close_error is not None:
+            raise self.close_error
+        if self._reserved_qty(symbol) > 0:
+            raise RuntimeError("insufficient qty available for order to be filled")
+        self._closed_symbols.add(symbol)
+        self._close_in_flight = True
+        self._post_close_reads = 0
+        return SimpleNamespace(id=str(uuid4()), symbol=symbol)
+
+    def get_all_positions(self):
+        if self._close_in_flight:
+            self._post_close_reads += 1
+            if (
+                self._close_fill_after_reads is not None
+                and self._post_close_reads > self._close_fill_after_reads
+            ):
+                self.positions = [
+                    position
+                    for position in self.positions
+                    if position.symbol not in self._closed_symbols
+                ]
+                self._close_in_flight = False
+        return list(self.positions)
 
 
 def test_flatten_succeeds_when_the_cancel_settles_inside_the_verify_window(
@@ -1400,18 +1527,119 @@ def test_flatten_succeeds_when_the_cancel_settles_inside_the_verify_window(
     assert client.submitted == []
 
 
+class _FlatRowLeftBehindClient(_LateSettlingBracketClient):
+    """The positions listing keeps the closed symbol at qty=0 until purged.
+
+    The broker's close fills while the row is still listed, and a zero
+    quantity is flat: the verify must read it as flat rather than wait for the
+    row to disappear, or every flatten pays the whole window for a symbol
+    that is already closed.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.position_reads = 0
+
+    def get_all_positions(self):
+        self.position_reads += 1
+        return super().get_all_positions()
+
+    def close_position(self, symbol: str, close_options=None):
+        super().close_position(symbol, close_options)
+        self.positions.append(_FakePosition(symbol, 0.0))
+
+
+def test_the_flatten_verify_reads_a_flat_row_as_flat(monkeypatch) -> None:
+    """A zero-quantity row is not a position still open.
+
+    The account-level verify waits on "some position still has quantity", not
+    on the listing being empty: the broker leaves a closed symbol's row at
+    qty=0 for a while, and a wait on the listing's emptiness would hold the
+    account order lock for the full window on every flatten of an account
+    whose listing has not been purged. The read count is what proves it - the
+    window would poll all ``_CANCEL_VERIFY_ATTEMPTS`` times otherwise.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _FlatRowLeftBehindClient(positions=[_FakePosition("AAPL", 10.0)])
+
+    outcome = asyncio.run(_adapter(client).close_all_positions())
+
+    assert outcome.complete is True
+    assert outcome.failed == ()
+    assert client.close_calls == ["AAPL"]
+    # Two reads: the sweep's own opening listing and the one verify read that
+    # cleared. The window would poll the full ``_CANCEL_VERIFY_ATTEMPTS`` over
+    # a zero-quantity row otherwise.
+    assert client.position_reads == 2
+
+
+def test_the_orphan_sweep_does_not_wait_out_other_symbols_working_orders() -> None:
+    """The sweep's verify waits for the ids it cancelled, not for a quiet book.
+
+    The re-read is the account's working book, so an order this sweep did not
+    touch - a live position's on another symbol - is listed for as long as it
+    works. A wait on the listing's emptiness would therefore never end on an
+    account with any working order on it: the sweep would hold the account
+    order lock for the whole window, report its settled cancels as still
+    working, and keep a stopped deployment unenforced over nothing.
+    """
+    client = _BracketPositionClient(positions=[_FakePosition("MSFT", 5.0)])
+    client.orders.append(
+        _FakeOrder(
+            "msft-stop",
+            "MSFT",
+            "sell",
+            order_type="stop",
+            qty=5.0,
+            stop_price=50.0,
+        )
+    )
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert outcome.complete is True
+    assert outcome.failed == ()
+    assert client.cancelled == ["tp-leg", "sl-leg"]
+    # One pre-cancel listing plus exactly one verify poll - not one per poll
+    # of the window: the two orphaned legs settled, and the MSFT stop still on
+    # the book is not this sweep's to wait for.
+    assert len(_status_all_requests(client)) == 2
+
+
+@pytest.mark.parametrize(
+    "unsettled_status",
+    [
+        "new",
+        "held",
+        "pending_cancel",
+        "accepted",
+        "suspended",
+        # The two spellings B1/B2 added to the resting set: a leg out for the
+        # session resumes with the next one, and a leg nobody could read is
+        # not proof of anything. Both keep the sweep from closing over a
+        # protection it cannot vouch for, so both have to hold the flatten.
+        "done_for_day",
+        "",
+    ],
+)
 def test_flatten_abandons_when_the_cancel_stays_listed_past_the_verify_window(
-    monkeypatch,
+    monkeypatch, unsettled_status: str
 ) -> None:
     """The window is bounded: a cancel that never settles still refuses.
 
     Same fail-closed outcome as before the fix - ``orders-still-working``,
     no close attempted, and the still-working leg keeps protecting the
-    position so no second stop is placed.
+    position so no second stop is placed - whatever status the unsettled
+    cancel reads back as. The sweep boundary is the non-terminal predicate,
+    not a spelling, so the whole flatten has to hold for every one of them:
+    a case that only passed for ``held`` or ``new`` would be a test of the
+    old allowlist.
     """
     monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
     client = _LateSettlingBracketClient(
-        positions=[_FakePosition("AAPL", 10.0)], settle_after_reads=None
+        positions=[_FakePosition("AAPL", 10.0)],
+        settle_after_reads=None,
+        unsettled_status=unsettled_status,
     )
 
     outcome = asyncio.run(_adapter(client).close_all_positions())
@@ -1421,6 +1649,432 @@ def test_flatten_abandons_when_the_cancel_stays_listed_past_the_verify_window(
     assert problem.startswith("AAPL:orders-still-working:")
     assert client.close_calls == []
     assert client.submitted == []
+
+
+def test_flatten_waits_out_a_single_legs_cancel_to_settle(monkeypatch) -> None:
+    """One still-listed leg holds the flatten open, however many are listed.
+
+    The cancel verify's predicate is "the working book is not empty", not
+    "more than one order is listed": a bracket whose take profit already
+    filled leaves exactly one leg to dis-arm, and a flatten that read that as
+    "nothing left" would close over the protection it had just cancelled
+    (#606 mutation survivor).
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _BracketPositionClient(
+        positions=[_FakePosition("AAPL", 10.0)],
+        take_profit_filled=True,
+        cancel_settles=False,
+    )
+
+    outcome = asyncio.run(_adapter(client).close_all_positions())
+
+    assert outcome.complete is False
+    (problem,) = outcome.failed
+    assert problem.startswith("AAPL:orders-still-working:")
+    assert client.close_calls == []
+    # The still-listed leg keeps protecting the position, so no second stop.
+    assert client.submitted == []
+    # ...and the window was paid for: the failure above is the same either
+    # way, but the abandon only counts as "waited out" if the book was
+    # re-read once per poll. One read and a verdict would #569 a cancel
+    # whose settle lands a poll later.
+    assert _open_listing_count(client) >= alpaca_module._CANCEL_VERIFY_ATTEMPTS
+
+
+def test_flatten_waits_out_a_take_profit_legs_cancel_to_settle(monkeypatch) -> None:
+    """A listed take-profit leg holds the flatten open on its own.
+
+    A stop that filled on a partial close leaves the take profit as the only
+    working protection, and the verify's predicate cannot narrow to stop
+    orders: what reserves the position's quantity is whatever is still
+    listed on the reducing side, and that leg is a limit (#606 mutation
+    survivor).
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _BracketPositionClient(positions=[_FakePosition("AAPL", 10.0)])
+    client.parent.legs[1].status = "filled"
+    client.cancel_settles = False
+
+    outcome = asyncio.run(_adapter(client).close_all_positions())
+
+    assert outcome.complete is False
+    (problem,) = outcome.failed
+    assert problem.startswith("AAPL:orders-still-working:")
+    assert client.close_calls == []
+    assert client.submitted == []
+    assert _open_listing_count(client) >= alpaca_module._CANCEL_VERIFY_ATTEMPTS
+
+
+def test_the_orphan_sweep_waits_for_a_single_legs_cancel_to_settle(
+    monkeypatch,
+) -> None:
+    """One listed cancelled leg keeps the STOPPED sweep from reporting done.
+
+    A bracket whose take profit already filled leaves one leg to cancel, and
+    the sweep's verify is "any id I cancelled is still listed": a predicate
+    that needed two orders would read that leg as gone and let the daemon
+    stamp STOPPED over a leg that can open a short (#606 mutation survivor).
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _BracketPositionClient(
+        positions=[], take_profit_filled=True, cancel_settles=False
+    )
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert outcome.complete is False
+    assert outcome.failed == ("sl-leg:still-working",)
+    assert outcome.completed == 1, "the broker did accept the cancel"
+
+
+def test_the_orphan_sweep_waits_for_the_slower_of_two_legs_to_settle(
+    monkeypatch,
+) -> None:
+    """One still-listed cancelled leg is enough to keep the sweep incomplete.
+
+    The sweep's verify predicate is "any id I cancelled is still listed", so
+    a bracket whose legs settle inside the window cannot release a second
+    bracket on the same symbol whose leg has not. Widening it to "all of them"
+    - or narrowing it to "more than one" - lets the sweep report itself
+    complete over a leg that can still open a short, and the daemon stamps
+    STOPPED over it (#606 mutation survivor).
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _BracketPositionClient(positions=[], cancel_settles=False)
+    slow_stop = _FakeOrder(
+        "slow-sl",
+        "AAPL",
+        "sell",
+        order_type="stop",
+        order_class="bracket",
+        status="held",
+        qty=1.0,
+        stop_price=90.0,
+    )
+    slow_parent = _FakeOrder(
+        "slow-parent",
+        "AAPL",
+        "buy",
+        order_type="market",
+        order_class="bracket",
+        status="filled",
+        legs=[slow_stop],
+    )
+    client.parents.append(slow_parent)
+    client.history.update({slow_parent.id: slow_parent, slow_stop.id: slow_stop})
+    real_cancel = client.cancel_order_by_id
+
+    def _settle_the_first_bracket(order_id: str) -> None:
+        real_cancel(order_id)
+        if order_id in {"tp-leg", "sl-leg"}:
+            # The first bracket's cancels land at once; the second's never do.
+            client.history[order_id].status = "canceled"
+
+    client.cancel_order_by_id = (  # type: ignore[method-assign]
+        _settle_the_first_bracket
+    )
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert outcome.complete is False
+    assert "slow-sl:still-working" in outcome.failed
+    assert "sl-leg:still-working" not in outcome.failed
+
+
+def test_the_verify_window_itself_covers_papers_settle_lag() -> None:
+    """Pin the window's size, not just its shape (#569, #574).
+
+    Every other test here shrinks ``_CANCEL_VERIFY_INTERVAL_SECONDS`` to
+    0.001, so "tuning" either constant down would bring the #569 regression
+    back with green CI. This one keeps the production constants and records
+    the sleeps a never-settling book actually waits through: the window must
+    cover the ~3.0 s close-fill lag (#591), which is longer than the ~1.0 s
+    cancel-settle lag (#569), read exactly ``_CANCEL_VERIFY_ATTEMPTS`` times,
+    and never sleep after the last read.
+
+    The recorder is passed in rather than monkeypatched over
+    ``asyncio.sleep``: a process-wide patch would also silence the waits of
+    any other coroutine alive in this worker, and these numbers are the
+    whole point of the test. A new test of this window - or a new caller of
+    it - has to record the ``sleep`` it injects, never the module-level
+    ``asyncio.sleep``: patching that one is what would make this guard
+    measure nothing (#606 review).
+    """
+    sleeps: list[float] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    reads = 0
+
+    async def _never_clears() -> list[object]:
+        nonlocal reads
+        reads += 1
+        return [object()]
+
+    orders, cleared = asyncio.run(
+        alpaca_module._reread_book_until_clear(
+            _never_clears, lambda book: bool(book), sleep=_record_sleep
+        )
+    )
+
+    assert cleared is False
+    assert orders
+    assert reads == alpaca_module._CANCEL_VERIFY_ATTEMPTS
+    # One interval between reads and none after the last: the total wait is
+    # (attempts - 1) x interval, and it has to cover the *longer* of the two
+    # lags this window serves - ~1.0 s for an accepted cancel (#569) and ~3 s
+    # for an accepted close's fill (#591). 3.0 s is the floor the second lag
+    # needs, so the test holds it.
+    assert sleeps == [alpaca_module._CANCEL_VERIFY_INTERVAL_SECONDS] * (reads - 1)
+    assert sum(sleeps) >= 3.0
+    # ...and from above, because the window is paid once per symbol inside the
+    # account order lock: the ``_order_book_lock`` docstring's "~24 stuck
+    # symbols" is exactly ``ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`` / window, so
+    # widening the window silently shrinks how many symbols one kill-switch
+    # pass can dis-arm before every other submission on the account times out.
+    # The exit-marker window pins both sides for the same reason (#606 review).
+    assert ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS / sum(sleeps) >= 24
+
+
+def test_the_verify_window_reads_before_it_first_sleeps() -> None:
+    """The first read is immediate: no interval is paid before the book is read.
+
+    ``sleeps == [interval] * (reads - 1)`` cannot tell a leading sleep from a
+    trailing one - moving the interval ahead of the first read keeps both the
+    count and the total, while making every sweep pay a full interval before
+    it learns anything about the book. The order of the two event kinds is
+    what pins it, and the last event being a read pins the other side
+    (#606 mutation survivor).
+    """
+    events: list[str] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        events.append("sleep")
+
+    async def _never_clears() -> list[object]:
+        events.append("read")
+        return [object()]
+
+    asyncio.run(
+        alpaca_module._reread_book_until_clear(
+            _never_clears, lambda book: bool(book), sleep=_record_sleep
+        )
+    )
+
+    assert events == (["read", "sleep"] * (alpaca_module._CANCEL_VERIFY_ATTEMPTS - 1)) + [
+        "read"
+    ]
+
+
+def test_list_protective_stops_drops_a_stop_with_an_unreadable_id() -> None:
+    """A stop the broker named unreadably cannot be amended, so it is not listed.
+
+    ``_control_order_id`` reads an empty or unusable id as ``None``, and
+    ``_protective_stop_of`` refuses such a candidate. Without that guard the
+    stop comes back as a ``ProtectiveStop`` keyed on ``None``: the trailing
+    path logs an amendment of nothing and the position's real protection is
+    never trailed (#606 mutation survivor).
+    """
+    client = _FakeTradingClient(
+        positions=[_FakePosition("AAPL", 10.0)],
+        orders=[
+            _FakeOrder(
+                "", "AAPL", "sell", order_type="stop", stop_price=190.0, qty=1.0
+            )
+        ],
+    )
+
+    stops = asyncio.run(_adapter(client).list_protective_stops())
+
+    assert stops == []
+
+
+def test_a_never_settling_done_for_day_leg_keeps_the_orphan_sweep_incomplete(
+    monkeypatch,
+) -> None:
+    """A leg out for the session is not a removed leg.
+
+    B1 moved ``done_for_day`` into the resting set: it resumes with the next
+    session, so a cancel that reads back that way is not proof the leg is
+    gone. The daemon gates the STOPPED stamp on this sweep being complete, so
+    if a leg in that state were called gone the deployment would be stamped
+    stopped over a leg that can open a short on the next session's open
+    (#606 pre-mortem).
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _LateSettlingBracketClient(
+        positions=[], settle_after_reads=None, unsettled_status="done_for_day"
+    )
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert outcome.complete is False
+    assert sorted(outcome.failed) == ["sl-leg:still-working", "tp-leg:still-working"]
+    assert outcome.completed == 2, "the broker did accept both cancels"
+
+
+def test_the_test_double_reserves_on_the_general_boundary_not_the_sweep_one() -> None:
+    """What this file's double refuses a close over, and why the shared fake differs.
+
+    ``_FakeTradingClient`` refuses a close while a reducing order still holds
+    the position's quantity, so ``_resting`` is a second spelling of the broker
+    rule ``tests/fakes/alpaca.py`` models - and a deliberately different one:
+    it reads the *general* terminal set, so ``done_for_day`` does not reserve
+    here even though the sweeps keep such a leg resting, and the six statuses
+    the shared fake names in ``_FAKE_NON_RESERVING_RESTING_STATUSES`` are not
+    named here at all. Neither model can be tied to the other by an assertion,
+    because a module outside ``tests/fakes`` that imports the fakes loses its
+    money-path gating (``tests/test_ci_skip_report.py`` enforces exactly that);
+    so both differences are named where they are written, and this is the
+    spelling this file's doubles are pinned to (#606 pre-mortem).
+    """
+    reserving = {
+        status
+        for status in _NON_TERMINAL_LEG_STATUSES
+        if _resting(SimpleNamespace(status=status))
+    }
+
+    assert reserving == {
+        "accepted",
+        "accepted_for_bidding",
+        "calculated",
+        "held",
+        "new",
+        "partially_filled",
+        "pending_cancel",
+        "pending_new",
+        "pending_replace",
+        "pending_review",
+        "stopped",
+        "suspended",
+    }
+    assert "done_for_day" not in reserving
+
+
+def test_the_verify_window_returns_cleared_once_the_book_clears() -> None:
+    """The window ends the moment the thing it waits for is gone.
+
+    ``cleared`` is the only signal a caller gets that the wait ended early,
+    and the sweep holding the account order lock for its whole length is what
+    a reader of that flag can stop - so the flag, not just the last listing,
+    has to be right. Reads stop at the first clear: a window that kept
+    polling after the book cleared would hold the lock for reasons nobody
+    asked for, and one that never claimed the clear would report a bounded
+    failure for a book that is already quiet.
+    """
+    sleeps: list[float] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    reads = 0
+
+    async def _clears_on_the_second_read() -> list[object]:
+        nonlocal reads
+        reads += 1
+        return [] if reads > 1 else [object()]
+
+    orders, cleared = asyncio.run(
+        alpaca_module._reread_book_until_clear(
+            _clears_on_the_second_read,
+            lambda book: bool(book),
+            sleep=_record_sleep,
+        )
+    )
+
+    assert cleared is True
+    assert orders == []
+    assert reads == 2
+    assert sleeps == [alpaca_module._CANCEL_VERIFY_INTERVAL_SECONDS]
+
+
+def test_the_verify_window_waits_on_its_predicate_not_on_an_empty_book() -> None:
+    """What ends the window is the sweep's predicate, not the book being empty.
+
+    The orphan sweep passes a predicate about the orders *it cancelled* and
+    keeps whatever else works on the book, so a book that is non-empty long
+    after those cancels settled must still end the wait - and a book left
+    holding nothing but an unsettled cancelled leg must keep it. A check on
+    the listing's emptiness does neither.
+    """
+    sleeps: list[float] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    reads = 0
+
+    async def _cancelled_leg_leaves_an_unrelated_order_behind() -> list[object]:
+        nonlocal reads
+        reads += 1
+        return ["unrelated"] if reads > 1 else ["cancelled-leg"]
+
+    orders, cleared = asyncio.run(
+        alpaca_module._reread_book_until_clear(
+            _cancelled_leg_leaves_an_unrelated_order_behind,
+            lambda book: "cancelled-leg" in book,
+            sleep=_record_sleep,
+        )
+    )
+
+    assert cleared is True
+    assert orders == ["unrelated"]
+    assert reads == 2
+    assert sleeps == [alpaca_module._CANCEL_VERIFY_INTERVAL_SECONDS]
+
+
+def test_flatten_succeeds_when_the_close_fills_inside_the_verify_window(
+    monkeypatch,
+) -> None:
+    """The position verify re-read waits out the close fill before reporting.
+
+    Paper 2026-12-04 (#322 re-test, #591): ``close_position`` is accepted but
+    the market close has not filled when the position re-read runs, so the
+    just-closed symbol was still listed and the sweep reported it refused
+    although the flatten itself succeeded and the book was flat seconds
+    later. A position that clears inside the bounded window must complete.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _SlowFillingCloseClient(
+        positions=[_FakePosition("AAPL", 10.0)],
+        orders=[
+            _FakeOrder(
+                "sl-1", "AAPL", "sell", order_type="stop", qty=10.0, stop_price=190.0
+            )
+        ],
+        close_fill_after_reads=2,
+    )
+
+    outcome = asyncio.run(_adapter(client).close_all_positions())
+
+    assert outcome.complete is True
+    assert outcome.failed == ()
+    assert client.cancelled == ["sl-1"]
+    assert client.close_calls == ["AAPL"]
+    assert client.positions == []
+
+
+def test_flatten_still_reports_a_position_that_never_clears(
+    monkeypatch,
+) -> None:
+    """The window is bounded: a position still open after it is still reported.
+
+    Fail-closed is unchanged - a close the broker accepted whose fill never
+    lands keeps the deployment unenforced, with the symbol named.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _SlowFillingCloseClient(
+        positions=[_FakePosition("AAPL", 10.0)], close_fill_after_reads=None
+    )
+
+    outcome = asyncio.run(_adapter(client).close_all_positions())
+
+    assert outcome.complete is False
+    assert outcome.failed == ("AAPL",)
+    assert client.close_calls == ["AAPL"]
+    assert client.positions != []
 
 
 def test_the_orphan_sweep_waits_out_a_slow_cancel_before_reporting_it(
@@ -1434,6 +2088,71 @@ def test_the_orphan_sweep_waits_out_a_slow_cancel_before_reporting_it(
     """
     monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
     client = _LateSettlingBracketClient(positions=[], settle_after_reads=4)
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert outcome.complete is True
+    assert outcome.failed == ()
+
+
+def test_a_status_less_orphan_leg_rests_and_is_named_in_failed() -> None:
+    """A leg whose status cannot be read still rests, and the sweep names it.
+
+    ``_order_status`` reads an absent/unreadable status as ``""``; the sweeps'
+    gone set is a denylist, so that leg is not silently dropped. If the broker
+    then refuses the cancel, the orphan sweep must report the leg id in
+    ``failed`` rather than treating the unreadable status as gone.
+    """
+    client = _BracketPositionClient(
+        positions=[], take_profit_filled=True, oco_siblings=False
+    )
+    client.parent.legs[1].status = None
+    real_cancel = client.cancel_order_by_id
+
+    def _refuse_the_status_less_cancel(order_id: str) -> None:
+        if order_id == "sl-leg":
+            client.cancelled.append(order_id)
+            raise RuntimeError("422: order status is unreadable")
+        real_cancel(order_id)
+
+    client.cancel_order_by_id = _refuse_the_status_less_cancel  # type: ignore[method-assign]
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert outcome.complete is False
+    assert client.cancelled == ["sl-leg"]
+    assert any("sl-leg" in item for item in outcome.failed)
+
+
+@pytest.mark.parametrize("status", ["canceled", "expired", "rejected"])
+def test_a_refused_cancel_is_excused_for_an_order_that_left_without_executing(
+    status: str,
+) -> None:
+    """The excusal itself, in every spelling that earns it.
+
+    The tests beside this one pin what the excusal must *refuse* - a fill, a
+    part fill, an unreadable status. This one pins what it must accept, so a
+    narrowed ``_GONE_WITHOUT_EXECUTING`` cannot quietly turn every real
+    bracket's second cancel into a sweep failure (and, in the flatten, into a
+    restored second stop beside the live one). The broker's OCO takes the
+    sibling with the cancelled leg, so the second cancel of the pair is
+    refused for an order that already left without executing (#606 mutation
+    survivor).
+    """
+    client = _BracketPositionClient(positions=[], take_profit_filled=True)
+    real_cancel = client.cancel_order_by_id
+
+    def _refuse_a_cancel_the_broker_already_took(order_id: str) -> None:
+        if order_id == "sl-leg":
+            # The sibling the take profit took with it: the broker refuses the
+            # cancel and leaves the order in the state it died in.
+            client.history["sl-leg"].status = status
+            raise RuntimeError(f"422: order is {status}")
+        real_cancel(order_id)
+
+    client.cancel_order_by_id = (  # type: ignore[method-assign]
+        _refuse_a_cancel_the_broker_already_took
+    )
 
     outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
 
@@ -1771,14 +2490,15 @@ def test_the_orphan_sweep_verifies_the_cancels_it_sent(monkeypatch) -> None:
     # The held leg is only visible under its filled parent, so the verification
     # cannot be an open-orders re-read: it has to be the whole working book.
     # The bounded verify re-reads it, so there is one ``status=all`` listing
-    # before the cancels plus one per verify poll.
+    # before the cancels plus exactly one per verify poll - a never-settling
+    # book polls the full ``_CANCEL_VERIFY_ATTEMPTS`` window (#574).
     verified_with = [
         request
         for request in client.order_filters
         if str(getattr(getattr(request, "status", None), "value", "open")).lower()
         == "all"
     ]
-    assert len(verified_with) > 2
+    assert len(verified_with) == 1 + alpaca_module._CANCEL_VERIFY_ATTEMPTS
     assert verified_with[-1].nested is True
 
 
@@ -1872,7 +2592,8 @@ def test_the_orphan_sweep_scopes_its_verification_to_the_symbols_it_cancelled() 
 
     client = _BracketPositionClient(positions=[])
     client.parent.symbol = ""
-    client.parent.legs[1].symbol = ""
+    for leg in client.parent.legs:
+        leg.symbol = ""
     client.orders = []
 
     outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
@@ -4612,6 +5333,367 @@ def test_working_book_finds_the_flat_symbols_held_leg(monkeypatch) -> None:
     assert "sl-bbb" in {getattr(order, "id", None) for order in book}
 
 
+def test_working_book_finds_a_leg_whose_cancel_still_reads_new() -> None:
+    """Paper kept an accepted cancel's leg listed as ``new`` (#322, #574).
+
+    ``_list_resting_legs`` kept only ``held``/``pending_cancel`` legs, so a
+    leg that read ``new`` - the status paper showed while the cancel
+    settled, and one a leg can carry between the open and nested fetches of
+    a single poll - was invisible to the flatten's verify re-read and the
+    orphan sweep. Any non-terminal status still rests; only a terminal one
+    is dropped.
+    """
+    client = _BracketPositionClient(positions=[_FakePosition("AAPL", 10.0)])
+    for leg in client.parent.legs:
+        leg.status = "new"
+    adapter = _adapter(client)
+
+    legs = asyncio.run(adapter._list_resting_legs(client, symbols=None))
+
+    assert {getattr(resting.leg, "id", None) for resting in legs} == {
+        "tp-leg",
+        "sl-leg",
+    }
+
+
+@pytest.mark.parametrize("status", sorted(_NON_TERMINAL_LEG_STATUSES))
+def test_a_leg_in_any_non_terminal_status_still_rests(status: str) -> None:
+    """The sweeps' resting boundary itself, status by status (#574, #606).
+
+    ``_list_resting_legs`` uses the sweeps' own gone set, not the adapter's
+    general terminal set: ``done_for_day`` is terminal for order-state readers
+    but resumes with the next session, so it still rests here. Widening the
+    gone set for an unrelated reader - ``stopped`` and ``suspended`` are
+    "accounted" rather than working elsewhere - would silently reclassify a
+    leg for the flatten's verify and the orphan sweep alike: the verify reads
+    clear over a leg that can still fill, and the sweep skips one that can
+    open a short on a flat position. Pin the whole boundary rather than the
+    one status paper happened to show.
+    """
+    client = _BracketPositionClient(positions=[_FakePosition("AAPL", 10.0)])
+    for leg in client.parent.legs:
+        leg.status = status
+
+    legs = asyncio.run(_adapter(client)._list_resting_legs(client, symbols=None))
+
+    assert {getattr(resting.leg, "id", None) for resting in legs} == {
+        "tp-leg",
+        "sl-leg",
+    }
+
+
+@pytest.mark.parametrize("status", sorted(_SWEEP_GONE_LEG_STATUSES))
+def test_a_leg_in_a_terminal_status_no_longer_rests(status: str) -> None:
+    """A leg in a sweep-gone status is off the book, in every gone spelling."""
+    client = _BracketPositionClient(positions=[_FakePosition("AAPL", 10.0)])
+    for leg in client.parent.legs:
+        leg.status = status
+
+    legs = asyncio.run(_adapter(client)._list_resting_legs(client, symbols=None))
+
+    assert legs == []
+
+
+def test_a_leg_under_a_parent_that_has_not_filled_is_not_resting() -> None:
+    """Only a filled parent's leg protects a position that exists.
+
+    A leg of a pending entry belongs to that entry: amending or cancelling it
+    would leave the entry with no protection while the log says the stop was
+    placed. The resting predicate is about the parent having filled, not only
+    about the leg being non-terminal, so the ``filled`` guard has to stay
+    load-bearing.
+    """
+    client = _BracketPositionClient(positions=[_FakePosition("AAPL", 10.0)])
+    client.parent.status = "new"
+    for leg in client.parent.legs:
+        leg.status = "new"
+
+    legs = asyncio.run(_adapter(client)._list_resting_legs(client, symbols=None))
+
+    assert legs == []
+
+
+@pytest.mark.parametrize("status", sorted(_SWEEP_GONE_LEG_STATUSES))
+def test_working_ids_for_symbol_excludes_terminal_parents_and_legs(status: str) -> None:
+    """The post-cancel re-read names only items that can still work.
+
+    ``_working_ids_for_symbol`` feeds the exit plan's bounded cancel wait; a
+    filled parent or a settled sibling leg is not "still working" just because
+    it shares a listing with a live leg (#606 review nit). Parametrized over
+    the whole sweeps' gone set: a filter spelled as a subset - ``replaced`` is
+    the one a hardcoded list drops - holds the exit open on an order the plan
+    never cancelled, and the live leg is asserted visible so the test cannot
+    pass by excluding everything. ``done_for_day`` is NOT gone here - it
+    resumes next session (#606 review, Opus bundle 127 B1).
+    """
+    client = _BracketPositionClient(positions=[_FakePosition("AAPL", 10.0)])
+    client.parent.legs[1].status = status
+
+    ids = asyncio.run(_adapter(client)._working_ids_for_symbol(client, "AAPL"))
+
+    assert "sl-leg" not in ids
+    assert "tp-leg" in ids
+
+
+def test_the_exits_cancel_readers_split_on_done_for_day() -> None:
+    """The exit plan skips a ``done_for_day`` leg; the post-cancel re-read keeps it.
+
+    The plan-time filter (``_add_exit_protection_candidate``) reads the general
+    terminal set, so a leg that is ``done_for_day`` before the exit is not in
+    the plan's cancel ids. The re-read reads the sweeps' boundary, where
+    ``done_for_day`` is still working. The re-read is intersected with the
+    plan's ids, so:
+
+    - an *unplanned* ``done_for_day`` leg never holds the exit open (it is not
+      in the intersection), and
+    - a *planned* leg whose refused cancel left it ``done_for_day`` does hold
+      it open (``test_an_exit_is_not_released_over_a_planned_leg_reading_done_for_day``).
+
+    The first assertions pin that the two sets differ by exactly that status.
+    """
+    assert (
+        alpaca_module._TERMINAL_ORDER_STATUSES
+        - alpaca_module._SWEEP_GONE_LEG_STATUSES
+        == frozenset({"done_for_day"})
+    )
+    assert not alpaca_module._SWEEP_GONE_LEG_STATUSES - (
+        alpaca_module._TERMINAL_ORDER_STATUSES
+    )
+
+    client = _BracketPositionClient(
+        positions=[_FakePosition("AAPL", 10.0)], take_profit_filled=True
+    )
+    client.parent.legs[1].status = "done_for_day"
+    adapter = _adapter(client)
+
+    candidates = adapter._exit_protection_candidates_from_orders(
+        client.orders + client.parents, symbol="AAPL", side="sell"
+    )
+    ids = asyncio.run(adapter._working_ids_for_symbol(client, "AAPL"))
+
+    assert candidates == []
+    assert "sl-leg" in ids
+
+
+def test_the_sweep_boundaries_match_the_adapter() -> None:
+    """The status-boundary copies cannot drift apart unnoticed.
+
+    This file mirrors the adapter's general terminal set and the sweeps' own
+    gone set as literals, so editing only one side would make this file's
+    mirror describe a broker production no longer agrees with, and the
+    divergence would land green. The shared Alpaca fake's copy is tied back in
+    ``tests/fakes/test_alpaca.py``, where a contract test may import the
+    fakes - a module outside ``tests/fakes`` that does so loses its
+    money-path gating.
+    """
+    assert frozenset(_TERMINAL_ORDER_STATUSES) == alpaca_module._TERMINAL_ORDER_STATUSES
+    assert frozenset(_SWEEP_GONE_LEG_STATUSES) == alpaca_module._SWEEP_GONE_LEG_STATUSES
+
+
+def test_the_resting_boundary_names_every_alpaca_status() -> None:
+    """The two sides of the sweeps' boundary account for all alpaca-py statuses.
+
+    A status named on neither side is unclassified, and an unclassified leg
+    status is whatever the current predicate happens to do with it - the sweep
+    boundary would move without anyone editing it. The union also makes moving
+    a status across the boundary a visible edit: it has to be removed from one
+    of the two lists here, not just added to the adapter's set.
+    """
+    from alpaca.trading.enums import OrderStatus
+
+    assert frozenset(_SWEEP_GONE_LEG_STATUSES) | frozenset(
+        _NON_TERMINAL_LEG_STATUSES
+    ) == {status.value for status in OrderStatus}
+
+
+def test_working_ids_for_symbol_excludes_an_unreadable_id() -> None:
+    """An order nobody could name is not "still working".
+
+    ``_control_order_id`` reads a missing or unreadable id as ``None``; adding
+    it to the set would let the exit's cancel wait intersect with ``None``
+    and hold the exit open on nothing (#606 mutation survivor). A leg without
+    an id is still cancelled by its parent's cancel - the re-read is only
+    asked about ids, so the failure mode here is a stall, not a missed
+    cancel.
+    """
+    client = _FakeTradingClient(
+        positions=[_FakePosition("AAPL", 10.0)],
+        orders=[
+            _FakeOrder(
+                None, "AAPL", "sell", order_type="stop", stop_price=190.0, qty=1.0
+            )
+        ],
+    )
+
+    ids = asyncio.run(_adapter(client)._working_ids_for_symbol(client, "AAPL"))
+
+    assert ids == set()
+
+
+@pytest.mark.parametrize("status", sorted(_SWEEP_GONE_LEG_STATUSES))
+def test_a_parent_whose_legs_are_all_gone_is_not_a_resting_parent(status: str) -> None:
+    """A filled bracket with nothing left to protect is not held open.
+
+    ``_parents_with_resting_legs`` keeps a filled parent only while one of its
+    legs still rests. Without that guard the flatten's verify and the orphan
+    sweep carry a settled bracket's parent around as though a leg could still
+    fill, and the sweep spends its page budget on a bracket that ended
+    (#606 mutation survivor on the N1/B1 predicate).
+    """
+    client = _BracketPositionClient(
+        positions=[_FakePosition("AAPL", 10.0)], take_profit_filled=True
+    )
+    for leg in client.parent.legs:
+        leg.status = status
+
+    parents = asyncio.run(
+        _adapter(client)._list_filled_parents_with_held_legs(client, None)
+    )
+
+    assert [parent.id for parent in parents] == []
+
+
+@pytest.mark.parametrize("status", sorted(_TERMINAL_ORDER_STATUSES))
+def test_iter_working_items_excludes_terminal_orders(status: str) -> None:
+    """The working-items iterator ends where the general terminal set does.
+
+    ``_iter_working_items`` feeds the exit marker, the heal and the reprotect
+    reconcile; a terminal item in that stream is a parent or leg the platform
+    has already settled, and treating it as working holds protection markers
+    pending over a book that is already quiet (#606 mutation survivor). The
+    live item is asserted alongside, so the test cannot pass by yielding
+    nothing.
+    """
+    terminal = _FakeOrder(
+        "dead-1", "AAPL", "sell", order_type="stop", status=status, qty=1.0
+    )
+    working = _FakeOrder(
+        "live-1", "AAPL", "sell", order_type="stop", status="held", qty=1.0
+    )
+
+    items = list(AlpacaLiveAdapter._iter_working_items([terminal, working], "AAPL"))
+
+    assert [item.id for _parent, item in items] == ["live-1"]
+
+
+def test_the_exit_cancel_reader_is_account_wide_and_the_plan_scopes_it() -> None:
+    """The re-read is not per-symbol, and the plan is what makes it safe.
+
+    ``_working_ids_for_symbol`` reads an account-wide ``status=open`` page and
+    applies no symbol filter of its own, so a foreign symbol's working id is
+    in its answer. Nothing today can act on that: both call sites intersect
+    the set with ``plan["order_ids"]``, and the plan is built from
+    ``_exit_protection_candidates`` on one symbol. Pinning both halves keeps
+    that from being read as per-symbol by a future caller (#606 pre-mortem):
+    the reader's breadth is deliberate, the plan's narrowness is the guard.
+    """
+    client = _FakeTradingClient(
+        positions=[_FakePosition("AAPL", 10.0), _FakePosition("MSFT", 4.0)],
+        orders=[
+            _FakeOrder(
+                "aapl-stop",
+                "AAPL",
+                "sell",
+                order_type="stop",
+                stop_price=190.0,
+                qty=10.0,
+            ),
+            _FakeOrder(
+                "msft-stop",
+                "MSFT",
+                "sell",
+                order_type="stop",
+                stop_price=300.0,
+                qty=4.0,
+            ),
+        ],
+    )
+    adapter = _adapter(client)
+
+    ids = asyncio.run(adapter._working_ids_for_symbol(client, "AAPL"))
+    planned = {
+        order_id
+        for candidate in adapter._exit_protection_candidates_from_orders(
+            client.orders, symbol="AAPL", side="sell"
+        )
+        for order_id in candidate["cancel_ids"]
+    }
+
+    assert "aapl-stop" in ids
+    assert "msft-stop" in ids, "the listing is account-wide; the reader does not filter"
+    assert planned == {"aapl-stop"}
+    assert set(ids) & planned == {"aapl-stop"}, "the plan is what scopes the answer"
+
+
+def test_the_held_leg_scan_is_scoped_to_the_symbols_asked_for() -> None:
+    """The ``status=all`` held-leg scan reads only the symbols it was given.
+
+    Both sweeps hand this scan a symbol set - the flatten its position's, the
+    orphan sweep ``None`` because account-wide is its whole job - and the
+    scan's 20-page budget is what bounds a mature account's history. An
+    unscoped scan spends that budget on other symbols' orders and then fails
+    the sweep closed on a page it never needed, so the scope is pinned rather
+    than left to the API filter (#606 mutation survivors).
+    """
+    aapl_stop = _FakeOrder(
+        "aapl-stop", "AAPL", "sell", order_type="stop", status="held", qty=1.0
+    )
+    msft_stop = _FakeOrder(
+        "msft-stop", "MSFT", "sell", order_type="stop", status="held", qty=1.0
+    )
+    aapl_parent = _FakeOrder(
+        "aapl-parent",
+        "AAPL",
+        "buy",
+        order_type="market",
+        status="filled",
+        legs=[aapl_stop],
+    )
+    msft_parent = _FakeOrder(
+        "msft-parent",
+        "MSFT",
+        "buy",
+        order_type="market",
+        status="filled",
+        legs=[msft_stop],
+    )
+    client = _FakeTradingClient(
+        parents=[aapl_parent, msft_parent],
+        positions=[_FakePosition("AAPL", 10.0)],
+    )
+    adapter = _adapter(client)
+
+    parents = asyncio.run(adapter._list_filled_parents_with_held_legs(client, {"AAPL"}))
+    legs = asyncio.run(adapter._list_resting_legs(client, symbols={"AAPL"}))
+
+    assert [order.id for order in parents] == ["aapl-parent"]
+    assert [leg.leg.id for leg in legs] == ["aapl-stop"]
+
+
+def test_the_sweep_gone_set_never_names_a_working_order() -> None:
+    """No status the platform still calls working is gone for the sweeps.
+
+    ``_ALPACA_WORKING_ORDER_STATUSES`` is what ``order_state`` reports as
+    working, so a status in both sets would let the sweeps treat as gone an
+    order the rest of the platform believes is still reserving quantity
+    (#606 review). The two sets are spelled independently - a denylist here,
+    an allowlist there - and this is what keeps the spelling from drifting
+    into contradicting each other. Read off the adapter's sets rather than
+    this file's mirror, so the production boundary is what is checked.
+    """
+    assert not alpaca_module._SWEEP_GONE_LEG_STATUSES & frozenset(
+        alpaca_module._ALPACA_WORKING_ORDER_STATUSES
+    )
+    # The reconciliation boundary is the same story in the other direction: an
+    # order cannot be both "accounted for" (a missing-order mismatch is not a
+    # failure) and "working" (still reserving quantity), or ``order_state``
+    # answers one question two ways and the reconcile's answer depends on the
+    # order the two sets are spelled in.
+    assert not alpaca_module._ALPACA_ACCOUNTED_ORDER_STATUSES & frozenset(
+        alpaca_module._ALPACA_WORKING_ORDER_STATUSES
+    )
+
+
 def test_reconcile_reprotect_orders_uses_and_advances_the_watermark(
     monkeypatch,
 ) -> None:
@@ -5243,6 +6325,98 @@ def test_protective_stop_tolerates_an_unreadable_qty() -> None:
 
     assert stop is not None
     assert stop.qty is None
+
+
+@pytest.mark.parametrize("status", sorted(_TERMINAL_ORDER_STATUSES))
+def test_protective_stop_ignores_a_terminal_candidate(status: str) -> None:
+    """No terminal stop is amendable, in every terminal spelling.
+
+    ``_TERMINAL_ORDER_STATUSES`` now decides what the trailing path may amend
+    as well as what the order-state readers see, so a status is only ever
+    added to it by a decision about both. Parametrized over the whole set -
+    not the one status a test happened to use - because a stop the broker
+    already filled or cancelled cannot be re-priced, and offering one for
+    amendment moves a protection that no longer exists while the log says it
+    was trailed.
+    """
+    from live_runner.alpaca_adapter import _protective_stop_of
+
+    order = {
+        "id": "stop-1",
+        "symbol": "AAPL",
+        "side": "sell",
+        "order_type": "stop",
+        "status": status,
+        "stop_price": 190.0,
+        "qty": 1.0,
+    }
+
+    assert _protective_stop_of(order, order, {"AAPL": "sell"}) is None
+
+
+def test_protective_stop_still_offers_a_working_stop() -> None:
+    """The guard above does not hide a stop that is still working.
+
+    Without this the parametrized test would pass on a candidate filter that
+    rejects everything, which is the same fail-closed-looking bug in the
+    other direction: the trailing path refuses to amend a live stop.
+    """
+    from live_runner.alpaca_adapter import _protective_stop_of
+
+    order = {
+        "id": "stop-1",
+        "symbol": "AAPL",
+        "side": "sell",
+        "order_type": "stop",
+        "status": "held",
+        "stop_price": 190.0,
+        "qty": 1.0,
+    }
+
+    assert _protective_stop_of(order, order, {"AAPL": "sell"}) is not None
+
+
+def test_protective_stop_rejects_a_candidate_on_the_wrong_side() -> None:
+    """A stop that does not reduce the position is not the position's stop.
+
+    ``reducing_sides`` is what says a sell order protects a long position; a
+    buy-side stop on a long is somebody else's order, and amending it moves a
+    protection this position does not have (#606 mutation survivor).
+    """
+    from live_runner.alpaca_adapter import _protective_stop_of
+
+    order = {
+        "id": "stop-1",
+        "symbol": "AAPL",
+        "side": "buy",
+        "order_type": "stop",
+        "stop_price": 190.0,
+        "qty": 1.0,
+    }
+
+    assert _protective_stop_of(order, order, {"AAPL": "sell"}) is None
+
+
+@pytest.mark.parametrize("stop_price", [0.0, -1.0])
+def test_protective_stop_rejects_a_non_positive_stop_price(stop_price: float) -> None:
+    """A stop nobody could trail is not offered for amendment.
+
+    A zero or negative ``stop_price`` is not a level anything can be trailed
+    to: offering it means the amend path is asked to move protection to a
+    price that cannot trigger (#606 mutation survivor).
+    """
+    from live_runner.alpaca_adapter import _protective_stop_of
+
+    order = {
+        "id": "stop-1",
+        "symbol": "AAPL",
+        "side": "sell",
+        "order_type": "stop",
+        "stop_price": stop_price,
+        "qty": 1.0,
+    }
+
+    assert _protective_stop_of(order, order, {"AAPL": "sell"}) is None
 
 
 def test_list_protective_stops_isolates_a_malformed_candidate() -> None:
@@ -11110,3 +12284,63 @@ def test_clear_check_rejects_a_side_flip_and_an_unknown_side() -> None:
     assert asyncio.run(
         adapter._exit_marker_clear_is_safe(flipped, hold_plan)
     ) is False
+
+
+class _SessionFlipCancelClient(_FakeTradingClient):
+    """The stop leg flips to ``done_for_day`` as its cancel arrives (cancel refused).
+
+    Every other cancel settles both copies of the order: the top-level twin
+    and the nested leg under its filled parent.
+    """
+
+    def cancel_order_by_id(self, order_id):
+        if order_id == "sl-1":
+            for parent in self.parents + self.orders:
+                for leg in parent.legs:
+                    if leg.id == "sl-1":
+                        leg.status = "done_for_day"
+            self.cancelled.append(order_id)
+            raise RuntimeError("422: order sl-1 is not cancelable")
+        super().cancel_order_by_id(order_id)
+        for parent in self.parents + self.orders:
+            for item in (parent, *parent.legs):
+                if item.id == order_id:
+                    item.status = "canceled"
+
+
+def test_an_exit_is_not_released_over_a_planned_leg_reading_done_for_day(
+    monkeypatch,
+) -> None:
+    """A planned protection leg that reads ``done_for_day`` after its cancel holds the exit.
+
+    The cancel of the stop leg is refused and the leg reads ``done_for_day``:
+    it is only out for the session and resumes with the next one. The exit's
+    post-cancel re-read must keep it "still working" (the sweeps' boundary,
+    ``_SWEEP_GONE_LEG_STATUSES``), or the exit sells part of the position and
+    leaves a full-size stop to resume over the remainder - an oversell into a
+    short (#606 review, Opus bundle 127 B1).
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_CONFIRM_INTERVAL_SECONDS", 0.001)
+    client = _SessionFlipCancelClient(
+        orders=_filled_bracket(), positions=[_FakePosition("AAPL", 10.0)]
+    )
+    adapter = _adapter(client)
+    _patched_signal_store(monkeypatch, [])
+    signal = _exit_signal_full().model_copy(
+        update={
+            "metadata": {
+                **_exit_signal_full().metadata,
+                "qty": 4.0,
+                "explicit_qty": 4.0,
+            }
+        }
+    )
+
+    with pytest.raises(
+        alpaca_module._ExitProtectionCancelPendingError, match="sl-1"
+    ):
+        asyncio.run(adapter.submit_order(signal, qty=4.0))
+
+    assert not any(
+        type(order).__name__ == "MarketOrderRequest" for order in client.submitted
+    ), client.submitted

@@ -14,11 +14,12 @@ from live_runner import preflight_db
 from live_runner.preflight import main as preflight_main
 from live_runner.preflight import run_live_preflight
 from live_runner.preflight_db import resolve_db_path, run_db_preflight
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig
 
 
 def _url(path: Path) -> str:
-    """A DATABASE_URL in the form shared.database._sqlite_url builds."""
+    """A DATABASE_URL in the form _db_core._sqlite_url builds."""
     return f"sqlite:///{path.as_posix()}"
 
 
@@ -132,15 +133,15 @@ def _seed_stored_row(
         signal_source_id="",
         signal_config={},
     )
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(database.LiveDeploymentModel.from_live_deployment(deployment))
         session.commit()
     return str(deployment.id)
 
 
 def _db_path(database) -> Path:
-    return Path(database.DB_PATH)
+    return Path(_db_core.DB_PATH)
 
 
 def _orphan_actives(database, *, account_id="ghost-account", row_id="orphan-1") -> None:
@@ -152,7 +153,7 @@ def _orphan_actives(database, *, account_id="ghost-account", row_id="orphan-1") 
     connection that does not enforce foreign keys -- which is what a deleted account row leaves
     behind for the read-only check.
     """
-    with sqlite3.connect(database.DB_PATH) as connection:
+    with sqlite3.connect(_db_core.DB_PATH) as connection:
         connection.execute(
             "INSERT INTO live_deployments "
             "(id, strategy_name, account_id, symbols, timeframe, status, signal_source, "
@@ -284,7 +285,7 @@ def test_empty_stored_signal_source_falls_back_to_the_type_like_the_daemon(isola
     """
     database = isolated_db[0]
     _seed(database, signal_source="discord")
-    with sqlite3.connect(database.DB_PATH) as connection:
+    with sqlite3.connect(_db_core.DB_PATH) as connection:
         connection.execute(
             "UPDATE live_deployments SET signal_source = '', signal_source_type = 'discord'"
         )
@@ -500,7 +501,7 @@ def test_sqlite_url_file_strips_the_slash_before_a_windows_drive_letter(monkeypa
     resolve the database - and the daemon's single-instance lock beside it - to ``/C:/x.db``,
     a file the engine never opens.
     """
-    from shared.database import sqlite_url_file
+    from shared.db.core import sqlite_url_file
 
     monkeypatch.setattr(os, "name", "nt")
     assert sqlite_url_file("sqlite:///file:///C:/data/live.db?uri=true") == "C:/data/live.db"
@@ -508,7 +509,7 @@ def test_sqlite_url_file_strips_the_slash_before_a_windows_drive_letter(monkeypa
 
 def test_sqlite_url_file_keeps_the_slash_before_a_drive_letter_on_posix() -> None:
     """On POSIX ``/C:/x.db`` is a literal absolute path, not a drive letter."""
-    from shared.database import sqlite_url_file
+    from shared.db.core import sqlite_url_file
 
     assert sqlite_url_file("sqlite:///file:///C:/data/live.db?uri=true") == "/C:/data/live.db"
 
@@ -581,7 +582,7 @@ def test_resolve_db_path_refuses_an_in_memory_url(monkeypatch) -> None:
     """An in-memory database is not a file the check can read, and it is not empty either.
     The refusal is the shared resolver's own exception - one type for one
     misconfiguration, whichever entry point reports it."""
-    from shared.database import DatabaseFileUnresolvableError
+    from shared.db.core import DatabaseFileUnresolvableError
 
     monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
 
@@ -593,7 +594,7 @@ def test_resolve_db_path_refuses_a_non_sqlite_url(monkeypatch) -> None:
     """A non-SQLite ``DATABASE_URL`` raises ``DatabaseFileUnresolvableError`` -
     the same type ``database_file_for_url`` raises - not a preflight-local
     ``ValueError`` spelling."""
-    from shared.database import DatabaseFileUnresolvableError
+    from shared.db.core import DatabaseFileUnresolvableError
 
     monkeypatch.setenv("DATABASE_URL", "postgresql://user:pw@localhost/trading")
 
@@ -817,7 +818,7 @@ def test_padded_stored_signal_source_is_an_error_not_a_clean_match(isolated_db) 
     """
     database = isolated_db[0]
     _seed(database, signal_source="discord")
-    with sqlite3.connect(database.DB_PATH) as connection:
+    with sqlite3.connect(_db_core.DB_PATH) as connection:
         connection.execute("UPDATE live_deployments SET signal_source = ' discord'")
 
     report = run_db_preflight(
@@ -842,7 +843,7 @@ def test_non_string_stored_symbols_are_not_manufactured_into_symbols(isolated_db
     """A foreign row with [null] is an error naming the item, not the symbol "NONE"."""
     database = isolated_db[0]
     _seed(database)
-    with sqlite3.connect(database.DB_PATH) as connection:
+    with sqlite3.connect(_db_core.DB_PATH) as connection:
         connection.execute("UPDATE live_deployments SET symbols = '[null]'")
 
     report = run_db_preflight(
@@ -873,7 +874,7 @@ def test_active_db_row_whose_yaml_twin_is_paused_names_the_paused_entry(isolated
 
 
 def _stored_symbol_filter(database, deployment_id: str) -> list[str]:
-    with sqlite3.connect(database.DB_PATH) as connection:
+    with sqlite3.connect(_db_core.DB_PATH) as connection:
         raw = connection.execute(
             "SELECT symbol_filter FROM live_deployments WHERE id = ?", (deployment_id,)
         ).fetchone()[0]
@@ -902,7 +903,7 @@ def test_symbol_filter_is_normalized_on_write_and_on_read(isolated_db) -> None:
     model = database.LiveDeploymentModel.from_live_deployment(config)
     assert model.symbol_filter_json == ["AAPL", "MSFT"]
 
-    with sqlite3.connect(database.DB_PATH) as connection:
+    with sqlite3.connect(_db_core.DB_PATH) as connection:
         connection.execute(
             "UPDATE live_deployments SET symbol_filter = ? WHERE id = ?",
             ('[" aapl ", " "]', str(created.id)),
@@ -1010,7 +1011,7 @@ def test_uppercase_internal_signal_source_type_rehydrates_like_the_daemon(
         strategy="example_sma",
         settings={"internal_runner_enabled": True},
     )
-    with sqlite3.connect(database.DB_PATH) as connection:
+    with sqlite3.connect(_db_core.DB_PATH) as connection:
         connection.execute(
             "UPDATE live_deployments SET signal_source_type = 'INTERNAL'"
         )

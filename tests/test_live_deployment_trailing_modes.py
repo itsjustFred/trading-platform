@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from live_runner import daemon
-from shared.database import LiveDeploymentModel
+from shared.db.live_models import LiveDeploymentModel
 from shared.models import LiveAccountConfig, LiveDeploymentConfig
 from shared.trailing import ANY_BROKER, validate_live_deployment_trailing_mode
 

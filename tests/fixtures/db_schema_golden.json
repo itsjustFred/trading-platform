@@ -1,0 +1,854 @@
+{
+ "user_version": 0,
+ "schema_data_migrations": [
+  "ctrader_commission_positive_cost_v1"
+ ],
+ "sqlite_master": [
+  [
+   "index",
+   "ix_background_tasks_created_at",
+   "background_tasks",
+   "CREATE INDEX ix_background_tasks_created_at ON background_tasks (created_at)"
+  ],
+  [
+   "index",
+   "ix_background_tasks_status",
+   "background_tasks",
+   "CREATE INDEX ix_background_tasks_status ON background_tasks (status)"
+  ],
+  [
+   "index",
+   "ix_background_tasks_type",
+   "background_tasks",
+   "CREATE INDEX ix_background_tasks_type ON background_tasks (type)"
+  ],
+  [
+   "index",
+   "ix_background_tasks_updated_at",
+   "background_tasks",
+   "CREATE INDEX ix_background_tasks_updated_at ON background_tasks (updated_at)"
+  ],
+  [
+   "index",
+   "ix_backtests_created_at",
+   "backtests",
+   "CREATE INDEX ix_backtests_created_at ON backtests (created_at)"
+  ],
+  [
+   "index",
+   "ix_backtests_engine",
+   "backtests",
+   "CREATE INDEX ix_backtests_engine ON backtests (engine)"
+  ],
+  [
+   "index",
+   "ix_drawings_backtest_id",
+   "drawings",
+   "CREATE INDEX ix_drawings_backtest_id ON drawings (backtest_id)"
+  ],
+  [
+   "index",
+   "ix_drawings_trade_nr",
+   "drawings",
+   "CREATE INDEX ix_drawings_trade_nr ON drawings (trade_nr)"
+  ],
+  [
+   "index",
+   "ix_drawings_type",
+   "drawings",
+   "CREATE INDEX ix_drawings_type ON drawings (type)"
+  ],
+  [
+   "index",
+   "ix_equity_points_backtest_id",
+   "equity_points",
+   "CREATE INDEX ix_equity_points_backtest_id ON equity_points (backtest_id)"
+  ],
+  [
+   "index",
+   "ix_equity_points_time",
+   "equity_points",
+   "CREATE INDEX ix_equity_points_time ON equity_points (time)"
+  ],
+  [
+   "index",
+   "ix_grid_results_created_at",
+   "grid_results",
+   "CREATE INDEX ix_grid_results_created_at ON grid_results (created_at)"
+  ],
+  [
+   "index",
+   "ix_grid_results_engine",
+   "grid_results",
+   "CREATE INDEX ix_grid_results_engine ON grid_results (engine)"
+  ],
+  [
+   "index",
+   "ix_grid_results_strategy",
+   "grid_results",
+   "CREATE INDEX ix_grid_results_strategy ON grid_results (strategy)"
+  ],
+  [
+   "index",
+   "ix_indicators_backtest_id",
+   "indicators",
+   "CREATE INDEX ix_indicators_backtest_id ON indicators (backtest_id)"
+  ],
+  [
+   "index",
+   "ix_indicators_series_nr",
+   "indicators",
+   "CREATE INDEX ix_indicators_series_nr ON indicators (series_nr)"
+  ],
+  [
+   "index",
+   "ix_live_accounts_broker",
+   "live_accounts",
+   "CREATE INDEX ix_live_accounts_broker ON live_accounts (broker)"
+  ],
+  [
+   "index",
+   "ix_live_accounts_broker_login",
+   "live_accounts",
+   "CREATE INDEX ix_live_accounts_broker_login ON live_accounts (broker_login)"
+  ],
+  [
+   "index",
+   "ix_live_accounts_ctid",
+   "live_accounts",
+   "CREATE INDEX ix_live_accounts_ctid ON live_accounts (ctid)"
+  ],
+  [
+   "index",
+   "ix_live_accounts_is_demo",
+   "live_accounts",
+   "CREATE INDEX ix_live_accounts_is_demo ON live_accounts (is_demo)"
+  ],
+  [
+   "index",
+   "ix_live_accounts_name",
+   "live_accounts",
+   "CREATE INDEX ix_live_accounts_name ON live_accounts (name)"
+  ],
+  [
+   "index",
+   "ix_live_adapter_state_account_id",
+   "live_adapter_state",
+   "CREATE INDEX ix_live_adapter_state_account_id ON live_adapter_state (account_id)"
+  ],
+  [
+   "index",
+   "ix_live_adapter_state_key",
+   "live_adapter_state",
+   "CREATE INDEX ix_live_adapter_state_key ON live_adapter_state (\"key\")"
+  ],
+  [
+   "index",
+   "ix_live_balances_account_id",
+   "live_balances",
+   "CREATE INDEX ix_live_balances_account_id ON live_balances (account_id)"
+  ],
+  [
+   "index",
+   "ix_live_balances_timestamp",
+   "live_balances",
+   "CREATE INDEX ix_live_balances_timestamp ON live_balances (timestamp)"
+  ],
+  [
+   "index",
+   "ix_live_control_audit_action",
+   "live_control_audit",
+   "CREATE INDEX ix_live_control_audit_action ON live_control_audit (action)"
+  ],
+  [
+   "index",
+   "ix_live_control_audit_actor",
+   "live_control_audit",
+   "CREATE INDEX ix_live_control_audit_actor ON live_control_audit (actor)"
+  ],
+  [
+   "index",
+   "ix_live_control_audit_created_at",
+   "live_control_audit",
+   "CREATE INDEX ix_live_control_audit_created_at ON live_control_audit (created_at)"
+  ],
+  [
+   "index",
+   "ix_live_control_audit_succeeded",
+   "live_control_audit",
+   "CREATE INDEX ix_live_control_audit_succeeded ON live_control_audit (succeeded)"
+  ],
+  [
+   "index",
+   "ix_live_control_audit_target_id",
+   "live_control_audit",
+   "CREATE INDEX ix_live_control_audit_target_id ON live_control_audit (target_id)"
+  ],
+  [
+   "index",
+   "ix_live_control_audit_target_type",
+   "live_control_audit",
+   "CREATE INDEX ix_live_control_audit_target_type ON live_control_audit (target_type)"
+  ],
+  [
+   "index",
+   "ix_live_deployment_submission_claims_claimed_at",
+   "live_deployment_submission_claims",
+   "CREATE INDEX ix_live_deployment_submission_claims_claimed_at ON live_deployment_submission_claims (claimed_at)"
+  ],
+  [
+   "index",
+   "ix_live_deployment_submission_claims_deployment_id",
+   "live_deployment_submission_claims",
+   "CREATE INDEX ix_live_deployment_submission_claims_deployment_id ON live_deployment_submission_claims (deployment_id)"
+  ],
+  [
+   "index",
+   "ix_live_deployment_submission_claims_expires_at",
+   "live_deployment_submission_claims",
+   "CREATE INDEX ix_live_deployment_submission_claims_expires_at ON live_deployment_submission_claims (expires_at)"
+  ],
+  [
+   "index",
+   "ix_live_deployments_account_id",
+   "live_deployments",
+   "CREATE INDEX ix_live_deployments_account_id ON live_deployments (account_id)"
+  ],
+  [
+   "index",
+   "ix_live_deployments_created_at",
+   "live_deployments",
+   "CREATE INDEX ix_live_deployments_created_at ON live_deployments (created_at)"
+  ],
+  [
+   "index",
+   "ix_live_deployments_signal_source",
+   "live_deployments",
+   "CREATE INDEX ix_live_deployments_signal_source ON live_deployments (signal_source)"
+  ],
+  [
+   "index",
+   "ix_live_deployments_signal_source_id",
+   "live_deployments",
+   "CREATE INDEX ix_live_deployments_signal_source_id ON live_deployments (signal_source_id)"
+  ],
+  [
+   "index",
+   "ix_live_deployments_signal_source_type",
+   "live_deployments",
+   "CREATE INDEX ix_live_deployments_signal_source_type ON live_deployments (signal_source_type)"
+  ],
+  [
+   "index",
+   "ix_live_deployments_status",
+   "live_deployments",
+   "CREATE INDEX ix_live_deployments_status ON live_deployments (status)"
+  ],
+  [
+   "index",
+   "ix_live_deployments_stopped_enforced_at",
+   "live_deployments",
+   "CREATE INDEX ix_live_deployments_stopped_enforced_at ON live_deployments (stopped_enforced_at)"
+  ],
+  [
+   "index",
+   "ix_live_deployments_strategy_name",
+   "live_deployments",
+   "CREATE INDEX ix_live_deployments_strategy_name ON live_deployments (strategy_name)"
+  ],
+  [
+   "index",
+   "ix_live_deployments_timeframe",
+   "live_deployments",
+   "CREATE INDEX ix_live_deployments_timeframe ON live_deployments (timeframe)"
+  ],
+  [
+   "index",
+   "ix_live_deployments_updated_at",
+   "live_deployments",
+   "CREATE INDEX ix_live_deployments_updated_at ON live_deployments (updated_at)"
+  ],
+  [
+   "index",
+   "ix_live_executions_broker_order_id",
+   "live_executions",
+   "CREATE INDEX ix_live_executions_broker_order_id ON live_executions (broker_order_id)"
+  ],
+  [
+   "index",
+   "ix_live_executions_dedupe_key",
+   "live_executions",
+   "CREATE UNIQUE INDEX ix_live_executions_dedupe_key ON live_executions (dedupe_key)"
+  ],
+  [
+   "index",
+   "ix_live_executions_signal_id",
+   "live_executions",
+   "CREATE INDEX ix_live_executions_signal_id ON live_executions (signal_id)"
+  ],
+  [
+   "index",
+   "ix_live_executions_timestamp",
+   "live_executions",
+   "CREATE INDEX ix_live_executions_timestamp ON live_executions (timestamp)"
+  ],
+  [
+   "index",
+   "ix_live_loss_breaker_state_account_id",
+   "live_loss_breaker_state",
+   "CREATE INDEX ix_live_loss_breaker_state_account_id ON live_loss_breaker_state (account_id)"
+  ],
+  [
+   "index",
+   "ix_live_signal_rejections_dedupe_key",
+   "live_signal_rejections",
+   "CREATE UNIQUE INDEX ix_live_signal_rejections_dedupe_key ON live_signal_rejections (dedupe_key)"
+  ],
+  [
+   "index",
+   "ix_live_signal_rejections_deployment_id",
+   "live_signal_rejections",
+   "CREATE INDEX ix_live_signal_rejections_deployment_id ON live_signal_rejections (deployment_id)"
+  ],
+  [
+   "index",
+   "ix_live_signal_rejections_signal_id",
+   "live_signal_rejections",
+   "CREATE INDEX ix_live_signal_rejections_signal_id ON live_signal_rejections (signal_id)"
+  ],
+  [
+   "index",
+   "ix_live_signal_rejections_symbol",
+   "live_signal_rejections",
+   "CREATE INDEX ix_live_signal_rejections_symbol ON live_signal_rejections (symbol)"
+  ],
+  [
+   "index",
+   "ix_live_signal_rejections_timestamp",
+   "live_signal_rejections",
+   "CREATE INDEX ix_live_signal_rejections_timestamp ON live_signal_rejections (timestamp)"
+  ],
+  [
+   "index",
+   "ix_live_signals_action",
+   "live_signals",
+   "CREATE INDEX ix_live_signals_action ON live_signals (action)"
+  ],
+  [
+   "index",
+   "ix_live_signals_broker_order_id",
+   "live_signals",
+   "CREATE INDEX ix_live_signals_broker_order_id ON live_signals (broker_order_id)"
+  ],
+  [
+   "index",
+   "ix_live_signals_deployment_id",
+   "live_signals",
+   "CREATE INDEX ix_live_signals_deployment_id ON live_signals (deployment_id)"
+  ],
+  [
+   "index",
+   "ix_live_signals_discord_message_id",
+   "live_signals",
+   "CREATE INDEX ix_live_signals_discord_message_id ON live_signals (discord_message_id)"
+  ],
+  [
+   "index",
+   "ix_live_signals_idempotency_key",
+   "live_signals",
+   "CREATE INDEX ix_live_signals_idempotency_key ON live_signals (idempotency_key)"
+  ],
+  [
+   "index",
+   "ix_live_signals_source",
+   "live_signals",
+   "CREATE INDEX ix_live_signals_source ON live_signals (source)"
+  ],
+  [
+   "index",
+   "ix_live_signals_symbol",
+   "live_signals",
+   "CREATE INDEX ix_live_signals_symbol ON live_signals (symbol)"
+  ],
+  [
+   "index",
+   "ix_live_signals_timestamp",
+   "live_signals",
+   "CREATE INDEX ix_live_signals_timestamp ON live_signals (timestamp)"
+  ],
+  [
+   "index",
+   "ix_portfolio_components_backtest_id",
+   "portfolio_components",
+   "CREATE INDEX ix_portfolio_components_backtest_id ON portfolio_components (backtest_id)"
+  ],
+  [
+   "index",
+   "ix_portfolio_components_component_id",
+   "portfolio_components",
+   "CREATE INDEX ix_portfolio_components_component_id ON portfolio_components (component_id)"
+  ],
+  [
+   "index",
+   "ix_portfolio_components_portfolio_id",
+   "portfolio_components",
+   "CREATE INDEX ix_portfolio_components_portfolio_id ON portfolio_components (portfolio_id)"
+  ],
+  [
+   "index",
+   "ix_portfolio_components_strategy_name",
+   "portfolio_components",
+   "CREATE INDEX ix_portfolio_components_strategy_name ON portfolio_components (strategy_name)"
+  ],
+  [
+   "index",
+   "ix_portfolio_components_symbol",
+   "portfolio_components",
+   "CREATE INDEX ix_portfolio_components_symbol ON portfolio_components (symbol)"
+  ],
+  [
+   "index",
+   "ix_portfolio_components_timeframe",
+   "portfolio_components",
+   "CREATE INDEX ix_portfolio_components_timeframe ON portfolio_components (timeframe)"
+  ],
+  [
+   "index",
+   "ix_portfolios_created_at",
+   "portfolios",
+   "CREATE INDEX ix_portfolios_created_at ON portfolios (created_at)"
+  ],
+  [
+   "index",
+   "ix_portfolios_name",
+   "portfolios",
+   "CREATE INDEX ix_portfolios_name ON portfolios (name)"
+  ],
+  [
+   "index",
+   "ix_services_created_at",
+   "services",
+   "CREATE INDEX ix_services_created_at ON services (created_at)"
+  ],
+  [
+   "index",
+   "ix_services_last_activity",
+   "services",
+   "CREATE INDEX ix_services_last_activity ON services (last_activity)"
+  ],
+  [
+   "index",
+   "ix_services_last_attempt_at",
+   "services",
+   "CREATE INDEX ix_services_last_attempt_at ON services (last_attempt_at)"
+  ],
+  [
+   "index",
+   "ix_services_name",
+   "services",
+   "CREATE INDEX ix_services_name ON services (name)"
+  ],
+  [
+   "index",
+   "ix_services_status",
+   "services",
+   "CREATE INDEX ix_services_status ON services (status)"
+  ],
+  [
+   "index",
+   "ix_services_type",
+   "services",
+   "CREATE INDEX ix_services_type ON services (type)"
+  ],
+  [
+   "index",
+   "ix_services_updated_at",
+   "services",
+   "CREATE INDEX ix_services_updated_at ON services (updated_at)"
+  ],
+  [
+   "index",
+   "ix_trades_backtest_id",
+   "trades",
+   "CREATE INDEX ix_trades_backtest_id ON trades (backtest_id)"
+  ],
+  [
+   "index",
+   "ix_trades_entry_time",
+   "trades",
+   "CREATE INDEX ix_trades_entry_time ON trades (entry_time)"
+  ],
+  [
+   "index",
+   "ix_trades_symbol",
+   "trades",
+   "CREATE INDEX ix_trades_symbol ON trades (symbol)"
+  ],
+  [
+   "index",
+   "ix_trades_trade_nr",
+   "trades",
+   "CREATE INDEX ix_trades_trade_nr ON trades (trade_nr)"
+  ],
+  [
+   "index",
+   "ix_verification_evidence_category",
+   "verification_evidence",
+   "CREATE INDEX ix_verification_evidence_category ON verification_evidence (category)"
+  ],
+  [
+   "index",
+   "ix_verification_evidence_component",
+   "verification_evidence",
+   "CREATE INDEX ix_verification_evidence_component ON verification_evidence (component)"
+  ],
+  [
+   "index",
+   "ix_verification_evidence_created_at",
+   "verification_evidence",
+   "CREATE INDEX ix_verification_evidence_created_at ON verification_evidence (created_at)"
+  ],
+  [
+   "index",
+   "ix_verification_evidence_environment",
+   "verification_evidence",
+   "CREATE INDEX ix_verification_evidence_environment ON verification_evidence (environment)"
+  ],
+  [
+   "index",
+   "ix_verification_evidence_finished_at",
+   "verification_evidence",
+   "CREATE INDEX ix_verification_evidence_finished_at ON verification_evidence (finished_at)"
+  ],
+  [
+   "index",
+   "ix_verification_evidence_flow_name",
+   "verification_evidence",
+   "CREATE INDEX ix_verification_evidence_flow_name ON verification_evidence (flow_name)"
+  ],
+  [
+   "index",
+   "ix_verification_evidence_git_sha",
+   "verification_evidence",
+   "CREATE INDEX ix_verification_evidence_git_sha ON verification_evidence (git_sha)"
+  ],
+  [
+   "index",
+   "ix_verification_evidence_manual_validation_required",
+   "verification_evidence",
+   "CREATE INDEX ix_verification_evidence_manual_validation_required ON verification_evidence (manual_validation_required)"
+  ],
+  [
+   "index",
+   "ix_verification_evidence_mode",
+   "verification_evidence",
+   "CREATE INDEX ix_verification_evidence_mode ON verification_evidence (mode)"
+  ],
+  [
+   "index",
+   "ix_verification_evidence_run_id",
+   "verification_evidence",
+   "CREATE UNIQUE INDEX ix_verification_evidence_run_id ON verification_evidence (run_id)"
+  ],
+  [
+   "index",
+   "ix_verification_evidence_source",
+   "verification_evidence",
+   "CREATE INDEX ix_verification_evidence_source ON verification_evidence (source)"
+  ],
+  [
+   "index",
+   "ix_verification_evidence_started_at",
+   "verification_evidence",
+   "CREATE INDEX ix_verification_evidence_started_at ON verification_evidence (started_at)"
+  ],
+  [
+   "index",
+   "ix_verification_evidence_status",
+   "verification_evidence",
+   "CREATE INDEX ix_verification_evidence_status ON verification_evidence (status)"
+  ],
+  [
+   "index",
+   "ix_verification_evidence_updated_at",
+   "verification_evidence",
+   "CREATE INDEX ix_verification_evidence_updated_at ON verification_evidence (updated_at)"
+  ],
+  [
+   "index",
+   "sqlite_autoindex_background_tasks_1",
+   "background_tasks",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_backtests_1",
+   "backtests",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_grid_results_1",
+   "grid_results",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_live_accounts_1",
+   "live_accounts",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_live_adapter_state_1",
+   "live_adapter_state",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_live_balances_1",
+   "live_balances",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_live_control_audit_1",
+   "live_control_audit",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_live_deployment_submission_claims_1",
+   "live_deployment_submission_claims",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_live_deployment_submission_claims_2",
+   "live_deployment_submission_claims",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_live_deployments_1",
+   "live_deployments",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_live_executions_1",
+   "live_executions",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_live_kill_switch_1",
+   "live_kill_switch",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_live_loss_breaker_state_1",
+   "live_loss_breaker_state",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_live_signal_rejections_1",
+   "live_signal_rejections",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_live_signals_1",
+   "live_signals",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_portfolios_1",
+   "portfolios",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_schema_data_migrations_1",
+   "schema_data_migrations",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_services_1",
+   "services",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_services_2",
+   "services",
+   null
+  ],
+  [
+   "index",
+   "sqlite_autoindex_verification_evidence_1",
+   "verification_evidence",
+   null
+  ],
+  [
+   "index",
+   "uq_live_executions_dedupe_key",
+   "live_executions",
+   "CREATE UNIQUE INDEX uq_live_executions_dedupe_key ON live_executions(dedupe_key) WHERE dedupe_key IS NOT NULL"
+  ],
+  [
+   "index",
+   "uq_live_signals_deployment_discord_msg",
+   "live_signals",
+   "CREATE UNIQUE INDEX uq_live_signals_deployment_discord_msg ON live_signals(deployment_id, discord_message_id) WHERE discord_message_id IS NOT NULL"
+  ],
+  [
+   "index",
+   "uq_live_signals_deployment_idempotency_key",
+   "live_signals",
+   "CREATE UNIQUE INDEX uq_live_signals_deployment_idempotency_key ON live_signals(deployment_id, idempotency_key) WHERE idempotency_key IS NOT NULL"
+  ],
+  [
+   "table",
+   "background_tasks",
+   "background_tasks",
+   "CREATE TABLE background_tasks (\n\tid VARCHAR NOT NULL, \n\ttype VARCHAR NOT NULL, \n\tstatus VARCHAR NOT NULL, \n\tconfig_json JSON NOT NULL, \n\tprogress_message VARCHAR NOT NULL, \n\tname VARCHAR NOT NULL, \n\tdescription VARCHAR NOT NULL, \n\tsource VARCHAR NOT NULL, \n\tcreated_at VARCHAR NOT NULL, \n\tupdated_at VARCHAR NOT NULL, \n\tPRIMARY KEY (id)\n)"
+  ],
+  [
+   "table",
+   "backtests",
+   "backtests",
+   "CREATE TABLE backtests (\n\tid VARCHAR NOT NULL, \n\tstrategies JSON NOT NULL, \n\tengine VARCHAR NOT NULL, \n\tbacktest_start VARCHAR NOT NULL, \n\tbacktest_end VARCHAR NOT NULL, \n\tdata JSON NOT NULL, \n\tinitial_capital FLOAT NOT NULL, \n\tparameters JSON NOT NULL, \n\ttags JSON DEFAULT '[]' NOT NULL, \n\tstats JSON NOT NULL, \n\tnotes VARCHAR NOT NULL, \n\tcreated_at VARCHAR NOT NULL, \n\tequity_curve JSON DEFAULT '[]' NOT NULL, \n\tsharpe_ratio FLOAT DEFAULT '0.0' NOT NULL, \n\tpsr FLOAT DEFAULT '0.0' NOT NULL, \n\tcagr FLOAT DEFAULT '0.0' NOT NULL, \n\tp_value FLOAT DEFAULT '1.0' NOT NULL, \n\tPRIMARY KEY (id)\n)"
+  ],
+  [
+   "table",
+   "drawings",
+   "drawings",
+   "CREATE TABLE drawings (\n\tid INTEGER NOT NULL, \n\tbacktest_id VARCHAR NOT NULL, \n\ttrade_nr INTEGER, \n\ttype VARCHAR NOT NULL, \n\tdata JSON NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(backtest_id) REFERENCES backtests (id)\n)"
+  ],
+  [
+   "table",
+   "equity_points",
+   "equity_points",
+   "CREATE TABLE equity_points (\n\tid INTEGER NOT NULL, \n\tbacktest_id VARCHAR NOT NULL, \n\ttime VARCHAR, \n\tequity FLOAT NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(backtest_id) REFERENCES backtests (id)\n)"
+  ],
+  [
+   "table",
+   "grid_results",
+   "grid_results",
+   "CREATE TABLE grid_results (\n\tid VARCHAR NOT NULL, \n\tstrategy VARCHAR NOT NULL, \n\tcreated_at VARCHAR NOT NULL, \n\tsymbols JSON NOT NULL, \n\ttimeframes JSON NOT NULL, \n\tresults JSON NOT NULL, \n\tengine VARCHAR NOT NULL, \n\tPRIMARY KEY (id)\n)"
+  ],
+  [
+   "table",
+   "indicators",
+   "indicators",
+   "CREATE TABLE indicators (\n\tid INTEGER NOT NULL, \n\tbacktest_id VARCHAR NOT NULL, \n\tseries_nr INTEGER NOT NULL, \n\tdata JSON NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(backtest_id) REFERENCES backtests (id)\n)"
+  ],
+  [
+   "table",
+   "live_accounts",
+   "live_accounts",
+   "CREATE TABLE live_accounts (\n\tid VARCHAR NOT NULL, \n\tbroker VARCHAR NOT NULL, \n\tname VARCHAR NOT NULL, \n\tctid VARCHAR, \n\tbroker_login VARCHAR, \n\tis_demo BOOLEAN DEFAULT 0 NOT NULL, \n\tPRIMARY KEY (id)\n)"
+  ],
+  [
+   "table",
+   "live_adapter_state",
+   "live_adapter_state",
+   "CREATE TABLE live_adapter_state (\n\tid VARCHAR NOT NULL, \n\taccount_id VARCHAR NOT NULL, \n\t\"key\" VARCHAR NOT NULL, \n\tvalue JSON NOT NULL, \n\tupdated_at DATETIME NOT NULL, \n\tPRIMARY KEY (id)\n)"
+  ],
+  [
+   "table",
+   "live_balances",
+   "live_balances",
+   "CREATE TABLE live_balances (\n\tid VARCHAR NOT NULL, \n\taccount_id VARCHAR NOT NULL, \n\ttimestamp DATETIME NOT NULL, \n\tbalance FLOAT NOT NULL, \n\tequity FLOAT NOT NULL, \n\tPRIMARY KEY (id)\n)"
+  ],
+  [
+   "table",
+   "live_control_audit",
+   "live_control_audit",
+   "CREATE TABLE live_control_audit (\n\tid VARCHAR NOT NULL, \n\tcreated_at DATETIME NOT NULL, \n\tactor VARCHAR NOT NULL, \n\taction VARCHAR NOT NULL, \n\ttarget_type VARCHAR NOT NULL, \n\ttarget_id VARCHAR NOT NULL, \n\tsucceeded BOOLEAN NOT NULL, \n\tdetail JSON NOT NULL, \n\tPRIMARY KEY (id)\n)"
+  ],
+  [
+   "table",
+   "live_deployment_submission_claims",
+   "live_deployment_submission_claims",
+   "CREATE TABLE live_deployment_submission_claims (\n\ttoken VARCHAR NOT NULL, \n\tdeployment_id VARCHAR NOT NULL, \n\tclaimed_at DATETIME NOT NULL, \n\texpires_at DATETIME NOT NULL, \n\tPRIMARY KEY (token), \n\tCONSTRAINT uq_live_deployment_submission_claims_deployment UNIQUE (deployment_id)\n)"
+  ],
+  [
+   "table",
+   "live_deployments",
+   "live_deployments",
+   "CREATE TABLE live_deployments (\n\tid VARCHAR NOT NULL, \n\tstrategy_name VARCHAR NOT NULL, \n\taccount_id VARCHAR NOT NULL, \n\tsymbols JSON NOT NULL, \n\ttimeframe VARCHAR NOT NULL, \n\tstatus VARCHAR NOT NULL, \n\tstopped_enforced_at DATETIME, \n\tsignal_source VARCHAR DEFAULT 'internal' NOT NULL, \n\tsignal_source_type VARCHAR DEFAULT 'internal' NOT NULL, \n\tsignal_source_id VARCHAR DEFAULT '' NOT NULL, \n\tsymbol_filter JSON DEFAULT '[]' NOT NULL, \n\tsignal_config JSON DEFAULT '{}' NOT NULL, \n\tsettings JSON DEFAULT '{}' NOT NULL, \n\tcreated_at DATETIME NOT NULL, \n\tupdated_at DATETIME NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(account_id) REFERENCES live_accounts (id)\n)"
+  ],
+  [
+   "table",
+   "live_executions",
+   "live_executions",
+   "CREATE TABLE live_executions (\n\tid VARCHAR NOT NULL, \n\tsignal_id VARCHAR NOT NULL, \n\tactual_price FLOAT NOT NULL, \n\tfilled_qty FLOAT NOT NULL, \n\tcommission FLOAT, \n\ttimestamp DATETIME NOT NULL, \n\tbroker_order_id VARCHAR NOT NULL, \n\tdedupe_key VARCHAR, \n\tbroker_fill_id INTEGER, \n\tbroker_position_id INTEGER, \n\tactual_price_observed VARCHAR, \n\torder_type VARCHAR, \n\trequested_qty FLOAT, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(signal_id) REFERENCES live_signals (id)\n)"
+  ],
+  [
+   "table",
+   "live_kill_switch",
+   "live_kill_switch",
+   "CREATE TABLE live_kill_switch (\n\tscope VARCHAR NOT NULL, \n\tmode VARCHAR NOT NULL, \n\thalted_at DATETIME, \n\thalted_by VARCHAR NOT NULL, \n\treason VARCHAR NOT NULL, \n\tcleared_at DATETIME, \n\tcleared_by VARCHAR, \n\tPRIMARY KEY (scope)\n)"
+  ],
+  [
+   "table",
+   "live_loss_breaker_state",
+   "live_loss_breaker_state",
+   "CREATE TABLE live_loss_breaker_state (\n\tscope VARCHAR NOT NULL, \n\taccount_id VARCHAR NOT NULL, \n\tutc_day VARCHAR NOT NULL, \n\tday_start_equity FLOAT NOT NULL, \n\tpeak_equity FLOAT NOT NULL, \n\tdaily_breached BOOLEAN NOT NULL, \n\tdrawdown_breached BOOLEAN NOT NULL, \n\tlast_equity FLOAT, \n\tlast_observed_at DATETIME, \n\tequity_anchor FLOAT, \n\tbreach_detail_json JSON, \n\tupdated_at DATETIME NOT NULL, \n\tPRIMARY KEY (scope)\n)"
+  ],
+  [
+   "table",
+   "live_signal_rejections",
+   "live_signal_rejections",
+   "CREATE TABLE live_signal_rejections (\n\tid VARCHAR NOT NULL, \n\tdeployment_id VARCHAR NOT NULL, \n\tsignal_id VARCHAR NOT NULL, \n\tsymbol VARCHAR NOT NULL, \n\taction VARCHAR NOT NULL, \n\ttheoretical_price FLOAT NOT NULL, \n\ttimestamp DATETIME NOT NULL, \n\tstage VARCHAR NOT NULL, \n\treason TEXT NOT NULL, \n\tgate_rejection_rule VARCHAR, \n\tsource VARCHAR NOT NULL, \n\tdiscord_message_id VARCHAR, \n\tidempotency_key VARCHAR, \n\tproducer_at DATETIME, \n\tmessage_received_at DATETIME, \n\tentry_quote_bid FLOAT, \n\tentry_quote_ask FLOAT, \n\tentry_quote_side VARCHAR, \n\tentry_quote_price FLOAT, \n\tentry_quote_time DATETIME, \n\tentry_quote_source VARCHAR, \n\tentry_quote_time_source VARCHAR, \n\tdedupe_key VARCHAR, \n\tmetadata JSON NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(deployment_id) REFERENCES live_deployments (id)\n)"
+  ],
+  [
+   "table",
+   "live_signals",
+   "live_signals",
+   "CREATE TABLE live_signals (\n\tid VARCHAR NOT NULL, \n\tdeployment_id VARCHAR NOT NULL, \n\tsymbol VARCHAR NOT NULL, \n\taction VARCHAR NOT NULL, \n\ttheoretical_price FLOAT NOT NULL, \n\ttimestamp DATETIME NOT NULL, \n\tsource VARCHAR DEFAULT 'internal' NOT NULL, \n\tbroker_order_id VARCHAR DEFAULT '' NOT NULL, \n\tdiscord_message_id VARCHAR, \n\tidempotency_key VARCHAR, \n\tentry_quote_bid FLOAT, \n\tentry_quote_ask FLOAT, \n\tentry_quote_side VARCHAR, \n\tentry_quote_price FLOAT, \n\tentry_quote_time DATETIME, \n\tentry_quote_source VARCHAR, \n\tentry_quote_time_source VARCHAR, \n\tproducer_at DATETIME, \n\tmessage_received_at DATETIME, \n\torder_submitted_at DATETIME, \n\tbroker_ack_at DATETIME, \n\tmetadata JSON NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(deployment_id) REFERENCES live_deployments (id)\n)"
+  ],
+  [
+   "table",
+   "portfolio_components",
+   "portfolio_components",
+   "CREATE TABLE portfolio_components (\n\tid INTEGER NOT NULL, \n\tportfolio_id VARCHAR NOT NULL, \n\tcomponent_id VARCHAR NOT NULL, \n\tstrategy_name VARCHAR NOT NULL, \n\tsymbol VARCHAR NOT NULL, \n\ttimeframe VARCHAR NOT NULL, \n\tweight FLOAT NOT NULL, \n\trisk_config JSON NOT NULL, \n\tsettings JSON NOT NULL, \n\tbacktest_id VARCHAR NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(portfolio_id) REFERENCES portfolios (id)\n)"
+  ],
+  [
+   "table",
+   "portfolios",
+   "portfolios",
+   "CREATE TABLE portfolios (\n\tid VARCHAR NOT NULL, \n\tname VARCHAR NOT NULL, \n\tcreated_at VARCHAR NOT NULL, \n\taccount_capital FLOAT NOT NULL, \n\tcombined_stats JSON NOT NULL, \n\tcombined_equity JSON NOT NULL, \n\tstrategy_contributions JSON NOT NULL, \n\tcomponent_contributions JSON NOT NULL, \n\ttrades JSON NOT NULL, \n\tPRIMARY KEY (id)\n)"
+  ],
+  [
+   "table",
+   "schema_data_migrations",
+   "schema_data_migrations",
+   "CREATE TABLE schema_data_migrations (name TEXT NOT NULL PRIMARY KEY, applied_at TEXT NOT NULL)"
+  ],
+  [
+   "table",
+   "services",
+   "services",
+   "CREATE TABLE services (\n\tid VARCHAR NOT NULL, \n\tname VARCHAR NOT NULL, \n\ttype VARCHAR NOT NULL, \n\tstatus VARCHAR NOT NULL, \n\tconfig JSON NOT NULL, \n\tlast_activity DATETIME, \n\tlast_attempt_at DATETIME, \n\tcreated_at DATETIME NOT NULL, \n\tupdated_at DATETIME NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_services_name_type UNIQUE (name, type)\n)"
+  ],
+  [
+   "table",
+   "trades",
+   "trades",
+   "CREATE TABLE trades (\n\tid INTEGER NOT NULL, \n\tbacktest_id VARCHAR NOT NULL, \n\ttrade_nr INTEGER NOT NULL, \n\tsymbol VARCHAR NOT NULL, \n\tdirection VARCHAR NOT NULL, \n\tentry_time VARCHAR NOT NULL, \n\tentry_price FLOAT NOT NULL, \n\tquantity FLOAT NOT NULL, \n\tposition_size FLOAT, \n\trisk_amount FLOAT, \n\trisk_percent FLOAT, \n\texits JSON NOT NULL, \n\tpnl FLOAT NOT NULL, \n\tpnl_pct FLOAT, \n\tfees FLOAT, \n\tnet_pnl FLOAT, \n\tr_multiple FLOAT, \n\tmae FLOAT, \n\tmfe FLOAT, \n\tholding_bars INTEGER, \n\texit_reason VARCHAR, \n\tmeta JSON NOT NULL, \n\ttags JSON NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(backtest_id) REFERENCES backtests (id)\n)"
+  ],
+  [
+   "table",
+   "verification_evidence",
+   "verification_evidence",
+   "CREATE TABLE verification_evidence (\n\tid VARCHAR NOT NULL, \n\trun_id VARCHAR NOT NULL, \n\tcomponent VARCHAR NOT NULL, \n\tflow_name VARCHAR NOT NULL, \n\tcategory VARCHAR NOT NULL, \n\tstatus VARCHAR NOT NULL, \n\tstarted_at VARCHAR NOT NULL, \n\tfinished_at VARCHAR NOT NULL, \n\tduration_seconds FLOAT, \n\tgit_sha VARCHAR NOT NULL, \n\tenvironment VARCHAR NOT NULL, \n\tmode VARCHAR NOT NULL, \n\tmetadata JSON NOT NULL, \n\terror_summary VARCHAR NOT NULL, \n\tevidence_ref VARCHAR NOT NULL, \n\tmanual_validation_required BOOLEAN NOT NULL, \n\tsource VARCHAR NOT NULL, \n\tcreated_at VARCHAR NOT NULL, \n\tupdated_at VARCHAR NOT NULL, \n\tPRIMARY KEY (id)\n)"
+  ]
+ ]
+}

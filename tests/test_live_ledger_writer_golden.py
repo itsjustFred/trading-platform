@@ -17,14 +17,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
 import pytest
+from alpaca.trading.enums import OrderSide, OrderStatus, OrderType
+from sqlmodel import select
 
 from live_runner.alpaca_adapter import AlpacaLiveAdapter
+from live_runner.control_state import list_live_control_audit
 from live_runner.ctrader_adapter import (
     CTraderApiError,
     CTraderLiveAdapter,
@@ -32,17 +35,36 @@ from live_runner.ctrader_adapter import (
     _PositionOrdersUnreadableRetentionError,
 )
 from live_runner.ledger import writer as ledger_writer
+from live_runner.ledger.store import (
+    LEDGER_RECONCILIATION_AUDIT_ACTION,
+    broker_close_signal_id,
+)
+from shared.db import core as _db_core
+from shared.db.live_models import (
+    LiveExecutionModel,
+    LiveSignalModel,
+)
 from shared.fill_keys import canonical_utc_timestamp
 from shared.models import LiveExecution, LiveSignal
 from tests.builders import make_live_signal
 from tests.conftest import seed_live_deployments
+from tests.fakes import ctrader as ctrader_fakes
+from tests.fakes.alpaca import (
+    FakeAlpacaOrder,
+    FakeAlpacaTradeUpdate,
+    FakeAlpacaTradingClient,
+)
+from tests.fakes.ctrader import FakeCTraderBroker, FakeCTraderSymbol
 
 # ─── shared fixtures ─────────────────────────────────────────────────────────
 
-T0 = datetime(2026, 7, 15, 10, 0, 0, tzinfo=timezone.utc)
-T0_ISO = "2026-07-15T10:00:00Z"
+# Fixture times stay inside every broker-read window the adapters compute:
+# the shared fakes honour ``fromTimestamp``/``toTimestamp`` like the real
+# brokers, so a fixed calendar date would silently age out of the windows.
+T0 = (datetime.now(timezone.utc) - timedelta(days=2)).replace(microsecond=0)
+T0_ISO = T0.strftime("%Y-%m-%dT%H:%M:%SZ")
 T0_MS = int(T0.timestamp() * 1000)
-T1 = datetime(2026, 7, 15, 14, 30, 0, tzinfo=timezone.utc)
+T1 = T0 + timedelta(hours=4, minutes=30)
 T1_MS = int(T1.timestamp() * 1000)
 
 ALPACA_ACCOUNT = "alpaca-ledger-golden"
@@ -53,10 +75,9 @@ CTRADER_DEP = "bbbb0000-0000-4000-8000-bbbbbbbbbbbb"
 
 def _execution_rows(database) -> list[dict[str, Any]]:
     """Every ``live_executions`` row as a plain dict, in insertion order."""
-    import shared.database as db
 
-    with db.get_session() as session:
-        rows = session.exec(db.select(db.LiveExecutionModel)).all()
+    with _db_core.get_session() as session:
+        rows = session.exec(select(LiveExecutionModel)).all()
         return [
             {
                 "signal_id": str(row.signal_id),
@@ -78,12 +99,11 @@ def _execution_rows(database) -> list[dict[str, Any]]:
 
 def _audit_flags(database, account_id: str) -> list[dict[str, Any]]:
     """``ledger_reconciliation_required`` audit rows for one account."""
-    import shared.database as db
 
     return [
         row
-        for row in db.list_live_control_audit(limit=500)
-        if row["action"] == db.LEDGER_RECONCILIATION_AUDIT_ACTION
+        for row in list_live_control_audit(limit=500)
+        if row["action"] == LEDGER_RECONCILIATION_AUDIT_ACTION
         and str((row["detail"] or {}).get("account_id") or "") == account_id
     ]
 
@@ -98,7 +118,9 @@ def alpaca_db(isolated_db):
     return db
 
 
-def _alpaca_signal_only(database, *, action: str = "buy") -> str:
+def _alpaca_signal_only(
+    database, *, action: str = "buy", broker_order_id: str = "order-parent-1"
+) -> str:
     """A persisted entry signal with no recorded fill yet."""
     signal = make_live_signal(
         deployment_id=ALPACA_DEP,
@@ -106,14 +128,20 @@ def _alpaca_signal_only(database, *, action: str = "buy") -> str:
         action=action,
         theoretical_price=100.0,
         timestamp=T0,
-        metadata={"broker_order_id": "order-parent-1"},
+        metadata={"broker_order_id": broker_order_id},
     )
     signal_id, created = database.save_live_signal(signal)
     assert created
     return signal_id
 
 
-def _alpaca_signal(database, *, action: str = "buy", qty: float = 10.0) -> str:
+def _alpaca_signal(
+    database,
+    *,
+    action: str = "buy",
+    qty: float = 10.0,
+    broker_order_id: str = "order-parent-1",
+) -> str:
     """A persisted entry signal, filled at the broker and recorded."""
     signal = make_live_signal(
         deployment_id=ALPACA_DEP,
@@ -121,7 +149,7 @@ def _alpaca_signal(database, *, action: str = "buy", qty: float = 10.0) -> str:
         action=action,
         theoretical_price=100.0,
         timestamp=T0,
-        metadata={"broker_order_id": "order-parent-1"},
+        metadata={"broker_order_id": broker_order_id},
     )
     signal_id, created = database.save_live_signal(signal)
     assert created
@@ -133,7 +161,7 @@ def _alpaca_signal(database, *, action: str = "buy", qty: float = 10.0) -> str:
             filled_qty=qty,
             commission=0.0,
             timestamp=T0,
-            broker_order_id="order-parent-1",
+            broker_order_id=broker_order_id,
             dedupe_key="alpaca:test:entry",
         )
     )
@@ -148,7 +176,7 @@ def _alpaca_adapter() -> AlpacaLiveAdapter:
         account_id=ALPACA_ACCOUNT,
     )
     adapter._connected = True
-    adapter._trading_client = SimpleNamespace()
+    adapter._trading_client = FakeAlpacaTradingClient()
     return adapter
 
 
@@ -162,38 +190,40 @@ def _alpaca_order(
     filled_qty: float = 10.0,
     qty: float = 10.0,
     avg_price: float = 100.0,
-) -> SimpleNamespace:
-    return SimpleNamespace(
+) -> FakeAlpacaOrder:
+    return FakeAlpacaOrder(
         id=order_id,
         client_order_id=client_order_id,
-        status=status,
+        status={"filled": OrderStatus.FILLED}.get(status, status),
         symbol="AAPL",
-        order_type=order_type,
-        side=side,
+        order_type={"market": OrderType.MARKET, "stop": OrderType.STOP}.get(
+            order_type, order_type
+        ),
+        side={"buy": OrderSide.BUY, "sell": OrderSide.SELL}.get(side, side),
         qty=qty,
         filled_qty=filled_qty,
         filled_avg_price=avg_price,
-        filled_at=T0_ISO,
-        updated_at=T0_ISO,
+        filled_at=T0,
+        submitted_at=T0,
         asset_class="us_equity",
     )
 
 
 def _alpaca_update(
-    order: SimpleNamespace,
+    order: FakeAlpacaOrder,
     *,
     event: str = "fill",
     qty: float = 10.0,
     fill_price: float = 100.0,
     execution_id: str = "",
-    timestamp: str = T0_ISO,
-) -> SimpleNamespace:
-    return SimpleNamespace(
+    timestamp: datetime = T0,
+) -> FakeAlpacaTradeUpdate:
+    return FakeAlpacaTradeUpdate(
         event=event,
         order=order,
         qty=qty,
-        fill_price=fill_price,
-        execution_id=execution_id,
+        price=fill_price,
+        execution_id=execution_id or None,
         timestamp=timestamp,
     )
 
@@ -314,13 +344,12 @@ def test_alpaca_leg_close_books_the_exact_close_row(alpaca_db) -> None:
 
     asyncio.run(adapter._on_trade_update(update))
 
-    import shared.database as db
 
-    with db.get_session() as session:
-        close_signal = session.get(db.LiveSignalModel, db.broker_close_signal_id(signal_id))
+    with _db_core.get_session() as session:
+        close_signal = session.get(LiveSignalModel, broker_close_signal_id(signal_id))
     assert close_signal is not None
     rows = _execution_rows(alpaca_db)
-    leg_rows = [row for row in rows if row["signal_id"] == db.broker_close_signal_id(signal_id)]
+    leg_rows = [row for row in rows if row["signal_id"] == broker_close_signal_id(signal_id)]
     assert len(leg_rows) == 1
     row = leg_rows[0]
     assert row["dedupe_key"] == f"alpaca:order:{leg_order_id}:leg:cum:6.00000000"
@@ -403,27 +432,25 @@ def test_alpaca_flatten_fill_flags_with_its_cause(alpaca_db) -> None:
 
 def test_alpaca_reconciled_fill_persists_the_exact_execution_row(alpaca_db) -> None:
     """The missed-fill backfill books ``alpaca:order:{id}:reconciled:{qty}``."""
-    signal_id = _alpaca_signal_only(alpaca_db)
-    adapter = _alpaca_adapter()
     broker_order_id = "9e107d9d-372b-4c81-9d9f-9e107d9d372b"
-    order = SimpleNamespace(
+    signal_id = _alpaca_signal_only(alpaca_db, broker_order_id=broker_order_id)
+    # alpaca-py reports Decimal fields as strings; the fake keeps them.
+    order = FakeAlpacaOrder(
         id=broker_order_id,
         client_order_id=signal_id,
-        status="filled",
+        status=OrderStatus.FILLED,
         symbol="AAPL",
-        order_type="market",
-        side="buy",
+        order_type=OrderType.MARKET,
+        side=OrderSide.BUY,
         qty="25",
         filled_qty="25",
         filled_avg_price="101.5",
-        filled_at=T0_ISO,
-        updated_at=T0_ISO,
+        filled_at=T0,
+        submitted_at=T0,
         asset_class="us_equity",
     )
-    adapter._trading_client = SimpleNamespace(
-        get_order_by_id=lambda *a, **k: order,
-        get_order_by_client_id=lambda _cid: order,
-    )
+    adapter = _alpaca_adapter()
+    adapter._trading_client = FakeAlpacaTradingClient(orders=[order])
 
     recovered = asyncio.run(adapter._reconcile_signal_fill(signal_id))
 
@@ -451,26 +478,24 @@ def test_alpaca_reconcile_writes_nothing_when_the_broker_cumulative_does_not_gro
     """A broker cumulative at or below the local fill persists no row: the
     reconcile path can only ever reach ``record_fill`` with a positive
     cumulative, so the plain insert is unreachable there."""
-    signal_id = _alpaca_signal(alpaca_db, qty=10.0)
-    adapter = _alpaca_adapter()
-    order = SimpleNamespace(
-        id="9e107d9d-372b-4c81-9d9f-9e107d9d372b",
+    broker_order_id = "9e107d9d-372b-4c81-9d9f-9e107d9d372b"
+    signal_id = _alpaca_signal(alpaca_db, qty=10.0, broker_order_id=broker_order_id)
+    order = FakeAlpacaOrder(
+        id=broker_order_id,
         client_order_id=signal_id,
-        status="filled",
+        status=OrderStatus.FILLED,
         symbol="AAPL",
-        order_type="market",
-        side="buy",
+        order_type=OrderType.MARKET,
+        side=OrderSide.BUY,
         qty="10",
         filled_qty="10",
         filled_avg_price="101.5",
-        filled_at=T0_ISO,
-        updated_at=T0_ISO,
+        filled_at=T0,
+        submitted_at=T0,
         asset_class="us_equity",
     )
-    adapter._trading_client = SimpleNamespace(
-        get_order_by_id=lambda *a, **k: order,
-        get_order_by_client_id=lambda _cid: order,
-    )
+    adapter = _alpaca_adapter()
+    adapter._trading_client = FakeAlpacaTradingClient(orders=[order])
 
     recovered = asyncio.run(adapter._reconcile_signal_fill(signal_id))
 
@@ -492,27 +517,24 @@ def test_alpaca_reconcile_with_nonpositive_cumulative_stores_nothing(
     plain ``save_live_execution`` stores a phantom row; with it the
     cumulative save refuses and nothing is written.
     """
-    signal_id = _alpaca_signal_only(alpaca_db)
-    adapter = _alpaca_adapter()
     broker_order_id = "9e107d9d-372b-4c81-9d9f-9e107d9d372b"
-    order = SimpleNamespace(
+    signal_id = _alpaca_signal_only(alpaca_db, broker_order_id=broker_order_id)
+    order = FakeAlpacaOrder(
         id=broker_order_id,
         client_order_id=signal_id,
-        status="filled",
+        status=OrderStatus.FILLED,
         symbol="AAPL",
-        order_type="market",
-        side="buy",
+        order_type=OrderType.MARKET,
+        side=OrderSide.BUY,
         qty="0",
         filled_qty="0",
         filled_avg_price="101.5",
-        filled_at=T0_ISO,
-        updated_at=T0_ISO,
+        filled_at=T0,
+        submitted_at=T0,
         asset_class="us_equity",
     )
-    adapter._trading_client = SimpleNamespace(
-        get_order_by_id=lambda *a, **k: order,
-        get_order_by_client_id=lambda _cid: order,
-    )
+    adapter = _alpaca_adapter()
+    adapter._trading_client = FakeAlpacaTradingClient(orders=[order])
     monkeypatch.setattr(
         "live_runner.alpaca_adapter.get_live_signal_filled_qty",
         lambda _signal_id: -5.0,
@@ -587,33 +609,33 @@ def _ctrader_entry(database, *, qty: float = 10.0) -> str:
     return signal_id
 
 
-class _OrderListReq:
-    pass
+def _ctrader_messages() -> tuple[Any, Any]:
+    """``(OpenApiMessages_pb2, OpenApiModelMessages_pb2)`` after type loading."""
+    ctrader_fakes._ensure_types()
+    return ctrader_fakes._m, ctrader_fakes._mm
 
 
-class _OrderListRes:
-    def __init__(self, orders: list[Any]) -> None:
-        self.order = list(orders)
+_CTRADER_LOOP: Any = None
 
 
-class _DealListReq:
-    pass
+def _ctrader_loop() -> Any:
+    """One throwaway loop for ``_load_openapi_types``' ``_loop`` assert; the
+    wire is faked at ``_send_request_with_refresh_retry`` so it never runs."""
+    global _CTRADER_LOOP
+    if _CTRADER_LOOP is None:
+        _CTRADER_LOOP = asyncio.new_event_loop()
+    return _CTRADER_LOOP
 
 
-class _DealListRes:
-    def __init__(self, deals: list[Any]) -> None:
-        self.deal = list(deals)
-        self.hasMore = False
+@pytest.fixture(autouse=True)
+def _ctrader_adapter_without_reactor_pin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``_load_openapi_types`` pins the asyncio reactor to ``adapter._loop``;
+    these tests never touch the wire, so the pin is stubbed out."""
+    import live_runner.ctrader_adapter as ctrader_module
 
-
-class _OrderDetailsReq:
-    pass
-
-
-class _OrderDetailsRes:
-    def __init__(self, order: Any = None, deals: list[Any] | None = None) -> None:
-        self.order = order
-        self.deal = list(deals or [])
+    monkeypatch.setattr(
+        ctrader_module, "_ensure_asyncio_twisted_reactor", lambda _loop: None
+    )
 
 
 def _ctrader_adapter(
@@ -621,6 +643,43 @@ def _ctrader_adapter(
     *,
     position_orders: dict[int, list[Any]] | None = None,
 ) -> CTraderLiveAdapter:
+    """A cTrader adapter whose broker is ``tests.fakes.ctrader.FakeCTraderBroker``.
+
+    ``position_orders`` seeds the broker's order book (the same rows
+    ``OrderListByPositionId`` reports); ``OrderDetails`` for an unseeded id
+    answers the broker's ``ORDER_NOT_FOUND`` error like the real API.
+    """
+    ctrader_fakes._ensure_types()
+    broker = FakeCTraderBroker(
+        account_id=12345,
+        symbols=[
+            FakeCTraderSymbol.fx(
+                "EURUSD",
+                CTRADER_SYMBOL_ID,
+                digits=5,
+                # lotSize only feeds ProtoOASymbol detail rows the fake
+                # replays verbatim; no conversion reads it back, so it need
+                # not agree with the adapter's volume_per_qty below.
+                lot_size=100_000.0,
+                min_volume=1,
+                step_volume=1,
+            )
+        ],
+        mark_prices={"EURUSD": 1.2345},
+    )
+    for orders in (position_orders or {}).values():
+        for order in orders:
+            order_id = int(getattr(order, "orderId", 0) or 0)
+            assert order_id, "seeded order has no orderId"
+            broker.orders[order_id] = ctrader_fakes._FakeOrder(
+                proto=order,
+                symbol_name="EURUSD",
+                symbol_id=CTRADER_SYMBOL_ID,
+                accepted_ms=int(
+                    getattr(getattr(order, "tradeData", None), "openTimestamp", 0) or 0
+                ),
+            )
+
     adapter = CTraderLiveAdapter(
         app_id="app",
         app_secret="secret",
@@ -631,30 +690,48 @@ def _ctrader_adapter(
     )
     adapter._symbol_name_to_id = {"EURUSD": CTRADER_SYMBOL_ID}
     adapter._order_id_to_symbol[45678] = "EURUSD"
+    # volume_per_qty=1.0: broker volume units ARE qty units, so test quantities
+    # read the same on both sides of the conversion.
     adapter._symbol_props["EURUSD"] = SymbolScale(
         volume_per_qty=1.0, price_digits=2, min_volume=1, lot_size=100.0, source="test"
     )
-    adapter._ProtoOAExecutionType = SimpleNamespace(ORDER_FILLED=1, ORDER_PARTIAL_FILL=2)
-    adapter._ProtoOADealStatus = SimpleNamespace(FILLED=2, PARTIALLY_FILLED=3)
-    adapter._ProtoOATradeSide = SimpleNamespace(BUY=1, SELL=2)
-    adapter._ProtoOAOrderListByPositionIdReq = _OrderListReq
-    adapter._ProtoOAOrderListByPositionIdRes = _OrderListRes
-    adapter._ProtoOADealListReq = _DealListReq
-    adapter._ProtoOADealListRes = _DealListRes
-    adapter._ProtoOAOrderDetailsReq = _OrderDetailsReq
-    adapter._ProtoOAOrderDetailsRes = _OrderDetailsRes
-    orders_by_position = dict(position_orders or {})
+    adapter._loop = _ctrader_loop()
+    adapter._load_openapi_types()
 
-    async def fake_send(request: Any, *, timeout_seconds: int = 10, _depth: int = 0) -> Any:
-        if isinstance(request, _OrderListReq):
-            return _OrderListRes(orders_by_position.get(int(request.positionId), []))
-        if isinstance(request, _OrderDetailsReq):
-            return _OrderDetailsRes(order=None, deals=[])
-        raise AssertionError(f"unexpected broker request {type(request).__name__}")
+    async def fake_send(request: Any, **_kwargs: Any) -> Any:
+        return broker.handle(request)
 
     adapter._send_request_with_refresh_retry = fake_send  # type: ignore[assignment]
     adapter._broker_close_deal_list_min_interval_seconds = 0.0
+    adapter._fake_broker = broker
     return adapter
+
+
+def _fill_deal(
+    *,
+    deal_id: int,
+    volume: float = 500.0,
+    timestamp_ms: int = T0_MS,
+    price: float = 1.2345,
+    position_id: int | None = None,
+) -> Any:
+    """The deal half of a stream fill event, as ``ProtoOADeal``."""
+    _m, mm = _ctrader_messages()
+    deal = mm.ProtoOADeal()
+    deal.dealId = deal_id
+    deal.orderId = 45678
+    deal.positionId = position_id or 0
+    deal.symbolId = CTRADER_SYMBOL_ID
+    deal.volume = int(volume)
+    deal.filledVolume = int(volume)
+    deal.dealStatus = mm.ProtoOADealStatus.FILLED
+    deal.tradeSide = mm.ProtoOATradeSide.BUY
+    deal.executionPrice = price
+    deal.executionTimestamp = timestamp_ms
+    deal.utcLastUpdateTimestamp = 0
+    deal.commission = 0
+    deal.moneyDigits = 2
+    return deal
 
 
 def _fill_event(
@@ -663,78 +740,86 @@ def _fill_event(
     deal_id: int,
     volume: float = 500.0,
     timestamp_ms: int = T0_MS,
-    execution_type: int = 1,
+    execution_type: int | None = None,
     price: float = 1.2345,
     position_id: int | None = None,
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        executionType=execution_type,
-        order=None,
-        deal=SimpleNamespace(
-            dealId=deal_id,
-            orderId=45678,
-            positionId=position_id or 0,
-            symbolId=CTRADER_SYMBOL_ID,
-            filledVolume=volume,
+) -> Any:
+    """A deal-only ``ProtoOAExecutionEvent``; ``execution_type`` is a real
+    ``ProtoOAExecutionType`` member (defaults to ``ORDER_FILLED``)."""
+    m, _mm = _ctrader_messages()
+    if execution_type is None:
+        execution_type = int(_mm.ProtoOAExecutionType.ORDER_FILLED)
+    event = m.ProtoOAExecutionEvent()
+    event.executionType = execution_type
+    event.deal.CopyFrom(
+        _fill_deal(
+            deal_id=deal_id,
             volume=volume,
-            executionPrice=price,
-            executionTimestamp=timestamp_ms,
-            utcLastUpdateTimestamp=0,
-            commission=0,
-        ),
-        HasField=lambda field: field == "deal",
+            timestamp_ms=timestamp_ms,
+            price=price,
+            position_id=position_id,
+        )
     )
+    return event
 
 
 def _order_fill_event(
     *, signal_id: str, executed_volume: float, timestamp_ms: int = T0_MS
-) -> SimpleNamespace:
+) -> Any:
     """An order-level fill: no deal, cumulative volume on the order."""
-    return SimpleNamespace(
-        executionType=2,
-        order=SimpleNamespace(
-            orderId=45678,
-            clientOrderId=signal_id,
-            executedVolume=executed_volume,
-            utcLastUpdateTimestamp=timestamp_ms,
-        ),
-        deal=None,
-        HasField=lambda field: field == "order",
-    )
+    m, mm = _ctrader_messages()
+    order = mm.ProtoOAOrder()
+    order.orderId = 45678
+    order.clientOrderId = str(signal_id)
+    order.executedVolume = int(executed_volume)
+    order.utcLastUpdateTimestamp = timestamp_ms
+    event = m.ProtoOAExecutionEvent()
+    event.executionType = int(mm.ProtoOAExecutionType.ORDER_FILLED)
+    event.order.CopyFrom(order)
+    return event
 
 
-def _position_order(signal_id: str, *, order_id: int = CTRADER_ENTRY_ORDER_ID) -> SimpleNamespace:
-    return SimpleNamespace(
-        orderId=order_id,
-        clientOrderId=str(signal_id),
-        positionId=CTRADER_POSITION_ID,
-        closingOrder=False,
-        tradeSide=1,
-        orderType=1,
-        orderStatus=2,
-        symbolId=CTRADER_SYMBOL_ID,
-        executedVolume=10.0,
-        executionPrice=1.2345,
-        utcLastUpdateTimestamp=T0_MS,
-    )
+def _position_order(signal_id: str, *, order_id: int = CTRADER_ENTRY_ORDER_ID) -> Any:
+    """The position's opening order as ``OrderListByPositionId`` reports it."""
+    _m, mm = _ctrader_messages()
+    order = mm.ProtoOAOrder()
+    order.orderId = order_id
+    order.clientOrderId = str(signal_id)
+    order.positionId = CTRADER_POSITION_ID
+    order.closingOrder = False
+    order.orderType = mm.ProtoOAOrderType.MARKET
+    order.orderStatus = mm.ProtoOAOrderStatus.ORDER_STATUS_FILLED
+    order.executedVolume = 10
+    order.executionPrice = 1.2345
+    order.utcLastUpdateTimestamp = T0_MS
+    trade_data = order.tradeData
+    trade_data.symbolId = CTRADER_SYMBOL_ID
+    trade_data.volume = 10
+    trade_data.tradeSide = mm.ProtoOATradeSide.BUY
+    trade_data.openTimestamp = T0_MS
+    return order
 
 
 def _closing_order(
     *, order_id: int = CTRADER_CLOSE_ORDER_ID, volume: float = 10.0
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        orderId=order_id,
-        clientOrderId="",
-        positionId=CTRADER_POSITION_ID,
-        closingOrder=True,
-        tradeSide=2,
-        orderType=1,
-        orderStatus=2,
-        symbolId=CTRADER_SYMBOL_ID,
-        executedVolume=volume,
-        executionPrice=0.95,
-        utcLastUpdateTimestamp=T1_MS,
-    )
+) -> Any:
+    _m, mm = _ctrader_messages()
+    order = mm.ProtoOAOrder()
+    order.orderId = order_id
+    order.clientOrderId = ""
+    order.positionId = CTRADER_POSITION_ID
+    order.closingOrder = True
+    order.orderType = mm.ProtoOAOrderType.MARKET
+    order.orderStatus = mm.ProtoOAOrderStatus.ORDER_STATUS_FILLED
+    order.executedVolume = int(volume)
+    order.executionPrice = 0.95
+    order.utcLastUpdateTimestamp = T1_MS
+    trade_data = order.tradeData
+    trade_data.symbolId = CTRADER_SYMBOL_ID
+    trade_data.volume = int(volume)
+    trade_data.tradeSide = mm.ProtoOATradeSide.SELL  # SELL closes the long
+    trade_data.openTimestamp = T1_MS
+    return order
 
 
 def _close_deal(
@@ -744,27 +829,40 @@ def _close_deal(
     volume: float = 10.0,
     timestamp_ms: int = T1_MS,
     position_id: int | None = CTRADER_POSITION_ID,
-    deal_status: int = 2,
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        dealId=deal_id,
-        orderId=order_id,
-        positionId=position_id,
-        symbolId=CTRADER_SYMBOL_ID,
-        volume=volume,
-        filledVolume=volume,
-        dealStatus=deal_status,
-        tradeSide=2,
-        executionPrice=0.95,
-        executionTimestamp=timestamp_ms,
-        utcLastUpdateTimestamp=0,
-        commission=0,
-        closePositionDetail=SimpleNamespace(),
+    deal_status: int | None = None,
+) -> Any:
+    _m, mm = _ctrader_messages()
+    deal = mm.ProtoOADeal()
+    deal.dealId = deal_id
+    deal.orderId = order_id
+    deal.positionId = position_id or 0
+    deal.symbolId = CTRADER_SYMBOL_ID
+    deal.volume = int(volume)
+    deal.filledVolume = int(volume)
+    deal.dealStatus = (
+        int(mm.ProtoOADealStatus.FILLED) if deal_status is None else deal_status
     )
+    deal.tradeSide = mm.ProtoOATradeSide.SELL
+    deal.executionPrice = 0.95
+    deal.executionTimestamp = timestamp_ms
+    deal.utcLastUpdateTimestamp = 0
+    deal.commission = 0
+    deal.moneyDigits = 2
+    # A deal that closed position volume: setting any subfield marks the
+    # message present, which is what ``HasField("closePositionDetail")`` reads.
+    deal.closePositionDetail.closedVolume = int(volume)
+    return deal
 
 
-def _close_event(order: Any, deal: Any) -> SimpleNamespace:
-    return SimpleNamespace(executionType=1, order=order, deal=deal)
+def _close_event(order: Any, deal: Any) -> Any:
+    m, mm = _ctrader_messages()
+    event = m.ProtoOAExecutionEvent()
+    event.executionType = int(mm.ProtoOAExecutionType.ORDER_FILLED)
+    if order is not None:
+        event.order.CopyFrom(order)
+    if deal is not None:
+        event.deal.CopyFrom(deal)
+    return event
 
 
 # ─── cTrader: fills ──────────────────────────────────────────────────────────
@@ -815,7 +913,14 @@ def test_ctrader_partial_fill_persists_the_event_slice(ctrader_db) -> None:
 
     asyncio.run(
         adapter._persist_execution_event(
-            _fill_event(signal_id=signal_id, deal_id=1002, volume=200.0, execution_type=2)
+            _fill_event(
+                signal_id=signal_id,
+                deal_id=1002,
+                volume=200.0,
+                execution_type=int(
+                    _ctrader_messages()[1].ProtoOAExecutionType.ORDER_PARTIAL_FILL
+                ),
+            )
         )
     )
 
@@ -888,26 +993,27 @@ def test_ctrader_recovered_deal_persists_the_exact_execution_row(ctrader_db) -> 
     """The reconcile backfill books the missed deal under ``ctrader:deal:{id}``."""
     signal_id = _ctrader_signal_only(ctrader_db)
     adapter = _ctrader_adapter(ctrader_db)
-    deal = SimpleNamespace(
-        dealId=8801,
-        orderId=45678,
-        positionId=None,
-        symbolId=CTRADER_SYMBOL_ID,
-        volume=500.0,
-        filledVolume=500.0,
-        dealStatus=2,
-        tradeSide=1,
-        executionPrice=1.2345,
-        executionTimestamp=T0_MS,
-        utcLastUpdateTimestamp=0,
-        commission=0,
-    )
-    order = SimpleNamespace(
-        orderId=45678,
-        executedVolume=500.0,
-        utcLastUpdateTimestamp=T0_MS,
-    )
-    details_res = _OrderDetailsRes(order=order, deals=[deal])
+    m, mm = _ctrader_messages()
+    deal = mm.ProtoOADeal()
+    deal.dealId = 8801
+    deal.orderId = 45678
+    deal.symbolId = CTRADER_SYMBOL_ID
+    deal.volume = 500
+    deal.filledVolume = 500
+    deal.dealStatus = mm.ProtoOADealStatus.FILLED
+    deal.tradeSide = mm.ProtoOATradeSide.BUY
+    deal.executionPrice = 1.2345
+    deal.executionTimestamp = T0_MS
+    deal.utcLastUpdateTimestamp = 0
+    deal.commission = 0
+    deal.moneyDigits = 2
+    order = mm.ProtoOAOrder()
+    order.orderId = 45678
+    order.executedVolume = 500
+    order.utcLastUpdateTimestamp = T0_MS
+    details_res = m.ProtoOAOrderDetailsRes()
+    details_res.order.CopyFrom(order)
+    details_res.deal.add().CopyFrom(deal)
 
     recovered = asyncio.run(
         adapter._persist_recovered_deals(
@@ -944,9 +1050,8 @@ def test_ctrader_position_close_books_the_exact_close_row(ctrader_db) -> None:
 
     asyncio.run(adapter._persist_execution_event(_close_event(_closing_order(), _close_deal())))
 
-    import shared.database as db
 
-    close_signal_id = db.broker_close_signal_id(signal_id)
+    close_signal_id = broker_close_signal_id(signal_id)
     rows = _execution_rows(ctrader_db)
     close_rows = [row for row in rows if row["signal_id"] == close_signal_id]
     assert len(close_rows) == 1
@@ -969,9 +1074,8 @@ def test_ctrader_redelivered_close_is_a_skip_not_a_second_row(ctrader_db) -> Non
     asyncio.run(adapter._persist_execution_event(event))
     asyncio.run(adapter._persist_execution_event(event))
 
-    import shared.database as db
 
-    close_signal_id = db.broker_close_signal_id(signal_id)
+    close_signal_id = broker_close_signal_id(signal_id)
     close_rows = [row for row in _execution_rows(ctrader_db) if row["signal_id"] == close_signal_id]
     assert len(close_rows) == 1
 
@@ -1023,7 +1127,7 @@ def test_ctrader_close_with_unreadable_order_list_flags_position_orders_unreadab
     original_send = adapter._send_request_with_refresh_retry
 
     async def flaky_send(request: Any, **kwargs: Any) -> Any:
-        if isinstance(request, _OrderListReq):
+        if isinstance(request, _ctrader_messages()[0].ProtoOAOrderListByPositionIdReq):
             raise CTraderApiError("TIMEOUT", "order list unreadable")
         return await original_send(request, **kwargs)
 
@@ -1090,10 +1194,10 @@ def test_ctrader_close_without_volume_flags_unusable_volume(ctrader_db) -> None:
         position_orders={CTRADER_POSITION_ID: [_position_order(signal_id)]},
     )
     order = _closing_order(volume=0.0)
-    order.executedVolume = 0.0
+    order.executedVolume = 0
     deal = _close_deal(volume=0.0)
-    deal.filledVolume = 0.0
-    deal.volume = 0.0
+    deal.filledVolume = 0
+    deal.volume = 0
 
     pending = adapter._persist_execution_event(_close_event(order, deal))
     with pytest.raises(ValueError, match="could not be mapped"):
@@ -1113,7 +1217,7 @@ def test_ctrader_close_with_unmapped_symbol_flags_unusable_symbol(ctrader_db) ->
     deal = _close_deal()
     deal.symbolId = 999
     order = _closing_order()
-    order.symbolId = 999
+    order.tradeData.symbolId = 999
 
     pending = adapter._persist_execution_event(_close_event(order, deal))
     with pytest.raises(ValueError, match="could not be mapped"):
@@ -1461,13 +1565,26 @@ def test_alpaca_persist_execution_fill_with_nan_cumulative_stores_nothing(
 
 def _ctrader_fill_event_with_order_cumulative(
     *, signal_id: str, executed_volume: float, deal_id: int = 6001
-) -> SimpleNamespace:
-    event = _fill_event(signal_id=signal_id, deal_id=deal_id)
-    event.order = SimpleNamespace(
+) -> Any:
+    """A fill event whose order carries a stated ``executedVolume``.
+
+    Hand-rolled rather than a ``ProtoOAExecutionEvent`` because the cases
+    under test (NaN, zero, negative cumulative) cannot all be expressed in
+    the proto's int64 field - the adapter's guard exists for broker data it
+    does not understand, so the double may carry values the wire cannot.
+    """
+    _m, mm = _ctrader_messages()
+    order = SimpleNamespace(
         orderId=45678,
         clientOrderId=signal_id,
         executedVolume=executed_volume,
         utcLastUpdateTimestamp=T0_MS,
+    )
+    event = SimpleNamespace(
+        executionType=int(mm.ProtoOAExecutionType.ORDER_FILLED),
+        order=order,
+        deal=_fill_deal(deal_id=deal_id),
+        HasField=lambda field: field in {"order", "deal"},
     )
     return event
 
@@ -1500,26 +1617,29 @@ def test_ctrader_recovered_deal_with_unusable_cumulative_stores_nothing(
     untrusted as the stream's; a bad one refuses every recovered deal."""
     signal_id = _ctrader_signal_only(ctrader_db)
     adapter = _ctrader_adapter(ctrader_db)
-    deal = SimpleNamespace(
-        dealId=8802,
-        orderId=45678,
-        positionId=None,
-        symbolId=CTRADER_SYMBOL_ID,
-        volume=500.0,
-        filledVolume=500.0,
-        dealStatus=2,
-        tradeSide=1,
-        executionPrice=1.2345,
-        executionTimestamp=T0_MS,
-        utcLastUpdateTimestamp=0,
-        commission=0,
-    )
+    _m, mm = _ctrader_messages()
+    deal = mm.ProtoOADeal()
+    deal.dealId = 8802
+    deal.orderId = 45678
+    deal.symbolId = CTRADER_SYMBOL_ID
+    deal.volume = 500
+    deal.filledVolume = 500
+    deal.dealStatus = mm.ProtoOADealStatus.FILLED
+    deal.tradeSide = mm.ProtoOATradeSide.BUY
+    deal.executionPrice = 1.2345
+    deal.executionTimestamp = T0_MS
+    deal.utcLastUpdateTimestamp = 0
+    deal.commission = 0
+    deal.moneyDigits = 2
+    # NaN cannot be expressed in the proto's int64 executedVolume; the order
+    # stays a plain double because this test feeds the adapter values the
+    # wire cannot carry.
     order = SimpleNamespace(
         orderId=45678,
         executedVolume=bad_cumulative,
         utcLastUpdateTimestamp=T0_MS,
     )
-    details_res = _OrderDetailsRes(order=order, deals=[deal])
+    details_res = SimpleNamespace(order=order, deal=[deal])
 
     with caplog.at_level(logging.ERROR):
         recovered = asyncio.run(
