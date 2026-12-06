@@ -561,8 +561,8 @@ def test_the_observation_runs_after_the_fill_bar_stop_check():
     closes = [100.0, 100.0, 100.0, 90.0] + [90.0] * 10
     opens = list(closes)
     opens[3] = 100.0
-    highs = [max(o, c) + 0.2 for o, c in zip(opens, closes)]
-    lows = [min(o, c) - 0.2 for o, c in zip(opens, closes)]
+    highs = [max(o, c) + 0.2 for o, c in zip(opens, closes, strict=True)]
+    lows = [min(o, c) - 0.2 for o, c in zip(opens, closes, strict=True)]
     frame = _frame(closes, highs=highs, lows=lows)
     frame["open"] = opens
 

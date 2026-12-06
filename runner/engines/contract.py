@@ -574,8 +574,9 @@ LOSS_BREAKER_TRIPS_KEY = "loss_breaker_trips"
 LOSS_BREAKER_REFUSED_ENTRIES_KEY = "loss_breaker_refused_entries"
 
 #: The refusal a ruled multi-symbol run raises, at EVERY seam that can carry
-#: a rule (the job spec, ``expand_jobs``, ``NativeAdapter.validate_config``
-#: and ``run()``). One string lives here so the wording a caller sees cannot
+#: a rule (the job spec, ``expand_jobs``, ``NativeAdapter.validate_config``,
+#: ``run()`` and the engine's ``_resolve_loss_breaker_rule``). One string
+#: lives here so the wording a caller sees cannot
 #: drift between seams — the drift is silent: each copy alone reads fine, and
 #: only a caller refusing at two seams in one run would notice.
 LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE = (

@@ -263,13 +263,17 @@ full `initial_capital` — an account-level limit (prop-firm daily/total
 rules, live's per-account gate) approximated per symbol under-trips on
 a portfolio: three symbols each down 2 % is a 6 % account loss with no
 trip. An account-level breaker evaluated on the shared-equity replay is
-tracked as #603. Three seams refuse it, with the same message: the job
+tracked as #603. Five seams refuse it, with the same message: the job
 spec (`runner/job.py::JobSpec`, so a spec file, the API, the CLI and an
 optimization sweep all fail before any job is expanded — a spec's
 `symbols` × `timeframes` matrix otherwise expands into one-symbol jobs
-that each slip past an adapter-only check), `NativeAdapter.validate_config`
-(the pre-run seam `run_job` calls) and `NativeAdapter.run` itself for a
-run built directly.
+that each slip past an adapter-only check), `expand_jobs`
+(`runner/job.py::expand_jobs`, which re-checks the copies it builds),
+`NativeAdapter.validate_config`
+(the pre-run seam `run_job` calls), `NativeAdapter.run` itself for a
+run built directly, and the engine's own resolver
+(`runner/engine_pkg/trading_engine.py::TradeEngine._resolve_loss_breaker_rule`)
+for a `TradeEngine` constructed without the adapter.
 
 Documented approximations vs live:
 
@@ -284,9 +288,10 @@ Documented approximations vs live:
   show — is never observed, and this approximation can be **lenient**
   there even though the bar-close gate itself is conservative. Each bar
   is observed twice on the same timestamp (post-fill and end-of-bar);
-  on the first bar of a new UTC day the start-of-day re-base therefore
-  uses that bar's close mark rather than its open — a small,
-  acceptable approximation.
+  on the first bar of a new UTC day the start-of-day re-base uses the
+  last bar-close mark before the boundary (the previous bar's end-of-bar
+  equity) — live would use its last intraday poll before midnight,
+  which differs only by the move between that bar's close and the poll.
 - **Scope.** Live gates per account AND per deployment; the backtest
   has one equity series per symbol-engine and refuses multi-symbol
   ruled runs outright (above) rather than approximate the account

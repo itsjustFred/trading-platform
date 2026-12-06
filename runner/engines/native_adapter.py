@@ -125,12 +125,16 @@ def load_ohlcv(
 
 
 def _loss_breaker_needs_single_symbol(config: BacktestConfig) -> bool:
-    """Whether ``config`` carries a ruled ``loss_breaker`` over one symbol.
+    """Whether ``config`` carries a ruled ``loss_breaker`` over MULTIPLE symbols.
 
-    One predicate, THREE seams, so the refusal cannot be missed by the
-    one a caller happens to use: the job spec (``runner.job.JobSpec``,
-    which is what the API/CLI/optimisation paths build), this adapter's
-    ``validate_config`` (``run_job``'s pre-run seam) and ``run()``.
+    The adapter-side half of the single-symbol refusal: ``True`` means
+    ``validate_config`` reports the shared message and ``run()`` raises
+    it. The other three seams carry the same refusal with the same
+    message — the job spec and ``expand_jobs``
+    (``runner.job``) and the engine's own resolver
+    (``TradeEngine._resolve_loss_breaker_rule``) — so a ruled
+    multi-symbol run cannot slip through the seam a caller happens to
+    use.
     """
     rules_config = getattr(config, "rules", None)
     return (

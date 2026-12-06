@@ -130,7 +130,9 @@ class LossBreakerRule(BaseModel):
     rule: the job spec (``runner.job.JobSpec``, so nothing expands into
     one-symbol jobs first, and ``expand_jobs`` re-checks the copies it
     builds), ``NativeAdapter.validate_config`` (``run_job``'s pre-run
-    seam) and ``NativeAdapter.run`` for a run built directly. Each
+    seam), ``NativeAdapter.run`` for a run built directly, and the
+    engine's own ``_resolve_loss_breaker_rule`` for a ``TradeEngine``
+    constructed without the adapter. Each
     engine would otherwise measure the breaker on its own equity curve
     against the full capital, which under-trips on a portfolio (an
     account-level breaker on the shared-equity replay is tracked as
