@@ -4079,6 +4079,73 @@ def test_the_net_floor_recovery_is_logged_beside_a_position_finding(
     assert "Broker reconciliation recovered" in lines
 
 
+def test_the_phase_deadline_stops_the_resolver_lookups(
+    isolated_db, tmp_path, monkeypatch
+) -> None:
+    """The resolver budget has THREE bounds and the phase deadline is the one a
+    lookup-cap test can never reach: each lot also spends the phase's own
+    window on its tolerance read, so the window runs out before the cap does
+    and the skipped lots must name ``budget_cause=phase_deadline``."""
+    from live_runner import broker_reconciliation as broker_reconciliation_module
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    legacy_lots = 8
+    signals = [
+        _entry_signal(
+            DEPLOYMENT_ID,
+            qty=10.0,
+            broker_order_id=f"ord-{index}",
+            position_id=None,
+        )
+        for index in range(legacy_lots)
+    ]
+
+    class SlowToleranceAdapter(FakeHedgedAdapter):
+        # The tolerance read is the phase's per-lot cost and it is NOT a
+        # tracked broker read, so burning the window here leaves no in-flight
+        # read behind: the cause a later lot reports is the deadline itself,
+        # which is exactly the bound the cap test cannot reach.
+        def position_qty_tolerance(self, symbol: str) -> float:
+            time.sleep(0.06)
+            return 0.01
+
+    deployment = _deployment()
+    adapter = SlowToleranceAdapter(
+        positions=[_position_row(100 + index, 10.0) for index in range(legacy_lots)],
+        orders=[],
+        stops_supported=False,
+        position_targets={
+            signal_id: 100 + index for index, signal_id in enumerate(signals)
+        },
+    )
+    monkeypatch.setattr(
+        broker_reconciliation_module, "POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS", 0.30
+    )
+    monkeypatch.setattr(
+        broker_reconciliation_module, "BROKER_READ_TIMEOUT_SECONDS", 5.0
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    budgeted = [
+        finding
+        for finding in report.position_findings
+        if finding.kind == "position_attribution_unreadable"
+        and finding.detail.get("reason") == "resolver_budget_exhausted"
+    ]
+    assert budgeted
+    # The deadline, not the cap and not an in-flight read, is what tripped.
+    assert {
+        finding.detail["budget_cause"] for finding in budgeted
+    } == {"phase_deadline"}
+    # The lookups that did run are bounded by the window, not by the cap.
+    assert len(adapter.resolve_calls) < MAX_POSITION_RESOLVER_LOOKUPS
+    # Fail closed: the budget-skipped lots stay unverified.
+    assert report.ok is False
+
+
 def test_a_timestamp_bearing_error_text_does_not_re_page(
     isolated_db, tmp_path, caplog, monkeypatch
 ) -> None:
