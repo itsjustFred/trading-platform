@@ -84,7 +84,12 @@ Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
   re-scales quantities without re-imposing an aggregate cap, so the
   declared ceiling would apply per symbol rather than to the basket. Use
   expand mode or drop the caps until an account-level cap exists (#556).
-  `max_leverage` and `max_position_exposure_pct` are not refused but are
+  The same refusal is enforced for **every** multi-symbol run at the
+  shared request→config builder (`runner.run_request::build_backtest_config`),
+  so `runner.cli run --symbols A B` and any other entry point that carries
+  the caps refuses them the same way before the engine runs; a single
+  symbol keeps accepting them. `max_leverage` and
+  `max_position_exposure_pct` are not refused but are
   likewise enforced **per symbol** in a together basket, not across it
   (see `docs/sizing-semantics.md`, "Per symbol, not per account").
 - `strategy` must resolve to a **registered strategy under `strategies/`**:

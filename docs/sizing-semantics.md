@@ -103,7 +103,12 @@ documented here.
   `fixed_risk_max_total_exposure`). `None` on either field means UNCAPPED —
   the settled parity-safe default, because the MT5 EA the protocol mirrors
   applies neither cap; setting a
-  field opts that one cap back in. `fixed_risk_amount = 0` is the #170
+  field opts that one cap back in. Both fields are **refused on
+  multi-symbol runs** (`runner.run_request::build_backtest_config`, the
+  seam `runner.cli run`, `run_job` and the grid/matrix/walk-forward
+  builders share): each symbol gets its own engine and `RiskEngine`, so
+  the ceiling would bind per symbol rather than to the basket (#556).
+  `fixed_risk_amount = 0` is the #170
   "off" idiom: the order falls through to pct sizing like an absent key,
   while NaN/inf/negative amounts raise `ValueError`. Open
   risk is measured in account currency: each position contributes
