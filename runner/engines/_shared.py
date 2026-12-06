@@ -218,10 +218,11 @@ def intrabar_price(row: Any, column: str) -> float | None:
     """OHLC cell on an intrabar sub-bar: ``None`` when unpriced, else finite.
 
     The intrabar walks document an unpriced sub-bar as "no chronology" — the
-    caller falls back or skips rather than trading a fabricated price — so a
-    missing/NaN cell returns ``None``. Booleans, ``+/-inf`` and unreadable
-    cells are corrupt data, not absence, and raise like :func:`bar_price`
-    (#615).
+    caller falls back or skips rather than trading a fabricated price — so
+    a NaN cell returns ``None``; an absent column stays loud (it was a
+    KeyError/TypeError under the earlier ``float()`` reads, not "unpriced").
+    Booleans, ``+/-inf`` and unreadable cells are corrupt data, not
+    absence, and raise like :func:`bar_price` (#615).
     """
     raw = _row_cell(row, column)
     if raw is None:
@@ -274,7 +275,10 @@ def has_ask_side(row: Any) -> bool:
     A two-sided feed's canonical OHLC is the BID book and the ``ask_*``
     columns are the other side of the quote; their presence is what makes the
     engine fill and trigger on the side a real order would hit. A row without
-    them (yfinance, Alpaca, dolthub, ...) has ask == bid.
+    them (yfinance, Alpaca, dolthub, ...) has ask == bid. A present-but-corrupt
+    ``ask_*`` cell (boolean, unparseable) raises here via :func:`_row_value`
+    rather than counting as absent; :func:`frame_has_ask_side` is the
+    frame-level presence probe and documents why it stays coarser.
     """
     return any(_row_value(row, column) is not None for column in ASK_COLUMNS)
 
