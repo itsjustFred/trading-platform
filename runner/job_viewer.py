@@ -367,7 +367,7 @@ def viewer_job_spec(
             data_dir=data_root,
             modeling_resolution=request.modeling_resolution or "open_close",
         )
-    except RuntimeError as exc:  # except-kind: best-effort - gap verdict keeps legacy path
+    except RuntimeError as exc:
         # ``check_backtest_data_gaps`` raises RuntimeError on coverage
         # failures; anything else (a bug in the check itself) propagates to
         # the caller's fallback catch with a full traceback instead of being
