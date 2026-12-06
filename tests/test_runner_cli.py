@@ -808,12 +808,31 @@ def test_cmd_run_survives_sqlite_persist_failure(monkeypatch, tmp_path: Path, ca
 
     assert output_path.is_file()
     assert any(record.levelname == "WARNING" and "database is locked" in record.message for record in caplog.records)
+    # The caveat is its own line. "Saved to:" stays a bare path, because the
+    # viewer's run task parses that exact prefix for the artifact path — a
+    # decorated path would parse as prose and drop the run's result link.
     assert any(
-        record.levelname == "INFO"
-        and "SQLite persistence failed" in record.message
-        and "Saved to:" in record.message
+        record.levelname == "WARNING"
+        and "the SQLite row is missing" in record.getMessage()
         for record in caplog.records
     )
+    saved_lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "INFO" and record.getMessage().startswith("Saved to: ")
+    ]
+    assert saved_lines == [f"Saved to: {output_path}"]
+
+    # The contract the viewer actually consumes: feeding the emitted line back
+    # through the run-task parser must still recover the artifact path.
+    import viewer.http_helpers as _vh
+
+    parsed = _vh._consume_backtest_line(
+        json.dumps({"message": saved_lines[0]}), output_path="", backtest_id=""
+    )
+    assert parsed is not None
+    assert parsed[2] == str(output_path)
+    assert parsed[3] == output_path.stem.removesuffix(".trades")
 
 
 def test_cmd_run_progress_stdout_emits_progress_lines(monkeypatch, tmp_path: Path, capsys):

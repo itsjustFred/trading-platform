@@ -97,6 +97,18 @@ def _resolve_backtests_dir(override: Path | None) -> Path:
     return Path(override) if override is not None else backtests_dir()
 
 
+def backtests_dir_for_data_dir(data_dir: Path) -> Path:
+    """The artifact directory a ``data_dir`` maps to, in the store's layout.
+
+    The store owns the ``backtests`` suffix, so a caller holding a data
+    directory (a restore target, a sandbox) resolves it here rather than
+    re-joining the suffix itself and drifting from where the snapshot and the
+    purge actually wrote. The store's own :data:`BACKTESTS_DIR` is the same
+    rule applied to ``shared.db.core.DATA_DIR`` at import time.
+    """
+    return Path(data_dir).expanduser().resolve() / "backtests"
+
+
 
 
 # The scalar stat columns, with the default each physically carries. `p_value` defaults to 1.0
@@ -465,12 +477,13 @@ def migrate_json_to_sqlite(*, skip_existing: bool = True) -> dict[str, int]:
     skipped instead of being re-written on every boot. Set ``skip_existing`` to
     false for an explicit repair/rebuild pass.
 
-    The per-file existence check lives inside the write transaction
-    (``only_if_absent``), not in a snapshot taken up front: a snapshot lets a
-    concurrent writer insert a row between the read and the write, and the
-    loop would then write it again. ``existing_ids`` is only the in-run cache
-    that keeps one pass from migrating the same id twice; the authoritative
-    check is transactional.
+    The authoritative per-file existence check lives inside the write
+    transaction (``only_if_absent``), so a row another writer inserted after
+    this pass started is still seen. ``existing_ids`` is seeded once as a
+    read-only fast path — without it a fully-migrated startup takes a write
+    lock per artifact — but it is only a cache: it can say "absent" for a row
+    that appeared since, and the transactional check is what refuses the
+    second write.
     """
     init_db()
     artifacts_dir = backtests_dir()
@@ -480,6 +493,14 @@ def migrate_json_to_sqlite(*, skip_existing: bool = True) -> dict[str, int]:
         return summary
 
     existing_ids: set[str] = set()
+    if skip_existing:
+        with get_session() as session:
+            rows = session.exec(select(BacktestRecord.id)).all()
+        existing_ids = {
+            row_id
+            for row in rows
+            if (row_id := _coerce_backtest_row_id(row)) is not None
+        }
 
     for path in sorted(artifacts_dir.glob(f"*{BACKTEST_TRADES_SUFFIX}")):
         summary["total"] += 1

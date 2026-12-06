@@ -2026,13 +2026,18 @@ def _load_base_backtest(backtest_id: str) -> BacktestResult:
     # id resolves to None instead of joining a path outside BACKTESTS_DIR.
     loaded = backtest_store.load(backtest_id, backtests_dir=BACKTESTS_DIR)
     if loaded is None:
-        # The resolved candidate stays in the message: an operator chasing a
-        # "not found" needs where the loader looked, not just the id. An
-        # unsafe/contained-refused id has no candidate at all — say that
-        # instead of inventing a path the store never resolved.
         resolved = backtest_store.artifact_path(backtest_id, backtests_dir=BACKTESTS_DIR)
-        detail = f" (looked at {resolved})" if resolved is not None else ""
-        raise FileNotFoundError(f"Base backtest {backtest_id!r} not found{detail}")
+        if resolved is None:
+            # No candidate exists: the id is outside the segment charset, so it
+            # was never loadable even before the store confined these reads.
+            # Say that rather than reporting a missing file, because the fix
+            # is at the boundary that accepted the id (the CLI's --result-id),
+            # not in the corpus.
+            raise FileNotFoundError(
+                f"Base backtest id {backtest_id!r} is not a valid artifact id "
+                "(expected a single segment of [A-Za-z0-9._-])"
+            )
+        raise FileNotFoundError(f"Base backtest {backtest_id!r} not found (looked at {resolved})")
     return loaded
 
 

@@ -79,7 +79,7 @@ from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_COST_PARAM_KEYS, slippage_declared
 from runner.stats import compute_stats_for_result
 from shared import backtest_store, ohlcv_store
-from shared.backtest_store import BACKTESTS_DIR
+from shared.backtest_store import BACKTESTS_DIR, backtests_dir_for_data_dir
 from shared.db import core as _db_core
 from shared.db.core import DB_FILENAME, get_session, init_db
 from shared.db.models import (
@@ -440,6 +440,19 @@ def _backup_json_files(backtests_dir: Path, backup_dir: Path) -> int:
     return copied
 
 
+def _corpus_json_dir(data_dir: Path) -> Path:
+    """The artifact directory a ``data_dir`` maps to, in the store's layout.
+
+    Not an ad-hoc ``data_dir / "backtests"`` join: the store owns that suffix
+    now, and this script's snapshot and purge both go through
+    ``BACKTESTS_DIR``. Deriving the restore target any other way would let the
+    restore write into a corpus that was never purged — and the restore
+    *unlinks* what the snapshot does not name, so a drifted root would delete
+    live artifacts.
+    """
+    return backtests_dir_for_data_dir(data_dir)
+
+
 def _restore_json_backups(backtests_dir: Path, backup_dir: Path) -> int:
     """Copy the snapshotted artifacts back and drop what the snapshot never had.
 
@@ -454,8 +467,13 @@ def _restore_json_backups(backtests_dir: Path, backup_dir: Path) -> int:
         return 0
     backtests_dir.mkdir(parents=True, exist_ok=True)
     snapshoted_names = {entry.name for entry in source_dir.glob(TRADES_JSON_GLOB)}
-    for stale in backtests_dir.glob(TRADES_JSON_GLOB):
+    for stale in sorted(backtests_dir.glob(TRADES_JSON_GLOB)):
         if stale.name not in snapshoted_names:
+            # Named, not silent: the purge ran before the snapshot's restore,
+            # so anything left here was written by the failed run. If a drifted
+            # root ever pointed this at a live corpus, the log says which files
+            # went.
+            print(f"Removing artifact the snapshot does not hold: {stale}")
             stale.unlink()
     restored = 0
     for path in sorted(source_dir.glob(TRADES_JSON_GLOB)):
@@ -532,9 +550,8 @@ def restore_backups(backup_dir: Path, *, data_dir: Path | None = None) -> tuple[
         print(f"Restoring SQLite snapshot: {backup_db}")
         _restore_sqlite_backup(db_path, backup_db)
         sqlite_restored = 1
-    json_restored = _restore_json_backups(
-        resolved_data_dir / "backtests", resolved_backup_dir
-    )
+    corpus_dir = _corpus_json_dir(resolved_data_dir)
+    json_restored = _restore_json_backups(corpus_dir, resolved_backup_dir)
     return sqlite_restored, json_restored
 
 

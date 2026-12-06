@@ -280,6 +280,28 @@ def _write_sizing_strategy(tmp_path: Path, parameters: dict) -> Path:
     return strategy_path
 
 
+def test_restore_json_backups_targets_the_stores_own_corpus_dir(
+    isolated_db, monkeypatch, tmp_path
+):
+    """The restore resolves its target the same way the purge did.
+
+    A ``data_dir / "backtests"`` join would drift from the store's
+    ``BACKTESTS_DIR`` for the live root, and the restore *unlinks* what the
+    snapshot does not name — so a drifted root would delete live artifacts.
+    """
+    from scripts import regenerate_backtests as script
+
+    # The layout rule, and the same one the store applies to its own
+    # DATA_DIR — the two agree, which is what keeps the restore pointed at
+    # the corpus the snapshot and the purge actually wrote.
+    assert script._corpus_json_dir(script.DATA_DIR) == Path(script.DATA_DIR) / "backtests"
+    assert script._corpus_json_dir(script.DATA_DIR) == script.BACKTESTS_DIR
+
+    other = tmp_path / "other-data"
+    other.mkdir(parents=True, exist_ok=True)
+    assert script._corpus_json_dir(other) == other.resolve() / "backtests"
+
+
 def test_restore_json_backups_removes_artifacts_the_snapshot_never_had(
     isolated_db, monkeypatch, tmp_path
 ):
