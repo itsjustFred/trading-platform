@@ -62,6 +62,7 @@ ALPACA_OVERRIDES = frozenset(
         "connect",
         "disconnect",
         "exit_qty_step",
+        "flatten_symbols",
         "get_balance",
         "get_market_data",
         "get_max_leverage",
@@ -123,6 +124,7 @@ CTRADER_OVERRIDES = frozenset(
         "connect",
         "disconnect",
         "exit_qty_step",
+        "flatten_symbols",
         "get_balance",
         "get_equity",
         "get_market_data",
@@ -236,6 +238,7 @@ def test_real_adapter_member_matches_the_declared_default_matrix(
         lambda a: a.list_reconciliation_orders(),
         lambda a: a.get_order_state("ord-1"),
         lambda a: a.amend_protective_stop(_STOP, 90.0),
+        lambda a: a.flatten_symbols(["AAPL"]),
     ],
     ids=[
         "disconnect",
@@ -249,6 +252,7 @@ def test_real_adapter_member_matches_the_declared_default_matrix(
         "list_reconciliation_orders",
         "get_order_state",
         "amend_protective_stop",
+        "flatten_symbols",
     ],
 )
 def test_base_default_async_capability_raises_not_implemented(call: Any) -> None:

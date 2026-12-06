@@ -1061,6 +1061,25 @@ class BaseLiveAdapter(ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} cannot close positions")
 
+    async def flatten_symbols(self, symbols: Collection[str]) -> ControlOutcome:
+        """Cancel every working order on ``symbols`` and close their positions.
+
+        The netted shared-account counterpart of :meth:`close_all_positions`
+        (#422): on an account that cannot prove per-position ownership a
+        stopped deployment may only touch the symbols no other deployment
+        trades, so the sweep is scoped by symbol - every working order on a
+        named symbol is cancelled (position protections included, exactly as
+        the account-wide flatten's per-symbol pass does) and the symbol's
+        net position is closed. Every other symbol on the account is
+        untouched. A symbol that still has a working order or an open
+        position afterwards is reported in the outcome, so the caller can
+        refuse the enforcement stamp. Raises NotImplementedError when the
+        broker cannot scope a flatten to named symbols.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot flatten named symbols"
+        )
+
     async def resolve_owned_positions(
         self, owned_entry_signal_ids: Collection[str]
     ) -> OwnedPositionsResolution:
