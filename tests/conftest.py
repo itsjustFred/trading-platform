@@ -267,9 +267,10 @@ REAL_DATA_DIRS_ENV_VAR = "TP_TEST_REAL_DATA_DIRS"
 CHILD_ENV_OVERRIDES_ENV_VAR = "TP_TEST_CHILD_ENV"
 #: The explicit opt-in ``sandboxed_env(allow_unguarded_child=True)`` writes for
 #: a child that must run a script the guards cannot load - the workflow-step
-#: system-``python3`` scripts. Set, the shim warns once on stderr and lets the
-#: child run with no audit hook, no ``.env`` redirect and no network guard;
-#: unset, every child whose guard import fails exits 70 (#597).
+#: system-``python3`` scripts. Set, the shim warns once on stderr and lets that
+#: one child run with no audit hook, no ``.env`` redirect and no network guard;
+#: it drops the variable on entry, so no grandchild inherits the pass. Unset,
+#: every child whose guard import fails exits 70 (#597).
 CHILD_ALLOW_UNGUARDED_ENV_VAR = "TP_TEST_CHILD_ALLOW_UNGUARDED"
 CHILD_ALLOW_UNGUARDED_FLAG_VALUE = "1"
 CHILD_MARKER_ENV_VARS = frozenset(
@@ -716,7 +717,9 @@ def sandboxed_env(
     for a test that deliberately runs such system-python scripts: the shim
     then warns once on stderr and lets the child run with NO audit hook, NO
     ``.env`` redirect and NO network guard, so the opting test must not let
-    that child import repo code that reads ``.env`` or reach the network.
+    that child import repo code that reads ``.env`` or reach the network. The
+    opt-in covers that one process only: the shim drops the variable on entry,
+    so a grandchild it starts is guarded - and exits 70 - like any other.
 
     ``shares_sandbox=False`` is for a child that runs the repo's own suite as a
     pytest process: such a child loads this conftest through pytest, and sharing
@@ -803,9 +806,10 @@ def sandboxed_env(
     # Sorted, so the encoding is deterministic; consumers still treat it as a set.
     env[REAL_DATA_DIRS_ENV_VAR] = json.dumps(sorted(str(root) for root in _REAL_DATA_DIRS))
     if allow_unguarded_child:
-        # Read only inside the shim's failed-guard branch: a guarded child
-        # never consults it, and it is not allowlisted, so it cannot leak into
-        # a grandchild's own sandboxed_env() unless that call opts in too.
+        # The shim pops it at startup and keeps the value in memory, so the opt-in
+        # covers the one process this call hands the environment to and no
+        # grandchild inherits it; it is not allowlisted either, so a child's own
+        # sandboxed_env() cannot pick it back up.
         env[CHILD_ALLOW_UNGUARDED_ENV_VAR] = CHILD_ALLOW_UNGUARDED_FLAG_VALUE
     if shares_sandbox:
         # The sharing flag is what makes the child inherit this session's directories instead
