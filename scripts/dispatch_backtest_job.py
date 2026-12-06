@@ -86,9 +86,17 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 #: ``job.json``, so a run killed mid-write leaves a partial directory
 #: that carries neither marker — globbing only for dirs that already have
 #: one of the two would copy it into ``--out`` unverified (#604).
+_JOB_JSON_NAME = "job.json"
+_RESULT_JSON_NAME = "result.json"
 _JOB_OUTPUT_NAMES = frozenset(
-    {"job.json", "result.json", "stats.json", "trades.parquet"}
+    {
+        _JOB_JSON_NAME,
+        _RESULT_JSON_NAME,
+        "stats.json",
+        "trades.parquet",
+    }
 )
+_RESULT_MARKER_NAMES = (_JOB_JSON_NAME, _RESULT_JSON_NAME)
 
 
 def _gh(args: list[str]) -> str:
@@ -236,29 +244,15 @@ def _download(run_id: int, out_dir: Path, repo: str, spec: JobSpec) -> Path:
     return out_dir
 
 
-def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
-    """Fail loudly on a partial or foreign downloaded result tree.
+def _result_dirs_in(root: Path) -> set[Path]:
+    """Return the result directories of a downloaded artifact.
 
-    The correlation id already ties the artifact to this dispatch, but the
-    check is cheap insurance against a mislabeled or hand-copied result
-    tree: EVERY directory holding ``run_job`` output files must carry both
-    ``job.json`` and ``result.json`` (a run killed mid-write leaves partial
-    directories that carry neither — #604), and every ``job.json`` under
-    ``root`` must re-validate to a job ``expand_jobs(spec)`` produces.
-    Both sides are compared as canonical ``model_dump_json`` payloads, the
-    same serialization ``run_job`` writes. Runs on the extracted artifact
-    inside the temp dir, before anything is copied into ``--out``.
+    The artifact is an allowlist, not a glob: ``summary.json`` at the root
+    and the ``run_job`` output names one level down, nothing else. A temp
+    file a killed write left behind, a nested or foreign file would
+    otherwise be copied into ``--out`` unverified (#604). Every child
+    directory is a result directory.
     """
-    expected = {
-        job.model_dump_json(by_alias=True) for job in expand_jobs(spec)
-    }
-    # The artifact is an allowlist, not a glob: summary.json at the root and
-    # the run_job output names one level down, nothing else. A temp file a
-    # killed write left behind, a nested or foreign file would otherwise be
-    # copied into --out unverified (#604). Every child directory is a result
-    # directory and must carry both job.json and result.json — a partial
-    # tree killed before either marker was written is just as unverified as
-    # one killed between them.
     result_dirs: set[Path] = set()
     for path in sorted(root.rglob("*")):
         relative = path.relative_to(root)
@@ -274,10 +268,34 @@ def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
             f"downloaded artifact holds an unexpected file {relative} — "
             "refusing to keep an unverified partial or foreign tree"
         )
-    for directory in sorted(result_dirs):
+    return result_dirs
+
+
+def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
+    """Fail loudly on a partial or foreign downloaded result tree.
+
+    The correlation id already ties the artifact to this dispatch, but the
+    check is cheap insurance against a mislabeled or hand-copied result
+    tree: the artifact is an allowlist (``summary.json`` at the root and
+    the ``run_job`` output names one level down — anything else is
+    refused), and every result directory must carry both ``job.json`` and
+    ``result.json`` (a run killed mid-write leaves partial directories
+    that carry neither — #604). Every ``job.json`` under ``root`` must
+    re-validate to a job ``expand_jobs(spec)`` produces.
+    Both sides are compared as canonical ``model_dump_json`` payloads, the
+    same serialization ``run_job`` writes. Runs on the extracted artifact
+    inside the temp dir, before anything is copied into ``--out``.
+    """
+    expected = {
+        job.model_dump_json(by_alias=True) for job in expand_jobs(spec)
+    }
+    # Every result directory must carry both job.json and result.json — a
+    # partial tree killed before either marker was written is just as
+    # unverified as one killed between them (#604).
+    for directory in sorted(_result_dirs_in(root)):
         missing = [
             name
-            for name in ("job.json", "result.json")
+            for name in _RESULT_MARKER_NAMES
             if not (directory / name).is_file()
         ]
         if missing:
@@ -286,7 +304,7 @@ def _verify_downloaded_jobs(root: Path, spec: JobSpec) -> None:
                 f"has no {' or '.join(missing)} — refusing to keep "
                 "an unverified partial tree"
             )
-        job_json = directory / "job.json"
+        job_json = directory / _JOB_JSON_NAME
         try:
             payload = json.loads(job_json.read_text(encoding="utf-8"))
             canonical = JobSpec.model_validate(payload).model_dump_json(
