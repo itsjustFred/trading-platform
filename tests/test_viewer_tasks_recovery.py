@@ -368,3 +368,68 @@ def test_every_helpers_lookup_resolves_on_http_helpers():
 
     missing = sorted(name for name in looked_up if not hasattr(http_helpers, name))
     assert missing == []
+
+
+def test_backtest_recovery_spec_round_trips_cost_fields():
+    """#635: a recovered/restarted backtest keeps its explicit cost fields."""
+    from viewer.tasks import recovery
+
+    costs = {
+        "fees": {"rate": 0.001, "flat_per_trade": 0.5},
+        "slippage": "bps",
+        "slippage_bps": 5.0,
+        "slippage_default_bps": 2.0,
+    }
+    spec = {
+        "version": 1,
+        "kind": "backtest",
+        "operation": "run",
+        "parameters": {"strategy": "demo", "symbols": ["AAPL"], **costs},
+    }
+    parsed = recovery.parse_recovery_spec({"task_spec": spec}, "backtest")
+    assert parsed is not None
+    request = recovery.backtest_request_from_recovery_spec(parsed)
+    assert request.fees == costs["fees"]
+    assert request.slippage == "bps"
+    assert request.slippage_bps == 5.0
+    assert request.slippage_default_bps == 2.0
+
+
+def test_backtest_recovery_spec_without_cost_fields_has_none():
+    from viewer.tasks import recovery
+
+    parsed = recovery.parse_recovery_spec(
+        {
+            "task_spec": {
+                "version": 1,
+                "kind": "backtest",
+                "operation": "run",
+                "parameters": {"strategy": "demo", "symbols": ["AAPL"]},
+            }
+        },
+        "backtest",
+    )
+    assert parsed is not None
+    request = recovery.backtest_request_from_recovery_spec(parsed)
+    assert request.fees is None
+    assert request.slippage is None
+    assert request.slippage_bps is None
+    assert request.slippage_default_bps is None
+
+
+@pytest.mark.parametrize("field", ["slippage_bps", "slippage_default_bps"])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1.0, True, "x"])
+def test_backtest_request_rejects_invalid_cost_fields(field, bad):
+    from viewer.tasks import recovery
+
+    with pytest.raises(ValueError):
+        recovery.backtest_request_from_recovery_spec(
+            {
+                "parameters": {
+                    "strategy": "demo",
+                    "engine": "native",
+                    "symbols": ["AAPL"],
+                    field: bad,
+                }
+            }
+        )

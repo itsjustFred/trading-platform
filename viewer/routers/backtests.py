@@ -53,6 +53,7 @@ from runner.grid_identity import (
     data_staleness_reason,
     read_identity,
 )
+from runner.job_viewer import legacy_cost_parameters
 from shared.backtest_store import (
     list_backtest_fingerprint_rows,
 )
@@ -2601,6 +2602,14 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
     risk_pct = payload.risk_per_trade_pct
     max_position_pct = payload.max_position_pct
     max_leverage = payload.max_leverage
+    # #635: explicit cost declarations, validated (and checked against
+    # ``parameters``) by ``BacktestRunRequest``; ``None`` = not declared.
+    cost_fields: dict[str, Any] = {
+        "fees": payload.fees,
+        "slippage": payload.slippage,
+        "slippage_bps": payload.slippage_bps,
+        "slippage_default_bps": payload.slippage_default_bps,
+    }
     modeling_resolution = str(
         payload.modeling_resolution or payload.intrabar_resolution or "open_close"
     )
@@ -2652,6 +2661,7 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
         "modeling_resolution": payload.modeling_resolution,
         "intrabar_resolution": payload.intrabar_resolution,
         "parameters": dict(params),
+        **cost_fields,
     }
     _vh._update_task_fields(
         task_id,
@@ -2690,8 +2700,12 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
             cmd.extend(["--start", start])
         if end:
             cmd.extend(["--end", end])
-        if params:
-            cmd.extend(["--params", json.dumps(params)])
+        # #635: the cost fields ride into ``--params`` under the engine's
+        # cost keys (the legacy path's only cost channel); with none set
+        # this is ``params`` unchanged.
+        cli_params = legacy_cost_parameters(params, **cost_fields)
+        if cli_params:
+            cmd.extend(["--params", json.dumps(cli_params)])
         if risk_pct is not None:
             cmd.extend(["--risk-pct", str(risk_pct)])
         if max_position_pct is not None:
@@ -2731,6 +2745,7 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
                     max_leverage=max_leverage,
                     modeling_resolution=modeling_resolution,
                     parameters=params,
+                    **cost_fields,
                 ),
                 data_dir=str(_vh.DATA_DIR),
                 strategies_dir=_vh.STRATEGIES_DIR,

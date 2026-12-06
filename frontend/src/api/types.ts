@@ -53,6 +53,13 @@ export interface RunBacktestRequest {
   max_leverage?: number;
   modeling_resolution?: string;
   parameters?: Record<string, number | string>;
+  /** Explicit cost declarations (#635), shaped like the job spec's cost
+   * fields. Omit for today's behaviour; declaring the same cost in
+   * `parameters` too is refused with a 422. */
+  fees?: "zero" | { rate?: number; flat_per_trade?: number };
+  slippage?: "none" | "zero" | "spread" | "bps" | "auto";
+  slippage_bps?: number;
+  slippage_default_bps?: number;
 }
 
 export interface RunBacktestResponse {

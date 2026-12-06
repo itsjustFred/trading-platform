@@ -28,6 +28,7 @@ import viewer.routers.data
 import viewer.routers.optimizations
 import viewer.routers.portfolios
 import viewer.routers.services
+from runner.job import JobSpec
 from shared import ohlcv_store
 from shared.models import (
     BacktestMeta,
@@ -4543,6 +4544,13 @@ def test_legacy_command_covers_every_gate_request_field(
         "max_leverage": "--max-leverage",
         "modeling_resolution": "--intrabar-resolution",
         "parameters": "--params",
+        # #635: the cost fields have no dedicated CLI flag on this path —
+        # they are laid into ``--params`` under the engine's cost keys (see
+        # ``test_backtest_run_cost_fields_reach_both_dispatch_paths``).
+        "fees": "--params",
+        "slippage": "--params",
+        "slippage_bps": "--params",
+        "slippage_default_bps": "--params",
     }
     fields = set(ViewerJobSpecRequest.__dataclass_fields__)
     assert set(expected_flags) == fields, (
@@ -4569,6 +4577,265 @@ def test_legacy_command_covers_every_gate_request_field(
         "fast_length": 7,
         "slow_length": 33,
     }
+
+
+_RUN_COST_BODY = {
+    "fees": {"rate": 0.001, "flat_per_trade": 0.5},
+    "slippage": "bps",
+    "slippage_bps": 5.0,
+    "slippage_default_bps": 2.0,
+}
+
+
+def _post_cost_run(viewer_client, monkeypatch, tmp_path, *, symbols, body):
+    spec_sink: list[dict] = []
+    viewer_app_module, captured_cmd = _viewer_backtest_dispatch_setup(
+        monkeypatch, tmp_path, symbols=symbols, spec_sink=spec_sink
+    )
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": symbols,
+            "timeframe": "1h",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+            "capital": 100000,
+            **body,
+        },
+    )
+    assert response.status_code == 202, response.text
+    task = _wait_for_viewer_task(viewer_app_module, response.json()["task_id"])
+    assert task["status"] == "completed", task.get("error")
+    return captured_cmd, spec_sink, viewer_app_module, task
+
+
+def test_backtest_run_cost_fields_reach_both_dispatch_paths(
+    viewer_client, monkeypatch, tmp_path
+):
+    """#635: the explicit cost fields land on the job-spec cost fields on
+    the ``runner.job_viewer`` path and on the matching ``--params`` keys on
+    the legacy ``runner.cli run`` path, and both resolve the same engine
+    parameters."""
+    from runner import job as job_module
+    from runner.engines.base import resolve_strategy_parameters
+
+    # Spec-expressible: one symbol.
+    spec_cmd, specs, _app, _task = _post_cost_run(
+        viewer_client,
+        monkeypatch,
+        tmp_path / "spec",
+        symbols=["PARITY"],
+        body={"parameters": {"fast_length": 7}, **_RUN_COST_BODY},
+    )
+    assert spec_cmd[:4] == [sys.executable, "-u", "-m", "runner.job_viewer"]
+    spec = specs[0]
+    assert spec["fees"] == {"rate": 0.001, "flat_per_trade": 0.5}
+    assert spec["slippage"] == "bps"
+    assert spec["slippage_bps"] == 5.0
+    assert spec["slippage_default_bps"] == 2.0
+    # Costs ride the dedicated spec fields; ``params`` stays the strategy's.
+    assert spec["params"] == {"fast_length": 7}
+
+    # Legacy: two symbols are not spec-expressible.
+    legacy_cmd, legacy_specs, _app, _task = _post_cost_run(
+        viewer_client,
+        monkeypatch,
+        tmp_path / "legacy",
+        symbols=["PARITY", "OTHER"],
+        body={"parameters": {"fast_length": 7}, **_RUN_COST_BODY},
+    )
+    assert legacy_cmd[:4] == [sys.executable, "-u", "-m", "runner.cli"]
+    assert not legacy_specs
+    legacy_params = json.loads(_cmd_flag_value(legacy_cmd, "--params"))
+    assert legacy_params == {
+        "fast_length": 7,
+        "fee_rate": 0.001,
+        "fee_flat_per_trade": 0.5,
+        "slippage": "bps",
+        "slippage_bps": 5.0,
+        "slippage_default_bps": 2.0,
+    }
+
+    job = job_module.expand_jobs(JobSpec.model_validate(spec))[0]
+    strategy_path = tmp_path / "spec" / "strategies" / "demo_strategy" / "demo_strategy.py"
+    assert job_module._engine_parameters(job, strategy_path) == resolve_strategy_parameters(
+        strategy_path, legacy_params
+    )
+
+
+def test_backtest_run_without_cost_fields_keeps_params_and_spec_unchanged(
+    viewer_client, monkeypatch, tmp_path
+):
+    """#635 default differential: with the new fields omitted, a cost key in
+    ``parameters`` still rides verbatim on both paths and the emitted spec
+    carries no cost declaration — byte-identical to the pre-#635 dispatch."""
+    params = {"fast_length": 7, "fee_rate": 0.001}
+    spec_cmd, specs, _app, _task = _post_cost_run(
+        viewer_client,
+        monkeypatch,
+        tmp_path / "spec",
+        symbols=["PARITY"],
+        body={"parameters": params},
+    )
+    assert spec_cmd[:4] == [sys.executable, "-u", "-m", "runner.job_viewer"]
+    assert specs[0]["params"] == params
+    for key in ("fees", "slippage", "slippage_bps", "slippage_default_bps"):
+        assert specs[0][key] is None
+
+    legacy_cmd, _specs, _app, _task = _post_cost_run(
+        viewer_client,
+        monkeypatch,
+        tmp_path / "legacy",
+        symbols=["PARITY", "OTHER"],
+        body={"parameters": params},
+    )
+    assert legacy_cmd[:4] == [sys.executable, "-u", "-m", "runner.cli"]
+    assert json.loads(_cmd_flag_value(legacy_cmd, "--params")) == params
+    # No cost flags appear on the legacy command when no cost field is set.
+    assert not any(flag.startswith(("--fee", "--slippage")) for flag in legacy_cmd)
+
+
+def test_backtest_run_cost_fields_survive_recovery_round_trip(
+    viewer_client, monkeypatch, tmp_path
+):
+    """#635: the task's restart config/spec carries the cost fields so a
+    restarted or recovered backtest re-runs with the same declaration."""
+    from viewer.tasks import recovery
+
+    _cmd, _specs, _app, task = _post_cost_run(
+        viewer_client,
+        monkeypatch,
+        tmp_path,
+        symbols=["PARITY"],
+        body=_RUN_COST_BODY,
+    )
+    stored = viewer.http_helpers.DATA_TASKS[task["id"]]
+    for source in (stored["restart_config"], stored["task_spec"]["parameters"]):
+        assert source["fees"] == {"rate": 0.001, "flat_per_trade": 0.5}
+        assert source["slippage"] == "bps"
+        assert source["slippage_bps"] == 5.0
+        assert source["slippage_default_bps"] == 2.0
+    parsed = recovery.parse_recovery_spec(
+        {"task_spec": stored["task_spec"]}, "backtest"
+    )
+    assert parsed is not None
+    request = recovery.backtest_request_from_recovery_spec(parsed)
+    assert request.fees == {"rate": 0.001, "flat_per_trade": 0.5}
+    assert request.slippage == "bps"
+    assert request.slippage_bps == 5.0
+    assert request.slippage_default_bps == 2.0
+
+
+@pytest.mark.parametrize(
+    ("body", "needle"),
+    [
+        ({"slippage_bps": -1.0}, "slippage_bps"),
+        ({"slippage_default_bps": -0.5}, "slippage_default_bps"),
+        ({"fees": {"rate": -0.001}}, "fees"),
+        ({"fees": {"flat_per_trade": -1.0}}, "fees"),
+        ({"fees": {"commission": 1.0}}, "fees"),
+        ({"fees": {}}, "fees"),
+        ({"fees": "free"}, "fees"),
+        ({"fees": 5}, "fees"),
+        ({"slippage": "magic"}, "slippage"),
+        ({"slippage_bps": True}, "slippage_bps"),
+        ({"slippage": "none", "slippage_bps": 5.0}, "slippage"),
+        ({"slippage": "zero", "slippage_bps": 5.0}, "slippage"),
+        ({"slippage": "auto", "slippage_bps": 5.0}, "slippage"),
+    ],
+)
+def test_backtest_run_refuses_invalid_cost_fields_with_422(
+    viewer_client, monkeypatch, tmp_path, body, needle
+):
+    _viewer_backtest_dispatch_setup(monkeypatch, tmp_path, symbols=["PARITY"])
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": ["PARITY"],
+            "timeframe": "1h",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+            **body,
+        },
+    )
+    assert response.status_code == 422, response.text
+    assert needle in response.text
+    assert viewer.http_helpers.DATA_TASKS == {}
+
+
+@pytest.mark.parametrize(
+    ("body", "key"),
+    [
+        ({"fees": {"rate": 0.001}, "parameters": {"fee_rate": 0.001}}, "fee_rate"),
+        ({"fees": "zero", "parameters": {"fees": "zero"}}, "fees"),
+        (
+            {"fees": {"rate": 0.001}, "parameters": {"fee_flat_per_trade": 1.0}},
+            "fee_flat_per_trade",
+        ),
+        ({"slippage": "bps", "parameters": {"slippage": "none"}}, "slippage"),
+        ({"slippage_bps": 5.0, "parameters": {"slippage_bps": 3.0}}, "slippage_bps"),
+        (
+            {"slippage_default_bps": 5.0, "parameters": {"slippage_default_bps": 3.0}},
+            "slippage_default_bps",
+        ),
+    ],
+)
+def test_backtest_run_refuses_cost_field_conflicting_with_parameters(
+    viewer_client, monkeypatch, tmp_path, body, key
+):
+    """#635: a cost declared both as a field and inside ``parameters`` is
+    refused (neither silently wins), even when the values are equal."""
+    _viewer_backtest_dispatch_setup(monkeypatch, tmp_path, symbols=["PARITY"])
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy",
+            "engine": "native",
+            "symbols": ["PARITY"],
+            "timeframe": "1h",
+            "start": "2024-01-01",
+            "end": "2024-01-20",
+            **body,
+        },
+    )
+    assert response.status_code == 422, response.text
+    assert key in response.text
+    assert "already set in parameters" in response.text
+    assert viewer.http_helpers.DATA_TASKS == {}
+
+
+@pytest.mark.parametrize("field", ["slippage_bps", "slippage_default_bps"])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_backtest_run_request_refuses_non_finite_cost_fields(field, bad):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        viewer.http_helpers.BacktestRunRequest(
+            strategy="demo", symbols=["AAPL"], **{field: bad}
+        )
+
+
+@pytest.mark.parametrize("key", ["rate", "flat_per_trade"])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_backtest_run_request_refuses_non_finite_fee_values(key, bad):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        viewer.http_helpers.BacktestRunRequest(
+            strategy="demo", symbols=["AAPL"], fees={key: bad}
+        )
+
+
+def test_backtest_run_request_cost_fields_default_to_none():
+    request = viewer.http_helpers.BacktestRunRequest(strategy="demo", symbols=["AAPL"])
+    assert request.fees is None
+    assert request.slippage is None
+    assert request.slippage_bps is None
+    assert request.slippage_default_bps is None
 
 
 def test_emit_progress_stdout_round_trips_through_runner_stage_parser(capsys):
