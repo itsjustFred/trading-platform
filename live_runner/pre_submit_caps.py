@@ -95,6 +95,7 @@ from live_runner.exit_signals import is_exit_order, round_exit_qty_down
 from risk.live import entry_gate_settings, resolve_live_levels
 from shared.logging import get_logger
 from shared.models import LiveDeploymentConfig, LiveSignal
+from shared.money import MoneyParseError, is_bool_value, parse_money
 
 if TYPE_CHECKING:
     from risk.config import RiskConfig
@@ -153,7 +154,7 @@ class PreSubmitCapSettings:
 
 
 def _cap_number(raw: Any, *, key: str) -> float:
-    if raw is None or isinstance(raw, bool):
+    if raw is None or is_bool_value(raw):
         raise ValueError(f"{key} must be a number, got {raw!r}")
     try:
         value = float(raw)
@@ -329,7 +330,7 @@ async def _record_cap_audit(
 ) -> None:
     """Append a cap decision to the live audit trail; never masks it."""
     try:
-        from shared.database import record_live_control_audit
+        from live_runner.control_state import record_live_control_audit
 
         await asyncio.to_thread(
             record_live_control_audit,
@@ -367,13 +368,32 @@ async def safe_max_leverage(adapter: BaseLiveAdapter, symbol: str) -> float | No
         return None
     if value is None:
         return None
-    try:
-        leverage = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(leverage) or leverage <= 0:
+    leverage = _usable_cap_number(value)
+    if leverage is None or leverage <= 0:
+        logger.warning(
+            "Max leverage is present but unusable; treating it as unknown (1x)",
+            extra={"data": {"symbol": symbol, "value": repr(value)}},
+        )
         return None
     return leverage
+
+
+def _usable_cap_number(value: Any) -> float | None:
+    """A present broker/setting figure as a usable non-negative float.
+
+    ``None`` covers every unusable reading — boolean (``float(True)`` is
+    ``1.0``), unparseable, non-finite or negative — so callers degrade
+    through their documented fallback; the caller logs the raw value.
+    Callers' remaining ``<= 0``/``< 0`` checks only ever see zero: a
+    negative never reaches them (code-review on #601).
+    """
+    if is_bool_value(value):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
 
 
 async def _safe_used_margin(adapter: BaseLiveAdapter) -> float | None:
@@ -390,18 +410,19 @@ async def _safe_used_margin(adapter: BaseLiveAdapter) -> float | None:
     except NotImplementedError:
         return None
     except Exception as exc:  # except-kind: money-decision
-        logger.debug(
+        logger.warning(
             "Used-margin lookup raised; treating it as unknown (refuse)",
             extra={"data": {"error": repr(exc)}},
         )
         return None
     if value is None:
         return None
-    try:
-        margin = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(margin) or margin < 0:
+    margin = _usable_cap_number(value)
+    if margin is None or margin < 0:
+        logger.warning(
+            "Used margin is present but unusable; treating it as unknown (refuse)",
+            extra={"data": {"value": repr(value)}},
+        )
         return None
     return margin
 
@@ -419,10 +440,35 @@ def _adapter_qty_step(adapter: BaseLiveAdapter, symbol: str) -> float | None:
     if not adapter_implements(adapter, BaseLiveAdapter.exit_qty_step):
         return None
     try:
-        step = float(adapter.exit_qty_step(symbol))
+        step_raw = adapter.exit_qty_step(symbol)
     except (TypeError, ValueError, OverflowError):
         return None
-    return step if math.isfinite(step) and step > 0 else None
+    # (#601) a boolean is not a step — ``float(True)`` is ``1.0``. ``None`` is
+    # safe HERE (unlike the exit-side floor in ``daemon``): the adapter's own
+    # submit-time conversion stays authoritative for entries, so an
+    # unreadable step degrades to "no pre-floor", never to a guessed 1.0.
+    step = _usable_cap_number(step_raw)
+    if step is None or step <= 0:
+        if step_raw is not None:
+            logger.warning(
+                "Adapter qty step is present but unusable; treating it as unreported",
+                extra={"data": {"symbol": symbol, "value": repr(step_raw)}},
+            )
+        return None
+    return step
+
+
+def _broker_number(value: Any, field: str) -> float:
+    """One broker-supplied figure as a float; ``parse_money`` refuses first.
+
+    (#601) ``float(True)`` is ``1.0`` — a boolean pip value or equity used to
+    pass the finite checks and compute caps on fabricated figures (a $1
+    pip_value understates notional ~1000x and lifts the leverage ceiling).
+    """
+    try:
+        return parse_money(value)
+    except MoneyParseError as exc:
+        raise MoneyParseError(f"{field} must be a number, got {value!r}") from exc
 
 
 async def _verify_broker_facts(
@@ -490,8 +536,8 @@ async def _verify_broker_facts(
     try:
         bid, ask = validate_live_quote_prices(quote, symbol=signal.symbol)
         quote_price = ask if signal.action == "buy" else bid
-        pip = float(pip_value.value)
-        equity_value = float(equity)
+        pip = _broker_number(pip_value.value, "pip value")
+        equity_value = _broker_number(equity, "account equity")
     except (ValueError, TypeError, AttributeError) as exc:
         await fail("broker_facts_unusable", str(exc))
     if not math.isfinite(pip) or pip <= 0:

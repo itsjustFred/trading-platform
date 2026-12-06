@@ -27,8 +27,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlmodel import SQLModel
 
 from live_runner import daemon_cli
+from shared.db import core as _db_core
 from shared.single_instance import (
     SingleInstanceError,
     SingleInstanceLock,
@@ -55,7 +57,6 @@ def tmp_data_dir(tmp_path: Path) -> Any:
 
 def _spy_on_migrations(monkeypatch: Any) -> list[str]:
     """Fail any test whose path reaches the database migrations, and record the attempt."""
-    import shared.database as database
 
     calls: list[str] = []
 
@@ -66,9 +67,23 @@ def _spy_on_migrations(monkeypatch: Any) -> list[str]:
 
         return _record
 
-    monkeypatch.setattr(database, "init_db", _spy("init_db"))
-    monkeypatch.setattr(database, "_migrate_schema", _spy("_migrate_schema"))
-    monkeypatch.setattr(database.SQLModel.metadata, "create_all", _spy("metadata.create_all"))
+    monkeypatch.setattr(_db_core, "init_db", _spy("init_db"))
+    import live_runner.accounts_store as _accounts_store
+    import live_runner.control_state as _control_state
+    import live_runner.deployments_store as _deployments_store
+    import live_runner.ledger.store as _ledger_store
+    import shared.services_store as _services_store
+
+    for _store in (
+        _accounts_store,
+        _control_state,
+        _deployments_store,
+        _ledger_store,
+        _services_store,
+    ):
+        monkeypatch.setattr(_store, "init_db", _spy("init_db"))
+    monkeypatch.setattr(_db_core, "_migrate_schema", _spy("_migrate_schema"))
+    monkeypatch.setattr(SQLModel.metadata, "create_all", _spy("metadata.create_all"))
     return calls
 
 
@@ -736,7 +751,7 @@ class TestLockPath:
         """A non-SQLite URL has no file the lock can sit beside; guessing DATA_DIR
         would exclude a daemon trading that other database (G21: fail closed)."""
         from live_runner import daemon
-        from shared.database import DatabaseFileUnresolvableError
+        from shared.db.core import DatabaseFileUnresolvableError
 
         monkeypatch.setenv("DATABASE_URL", "postgresql://user:pw@localhost/trading")
 
@@ -834,7 +849,7 @@ class TestLockPath:
         """``file:memdb1?mode=memory&cache=shared&uri=true`` is an in-memory database: it has
         no file to sit beside, so the daemon refuses to start rather than lock a guess (G21)."""
         from live_runner import daemon
-        from shared.database import DatabaseFileUnresolvableError
+        from shared.db.core import DatabaseFileUnresolvableError
 
         monkeypatch.setenv(
             "DATABASE_URL", "sqlite:///file:memdb1?mode=memory&cache=shared&uri=true"
@@ -854,7 +869,7 @@ class TestLockPath:
         is not trading. The daemon refuses to start instead (G21).
         """
         from live_runner import daemon
-        from shared.database import DatabaseFileUnresolvableError
+        from shared.db.core import DatabaseFileUnresolvableError
 
         monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
 
@@ -938,7 +953,7 @@ class TestRealEntryPoint:
 
         The guard acquires inside ``run_daemon``, so anything that opened or migrated the database
         at import time would put a refused daemon ahead of the guard. The engine in
-        ``shared.database`` is created lazily, and this pins that rather than assuming it: the
+        the database stores are created lazily, and this pins that rather than assuming it: the
         refusal test proves the same thing through the real entry point, and this proves it for
         every other way the module gets imported (a debugger, a script, an agent).
         """

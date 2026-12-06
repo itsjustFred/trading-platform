@@ -8,23 +8,34 @@ so a fake that silently stopped modelling Alpaca breaks here first.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Any
+from uuid import uuid4
 
 import pytest
 from alpaca.common.exceptions import APIError
 from alpaca.trading.enums import OrderClass, OrderSide, OrderStatus, OrderType, TimeInForce
 from alpaca.trading.requests import (
+    GetOrderByIdRequest,
     LimitOrderRequest,
     MarketOrderRequest,
     ReplaceOrderRequest,
+    StopLimitOrderRequest,
     StopLossRequest,
+    StopOrderRequest,
     TakeProfitRequest,
 )
 
 from tests.fakes.alpaca import (
+    _FAKE_NON_RESERVING_RESTING_STATUSES,
+    _RESERVING_ORDER_STATUSES,
+    _TERMINAL_ORDER_STATUSES,
     ALPACA_DEFAULT_PAGE_SIZE,
+    FakeAlpacaOrder,
+    FakeAlpacaPositionRow,
     FakeAlpacaTradingClient,
     FakeTradingStream,
     _float,
@@ -239,15 +250,239 @@ def test_a_limit_order_rests_until_the_mark_reaches_it() -> None:
     limit it rests, and a double that filled anything on submit would hide it.
     """
     client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
-    order = client.submit_order(_buy(limit_price=105.0))
+    order = client.submit_order(_buy(limit_price=95.0))
 
     client.advance(60.0)
-    assert order.filled_qty == 0.0, "a limit above the mark does not fill"
+    assert order.filled_qty == 0.0, "a limit below the mark does not fill"
+
+    client.set_mark_price(AAPL, 95.0)
+    client.advance(1.0)
+    assert order.filled_qty == 10.0
+    assert [update.event for update in client.trade_updates] == ["fill"]
+
+
+def test_a_marketable_limit_order_fills_at_the_mark_not_the_limit() -> None:
+    """A buy limit above the mark is marketable on arrival: it fills at the
+    mark (price improvement), not parked until the market rises to the limit -
+    that is stop-order semantics, not limit semantics."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    order = client.submit_order(_buy(limit_price=105.0))
+
+    client.advance(30.0)
+
+    assert order.filled_qty == 10.0
+    assert order.filled_avg_price == pytest.approx(100.0)
+
+
+def _sell(symbol: str = AAPL, qty: float = 10.0, **kwargs) -> Any:
+    """The sell-side mirror of ``_buy``: market by default, limit on request."""
+    client_order_id = kwargs.pop("client_order_id", f"signal-{symbol}")
+    limit_price = kwargs.pop("limit_price", None)
+    base = dict(
+        symbol=symbol,
+        qty=qty,
+        side=OrderSide.SELL,
+        time_in_force=kwargs.pop("time_in_force", TimeInForce.GTC),
+        client_order_id=client_order_id,
+    )
+    if limit_price is None:
+        return MarketOrderRequest(**base, **kwargs)
+    return LimitOrderRequest(limit_price=limit_price, **base, **kwargs)
+
+
+def test_a_sell_limit_order_rests_until_the_mark_reaches_it() -> None:
+    """A sell limit executes once the market is at or above it."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0}, allow_shorting=True)
+    order = client.submit_order(_sell(limit_price=105.0))
+
+    client.advance(60.0)
+    assert order.filled_qty == 0.0, "a limit above the mark does not fill a sell"
 
     client.set_mark_price(AAPL, 105.0)
     client.advance(1.0)
     assert order.filled_qty == 10.0
-    assert [update.event for update in client.trade_updates] == ["fill"]
+    assert order.filled_avg_price == pytest.approx(105.0)
+
+
+def test_a_buy_stop_order_fills_once_the_mark_reaches_the_stop() -> None:
+    """A plain buy stop rests below the mark and fills when the mark rises to it."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    order = client.submit_order(
+        StopOrderRequest(
+            symbol=AAPL,
+            qty=10.0,
+            side=OrderSide.BUY,
+            stop_price=105.0,
+            time_in_force=TimeInForce.GTC,
+            client_order_id="signal-stop-buy",
+        )
+    )
+
+    client.advance(60.0)
+    assert order.filled_qty == 0.0
+
+    client.set_mark_price(AAPL, 105.0)
+    client.advance(1.0)
+    assert order.filled_qty == 10.0
+
+
+def test_a_sell_stop_order_fills_once_the_mark_reaches_the_stop() -> None:
+    """A plain sell stop rests above the mark and fills when the mark falls to it."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0}, allow_shorting=True)
+    order = client.submit_order(
+        StopOrderRequest(
+            symbol=AAPL,
+            qty=10.0,
+            side=OrderSide.SELL,
+            stop_price=95.0,
+            time_in_force=TimeInForce.GTC,
+            client_order_id="signal-stop-sell",
+        )
+    )
+
+    client.advance(60.0)
+    assert order.filled_qty == 0.0
+
+    client.set_mark_price(AAPL, 95.0)
+    client.advance(1.0)
+    assert order.filled_qty == 10.0
+
+
+def test_a_buy_stop_limit_waits_for_the_stop_then_works_as_a_limit() -> None:
+    """A buy stop-limit rests until the mark reaches the stop, then fills at
+    the limit or better - and the trigger persists if the mark retreats."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    order = client.submit_order(
+        StopLimitOrderRequest(
+            symbol=AAPL,
+            qty=10.0,
+            side=OrderSide.BUY,
+            stop_price=105.0,
+            limit_price=103.0,
+            time_in_force=TimeInForce.GTC,
+            client_order_id="signal-stop-limit-buy",
+        )
+    )
+
+    client.advance(60.0)
+    assert order.filled_qty == 0.0, "below the stop the order cannot fill"
+
+    # The stop triggers at 106 but the limit (103) is not yet marketable.
+    client.set_mark_price(AAPL, 106.0)
+    client.advance(1.0)
+    assert order.filled_qty == 0.0, "triggered, but the limit has not been reached"
+
+    # The mark retreats below the stop: the trigger must persist, and the
+    # limit is now marketable (101 <= 103), so the order fills at the mark.
+    client.set_mark_price(AAPL, 101.0)
+    client.advance(1.0)
+    assert order.filled_qty == 10.0
+    assert order.filled_avg_price == pytest.approx(101.0)
+
+
+def test_a_sell_stop_limit_waits_for_the_stop_then_works_as_a_limit() -> None:
+    """A sell stop-limit rests until the mark falls to the stop, then fills at
+    the limit or better - and the trigger persists if the mark recovers."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0}, allow_shorting=True)
+    order = client.submit_order(
+        StopLimitOrderRequest(
+            symbol=AAPL,
+            qty=10.0,
+            side=OrderSide.SELL,
+            stop_price=95.0,
+            limit_price=97.0,
+            time_in_force=TimeInForce.GTC,
+            client_order_id="signal-stop-limit-sell",
+        )
+    )
+
+    client.advance(60.0)
+    assert order.filled_qty == 0.0, "above the stop the order cannot fill"
+
+    # The stop triggers at 94 but the limit (97) is not yet marketable.
+    client.set_mark_price(AAPL, 94.0)
+    client.advance(1.0)
+    assert order.filled_qty == 0.0, "triggered, but the limit has not been reached"
+
+    # The mark recovers above the stop: the trigger must persist, and the
+    # limit is now marketable (99 >= 97), so the order fills at the mark.
+    client.set_mark_price(AAPL, 99.0)
+    client.advance(1.0)
+    assert order.filled_qty == 10.0
+    assert order.filled_avg_price == pytest.approx(99.0)
+
+
+def test_a_stop_limit_bracket_leg_waits_for_its_stop() -> None:
+    """A bracket stop-loss carrying a limit price is a stop-limit leg: it must
+    not fill the moment the parent fills - the stop has to trigger first."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    order = client.submit_order(
+        MarketOrderRequest(
+            symbol=AAPL,
+            qty=10.0,
+            side=OrderSide.BUY,
+            time_in_force=TimeInForce.GTC,
+            order_class=OrderClass.BRACKET,
+            stop_loss=StopLossRequest(stop_price=95.0, limit_price=94.0),
+            take_profit=TakeProfitRequest(limit_price=110.0),
+            client_order_id="signal-bracket-stop-limit",
+        )
+    )
+    client.advance(30.0)
+    assert order.filled_qty == 10.0
+    stop = order.legs[0]
+    assert stop.stop_price == 95.0
+    assert stop.limit_price == 94.0
+
+    client.advance(60.0)
+    assert str(stop.status.value) != "filled", (
+        "the stop-limit leg filled without its stop ever triggering"
+    )
+
+    client.set_mark_price(AAPL, 95.0)
+    client.advance(1.0)
+    assert str(stop.status.value) == "filled"
+    assert stop.filled_avg_price == pytest.approx(95.0)
+
+
+def test_an_oco_exit_order_is_the_take_profit_with_a_working_stop_leg() -> None:
+    """Alpaca's OCO parent IS the take-profit: the limit price arrives on
+    ``take_profit.limit_price``, only the stop-loss nests as a child, and the
+    child works from the start on the SAME side as the parent."""
+    client = FakeAlpacaTradingClient(
+        mark_prices={AAPL: 100.0},
+        positions=[
+            FakeAlpacaPositionRow(symbol=AAPL, qty=10.0, avg_entry_price=100.0)
+        ],
+    )
+
+    oco = client.submit_order(
+        LimitOrderRequest(
+            symbol=AAPL,
+            qty=6.0,
+            side=OrderSide.SELL,
+            time_in_force=TimeInForce.GTC,
+            order_class=OrderClass.OCO,
+            take_profit=TakeProfitRequest(limit_price=210.0),
+            stop_loss=StopLossRequest(stop_price=190.0),
+            client_order_id="oco-exit",
+        )
+    )
+
+    assert oco.limit_price == pytest.approx(210.0), "the parent carries the TP price"
+    (leg,) = oco.legs
+    assert leg.side == OrderSide.SELL, "an OCO leg is the parent's side, not opposing"
+    assert leg.stop_price == pytest.approx(190.0)
+    assert str(leg.status.value) == "new", "the stop protects now, not after a parent fill"
+    assert client.reserved_qty(AAPL) == pytest.approx(6.0), (
+        "the pair reserves the shared quantity once, not twice"
+    )
+
+    client.set_mark_price(AAPL, 190.0)
+    client.advance(5.0)
+
+    assert str(leg.status.value) == "filled"
+    assert str(oco.status.value) == "canceled", "the take-profit leg is removed"
 
 
 # ── the listing ──────────────────────────────────────────────────────────────
@@ -255,7 +490,7 @@ def test_a_limit_order_rests_until_the_mark_reaches_it() -> None:
 
 def test_status_open_hides_terminal_orders_and_status_all_keeps_them() -> None:
     client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0, "MSFT": 100.0})
-    working = client.submit_order(_buy(limit_price=105.0))
+    working = client.submit_order(_buy(limit_price=95.0))
     filled = client.submit_order(_buy("MSFT"))
     client.advance(30.0)
     client.cancel_order_by_id(working.id)
@@ -266,6 +501,67 @@ def test_status_open_hides_terminal_orders_and_status_all_keeps_them() -> None:
     assert filled.id in {order.id for order in all_page}
     assert filled.id not in {order.id for order in open_page}
     assert working.id not in {order.id for order in open_page}
+
+
+def test_the_fakes_terminal_set_is_the_adapters() -> None:
+    """The fake's book and the adapter's general terminal set agree.
+
+    ``_TERMINAL_ORDER_STATUSES`` decides which orders this fake's open listing
+    hides and which it refuses to cancel. It is tied to the adapter's general
+    terminal set - the one the ancestor walk, exit markers and cancel excusal
+    read - NOT to the sweeps' resting boundary: ``done_for_day`` stays terminal
+    here because this fake's ``status=open`` page does not list it, while the
+    sweeps keep such a leg resting because it resumes next session. A copy
+    edited on one side only makes the fake model a broker production no longer
+    agrees with, and a real divergence would land green, so the copies are
+    tied together.
+    """
+    import live_runner.alpaca_adapter as alpaca_module
+
+    assert frozenset(_TERMINAL_ORDER_STATUSES) == alpaca_module._TERMINAL_ORDER_STATUSES
+
+
+def test_nothing_the_fake_reserves_is_sweep_gone_for_the_adapter() -> None:
+    """What holds a position's quantity cannot be gone for the sweeps.
+
+    The adapter's sweeps call a leg gone exactly when its status is in
+    ``_SWEEP_GONE_LEG_STATUSES``; this fake refuses a close while a reducing
+    order in ``_RESERVING_ORDER_STATUSES`` still holds the position's size. A
+    status in both would let the flatten verify clear over an order that is
+    still holding the position's quantity, and the orphan sweep skip one that
+    can still fill. The assertion is the second, independent tripwire on that
+    boundary - it lives beside the fake rather than in the adapter test file's
+    mirror, so reclassifying one of these statuses is red here too.
+    """
+    import live_runner.alpaca_adapter as alpaca_module
+
+    assert (
+        frozenset(_RESERVING_ORDER_STATUSES)
+        & alpaca_module._SWEEP_GONE_LEG_STATUSES
+        == frozenset()
+    )
+
+
+def test_the_fakes_reservation_gap_is_exactly_the_named_statuses() -> None:
+    """The statuses this fake does not reserve are the ones it names.
+
+    The gap between the adapter's resting boundary and this fake's
+    reservation set is a judgement, so it is asserted: a status that moves
+    across either boundary without this list being edited with it is red
+    here, rather than the two models drifting while every test stays green.
+    """
+    from alpaca.trading.enums import OrderStatus
+
+    import live_runner.alpaca_adapter as alpaca_module
+
+    resting = {
+        status.value for status in OrderStatus
+    } - alpaca_module._SWEEP_GONE_LEG_STATUSES
+
+    assert (
+        resting - frozenset(_RESERVING_ORDER_STATUSES)
+        == _FAKE_NON_RESERVING_RESTING_STATUSES
+    )
 
 
 def test_a_status_all_listing_pages_and_lands_every_order_once() -> None:
@@ -334,6 +630,48 @@ def test_an_unknown_order_id_is_a_broker_not_found() -> None:
         client.get_order_by_id("nope")
 
     assert "not found" in str(failure.value)
+
+
+def test_get_order_by_id_takes_the_nested_request_and_records_the_call() -> None:
+    """alpaca-py's ``get_order_by_id`` takes an optional ``GetOrderByIdRequest``;
+    the fake must accept it and hand legs back only when ``nested`` asks."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    parent = _bracket(client)
+
+    nested = client.get_order_by_id(parent.id, GetOrderByIdRequest(nested=True))
+    assert [leg.id for leg in nested.legs] == [leg.id for leg in parent.legs]
+
+    flat = client.get_order_by_id(parent.id)
+    assert flat.legs == [], "a flat fetch never carries the bracket legs"
+    assert client.order_by_id_calls == [
+        (parent.id, client.order_by_id_calls[0][1]),
+        (parent.id, None),
+    ]
+    assert client.order_by_id_calls[0][1].nested is True
+
+
+def test_get_order_by_client_id_never_returns_bracket_legs() -> None:
+    """The by-client-id endpoint has no ``nested`` option: legs stay hidden,
+    exactly why the adapter prefers the stored-id fetch when it has one."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    parent = _bracket(client)
+
+    fetched = client.get_order_by_client_id("signal-bracket")
+
+    assert fetched.id == parent.id
+    assert fetched.legs == []
+
+
+def test_the_order_lookups_take_the_same_parameter_names_as_alpaca_py() -> None:
+    """The adapter may call these by keyword (``filter=``), so a fake whose
+    parameter names drift from ``TradingClient`` would raise ``TypeError`` on
+    a path the adapter then silently retries flat."""
+    from alpaca.trading.client import TradingClient
+
+    for name in ("get_order_by_id", "get_order_by_client_id"):
+        real = list(inspect.signature(getattr(TradingClient, name)).parameters)
+        fake = list(inspect.signature(getattr(FakeAlpacaTradingClient, name)).parameters)
+        assert fake == real, f"{name}: fake takes {fake}, alpaca-py takes {real}"
 
 
 # ── the position book ────────────────────────────────────────────────────────
@@ -471,6 +809,19 @@ def test_a_submit_response_carries_the_bracket_legs_nested() -> None:
     assert all(leg.side == OrderSide.SELL for leg in order.legs)
     assert all(leg.parent_order_id == order.id for leg in order.legs)
     assert {leg.id for leg in order.legs}.isdisjoint({order.id})
+
+
+def test_submissions_and_submission_requests_stay_in_lockstep() -> None:
+    """``submissions`` (book rows) and ``submission_requests`` (raw payloads)
+    are appended on the same path; a divergence would let a "exactly one
+    submit reached the broker" assertion pass against a disagreeing book."""
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    _bracket(client)
+    client.submit_order(_buy(qty=1.0, client_order_id="plain-1"))
+
+    assert len(client.submissions) == len(client.submission_requests) == 2
+    assert client.submission_requests[0].take_profit.limit_price == 110.0
+    assert client.submission_requests[0].stop_loss.stop_price == 95.0
 
 
 def test_legs_are_held_until_the_parent_fills_and_then_go_working() -> None:
@@ -769,7 +1120,7 @@ def test_a_rejection_the_broker_makes_after_acknowledging_leaves_the_book() -> N
 
 def test_a_day_order_expires_at_the_session_end() -> None:
     client = FakeAlpacaTradingClient(mark_prices={AAPL: 1.0})
-    order = client.submit_order(_buy(qty=1.0, time_in_force=TimeInForce.DAY, limit_price=500.0))
+    order = client.submit_order(_buy(qty=1.0, time_in_force=TimeInForce.DAY, limit_price=0.5))
 
     client.advance(48 * 3600)
 
@@ -779,12 +1130,12 @@ def test_a_day_order_expires_at_the_session_end() -> None:
 
 def test_a_gtc_order_survives_the_session_close() -> None:
     client = FakeAlpacaTradingClient(mark_prices={AAPL: 1.0})
-    order = client.submit_order(_buy(qty=1.0, time_in_force=TimeInForce.GTC, limit_price=500.0))
+    order = client.submit_order(_buy(qty=1.0, time_in_force=TimeInForce.GTC, limit_price=0.5))
 
     client.advance(72 * 3600)
 
     assert str(order.status.value) == "accepted", "a GTC order keeps working into the next session"
-    client.set_mark_price(AAPL, 500.0)
+    client.set_mark_price(AAPL, 0.5)
     client.advance(1.0)
     assert order.filled_qty == 1.0
 
@@ -1028,3 +1379,528 @@ def test_the_real_adapter_submits_a_bracket_and_flattens_through_the_fake(
     # The flatten cancelled the bracket legs before closing: nothing rests.
     assert client.working_orders() == []
     assert client.position(AAPL) == 0.0
+
+
+def test_flatten_symbols_scopes_the_sweep_to_the_named_symbol(
+    monkeypatch, isolated_db_sandbox
+) -> None:
+    """``flatten_symbols`` flattens only the named symbols (#422).
+
+    The netted shared-account STOPPED sweep names this deployment's
+    exclusive symbols: AAPL's position closes and its resting order is
+    cancelled, while MSFT's position and working order are never touched.
+    """
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    client = FakeAlpacaTradingClient(
+        mark_prices={AAPL: 100.0, "MSFT": 100.0}, fill_seconds=0.0
+    )
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+
+    async def run() -> None:
+        client.submit_order(_buy())  # AAPL market -> fills
+        client.submit_order(_buy("MSFT"))  # MSFT market -> fills
+        client.submit_order(_buy(limit_price=95.0))  # AAPL resting buy
+        client.submit_order(_buy("MSFT", limit_price=95.0))  # MSFT resting
+        client.advance(30.0)
+        assert client.position(AAPL) == 10.0
+        assert client.position("MSFT") == 10.0
+
+        outcome = await adapter.flatten_symbols([AAPL])
+        assert outcome.failed == ()
+        client.advance(30.0)
+
+        assert client.position(AAPL) == 0.0
+        assert client.position("MSFT") == 10.0
+        assert client.working_orders(AAPL) == []
+        assert len(client.working_orders("MSFT")) == 1
+
+    asyncio.run(run())
+
+
+def test_flatten_symbols_cancels_a_flat_symbols_orders_without_closing(
+    monkeypatch,
+) -> None:
+    """``flatten_symbols`` disarms a flat symbol and leaves its close to the broker.
+
+    The netted shared-account STOPPED sweep names the symbols a stopped
+    deployment may flatten, including one whose position is already gone:
+    a resting order there can still trigger, so the cancel is not optional -
+    while ``close_position`` on a symbol the read already reported flat could
+    only report a failure that can never resolve.
+    """
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    client = FakeAlpacaTradingClient(
+        mark_prices={AAPL: 100.0, "MSFT": 100.0}, fill_seconds=0.0
+    )
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+
+    async def run() -> None:
+        client.submit_order(_buy("MSFT"))  # MSFT market -> fills
+        client.submit_order(_buy(limit_price=95.0))  # AAPL resting buy
+        client.advance(30.0)
+        assert client.position("MSFT") == 10.0
+        assert client.position(AAPL) == 0.0
+        assert len(client.working_orders(AAPL)) == 1
+
+        outcome = await adapter.flatten_symbols([AAPL, "MSFT"])
+        assert outcome.failed == ()
+        client.advance(30.0)
+
+        assert client.close_calls == ["MSFT"], (
+            "the flat symbol's orders are cancelled, but nothing is closed "
+            "on it"
+        )
+        assert client.position("MSFT") == 0.0
+        assert client.working_orders(AAPL) == []
+        assert client.working_orders("MSFT") == []
+
+    asyncio.run(run())
+
+
+def test_flatten_symbols_matches_a_crypto_position_the_broker_spells_differently(
+    monkeypatch,
+) -> None:
+    """``flatten_symbols`` reads positions on the pair key, not the raw name.
+
+    The netted shared-account sweep names a stopped deployment's exclusive
+    symbols, and a stored signal spells a crypto pair ``BTC/USD`` while the
+    broker reports ``BTCUSD``. Matching the raw names would miss the position:
+    its close is skipped, the closing re-read does not report it either, and
+    the sweep returns an empty-bucket complete outcome - a stamp over live
+    exposure whose stop the same sweep just cancelled.
+    """
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+
+    async def _positions():
+        return [{"symbol": "BTCUSD", "qty": 0.5}]
+
+    monkeypatch.setattr(adapter, "get_positions", _positions)
+
+    quantities = asyncio.run(adapter._position_qty_on_symbols(["BTC/USD"]))
+    assert quantities == {"BTCUSD": 0.5}, (
+        "a position the broker spells differently must still be closed"
+    )
+
+    async def _still_working(client, symbol):
+        return []
+
+    async def _positions_now():
+        return [{"symbol": "BTCUSD", "qty": 0.5}]
+
+    monkeypatch.setattr(adapter, "get_positions", _positions_now)
+    monkeypatch.setattr(adapter, "_working_book_on_symbol", _still_working)
+    still_holding = asyncio.run(
+        adapter._still_holding_symbols(object(), ["BTC/USD"], [])
+    )
+    assert still_holding == ["BTC/USD"], (
+        "the closing re-read must report it too, not silently skip the close"
+    )
+
+
+def _crypto_book_client() -> FakeAlpacaTradingClient:
+    """A BTCUSD position with its orders spelled the way Alpaca spells them.
+
+    The broker reports the *position* ``BTCUSD`` but its *orders*
+    ``BTC/USD`` - the two spellings ``crypto_pair_key`` exists to reconcile.
+    The sell stop protects the position; the buy limit is a second resting
+    order the sweep must also cancel.
+    """
+    submitted = datetime(2026, 1, 1, 14, 0, tzinfo=timezone.utc)
+    return FakeAlpacaTradingClient(
+        positions=[
+            FakeAlpacaPositionRow(
+                symbol="BTCUSD", qty=0.5, avg_entry_price=100000.0
+            )
+        ],
+        orders=[
+            FakeAlpacaOrder(
+                id=str(uuid4()),
+                client_order_id="",
+                symbol="BTC/USD",
+                side=OrderSide.SELL,
+                qty=0.5,
+                order_type=OrderType.STOP,
+                stop_price=90000.0,
+                status=OrderStatus.ACCEPTED,
+                submitted_at=submitted,
+            ),
+            FakeAlpacaOrder(
+                id=str(uuid4()),
+                client_order_id="",
+                symbol="BTC/USD",
+                side=OrderSide.BUY,
+                qty=0.5,
+                order_type=OrderType.LIMIT,
+                limit_price=150000.0,
+                status=OrderStatus.ACCEPTED,
+                submitted_at=submitted,
+            ),
+        ],
+        mark_prices={"BTC/USD": 100000.0, "BTCUSD": 100000.0},
+        fill_seconds=0.0,
+    )
+
+
+def test_flatten_symbols_cancels_crypto_orders_spelled_with_a_slash(
+    monkeypatch, isolated_db_sandbox
+) -> None:
+    """``flatten_symbols`` matches crypto orders on the pair key, not the raw name.
+
+    The netted shared-account STOPPED sweep names symbols in pair-key form.
+    Alpaca spells crypto *orders* ``BTC/USD`` while the position is
+    ``BTCUSD``, so a comparison on the raw spelling reads an empty book: the
+    protective stop is never cancelled - the close is then refused for the
+    quantity it still reserves - and a resting order on the symbol survives a
+    sweep that reports complete, leaving a stamp over a working order.
+    """
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    client = _crypto_book_client()
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+
+    async def run() -> None:
+        outcome = await adapter.flatten_symbols(["BTC/USD"])
+        assert outcome.failed == ()
+        client.advance(30.0)
+
+    asyncio.run(run())
+
+    assert client.close_calls == ["BTCUSD"]
+    assert client.position("BTCUSD") == 0.0
+    assert client.working_orders() == [], (
+        "both BTC/USD orders must be cancelled: the protective stop and the "
+        "resting order the sweep names"
+    )
+
+
+def test_the_orphan_sweep_leaves_a_crypto_orders_live_position_alone(
+    monkeypatch, isolated_db_sandbox
+) -> None:
+    """``cancel_orphaned_protections`` compares order and position on the pair key.
+
+    The sweep cancels orders whose symbol has no open position. Alpaca spells
+    the crypto order ``BTC/USD`` and the position ``BTCUSD``: comparing the
+    raw names reads the order as orphaned and cancels the stop protecting a
+    live position - the one thing the sweep promises never to do.
+    """
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    client = _crypto_book_client()
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+
+    outcome = asyncio.run(adapter.cancel_orphaned_protections())
+
+    assert outcome.failed == ()
+    assert client.cancels == []
+    assert len(client.working_orders()) == 2
+    assert client.position("BTCUSD") == 0.5
+
+
+def test_flatten_symbols_finds_a_crypto_held_leg_spelled_with_a_slash(
+    monkeypatch, isolated_db_sandbox
+) -> None:
+    """The held-leg lookup asks for every spelling of the symbol.
+
+    ``_working_book_on_symbol`` scopes ``_list_resting_legs`` through
+    ``_order_lookup_symbols``: the flatten's wanted symbol is the pair key
+    ``BTCUSD`` while the broker spells the bracket parent ``BTC/USD``. A
+    lookup that asked ``status=all`` for only the caller's spelling filters
+    that parent out, so its ``held`` stop leg - invisible to every
+    ``status=open`` listing (#245) - is never found: the sweep reports
+    complete over a stop that can still trigger.
+    """
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    submitted = datetime(2026, 1, 1, 14, 0, tzinfo=timezone.utc)
+    stop_leg = FakeAlpacaOrder(
+        id=str(uuid4()),
+        client_order_id="",
+        symbol="BTC/USD",
+        side=OrderSide.SELL,
+        qty=0.5,
+        order_type=OrderType.STOP,
+        stop_price=90000.0,
+        status=OrderStatus.HELD,
+        submitted_at=submitted,
+    )
+    parent = FakeAlpacaOrder(
+        id=str(uuid4()),
+        client_order_id="",
+        symbol="BTC/USD",
+        side=OrderSide.BUY,
+        qty=0.5,
+        order_type=OrderType.MARKET,
+        order_class=OrderClass.BRACKET,
+        status=OrderStatus.FILLED,
+        filled_qty=0.5,
+        filled_avg_price=100000.0,
+        filled_at=submitted,
+        submitted_at=submitted,
+        legs=[stop_leg],
+    )
+    stop_leg.parent_order_id = parent.id
+    client = FakeAlpacaTradingClient(
+        positions=[
+            FakeAlpacaPositionRow(
+                symbol="BTCUSD", qty=0.5, avg_entry_price=100000.0
+            )
+        ],
+        orders=[parent],
+        mark_prices={"BTC/USD": 100000.0, "BTCUSD": 100000.0},
+        fill_seconds=0.0,
+    )
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+
+    async def run() -> None:
+        outcome = await adapter.flatten_symbols(["BTC/USD"])
+        assert outcome.failed == ()
+        client.advance(30.0)
+
+    asyncio.run(run())
+
+    assert client.close_calls == ["BTCUSD"]
+    assert client.position("BTCUSD") == 0.0
+    assert client.working_orders() == [], (
+        "the bracket's held stop leg must be found through the leg lookup "
+        "and cancelled - no status=open listing ever shows it"
+    )
+
+
+class _LaggingCloseClient(FakeAlpacaTradingClient):
+    """``close_position`` is accepted but the position stays listed (#591).
+
+    Paper keeps a just-closed position on the listing for ~3 s after the
+    market close is accepted: the first position reads still show it, then
+    it is gone for good. ``listed_reads`` is how many post-close position
+    reads still show it; ``None`` never clears.
+    """
+
+    def __init__(self, *args, listed_reads: int | None = 2, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._listed_reads = listed_reads
+        self._reads_since_close = 0
+        self._close_accepted = False
+
+    def close_position(self, symbol: str, close_options: Any = None):
+        self.close_calls.append(symbol)
+        self._close_accepted = True
+        self._reads_since_close = 0
+        return SimpleNamespace(id=str(uuid4()), symbol=symbol)
+
+    def get_all_positions(self):
+        if not self._close_accepted:
+            return super().get_all_positions()
+        self._reads_since_close += 1
+        if (
+            self._listed_reads is None
+            or self._reads_since_close <= self._listed_reads
+        ):
+            return [
+                row for row in self.positions.values() if _float(row.qty) != 0.0
+            ]
+        # The fill has landed: the position is gone for good.
+        self.positions = {}
+        return []
+
+
+def test_flatten_symbols_waits_out_the_close_fill_before_reporting_still_open(
+    monkeypatch,
+) -> None:
+    """The position re-read waits out the close fill before reporting.
+
+    Paper keeps a just-closed position listed for ~3 s (#591): one immediate
+    read reports ``still-open`` on every netted STOPPED pass, so the stamp
+    waits a whole extra tick. A position that clears inside the bounded
+    window must complete.
+    """
+    import live_runner.alpaca_adapter as alpaca_module
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _LaggingCloseClient(
+        positions=[
+            FakeAlpacaPositionRow(symbol=AAPL, qty=10.0, avg_entry_price=100.0)
+        ],
+        mark_prices={AAPL: 100.0},
+        listed_reads=2,
+    )
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+
+    outcome = asyncio.run(adapter.flatten_symbols([AAPL]))
+
+    assert outcome.failed == ()
+    assert outcome.complete is True
+    assert client.close_calls == [AAPL]
+
+
+def test_flatten_symbols_still_reports_a_position_that_never_clears(
+    monkeypatch,
+) -> None:
+    """The window is bounded: a position still open after it is still reported.
+
+    Fail-closed is unchanged - a close the broker accepted whose fill never
+    lands keeps the deployment unenforced, with the symbol named.
+    """
+    import live_runner.alpaca_adapter as alpaca_module
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _LaggingCloseClient(
+        positions=[
+            FakeAlpacaPositionRow(symbol=AAPL, qty=10.0, avg_entry_price=100.0)
+        ],
+        mark_prices={AAPL: 100.0},
+        listed_reads=None,
+    )
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+
+    outcome = asyncio.run(adapter.flatten_symbols([AAPL]))
+
+    assert outcome.complete is False
+    assert outcome.failed == ("AAPL",)
+    assert client.close_calls == [AAPL]
+
+
+def test_flatten_symbols_fails_closed_when_the_cancel_verification_read_fails(
+    monkeypatch,
+) -> None:
+    """An unreadable cancel-verification re-read abandons the flatten.
+
+    The broker's acceptance of a cancel is not proof it applied: Alpaca paper
+    keeps an accepted cancel listed for ~0.5-1.0 s (#569), so the disarm
+    re-reads the symbol's working book inside a bounded window before it lets
+    the close run. A broker outage during that re-read is not evidence the book
+    is clear, and reading it as clear is the one way a position closes with its
+    protections still resting - so the symbol is reported ``verify:`` and the
+    sweep fails closed.
+    """
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0}, fill_seconds=0.0)
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+    real_book = adapter._working_book_on_symbol
+    reads = 0
+
+    async def _book_then_outage(_client, _symbol):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return await real_book(_client, _symbol)
+        raise RuntimeError("order book unreadable")
+
+    monkeypatch.setattr(adapter, "_working_book_on_symbol", _book_then_outage)
+
+    outcome = asyncio.run(adapter.flatten_symbols([AAPL]))
+
+    assert outcome.complete is False
+    assert outcome.failed == ("AAPL:verify:order book unreadable",)
+    assert client.close_calls == [], "an unverified disarm must not close"
+
+
+def test_flatten_symbols_never_closes_a_position_the_read_already_saw_flat(
+    monkeypatch,
+) -> None:
+    """A flat position row is not a position for the close decision.
+
+    ``_position_qty_on_symbols`` feeds the per-symbol flatten the position
+    quantity it read, and ``skip_close`` for every symbol absent from that map.
+    A broker can list a position whose quantity is zero - a residue a close
+    left, dust - and counting it would hand the flatten a ``position_qty`` of
+    ``0.0`` with ``skip_close`` off, so a ``close_position`` call that can only
+    fail runs on a symbol with nothing to close. The sweep then reports a
+    failure that can never resolve, and a stopped deployment never stamps.
+    """
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    class _FlatRowClient(FakeAlpacaTradingClient):
+        """A broker that still lists a zero-quantity position."""
+
+        def get_all_positions(self):
+            return list(self.positions.values())
+
+    client = _FlatRowClient(mark_prices={AAPL: 100.0}, fill_seconds=0.0)
+    client.positions[AAPL] = FakeAlpacaPositionRow(
+        symbol=AAPL, qty=0.0, avg_entry_price=100.0
+    )
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+
+    outcome = asyncio.run(adapter.flatten_symbols([AAPL]))
+
+    assert outcome.failed == ()
+    assert outcome.complete is True
+    assert client.close_calls == [], "a flat position is not closed"
+
+
+def test_flatten_symbols_with_no_wanted_symbol_reads_no_book(monkeypatch) -> None:
+    """An all-blank symbol list sweeps nothing and reads nothing.
+
+    ``crypto_pair_key`` drops every blank name, so ``flatten_symbols(["", "
+    "])`` names no symbol at all. The sweep must return an empty outcome
+    without a broker round-trip: a wanted set that is already empty has
+    nothing to dis-arm, nothing to close and nothing to verify, and a book it
+    cannot fail to re-read is not a book worth re-reading.
+    """
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    reads = 0
+
+    class _CountingClient(FakeAlpacaTradingClient):
+        def get_all_positions(self):
+            nonlocal reads
+            reads += 1
+            return super().get_all_positions()
+
+    client = _CountingClient(mark_prices={AAPL: 100.0}, fill_seconds=0.0)
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+
+    outcome = asyncio.run(adapter.flatten_symbols(["", "  "]))
+
+    assert outcome.failed == ()
+    assert outcome.completed == 0
+    assert reads == 0, "an empty wanted set must not read the book"

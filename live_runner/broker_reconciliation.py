@@ -45,22 +45,27 @@ from live_runner.base_adapter import (
     adapter_implements,
     read_adapter_qty_tolerance,
 )
-from live_runner.exit_signals import DEFAULT_QTY_TOLERANCE, usable_qty_tolerance
-from shared import constants as shared_constants
-from shared.database import (
-    ENTRIES_HALT_ACTOR,
-    get_account_net_filled_qty_by_deployment,
-    list_live_account_filled_symbols,
-    list_live_account_order_expectations,
-    list_live_deployments,
+from live_runner.control_state import (
     live_deployment_entries_halt_marker,
     record_live_control_audit,
     resume_live_deployment_entries_halt,
     set_live_deployment_entries_halt,
 )
+from live_runner.deployments_store import (
+    ENTRIES_HALT_ACTOR,
+    list_live_deployments,
+)
+from live_runner.exit_signals import DEFAULT_QTY_TOLERANCE, usable_qty_tolerance
+from live_runner.ledger.store import (
+    get_account_net_filled_qty_by_deployment,
+    list_live_account_filled_symbols,
+    list_live_account_order_expectations,
+)
+from shared import constants as shared_constants
 from shared.logging import get_logger
 from shared.lot_grid import floor_qty_to_step
 from shared.models import LiveDeploymentConfig
+from shared.money import is_bool_value
 
 logger = get_logger("live-runner")
 
@@ -407,7 +412,10 @@ def effective_reconciliation_config(
 
 
 def _positive_qty_metadata_value(raw: Any) -> float | None:
-    if raw is None or isinstance(raw, bool):
+    # ``is_bool_value`` not ``isinstance(bool)``: ``float(np.True_)`` is
+    # ``1.0``, which would read a malformed persisted qty as a real 1.0
+    # expectation during reconciliation (code-review on #601).
+    if raw is None or is_bool_value(raw):
         return None
     try:
         value = float(raw)
@@ -490,7 +498,7 @@ def _parse_positions(rows: Iterable[Mapping[str, Any]]) -> tuple[dict[str, float
         if not symbol:
             return {}, "position row has no symbol"
         raw_qty = row.get("qty")
-        if raw_qty is None or isinstance(raw_qty, bool):
+        if raw_qty is None or is_bool_value(raw_qty):
             return {}, f"position {symbol} has no readable qty"
         try:
             qty = float(raw_qty)

@@ -8,14 +8,9 @@ import types
 import uuid
 from datetime import datetime, timezone
 
-import pytest
-
-from shared.database import (
-    GridRecord,
-    get_grid_results,
-    save_grid_result,
-    save_grid_result_to_sqlite,
-)
+from shared.backtest_store import get_grid_results, save_grid_result, save_grid_result_to_sqlite
+from shared.db import core as _db_core
+from shared.db.models import GridRecord
 
 
 def test_grid_record_model_creation() -> None:
@@ -112,8 +107,8 @@ def test_run_strategy_grid_persists_to_sqlite(monkeypatch, tmp_path, isolated_db
 
 def test_save_grid_result_to_sqlite(isolated_db) -> None:
     """Test saving grid result to SQLite database (in the isolated sandbox DB)."""
-    database_module, _engine, _data_dir = isolated_db
-    database_module.init_db()
+    _database_module, _engine, _data_dir = isolated_db
+    _db_core.init_db()
 
     payload = {
         "id": f"test_grid_sqlite_save_{datetime.now(timezone.utc).strftime('%H%M%S')}",
@@ -150,8 +145,8 @@ def test_save_grid_result_to_sqlite(isolated_db) -> None:
 
 def test_save_grid_result_function(isolated_db) -> None:
     """Test save_grid_result convenience function (in the isolated sandbox DB)."""
-    database_module, _engine, _data_dir = isolated_db
-    database_module.init_db()
+    _database_module, _engine, _data_dir = isolated_db
+    _db_core.init_db()
 
     grid_id = f"test_grid_func_{datetime.now(timezone.utc).strftime('%H%M%S')}"
 
@@ -173,8 +168,8 @@ def test_save_grid_result_function(isolated_db) -> None:
 
 def test_save_grid_result_defaults_to_native_engine(isolated_db) -> None:
     """save_grid_result without an explicit engine persists engine="native"."""
-    database_module, _engine, _data_dir = isolated_db
-    database_module.init_db()
+    _database_module, _engine, _data_dir = isolated_db
+    _db_core.init_db()
 
     grid_id = f"test_grid_default_engine_{datetime.now(timezone.utc).strftime('%H%M%S%f')}"
 
@@ -194,8 +189,8 @@ def test_save_grid_result_defaults_to_native_engine(isolated_db) -> None:
 
 def test_get_grid_results_returns_newest_first(isolated_db) -> None:
     """Test that get_grid_results orders by created_at descending (sandbox DB)."""
-    database_module, _engine, _data_dir = isolated_db
-    database_module.init_db()
+    _database_module, _engine, _data_dir = isolated_db
+    _db_core.init_db()
 
     # Use unique IDs to avoid collision
     timestamp = datetime.now(timezone.utc).strftime("%H%M%S%f")
@@ -423,7 +418,7 @@ def test_all_error_grid_is_not_persisted(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(grid_tester_module, "get_engine", lambda engine_name: FailingEngine())
     monkeypatch.setattr(grid_tester_module, "GRID_RESULTS_DIR", tmp_path / "grid_results")
     persisted: list[dict] = []
-    monkeypatch.setattr("shared.database.save_grid_result", lambda **kw: persisted.append(kw))
+    monkeypatch.setattr("shared.backtest_store.save_grid_result", lambda **kw: persisted.append(kw))
 
     result = grid_tester_module.run_strategy_grid(
         strategy_slug="broken",

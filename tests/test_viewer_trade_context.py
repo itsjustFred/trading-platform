@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import pandas as pd
 
+import viewer.http_helpers
+import viewer.routers.backtests
 from shared.models import BacktestMeta, BacktestResult, IndicatorSeries, Trade, TradeExit
 
 
@@ -82,12 +84,11 @@ def _ohlcv_df() -> pd.DataFrame:
 
 
 def test_trade_context_slices_indicators_to_the_window(viewer_client, monkeypatch):
-    import viewer.main as viewer_app_module
 
     result = _result()
-    monkeypatch.setattr(viewer_app_module, "_load_result", lambda _backtest_id: result)
+    monkeypatch.setattr(viewer.http_helpers, "_load_result", lambda _backtest_id: result)
     monkeypatch.setattr(
-        viewer_app_module, "_load_symbol_ohlcv_with_details", lambda *_args, **_kwargs: (_ohlcv_df(), None)
+        viewer.routers.backtests, "_load_symbol_ohlcv_with_details", lambda *_args, **_kwargs: (_ohlcv_df(), None)
     )
 
     response = viewer_client.get("/api/backtest/trade-context-demo/trade/1")
@@ -110,12 +111,11 @@ def test_trade_context_slices_indicators_to_the_window(viewer_client, monkeypatc
 
 
 def test_trade_context_endpoint_still_serves_symbol_and_totals(viewer_client, monkeypatch):
-    import viewer.main as viewer_app_module
 
     result = _result()
-    monkeypatch.setattr(viewer_app_module, "_load_result", lambda _backtest_id: result)
+    monkeypatch.setattr(viewer.http_helpers, "_load_result", lambda _backtest_id: result)
     monkeypatch.setattr(
-        viewer_app_module, "_load_symbol_ohlcv_with_details", lambda *_args, **_kwargs: (_ohlcv_df(), None)
+        viewer.routers.backtests, "_load_symbol_ohlcv_with_details", lambda *_args, **_kwargs: (_ohlcv_df(), None)
     )
 
     response = viewer_client.get("/api/backtest/trade-context-demo/trade/1")

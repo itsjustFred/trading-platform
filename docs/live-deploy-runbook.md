@@ -12,7 +12,7 @@ Status: credential-gated as of 2026-07-13.
 - cTrader credentials are demo credentials if the cTrader smoke is run.
 - Deployment validity has one entry point, `live_runner/deployment_validation.py::validate_deployment`,
   run by deployment create and account re-point (the viewer API and
-  `shared/database.py::create_live_deployment` / `shared/database.py::update_live_deployment_account`),
+  `live_runner/deployments_store.py::create_live_deployment` / `live_runner/deployments_store.py::update_live_deployment_account`),
   the YAML config load and the daemon's stored-row load (see "Deployment validation and quarantine"
   below).
 - Trailing stops: live support is per broker (see "Live Trailing Stops" below). Alpaca executes
@@ -101,7 +101,7 @@ live daemon installs the sink today; other entry points are unaffected.
 
 `live_runner/deployment_validation.py::validate_deployment` is the single validity check. Every
 entry point runs it: deployment create and account re-point (the viewer API delegates to
-`shared/database.py::create_live_deployment` and `shared/database.py::update_live_deployment_account`,
+`live_runner/deployments_store.py::create_live_deployment` and `live_runner/deployments_store.py::update_live_deployment_account`,
 which compose the same rule functions because `shared` must not import `live_runner`), the YAML
 config load (`live_runner/config_parser.py::parse_live_deployments_config`, used by preflight) and
 the daemon's stored-row load (`live_runner/daemon.py::_load_db_accounts_and_deployments`).
@@ -305,7 +305,11 @@ clean-up.
 - The same leg, on the same account and shape, is what the STOPPED sweeps have to cancel: the
   flatten (`close_all_positions`) and the orphan-protection sweep (`cancel_orphaned_protections`)
   now read the identical `status=all`, `nested=true` listing (the flatten for the position's
-  symbol, the orphan sweep account-wide), a leg in `pending_cancel` counts as resting, and a
+  symbol, the orphan sweep account-wide), a leg in any status the sweeps do not count as gone counts
+  as resting - the boundary is `live_runner/alpaca_adapter.py::_SWEEP_GONE_LEG_STATUSES`, which keeps
+  `done_for_day` because it resumes the next session while
+  `live_runner/alpaca_adapter.py::_TERMINAL_ORDER_STATUSES` sends it for the order-state readers
+  (paper keeps an accepted cancel's leg listed as `new` until it settles, #322) - and a
   refused cancel is excused only for an order that is no longer resting *and* left without
   executing (#245; before it the flatten returned
   `orders-still-working ... NO-STOP-RESTORED` on every bracket position and an orphaned stop leg
@@ -332,8 +336,9 @@ clean-up.
   naked position, rather than placing an order for a quantity nobody read.
 - The orphan sweep re-reads the working book after its cancels, as the flatten does, and reports
   anything it cancelled that is still resting as a failure so the sweep is incomplete: Alpaca
-  keeps a cancel it accepted listed as `pending_cancel` until it settles, and a leg that is
-  still listed can still fill. The re-read is bounded - up to 7 reads 0.5 s apart (~3 s,
+  keeps a cancel it accepted listed - `new` on paper (#322), `pending_cancel` on an earlier
+  probe - until it settles, and a leg that is still listed can still fill. The re-read is
+  bounded - up to 7 reads 0.5 s apart (~3 s,
   `live_runner/alpaca_adapter.py::_CANCEL_VERIFY_ATTEMPTS`) - because paper keeps an accepted
   cancel listed for ~0.5-1.0 s, so a single immediate re-read reports legs already on their
   way out and refuses every bracket flatten (#569). A verification it cannot make is a
@@ -710,15 +715,79 @@ deployment, the daemon first asks the adapter to prove the account hedges
   `SCOPED_STOP_BLOCKED_ESCALATION_PASSES` passes, so a persistent blocker does
   not spam the log but is never silent. The orphaned-protection sweep is
   unchanged — it only touches protections whose position is already gone.
-- On a netted or unproven account the account-wide refusal stands: nothing
-  is cancelled or closed, the deployment stays unstamped, and one ERROR with
-  `alert=stopped_shared_account_refused` (naming the deployment, account and
-  reason) is logged per STOPPED episode instead of every tick. Flatten the
-  deployment's own exposure at the broker, or wait for the netted own-symbol
-  follow-up. Note the cTrader adapter negatively caches an *unreadable*
-  `account_type` for 60 s (`_ACCOUNT_TYPE_RETRY_SECONDS`), so after a broker
-  outage the refusal can lag a recovered read by up to a minute; a proven
-  read is cached permanently.
+- On a proven-netted account, or one whose adapter exposes no account type
+  (Alpaca), the sweep is scoped *by symbol*: the
+  deployment's own symbols are every symbol it ever signalled (persisted
+  signal rows, not the configured `symbols` list, so a symbol it never
+  traded keeps its manual orders and positions untouched), and a symbol is
+  shared when any other deployment on the account that is not itself
+  `STOPPED` also trades it - `ACTIVE`/`PAUSED` hold or can open positions
+  and an `UNKNOWN` status cannot be proven terminal, so both count
+  (fail closed; an account with such a sibling keeps the scoped sweep rather
+  than falling back to the account-wide one); a trading sibling's symbols
+  are the union of its configured `symbols` and every symbol it ever
+  signalled. Both sides are compared on `crypto_pair_key`, so a signal that
+  spells a crypto pair `BTC/USD` and a sibling configured for `BTCUSD` are
+  the one symbol - without that, an alias would survive the split as
+  "exclusive" and the sweep would flatten a sibling's live position on it.
+  Whether the account is shared at all is decided from a fresh read of the
+  account's deployment rows, inside the account order-placement lock: this
+  tick's in-memory list is older than a status write the control plane may
+  have made meanwhile, and a sibling resumed through it would otherwise read
+  as `STOPPED` - invisible to the gate that asks "does a sibling still trade
+  here?", and contributing no symbols to the split - so the account-wide
+  cancel/flatten would run on an account a sibling is actively trading. For
+  each own
+  symbol no sibling trades, the adapter's `flatten_symbols` cancels every
+  working order on that symbol and closes its net position - the same
+  cancel-then-close treatment `close_all_positions` gives each symbol on a
+  lone deployment, and both halves are re-read after they run: a symbol that
+  still holds a position or a working order afterwards - or a post-close
+  read that could not be made - is reported
+  `failed`, so the stamp is withheld. The order re-read matters because an
+  order that arrives on a wanted symbol *while* the sweep is running is in
+  no snapshot the sweep took - the one path that holds no account order
+  lock is an operator placing an order at the broker - and a pass that only
+  re-read positions would stamp a deployment stopped over it. The adapter reads the broker's order
+  book on `crypto_pair_key` as well: Alpaca spells crypto orders `BTC/USD`
+  while the position is `BTCUSD`, and a raw-name compare would leave the
+  protective stop working (the close refused for the quantity it reserves)
+  or stamp over a resting order. Shared symbols are refused: nothing on
+  them is touched,
+  the deployment stays unstamped, and one ERROR with
+  `alert=stopped_shared_account_refused` (naming the deployment, account
+  and the shared `symbols`) is logged per STOPPED episode instead of every
+  tick. The stamp lands only when every exclusive symbol is flat and clear
+  AND no shared symbol remains; a deployment whose own signal rows include
+  a blank (unattributable) symbol also stays unstamped, since its refs can
+  never be cancelled by symbol. An unreadable sibling symbol list fails
+  closed the same way - nothing is touched - and so does the fresh
+  account-row read itself raising (sqlite busy, an unloadable stored row):
+  that deployment is refused for the tick while the sweep and the kill
+  switch carry on. The symbol split also re-reads the account's rows once
+  more, after its own signal query, and refuses the whole sweep when the set
+  of trading siblings moved in between: a sibling resumed through the
+  control plane's status write (which takes no broker lock) in that window
+  is in neither the sibling list nor the symbol set, so its live exposure
+  would read "exclusive" and be flattened with the sweep reporting
+  complete. A sibling whose configured `symbols` changed between the two
+  reads refuses the same way. The re-read narrows that resume race rather
+  than closing it: a resume landing after the re-read and before the
+  flatten is still unseen, but the resumed sibling cannot submit until the
+  sweep releases the account order lock. On cTrader a close the broker
+  accepted counts as closed, so a close accepted and then rejected or only
+  partly filled is not caught by the re-read (the same as the hedged scoped
+  and lone-deployment sweeps). Any `account_type` other than a proven
+  `netted` on a broker that exposes one (cTrader) - unreadable or
+  `spread_betting` - refuses rather than nets: the account type is the only proof of
+  per-position ownership, and the netted sweep closes every position on an
+  exclusive symbol, a sibling's separate hedged position on it included.
+  Only an adapter whose broker exposes no account type at all (Alpaca holds
+  one netted position per symbol) may skip that refusal, and the cTrader
+  adapter negatively caches an unreadable read for 60 s
+  (`_ACCOUNT_TYPE_RETRY_SECONDS`), so after a broker outage the sweep waits
+  for a recovered read rather than guessing; a proven read is cached
+  permanently.
 
 A lone deployment on its account — or any non-shared account — keeps the
 account-wide cancel/flatten exactly as before, and the kill switch's FLATTEN
@@ -1105,6 +1174,75 @@ on top of a cap that is already full.
   the quantity is real, and pause the deployment if the broker keeps reporting
   a row without a usable quantity.
 
+## The Two Position Caps (#422)
+
+Every entry is checked against two open-position caps, both configured in the
+deployment's `settings` (there is no per-account settings store, so the
+account-wide cap lives beside the deployment's other risk limits — the same
+place `RiskConfig.from_settings` has always read it):
+
+- `max_positions` — the **account-wide** cap, unchanged from before #422. It
+  counts every open broker position on the account: this deployment's, its
+  siblings', and unattributed/manual ones. The refusal is a
+  `PositionLimitError` with `scope="account"`, naming the count and the cap.
+  Setting `max_deployment_positions` at or above `max_positions` is named with
+  a WARNING when the deployment is written: the deployment cap then resolves to
+  the account cap and cannot bind before it, so there is one cap to configure,
+  not two.
+- `max_deployment_positions` — the **per-deployment** cap (optional). It
+  counts this deployment's positions: on a book that cannot be split per
+  deployment that is the account count, and on a shared hedged book it is the
+  attributed count plus every position attribution cannot classify (fail
+  closed). Unset (or >= `max_positions`) it resolves to the account cap, so a
+  deployment that never sets it behaves exactly as before and the deployment
+  cap can never bind first. The refusal names the counting rule
+  (`PositionLimitError.basis`): on a book that cannot be split per deployment
+  it says the count is the account count, and only on a shared hedged book
+  does it say the positions are attributable to this deployment, plus any
+  that could not be classified as foreign to it.
+
+What counts as "this deployment's" depends on the book:
+
+- Netted books, unproven account types, and accounts with a single
+  deployment: positions cannot be split per deployment, so the account count
+  IS the deployment count.
+- A proven-hedged account shared by several deployments: positions whose
+  opening orders resolve exclusively to this deployment's entry signals
+  count (`resolve_owned_positions`, the same exclusive-opener rule the
+  scoped STOPPED sweep uses), and so does every position the resolution
+  leaves `unresolved` — one that cannot be proven foreign may be this
+  deployment's own (a per-position broker read failure, an opener outside
+  the order window, or an opener shared with anything else all land there),
+  so charging it to the account cap only would let a configured
+  `max_deployment_positions` be exceeded on a degraded broker read. Only
+  positions provably foreign count against the account cap alone. The
+  owned/unresolved/foreign split and the count charged to the deployment
+  cap are logged on every entry that pays for attribution, at WARNING when
+  any position could not be classified — a genuinely manual position on the
+  shared book over-refuses this deployment's entries, which is the safe
+  direction and is named so the operator can see it.
+- Attribution that cannot be read — the adapter lacks
+  `resolve_owned_positions`, the read fails, or it outruns the 30 s bound the
+  other broker reads use — refuses the entry with `DeploymentAttributionError`
+  and an ERROR alert
+  (`alert=deployment_position_attribution_unreadable`), the same fail-closed
+  rule as the unreadable-quantity case above. The bound matters because
+  attribution costs one broker round-trip per open position and runs inside the
+  account's order-placement section: a very large book refuses this
+  deployment's entries rather than stretching the section long enough to
+  refuse the account's exits too. A caller that supplies the account count
+  without the per-deployment one is refused outright rather than having the
+  cap skipped or the account count substituted for it. The 30 s bound is
+  `live_runner/daemon.py::ATTRIBUTION_FETCH_TIMEOUT_SECONDS` (today the same
+  value as `live_runner/pre_submit_caps.py::PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS`,
+  which the pre-submit caps and the leverage read also use); the account's
+  own order-placement section has its own, longer, 120 s wait bound
+  (`live_runner/account_order_lock.py::ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`).
+
+Both caps are validated when the deployment is written
+(`risk/live.py::deployment_position_limits`), so a malformed value is
+refused at creation rather than at the first entry.
+
 ## Provisioning and Rotation
 
 Provision the deployment file from `live_deployments.example.yaml` into the
@@ -1243,7 +1381,7 @@ uv run python -m live_runner.daemon 2>&1 | tee "docs/reports/live_daemon_$(date 
 ```
 
 The daemon takes no options: deployments come from the database (`live_deployments` via
-`shared/database.list_live_deployments`), not from `live_deployments.yaml`, and there is no
+`live_runner.deployments_store.list_live_deployments`), not from `live_deployments.yaml`, and there is no
 `--config`. An unknown option is a usage error (exit 2), never a silently ignored argument.
 
 `python -m live_runner.daemon --help` is safe to run anywhere, at any time: it prints the usage
@@ -1729,7 +1867,7 @@ way a broker order may exist that the ledger does not track, and an untracked
 open position is an unmanaged one. **Fail closed:** the deployment is halted,
 not warned at.
 
-**What the platform does** (`shared/database.py`,
+**What the platform does** (`live_runner/ledger/store.py`,
 `live_runner/broker_order_conflicts.py`)
 
 - The tracked id is never overwritten. The conflicting id is recorded on the
@@ -1777,8 +1915,8 @@ what may be *opened* is still decided per signal, so no entry can come out of it
 - `GET /api/live/dashboard`: `broker_order_conflicts` (fleet-wide `status`,
   `deployment_ids`, signal rows). A halted deployment is not in
   `active_strategies` at all, which is why the conflict has its own block.
-- SQL: `shared.database.list_live_signal_broker_order_conflicts()` (signal rows)
-  and `shared.database.deployments_with_broker_order_conflicts()` (grouped by
+- SQL: `live_runner.ledger.store.list_live_signal_broker_order_conflicts()` (signal rows)
+  and `live_runner.ledger.store.deployments_with_broker_order_conflicts()` (grouped by
   deployment).
 - Health read: `live_runner.broker_order_conflicts.check_broker_order_conflicts()`
   → `{"status": "ok" | "error", "deployment_ids": [...], "conflicts": [...]}`.
@@ -1832,7 +1970,7 @@ so a trimming that hides an older conflict cannot happen there.
 A fill is booked only against a signal that **exists and belongs to a
 deployment on the adapter's own account**. Both stream paths check this
 before inserting: Alpaca resolves the UUID `client_order_id` through
-`shared.database.get_live_signal_account_id`, and cTrader does the same for
+`live_runner.ledger.store.get_live_signal_account_id`, and cTrader does the same for
 a parsed `clientOrderId` (the broker-order-id attribution path is already
 account-scoped). A second process trading the same broker account — or a
 client order id persisted under another account's deployment — produces
@@ -1870,7 +2008,7 @@ treats the account's deployment P&L as unmeasurable and the loss breaker fails
 closed for the account (`loss_breaker_pnl_unmeasurable`).
 
 Two own-fill cases can look unattributable here. A deployment re-pointed with
-`shared/database.py::update_live_deployment_account` while the old account
+`live_runner/deployments_store.py::update_live_deployment_account` while the old account
 still has an open position or resting protective legs keeps that exposure on
 the old account, but the signal row now names the new account; the old
 account's later fills are refused and flagged rather than booked into a
@@ -1896,7 +2034,7 @@ The adapter now attributes a fill whose `clientOrderId` names no signal by
 its **broker order id** instead: the in-memory order→signal map first, then
 the `broker_order_id` persisted on the signal row — and only when that
 signal's metadata marks it as an exit **the way the ledger defines one**
-(`exit_only` or `risk_sizing_mode=exit_only` — `shared.database.
+(`exit_only` or `risk_sizing_mode=exit_only` — `live_runner.ledger.store.
 is_exit_only_signal_metadata`, the same predicate `_position_lot_entries`
 uses, so a fill can never be attributed onto a signal the ledger would count
 as an entry). A fill arriving while its close submit is

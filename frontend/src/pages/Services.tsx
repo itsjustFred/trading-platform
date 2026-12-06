@@ -9,6 +9,7 @@ import {
 import type { Service, ServiceStatus } from "../api/types";
 import { Modal } from "../components/Modal";
 import { useToast } from "../components/toastContext";
+import { describeError } from "../lib/errorMessage";
 import { stringifyUnknownValue } from "../lib/unknownValue";
 
 function relativeTime(value?: string | null): string {
@@ -77,9 +78,7 @@ export function ServicesPage() {
       showToast(`${service.name} set to ${status}.`, "success");
     } catch (error) {
       showToast(
-        error instanceof Error
-          ? error.message
-          : "Could not update service status.",
+        describeError(error, "Could not update service status."),
         "error",
       );
     }
@@ -92,7 +91,7 @@ export function ServicesPage() {
       showToast(`${service.name} deleted.`, "success");
     } catch (error) {
       showToast(
-        error instanceof Error ? error.message : "Could not delete service.",
+        describeError(error, "Could not delete service."),
         "error",
       );
     }
@@ -128,9 +127,7 @@ export function ServicesPage() {
       showToast(`Scheduled job ${name} added.`, "success");
     } catch (error) {
       showToast(
-        error instanceof Error
-          ? error.message
-          : "Could not create scheduled job.",
+        describeError(error, "Could not create scheduled job."),
         "error",
       );
     } finally {

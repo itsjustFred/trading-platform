@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+import shared.backtest_store as _backtest_store
 from runner.portfolio_optimizer import (
     StrategyEquityPoint,
     _align_equity_curves,
@@ -669,11 +670,10 @@ def test_portfolio_optimizer_with_train_months_oos_split(monkeypatch, tmp_path) 
 def test_load_strategy_equity_reads_sqlite_first(isolated_db_sandbox) -> None:
     """Portfolio optimizer should read canonical SQLite backtest results."""
     import runner.portfolio_optimizer as po_module
-    import shared.database as database
 
     _database_module, _engine, _data_dir = isolated_db_sandbox
 
-    database.save_result_to_sqlite(
+    _backtest_store.save_result_to_sqlite(
         BacktestResult(
             meta=BacktestMeta(
                 id="sqlite_equity_source",
@@ -875,16 +875,15 @@ def test_optimization_result_records_actual_equity_window(monkeypatch, tmp_path)
 def test_load_strategy_equity_surfaces_load_errors(monkeypatch) -> None:
     """C3: load errors surface with the id instead of decaying to []."""
     import runner.portfolio_optimizer as po_module
-    import shared.database as database_module
 
     def _boom(_backtest_id: str):
         raise RuntimeError("db gone")
 
-    monkeypatch.setattr(database_module, "load_backtest_result", _boom)
+    monkeypatch.setattr(_backtest_store, "load_backtest_result", _boom)
     with pytest.raises(ValueError, match="no-such-id"):
         po_module._load_strategy_equity("no-such-id")
 
-    monkeypatch.setattr(database_module, "load_backtest_result", lambda _bid: None)
+    monkeypatch.setattr(_backtest_store, "load_backtest_result", lambda _bid: None)
     with pytest.raises(ValueError, match="no-such-id"):
         po_module._load_strategy_equity("no-such-id")
 

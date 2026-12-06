@@ -14,34 +14,21 @@ import {
   getLiveBalances,
   getLiveStats,
   getLiveTrades,
-  getSignalProcessors,
-  runBacktestSignals,
 } from "../api/client";
 import { liveWinRateToPoints } from "../api/metricScale";
 import type {
   LiveAccountStats,
   LiveBalanceRecord,
-  SignalProcessorOption,
   LiveTradeSlippage,
 } from "../api/types";
+import { SignalReplayModal } from "../components/SignalReplayModal";
 import { TradeTable, type TradeTableRow } from "../components/TradeTable";
-import { Modal } from "../components/Modal";
-import { useToast } from "../components/toastContext";
+import { describeError } from "../lib/errorMessage";
 import { stringifyUnknownValue } from "../lib/unknownValue";
-import { formatSignedUsd } from "../lib/statFormat";
+import { formatPercent, formatSignedUsd, formatUsd } from "../lib/statFormat";
 import { calculateRealizedTradeStats } from "../lib/livePositionMath";
 
 const LIVE_DETAIL_POLL_MS = 30000;
-const DEFAULT_REPLAY_TIMEFRAME = "1h";
-
-type ReplayFormState = {
-  start_date: string;
-  end_date: string;
-  timeframe: string;
-  signal_processor: string;
-  auto_download: boolean;
-};
-
 type LiveDetailStats = {
   totalTrades: number;
   winningTrades: number;
@@ -56,7 +43,6 @@ type LiveDetailStats = {
 export function LiveDetailPage() {
   const { accountId: rawAccountId } = useParams<{ accountId: string }>();
   const navigate = useNavigate();
-  const { showToast } = useToast();
   const accountId = decodeURIComponent(rawAccountId ?? "");
 
   const [balances, setBalances] = useState<LiveBalanceRecord[]>([]);
@@ -75,24 +61,6 @@ export function LiveDetailPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [replayModalOpen, setReplayModalOpen] = useState(false);
-  const [isStartingReplay, setIsStartingReplay] = useState(false);
-  const [signalProcessors, setSignalProcessors] = useState<SignalProcessorOption[]>([]);
-  const [signalProcessorsLoading, setSignalProcessorsLoading] = useState(false);
-  // Tracks the last modal-open transition that already kicked off a fetch, so the
-  // modal fetches processors once per open instead of in an infinite loop.
-  const processorsFetchedForOpenRef = useRef(false);
-  const [replayForm, setReplayForm] = useState<ReplayFormState>(() => {
-    const today = new Date();
-    const endDate = today.toISOString().slice(0, 10);
-    const startDate = new Date(today.getTime() - (30 * 24 * 60 * 60 * 1000)).toISOString().slice(0, 10);
-    return {
-      start_date: startDate,
-      end_date: endDate,
-      timeframe: DEFAULT_REPLAY_TIMEFRAME,
-      signal_processor: "",
-      auto_download: true,
-    };
-  });
 
   useEffect(() => {
     if (!accountId) {
@@ -131,7 +99,7 @@ export function LiveDetailPage() {
       } catch (error_: unknown) {
         if (ignore) return;
         const message =
-          error_ instanceof Error ? error_.message : "Failed to load live account details";
+          describeError(error_, "Failed to load live account details");
         setError(message);
       } finally {
         if (!ignore) {
@@ -150,23 +118,6 @@ export function LiveDetailPage() {
       window.clearInterval(intervalId);
     };
   }, [accountId]);
-
-  useEffect(() => {
-    if (!replayModalOpen) {
-      // Allow the next open transition to refetch (processors can appear meanwhile).
-      processorsFetchedForOpenRef.current = false;
-      return;
-    }
-    if (processorsFetchedForOpenRef.current) {
-      return;
-    }
-    processorsFetchedForOpenRef.current = true;
-    setSignalProcessorsLoading(true);
-    getSignalProcessors()
-      .then((payload) => setSignalProcessors(payload))
-      .catch(() => setSignalProcessors([]))
-      .finally(() => setSignalProcessorsLoading(false));
-  }, [replayModalOpen]);
 
   const equitySeries = useMemo(
     () =>
@@ -215,39 +166,6 @@ export function LiveDetailPage() {
     };
   });
 
-  const handleStartReplay = async (event: React.SubmitEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!accountId) {
-      showToast("Missing account id for replay.", "warning");
-      return;
-    }
-    if (!replayForm.start_date || !replayForm.end_date || replayForm.start_date > replayForm.end_date) {
-      showToast("Please choose a valid start/end date range.", "warning");
-      return;
-    }
-    setIsStartingReplay(true);
-    try {
-      const response = await runBacktestSignals({
-        signal_source: "discord",
-        signal_processor: replayForm.signal_processor || undefined,
-        account_id: accountId,
-        start_date: replayForm.start_date,
-        end_date: replayForm.end_date,
-        timeframe: replayForm.timeframe || DEFAULT_REPLAY_TIMEFRAME,
-        auto_download: replayForm.auto_download,
-      });
-      const taskId = response.task_id || response.job_id;
-      setReplayModalOpen(false);
-      showToast(`Signal replay started (task ${taskId}).`, "success");
-      navigate("/backtests");
-    } catch (error_: unknown) {
-      const message = error_ instanceof Error ? error_.message : "Failed to start signal replay";
-      showToast(message, "error");
-    } finally {
-      setIsStartingReplay(false);
-    }
-  };
-
   if (loading) {
     return (
       <div style={{ padding: "24px", color: "var(--color-text-muted)" }}>
@@ -266,99 +184,12 @@ export function LiveDetailPage() {
 
   return (
     <div style={{ padding: "24px" }}>
-      <Modal
+      <SignalReplayModal
         open={replayModalOpen}
         onClose={() => setReplayModalOpen(false)}
-        title="Backtest Signals"
-        width="520px"
-      >
-        <form onSubmit={handleStartReplay} style={{ display: "grid", gap: "12px" }}>
-          <label style={fieldLabelStyle}>
-            Start Date{" "}
-            <input
-              type="date"
-              value={replayForm.start_date}
-              onChange={(event) =>
-                setReplayForm((current) => ({ ...current, start_date: event.target.value }))
-              }
-              style={fieldInputStyle}
-              required
-            />
-          </label>
-          <label style={fieldLabelStyle}>
-            End Date{" "}
-            <input
-              type="date"
-              value={replayForm.end_date}
-              onChange={(event) =>
-                setReplayForm((current) => ({ ...current, end_date: event.target.value }))
-              }
-              style={fieldInputStyle}
-              required
-            />
-          </label>
-          <label style={fieldLabelStyle}>
-            Signal Processor (optional){" "}
-            <select
-              value={replayForm.signal_processor}
-              onChange={(event) =>
-                setReplayForm((current) => ({ ...current, signal_processor: event.target.value }))
-              }
-              style={fieldInputStyle}
-            >
-              <option value="">
-                {signalProcessorsLoading ? "Loading processors..." : "No processor override"}
-              </option>
-              {signalProcessors.map((option) => (
-                <option key={option.id} value={option.id}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label style={fieldLabelStyle}>
-            Replay Timeframe{" "}
-            <select
-              value={replayForm.timeframe}
-              onChange={(event) =>
-                setReplayForm((current) => ({ ...current, timeframe: event.target.value }))
-              }
-              style={fieldInputStyle}
-            >
-              {["1m", "5m", "15m", "30m", "1h", "4h", "1d"].map((tf) => (
-                <option key={tf} value={tf}>
-                  {tf}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label
-            style={{
-              ...fieldLabelStyle,
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-            }}
-          >
-            Auto-download missing OHLCV{" "}
-            <input
-              type="checkbox"
-              checked={replayForm.auto_download}
-              onChange={(event) =>
-                setReplayForm((current) => ({ ...current, auto_download: event.target.checked }))
-              }
-            />
-          </label>
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "4px" }}>
-            <button type="button" onClick={() => setReplayModalOpen(false)} style={ghostButtonStyle} disabled={isStartingReplay}>
-              Cancel
-            </button>
-            <button type="submit" style={primaryButtonStyle} disabled={isStartingReplay}>
-              {isStartingReplay ? "Starting..." : "Start Replay"}
-            </button>
-          </div>
-        </form>
-      </Modal>
+        defaultAccountId={accountId}
+        onStarted={() => navigate("/backtests")}
+      />
 
       <div
         style={{
@@ -679,42 +510,6 @@ const MetricCard = memo(function MetricCard({
   );
 });
 
-const fieldLabelStyle: React.CSSProperties = {
-  display: "grid",
-  gap: "6px",
-  fontSize: "0.82rem",
-  color: "var(--color-text-muted)",
-};
-
-const fieldInputStyle: React.CSSProperties = {
-  width: "100%",
-  borderRadius: "10px",
-  border: "1px solid var(--color-border)",
-  background: "rgba(2, 6, 23, 0.42)",
-  color: "var(--color-text)",
-  padding: "10px 12px",
-  fontSize: "0.87rem",
-  outline: "none",
-};
-
-const ghostButtonStyle: React.CSSProperties = {
-  border: "1px solid var(--color-border)",
-  background: "rgba(148, 163, 184, 0.08)",
-  color: "var(--color-text)",
-  borderRadius: "10px",
-  padding: "8px 12px",
-  cursor: "pointer",
-};
-
-const primaryButtonStyle: React.CSSProperties = {
-  border: "1px solid rgba(168, 85, 247, 0.45)",
-  background: "rgba(168, 85, 247, 0.16)",
-  color: "#e9d5ff",
-  borderRadius: "10px",
-  padding: "8px 12px",
-  cursor: "pointer",
-};
-
 function formatCount(value: number): string {
   return Number.isFinite(value) ? String(value) : "incomplete";
 }
@@ -828,17 +623,7 @@ function asFiniteNumber(value: unknown, fallback: number): number {
   return fallback;
 }
 
-function formatUsd(value: number): string {
-  return `$${value.toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
-}
-
 function stringifyUnknownMetadata(value: unknown): string {
   return stringifyUnknownValue(value).trim();
 }
 
-function formatPercent(value: number): string {
-  return `${value.toFixed(1)}%`;
-}

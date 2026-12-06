@@ -30,7 +30,7 @@ every wait is bounded:
   of the startup exit 5); settling that needs a foreign-loop test matrix,
   which is why uvloop stays out of the supported set.
 * :func:`daemon_lock_path` derives the lock file from the database file
-  ``shared.database.live_db_path`` resolves - the file SQLAlchemy really
+  ``shared.db.core.live_db_path`` resolves - the file SQLAlchemy really
   opens - and refuses URLs that name no file unambiguously.
 * :func:`sync_services_loop` is the service-sync supervision loop.
 
@@ -62,8 +62,9 @@ from live_runner.shutdown import (
     release_twisted_reactor_threads_bounded,
 )
 from live_runner.signal_archive import get_signal_archive
-from shared.database import database_lock_path, list_services, live_db_path
+from shared.db.core import database_lock_path, live_db_path
 from shared.logging import get_logger
+from shared.services_store import list_services
 
 if TYPE_CHECKING:
     from scheduler.scheduler import ServiceScheduler
@@ -74,8 +75,8 @@ logger = get_logger("live-runner")
 def daemon_lock_path() -> Path:
     """The single-instance lock file: a sibling of the SQLite file this daemon trades (#310).
 
-    Resolved through ``shared.database.live_db_path`` and
-    ``shared.database.database_lock_path`` - the file SQLAlchemy really opens
+    Resolved through ``shared.db.core.live_db_path`` and
+    ``shared.db.core.database_lock_path`` - the file SQLAlchemy really opens
     (``DATABASE_URL`` when it names a SQLite file, ``DATA_DIR/backtests.db`` when no
     ``DATABASE_URL`` is set), already canonicalised through ``realpath`` so a symlinked
     database or data directory selects one lock, not two. A ``DATABASE_URL`` that names no

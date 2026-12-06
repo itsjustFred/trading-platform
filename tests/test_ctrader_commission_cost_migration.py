@@ -10,6 +10,8 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import text
 
+from shared.db import core as _db_core
+
 _ROWS = [
     # (execution id, signal id, commission)
     ("ct-charge", "sig-ct", -0.02),
@@ -88,9 +90,9 @@ def _database_with_old_ctrader_rows(isolated_db_no_schema):
 def test_init_db_converts_existing_ctrader_commissions_to_a_positive_cost(
     isolated_db_no_schema,
 ):
-    database, engine = _database_with_old_ctrader_rows(isolated_db_no_schema)
+    _database, engine = _database_with_old_ctrader_rows(isolated_db_no_schema)
 
-    database.init_db()
+    _db_core.init_db()
 
     commissions = _commissions(engine)
     assert commissions["ct-charge"] == pytest.approx(0.02)
@@ -108,8 +110,8 @@ def test_init_db_converts_existing_ctrader_commissions_to_a_positive_cost(
 def test_ctrader_commission_migration_runs_once_and_never_flips_new_rows(
     isolated_db_no_schema,
 ):
-    database, engine = _database_with_old_ctrader_rows(isolated_db_no_schema)
-    database.init_db()
+    _database, engine = _database_with_old_ctrader_rows(isolated_db_no_schema)
+    _db_core.init_db()
     with engine.begin() as connection:
         # A rebate written by the fixed adapter is a NEGATIVE cost; a re-run must keep it.
         connection.execute(
@@ -117,8 +119,8 @@ def test_ctrader_commission_migration_runs_once_and_never_flips_new_rows(
         )
 
     with engine.begin() as connection:
-        database._migrate_ctrader_commission_to_cost(connection)
-    database._migrate_schema()
+        _db_core._migrate_ctrader_commission_to_cost(connection)
+    _db_core._migrate_schema()
 
     commissions = _commissions(engine)
     assert commissions["ct-zero"] == -0.5
@@ -128,9 +130,9 @@ def test_ctrader_commission_migration_runs_once_and_never_flips_new_rows(
 def test_ctrader_commission_migration_is_recorded_on_a_fresh_database(
     isolated_db_no_schema,
 ):
-    database, engine, _data_dir = isolated_db_no_schema
+    _database, engine, _data_dir = isolated_db_no_schema
 
-    database.init_db()
+    _db_core.init_db()
     with engine.begin() as connection:
         connection.execute(
             text(
@@ -161,6 +163,6 @@ def test_ctrader_commission_migration_is_recorded_on_a_fresh_database(
             )
         )
 
-    database._migrate_schema()
+    _db_core._migrate_schema()
 
     assert _commissions(engine)["rebate"] == -0.25

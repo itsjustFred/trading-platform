@@ -23,10 +23,10 @@ from typing import Any, Literal
 
 if __name__ == "__main__":
     # `python -m live_runner.daemon` runs THIS module, imports first: everything below (pandas, the
-    # broker SDKs, shared.database, the logger factory, Sentry) loads before any statement in this
-    # file. Answering the CLI here, before those imports, is what makes `--help` side-effect free:
-    # an agent - or an operator typo in a script - exits with usage instead of opening the live
-    # database, running the migrations and starting a second daemon (#310).
+    # broker SDKs, the database stores, the logger factory, Sentry) loads before any statement in
+    # this file. Answering the CLI here, before those imports, is what makes `--help` side-effect
+    # free: an agent - or an operator typo in a script - exits with usage instead of opening the
+    # live database, running the migrations and starting a second daemon (#310).
     #
     # Nested inside this guard, above the heavy imports: this path loads only
     # `live_runner.daemon_cli`, which imports the standard library alone.
@@ -37,6 +37,7 @@ if __name__ == "__main__":
 
 from live_runner.account_order_lock import (
     AccountOrderLockTimeoutError,
+    account_lock_held_by_current_task,
     account_order_lock,
     account_order_placement,
 )
@@ -53,6 +54,11 @@ from live_runner.accounts_env import (
 )
 from live_runner.accounts_env import (
     resolve_path as resolve_accounts_env_path,
+)
+from live_runner.accounts_store import (
+    get_live_account,
+    list_live_accounts,
+    save_live_balance,
 )
 from live_runner.base_adapter import (
     EXIT_ONLY_RISK_SIZING_MODE,
@@ -79,6 +85,11 @@ from live_runner.base_adapter import (
 from live_runner.broker_reconciliation import run_broker_reconciliation_loop
 from live_runner.brokers import find_broker_spec
 from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_credentials_impl
+from live_runner.control_state import (
+    clear_live_deployment_stopped_enforced,
+    list_stopped_enforced_deployment_ids,
+    mark_live_deployment_stopped_enforced,
+)
 from live_runner.ctrader_adapter import CTraderAuthTerminalError
 from live_runner.daemon_supervisor import (
     ShutdownBudgetError,
@@ -101,6 +112,16 @@ from live_runner.deployment_policy import (
     untradeable_signal_source_reason,
 )
 from live_runner.deployment_validation import validate_deployment
+from live_runner.deployments_store import (
+    LIVE_DISPATCH_ENTRY_STATUSES,
+    LIVE_DISPATCH_EXIT_STATUSES,
+    LIVE_SUBMISSION_CLAIM_TTL_SECONDS,
+    claim_live_deployment_submission,
+    list_live_deployments,
+    list_live_deployments_for_account,
+    release_live_deployment_submission,
+    renew_live_deployment_submission,
+)
 from live_runner.exit_signals import (
     DEFAULT_QTY_TOLERANCE,
     EXIT_POSITION_SIDE_KEY,
@@ -137,6 +158,18 @@ from live_runner.kill_switch import (
     enforce_live_kill_switch,
     read_kill_switch_state,
     refuse_entry_while_halted,  # noqa: F401 - entry gate delegates via daemon attrs
+)
+from live_runner.ledger.store import (
+    flag_live_ledger_reconciliation,
+    get_account_net_filled_qty_by_deployment,
+    get_live_signal_metadata,
+    list_account_unfilled_exit_orders,
+    list_live_deployment_entry_signal_ids,
+    list_live_deployment_open_position_lots,
+    list_live_deployment_order_refs_by_symbol,
+    list_live_deployment_signal_symbols,
+    list_live_deployment_unfilled_exit_orders,
+    save_live_signal_rejection,
 )
 from live_runner.ledger.writer import LedgerReconciliationCause, flag_reconciliation
 from live_runner.loss_breaker import (
@@ -200,6 +233,7 @@ from risk import (
     effective_max_notional_per_trade,
 )
 from risk.live import (
+    deployment_position_limits,
     entry_deviation_sl_fraction,
     entry_gate_settings,
     resolve_live_levels,
@@ -211,34 +245,9 @@ from risk.signal_levels import (
 )
 from scheduler.scheduler import ServiceScheduler
 from shared.alerts import SHUTDOWN_FLUSH_SECONDS, close_alert_sink, install_alert_sink
+from shared.alpaca_symbols import crypto_pair_key
 from shared.constants import normalize_timeframe
-from shared.database import (
-    LIVE_DISPATCH_ENTRY_STATUSES,
-    LIVE_DISPATCH_EXIT_STATUSES,
-    LIVE_SUBMISSION_CLAIM_TTL_SECONDS,
-    DatabaseFileUnresolvableError,
-    claim_live_deployment_submission,
-    clear_live_deployment_stopped_enforced,
-    flag_live_ledger_reconciliation,
-    get_account_net_filled_qty_by_deployment,
-    get_live_account,
-    get_live_signal_metadata,
-    list_account_unfilled_exit_orders,
-    list_live_accounts,
-    list_live_deployment_entry_signal_ids,
-    list_live_deployment_open_position_lots,
-    list_live_deployment_order_refs_by_symbol,
-    list_live_deployment_unfilled_exit_orders,
-    list_live_deployments,
-    list_services,
-    list_stopped_enforced_deployment_ids,
-    mark_live_deployment_stopped_enforced,
-    release_live_deployment_submission,
-    renew_live_deployment_submission,
-    save_live_balance,
-    save_live_signal_rejection,
-    update_service_status,
-)
+from shared.db.core import DatabaseFileUnresolvableError
 from shared.fill_keys import canonical_utc_timestamp
 from shared.logging import ensure_log_dir, get_logger
 from shared.lot_grid import floor_qty_to_step
@@ -251,7 +260,12 @@ from shared.models import (
     ServiceStatus,
     ServiceType,
 )
+from shared.money import is_bool_value
 from shared.sentry import capture_exception, flush_sentry, initialize_sentry
+from shared.services_store import (
+    list_services,
+    update_service_status,
+)
 from shared.single_instance import (
     SingleInstanceError,
     SingleInstanceLock,
@@ -688,6 +702,199 @@ def _validate_signal_age_before_wait(
         )
 
 
+#: Bound on one attribution read, which costs a broker round-trip per open
+#: position. Its own name, not the pre-submit caps' constant, so that a future
+#: divergence between the two budgets is a one-line change at a named site
+#: instead of an edit to a shared constant that silently re-tunes both. The
+#: value is derived from the pre-submit caps' budget today, so there is one
+#: number to tune while they agree.
+ATTRIBUTION_FETCH_TIMEOUT_SECONDS = PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS
+
+#: The per-deployment count was measured by attribution on a shared hedged
+#: book: positions whose openers resolve exclusively to this deployment's
+#: entry signals, plus every position the resolution leaves unresolved
+#: (fail closed - an unclassifiable position may be this deployment's own).
+ATTRIBUTED_BASIS = "attributed"
+#: The book cannot be split per deployment, so the ACCOUNT count was used as
+#: this deployment's count. The number is the cap's measurement either way;
+#: the basis only says which rule produced it, so a refusal cannot describe a
+#: sibling's or a manual position as this deployment's own.
+ACCOUNT_COUNT_BASIS = "account_count"
+#: No count was measured at all, so no rule produced one. Returned beside a
+#: ``None`` count, where the caps have nothing to check - a value that must
+#: never be mistaken for either of the two rules above, because a refusal
+#: built on it would describe positions that were never counted.
+UNKNOWN_BASIS = "unknown"
+
+
+#: Which setting each cap scope reads. Keyed by the exhaustive scope Literal, so
+#: a new scope (or a misspelled one) fails type-checking instead of silently
+#: falling back to one of the two keys and misnaming which limit bound.
+_CAP_KEYS: dict[str, str] = {
+    "account": "max_positions",
+    "deployment": "max_deployment_positions",
+}
+
+
+class PositionLimitError(ValueError):
+    """An open-position cap refused a live entry (#422).
+
+    ``scope`` names which cap bound: ``"account"`` is ``max_positions`` -
+    every open broker position on the account, whoever opened it - and
+    ``"deployment"`` is ``max_deployment_positions`` - this deployment's
+    positions. ``count`` and ``limit`` carry the measured count and the cap
+    so the refusal says exactly what was full, and ``basis`` says which rule
+    measured the deployment count, because on a book that cannot be split per
+    deployment that count is the account count.
+    """
+
+    def __init__(
+        self,
+        *,
+        scope: Literal["account", "deployment"],
+        count: int,
+        limit: int,
+        account_id: str,
+        deployment_id: str,
+        symbol: str,
+        basis: str = ATTRIBUTED_BASIS,
+    ) -> None:
+        self.scope = scope
+        self.count = count
+        self.limit = limit
+        self.account_id = account_id
+        self.deployment_id = deployment_id
+        self.symbol = symbol
+        self.basis = basis
+        cap_key = _CAP_KEYS[scope]
+        if scope == "account":
+            what = "open broker positions on the account"
+        elif basis == ACCOUNT_COUNT_BASIS:
+            what = (
+                "open broker positions on the account, counted as this "
+                "deployment's because the book cannot be split per deployment"
+            )
+        else:
+            what = (
+                "open positions attributable to this deployment, plus any "
+                "that could not be classified as foreign to it"
+            )
+        super().__init__(
+            f"Refusing live entry for {symbol!r}: {count} {what} meets the "
+            f"{scope} position cap {cap_key}={limit} "
+            f"(account '{account_id}', deployment '{deployment_id}')"
+        )
+
+
+def _check_position_caps(
+    signal: LiveSignal,
+    deployment: LiveDeploymentConfig,
+    *,
+    current_positions: int | None,
+    deployment_positions: int | None,
+    deployment_positions_basis: str | None,
+) -> None:
+    """Refuse the entry when either open-position cap is full (#422).
+
+    Split out of :func:`size_live_signal_for_submission` so sizing stays
+    about sizing: the two caps, their counting rules and the pair of counts
+    they need are one named unit. ``max_positions`` is the ACCOUNT-wide cap -
+    every open broker position counts, whoever opened it; the risk engine's
+    own position_limit check stays as the backstop for callers that bypass
+    this function. ``max_deployment_positions`` counts THIS deployment's
+    positions - attributed ones plus every unclassifiable one on a shared
+    hedged book (fail closed), the account count everywhere else, which is
+    why ``deployment_positions_basis`` travels with the count into the
+    refusal.
+    """
+    trusted_positions = (
+        coerce_setting_int(
+            current_positions, field_name="current_positions", minimum=0
+        )
+        if current_positions is not None
+        else 0
+    )
+    limits = deployment_position_limits(deployment.settings)
+    if current_positions is not None and trusted_positions >= limits.account:
+        raise PositionLimitError(
+            scope="account",
+            count=trusted_positions,
+            limit=limits.account,
+            account_id=deployment.account_id,
+            deployment_id=str(deployment.id),
+            symbol=signal.symbol,
+        )
+    if current_positions is None and deployment_positions is not None:
+        # The other direction, so the pair cannot be satisfied with half of it:
+        # a caller that measured this deployment's share but not the account's
+        # would leave ``max_positions`` unchecked while looking complete.
+        raise ValueError(
+            "current_positions is required when deployment_positions is "
+            "supplied: the account-wide cap measures every open position, and "
+            "a one-sided count would leave it unchecked"
+        )
+    trusted_deployment_positions: int | None = None
+    if deployment_positions is not None:
+        trusted_deployment_positions = coerce_setting_int(
+            deployment_positions,
+            field_name="deployment_positions",
+            minimum=0,
+        )
+    elif current_positions is not None and limits.deployment < limits.account:
+        # The deployment cap is configured to bind below the account cap, so the
+        # account count alone cannot measure it. Substituting the account count
+        # would be right on a netted book and wrong on a shared hedged one,
+        # where it charges siblings' and manual positions to this deployment and
+        # refuses its entries while it holds none of its own; skipping the check
+        # would leave the configured cap silently unenforced. Neither is
+        # guessable here - the book shape is a broker read - so the omission is
+        # refused loudly instead of being resolved into one of the two wrong
+        # answers.
+        #
+        # Keyed off the CAP rather than off the count, deliberately: a
+        # count-keyed branch is "unreachable" on the production path (the gate
+        # always passes both counts), and an unreachable branch is exactly the
+        # one a later edit drops. A cap-keyed one is a contract every caller of
+        # the public sizing function has to satisfy whatever the count is, so
+        # it fails loudly the day a caller forgets instead of silently skipping
+        # a configured cap.
+        raise ValueError(
+            "deployment_positions is required when max_deployment_positions "
+            "is below max_positions: this deployment's own open-position count "
+            "cannot be derived from the account count, which on a book that can "
+            "be split per deployment also counts its siblings' positions"
+        )
+    if deployment_positions is not None and deployment_positions_basis not in (
+        ATTRIBUTED_BASIS,
+        ACCOUNT_COUNT_BASIS,
+    ):
+        # One contract, checked once: a supplied count travels with the rule
+        # that measured it. The wording of a deployment-scope refusal is the only
+        # operator-facing statement of which rule applied, so it cannot be
+        # defaulted - describing an account count as "attributable to this
+        # deployment" sends the operator hunting positions it does not own.
+        raise ValueError(
+            f"deployment_positions_basis is required when deployment_positions "
+            f"is supplied and must be {ATTRIBUTED_BASIS!r} or "
+            f"{ACCOUNT_COUNT_BASIS!r}, got {deployment_positions_basis!r}"
+        )
+    if trusted_deployment_positions is not None and (
+        trusted_deployment_positions >= limits.deployment
+    ):
+        # The count is supplied and the measuring rule validated above, so the
+        # basis is a known literal here.
+        basis = deployment_positions_basis or ATTRIBUTED_BASIS
+        raise PositionLimitError(
+            scope="deployment",
+            count=trusted_deployment_positions,
+            limit=limits.deployment,
+            account_id=deployment.account_id,
+            deployment_id=str(deployment.id),
+            symbol=signal.symbol,
+            basis=basis,
+        )
+
+
 def size_live_signal_for_submission(
     signal: LiveSignal,
     deployment: LiveDeploymentConfig,
@@ -696,6 +903,8 @@ def size_live_signal_for_submission(
     current_exposure: float = 0.0,
     pip_value: float | None = None,
     current_positions: int | None = None,
+    deployment_positions: int | None = None,
+    deployment_positions_basis: str | None = None,
     broker_max_leverage: float | None = None,
 ) -> LiveSignal:
     """Size a live entry with the deployment's risk config.
@@ -714,6 +923,23 @@ def size_live_signal_for_submission(
         current_positions: Open-position count from the broker. ``None`` when
             the broker cannot report positions; the payload's
             ``current_positions`` is never used in its place.
+        deployment_positions: Open positions charged to THIS deployment
+            (#422), from ``_deployment_open_positions_count`` - attributed
+            plus unclassifiable on a shared hedged book. ``None`` only
+            when the account count itself is unknown - then the per-deployment
+            cap is unchecked, exactly like the account cap is when
+            ``current_positions`` is ``None``. Otherwise it always carries a
+            count to check: the attributed-plus-unresolved one on a shared
+            hedged book, and the account count everywhere else, so the cap
+            still binds there.
+        deployment_positions_basis: How that count was measured
+            (:data:`ATTRIBUTED_BASIS` or :data:`ACCOUNT_COUNT_BASIS`). Required
+            whenever a deployment-scope refusal can be raised, because the
+            wording IS the operator-facing statement of which rule measured the
+            count: describing an account count as "attributable to this
+            deployment" sends the operator hunting positions it does not own.
+            A caller that omits it while supplying a count that binds the
+            deployment cap is refused rather than worded by default.
         broker_max_leverage: The broker's maximum leverage for the account and
             symbol (#240), already resolved by the caller (``None``/unusable
             fails closed to 1x). It bounds ``max_notional_per_trade`` above 1:
@@ -735,6 +961,13 @@ def size_live_signal_for_submission(
             current_positions, field_name="current_positions", minimum=0
         )
         metadata["current_positions"] = trusted_positions
+    _check_position_caps(
+        signal,
+        deployment,
+        current_positions=current_positions,
+        deployment_positions=deployment_positions,
+        deployment_positions_basis=deployment_positions_basis,
+    )
     resolved_timeframe = (
         str(metadata.get("timeframe") or deployment.timeframe).strip() or deployment.timeframe
     )
@@ -1215,7 +1448,17 @@ def _round_exit_qty_to_adapter_step(
     """
     if not adapter_implements(adapter, BaseLiveAdapter.exit_qty_step):
         return float(qty)
-    step = float(adapter.exit_qty_step(symbol))
+    step_raw = adapter.exit_qty_step(symbol)
+    # (#601) ``float(True)`` is ``1.0`` — a boolean step would floor every exit
+    # to whole units. Deliberately stricter than the entry-side reader
+    # (``pre_submit_caps._adapter_qty_step`` returns ``None`` there): an exit
+    # cannot degrade to "adapter names no step" because this floor IS the
+    # step application — refuse, never guess.
+    if is_bool_value(step_raw):
+        raise ValueError(
+            f"exit quantity step for {symbol} must be a number, got {step_raw!r}"
+        )
+    step = float(step_raw)
     rounded = floor_qty_to_step(qty, step)
     if rounded <= 0.0:
         raise ExitBelowStepError(
@@ -1684,7 +1927,16 @@ async def prepare_exit_intent_order(
                 "closed.",
                 broker_qty=0.0,
             )
-        lot_qty = float(lot.get("qty") or 0.0)
+        # (#601) ``float(True)`` is ``1.0`` — a boolean lot qty must refuse like
+        # any other unreadable ledger quantity, not become a 1.0 position.
+        lot_qty_raw = lot.get("qty")
+        if is_bool_value(lot_qty_raw):
+            raise ValueError(
+                f"Exit signal for {signal.symbol}: target entry "
+                f"{target_signal_id} has a boolean qty {lot_qty_raw!r}; "
+                "refusing to size the close on it."
+            )
+        lot_qty = float(lot_qty_raw or 0.0)
         lot_action = str(lot.get("action") or "").strip().lower()
         if lot_action == "buy":
             ledger_qty = lot_qty
@@ -2095,6 +2347,17 @@ class UnreadableBrokerPositionQtyError(ValueError):
         }
 
 
+class DeploymentAttributionError(RuntimeError):
+    """The per-deployment open-position count could not be read (#422).
+
+    Raised when a proven-hedged account shared by several deployments needs
+    position attribution for ``max_deployment_positions`` and the adapter
+    cannot provide it: no ``resolve_owned_positions`` capability, or the
+    read itself failed. The entry is refused rather than sized on a guess -
+    the same fail-closed rule as :class:`UnreadableBrokerPositionQtyError`.
+    """
+
+
 def _broker_position_qty(position: Mapping[str, object], row_index: int) -> float:
     """The quantity one broker position row states; a bad value raises (#263).
 
@@ -2129,7 +2392,7 @@ def _broker_position_qty(position: Mapping[str, object], row_index: int) -> floa
     raw = position.get("qty")
     if raw is None:
         raise _unreadable("states no qty", raw)
-    if isinstance(raw, bool):
+    if is_bool_value(raw):
         raise _unreadable(f"has a boolean qty ({raw!r})", raw)
     try:
         # `raw` is broker JSON of unknown type: a TypeError/ValueError here is the
@@ -2191,14 +2454,237 @@ async def _broker_exposure_estimate(
     return open_positions_count, broker_exposure
 
 
+async def _deployment_open_positions_count(
+    adapter: BaseLiveAdapter,
+    deployment: LiveDeploymentConfig,
+    *,
+    account_positions_count: int | None,
+) -> tuple[int | None, str]:
+    """This deployment's open-position count and how it was measured (#422).
+
+    The count is ``None`` when the account count itself is unknown (the adapter
+    cannot report positions): the caps then have nothing to check, exactly
+    as before. The basis is :data:`ACCOUNT_COUNT_BASIS` whenever the account
+    count stood in for this deployment's, and :data:`ATTRIBUTED_BASIS` once
+    ``resolve_owned_positions`` ran. Otherwise:
+
+    * ``max_deployment_positions`` unset or >= ``max_positions``: the
+      deployment cap resolves to the account cap, so it can never bind before
+      it and the account count is a safe answer - no attribution machinery
+      runs, which is the old behaviour bit-for-bit for every deployment that
+      never sets the new key.
+    * Netted or unproven account type: positions cannot be split per
+      deployment, so the account count IS the deployment's count.
+    * Proven-hedged account with a single deployment: same - the account
+      count is the deployment count, no attribution call is made.
+    * Proven-hedged account shared by several deployments: only positions
+      whose opening orders resolve exclusively to this deployment's entry
+      signals count (``resolve_owned_positions``, the same exclusive-opener
+      rule the scoped STOPPED sweep uses), and so does every position the
+      resolution leaves ``unresolved``: one that cannot be proven foreign may
+      be this deployment's own, so charging it to the account cap only would
+      let a configured cap be exceeded on a degraded broker read. Only
+      positions provably foreign count against the account cap alone.
+      Attribution that cannot be read - no capability or a failed read -
+      raises :class:`DeploymentAttributionError`: the entry is refused rather
+      than sized on a guess.
+
+    ``resolve_owned_positions`` reads and rewrites the adapter's position maps,
+    so the adapter contract requires the caller to hold the account's
+    order-placement lock for the whole call - exactly like the scoped STOPPED
+    sweep, which takes the lock around its resolve+close. This function
+    deliberately does NOT take it: ``account_order_lock`` is a plain
+    non-reentrant ``asyncio.Lock`` per account, and both production callers
+    (``_prepare_claim_and_submit_signal_locked`` and ``submit_order_with_risk``,
+    via ``prepare_order_with_risk``) already hold it, so acquiring here would
+    deadlock until the bounded wait expires. A new call site must hold the
+    lock instead.
+
+    Both counts are read inside that one account section, like the account
+    count beside them: the post-claim last-moment re-check re-reads the quote,
+    pip value and equity but not the book, so a broker-side fill inside the
+    section can still move either count before the order goes out. That
+    residual race is the same one the account cap has always carried, and
+    reconciliation is its backstop.
+    """
+    limits = deployment_position_limits(deployment.settings)
+    if account_positions_count is None:
+        if limits.deployment < limits.account:
+            # The account count is unknown and the deployment cap is configured
+            # to bind, so the cap that matters most here is the one that cannot
+            # be measured. Name it: a configured risk limit that silently has
+            # nothing to check is exactly the shape every other unreadable
+            # broker state on this path refuses for.
+            logger.warning(
+                "The account's open-position count is unreadable, so neither "
+                "position cap can be measured and both are skipped for this "
+                "entry (deployment %s, account %s); a deployment whose adapter "
+                "cannot report positions has no position caps at all",
+                str(deployment.id),
+                deployment.account_id,
+                extra={
+                    "data": {
+                        "deployment_id": str(deployment.id),
+                        "account_id": deployment.account_id,
+                        "account_cap": limits.account,
+                        "deployment_cap": limits.deployment,
+                    }
+                },
+            )
+        return None, UNKNOWN_BASIS
+    if limits.deployment >= limits.account:
+        return account_positions_count, ACCOUNT_COUNT_BASIS
+    if not await _adapter_proven_hedged(adapter):
+        return account_positions_count, ACCOUNT_COUNT_BASIS
+    try:
+        siblings = await asyncio.to_thread(
+            list_live_deployments_for_account, deployment.account_id
+        )
+    except Exception as exc:  # except-kind: money-decision
+        raise DeploymentAttributionError(
+            f"Could not list the deployments sharing account "
+            f"'{deployment.account_id}'; the per-deployment position cap "
+            "cannot be measured."
+        ) from exc
+    others = [
+        row for row in siblings if str(row.id) != str(deployment.id)
+    ]
+    if not others:
+        return account_positions_count, ACCOUNT_COUNT_BASIS
+    if not adapter_implements(adapter, BaseLiveAdapter.resolve_owned_positions):
+        # The sibling rows are named: "the book is shared" is only actionable if
+        # an operator can see which row makes it shared, and a retired or
+        # quarantined row is exactly the one nobody thinks to look at.
+        sibling_ids = ", ".join(
+            f"{row.strategy_name or row.id} ({row.id}, {row.status})"
+            for row in others
+        )
+        raise DeploymentAttributionError(
+            f"Account '{deployment.account_id}' is a proven hedging book shared "
+            f"by {len(others) + 1} deployments ({sibling_ids}) and adapter "
+            f"'{type(adapter).__name__}' cannot attribute positions to entry "
+            "signals; the per-deployment position cap cannot be measured."
+        )
+    # The precondition the prose above states, made executable: this call rewrites
+    # the adapter's position maps, so it belongs inside the account's
+    # order-placement section. It cannot take the lock itself (both production
+    # callers already hold it, and the lock is non-reentrant), so it checks owner
+    # identity - not merely ``asyncio.Lock.locked()``, which a sibling's section
+    # satisfies - and an unlocked caller is refused loudly here instead of
+    # silently racing that sibling's exit resolver against a half-rewritten map.
+    if not account_lock_held_by_current_task(deployment.account_id):
+        raise DeploymentAttributionError(
+            f"Position attribution for deployment '{deployment.id}' on account "
+            f"'{deployment.account_id}' ran without the account "
+            "order-placement lock held; refusing rather than reading and "
+            "rewriting the adapter's position maps outside the serialized "
+            "section."
+        )
+    try:
+        owned_signal_ids = await asyncio.to_thread(
+            list_live_deployment_entry_signal_ids, str(deployment.id)
+        )
+        resolution = await adapter.resolve_owned_positions(owned_signal_ids)
+    except Exception as exc:  # except-kind: money-decision
+        raise DeploymentAttributionError(
+            f"Position attribution failed for deployment "
+            f"'{deployment.id}' on hedged account '{deployment.account_id}': "
+            f"{exc!r}; the per-deployment position cap cannot be measured."
+        ) from exc
+    # ``resolve_owned_positions`` classifies every OPEN row while the account
+    # count skips a row that states no usable quantity, so the attributed
+    # count can come out higher - and a broker fill landing between the two
+    # reads can do the same. The deployment side deliberately does NOT clamp
+    # to the account count: an over-count only ever over-refuses, which is the
+    # fail-closed direction, while clamping could let a fill that landed
+    # between the reads slip an entry past a configured cap.
+    owned_count = len(resolution.owned_position_ids)
+    # Fail closed: ``unresolved`` is not "provably manual". It also collects
+    # per-position broker read failures, openers outside the order window and
+    # openers this deployment shares with anything else - any of which may be
+    # this deployment's own position. Charging it to the account cap only
+    # would let a configured ``max_deployment_positions`` be exceeded on a
+    # degraded broker read, so it counts against the deployment cap too. The
+    # cost is spurious refusals while a genuinely manual position sits on a
+    # shared hedged book - the safe direction, and named by the WARNING
+    # below. Only ``foreign_position_ids`` - positions whose openers ALL
+    # resolve outside this deployment's entry signals - stay out of the
+    # deployment count.
+    deployment_count = owned_count + len(resolution.unresolved)
+    if owned_count > account_positions_count:
+        # Say so, so the cap is never measured on a number no single read
+        # supports without anyone knowing.
+        logger.warning(
+            "Per-deployment position attribution reports more owned positions "
+            "than the account count: %d attributed against %d open "
+            "(deployment %s, account %s); the deployment count is NOT clamped "
+            "and may over-count, which only over-refuses",
+            owned_count,
+            account_positions_count,
+            str(deployment.id),
+            deployment.account_id,
+            extra={
+                "data": {
+                    "deployment_id": str(deployment.id),
+                    "account_id": deployment.account_id,
+                    "attributed_positions": owned_count,
+                    "account_positions": account_positions_count,
+                }
+            },
+        )
+    # The split is logged whenever attribution actually runs and escalated to
+    # WARNING when any position could not be classified: on this path the
+    # split IS the cap's measurement basis, and an operator who configured
+    # ``max_deployment_positions`` has to be able to see it without raising
+    # the log level.
+    attribution_log = (
+        logger.warning
+        if resolution.unresolved or limits.deployment < limits.account
+        else logger.info
+    )
+    attribution_log(
+        "Per-deployment position attribution for deployment %s: %d owned, "
+        "%d unresolved, %d foreign, %d charged to this deployment, against "
+        "the account cap %d and this deployment's cap %d",
+        str(deployment.id),
+        owned_count,
+        len(resolution.unresolved),
+        len(resolution.foreign_position_ids),
+        deployment_count,
+        limits.account,
+        limits.deployment,
+        extra={
+            "data": {
+                "deployment_id": str(deployment.id),
+                "account_id": deployment.account_id,
+                "owned_positions": owned_count,
+                "unresolved_positions": len(resolution.unresolved),
+                "foreign_positions": len(resolution.foreign_position_ids),
+                "deployment_positions": deployment_count,
+                "account_positions": account_positions_count,
+                "account_cap": limits.account,
+                "deployment_cap": limits.deployment,
+            }
+        },
+    )
+    return deployment_count, ATTRIBUTED_BASIS
+
+
 async def _resolve_account_balance(
     adapter: BaseLiveAdapter,
     account_balance: float | None,
 ) -> float:
+    # (#601) broker equity is sizing input — ``float(True)`` used to become a
+    # $1 balance and ``nan``/``inf`` used to reach the engine unvalidated on
+    # the override path (which returned the raw value untouched).
     if account_balance is None:
         _, equity = await adapter.get_balance()
-        return float(equity)
-    return account_balance
+        return coerce_setting_float(
+            equity, field_name="account_balance", minimum=0.0
+        )
+    return coerce_setting_float(
+        account_balance, field_name="account_balance", minimum=0.0
+    )
 
 
 #: Metadata keys an ENTRY order must never carry to the adapter: the raw
@@ -2241,6 +2727,16 @@ async def prepare_order_with_risk(
     Raises :class:`UnreadableBrokerPositionQtyError` (after an operator alert)
     when a broker position row states no readable quantity (#263): the entry
     is refused rather than sized as if the account were flat.
+
+    Locking: on a shared proven-hedged book this reads and rewrites the
+    adapter's position maps (``resolve_owned_positions``), so the caller must
+    hold the account's order-placement lock (``account_order_placement``)
+    around the whole read-through-submit section - exactly as the scoped
+    STOPPED sweep does. Both production callers
+    (``_prepare_claim_and_submit_signal_locked`` and ``submit_order_with_risk``)
+    already hold it; a new caller must too, and
+    ``_deployment_open_positions_count`` deliberately does not take it, because
+    the lock is a plain non-reentrant ``asyncio.Lock`` the callers already hold.
     """
     # Runtime init (``initialize_runtime``: Sentry + ``ensure_log_dir``)
     # deliberately stays OFF this path - a logging failure here could refuse
@@ -2502,7 +2998,7 @@ def trade_signal_to_live_signal(
 #: Statuses a deployment may open a new position from. Only ACTIVE: a pause or a stop
 #: blocks entries in every wording of the rule.
 #:
-#: Derived from the shared tuple in ``shared/database.py`` so this gate, the atomic
+#: Derived from the shared tuple in ``deployments_store`` so this gate, the atomic
 #: submission claim's SQL and the conflict halt's exempt set always widen together.
 ENTRY_DISPATCH_STATUSES = frozenset(LIVE_DISPATCH_ENTRY_STATUSES)
 
@@ -3138,6 +3634,54 @@ async def _prepare_claim_and_submit_signal_locked(
         )
         if decision is not None:
             decision.refused("unknown_level_keys", detail=str(exc))
+        return SUBMIT_OUTCOME_REFUSED
+    except PositionLimitError as exc:
+        # #422: an open-position cap refused this entry. Which cap bound -
+        # the account-wide ``max_positions`` or this deployment's own
+        # ``max_deployment_positions`` - is in the reason and the detail.
+        logger.warning(
+            "Entry refused by the %s position cap; nothing was sent to the broker",
+            exc.scope,
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "deployment_id": str(deployment.id),
+                    "symbol": live_signal.symbol,
+                    "position_cap_scope": exc.scope,
+                    "position_cap_count": exc.count,
+                    "position_cap_limit": exc.limit,
+                    "reason": str(exc),
+                }
+            },
+        )
+        await _persist_submission_rejection(
+            deployment, live_signal, stage="prepare", exc=exc
+        )
+        if decision is not None:
+            decision.refused(f"{exc.scope}_position_cap", detail=str(exc))
+        return SUBMIT_OUTCOME_REFUSED
+    except DeploymentAttributionError as exc:
+        # #422: the per-deployment position count could not be read on a
+        # shared hedged account; the entry fails closed rather than sizing
+        # on a guess. ERROR, matching the alert the gate already emitted for
+        # this same read, so the per-refusal record and the alert agree.
+        logger.error(
+            "Entry refused: per-deployment position attribution is unreadable; "
+            "nothing was sent to the broker",
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "deployment_id": str(deployment.id),
+                    "symbol": live_signal.symbol,
+                    "reason": str(exc),
+                }
+            },
+        )
+        await _persist_submission_rejection(
+            deployment, live_signal, stage="prepare", exc=exc
+        )
+        if decision is not None:
+            decision.refused("deployment_attribution_unreadable", detail=str(exc))
         return SUBMIT_OUTCOME_REFUSED
     except Exception as exc:  # except-kind: money-decision
         if is_exit:
@@ -4232,15 +4776,6 @@ async def _enforce_stopped_deployments(
                 extra={"data": {"deployment_id": deployment_id, "error": repr(exc)}},
             )
 
-    # cancel/flatten act on the whole broker account, not on one deployment's
-    # positions. If another deployment on the same account is ACTIVE or PAUSED,
-    # flattening would close positions that deployment still owns.
-    position_owning_accounts = {
-        deployment.account_id
-        for deployment in deployments
-        if _normalize_deployment_status(deployment.status) in {"ACTIVE", "PAUSED"}
-    }
-
     for deployment in stopped:
         deployment_id = str(deployment.id)
         if deployment.stopped_enforced_at is not None:
@@ -4277,74 +4812,6 @@ async def _enforce_stopped_deployments(
                 )
             continue
 
-        # cancel/flatten on the whole broker account must not close a sibling
-        # deployment's positions. On a proven-hedged cTrader account the
-        # scoped sweep names this deployment's own orders and positions
-        # instead (#422); on anything else the account-wide refusal stands.
-        scoped = False
-        if deployment.account_id in position_owning_accounts:
-            scoped, refusal_reason = await _stopped_scoped_enforcement_block(
-                adapter
-            )
-            if not scoped:
-                runtime = current_runtime()
-                refusal_key = (deployment_id, str(deployment.account_id))
-                if refusal_key not in runtime.shared_account_stop_refusals:
-                    runtime.shared_account_stop_refusals.add(refusal_key)
-                    logger.error(
-                        "STOPPED deployment %s shares account %s with a "
-                        "deployment that is still ACTIVE or PAUSED, and the "
-                        "account cannot prove per-position ownership (%s); "
-                        "refusing the account-wide cancel/flatten so the "
-                        "sibling's orders and positions stay untouched. The "
-                        "deployment stays unenforced and is retried each tick",
-                        deployment_id,
-                        deployment.account_id,
-                        refusal_reason,
-                        extra={
-                            "data": {
-                                "alert": "stopped_shared_account_refused",
-                                "deployment_id": deployment_id,
-                                "account_id": deployment.account_id,
-                                "reason": refusal_reason,
-                            }
-                        },
-                    )
-                else:
-                    # The episode's first refusal already logged ERROR (the
-                    # ``shared_account_stop_refusals`` gate above); every
-                    # later pass keeps a WARNING because a refused stop
-                    # leaves this deployment's own orders and positions
-                    # live - loud every tick, ERROR once per episode, the
-                    # same cadence the scoped blockers use.
-                    logger.warning(
-                        "STOPPED deployment %s still unenforced: shared "
-                        "account %s cannot prove per-position ownership "
-                        "(%s); refusing the account-wide cancel/flatten",
-                        deployment_id,
-                        deployment.account_id,
-                        refusal_reason,
-                        extra={
-                            "data": {
-                                "alert": "stopped_shared_account_refused",
-                                "deployment_id": deployment_id,
-                                "account_id": deployment.account_id,
-                                "reason": refusal_reason,
-                            }
-                        },
-                    )
-                continue
-
-        # A STOPPED enforcement is broker work: the shutdown drain waits for one
-        # that is running (``_broker_mutation``) and none may start once the stop
-        # flag is set. The registration covers the WHOLE enforcement - the order
-        # cancel, the flatten and the orphaned-protection sweep - because a signal
-        # that lands between them must not drop the rest: a cancel without the
-        # flatten leaves the positions open with nothing resting, and a flatten
-        # without the sweep leaves the protections it detached resting, where a
-        # triggered stop with nothing to sell opens a short. Refusing the whole
-        # enforcement leaves the deployment unenforced, so the next tick - or the
-        # next daemon start - retries it.
         async with _broker_mutation() as may_enforce:
             if not may_enforce:
                 logger.warning(
@@ -4361,14 +4828,8 @@ async def _enforce_stopped_deployments(
                 continue
             try:
                 async with _account_order_placement(deployment.account_id):
-                    enforced = (
-                        await _enforce_one_stopped_deployment_scoped(
-                            deployment, adapter
-                        )
-                        if scoped
-                        else await _enforce_one_stopped_deployment(
-                            deployment, adapter
-                        )
+                    enforced = await _enforce_stopped_deployment_by_path(
+                        deployment, adapter
                     )
             except AccountOrderLockTimeoutError as exc:
                 logger.error(
@@ -4387,6 +4848,191 @@ async def _enforce_stopped_deployments(
             if not enforced:
                 continue
             already_enforced.add(deployment_id)
+
+
+async def _enforce_stopped_deployment_by_path(
+    deployment: LiveDeploymentConfig,
+    adapter: BaseLiveAdapter,
+) -> bool:
+    """Run the STOPPED sweep this deployment's account situation allows.
+
+    Three sweeps, and the caller holding the account order-placement lock and
+    one broker mutation around this whole call is what makes the choice here:
+    the account's deployment rows are re-read from the database rather than
+    taken from this tick's list, because that list is stale by the whole tick
+    and a sibling resumed through the control plane's status write is still
+    ``STOPPED`` in it. Reading the sweep's scope from a stale snapshot is what
+    would let the account-wide cancel/flatten run on an account a sibling is
+    actively trading, or let a live sibling's symbol read as "exclusive".
+
+    - ``scoped`` - a proven-hedged account whose adapter can name this
+      deployment's own orders and positions, so the sweep is scoped by
+      signal ownership (#573);
+    - ``netted`` - a proven-netted account, or an adapter that exposes no
+      account type (Alpaca), where per-position ownership is unknowable and
+      the sweep is scoped by symbol instead (#590); any other type,
+      unreadable or ``spread_betting`` included, refuses;
+    - neither - a deployment that shares its account with nothing that could
+      still hold a position, where the account-wide cancel/flatten touches no
+      other book.
+
+    An ``if`` chain rather than a nested conditional: the three sweeps
+    differ in which of a sibling's orders they are allowed to name, and a
+    reviewer of this money-path decision should read it as a list instead
+    of unpacking a conditional expression.
+    """
+    stop = await _stopped_shared_account_stop(deployment, adapter)
+    if stop.refusal_reason is not None:
+        _log_shared_account_stop_refusal(deployment, stop.refusal_reason)
+        return False
+    if stop.scoped:
+        return await _enforce_one_stopped_deployment_scoped(deployment, adapter)
+    if stop.netted:
+        return await _enforce_one_stopped_deployment_netted(
+            deployment, adapter, stop.siblings
+        )
+    return await _enforce_one_stopped_deployment(deployment, adapter)
+
+
+@dataclasses.dataclass(frozen=True)
+class _SharedAccountStop:
+    """Which STOPPED sweep an account's situation allows, and why not.
+
+    ``scoped`` - the account is proven hedged and its adapter can name this
+    deployment's own orders and positions. ``netted`` - it cannot, so the
+    sweep is scoped by symbol and needs the sibling rows ``siblings`` carries.
+    Both false and ``refusal_reason`` set - the account is shared and nothing
+    can name what belongs to this deployment, so nothing runs at all.
+    """
+
+    scoped: bool = False
+    netted: bool = False
+    siblings: Sequence[LiveDeploymentConfig] = ()
+    refusal_reason: str | None = None
+
+
+async def _stopped_shared_account_stop(
+    deployment: LiveDeploymentConfig,
+    adapter: BaseLiveAdapter,
+) -> _SharedAccountStop:
+    """What a stopped deployment's account situation allows it to run.
+
+    cancel/flatten on the whole broker account must not close a sibling
+    deployment's positions, so the account's own deployment rows are read
+    here - fresh, because a snapshot this tick read can be older than a
+    status write the control plane made meanwhile. "Could still hold a
+    position" is every status but STOPPED: ACTIVE and PAUSED hold or can open
+    positions, and an UNKNOWN status - a stored row this daemon cannot read -
+    cannot be proven terminal, so it counts too (fail closed). Only a
+    deployment that is itself being stopped contributes no symbols. A read
+    that raises - sqlite busy, a stored row that cannot be validated - is
+    the same fail-closed answer for this deployment, returned as a refusal
+    rather than raised: an exception here would leave
+    ``_enforce_stopped_deployments`` and skip the kill switch and the
+    remaining STOPPED deployments for the tick.
+
+    A hedging-capable adapter takes the netted sweep only on a *proven*
+    ``"netted"`` read: the account type is the only proof of
+    per-position ownership, and the netted sweep cannot honour it on a
+    ``spread_betting`` or unreadable account - ``flatten_symbols`` closes
+    EVERY position on an exclusive symbol, a sibling's or a manual one
+    included. An adapter whose broker exposes no account type at all is not
+    this case: Alpaca holds one net position per symbol, so there is no
+    second position to close by mistake.
+    """
+    try:
+        account_rows = await asyncio.to_thread(
+            list_live_deployments_for_account, str(deployment.account_id)
+        )
+    except Exception as exc:  # except-kind: money-decision
+        # Fail closed for this deployment only: without the account's rows
+        # nothing can be proven exclusive, so the sweep refuses - but the
+        # error must not escape into the tick's loop-survival catch, where
+        # it would skip the kill switch and every later STOPPED deployment.
+        return _SharedAccountStop(
+            refusal_reason=f"account deployment rows unreadable: {exc!r}"
+        )
+    siblings = [
+        row
+        for row in account_rows
+        if str(row.id) != str(deployment.id)
+        and _normalize_deployment_status(row.status) != "STOPPED"
+    ]
+    if not siblings:
+        # Nothing else on this account could still hold a position.
+        return _SharedAccountStop()
+    account_type = await _adapter_account_type(adapter)
+    if account_type == "hedged":
+        supported, reason = _stopped_scoped_capability_supported(adapter)
+        if supported:
+            return _SharedAccountStop(scoped=True)
+        return _SharedAccountStop(refusal_reason=reason)
+    if adapter_implements(adapter, BaseLiveAdapter.account_type):
+        # "Not proven hedged" is not "proven netted": only an explicit
+        # ``"netted"`` read takes the symbol-scoped sweep. A
+        # ``spread_betting`` account - or one whose type could not be read,
+        # which the adapter negatively caches for 60 s after a broker
+        # outage - gets the same refusal, because the netted sweep closes
+        # every position on an exclusive symbol and cannot honour the
+        # ownership the account type would have proven.
+        if account_type != "netted":
+            return _SharedAccountStop(
+                refusal_reason=(
+                    f"account type {account_type!r} is not proven netted, "
+                    "so per-position ownership cannot be honoured"
+                )
+            )
+    if adapter_implements(adapter, BaseLiveAdapter.flatten_symbols):
+        return _SharedAccountStop(netted=True, siblings=siblings)
+    return _SharedAccountStop(refusal_reason="adapter cannot flatten_symbols")
+
+
+def _log_shared_account_stop_refusal(
+    deployment: LiveDeploymentConfig,
+    refusal_reason: str,
+) -> None:
+    """Refuse a shared account that cannot name this deployment's orders: ERROR
+    once, WARNING per pass.
+
+    The ``shared_account_stop_refusals`` ledger gates the ERROR to one per
+    STOPPED episode and every later pass logs a WARNING with the same
+    payload, because a refused stop leaves this deployment's own orders and
+    positions live - loud every tick, ERROR once per episode, the same
+    cadence the scoped blockers use.
+    """
+    runtime = current_runtime()
+    deployment_id = str(deployment.id)
+    refusal_key = (deployment_id, str(deployment.account_id))
+    data = {
+        "alert": "stopped_shared_account_refused",
+        "deployment_id": deployment_id,
+        "account_id": deployment.account_id,
+        "reason": refusal_reason,
+    }
+    if refusal_key not in runtime.shared_account_stop_refusals:
+        runtime.shared_account_stop_refusals.add(refusal_key)
+        logger.error(
+            "STOPPED deployment %s shares account %s with a deployment that is "
+            "still trading (ACTIVE, PAUSED or an unreadable status), and the "
+            "account cannot prove per-position ownership (%s); refusing the "
+            "account-wide cancel/flatten so the sibling's orders and positions "
+            "stay untouched. The deployment stays unenforced and is retried "
+            "each tick",
+            deployment_id,
+            deployment.account_id,
+            refusal_reason,
+            extra={"data": data},
+        )
+        return
+    logger.warning(
+        "STOPPED deployment %s still unenforced: shared account %s cannot "
+        "prove per-position ownership (%s); refusing the account-wide "
+        "cancel/flatten",
+        deployment_id,
+        deployment.account_id,
+        refusal_reason,
+        extra={"data": data},
+    )
 
 
 async def _enforce_one_stopped_deployment(
@@ -4548,26 +5194,17 @@ def _merge_control_outcomes(outcomes: Iterable[ControlOutcome]) -> ControlOutcom
     )
 
 
-async def _stopped_scoped_enforcement_block(
+def _stopped_scoped_capability_supported(
     adapter: BaseLiveAdapter,
 ) -> tuple[bool, str]:
-    """Whether a shared-account STOPPED sweep can run scoped to one deployment.
+    """Whether a hedged shared-account STOPPED sweep can name this deployment.
 
-    Scoped enforcement is only safe on a proven-hedged account whose adapter
-    can name this deployment's own orders and positions: ``account_type``
-    must read ``hedged`` (unreadable fails closed), and the adapter must
-    implement ``cancel_orders``, ``resolve_owned_positions`` and
-    ``close_positions``. Returns ``(supported, reason)``; the reason names why
-    not, for the once-per-episode refusal log.
+    The caller has already proven ``account_type() == "hedged"``; this checks
+    the adapter can name this deployment's own orders and positions:
+    ``cancel_orders``, ``resolve_owned_positions`` and ``close_positions``.
+    Returns ``(supported, reason)``; the reason names why not, for the
+    once-per-episode refusal log.
     """
-    account_type = await _adapter_account_type(adapter)
-    if account_type != "hedged":
-        reason = (
-            "account type is unreadable"
-            if account_type is None
-            else f"account type is {account_type!r}, not hedged"
-        )
-        return False, reason
     missing = [
         member.__name__
         for member in (
@@ -4580,6 +5217,166 @@ async def _stopped_scoped_enforcement_block(
     if missing:
         return False, f"adapter cannot {'/'.join(missing)}"
     return True, ""
+
+
+@dataclasses.dataclass(frozen=True)
+class _NettedStopPlan:
+    """The symbol split for a netted shared-account STOPPED sweep.
+
+    ``exclusive_symbols`` - every symbol the stopped deployment signalled
+    that no other trading deployment on the account also trades: these are
+    flattened. ``shared_symbols`` - own symbols a trading sibling also
+    trades: refused, named in the alert, never touched. Siblings counted as
+    trading are every other deployment row on the account whose normalized
+    status is not ``STOPPED``: ``ACTIVE``/``PAUSED`` hold or can open
+    positions, and an ``UNKNOWN`` status cannot be proven terminal, so it
+    counts too (fail closed). A ``STOPPED`` sibling does not count - its
+    own sweep is flattening the same book. ``has_unattributed_signals``
+    marks own signal rows whose blank symbol cannot be mapped, so their
+    refs can never be cancelled by symbol: they block the stamp.
+    ``sibling_set_changed`` marks the race this plan can still see: the
+    account rows it split against were read one query earlier, and a resume
+    that landed in between leaves a sibling this sweep counts as stopped -
+    so its live exposure is in neither the sibling list nor the symbol set,
+    and reads "exclusive". The whole sweep is refused then, and retried on
+    the next tick.
+    """
+
+    exclusive_symbols: frozenset[str]
+    shared_symbols: frozenset[str]
+    has_unattributed_signals: bool
+    sibling_set_changed: bool = False
+
+
+async def _stopped_netted_symbol_plan(
+    deployment: LiveDeploymentConfig,
+    siblings: Sequence[LiveDeploymentConfig],
+) -> _NettedStopPlan:
+    """Split the stopped deployment's signalled symbols into exclusive/shared.
+
+    Own symbols are "every symbol it ever signalled" - persisted signal
+    rows, not the configured ``symbols`` list, so a symbol the deployment
+    never traded keeps its manual orders and positions untouched. A trading
+    sibling's symbols are the union of its configured ``symbols`` and every
+    symbol it ever signalled: a configured-but-not-yet-signalled symbol can
+    still attract orders, so it counts (fail closed). One grouped query
+    covers the deployment and all its trading siblings.
+
+    Both sides are compared in ``crypto_pair_key`` form, because a stored
+    signal spells a crypto pair ``BTC/USD`` while the broker (and a sibling's
+    configured symbol) spells it ``BTCUSD``: two spellings of one pair would
+    otherwise survive the intersection as "exclusive", and the sweep would
+    flatten a live position of the sibling that trades it - the one thing
+    this split exists to prevent.
+
+    ``siblings`` are the account's other deployments that are not stopped,
+    read fresh by ``_stopped_shared_account_stop``: a sibling resumed through
+    the control plane's status write after this tick's list was read is still
+    ``STOPPED`` there, so reading the split from that list would leave its
+    live exposure "exclusive" and flatten it with the sweep reporting
+    complete.
+    """
+    deployment_id = str(deployment.id)
+    queried_ids = [deployment_id] + [str(other.id) for other in siblings]
+    symbols_by_deployment, unattributed_ids = await asyncio.to_thread(
+        list_live_deployment_signal_symbols, queried_ids
+    )
+    own_symbols = symbols_by_deployment.get(deployment_id, set())
+
+    sibling_symbols: set[str] = set()
+    sibling_unattributed = False
+    for sibling in siblings:
+        sibling_id = str(sibling.id)
+        sibling_symbols.update(
+            crypto_pair_key(symbol)
+            for symbol in (sibling.symbols or [])
+            if str(symbol or "").strip()
+        )
+        sibling_symbols.update(symbols_by_deployment.get(sibling_id, set()))
+        sibling_unattributed = (
+            sibling_unattributed or sibling_id in unattributed_ids
+        )
+
+    if sibling_unattributed:
+        # A sibling signal whose symbol is blank could be on ANY symbol:
+        # no own symbol can be proven exclusive, so all are refused.
+        shared_symbols = set(own_symbols)
+    else:
+        shared_symbols = own_symbols & sibling_symbols
+    exclusive_symbols = own_symbols - shared_symbols
+    sibling_set_changed = await _sibling_set_changed(deployment, siblings)
+    return _NettedStopPlan(
+        exclusive_symbols=frozenset(exclusive_symbols),
+        shared_symbols=frozenset(shared_symbols),
+        has_unattributed_signals=deployment_id in unattributed_ids,
+        sibling_set_changed=sibling_set_changed,
+    )
+
+
+async def _sibling_set_changed(
+    deployment: LiveDeploymentConfig,
+    siblings: Sequence[LiveDeploymentConfig],
+) -> bool:
+    """Whether the account's trading-deployment set moved under the sweep.
+
+    ``siblings`` came from one account-row read and the symbol split that
+    follows is a second read of the same table. A control-plane resume - a
+    status write that takes no broker lock - landing between them leaves a
+    sibling this sweep still counts as stopped, so its live exposure is in
+    neither the sibling list nor the symbol set and the sweep flattens it
+    as "exclusive". Re-reading the rows costs one query and answers the
+    question the split silently assumed.
+
+    This narrows the resume race rather than closing it: a resume landing
+    after this read and before ``flatten_symbols`` runs is still unseen. It
+    is acceptable because a resume takes no broker lock while the sweep
+    holds the account order-placement lock - the resumed sibling cannot
+    submit until the sweep releases it - so the only exposure it could add
+    is what it held while STOPPED, which a sweep is meant to flatten anyway.
+
+    ``True`` (refuse) also covers a read that raises: without the rows the
+    sweep cannot prove the set is the one it split against, and the caller
+    already treats this plan's own exceptions as the same fail-closed
+    answer.
+
+    The comparison is on id AND configured symbols, not id alone: a sibling
+    whose ``symbols`` were edited between the two reads may now trade a
+    symbol the split counted exclusive, so a same-id/different-symbols set
+    is just as untrustworthy as a resumed one. Symbols compare in
+    ``crypto_pair_key`` form, the same normalisation the split itself uses.
+    """
+    try:
+        account_rows = await asyncio.to_thread(
+            list_live_deployments_for_account, str(deployment.account_id)
+        )
+    except Exception:  # except-kind: money-decision
+        return True
+    fresh = {
+        _trading_sibling_signature(row)
+        for row in account_rows
+        if str(row.id) != str(deployment.id)
+        and _normalize_deployment_status(row.status) != "STOPPED"
+    }
+    return fresh != {_trading_sibling_signature(other) for other in siblings}
+
+
+def _trading_sibling_signature(
+    row: LiveDeploymentConfig,
+) -> tuple[str, frozenset[str]]:
+    """What ``_sibling_set_changed`` compares: id plus configured symbols.
+
+    The configured ``symbols`` are read in ``crypto_pair_key`` form - the
+    same normalisation ``_stopped_netted_symbol_plan`` applies to them -
+    so a spelling-only edit (``BTC/USD`` vs ``BTCUSD``) is not a change.
+    """
+    return (
+        str(row.id),
+        frozenset(
+            crypto_pair_key(symbol)
+            for symbol in (row.symbols or [])
+            if str(symbol or "").strip()
+        ),
+    )
 
 
 async def _cancel_stopped_deployment_orders(
@@ -4898,6 +5695,261 @@ async def _enforce_one_stopped_deployment_scoped(
         orphan_sweep=orphan_sweep,
         scoped=True,
     )
+
+
+def _log_netted_shared_refusal(
+    deployment: LiveDeploymentConfig,
+    shared_symbols: Collection[str],
+) -> None:
+    """Refuse the netted sweep's shared symbols: ERROR once, WARNING per pass.
+
+    Same episode cadence as the account-wide shared-account refusal - the
+    ``shared_account_stop_refusals`` ledger gates the ERROR to one per
+    STOPPED episode and every later pass stays a WARNING, because a refused
+    symbol leaves this deployment's exposure on it live. The alert names
+    the symbols so an operator knows exactly what is still shared.
+    """
+    runtime = current_runtime()
+    deployment_id = str(deployment.id)
+    refusal_key = (deployment_id, str(deployment.account_id))
+    symbols = sorted(str(symbol) for symbol in shared_symbols)
+    reason = (
+        "symbols "
+        + ", ".join(symbols)
+        + " are also traded by other deployments on the account"
+    )
+    data = {
+        "alert": "stopped_shared_account_refused",
+        "deployment_id": deployment_id,
+        "account_id": deployment.account_id,
+        "reason": reason,
+        "symbols": symbols,
+    }
+    if refusal_key not in runtime.shared_account_stop_refusals:
+        runtime.shared_account_stop_refusals.add(refusal_key)
+        logger.error(
+            "STOPPED deployment %s shares symbols %s on account %s with "
+            "deployments that are still trading; refusing to touch those "
+            "symbols so the siblings' orders and positions stay untouched. "
+            "Its exclusive symbols are still flattened each pass; the "
+            "deployment stays unstamped and is retried each tick",
+            deployment_id,
+            ", ".join(symbols),
+            deployment.account_id,
+            extra={"data": data},
+        )
+    else:
+        logger.warning(
+            "STOPPED deployment %s still unenforced: symbols %s on account "
+            "%s are shared with deployments that are still trading; "
+            "refusing to touch them",
+            deployment_id,
+            ", ".join(symbols),
+            deployment.account_id,
+            extra={"data": data},
+        )
+
+
+async def _enforce_one_stopped_deployment_netted(
+    deployment: LiveDeploymentConfig,
+    adapter: BaseLiveAdapter,
+    siblings: Sequence[LiveDeploymentConfig],
+) -> bool:
+    """STOPPED enforcement scoped to this deployment's exclusive symbols.
+
+    The netted counterpart of the hedged scoped sweep (#422): on a
+    proven-netted account, or one whose adapter exposes no account type
+    (Alpaca), where per-position ownership cannot be proven, "own" means "by
+    symbol" - every symbol the deployment signalled that no other trading
+    deployment on the account also trades. ``adapter.flatten_symbols``
+    cancels every working order on those symbols and closes their net
+    positions; symbols a sibling also trades are refused by name and never
+    touched, and manual positions on symbols no deployment trades are never
+    in scope at all.
+
+    The stamp lands only when every exclusive symbol is flat and clear AND
+    no shared or unattributed symbol remains: shared symbols are a permanent
+    refusal while a sibling trades them, so the deployment keeps escalating
+    exactly like the old account-wide refusal did.
+
+    The split is read here, inside the account order-placement lock the
+    caller holds, because it is a read-then-act decision: a sibling that
+    started trading between the caller's deployment snapshot and this sweep
+    is otherwise never noticed, and its fresh order could be flattened as
+    "exclusive". Unreadable - the query raising - stays fail closed: nothing
+    is touched and the pass retries next tick.
+    """
+    try:
+        plan = await _stopped_netted_symbol_plan(deployment, siblings)
+    except Exception as exc:  # except-kind: money-decision
+        # Fail closed: without the symbol sets we cannot prove any symbol is
+        # this deployment's alone, so nothing is touched.
+        _log_scoped_stop_blocked(
+            deployment,
+            "stopped_netted_plan_error",
+            "Failed to read deployment symbols for the netted STOPPED "
+            "sweep; refusing to touch anything rather than risk a "
+            "sibling's symbols",
+            extra_data={"error": repr(exc)},
+        )
+        return False
+    if plan.shared_symbols:
+        _log_netted_shared_refusal(deployment, plan.shared_symbols)
+    if plan.sibling_set_changed:
+        # The split itself is not trustworthy: a sibling resumed between the
+        # two reads this plan is built from is in neither the sibling list
+        # nor the symbol set, so "exclusive" can name its live exposure.
+        # Refuse the whole sweep before anything is touched - one tick's
+        # delay rather than a sibling's position closed with the sweep
+        # reporting complete.
+        _log_scoped_stop_blocked(
+            deployment,
+            "stopped_netted_sibling_set_changed",
+            "The account's trading deployments changed while the netting "
+            "STOPPED sweep was deciding which symbols are exclusive; "
+            "refusing to touch anything this pass and retrying",
+        )
+        return False
+
+    flattened, flatten_error = await _flatten_exclusive_symbols(
+        deployment, adapter, plan
+    )
+    if _netted_sweep_blocked(plan, flattened, flatten_error):
+        # Whatever was closed above may have orphaned protections; sweep
+        # them even though this pass cannot stamp. The sweep is
+        # account-wide but only touches protections whose position is
+        # gone, so a sibling's live protections are never hit.
+        if plan.exclusive_symbols:
+            await _sweep_orphaned_protections(deployment, adapter, scoped=True)
+        _log_netted_blocked_reason(
+            deployment, adapter, plan, flattened, flatten_error
+        )
+        return False
+
+    # ``flattened`` doubles as the cancel outcome: ``flatten_symbols``
+    # merges the per-symbol order cancels and position closes into one
+    # outcome, so ``complete`` gates the stamp on both halves at once. The
+    # blocked branch above returned for every case where it is ``None``.
+    if flattened is None:  # pragma: no cover - defensive
+        return False
+    return await _sweep_orphans_and_stamp(
+        deployment,
+        adapter,
+        cancelled=flattened,
+        flattened=flattened,
+        cancel_error=flatten_error,
+        scoped=True,
+    )
+
+
+async def _flatten_exclusive_symbols(
+    deployment: LiveDeploymentConfig,
+    adapter: BaseLiveAdapter,
+    plan: _NettedStopPlan,
+) -> tuple[ControlOutcome | None, Exception | None]:
+    """Flatten the plan's exclusive symbols; ``(outcome, error)``.
+
+    ``outcome`` is ``None`` when the adapter cannot flatten named symbols at
+    all - ``flatten_symbols`` raising ``NotImplementedError`` - so the sweep
+    closed nothing, which the blocker log below names; and an empty
+    ``ControlOutcome`` when there is nothing to flatten. A raise mid-sweep
+    comes back in ``error`` rather than being swallowed: closes may already
+    have landed before it, and a resting protection on a closed position can
+    still trigger, so the caller sweeps protections anyway.
+    """
+    if not plan.exclusive_symbols:
+        return ControlOutcome(), None
+    try:
+        return await adapter.flatten_symbols(plan.exclusive_symbols), None
+    except NotImplementedError:
+        return None, None
+    except Exception as exc:  # except-kind: money-decision
+        logger.error(
+            "Failed to flatten this deployment's exclusive symbols for "
+            "the netted STOPPED sweep",
+            extra={
+                "data": {
+                    "deployment_id": str(deployment.id),
+                    "account_id": deployment.account_id,
+                    "symbols": sorted(plan.exclusive_symbols),
+                    "error": repr(exc),
+                }
+            },
+        )
+        return None, exc
+
+
+def _netted_sweep_blocked(
+    plan: _NettedStopPlan,
+    flattened: ControlOutcome | None,
+    flatten_error: Exception | None,
+) -> bool:
+    """Whether the netted sweep may not stamp this pass.
+
+    Three independent reasons, any one of which withholds the stamp: a
+    symbol a trading sibling shares (refused for as long as the sibling
+    trades it), an own signal whose blank symbol can never be cancelled by
+    symbol, and a flatten that was not complete - including one that raised
+    or one the adapter cannot perform at all. Folded into one predicate so
+    the sweep reads as a question about its own outcome instead of a chain
+    of conditions any caller has to re-derive. The fourth reason - the
+    account's trading-deployment set moving between the two reads the
+    symbol split is built from - is checked before anything is closed,
+    because a split that moved cannot be flattened in part.
+    """
+    return (
+        bool(plan.shared_symbols)
+        or plan.has_unattributed_signals
+        or flatten_error is not None
+        or flattened is None
+        or not flattened.complete
+    )
+
+
+def _log_netted_blocked_reason(
+    deployment: LiveDeploymentConfig,
+    adapter: BaseLiveAdapter,
+    plan: _NettedStopPlan,
+    flattened: ControlOutcome | None,
+    flatten_error: Exception | None,
+) -> None:
+    """Name every reason the netted sweep withheld the stamp.
+
+    More than one can hold at once, and an operator chasing "why is this
+    deployment still not stopped?" needs all of them: the shared-symbol
+    refusal is logged by the sweep itself, so this names what else stands in
+    the way - the unmappable signal rows, an adapter that cannot flatten
+    named symbols at all, and a flatten that reported outstanding items.
+    Each is logged under its own alert so the scoped-stop escalation ledger
+    counts them separately.
+    """
+    if plan.has_unattributed_signals:
+        _log_scoped_stop_blocked(
+            deployment,
+            "stopped_netted_unattributed",
+            "Netting STOPPED sweep cannot map every persisted signal to "
+            "a symbol; the deployment stays unstamped until the "
+            "unattributed rows resolve",
+        )
+    if flatten_error is not None:
+        return
+    if flattened is None:
+        _log_scoped_stop_blocked(
+            deployment,
+            "stopped_netted_flatten_unsupported",
+            "Adapter cannot flatten named symbols; the netted STOPPED "
+            "sweep closed nothing",
+            extra_data={"adapter": type(adapter).__name__},
+        )
+    elif not flattened.complete:
+        _log_scoped_stop_blocked(
+            deployment,
+            "stopped_netted_flatten_incomplete",
+            "Netting STOPPED symbol flatten was incomplete; keeping the "
+            "deployment unenforced and retrying: %s",
+            flattened.describe(),
+            extra_data={"flatten": flattened.describe()},
+        )
 
 
 async def _sweep_orphaned_protections(

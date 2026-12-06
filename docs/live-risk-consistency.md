@@ -36,7 +36,10 @@ Live always enforces that the stop loss points in the right direction.
 Both paths use the same defaults from `RiskConfig`:
 - `max_risk_per_trade: 0.01` (1%)
 - `max_total_exposure: 0.05` (5%)
-- `max_positions: 5`
+- `max_positions: 5` — the ACCOUNT-wide open-position cap (#422): every open
+  broker position counts. The optional `max_deployment_positions` deployment
+  setting is the per-deployment cap and defaults to `max_positions`, so
+  backtests (where the deployment cap IS `max_positions`) are unchanged.
 - `default_sl_atr_multiplier: 2.0`
 - `fallback_stop_pct: 0.02` (2%)
 
@@ -79,6 +82,22 @@ metadata: `qty`/`explicit_qty` (quantity override), `max_risk_per_trade`,
 `max_entry_deviation_sl_fraction`. The pip value comes from the broker
 (`adapter.get_pip_value()`, #146) or from a trusted caller; there is no implicit 1.0 in
 the live path any more.
+
+Open-position caps (#422): a live entry is checked against two caps resolved
+by `risk/live.py::deployment_position_limits`. `max_positions` is the
+account-wide cap — every open broker position counts, whoever opened it. The
+optional `max_deployment_positions` is the per-deployment cap: on netted or
+single-deployment accounts the account count is the deployment count; on a
+proven-hedged account shared by several deployments positions whose
+openers resolve exclusively to this deployment's entry signals count, and so
+does every position attribution cannot classify (it may be this
+deployment's own — fail closed); only positions provably foreign count
+against the account cap alone. Unreadable attribution refuses the entry
+(`DeploymentAttributionError`), like
+`UnreadableBrokerPositionQtyError`. A cap refusal raises
+`PositionLimitError` naming the scope (`account`/`deployment`), the count and
+the limit; the submission records it as `<scope>_position_cap`.
+
 Risk policy comes exclusively from deployment/runtime config (`RiskConfig`), state
 (`current_positions`, `current_exposure`) from the portfolio/broker source of truth. The
 former `qty`/`explicit_qty` bypass around the whole risk engine is removed;
@@ -213,7 +232,7 @@ on it.
 
 Both limits come per deployment from `settings`, never from signal metadata, and are
 validated by `risk.live.entry_gate_settings()`: when the deployment is created
-(`shared.database.create_live_deployment` and the API endpoint, 400) and again on dispatch
+(`live_runner.deployments_store.create_live_deployment` and the API endpoint, 400) and again on dispatch
 (fail-closed, before the quote fetch):
 
 | Setting | Default | Valid |
