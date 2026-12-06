@@ -147,6 +147,8 @@ def test_single_job_spec_flag(store):
         {"fees": {"rate": True}},
         {"slippage": "none", "slippage_bps": 5.0},
         {"slippage": "auto", "slippage_bps": 5.0},
+        {"slippage_bps": -1.0},
+        {"slippage_default_bps": -1.0},
         {"signal_exit_fill": "market"},
         {"signal_exit_fill": "open"},  # removed lookahead mode (#153)
         {"rules": "refuse"},

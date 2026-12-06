@@ -109,6 +109,16 @@ def test_parse_recovery_spec_rejects_bool_sizing_on_typed_path():
     assert recovery.parse_recovery_spec(spec, "backtest") is None
 
 
+@pytest.mark.parametrize("field", ["slippage_bps", "slippage_default_bps"])
+def test_recovery_parameters_reject_bool_slippage(field):
+    from viewer.tasks import recovery
+
+    with pytest.raises(ValueError, match="bool is not a valid sizing value"):
+        recovery.BacktestRecoveryParameters(
+            strategy="demo", engine="native", symbols=["AAPL"], **{field: True}
+        )
+
+
 def test_download_request_rejects_bool_list_items():
     from viewer.tasks import recovery
 

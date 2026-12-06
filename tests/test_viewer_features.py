@@ -4830,6 +4830,17 @@ def test_backtest_run_request_refuses_non_finite_fee_values(key, bad):
         )
 
 
+@pytest.mark.parametrize("key", ["rate", "flat_per_trade"])
+def test_backtest_run_request_refuses_boolean_fee_values(key):
+    """``float(True)`` is 1.0: a boolean fee must be refused, never coerced."""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="boolean"):
+        viewer.http_helpers.BacktestRunRequest(
+            strategy="demo", symbols=["AAPL"], fees={key: True}
+        )
+
+
 def test_backtest_run_request_cost_fields_default_to_none():
     request = viewer.http_helpers.BacktestRunRequest(strategy="demo", symbols=["AAPL"])
     assert request.fees is None
