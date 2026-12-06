@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -1188,3 +1189,180 @@ def test_run_job_matches_legacy_cli_style_engine_run(store, tmp_path):
                 legacy_value, rel=1e-12, abs=1e-12
             ), key
     assert len(job_full.equity_curve) == len(legacy.equity_curve)
+
+
+# ─── Sub-day (datetime) ranges (#556) ────────────────────────────────────────
+#
+# ``range.from``/``range.to`` accept a whole date (the original form) or an
+# ISO-8601 UTC datetime for the optimizer/walk-forward windows that start
+# and end inside a day. A date-only spec must keep its exact meaning,
+# serialised form and job identity — pinned below against values computed
+# on the parent commit.
+
+
+def test_range_accepts_utc_datetimes(store):
+    _data_root, sha = store
+    spec = _spec(
+        sha,
+        range={"from": "2024-01-10T13:30:00Z", "to": "2024-01-10T15:45:00+00:00"},
+    )
+    assert spec.range.start == datetime(2024, 1, 10, 13, 30, tzinfo=timezone.utc)
+    assert spec.range.end == datetime(2024, 1, 10, 15, 45, tzinfo=timezone.utc)
+    # The JSON serialised form carries the canonical UTC instant.
+    assert spec.model_dump(mode="json", by_alias=True)["range"] == {
+        "from": "2024-01-10T13:30:00Z",
+        "to": "2024-01-10T15:45:00Z",
+    }
+
+
+def test_range_accepts_mixed_date_and_datetime_bounds(store):
+    _data_root, sha = store
+    spec = _spec(
+        sha, range={"from": "2024-01-10", "to": "2024-01-10T15:45:00Z"}
+    )
+    # A date bound stays a ``date`` (whole-day semantics); a datetime bound
+    # stays an aware UTC ``datetime``.
+    assert type(spec.range.start) is date
+    assert spec.range.end == datetime(2024, 1, 10, 15, 45, tzinfo=timezone.utc)
+    # Ordering is by instant across the two forms.
+    assert _spec(
+        sha, range={"from": "2024-01-10T23:00:00Z", "to": "2024-01-11"}
+    )
+    with pytest.raises(ValidationError, match="must not be after"):
+        _spec(sha, range={"from": "2024-01-11T00:00:00Z", "to": "2024-01-10"})
+
+
+@pytest.mark.parametrize(
+    "bound",
+    [
+        "2024-01-10T13:30:00",  # naive
+        "2024-01-10 13:30:00",  # naive, space separator
+        "2024-01-10T13:30:00+02:00",  # non-UTC offset
+        "2024-01-10T13:30:00-05:00",
+    ],
+)
+def test_range_refuses_non_utc_datetimes(store, bound):
+    _data_root, sha = store
+    for key in ("from", "to"):
+        other = "2024-12-31" if key == "from" else "2024-01-01"
+        with pytest.raises(ValidationError, match="UTC"):
+            _spec(sha, range={key: bound, ("to" if key == "from" else "from"): other})
+
+
+def test_range_refuses_zero_width_instant_window(store):
+    """``from == to`` stays valid for whole dates (one day) but a window
+    that resolves to a single instant is refused: ``attach_daily_equity``
+    rejects equal bounds, so the spec boundary must fail first."""
+    _data_root, sha = store
+    _spec(sha, range={"from": "2024-01-10", "to": "2024-01-10"})
+    with pytest.raises(ValidationError, match="non-empty"):
+        _spec(
+            sha,
+            range={"from": "2024-01-10T13:00:00Z", "to": "2024-01-10T13:00:00Z"},
+        )
+    # A date ``to`` still covers its whole day, so this one is a real window.
+    _spec(sha, range={"from": "2024-01-10T13:00:00Z", "to": "2024-01-10"})
+    # ...but a datetime ``to`` at the same instant is not.
+    with pytest.raises(ValidationError, match="non-empty"):
+        _spec(sha, range={"from": "2024-01-10", "to": "2024-01-10T00:00:00Z"})
+
+
+def test_warmup_start_with_datetime_range(store):
+    _data_root, sha = store
+    rng = {"from": "2024-01-10T13:30:00Z", "to": "2024-01-10T15:45:00Z"}
+    spec = _spec(sha, warmup_start="2024-01-09", range=rng)
+    assert spec.warmup_start == "2024-01-09"
+    # warmup_start is a whole date: the same day as a sub-day range.from is
+    # still "before" it (midnight < 13:30) and loads the warmup bars.
+    assert _spec(sha, warmup_start="2024-01-10", range=rng)
+    with pytest.raises(ValidationError, match="must not be after"):
+        _spec(sha, warmup_start="2024-01-11", range=rng)
+
+
+def test_date_only_range_keeps_parent_commit_job_identity(store):
+    """Backward compatibility pin (#556): a date-only spec must keep its
+    current meaning, serialised form, canonical payload, job hash and
+    result-dir name. The expected values were computed on the parent
+    commit (fd1e1b6) before ``range`` learned datetimes."""
+    _data_root, _sha = store
+    job = expand_jobs(_spec("0" * 64))[0]
+    canonical = rjob._canonical_job_payload(job)
+    assert (
+        hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        == "fa6a76bf4f5a7bda583b72f380e9d761a8c4203f39dee9d55fe7636459a9a4aa"
+    )
+    assert json.loads(canonical)["range"] == {
+        "from": "2024-01-01",
+        "to": "2024-12-31",
+    }
+    assert job.model_dump(mode="json", by_alias=True)["range"] == {
+        "from": "2024-01-01",
+        "to": "2024-12-31",
+    }
+    strategy_path = rjob.resolve_strategy_path(job.strategy)
+    assert rjob._job_dir_name(job, strategy_path).endswith("__fa6a76bf4f5a7bda")
+
+
+def test_datetime_range_gets_its_own_job_identity(store):
+    """A sub-day window is a different job: the canonical payload (and so
+    the output-dir digest) must differ from any whole-date spec."""
+    _data_root, _sha = store
+    date_job = expand_jobs(_spec("0" * 64))[0]
+    dt_job = expand_jobs(
+        _spec(
+            "0" * 64,
+            range={"from": "2024-01-10T13:00:00Z", "to": "2024-01-10T15:00:00Z"},
+        )
+    )[0]
+    assert rjob._canonical_job_payload(dt_job) != rjob._canonical_job_payload(
+        date_job
+    )
+
+
+def test_run_job_applies_datetime_range_at_bar_open_granularity(
+    store, tmp_path, monkeypatch
+):
+    """A datetime range filters the loaded bars by their open ``timestamp``:
+    inclusive on both ends, exactly like the date convention. On the
+    synthetic 1h store, ``13:00Z..15:00Z`` loads the bars opening at
+    13:00, 14:00 and 15:00 — the 15:00 bar (which covers 15:00-16:00) is
+    inside, the 16:00 bar is not."""
+    data_root, sha = store
+    reads: list[tuple[str, str, pd.DataFrame]] = []
+    real_read_frame = ohlcv_store.read_frame
+
+    def _spy(entry, **kwargs):
+        frame = real_read_frame(entry, **kwargs)
+        reads.append((str(kwargs.get("start")), str(kwargs.get("end")), frame))
+        return frame
+
+    monkeypatch.setattr(ohlcv_store, "read_frame", _spy)
+    spec = _spec(
+        sha,
+        range={"from": "2024-01-10T13:00:00Z", "to": "2024-01-10T15:00:00Z"},
+    )
+    result = run_job(spec, tmp_path / "out", data_dir=data_root)
+
+    # Every data read (the fills probe AND the engine's own load) must carry
+    # the full sub-day bounds — nothing may silently truncate to a date.
+    assert reads, "expected read_frame calls"
+    for start, end, _frame in reads:
+        assert "T" in start and "T" in end
+        assert start == "2024-01-10T13:00:00+00:00"
+        assert end == "2024-01-10T15:00:00+00:00"
+
+    # The probe frame IS the loaded window (no warmup_start): bars are
+    # selected by open timestamp, inclusive of both bounds.
+    probe = reads[0][2]
+    stamps = list(pd.to_datetime(probe["timestamp"], utc=True))
+    assert stamps == list(
+        pd.date_range("2024-01-10T13:00:00Z", "2024-01-10T15:00:00Z", freq="1h")
+    )
+
+    full = json.loads(result.result_path.read_text(encoding="utf-8"))
+    assert full["meta"]["total_bars"] == 3
+    job_doc = json.loads(result.spec_path.read_text(encoding="utf-8"))
+    assert job_doc["range"] == {
+        "from": "2024-01-10T13:00:00Z",
+        "to": "2024-01-10T15:00:00Z",
+    }
