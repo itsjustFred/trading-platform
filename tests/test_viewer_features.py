@@ -4785,7 +4785,7 @@ def test_backtest_run_refuses_invalid_cost_fields_with_422(
             {"fees": {"rate": 0.001}, "parameters": {"fee_flat_per_trade": 1.0}},
             "fee_flat_per_trade",
         ),
-        ({"slippage": "bps", "parameters": {"slippage": "none"}}, "slippage"),
+        ({"slippage": "bps", "slippage_bps": 5.0, "parameters": {"slippage": "none"}}, "slippage"),
         ({"slippage_bps": 5.0, "parameters": {"slippage_bps": 3.0}}, "slippage_bps"),
         (
             {"slippage_default_bps": 5.0, "parameters": {"slippage_default_bps": 3.0}},
@@ -4898,6 +4898,18 @@ def test_backtest_run_request_cost_fields_default_to_none():
     assert request.slippage is None
     assert request.slippage_bps is None
     assert request.slippage_default_bps is None
+
+
+def test_backtest_run_request_refuses_slippage_bps_without_bps():
+    """``slippage: "bps"`` without ``slippage_bps`` has no bps to fix ---
+    the engine would silently price DEFAULT_SLIPPAGE_BPS, so the request
+    edge must refuse it (#635 cost-declaration parity with the engine)."""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="slippage_bps"):
+        viewer.http_helpers.BacktestRunRequest(
+            strategy="demo", symbols=["AAPL"], slippage="bps"
+        )
 
 
 def test_emit_progress_stdout_round_trips_through_runner_stage_parser(capsys):

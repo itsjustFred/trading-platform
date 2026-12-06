@@ -71,7 +71,12 @@ from runner.engines.base import (
     resolve_strategy_parameters,
 )
 from runner.engines.rules import BacktestRuleSet
-from runner.fees import resolve_fee_model
+from runner.fees import (
+    FEE_MODEL_PARAM_KEY,
+    FEE_RATE_PARAM_KEYS,
+    FEES_PARAM_KEY,
+    resolve_fee_model,
+)
 from runner.run_request import EngineRunRequest, build_engine_run
 from runner.slippage import (
     SLIPPAGE_CAPABLE_ENGINES,
@@ -426,6 +431,11 @@ def _check_slippage_declaration(
         raise ValueError(
             "slippage auto conflicts with slippage_bps: auto picks the "
             "per-class model; use slippage: bps to force fixed bps"
+        )
+    if slippage == "bps" and slippage_bps is None:
+        raise ValueError(
+            "slippage bps fixes the bps for every asset class, so it must "
+            "be declared together with slippage_bps"
         )
 
 
@@ -797,10 +807,12 @@ def _fee_params_from_spec(fees: Any) -> dict[str, Any]:
     raise JobSpecError(f"unsupported fees declaration: {fees!r}")
 
 
-#: Engine-param keys a ``fees`` declaration writes. They form ONE group: a
-#: ``fees`` declaration owns all three, so a second declaration of any of
-#: them is a conflict even when the key names differ.
-FEE_PARAM_KEYS = frozenset({"fees", "fee_rate", "fee_flat_per_trade"})
+#: Engine-param keys a ``fees`` declaration writes, plus the model key the
+#: resolver consults first (``runner.fees.resolve_fee_model``): they form
+#: ONE group, so a second declaration of any of them is a conflict even
+#: when the key names differ. Derived from the resolver's own key set so
+#: the two cannot drift apart.
+FEE_PARAM_KEYS = frozenset({FEES_PARAM_KEY, *FEE_RATE_PARAM_KEYS, FEE_MODEL_PARAM_KEY})
 
 
 def cost_engine_params(

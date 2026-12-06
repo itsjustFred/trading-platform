@@ -155,6 +155,9 @@ def test_single_job_spec_flag(store):
         {"slippage": "bps", "slippage_bps": 5.0, "slippage_default_bps": 2.0},
         {"slippage_bps": 5.0, "slippage_default_bps": 2.0},
         {"slippage_default_bps": -1.0},
+        # ``slippage: "bps"`` without ``slippage_bps`` has no bps to fix ---
+        # the engine silently falls back to DEFAULT_SLIPPAGE_BPS instead.
+        {"slippage": "bps"},
         {"signal_exit_fill": "market"},
         {"signal_exit_fill": "open"},  # removed lookahead mode (#153)
         {"rules": "refuse"},

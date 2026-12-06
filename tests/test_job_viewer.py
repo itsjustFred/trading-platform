@@ -30,6 +30,7 @@ import pytest
 
 from runner.cli import cmd_run
 from runner.engines.registry import get_engine
+from runner.fees import ZeroFeeModel
 from runner.job import (
     JobSpec,
     expand_jobs,
@@ -1295,9 +1296,13 @@ def test_legacy_cost_parameters_translates_like_the_spec():
         ({"fee_rate": 0.001}, {"fees": "zero"}),
         ({"fees": "zero"}, {"fees": {"rate": 0.001}}),
         ({"fee_flat_per_trade": 1.0}, {"fees": {"rate": 0.001}}),
-        ({"slippage": "none"}, {"slippage": "bps"}),
+        ({"slippage": "none"}, {"slippage": "bps", "slippage_bps": 5.0}),
         ({"slippage_bps": 3.0}, {"slippage_bps": 5.0}),
         ({"slippage_default_bps": 3.0}, {"slippage_default_bps": 5.0}),
+        # an explicit ``fees`` declaration next to ``fee_model`` in
+        # ``parameters``: the resolver consults ``fee_model`` first, so the
+        # declared cost would be silently discarded without a conflict.
+        ({"fee_model": ZeroFeeModel()}, {"fees": {"rate": 0.001}}),
     ],
 )
 def test_legacy_cost_parameters_refuses_conflicting_parameters(parameters, costs):
