@@ -64,8 +64,9 @@ Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
   meta under `slippage.models` and copied into `stats.json` as
   `price_basis`.
 - `range.from`/`range.to` accept either a whole date (`2024-01-01`) or an
-  ISO-8601 UTC datetime (`2024-01-01T13:30:00Z` or `+00:00`) for sub-day
-  windows — the shape the optimizer/walk-forward train/test slices need
+  ISO-8601 UTC datetime (`2024-01-01T13:30:00Z` or `+00:00`; a space
+  separator is also accepted) for sub-day windows — the shape the
+  optimizer/walk-forward train/test slices need
   (#556). Date bounds are exactly `YYYY-MM-DD`: compact (`20240101`),
   ISO-week and padded spellings are refused. Datetimes must carry an
   explicit UTC designator: naive datetimes and non-UTC offsets are refused

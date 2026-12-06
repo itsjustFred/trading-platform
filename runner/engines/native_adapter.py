@@ -3,7 +3,6 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import logging
-import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -166,16 +165,6 @@ _BASE_BAR_SECONDS = {
 }
 
 
-def _bound_has_time(value: str) -> bool:
-    """Whether a date-filter bound carries a time component.
-
-    Mirrors ``ohlcv_store.parse_date_bound``: strip a trailing zone designator
-    first so ``+00:00``'s colon cannot masquerade as a time separator.
-    """
-    zone_stripped = re.sub(r"(?:Z|z|[+-]\d{2}:?\d{2})$", "", str(value).strip())
-    return "T" in zone_stripped or "t" in zone_stripped or ":" in zone_stripped
-
-
 def _intrabar_load_end(
     end: str,
     base_frame: pd.DataFrame,
@@ -189,7 +178,7 @@ def _intrabar_load_end(
     bound itself. A date-only ``end`` already resolves to end-of-day in
     ``parse_date_bound`` and needs no extension.
     """
-    if not _bound_has_time(end) or base_frame.empty or "timestamp" not in base_frame:
+    if not ohlcv_store.bound_has_time(end) or base_frame.empty or "timestamp" not in base_frame:
         return end
     bar_seconds = _BASE_BAR_SECONDS.get(str(base_timeframe).lower())
     if bar_seconds is None:
@@ -548,7 +537,7 @@ class NativeAdapter(EngineAdapter):
         # equities, which would multiply capital by the symbol count.
         curve_start = (
             f"{config.start_date}T00:00:00+00:00"
-            if len(config.start_date) == 10
+            if not ohlcv_store.bound_has_time(config.start_date)
             else config.start_date
         )
         shared_summary: dict[str, Any] = {}

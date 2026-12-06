@@ -183,12 +183,6 @@ def _dedupe(values: list[str]) -> list[str]:
     return out
 
 
-def _iso_bound_has_time(text: str) -> bool:
-    """Whether an ISO bound carries a time component (not just a date)."""
-    zone_stripped = re.sub(r"(?:Z|z|[+-]\d{2}:?\d{2})$", "", text)
-    return "T" in zone_stripped or "t" in zone_stripped or ":" in zone_stripped
-
-
 def _parse_range_bound_text(value: str, *, alias: str) -> date | datetime:
     """Parse the string form of a range bound: strict date or ISO datetime.
 
@@ -207,7 +201,7 @@ def _parse_range_bound_text(value: str, *, alias: str) -> date | datetime:
             return date.fromisoformat(text)
         except ValueError as exc:
             raise error from exc
-    if not _iso_bound_has_time(text):
+    if not ohlcv_store.bound_has_time(text):
         raise error
     try:
         return datetime.fromisoformat(re.sub(r"[Zz]$", "+00:00", text))
