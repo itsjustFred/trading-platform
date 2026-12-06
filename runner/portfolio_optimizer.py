@@ -919,8 +919,9 @@ def _optimize_portfolio_curves(
         min_daily_observations=min_oos_daily_observations,
     )
     oos_equity_curve = _build_oos_equity_curve(test_curves, best_weights)
-    # The months arguments are relative to each curve's own span, so the
-    # persisted artifact records the window the search actually used.
+    # The months arguments split the combined span of ALL curves (global
+    # first/last timestamp), not absolute dates, so the persisted artifact
+    # records the window the search actually used.
     equity_window: dict[str, str] = {}
     if fit_timestamps:
         equity_window["fit_first"] = _point_time_iso(min(fit_timestamps))

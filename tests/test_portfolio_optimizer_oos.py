@@ -902,6 +902,27 @@ def test_equity_points_from_result_numeric_end_date_is_not_day_nudged() -> None:
     assert [point.equity for point in points] == [1.0]
 
 
+def test_equity_points_from_result_date_only_end_includes_the_whole_day() -> None:
+    """A date-only ``end_date`` is inclusive: every point on that day stays,
+    the next day's first point does not."""
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="date_only_end",
+            created_at="2026-01-01T00:00:00+00:00",
+            engine="native",
+            strategies=["s"],
+        ),
+        trades=[],
+        equity_curve=[
+            EquityPoint(time="2024-01-01T00:00:00+00:00", equity=1.0),
+            EquityPoint(time="2024-01-01T23:59:00+00:00", equity=2.0),
+            EquityPoint(time="2024-01-02T00:00:00+00:00", equity=3.0),
+        ],
+    )
+    points = _equity_points_from_result(result, end_date="2024-01-01")
+    assert [point.equity for point in points] == [1.0, 2.0]
+
+
 def test_equity_points_from_result_rejects_unparseable_boundary() -> None:
     """An unparseable ``start_date``/``end_date`` must raise, not silently
     become epoch (0.0) and filter the wrong side of the equity curve."""

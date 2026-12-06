@@ -39,8 +39,9 @@ Gewichtung wird nach dem Job-Verzeichnisnamen
 (`<strategy>__<SYMBOLS>__<TF>__<digest>`) gekennzeichnet; `job_out_dir`
 und `job_directories` landen im Result-JSON. Das Result-JSON trägt außerdem
 `equity_window` mit den tatsächlich verwendeten `fit_*`/`oos_*`
-Zeitstempeln — `train_months`/`test_months` sind relativ zur Curve-Spanne,
-nicht absolute Datenfenster.
+Zeitstempeln — `train_months`/`test_months` teilen die gemeinsame Spanne
+aller Curves (globaler erster/letzter Zeitstempel), nicht absolute
+Datenfenster.
 
 ## Datenquellen
 
