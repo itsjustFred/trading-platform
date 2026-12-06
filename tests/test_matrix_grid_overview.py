@@ -219,6 +219,7 @@ def test_failed_cells_emit_null_metrics_not_zero() -> None:
         "cagr",
         "max_drawdown_pct",
         "win_rate",
+        "total_trades",
     ):
         assert failed[key] is None, f"failed cell must keep {key} unknown"
 
@@ -226,4 +227,8 @@ def test_failed_cells_emit_null_metrics_not_zero() -> None:
     assert summary["total_pnl"] is None, (
         "one unmeasured cell must make the strategy total unknown, not a "
         "sum of the measured subset"
+    )
+    assert summary["total_trades"] is None, (
+        "one unmeasured cell must make the trade count unknown, not a "
+        "count of the measured subset"
     )

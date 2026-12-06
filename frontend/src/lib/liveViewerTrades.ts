@@ -39,8 +39,14 @@ export function toTradeHistoryRows(rows: LiveTradeSlippage[]): ViewerTrade[] {
         : (exit - entry) * asFinite(row.filled_qty, 0) * sideFactor;
     // A fill whose stored price is unusable (0.0, sent_bad, absent, ...) has
     // no measurable P&L: the header must not sum a fabricated number, the
-    // same rule LiveDetail applies through resolveTradePnl (G22).
-    const pnl = fillPriceIsUsable(row) ? computedPnl : null;
+    // same rule LiveDetail applies through resolveTradePnl (G22). The entry
+    // leg gets the same gate: broker-side closes store theoretical_price
+    // 0.0, which would price the fill from a notional-scale entry.
+    const entryUsable = fillPriceIsUsable({
+      actual_price: row.theoretical_price,
+      actual_price_observed: null,
+    });
+    const pnl = entryUsable && fillPriceIsUsable(row) ? computedPnl : null;
     return {
       id: `${row.execution_id || row.signal_id}`,
       symbol: row.symbol,

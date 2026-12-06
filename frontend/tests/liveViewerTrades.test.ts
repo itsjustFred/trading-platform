@@ -49,6 +49,16 @@ test("a stored 0.0 exit price is not a price: pnl stays unknown", () => {
   assert.equal(row.pnl, null);
 });
 
+test("a stored 0.0 entry price is not a price either", () => {
+  // Broker-side closes store theoretical_price=0.0; pricing the fill from
+  // it would fabricate a notional-scale P&L in the header totals (G22).
+  const [row] = toTradeHistoryRows([
+    fill({ theoretical_price: 0.0, actual_price_observed: "sent_bad" }),
+  ]);
+
+  assert.equal(row.pnl, null);
+});
+
 test("a negative or rejected-verdict price stays unknown too", () => {
   for (const overrides of [
     { actual_price: -1.1 },

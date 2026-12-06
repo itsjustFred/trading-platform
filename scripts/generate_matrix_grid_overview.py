@@ -129,9 +129,18 @@ def build_summary(rows):
         for r in rows
     ):
         pnl_total = safe_round(sum(float(r['total_pnl']) for r in rows), 2)
+    # Same rule as total_pnl: a cell that never recorded a trade count must
+    # not be folded into the headline sum as a measured zero.
+    trades_total = None
+    if all(
+        isinstance(r.get('total_trades'), int)
+        and not isinstance(r.get('total_trades'), bool)
+        for r in rows
+    ):
+        trades_total = sum(int(r['total_trades']) for r in rows)
     return {
         'count': len(rows),
-        'total_trades': sum(int(r.get('total_trades') or 0) for r in rows),
+        'total_trades': trades_total,
         'total_pnl': pnl_total,
         'avg_sharpe': safe_round(mean(valid_sharpe), 4) if valid_sharpe else None,
         'best_sharpe': safe_round(max(valid_sharpe), 4) if valid_sharpe else None,
@@ -214,7 +223,12 @@ for item in report.get('strategies', []):
             'started_at': run.get('started_at'),
             'finished_at': run.get('finished_at'),
             'duration_minutes': round(duration, 2) if duration is not None else None,
-            'total_trades': int(run.get('total_trades') or 0),
+            'total_trades': (
+                int(run['total_trades'])
+                if isinstance(run.get('total_trades'), int)
+                and not isinstance(run.get('total_trades'), bool)
+                else None
+            ),
             'total_pnl': safe_round(as_float(run.get('total_pnl'), None), 2),
             # None, not 0: a failed cell never measured these, and a stored 0
             # would print "+0.00%" beside the cell's other em-dashes (G22).

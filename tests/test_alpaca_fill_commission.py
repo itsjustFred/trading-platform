@@ -759,7 +759,7 @@ def test_viewer_live_trades_keep_unknown_commission_unknown(monkeypatch):
     }
     monkeypatch.setattr(viewer.http_helpers, "list_live_deployments_for_account", lambda _a: [])
 
-    for corrupt in (None, float("nan"), "garbage", True, -1.0):
+    for corrupt in (None, float("nan"), "garbage", "1.5", True, -1.0):
         row["commission"] = corrupt
         monkeypatch.setattr(
             viewer.http_helpers,

@@ -10,6 +10,17 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
+# Distinct corrupt commission values already warned about: payload builders
+# run on every viewer poll, so an undeduped warning would flood the log.
+_REJECTED_COMMISSIONS: set[str] = set()
+
+
+def _warn_rejected_commission(value: object) -> None:
+    key = repr(value)
+    if key not in _REJECTED_COMMISSIONS:
+        _REJECTED_COMMISSIONS.add(key)
+        logger.warning("known_commission rejected unreadable value %r", value)
+
 
 def safe_float(value: object, default: float = 0.0) -> float:
     try:
@@ -31,15 +42,17 @@ def known_commission(value: object) -> float | None:
     the reader is corrupt data, and `safe_float(..., 0.0)` would silently
     publish it as a measured $0 fee (HR-K11, G22).
     """
-    if value is None or isinstance(value, bool):
+    if value is None:
         return None
-    try:
-        commission = float(value)
-    except (TypeError, ValueError, OverflowError):
-        logger.warning("known_commission rejected unparseable value %r", value)
+    # Only real numbers are storable commissions: the write guard
+    # (shared.models.validate_commission_cost) refuses strings, so a numeric
+    # string here is corrupt data the reader must not repair.
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        _warn_rejected_commission(value)
         return None
+    commission = float(value)
     if not math.isfinite(commission) or commission < 0.0:
-        logger.warning("known_commission rejected non-finite/negative value %r", value)
+        _warn_rejected_commission(value)
         return None
     return commission
 

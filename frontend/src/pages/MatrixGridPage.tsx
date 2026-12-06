@@ -35,7 +35,7 @@ interface StrategySummary {
   requested: number;
   trades: number;
   count: number;
-  total_trades: number;
+  total_trades: number | null;
   total_pnl?: number | null;
   avg_sharpe?: number | null;
   best_sharpe?: number | null;
@@ -73,7 +73,7 @@ interface MatrixRow {
   started_at?: string | null;
   finished_at?: string | null;
   duration_minutes?: number | null;
-  total_trades: number;
+  total_trades: number | null;
   total_pnl?: number | null;
   net_profit_pct?: number | null;
   sharpe?: number | null;
