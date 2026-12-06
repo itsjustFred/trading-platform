@@ -618,10 +618,12 @@ def test_backtest_list_items_carry_the_ruined_flag():
     item = viewer.routers.backtests._backtest_all_item_from_meta(meta)
     assert item["ruined"] is True
 
-    # A run without the flag (legacy artifact) reads as not ruined.
-    legacy = viewer.routers.backtests._backtest_all_item_from_meta(
-        {"id": "legacy", "symbols": ["X"], "timeframe": "1d"}
-    )
+    # A run without the flag (legacy artifact) reads as not ruined — on both
+    # mappers, not just the "all" one.
+    legacy_meta = {"id": "legacy", "symbols": ["X"], "timeframe": "1d"}
+    legacy_summary = viewer.routers.backtests._backtest_summary_from_meta(legacy_meta)
+    assert legacy_summary["ruined"] is False
+    legacy = viewer.routers.backtests._backtest_all_item_from_meta(legacy_meta)
     assert legacy["ruined"] is False
 
 

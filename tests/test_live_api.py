@@ -1643,6 +1643,19 @@ def test_live_positions_endpoint_keeps_unknown_unrealized_pnl_null(monkeypatch):
     assert positions[2]["unrealized_pnl"] is None
 
 
+def test_optional_float_rejects_bool_and_non_finite():
+    """Corrupt stored values stay unknown, never a measured 1.0/0.0 (G22)."""
+    import viewer.http_helpers
+
+    assert viewer.http_helpers._optional_float(True) is None
+    assert viewer.http_helpers._optional_float(False) is None
+    assert viewer.http_helpers._optional_float(float("nan")) is None
+    assert viewer.http_helpers._optional_float(float("inf")) is None
+    assert viewer.http_helpers._optional_float("garbage") is None
+    assert viewer.http_helpers._optional_float(None) is None
+    assert viewer.http_helpers._optional_float(1.5) == 1.5
+
+
 def test_live_quote_endpoint_returns_404_when_no_data(monkeypatch):
     import viewer.main as viewer_main_module
 
@@ -1738,6 +1751,57 @@ def test_live_signals_endpoint_returns_signal_log(monkeypatch):
     assert signal["waiting_for_candle_close"] is True
     assert signal["raw_message"] == "BUY AAPL @ 150.25"
     assert signal["execution_id"] is None
+
+
+def test_live_signals_endpoint_keeps_unknown_commission_unknown(monkeypatch):
+    """A corrupt stored commission is null on the signals payload too (G22)."""
+    import viewer.main as viewer_main_module
+
+    account_id = "alpaca-paper"
+    deployment_id = "55555555-5555-5555-5555-555555555555"
+    now = datetime.now(timezone.utc)
+
+    monkeypatch.setattr(
+        viewer.http_helpers,
+        "list_live_deployments_for_account",
+        lambda _account_id: [],
+    )
+    monkeypatch.setattr(
+        viewer.http_helpers,
+        "_deployment_ids_for_account",
+        lambda _account_id, _deployments: [deployment_id],
+    )
+    bad_commissions = [None, float("nan"), "garbage", True, -1.0]
+    monkeypatch.setattr(
+        viewer.http_helpers,
+        "list_live_signals_for_deployments",
+        lambda _deployment_ids, limit=200: [
+            {
+                "signal_id": f"sig-{index}",
+                "deployment_id": deployment_id,
+                "symbol": "AAPL",
+                "action": "buy",
+                "source": "internal",
+                "theoretical_price": 150.25,
+                "signal_timestamp": now,
+                "signal_metadata": {},
+                "execution_id": None,
+                "execution_timestamp": None,
+                "actual_price": None,
+                "filled_qty": None,
+                "commission": commission,
+                "broker_order_id": None,
+            }
+            for index, commission in enumerate(bad_commissions)
+        ],
+    )
+
+    client = TestClient(viewer_main_module.app)
+    response = client.get(f"/api/live/signals/{account_id}?limit=50")
+    assert response.status_code == 200
+
+    commissions = [signal["commission"] for signal in response.json()["signals"]]
+    assert commissions == [None] * len(bad_commissions)
 
 
 def test_live_accounts_websocket_streams_snapshot_and_update(monkeypatch):
