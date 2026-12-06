@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 
 import { getSignalProcessors, runBacktestFromSignals } from "../api/client";
+import { describeError } from "../lib/errorMessage";
 import type {
   BacktestFromSignalsSource,
   SignalProcessorOption,
@@ -132,10 +133,7 @@ export function BacktestFromSignalsModal({
       showToast(`Signal backtest started (task ${taskId}).`, "success");
       onClose();
     } catch (error_: unknown) {
-      const message =
-        error_ instanceof Error
-          ? error_.message
-          : "Could not start signal backtest";
+      const message = describeError(error_, "Could not start signal backtest");
       showToast(message, "error");
     } finally {
       setRunning(false);

@@ -1,0 +1,429 @@
+"""Live account registry, balances and adapter state.
+
+Split out of ``shared/database.py`` by owner (S01).
+"""
+from __future__ import annotations
+
+from collections.abc import (
+    Mapping,
+)
+from typing import (
+    Any,
+)
+
+from sqlmodel import (
+    Session,
+    select,
+)
+
+from shared.db.core import (
+    _SQLITE_BEGIN_IMMEDIATE,  # noqa: PLC2701
+    _utcnow_naive,  # noqa: PLC2701
+    get_session,
+    init_db,
+)
+from shared.db.live_models import (
+    LiveAccountModel,
+    LiveAdapterStateModel,
+    LiveBalanceModel,
+)
+from shared.logging import get_logger
+from shared.models import (
+    LiveAccountConfig,
+    LiveBalanceRecord,
+)
+
+logger = get_logger("database")
+
+
+
+
+
+def _adapter_state_part(value: Any, field_name: str) -> str:
+    """One ``live_adapter_state`` key part, or a refusal.
+
+    ``|`` is the id separator, so a part containing it would make
+    ``("a|b", "c")`` and ``("a", "b|c")`` the same row; empty parts can
+    never name a row either.
+    """
+    normalized = str(value or "").strip()
+    if not normalized:
+        raise ValueError(f"adapter state {field_name} is required")
+    if "|" in normalized:
+        raise ValueError(
+            f"adapter state {field_name} must not contain '|': it is the "
+            "row-id separator"
+        )
+    return normalized
+
+
+
+
+
+def _adapter_state_id(account_id: str, key: str) -> str:
+    return f"{account_id}|{key}"
+
+
+
+
+
+def get_live_adapter_state(account_id: str, key: str) -> dict[str, Any] | None:
+    """The persisted value for ``(account_id, key)``, or ``None`` when unset.
+
+    ``account_id`` is the id the account order-placement lock uses
+    (``order_placement_account_id``); ``key`` is a free-form namespaced key
+    under the broker prefix convention (``alpaca_…``, ``ctrader_…``).
+    """
+    normalized_account_id = str(account_id or "").strip()
+    normalized_key = str(key or "").strip()
+    if not normalized_account_id or not normalized_key:
+        return None
+    _adapter_state_part(normalized_account_id, "account_id")
+    _adapter_state_part(normalized_key, "key")
+    init_db()
+    state_id = _adapter_state_id(normalized_account_id, normalized_key)
+    with get_session() as session:
+        record = session.get(LiveAdapterStateModel, state_id)
+    if record is None or not isinstance(record.value_json, dict):
+        return None
+    return dict(record.value_json)
+
+
+
+
+
+def set_live_adapter_state(
+    account_id: str, key: str, value: Mapping[str, Any]
+) -> None:
+    """Persist ``value`` for ``(account_id, key)``, replacing any earlier one."""
+    normalized_account_id = _adapter_state_part(account_id, "account_id")
+    normalized_key = _adapter_state_part(key, "key")
+    init_db()
+    state_id = _adapter_state_id(normalized_account_id, normalized_key)
+    with get_session() as session:
+        session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
+        record = session.get(LiveAdapterStateModel, state_id)
+        if record is None:
+            record = LiveAdapterStateModel(
+                id=state_id,
+                account_id=normalized_account_id,
+                key=normalized_key,
+            )
+            session.add(record)
+        record.value_json = dict(value)
+        record.updated_at = _utcnow_naive()
+        session.add(record)
+        session.commit()
+
+
+
+
+
+def save_live_balance(record: LiveBalanceRecord) -> None:
+    init_db()
+    with get_session() as session:
+        session.add(LiveBalanceModel.from_live_balance(record))
+        session.commit()
+
+
+
+
+
+def list_live_accounts() -> list[LiveAccountConfig]:
+    init_db()
+    with get_session() as session:
+        rows = session.exec(select(LiveAccountModel).order_by(LiveAccountModel.id.asc())).all()
+    return [row.to_live_account() for row in rows]
+
+
+
+
+
+def get_live_account(account_id: str) -> LiveAccountConfig | None:
+    init_db()
+    with get_session() as session:
+        row = session.get(LiveAccountModel, account_id)
+        if row is None:
+            return None
+    return row.to_live_account()
+
+
+
+
+
+def _optional_trimmed(value: str | None) -> str | None:
+    """Return a stripped non-empty string, else ``None``."""
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+
+
+
+def _create_live_account_record(
+    session: Session,
+    account_id: str,
+    broker: str,
+    *,
+    name: str,
+    ctid: str | None,
+    broker_login: str | None,
+    is_demo: bool | None = None,
+) -> LiveAccountConfig:
+    """Insert a brand-new live account row."""
+    # Lazy: keeps the kill-switch scope rules in control_state without an import cycle.
+    from live_runner.control_state import _assert_not_reserved_kill_switch_scope
+
+    _assert_not_reserved_kill_switch_scope(account_id)
+    account = LiveAccountModel(
+        id=account_id,
+        broker=broker,
+        name=name or account_id,
+        ctid=_optional_trimmed(ctid),
+        broker_login=_optional_trimmed(broker_login),
+        is_demo=bool(is_demo),
+    )
+    session.add(account)
+    session.commit()
+    session.refresh(account)
+    return account.to_live_account()
+
+
+
+
+
+def _apply_live_account_updates(
+    session: Session,
+    current: LiveAccountModel,
+    *,
+    broker: str,
+    name: str,
+    ctid: str | None,
+    broker_login: str | None,
+    is_demo: bool | None = None,
+) -> bool:
+    """Overwrite non-empty fields on an existing live account row."""
+    changed = False
+    if broker and current.broker != broker:
+        current.broker = broker
+        changed = True
+    if name and current.name != name:
+        current.name = name
+        changed = True
+    normalized_ctid = _optional_trimmed(ctid)
+    if ctid is not None and current.ctid != normalized_ctid:
+        current.ctid = normalized_ctid
+        changed = True
+    normalized_broker_login = _optional_trimmed(broker_login)
+    if broker_login is not None and current.broker_login != normalized_broker_login:
+        current.broker_login = normalized_broker_login
+        changed = True
+    if is_demo is not None and bool(current.is_demo) != bool(is_demo):
+        current.is_demo = bool(is_demo)
+        changed = True
+    if changed:
+        session.add(current)
+        session.commit()
+        session.refresh(current)
+    return changed
+
+
+
+
+
+def ensure_live_account(
+    account_id: str,
+    broker: str,
+    *,
+    name: str = "",
+    ctid: str | None = None,
+    broker_login: str | None = None,
+    is_demo: bool | None = None,
+) -> LiveAccountConfig:
+    init_db()
+    with get_session() as session:
+        current = session.get(LiveAccountModel, account_id)
+        if current is None:
+            return _create_live_account_record(
+                session,
+                account_id,
+                broker,
+                name=name,
+                ctid=ctid,
+                broker_login=broker_login,
+                is_demo=is_demo,
+            )
+
+        _apply_live_account_updates(
+            session,
+            current,
+            broker=broker,
+            name=name,
+            ctid=ctid,
+            broker_login=broker_login,
+            is_demo=is_demo,
+        )
+        return current.to_live_account()
+
+
+
+
+
+def register_live_account_if_absent(
+    account_id: str,
+    broker: str,
+    *,
+    name: str = "",
+    ctid: str | None = None,
+    broker_login: str | None = None,
+    is_demo: bool | None = None,
+) -> bool:
+    """Insert the account row only when it does not exist, and never modify an existing one.
+
+    The existence check and the insert share one session, so there is no gap in which another
+    writer can be overwritten: if a row appears before the insert, the insert fails on the primary
+    key and the error propagates, leaving that row exactly as it was. Returns ``True`` when this
+    call created the row.
+    """
+    init_db()
+    with get_session() as session:
+        if session.get(LiveAccountModel, account_id) is not None:
+            return False
+        _create_live_account_record(
+            session,
+            account_id,
+            broker,
+            name=name,
+            ctid=ctid,
+            broker_login=broker_login,
+            is_demo=is_demo,
+        )
+    return True
+
+
+
+
+
+def upsert_live_accounts(accounts: list[LiveAccountConfig]) -> None:
+    """Persist what discovery reported, without erasing what it did not.
+
+    Discovery only sees what the broker answered. A missing ``broker_login`` or
+    ``ctid`` therefore means "not observed this time", not "forget it": those two
+    fields are the identity a deployment is armed against, so writing ``None``
+    over them would silently unarm an account that is still trading.
+    """
+    init_db()
+    with get_session() as session:
+        # Lazy: keeps the kill-switch scope rules in control_state without an import cycle.
+        from live_runner.control_state import _assert_not_reserved_kill_switch_scope
+
+        for account in accounts:
+            try:
+                _assert_not_reserved_kill_switch_scope(account.id)
+            except ValueError as exc:
+                # Discovery data, not an operator request: refusing the whole
+                # batch would stop every other account from being persisted, and
+                # one unusable row is not worth that.
+                logger.error(
+                    "Refusing to store a live account whose id collides with the "
+                    "reserved kill switch scope: %r",
+                    account.id,
+                    extra={"data": {"account_id": str(account.id), "error": str(exc)}},
+                )
+                continue
+            current = session.get(LiveAccountModel, account.id)
+            if current is None:
+                session.add(LiveAccountModel.from_live_account(account))
+                continue
+            current.broker = account.broker
+            current.name = account.name
+            if account.ctid is not None:
+                current.ctid = account.ctid
+            if account.broker_login is not None:
+                current.broker_login = account.broker_login
+            session.add(current)
+        session.commit()
+
+
+
+
+
+def list_live_balances(account_id: str) -> list[LiveBalanceRecord]:
+    init_db()
+    with get_session() as session:
+        rows = session.exec(
+            select(LiveBalanceModel)
+            .where(LiveBalanceModel.account_id == account_id)
+            .order_by(LiveBalanceModel.timestamp.asc(), LiveBalanceModel.id.asc())
+        ).all()
+    return [row.to_live_balance() for row in rows]
+
+
+
+
+
+def get_latest_live_balance(account_id: str) -> LiveBalanceRecord | None:
+    normalized_account_id = str(account_id or "").strip()
+    if not normalized_account_id:
+        return None
+
+    init_db()
+    with get_session() as session:
+        row = session.exec(
+            select(LiveBalanceModel)
+            .where(LiveBalanceModel.account_id == normalized_account_id)
+            .order_by(LiveBalanceModel.timestamp.desc(), LiveBalanceModel.id.desc())
+            .limit(1)
+        ).first()
+    if row is None:
+        return None
+    return row.to_live_balance()
+
+
+
+
+
+_LATEST_BALANCES_ROW_BUDGET = 50
+
+
+
+
+
+def get_latest_live_balances(account_ids: list[str]) -> dict[str, LiveBalanceRecord]:
+    """Latest balance per account in one query (avoids N+1 polling access).
+
+    Reads only the newest window of balance rows (`max(account_ids) *
+    _LATEST_BALANCES_ROW_BUDGET`) instead of every historical row for the
+    account, then keeps the first (newest) record per account. An account with
+    no row inside the window still falls back to the per-account query path.
+    """
+    normalized_ids = sorted(
+        {str(item or "").strip() for item in account_ids if str(item or "").strip()}
+    )
+    if not normalized_ids:
+        return {}
+
+    init_db()
+    latest: dict[str, LiveBalanceRecord] = {}
+    with get_session() as session:
+        row_budget = max(len(normalized_ids) * _LATEST_BALANCES_ROW_BUDGET, 1)
+        rows = session.exec(
+            select(LiveBalanceModel)
+            .where(LiveBalanceModel.account_id.in_(normalized_ids))
+            .order_by(LiveBalanceModel.timestamp.desc(), LiveBalanceModel.id.desc())
+            .limit(row_budget)
+        ).all()
+
+    for row in rows:
+        record = row.to_live_balance()
+        latest.setdefault(record.account_id, record)
+
+    missing_ids = [account_id for account_id in normalized_ids if account_id not in latest]
+    for account_id in missing_ids:
+        record = get_latest_live_balance(account_id)
+        if record is not None:
+            latest[account_id] = record
+    return latest
+
+

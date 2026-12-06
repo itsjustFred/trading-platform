@@ -28,11 +28,13 @@ def live_runner_patch_guard() -> LiveRunnerPatchGuard:
     return session_guard()
 
 
-def _probe_module(tmp_path: Path, body: str) -> types.ModuleType:
-    """A synthetic ``live_runner.*`` module backed by a real source file."""
+def _probe_module(
+    tmp_path: Path, body: str, module_name: str = "live_runner._guard_probe"
+) -> types.ModuleType:
+    """A synthetic guarded module backed by a real source file."""
     file_path = tmp_path / "_guard_probe.py"
     file_path.write_text(body, encoding="utf-8")
-    module = types.ModuleType("live_runner._guard_probe")
+    module = types.ModuleType(module_name)
     module.__file__ = str(file_path)
     exec(compile(body, str(file_path), "exec"), module.__dict__)
     return module
@@ -74,6 +76,76 @@ def test_module_level_names_on_synthetic_module(tmp_path: Path) -> None:
     assert not patch_target_is_live(module, "DEAD_NAME", reads)
 
 
+def test_module_level_name_loads_do_not_keep_patch_live(tmp_path: Path) -> None:
+    """``viewer.main.DATA_DIR``-style module-level loads must not count.
+
+    ``viewer/main.py`` reads ``DATA_DIR`` only inside
+    ``os.environ.setdefault("DATA_DIR", str(DATA_DIR))`` at import time, so a
+    patch on ``viewer.main.DATA_DIR`` is dead - but ``_module_own_reads``
+    counted every ``ast.Name`` load and passed it. Only function/lambda
+    bodies count now; decorators and defaults stay counted (conservative).
+    """
+    module = _probe_module(
+        tmp_path,
+        "import os\n"
+        "DATA_DIR = '/tmp/x'\n"
+        "SNAPSHOT_ONLY = DATA_DIR\n"
+        "os.environ.setdefault('DATA_DIR', str(DATA_DIR))\n"
+        "LIVE_NAME = 2\n"
+        "DEFAULTED = 3\n"
+        "def uses_default(x=DEFAULTED):\n"
+        "    return x\n"
+        "def reader():\n"
+        "    return LIVE_NAME\n",
+        module_name="viewer.main",
+    )
+    empty = (frozenset(), frozenset(), frozenset())
+    assert not patch_target_is_live(module, "DATA_DIR", empty)
+    assert not patch_target_is_live(module, "SNAPSHOT_ONLY", empty)
+    assert patch_target_is_live(module, "LIVE_NAME", empty)
+    assert patch_target_is_live(module, "DEFAULTED", empty)
+
+
+def test_viewer_dir_fixtures_patch_exactly_the_live_names() -> None:
+    """The viewer dir fixtures must patch every bound dir name the guard
+    calls live, and no dead one.
+
+    ``patch_viewer_dir_constants`` omits ``viewer.core.LOG_DIR`` because the
+    guard proves it dead; if ``viewer/core.py`` ever reads ``LOG_DIR`` at
+    call time (or a new dir binding appears), this fails instead of letting
+    the fixtures silently run against the suite sandbox.
+    """
+    import viewer.core
+    import viewer.http_helpers
+    import viewer.routers.optimizations
+    from tests.conftest import VIEWER_DIR_NAMES, viewer_dir_patch_specs
+
+    patched = {module.__name__: set(names) for module, names in viewer_dir_patch_specs()}
+    for module in (viewer.http_helpers, viewer.routers.optimizations, viewer.core):
+        for name in VIEWER_DIR_NAMES:
+            live = patch_target_is_live(module, name)
+            is_patched = name in patched[module.__name__]
+            assert live == is_patched, (
+                f"{module.__name__}.{name}: guard says "
+                f"{'live' if live else 'dead'} but the fixture patch is "
+                f"{'present' if is_patched else 'absent'}"
+            )
+
+
+def test_daemon_caps_timeout_patch_stays_live_via_entry_gate() -> None:
+    """``daemon.PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS`` is read at call time
+    only through ``live_runner/entry_gate.py``'s ``daemon.<name>`` attribute
+    form - the owner module itself loads it only at import. Pin both halves
+    so the live-sizing timeout override cannot silently become a dead patch.
+    """
+    import live_runner.daemon as daemon
+
+    repo_root = Path(__file__).resolve().parents[1]
+    attribute_reads, _nested, _opaque = _scan_file(repo_root / "live_runner" / "entry_gate.py")
+    assert "live_runner.daemon.PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS" in attribute_reads
+    assert patch_target_is_live(daemon, "PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS")
+
+
 def test_non_live_runner_module_is_not_guarded(tmp_path: Path) -> None:
     module = types.ModuleType("shared._probe")
     module.__file__ = str(tmp_path / "x.py")
@@ -108,6 +180,92 @@ def test_scan_file_counts_module_attribute_reads(tmp_path: Path) -> None:
     assert "live_runner.daemon._qux" in attribute_reads
     assert "live_runner.daemon._quux" in attribute_reads
     assert "live_runner.daemon._corge" in attribute_reads
+
+
+def test_scan_file_rewrites_module_attribute_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``owner.alias.attr`` reads resolve to the alias target's owner.
+
+    The viewer split binds sibling modules as attributes
+    (``http_helpers.legacy_viewer`` IS ``viewer.core``), so
+    ``_vh.legacy_viewer._load_ohlcv_df`` must record a read of
+    ``viewer.core._load_ohlcv_df`` - not of the alias path, which no patch
+    ever targets.
+    """
+    import tests.live_patch_guard as guard
+
+    monkeypatch.setattr(
+        guard,
+        "_MODULE_ATTR_ALIASES",
+        {"viewer.http_helpers.legacy_viewer": "viewer.core"},
+    )
+    source = tmp_path / "probe_alias_reader.py"
+    source.write_text(
+        "import viewer.http_helpers as _vh\n"
+        "def f():\n"
+        "    return _vh.legacy_viewer._load_ohlcv_df\n",
+        encoding="utf-8",
+    )
+    attribute_reads, _nested, _opaque = _scan_file(source)
+    assert "viewer.core._load_ohlcv_df" in attribute_reads
+    assert "viewer.http_helpers.legacy_viewer._load_ohlcv_df" not in attribute_reads
+
+
+def test_scan_file_counts_module_getter_calls(tmp_path: Path) -> None:
+    """``_helpers()._foo`` reads ``_foo`` on the module the getter returns.
+
+    The split's lazy getters (``_helpers()``, ``_live_router()``) exist so
+    monkeypatches keep propagating; a call-result attribute read is a real
+    read of the returned module's namespace.
+    """
+    source = tmp_path / "probe_getter_reader.py"
+    source.write_text(
+        "import viewer.http_helpers\n"
+        "def _helpers():\n"
+        "    return viewer.http_helpers\n"
+        "def f():\n"
+        "    return _helpers()._contains_executable_command\n",
+        encoding="utf-8",
+    )
+    attribute_reads, _nested, _opaque = _scan_file(source)
+    assert "viewer.http_helpers._contains_executable_command" in attribute_reads
+
+
+def test_scan_file_ignores_module_level_rebind_reads(tmp_path: Path) -> None:
+    """``X = module.attr`` at module scope is an import-time snapshot.
+
+    The rebound local is what call sites use, so the RHS must not count as a
+    read of ``module.attr`` - the same rule that excludes top-level
+    from-imports. Function-level assignments still evaluate per call and DO
+    count.
+    """
+    source = tmp_path / "probe_rebind_reader.py"
+    source.write_text(
+        "import viewer.core as legacy_viewer\n"
+        "SNAPSHOT = legacy_viewer._load_ohlcv_df\n"
+        "def f():\n"
+        "    local = legacy_viewer._collect_log_entries\n"
+        "    return local\n",
+        encoding="utf-8",
+    )
+    attribute_reads, _nested, _opaque = _scan_file(source)
+    assert "viewer.core._load_ohlcv_df" not in attribute_reads
+    assert "viewer.core._collect_log_entries" in attribute_reads
+
+
+def test_module_attr_aliases_cover_viewer_split_bindings() -> None:
+    """The real alias map must contain the split's module-object bindings.
+
+    If alias collection silently loses a key, every alias-routed ``viewer.*``
+    patch is misjudged - pin the entries the router split depends on.
+    """
+    from tests.live_patch_guard import _collect_module_attr_aliases
+
+    aliases = _collect_module_attr_aliases()
+    assert aliases["viewer.http_helpers.legacy_viewer"] == "viewer.core"
+    assert aliases["viewer.http_helpers._viewer_state"] == "viewer.state"
+    assert aliases["viewer.http_helpers._task_recovery"] == "viewer.tasks.recovery"
 
 
 def test_recorded_patch_string_and_module_forms() -> None:

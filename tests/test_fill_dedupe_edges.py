@@ -162,7 +162,7 @@ def test_c19a_cumulative_path_also_prefers_the_broker_fill_id(database) -> None:
 
 def test_c19b_safe_same_instant_in_any_zone_or_awareness_is_one_key() -> None:
     """SAFE: a content-derived key already collapses naive-UTC, aware-UTC and offset spellings."""
-    from shared.database import _auto_execution_dedupe_key
+    from live_runner.ledger.store import _auto_execution_dedupe_key
 
     signal_id = str(uuid4())
     instant = datetime(2026, 7, 15, 10, 0, 0, 123000, tzinfo=timezone.utc)
@@ -180,7 +180,7 @@ def test_c19b_safe_same_instant_in_any_zone_or_awareness_is_one_key() -> None:
 
 def test_c19b_distinct_instants_are_never_merged_by_normalisation() -> None:
     """Normalisation must not truncate: two fills a microsecond apart are two fills."""
-    from shared.database import _auto_execution_dedupe_key
+    from live_runner.ledger.store import _auto_execution_dedupe_key
 
     signal_id = str(uuid4())
     a = _auto_execution_dedupe_key(_execution(signal_id, timestamp=T0))
@@ -933,8 +933,9 @@ def test_a_key_owned_by_another_signal_is_refused_on_the_unique_constraint_race(
     """
     from uuid import uuid4
 
-    from shared.database import LiveExecutionModel, _insert_live_execution_locked
+    from live_runner.ledger.store import _insert_live_execution_locked
     from shared.db.core import init_db
+    from shared.db.live_models import LiveExecutionModel
 
     init_db()
     signal_id_1 = _persist_signal(database, deployment_id=DEP_1)
@@ -1032,8 +1033,9 @@ def test_a_key_owned_by_another_signal_is_refused_before_the_insert(database, ca
     """
     from uuid import uuid4
 
-    from shared.database import LiveExecutionModel, _insert_live_execution_locked
+    from live_runner.ledger.store import _insert_live_execution_locked
     from shared.db.core import init_db
+    from shared.db.live_models import LiveExecutionModel
 
     init_db()
     signal_id_1 = _persist_signal(database, deployment_id=DEP_1)

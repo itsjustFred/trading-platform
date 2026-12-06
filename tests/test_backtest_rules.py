@@ -2078,3 +2078,15 @@ def test_rule_free_replay_summary_keeps_the_pre_rule_key_set():
         "peak_open_notional_usd",
         "peak_exposure_pct",
     }
+
+
+def test_every_declared_rule_lists_its_stats_keys():
+    # #431: ``NativeAdapter`` enforces a configured rule's stats keys from
+    # ``contract.RULE_STAT_KEYS`` by INDEX, so a rule declared in
+    # ``supported_rule_names`` but missing from the table would raise at
+    # run time. This pins the two sets as equal, so adding a rule fails
+    # here instead of on the first ruled run.
+    from runner.engines.contract import RULE_STAT_KEYS
+    from runner.engines.native_adapter import NativeAdapter
+
+    assert set(NativeAdapter.supported_rule_names) == set(RULE_STAT_KEYS)

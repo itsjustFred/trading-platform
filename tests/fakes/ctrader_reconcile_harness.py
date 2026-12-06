@@ -23,7 +23,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from sqlmodel import SQLModel
+
+from live_runner.accounts_store import get_live_adapter_state
+from live_runner.control_state import (
+    list_live_control_audit,
+    list_stopped_enforced_deployment_ids,
+)
+from live_runner.deployments_store import list_live_deployments
+from live_runner.ledger.store import (
+    LEDGER_RECONCILIATION_AUDIT_ACTION,
+    get_live_deployment_net_filled_qty,
+    save_live_signal,
+)
 from shared.db import core as _db_core
+from shared.db.live_models import (
+    LiveAccountModel,
+    LiveDeploymentModel,
+    LiveExecutionModel,
+)
 
 ACCOUNT = "ctrader-reconcile-harness"
 DEPLOYMENT = "dep-reconcile-harness"
@@ -33,8 +51,8 @@ MS_PER_DAY = 24 * 60 * 60 * 1000
 
 
 def _sandbox_database(db_dir: Path) -> Any:
-    """Point ``shared.database`` at a throwaway SQLite file (conftest's recipe)."""
-    import shared.database as database
+    """Point the database stores at a throwaway SQLite file (conftest's recipe)."""
+    from tests.conftest import _live_database_namespace
 
     data_dir = db_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -44,25 +62,25 @@ def _sandbox_database(db_dir: Path) -> Any:
         connect_args={"check_same_thread": False},
     )
     _db_core.event.listen(engine, "connect", _db_core._configure_sqlite_connection)
-    database.SQLModel.metadata.create_all(engine)
+    SQLModel.metadata.create_all(engine)
     _db_core.ENGINE = engine
     _db_core.DB_PATH = db_path
     _db_core.DATA_DIR = data_dir
     _db_core._DB_INITIALIZED = False
-    return database
+    return _live_database_namespace()
 
 
 def _seed(database: Any) -> None:
     _db_core.init_db()
     with _db_core.get_session() as session:
-        if session.get(database.LiveAccountModel, ACCOUNT) is None:
+        if session.get(LiveAccountModel, ACCOUNT) is None:
             session.add(
-                database.LiveAccountModel(id=ACCOUNT, broker="fixture", name=ACCOUNT)
+                LiveAccountModel(id=ACCOUNT, broker="fixture", name=ACCOUNT)
             )
             session.flush()
-        if session.get(database.LiveDeploymentModel, DEPLOYMENT) is None:
+        if session.get(LiveDeploymentModel, DEPLOYMENT) is None:
             session.add(
-                database.LiveDeploymentModel(
+                LiveDeploymentModel(
                     id=DEPLOYMENT,
                     strategy_name="fixture-reconcile",
                     account_id=ACCOUNT,
@@ -96,18 +114,18 @@ def _windows(broker: Any) -> list[tuple[int, int]]:
 def _flags(database: Any) -> list[dict[str, Any]]:
     return [
         row
-        for row in database.list_live_control_audit(limit=400)
-        if row["action"] == database.LEDGER_RECONCILIATION_AUDIT_ACTION
+        for row in list_live_control_audit(limit=400)
+        if row["action"] == LEDGER_RECONCILIATION_AUDIT_ACTION
     ]
 
 
 def _ledger(database: Any) -> float:
-    return float(database.get_live_deployment_net_filled_qty(DEPLOYMENT, SYMBOL))
+    return float(get_live_deployment_net_filled_qty(DEPLOYMENT, SYMBOL))
 
 
 def _executions(database: Any) -> list[Any]:
     with _db_core.get_session() as session:
-        return list(session.query(database.LiveExecutionModel).all())
+        return list(session.query(LiveExecutionModel).all())
 
 
 async def _make_adapter(client: Any) -> Any:
@@ -280,7 +298,7 @@ def scenario_boundary_deal(root: Path) -> dict[str, Any]:
             )
             with mock.patch.object(time_mod, "time", return_value=frozen_now_ms / 1000):
                 recovered = await adapter.reconcile_executions()
-            state = database.get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan") or {}
+            state = get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan") or {}
             return {
                 "recovered": recovered,
                 "ledger": _ledger(database),
@@ -355,7 +373,7 @@ def scenario_cursor_resume_after_restart(root: Path) -> dict[str, Any]:
                 time_mod, "time", return_value=pass1_now_ms / 1000
             ):
                 recovered1 = await adapter.reconcile_executions()
-            state1 = database.get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan") or {}
+            state1 = get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan") or {}
             pending1 = state1.get("pending") or []
             ledger_after_pass1 = _ledger(database)
 
@@ -367,7 +385,7 @@ def scenario_cursor_resume_after_restart(root: Path) -> dict[str, Any]:
                 time_mod, "time", return_value=pass2_now_ms / 1000
             ):
                 recovered2 = await adapter2.reconcile_executions()
-            state2 = database.get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan") or {}
+            state2 = get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan") or {}
             return {
                 "windows": _windows(broker),
                 "recovered1": recovered1,
@@ -428,7 +446,7 @@ def scenario_order_rejected_opener(root: Path) -> dict[str, Any]:
                     (entry_ts_ms + 3_600_000) / 1000, tz=timezone.utc
                 )
             )
-            other_signal_id, _created = database.save_live_signal(other_signal)
+            other_signal_id, _created = save_live_signal(other_signal)
             # Reject a second order on the position AFTER the fact: status
             # REJECTED, but ``OrderListByPositionId`` still reports it. A
             # rejected order never executed, so it must not be a parent
@@ -486,7 +504,7 @@ def scenario_order_rejected_opener(root: Path) -> dict[str, Any]:
             adapter._resolve_position_parent_signal = spy_parent  # type: ignore[method-assign]
             adapter._persist_position_close_fill = spy_persist  # type: ignore[method-assign]
             recovered = await adapter.reconcile_executions()
-            state = database.get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan") or {}
+            state = get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan") or {}
             return {
                 "recovered": recovered,
                 "ledger": _ledger(database),
@@ -612,7 +630,7 @@ def scenario_empty_page(root: Path) -> dict[str, Any]:
                 time_mod, "time", return_value=now_ms / 1000
             ):
                 recovered = await adapter.reconcile_executions()
-            state = database.get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan") or {}
+            state = get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan") or {}
             return {
                 "recovered": recovered,
                 "state": state,
@@ -684,7 +702,7 @@ def _terminal_only_opener_scenario(
                         (now_ms - 3_600_000) / 1000, tz=timezone.utc
                     )
                 )
-                signal_id, _created = database.save_live_signal(persisted)
+                signal_id, _created = save_live_signal(persisted)
                 # SL/TP close: mark crosses the seeded position's 1.05 stop.
                 broker.set_mark_price(SYMBOL, 1.0)
                 broker.advance(1.0)
@@ -813,7 +831,7 @@ def _scoped_stop_soak(root: Path, *, manual: bool) -> dict[str, Any]:
         fake_ctrader_transport,
     )
 
-    database = _sandbox_database(root / "db")
+    _database = _sandbox_database(root / "db")
     _db_core.init_db()
     DEP_A = "11111111-1111-1111-1111-111111111111"
     DEP_B = "22222222-2222-2222-2222-222222222222"
@@ -822,12 +840,12 @@ def _scoped_stop_soak(root: Path, *, manual: bool) -> dict[str, Any]:
     ORDER_A_OPEN, ORDER_B_OPEN = 810001, 820001
     with _db_core.get_session() as session:
         session.add(
-            database.LiveAccountModel(
+            LiveAccountModel(
                 id=ACCOUNT, broker="ctrader", name=ACCOUNT, is_demo=True
             )
         )
         session.add(
-            database.LiveDeploymentModel(
+            LiveDeploymentModel(
                 id=DEP_A,
                 strategy_name="scoped-a",
                 account_id=ACCOUNT,
@@ -837,7 +855,7 @@ def _scoped_stop_soak(root: Path, *, manual: bool) -> dict[str, Any]:
             )
         )
         session.add(
-            database.LiveDeploymentModel(
+            LiveDeploymentModel(
                 id=DEP_B,
                 strategy_name="scoped-b",
                 account_id=ACCOUNT,
@@ -902,7 +920,7 @@ def _scoped_stop_soak(root: Path, *, manual: bool) -> dict[str, Any]:
                 "broker_order_id": broker_order_id,
             },
         )
-        signal_id, created = database.save_live_signal(signal)
+        signal_id, created = save_live_signal(signal)
         assert created
         return signal_id
 
@@ -967,7 +985,7 @@ def _scoped_stop_soak(root: Path, *, manual: bool) -> dict[str, Any]:
         with fake_ctrader_transport(broker) as (_b, client):
             adapter = await _make_adapter(client)
             ledger: set[str] = set()
-            deployments = database.list_live_deployments()
+            deployments = list_live_deployments()
             await daemon._enforce_stopped_deployments(
                 deployments,
                 {ACCOUNT: adapter},
@@ -1009,7 +1027,7 @@ def _scoped_stop_soak(root: Path, *, manual: bool) -> dict[str, Any]:
                     if oid in {ORDER_A_LIMIT, ORDER_B_LIMIT}
                 },
                 "stamped": sorted(
-                    database.list_stopped_enforced_deployment_ids()
+                    list_stopped_enforced_deployment_ids()
                 ),
                 "ledger": sorted(ledger),
             }

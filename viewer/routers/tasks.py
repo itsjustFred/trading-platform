@@ -9,7 +9,6 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 
 from viewer import http_helpers as _vh
-from viewer.routers.backtests import run_backtest
 
 router = APIRouter()
 
@@ -57,8 +56,14 @@ def _restart_interrupted_task(task_id: str) -> dict[str, Any]:
         except (HTTPException, TypeError, ValueError) as exc:
             _vh._mark_task_manual_required(record, task_id, raw_config, str(exc))
             return _task_action_payload(task_id)
+        # Resolved inside the function like the split's other collaborators
+        # (``_helpers()``, ``_live_router()``): the attribute read happens at
+        # call time, so a monkeypatch on ``viewer.routers.backtests`` keeps
+        # propagating and no import-order edge can bind a partial module.
+        from viewer.routers import backtests as _backtests_router
+
         try:
-            restarted = _vh._run_backtest_sync(run_backtest, request_payload)
+            restarted = _vh._run_backtest_sync(_backtests_router.run_backtest, request_payload)
         except Exception as exc:
             _vh._mark_task_manual_required(
                 record,

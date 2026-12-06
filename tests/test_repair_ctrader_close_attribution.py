@@ -19,16 +19,18 @@ from uuid import UUID, uuid4
 import pytest
 from sqlmodel import select
 
-from scripts import repair_ctrader_close_attribution as repair
-from shared.database import (
+from live_runner.ledger.store import (
     BROKER_CLOSE_PARENT_SIGNAL_KEY,
     BROKER_CLOSE_SIGNAL_SOURCE,
+    list_live_deployment_open_position_lots,
+)
+from scripts import repair_ctrader_close_attribution as repair
+from shared.db.core import get_session
+from shared.db.live_models import (
     LiveControlAuditModel,
     LiveExecutionModel,
     LiveSignalModel,
-    list_live_deployment_open_position_lots,
 )
-from shared.db.core import get_session
 from shared.models import LiveExecution
 from tests.builders import make_live_signal
 from tests.conftest import seed_live_deployments

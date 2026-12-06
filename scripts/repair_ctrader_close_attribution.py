@@ -76,15 +76,17 @@ _guard.ensure_own_checkout("repair_ctrader_close_attribution")
 # scripts that must carry the guard. Kept deliberately, and silenced rather than removed:
 # dropping it would take this script off the roster and out of the gate that keeps it alive.
 import shared  # noqa: F401
-from shared.database import (
+from live_runner.ledger.store import (
     BROKER_CLOSE_PARENT_SIGNAL_KEY,
     BROKER_CLOSE_SIGNAL_SOURCE,
-    LiveControlAuditModel,
-    LiveExecutionModel,
-    LiveSignalModel,
     is_exit_only_signal_metadata,
 )
 from shared.db.core import get_session, init_db
+from shared.db.live_models import (
+    LiveControlAuditModel,
+    LiveExecutionModel,
+    LiveSignalModel,
+)
 from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
 
 logger = get_logger("scripts.repair-ctrader-close-attribution")
@@ -92,7 +94,7 @@ logger = get_logger("scripts.repair-ctrader-close-attribution")
 REPAIR_AUDIT_ACTION = "broker_close_attribution_repair"
 
 #: Metadata keys that name the entry a reducing fill is credited to, in the
-#: same precedence ``shared.database._reduction_target_signal_id`` uses.
+#: same precedence ``live_runner.ledger.store._reduction_target_signal_id`` uses.
 _ATTRIBUTION_TARGET_KEYS = ("exit_target_signal_id", BROKER_CLOSE_PARENT_SIGNAL_KEY)
 
 
@@ -110,7 +112,7 @@ def _reduction_target(metadata: dict[str, Any]) -> str:
 
 
 def _is_exit_signal_metadata(metadata: dict[str, Any]) -> bool:
-    """The ledger's own exit predicate (``shared.database``).
+    """The ledger's own exit predicate (``live_runner.ledger.store``).
 
     Deliberately NOT a looser local mirror: the repair moves fills onto the
     owner only when the ledger will count them as reducing, so the test is
