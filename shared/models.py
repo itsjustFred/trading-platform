@@ -931,9 +931,13 @@ def backtest_duration_days(start_date: str, end_date: str) -> int:
     else:
         end = end.astimezone(timezone.utc)
     try:
-        return (end - start).days
+        span = (end - start).days
     except Exception:  # except-kind: best-effort - bad dates yield duration_days=0
         return 0
+    # Inverted bounds are a configuration error, not a negative duration:
+    # ``duration_days`` is reported in the viewer and read by consumers that
+    # treat it as a measured span, so it never goes negative.
+    return max(span, 0)
 
 
 @dataclass

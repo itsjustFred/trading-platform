@@ -288,6 +288,12 @@ def save(
     ``{backtests_dir()}/{meta.id}.trades.json`` — or under the ``backtests_dir``
     override when one is given. The parent directory is created when missing.
 
+    An explicit ``path`` is used as given: the caller owns it (the runner CLI's
+    ``--output``, the rename route's contained join), so ``backtests_dir`` does
+    not apply and no containment check is inserted in front of it. Anything
+    derived from a client-supplied id must go through :func:`artifact_path`
+    first, as the rename route does.
+
     Error rule — the pair is deliberately **not** atomic. The artifact is
     written first: if that fails, SQLite is never touched and the original
     error propagates. If the artifact succeeds and the SQLite write fails,
@@ -374,6 +380,12 @@ def import_artifact(result: BacktestResult) -> bool:
     as it is, so calling it after every run cannot overwrite database-side
     edits (notes, tags, renames) or re-write a row the child wrote correctly.
     Reads never call this; ``migrate_json_to_sqlite`` covers the startup pass.
+
+    The check is check-then-act, so two concurrent imports of the same id
+    could both pass the check — the same shape ``migrate_json_to_sqlite``
+    has. It is only reached from a run finish that just failed its own
+    SQLite write, where no other writer for that id exists, and the write
+    is a SQLite upsert, so the outcome is a correct row either way.
     """
     backtest_id = str(result.meta.id or "").strip()
     if not backtest_id:

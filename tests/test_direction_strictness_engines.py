@@ -15,7 +15,12 @@ import viewer.routers.backtests
 from runner.engine import TradeEngine
 from runner.engines.pynecore_adapter import _csv_trade_direction
 from shared.backtest_store import _build_backtest_trades
-from shared.models import BacktestMeta, BacktestResult, normalize_direction_value
+from shared.models import (
+    BacktestMeta,
+    BacktestResult,
+    backtest_duration_days,
+    normalize_direction_value,
+)
 from tests.builders import make_backtest_config
 from tests.helpers import with_zero_fees
 
@@ -197,3 +202,16 @@ def test_trade_direction_violation_is_a_trade_contract_error() -> None:
     with pytest.raises(TradeContractError):
         Trade(id=1, symbol="X", direction="long", entry_time="2024-01-01T00:00:00Z",
               entry_price=1.0, quantity=1.0, exits=[], pnl=0.0)
+
+
+def test_backtest_duration_days_measures_span_and_never_goes_negative() -> None:
+    """Whole days between the bounds; a malformed or inverted pair is 0.
+
+    Sub-day job-spec bounds (#556) carry an ISO datetime and measure their
+    real span; inverted bounds are a misconfiguration, not a negative
+    duration, and both adapters stamp this value into ``BacktestMeta``.
+    """
+    assert backtest_duration_days("2024-01-01", "2024-01-31") == 30
+    assert backtest_duration_days("2024-01-01T13:30:00Z", "2024-01-03T13:30:00Z") == 2
+    assert backtest_duration_days("2024-01-31", "2024-01-01") == 0
+    assert backtest_duration_days("not-a-date", "2024-01-31") == 0
