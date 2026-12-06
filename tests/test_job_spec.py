@@ -30,58 +30,20 @@ from runner.job import (
 )
 from shared import ohlcv_store
 from shared.models import Trade, TradeExit
+from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
 
 
 def _deterministic_ohlcv(periods: int = 1500) -> pd.DataFrame:
     """Oscillating closes -> repeated SMA crossovers (same shape as the
     engine-contract fixture, sized for an hourly job-spec run)."""
-    closes: list[float] = []
-    price = 100.0
-    for _ in range(max(1, periods // 80)):
-        for _ in range(30):
-            price += 0.5
-            closes.append(price)
-        closes.extend(price for _ in range(20))
-        for _ in range(30):
-            price -= 0.5
-            closes.append(price)
-        closes.extend(price for _ in range(20))
-    closes = closes[:periods]
-    timestamps = pd.date_range("2024-01-01", periods=periods, freq="1h", tz="UTC")
-    return pd.DataFrame(
-        {
-            "timestamp": timestamps,
-            "open": closes,
-            "high": [c + 0.25 for c in closes],
-            "low": [c - 0.25 for c in closes],
-            "close": closes,
-            "volume": [1000.0] * periods,
-        }
-    )
+    return deterministic_ohlcv_frame(periods=periods)
 
 
 def _deterministic_two_sided_ohlcv(periods: int = 1500) -> pd.DataFrame:
     """The same price path as ``_deterministic_ohlcv`` on the BID side, with
     ``ask_*`` quotes half a spread above — the Dukascopy-style two-sided
     layout ``fills: bid_ask`` requires."""
-    bid = _deterministic_ohlcv(periods)
-    spread = 0.02
-    frame = pd.DataFrame(
-        {
-            "timestamp": bid["timestamp"],
-            "bid_open": bid["open"],
-            "bid_high": bid["high"],
-            "bid_low": bid["low"],
-            "bid_close": bid["close"],
-            "bid_volume": bid["volume"],
-            "ask_open": bid["open"] + spread,
-            "ask_high": bid["high"] + spread,
-            "ask_low": bid["low"] + spread,
-            "ask_close": bid["close"] + spread,
-            "ask_volume": bid["volume"],
-        }
-    )
-    return frame
+    return two_sided_ohlcv_frame(deterministic_ohlcv_frame(periods=periods))
 
 
 @pytest.fixture
@@ -931,6 +893,22 @@ def test_run_job_refuses_all_nan_ask_columns(tmp_path):
     spec = _spec(sha)
     with pytest.raises(JobSpecError, match="two-sided"):
         run_job(spec, tmp_path / "out", data_dir=tmp_path)
+    assert not (tmp_path / "out").exists()
+
+
+def test_run_job_refuses_empty_window_frame(store, tmp_path, monkeypatch):
+    """``fills: bid_ask`` probes the exact window the engine loads: a window
+    with zero bars carries no ask side — refuse BEFORE engine work rather
+    than letting the engine fail on an empty frame."""
+    data_root, sha = store
+
+    def _engine_must_not_run(self, config, strategy_path, progress_callback=None):
+        raise AssertionError("engine.run must not be reached")
+
+    monkeypatch.setattr(NativeAdapter, "run", _engine_must_not_run)
+    spec = _spec(sha, range={"from": "2030-01-01", "to": "2030-02-01"})
+    with pytest.raises(JobSpecError, match="two-sided"):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
     assert not (tmp_path / "out").exists()
 
 
