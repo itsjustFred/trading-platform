@@ -1434,6 +1434,44 @@ def test_frame_has_ask_side_stays_two_sided_on_corrupt_cells() -> None:
         has_ask_side(frame.iloc[0])
 
 
+def test_free_margin_cap_nan_mark_reads_nothing_fits() -> None:
+    """A NaN mark makes ``available_notional`` NaN, and ``NaN <= 0`` is
+    False — without an explicit isfinite check the free-margin cap hands a
+    NaN notional to the sizing call instead of the documented "nothing
+    fits" 0.0 (pre-mortem nan-or-unknown)."""
+    adapter = SignalReplayAdapter(
+        fee_params={"fees": "zero"}, slippage_params={"slippage": "none"}
+    )
+    position = _adapter_position()
+    frames = {"AAPL": _adapter_bar(close=NAN)}
+
+    cap = adapter._free_margin_quantity_cap(
+        open_positions={"AAPL": position},
+        frames=frames,
+        as_of=pd.Timestamp("2024-01-01T00:01:00Z"),
+        equity=100_000.0,
+        entry_price=100.0,
+    )
+    assert cap == 0.0
+
+
+def test_pynecore_bar_spread_refuses_corrupt_cell_keeps_nan_free() -> None:
+    """The frozen pynecore adapter shares ``resolve_bar_spread``: a corrupt
+    spread cell now refuses (disclosed in the PR body — bundle32 nit 5)
+    while NaN and an unset column still price 0.0. Pins the refusal so the
+    frozen-suite parity divergence is named, not silent (pre-mortem
+    version-coupled)."""
+    from runner.engines.pynecore_adapter import _pyne_bar_spread
+
+    assert _pyne_bar_spread(_ohlcv_row(spread=0.5), {"spread_price_col": "spread"}) == 0.5
+    assert _pyne_bar_spread(_ohlcv_row(spread=NAN), {"spread_price_col": "spread"}) == 0.0
+    assert _pyne_bar_spread(_ohlcv_row(), None) == 0.0
+    with pytest.raises(ValueError, match="spread"):
+        _pyne_bar_spread(_ohlcv_row(spread=True), {"spread_price_col": "spread"})
+    with pytest.raises(ValueError, match="spread"):
+        _pyne_bar_spread(_ohlcv_row(spread="abc"), {"spread_price_col": "spread"})
+
+
 # ── #615 follow-up: pin the READ field, not just the refusal ─────────────────
 # Mutation testing survived wrong-field reads (``bar_price(row, "close")``
 # where ``"open"``/``"high"``/``"low"`` belonged): refusal tests cannot tell

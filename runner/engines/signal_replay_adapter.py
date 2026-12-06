@@ -430,7 +430,10 @@ class SignalReplayAdapter:
         leverage = effective_max_leverage(self._max_leverage)
         open_notional = self._open_position_notionals(open_positions, frames, as_of)
         available_notional = equity * leverage - open_notional
-        if available_notional <= 0:
+        if not math.isfinite(available_notional) or available_notional <= 0:
+            # A NaN mark must read as "nothing fits" (0.0), not slip this
+            # gate: NaN <= 0 is False, so the cap would hand back a NaN
+            # notional and poison the sizing call (pre-mortem nan-or-unknown).
             return 0.0
         # pip_value is 1.0 in replay, so notional = qty * price.
         return available_notional / entry_price
@@ -742,6 +745,11 @@ class SignalReplayAdapter:
         try:
             processed = self.signal_processor.process_signal(raw_signal, context)
         except ValueError:
+            # Only the processor call may be swallowed: the ReplaySignal
+            # build below (incl. the `_to_required_price` refusal on
+            # processed.entry_price) must stay OUTSIDE this try, or a
+            # refused price would silently drop the signal instead of
+            # failing the run (pre-mortem coincidental-correctness).
             return None
 
         processed_metadata = dict(signal.metadata)
