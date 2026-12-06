@@ -5745,3 +5745,35 @@ def test_pending_type_the_adapter_lacks_is_skipped_with_a_warning(
     assert any(
         "cannot carry" in record.getMessage() for record in caplog.records
     )
+
+
+def test_an_unsettled_exit_cancel_that_filled_refuses_the_same_bar_reentry(
+    isolated_db, tmp_path
+) -> None:
+    """A bar carries an exit and a new pending entry; the #382 sweep's
+    cancel races a broker-side fill and the broker answers ``unknown``
+    while the order leaves the working list because it FILLED. The
+    re-entry's hook must still see the vanished counted pending and
+    refuse — an unsettled cancel cannot explain the disappearance."""
+    from live_runner.base_adapter import ControlOutcome
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    class _CancelRacesFill(PendingCancelRecordingAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            refs = {str(ref) for ref in order_refs}
+            self.cancelled.append(refs)
+            self.working -= refs  # it filled: no longer working
+            return ControlOutcome(unknown=tuple(sorted(refs)))
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _CancelRacesFill(
+        {old_id, "old-bo"},
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _exit_and_pending_strategy, isolated_db
+    )
+    assert [s.metadata.get("signal_intent") for s in sent] == ["exit"], sent

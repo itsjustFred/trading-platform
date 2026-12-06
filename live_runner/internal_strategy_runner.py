@@ -897,10 +897,14 @@ class InternalStrategyRunner:
         a ``_report_once`` marker would silence every later incident on the
         same deployment+symbol for the daemon's lifetime.
 
-        Returns the refs this pass TARGETED, so a caller can tell its own
-        retirement from a vanishing working list: the same-bar re-entry's
-        supersede hook excludes them exactly as it excludes the expiry
-        sweep's refs (#562 pre-mortem).
+        Returns the refs this pass provably retired — only when the cancel
+        settled with nothing outstanding, the same contract
+        ``_expire_pending_entries`` keeps for ``expired_cancelled``. An
+        unsettled cancel (unknown, failed, pending_cancel or unidentified)
+        can race a broker-side fill, so those refs are NOT reported as
+        retired: the same-bar re-entry's supersede hook then still sees the
+        counted pending it vanished from the working list and refuses
+        (#562 pre-mortem).
         """
         deployment_id = str(deployment.id)
         try:
@@ -959,9 +963,12 @@ class InternalStrategyRunner:
                     }
                 },
             )
-        # The refs were TARGETED whether or not the broker settled the cancel:
-        # a row that left the working list this pass is explained by this
-        # sweep, not by a fill.
+        # Only a SETTLED cancel explains a vanished counted pending: when
+        # the outcome leaves a ref outstanding the order may have filled
+        # after the exit went out, so nothing is reported as retired and
+        # the same-bar re-entry's hook still sees the missing pending.
+        if outcome.outstanding:
+            return set()
         return {str(ref) for ref in refs}
 
     # ── pending (resting stop/limit) entries — #527 ──────────────────────
