@@ -203,6 +203,19 @@ def _split_equity_curves_by_time(
     return train_curves, test_curves
 
 
+def _equity_window_bounds(
+    start_date: str | None, end_date: str | None
+) -> tuple[float | None, float | None]:
+    """Epoch-second bounds of an equity window; a date-only end is inclusive."""
+    start_ts = _equity_window_boundary(start_date, "start_date")
+    end_ts = _equity_window_boundary(end_date, "end_date")
+    if end_ts is not None and _is_date_only_end(end_date):
+        # A date-only end_date is inclusive: nudge to end-of-day minus 1µs
+        # so timestamps on that day pass the <= check.
+        end_ts += 86_400.0 - 1e-6
+    return start_ts, end_ts
+
+
 def _equity_points_from_result(
     result: BacktestResult,
     start_date: str | None = None,
@@ -212,22 +225,16 @@ def _equity_points_from_result(
     if not result.equity_curve:
         return []
     points = []
-    start_ts = _equity_window_boundary(start_date, "start_date")
-    end_ts = _equity_window_boundary(end_date, "end_date")
-    if end_ts is not None and _is_date_only_end(end_date):
-        # A date-only end_date is inclusive: nudge to end-of-day minus 1µs
-        # so timestamps on that day pass the <= check.
-        end_ts += 86_400.0 - 1e-6
+    start_ts, end_ts = _equity_window_bounds(start_date, end_date)
     for point in result.equity_curve:
-        point_ts = _try_parse_time_to_ts(point.time)
-        if point_ts is None or not math.isfinite(point_ts):
+        time_ts = _try_parse_time_to_ts(point.time)
+        if time_ts is None or not math.isfinite(time_ts):
             raise ValueError(f"unparseable equity point time: {point.time!r}")
-        time_ts = point_ts
         if start_ts is not None and time_ts < start_ts:
             continue
         if end_ts is not None and time_ts > end_ts:
             continue
-        if math.isfinite(time_ts) and math.isfinite(float(point.equity)):
+        if math.isfinite(float(point.equity)):
             points.append(StrategyEquityPoint(time=int(time_ts), equity=float(point.equity)))
     return points
 
