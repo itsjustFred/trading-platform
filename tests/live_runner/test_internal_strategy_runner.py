@@ -3898,7 +3898,7 @@ def test_pending_limit_entry_uses_entry_price_level(tmp_path: Path) -> None:
     assert signal.metadata["pending_entry_level"] == pytest.approx(99.0)
 
 
-def test_exit_and_pending_entry_on_one_bar_re_arms(
+def test_exit_and_pending_entry_on_one_bar_re_arms_patched_ledger(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
     """#562 pre-mortem (moderate): a bar carrying BOTH an exits signal and a
