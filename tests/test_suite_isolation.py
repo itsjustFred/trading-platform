@@ -909,6 +909,24 @@ def test_a_sharing_childs_guard_refusal_keeps_the_parents_session_dir() -> None:
     assert suite_conftest._SESSION_ROOT.is_dir()
 
 
+def test_the_unguarded_opt_in_is_written_only_for_the_explicit_kwarg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#597 follow-up: the opt-in flag is the one variable that re-opens the
+    child guard, so it must be unreachable except through ``sandboxed_env``'s
+    own kwarg. It is deliberately outside ``CHILD_MARKER_ENV_VARS`` and the
+    allowlist, so a variable the caller's shell exported never reaches a
+    child's environment - a plain build drops it even when this process has
+    one set - and only ``allow_unguarded_child=True`` writes it. The pre-mortem
+    on this round asked for provenance the flag does not carry; this is the
+    half of that answer that holds without changing the opt-in mechanism."""
+    name = suite_conftest.CHILD_ALLOW_UNGUARDED_ENV_VAR
+    monkeypatch.setenv(name, suite_conftest.CHILD_ALLOW_UNGUARDED_FLAG_VALUE)
+    assert name not in sandboxed_env()
+    opted_in = sandboxed_env(allow_unguarded_child=True)
+    assert opted_in[name] == suite_conftest.CHILD_ALLOW_UNGUARDED_FLAG_VALUE
+
+
 def test_sandboxed_env_drops_a_caller_supplied_real_data_dirs_override(
     tmp_path: Path,
 ) -> None:
@@ -1626,6 +1644,11 @@ def test_a_child_without_pytest_fails_closed_when_the_guard_cannot_load(
     PYTHONPATH - so with a failed guard import, ``import shared.constants``
     would load the real ``.env`` with no redirect and no audit hook. Every
     sandboxed child whose guard cannot load now exits 70, pytest or not.
+
+    The ``pytest.py`` that raises stands in for the missing package so the pin
+    does not depend on which system interpreter runs it: what the pin needs is
+    the *guard* import failing, and the stub reaches the child as the caller
+    path ``sandboxed_env`` prepends behind the shim.
     """
     broken_repo = tmp_path / "broken-repo"
     (broken_repo / "tests").mkdir(parents=True)
@@ -1665,8 +1688,10 @@ def test_an_opted_in_child_runs_unguarded_with_a_warning(
     guards opts in per call. The child still gets exactly one stderr warning
     naming what it lacks - the audit hook, the ``.env`` redirect and the
     network guard - and then runs, which is what the workflow-step tests
-    need. A ``pytest.py`` that raises stands in for the missing package, so
-    the pin does not depend on which system interpreter CI has.
+    need. A ``pytest.py`` that raises stands in for the missing package so
+    the pin does not depend on which system interpreter CI has: what the pin
+    needs is the *guard* import failing, and the stub reaches the child as the
+    caller path ``sandboxed_env`` prepends behind the shim.
     """
     broken_repo = tmp_path / "broken-repo"
     (broken_repo / "tests").mkdir(parents=True)

@@ -123,11 +123,13 @@ bash-level verdict extraction.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -2744,6 +2746,54 @@ def test_the_mid_run_quota_skip_reports_instead_of_failing(tmp_path) -> None:
             assert "quota=true" not in Path(env["GITHUB_OUTPUT"]).read_text(encoding="utf-8"), (
                 f"{mode}: a non-quota failure took the quota path"
             )
+
+
+def _imported_module_names(path: Path) -> set[str]:
+    """Every top-level module name *path* imports, at module level or lazily.
+
+    Absolute imports only: a sibling helper is followed by the caller, which
+    knows where the helpers live. A lazy import counts - the audit hook is
+    installed at interpreter startup, so it protects the interpreter, not the
+    import statement that comes after it.
+    """
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            names.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names.add(node.module.split(".")[0])
+    return names
+
+
+def test_the_python3_step_scripts_import_the_standard_library_only() -> None:
+    """#597 follow-up: the opt-in children are the workflow-step helpers the
+    runner's system ``python3`` cannot load the suite guards for. The shim
+    warns once and lets such a child run with no audit hook, no ``.env``
+    redirect and no network guard, so a script a step drives with ``python3``
+    must stay stdlib-only - one repo import would put the credential-reading
+    code in the one child whose guards are gone by design. Prose in
+    ``sandboxed_env``'s docstring cannot see an import added next week, so the
+    property is pinned over every helper in ``scripts/agents/``, transitively
+    (``post_comment.py`` reads ``parse_verdict``)."""
+    helpers = sorted((REPO_ROOT / "scripts" / "agents").glob("*.py"))
+    assert helpers, "scripts/agents/ holds the python3-driven workflow helpers"
+    pending = list(helpers)
+    seen: set[Path] = set()
+    offenders: list[str] = []
+    while pending:
+        script = pending.pop()
+        if script in seen:
+            continue
+        seen.add(script)
+        for name in sorted(_imported_module_names(script)):
+            if name in sys.stdlib_module_names:
+                continue
+            sibling = REPO_ROOT / "scripts" / "agents" / f"{name}.py"
+            if sibling.is_file():
+                pending.append(sibling)
+            else:
+                offenders.append(f"{script.relative_to(REPO_ROOT)} imports {name}")
+    assert not offenders, offenders
 
 
 @needs_bash
