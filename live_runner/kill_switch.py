@@ -850,7 +850,6 @@ async def _cancel_pending_entry_orders(
             {
                 "symbol": str(order.symbol),
                 "signal_id": str(order.signal_id),
-                "broker_order_id": str(order.broker_order_id or ""),
             }
             for order in orders
             if not order.broker_order_id

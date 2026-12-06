@@ -675,7 +675,7 @@ def test_entries_mode_unreadable_working_list_names_the_unacked_rows(
         for record in caplog.records
         if "Working-order list unreadable" in record.getMessage()
     ]
-    assert named == [[{"symbol": "AAPL", "signal_id": unacked_id, "broker_order_id": ""}]]
+    assert named == [[{"symbol": "AAPL", "signal_id": unacked_id}]]
 
 
 def test_entries_mode_without_deployments_sweeps_nothing(
