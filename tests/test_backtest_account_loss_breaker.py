@@ -1,0 +1,760 @@
+"""``rules.loss_breaker`` at ACCOUNT scope on the shared-equity replay (#603).
+
+#595 made ``rules.loss_breaker`` a per-run backtest rule but refused it on
+multi-symbol runs: each symbol's engine measured the breaker on its OWN
+equity curve against the FULL ``initial_capital`` — a per-deployment
+approximation of a per-ACCOUNT limit that under-trips on a portfolio.
+
+This module pins the account-level breaker #603 adds: on a multi-symbol
+native run the adapter replays the shared-equity (portfolio) mark-to-market
+curve — the same basis the multi-symbol reporting equity uses — through the
+same ``shared.loss_breaker`` state machine live's ``account:<id>`` scope
+runs, and feeds the resulting gate back into every symbol's engine. Live
+parity is BOTH scopes: each symbol engine keeps its per-symbol
+(deployment-scope) breaker AND the account scope gates entries account-wide
+— an entry is refused when either scope is breached, exactly like live's
+``refuse_entry_if_loss_breaker_tripped`` checking account then deployment.
+"""
+
+import pandas as pd
+import pytest
+
+from runner.engines.account_loss_breaker import (
+    AccountLossBreakerSchedule,
+    build_account_loss_breaker_schedule,
+)
+from runner.engines.contract import (
+    LOSS_BREAKER_REFUSED_ENTRIES_KEY,
+    LOSS_BREAKER_TRIPS_KEY,
+)
+from shared.loss_breaker import LossBreakerLimits
+from shared.models import EquityPoint
+
+
+def _limits(**overrides) -> LossBreakerLimits:
+    fields = {
+        "enabled": True,
+        "daily_loss_fraction": 0.05,
+        "max_drawdown_fraction": 0.20,
+    }
+    fields.update(overrides)
+    return LossBreakerLimits(**fields)
+
+
+def _schedule(
+    points: list[tuple[str, float]],
+    *,
+    limits: LossBreakerLimits | None = None,
+    flatten: bool = False,
+) -> AccountLossBreakerSchedule:
+    return AccountLossBreakerSchedule(
+        [EquityPoint(time=t, equity=e) for t, e in points],
+        limits if limits is not None else _limits(),
+        flatten,
+    )
+
+
+def _hourly(day: int, hour: int) -> str:
+    return f"2024-01-{day:02d}T{hour:02d}:00:00+00:00"
+
+
+# ─── Schedule unit behaviour (the shared.loss_breaker state machine) ────────
+
+
+def test_schedule_trips_daily_on_a_shared_equity_drop():
+    # Flat 100k then a 6 % single-day drop: over the 5 % daily limit but
+    # under the 20 % drawdown limit — one daily latch, refused afterwards.
+    points = [(_hourly(1, h), 100_000.0) for h in range(6)]
+    points += [(_hourly(1, 6), 94_000.0)]
+    schedule = _schedule(points)
+    assert schedule.trips == 1
+    assert schedule.refused_at(schedule.observation_index_at(_hourly(1, 6))) is True
+    # The first five observations cannot refuse: the breach is only visible
+    # at the dropping observation itself.
+    for h in range(6):
+        assert schedule.refused_at(schedule.observation_index_at(_hourly(1, h))) is False
+
+
+def test_daily_latch_clears_at_the_utc_rollover_and_entries_resume():
+    # Day 1 breaches; equity stays down into day 2. Live's daily breaker
+    # re-bases to the last pre-boundary equity on the first observation of
+    # the new UTC day and clears the latch — the schedule must refuse only
+    # inside the day-1 window.
+    points = [(_hourly(1, h), 100_000.0) for h in range(6)]
+    points += [(_hourly(1, 6), 94_000.0)]
+    points += [(_hourly(1, 7), 94_000.0), (_hourly(1, 8), 94_000.0)]
+    # First observation of 2024-01-02 re-bases day-start to 94000.
+    points += [(_hourly(2, 0), 94_000.0), (_hourly(2, 1), 94_000.0)]
+    schedule = _schedule(points)
+    assert schedule.trips == 1
+    assert schedule.refused_at(schedule.observation_index_at(_hourly(1, 8))) is True
+    assert schedule.refused_at(schedule.observation_index_at(_hourly(2, 0))) is False
+    assert schedule.refused_at(schedule.observation_index_at(_hourly(2, 1))) is False
+
+
+def test_drawdown_latch_holds_for_the_rest_of_the_run():
+    # A 25 % peak-to-trough drop breaches drawdown; unlike the daily latch
+    # it never clears inside a run (live clears it only via the operator
+    # reset-drawdown command, which a backtest has no equivalent of).
+    points = [(_hourly(1, h), 100_000.0) for h in range(6)]
+    points += [(_hourly(1, 6), 75_000.0)]
+    points += [(_hourly(2, 0), 75_000.0), (_hourly(2, 1), 80_000.0)]
+    schedule = _schedule(points)
+    # Both kinds breach on the 75k observation (daily -25 % AND drawdown
+    # -25 %) — two latch kinds, matching LOSS_BREAKER_TRIPS_KEY semantics.
+    assert schedule.trips == 2
+    for ts in (_hourly(2, 0), _hourly(2, 1)):
+        assert schedule.refused_at(schedule.observation_index_at(ts)) is True
+
+
+def test_a_second_daily_breach_latches_again_after_the_rollover():
+    # Day 1 breaches and stays breached into day 2's first observation,
+    # which re-bases — then day 2 falls another 6 % under ITS start-of-day
+    # equity: a NEW daily latch (the daily latch is per-episode, not
+    # once-per-run).
+    points = [(_hourly(1, h), 100_000.0) for h in range(6)]
+    points += [(_hourly(1, 6), 94_000.0)]
+    points += [(_hourly(1, 7), 94_000.0)]
+    points += [(_hourly(2, 0), 94_000.0)]
+    points += [(_hourly(2, 1), 88_360.0)]  # -6 % under the 94000 re-base
+    schedule = _schedule(points)
+    assert schedule.trips == 2
+    assert schedule.refused_at(schedule.observation_index_at(_hourly(2, 0))) is False
+    assert schedule.refused_at(schedule.observation_index_at(_hourly(2, 1))) is True
+
+
+def test_unusable_equity_fails_closed_without_advancing_the_series():
+    # A non-positive observation is skipped like live's unreadable-equity
+    # poll — but the gate fails CLOSED while the latest mark is unusable,
+    # and a later usable observation resumes evaluation.
+    points = [(_hourly(1, h), 100_000.0) for h in range(6)]
+    points += [(_hourly(1, 6), 0.0), (_hourly(1, 7), -5.0)]
+    points += [(_hourly(1, 8), 94_000.0)]
+    schedule = _schedule(points)
+    assert schedule.refused_at(schedule.observation_index_at(_hourly(1, 6))) is True
+    assert schedule.refused_at(schedule.observation_index_at(_hourly(1, 7))) is True
+    # 94000 vs the 100000 day-start is a fresh -6 %: the skipped unusable
+    # bars did not hide or fabricate a breach.
+    assert schedule.trips == 1
+    assert schedule.refused_at(schedule.observation_index_at(_hourly(1, 8))) is True
+
+
+def test_disabled_scope_observes_but_never_refuses_or_latches():
+    points = [(_hourly(1, h), 100_000.0) for h in range(6)]
+    points += [(_hourly(1, 6), 50_000.0)]
+    schedule = _schedule(points, limits=_limits(enabled=False))
+    assert schedule.trips == 0
+    assert schedule.latch_events == ()
+    for i in range(len(points)):
+        ts = points[i][0]
+        assert schedule.refused_at(schedule.observation_index_at(ts)) is False
+
+
+def test_first_usable_observation_seeds_the_baseline_and_cannot_breach():
+    # Live's first-ever observation only seeds day_start/peak — a run that
+    # opens already down cannot trip on its first print.
+    points = [(_hourly(1, 0), 50_000.0), (_hourly(1, 1), 50_000.0)]
+    schedule = _schedule(points)
+    assert schedule.trips == 0
+    assert all(
+        schedule.refused_at(schedule.observation_index_at(ts)) is False
+        for ts, _ in points
+    )
+
+
+def test_observation_index_at_picks_the_latest_observation_at_or_before():
+    points = [(_hourly(1, 0), 100_000.0), (_hourly(1, 2), 90_000.0)]
+    schedule = _schedule(points)
+    # A bar between observations sees the freshest account mark — live's
+    # gate reads the latest equity, never a future one.
+    assert schedule.observation_index_at(_hourly(1, 1)) == 0
+    assert schedule.observation_index_at(_hourly(1, 2)) == 1
+    assert schedule.observation_index_at(_hourly(1, 3)) == 1
+    assert schedule.observation_index_at(_hourly(1, 0)) == 0
+    # Before the first observation there is no account state at all.
+    assert schedule.observation_index_at("2023-12-31T23:00:00+00:00") is None
+
+
+def test_latch_kinds_between_returns_only_newly_latched_kinds():
+    points = [(_hourly(1, h), 100_000.0) for h in range(6)]
+    points += [(_hourly(1, 6), 94_000.0)]  # daily latch at obs 6
+    points += [(_hourly(1, 7), 70_000.0)]  # drawdown latch joins at obs 7
+    schedule = _schedule(points)
+    events = schedule.latch_events
+    assert len(events) == 2
+    assert events[0].kinds == ("daily",)
+    assert events[1].kinds == ("drawdown",)
+    # The range query is what the per-symbol engines consume: a cursor
+    # before obs 6 sees the daily latch; after it only the drawdown one.
+    assert schedule.latch_kinds_between(-1, 6) == ("daily",)
+    assert schedule.latch_kinds_between(6, 7) == ("drawdown",)
+    assert schedule.latch_kinds_between(7, 7) == ()
+
+
+def test_gating_signature_is_deterministic_and_scope_sensitive():
+    points = [(_hourly(1, h), 100_000.0) for h in range(6)]
+    points += [(_hourly(1, 6), 94_000.0)]
+    bar_times = {
+        "AAA": [pd.Timestamp(_hourly(1, h)) for h in range(8)],
+        "BBB": [pd.Timestamp(_hourly(1, h)) for h in range(8)],
+    }
+    first = _schedule(points).gating_signature(bar_times)
+    second = _schedule(points).gating_signature(bar_times)
+    assert first == second
+    # A different equity path gates differently — the signature the adapter
+    # compares across passes must actually move.
+    other_points = [(_hourly(1, h), 100_000.0) for h in range(6)]
+    other_points += [(_hourly(1, 6), 99_000.0)]
+    assert _schedule(other_points).gating_signature(bar_times) != first
+    # And the per-symbol timelines are part of the signature: a symbol
+    # whose bars stop early gates on fewer observations.
+    shorter = {"AAA": bar_times["AAA"], "BBB": bar_times["BBB"][:4]}
+    assert _schedule(points).gating_signature(shorter) != first
+
+
+# ─── Builder: shared-equity MTM curve → schedule ─────────────────────────────
+
+
+def _trade(symbol: str, entry_time: str, exits: list[tuple[str, float, float]]):
+    from shared.models import Trade, TradeExit
+
+    return Trade(
+        id=1,
+        symbol=symbol,
+        direction="LONG",
+        entry_time=entry_time,
+        entry_price=100.0,
+        quantity=500.0,
+        exits=[
+            TradeExit(time=t, price=p, quantity=q, pnl=None, reason="end_of_data")
+            for t, p, q in exits
+        ],
+        pnl=None,
+        fees=0.0,
+    )
+
+
+def test_builder_replays_the_shared_equity_curve_for_the_account_scope():
+    # Two symbols each losing $3000 on the same day is a -6 % ACCOUNT loss
+    # — over the 5 % daily limit — while each symbol's own -3 % curve
+    # would never trip its per-deployment breaker. This is the under-trip
+    # #603 exists to fix.
+    closes = {
+        sym: pd.Series(
+            [100.0] * 6 + [94.0] * 6,
+            index=pd.date_range("2024-01-01", periods=12, freq="h", tz="UTC"),
+        )
+        for sym in ("AAA", "BBB")
+    }
+    trades = [
+        _trade(
+            sym,
+            "2024-01-01T01:00:00+00:00",
+            [("2024-01-01T11:00:00+00:00", 94.0, 500.0)],
+        )
+        for sym in ("AAA", "BBB")
+    ]
+    schedule = build_account_loss_breaker_schedule(
+        trades,
+        closes,
+        100_000.0,
+        "2024-01-01T00:00:00+00:00",
+        _limits(),
+        flatten=False,
+    )
+    assert schedule.trips == 1
+    # The account curve reaches -6 %: refused from the breaching
+    # observation onward.
+    last = schedule.observation_index_at("2024-01-01T11:00:00+00:00")
+    assert schedule.refused_at(last) is True
+
+
+def test_builder_keeps_the_utc_midnight_observation_for_the_daily_rebase():
+    # The builder must ask for the UNTHINNED curve: a flat-at-peak day is
+    # thinned to its end points, and the daily breaker would then re-base (and
+    # clear its daily latch) at the END of the flat run instead of at the
+    # first observation of the new UTC day, as live does. Pinning one
+    # observation per bar — including the 2024-01-02T00:00 boundary — is what
+    # keeps the schedule's daily window live-shaped.
+    n = 72  # three UTC days of hourly bars, never traded
+    stamps = pd.date_range("2024-01-01", periods=n, freq="h", tz="UTC")
+    closes = {"AAA": pd.Series(100.0, index=stamps)}
+    schedule = build_account_loss_breaker_schedule(
+        [],
+        closes,
+        100_000.0,
+        stamps[0].isoformat(),
+        _limits(),
+        flatten=False,
+    )
+    midnight = schedule.observation_index_at("2024-01-02T00:00:00+00:00")
+    before = schedule.observation_index_at("2024-01-01T23:00:00+00:00")
+    assert midnight is not None
+    assert before is not None
+    assert midnight == before + 1
+
+
+# ─── Adapter integration: the gate reaches every symbol's engine ────────────
+
+
+def _frame(closes: list[float], *, start: str = "2024-01-01", freq: str = "h"):
+    stamps = pd.date_range(start, periods=len(closes), freq=freq, tz="UTC")
+    n = len(closes)
+    return pd.DataFrame(
+        {
+            "timestamp": stamps,
+            "open": list(closes),
+            "high": [c + 0.2 for c in closes],
+            "low": [c - 0.2 for c in closes],
+            "close": list(closes),
+            "volume": [1000.0] * n,
+        }
+    )
+
+
+# 100 -> 97 over the first 12 hourly bars of 2024-01-01, flat 97 after:
+# one 500-unit LONG per symbol loses $1500 (-1.5 %) each — under every
+# per-symbol limit, but entries on BOTH symbols compound on the account.
+_DECLINE_TO_97 = [100.0] * 2 + [99.0, 98.5, 98.0, 97.5, 97.0] + [97.0] * 45
+
+_STRATEGY_EVERY_BAR = '''
+import pandas as pd
+
+def generate_signals(df, params):
+    out = pd.DataFrame(index=df.index)
+    out["entries"] = False
+    out["exits"] = False
+    out["direction"] = "LONG"
+    out.loc[:, "entries"] = True
+    return out
+'''
+
+
+# Entries AND exits every bar: positions cycle, so slots free up and the
+# account breaker — not ``max_positions`` — is what stops new entries
+# after the latch.
+_STRATEGY_CHURN = '''
+import pandas as pd
+
+def generate_signals(df, params):
+    out = pd.DataFrame(index=df.index)
+    out["entries"] = True
+    out["exits"] = True
+    out["direction"] = "LONG"
+    return out
+'''
+
+
+# Entries every bar, exits only on UTC day 2: day-1 positions build the
+# account loss and stay open (no slot frees), then day-2 exits release
+# them so entries CAN resume if the daily latch cleared.
+_STRATEGY_EXIT_DAY2 = '''
+import pandas as pd
+
+def generate_signals(df, params):
+    out = pd.DataFrame(index=df.index)
+    out["entries"] = True
+    out["exits"] = False
+    out["direction"] = "LONG"
+    day2 = pd.to_datetime(df["timestamp"]).dt.day == 2
+    out.loc[day2, "exits"] = True
+    return out
+'''
+
+
+# Steeper 100 -> 94 decline: the churn strategy's 1-bar holds only bleed
+# meaningfully while price is still falling, so the account must lose
+# faster per bar to reach the 5 % daily limit.
+_DECLINE_TO_94 = [100.0] * 2 + [98.5, 97.0, 95.5, 94.0, 94.0] + [94.0] * 45
+
+
+def _write_symbol(tmp_path, symbol: str, frame: pd.DataFrame) -> None:
+    from shared import ohlcv_store
+
+    ohlcv_store.write_frame(
+        tmp_path, "test_source", symbol, "1h", frame, asset_class="forex"
+    )
+
+
+def _adapter_config(tmp_path, symbols, rules=None, **overrides):
+    from tests.builders import make_backtest_config
+
+    fields = {
+        "strategy_name": "account_breaker",
+        "symbols": symbols,
+        "timeframe": "1h",
+        "start_date": "2024-01-01",
+        "end_date": "2024-01-03",
+        "initial_capital": 100_000.0,
+        "risk_per_trade_pct": 0.01,
+        "max_leverage": 10.0,
+        "parameters": {"fees": "zero", "slippage": "none"},
+        "rules": rules,
+        "data_dir": str(tmp_path),
+    }
+    fields.update(overrides)
+    return make_backtest_config(**fields)
+
+
+def _run_adapter(tmp_path, symbols, rules=None, strategy_src=None, **overrides):
+    from runner.engines.native_adapter import NativeAdapter
+
+    strategy_path = tmp_path / "strategy.py"
+    strategy_path.write_text(strategy_src or _STRATEGY_EVERY_BAR)
+    return NativeAdapter().run(
+        _adapter_config(tmp_path, symbols, rules=rules, **overrides),
+        str(strategy_path),
+    )
+
+
+def test_account_breaker_trips_on_shared_equity_the_symbols_never_reach(tmp_path):
+    # THE #603 case: AAA and BBB each lose ~3 % — under the 5 % daily
+    # limit per symbol — but the ACCOUNT is down ~6 % and must trip. The
+    # per-deployment scopes stay silent; only the account scope fires.
+    frame = _frame(_DECLINE_TO_97)
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, frame)
+    result = _run_adapter(
+        tmp_path,
+        ["AAA", "BBB"],
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    account_meta = result.meta.data["rules"]["loss_breaker"]["account"]
+    assert account_meta["trips"] >= 1
+    # Per-symbol (deployment-scope) breakers never tripped: each symbol's
+    # own curve stayed under 5 %, so every counted latch is the account
+    # scope's — the stats total cannot hide a per-symbol trip behind it,
+    # and the account scope's trips are counted ONCE (not per symbol).
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == account_meta["trips"]
+    for symbol in ("AAA", "BBB"):
+        symbol_trades = [t for t in result.trades if t.symbol == symbol]
+        assert symbol_trades  # both symbols did trade before the trip
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] >= 1
+    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] > 0
+
+
+def test_entries_stop_after_the_account_trip(tmp_path):
+    # Entries AND exits fire on EVERY bar of BOTH symbols, so positions
+    # cycle and ``max_positions`` never binds: before the account trip
+    # trades keep opening; after the latch the gate must refuse them —
+    # the refused count proves the gate reached the engines, the trade
+    # count proves it stopped them.
+    frame = _frame(_DECLINE_TO_94)
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, frame)
+    ruled = _run_adapter(
+        tmp_path,
+        ["AAA", "BBB"],
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+        strategy_src=_STRATEGY_CHURN,
+    )
+    unruled = _run_adapter(
+        tmp_path, ["AAA", "BBB"], rules=None, strategy_src=_STRATEGY_CHURN
+    )
+    assert ruled.stats[LOSS_BREAKER_TRIPS_KEY] >= 1
+    assert ruled.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] > 0
+    assert len(ruled.trades) < len(unruled.trades)
+
+
+def test_rule_free_multi_symbol_run_publishes_no_account_scope(tmp_path):
+    frame = _frame(_DECLINE_TO_97)
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, frame)
+    result = _run_adapter(tmp_path, ["AAA", "BBB"], rules=None)
+    assert "loss_breaker" not in (result.meta.data.get("rules") or {})
+    assert LOSS_BREAKER_TRIPS_KEY not in result.stats
+
+
+def test_disabled_account_scope_runs_single_pass_and_refuses_nothing(tmp_path):
+    # ``enabled: false`` observes but never refuses — the multi-symbol run
+    # completes normally, publishes the configured rule set, and reports
+    # zero trips/refusals for BOTH scopes.
+    frame = _frame(_DECLINE_TO_97)
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, frame)
+    result = _run_adapter(
+        tmp_path,
+        ["AAA", "BBB"],
+        rules={"loss_breaker": {"enabled": False}},
+    )
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 0
+    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 0
+    account_meta = result.meta.data["rules"]["loss_breaker"]["account"]
+    assert account_meta["enabled"] is False
+
+
+def test_flatten_on_trip_closes_positions_on_every_symbol(tmp_path):
+    # The account-level flatten is the prop-firm extension applied
+    # account-wide: when the shared curve trips, EVERY symbol's open
+    # positions close at that symbol's first bar at/after the latch —
+    # ``exit_reason="loss_breaker"`` on both symbols' trades.
+    frame = _frame(_DECLINE_TO_97)
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, frame)
+    result = _run_adapter(
+        tmp_path,
+        ["AAA", "BBB"],
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05, "flatten_on_trip": True}},
+    )
+    flattened = [
+        t for t in result.trades if t.exits and t.exits[-1].reason == "loss_breaker"
+    ]
+    assert flattened, "expected at least one loss_breaker flatten exit"
+    assert {t.symbol for t in flattened} == {"AAA", "BBB"}
+
+
+def test_account_latch_trip_side_effects_fire_exactly_once(tmp_path, caplog):
+    # #603: the account latch's side effects must fire ONCE per latch, not on
+    # every bar after it. The engine's cursor is what makes that true; without
+    # it (or without the "no new kinds" guard) every later bar would log the
+    # trip again, re-cancel pending entries and re-flatten. One position per
+    # symbol keeps the account loss around -6 %, so only the DAILY kind latches
+    # and each symbol must report exactly one trip.
+    import logging
+
+    frame = _frame(_DECLINE_TO_94)
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, frame)
+    with caplog.at_level(logging.ERROR, logger="runner.engine_pkg.trading_engine"):
+        result = _run_adapter(
+            tmp_path,
+            ["AAA", "BBB"],
+            rules={
+                "loss_breaker": {
+                    "daily_loss_fraction": 0.05,
+                    "flatten_on_trip": True,
+                }
+            },
+            fixed_risk_max_positions=1,
+        )
+    trip_logs = [
+        record
+        for record in caplog.records
+        if "Account loss breaker tripped" in record.getMessage()
+    ]
+    assert len(trip_logs) == 2  # one per symbol
+    flattened = [
+        t for t in result.trades if t.exits and t.exits[-1].reason == "loss_breaker"
+    ]
+    # Positions were flattened (once per symbol). Several positions can be
+    # open at the latch, so several TRADES flatten; the ACTION is one event —
+    # every flatten exit of a symbol sits on the same bar.
+    flatten_events = {(t.symbol, t.exits[-1].time) for t in flattened}
+    assert {symbol for symbol, _ in flatten_events} == {"AAA", "BBB"}
+    assert len(flatten_events) == 2
+
+
+def test_the_account_gate_converges_after_the_probe_and_one_gated_pass(
+    tmp_path, monkeypatch
+):
+    # #603's iteration is a fixed point: a probe pass, then ONE gated pass
+    # whose own shared-equity view reproduces the gate that gated it. Pinning
+    # the two signature computations proves the loop stops on convergence
+    # (rather than always burning the pass cap) and that the signature is
+    # taken on each symbol's REAL bar timeline — an empty timeline would make
+    # every comparison equal and stop the loop before it reproduced itself.
+    from runner.engines.account_loss_breaker import AccountLossBreakerSchedule
+
+    calls: list[dict[str, int]] = []
+    original = AccountLossBreakerSchedule.gating_signature
+
+    def spy(self, bar_times):
+        calls.append({symbol: len(times) for symbol, times in bar_times.items()})
+        return original(self, bar_times)
+
+    monkeypatch.setattr(AccountLossBreakerSchedule, "gating_signature", spy)
+    frame = _frame(_DECLINE_TO_94)
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, frame)
+    result = _run_adapter(
+        tmp_path,
+        ["AAA", "BBB"],
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+        strategy_src=_STRATEGY_CHURN,
+    )
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] >= 1
+    assert len(calls) == 2
+    assert calls[0] == calls[1] == {"AAA": len(frame), "BBB": len(frame)}
+
+
+def test_account_daily_latch_clears_at_the_utc_rollover(tmp_path):
+    # The account scope keeps live's reset semantics: the daily latch
+    # clears on the first observation of the new UTC day, so entries
+    # resume the next day even though the drawdown scope would still hold.
+    # Day 1 loses ~6 % account-wide (trip); day 2 is flat — entries on
+    # day-2 bars must trade again.
+    day1 = _frame(
+        [100.0] * 2 + [99.0, 98.5, 98.0, 97.5, 97.0] + [97.0] * 15,
+        start="2024-01-01",
+    )
+    day2 = _frame([97.0] * 24, start="2024-01-02")
+    frame = pd.concat([day1, day2], ignore_index=True)
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, frame)
+    result = _run_adapter(
+        tmp_path,
+        ["AAA", "BBB"],
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+        strategy_src=_STRATEGY_EXIT_DAY2,
+        end_date="2024-01-03",
+    )
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] >= 1
+    day2_entries = [
+        t for t in result.trades if str(t.entry_time) >= "2024-01-02"
+    ]
+    assert day2_entries, "daily latch must clear at the UTC rollover"
+
+
+def test_account_drawdown_latch_never_clears(tmp_path):
+    # A >20 % account drawdown latches permanently: entries stay refused
+    # for the rest of the run, across the UTC day boundary.
+    crash = _frame(
+        [100.0] * 2 + [90.0, 80.0, 70.0] + [70.0] * 60,
+        start="2024-01-01",
+    )
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, crash)
+    result = _run_adapter(
+        tmp_path,
+        ["AAA", "BBB"],
+        rules={"loss_breaker": {"max_drawdown_fraction": 0.20}},
+        end_date="2024-01-04",
+    )
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] >= 1
+    # Positions opened before the crash may exist; nothing may ENTER
+    # after the latch — every trade's entry predates the deep-drawdown
+    # region or the run simply has few trades. Assert via refused count
+    # and that no entry happens deep into day 2+.
+    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] > 0
+    late_entries = [
+        t for t in result.trades if str(t.entry_time) >= "2024-01-02T12:00:00"
+    ]
+    assert not late_entries
+
+
+def test_single_deployment_parity_account_scope_matches_per_symbol(tmp_path):
+    # With ONE deployment the account scope and the deployment scope
+    # observe the same equity — the account breaker must reproduce the
+    # per-symbol breaker's trip count exactly (live runs both scopes on
+    # the same account; here they coincide).
+    from runner.engines.native_adapter import NativeAdapter
+
+    frame = _frame(_DECLINE_TO_97)
+    _write_symbol(tmp_path, "AAA", frame)
+    strategy_path = tmp_path / "strategy.py"
+    strategy_path.write_text(_STRATEGY_EVERY_BAR)
+    config = _adapter_config(
+        tmp_path, ["AAA"], rules={"loss_breaker": {"daily_loss_fraction": 0.05}}
+    )
+    result = NativeAdapter().run(config, str(strategy_path))
+    # Single-symbol runs keep the per-engine path: no account scope is
+    # published (there is no shared-equity replay to hang it on).
+    assert "account" not in (
+        result.meta.data.get("rules", {}).get("loss_breaker") or {}
+    )
+    # And the schedule built on the SAME trades' shared-equity curve
+    # reproduces the engine's own latch count — the state machine is the
+    # single source of truth both scopes run.
+    replayed = list(result.trades)
+    from runner.engines.mtm_equity import closes_from_frame
+
+    symbol_closes = {"AAA": closes_from_frame(frame)}
+    schedule = build_account_loss_breaker_schedule(
+        replayed,
+        symbol_closes,
+        100_000.0,
+        "2024-01-01T00:00:00+00:00",
+        _limits(daily_loss_fraction=0.05),
+        flatten=False,
+    )
+    assert schedule.trips == result.stats[LOSS_BREAKER_TRIPS_KEY]
+
+
+def test_account_cursor_handles_multiple_bars_per_observation(tmp_path, caplog):
+    # #603: the latch's side effects are per OBSERVATION, not per bar. This
+    # pins the log count for a breach that stays latched across the rest of
+    # the run: one "tripped" log per symbol, never one per later bar. (The
+    # ``index <= cursor`` guard is belt-and-braces for a bar observed twice;
+    # ``latch_kinds_between(i, i)`` is empty, so the no-new-kinds guard alone
+    # already suppresses a repeat there.)
+    import logging
+
+    # Use daily frequency for the account curve (UTC midnight observations)
+    # but hourly bars for the symbols. The account schedule will have one
+    # observation per day, while each symbol has 24 bars per day.
+    day1_stamps = pd.date_range("2024-01-01", periods=24, freq="h", tz="UTC")
+    day2_stamps = pd.date_range("2024-01-02", periods=24, freq="h", tz="UTC")
+    stamps = day1_stamps.append(day2_stamps)
+
+    # Day 1: flat at 100. Day 2: drop to 94 at first bar (-6%), breaching 5% daily limit
+    closes = [100.0] * 24 + [94.0] + [94.0] * 23
+    frame = pd.DataFrame(
+        {
+            "timestamp": stamps,
+            "open": closes,
+            "high": [c + 0.2 for c in closes],
+            "low": [c - 0.2 for c in closes],
+            "close": closes,
+            "volume": [1000.0] * len(closes),
+        }
+    )
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, frame)
+
+    with caplog.at_level(logging.ERROR, logger="runner.engine_pkg.trading_engine"):
+        _run_adapter(
+            tmp_path,
+            ["AAA", "BBB"],
+            rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+            strategy_src=_STRATEGY_CHURN,
+            fixed_risk_max_positions=1,
+        )
+
+    # The breach appears on the first bar of day 2 and stays latched for the
+    # rest of the run (the daily latch clears only on the next UTC rollover).
+    trip_logs = [
+        record
+        for record in caplog.records
+        if "Account loss breaker tripped" in record.getMessage()
+    ]
+    # Exactly one trip log per symbol (2 symbols = 2 logs), NOT one per bar
+    assert len(trip_logs) == 2
+
+
+# ─── Job-spec seam: covered in tests/test_job_spec.py ───────────────────────
+#
+# ``expand_jobs`` splits a spec into ONE-symbol jobs — each job is its own
+# account-equivalent with its own ``initial_capital``, so the per-symbol
+# (per-account) breaker is exactly live's per-account gate there. The
+# spec-level refusal #595 added is lifted; the updated spec tests live in
+# ``tests/test_job_spec.py`` next to the payload fixtures they need.
+
+
+def test_a_non_convergent_account_gate_fails_the_run_loudly(tmp_path, monkeypatch):
+    # #603's gate is a fixed point: the pass whose trades are reported must be
+    # the pass whose own shared-equity view produced the gate that gated it.
+    # If the gate never stabilises, the reported trades correspond to NO
+    # self-consistent breaker application — the run is neither the ungated nor
+    # the correctly gated one. That must fail loudly, not fall back to "here
+    # are the last pass's trades under a schedule that did not produce them".
+    from runner.engines import contract
+
+    counter = iter(range(1, 100))
+
+    def never_stable(self, bar_times):
+        return ("pass", next(counter))
+
+    monkeypatch.setattr(
+        AccountLossBreakerSchedule, "gating_signature", never_stable
+    )
+    monkeypatch.setattr(contract, "ACCOUNT_BREAKER_MAX_PASSES", 3)
+    frame = _frame(_DECLINE_TO_94)
+    for symbol in ("AAA", "BBB"):
+        _write_symbol(tmp_path, symbol, frame)
+    with pytest.raises(RuntimeError, match="did not reach a fixed point"):
+        _run_adapter(
+            tmp_path,
+            ["AAA", "BBB"],
+            rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+            strategy_src=_STRATEGY_CHURN,
+        )

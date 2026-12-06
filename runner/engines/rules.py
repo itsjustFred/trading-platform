@@ -64,6 +64,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from shared.loss_breaker import (
     DEFAULT_DAILY_LOSS_FRACTION,
     DEFAULT_MAX_DRAWDOWN_FRACTION,
+    LossBreakerLimits,
+    strict_bool,
+    strict_fraction,
 )
 
 BrokerVolumeMode = Literal["refuse", "round_up"]
@@ -126,17 +129,14 @@ class LossBreakerRule(BaseModel):
       close (``exit_reason="loss_breaker"``) and resting entry orders are
       cancelled. Default ``False`` keeps live semantics exactly.
 
-    Single-symbol runs only, refused at every seam that can carry a
-    rule: the job spec (``runner.job.JobSpec``, so nothing expands into
-    one-symbol jobs first, and ``expand_jobs`` re-checks the copies it
-    builds), ``NativeAdapter.validate_config`` (``run_job``'s pre-run
-    seam), ``NativeAdapter.run`` for a run built directly, and the
-    engine's own ``_resolve_loss_breaker_rule`` for a ``TradeEngine``
-    constructed without the adapter. Each
-    engine would otherwise measure the breaker on its own equity curve
-    against the full capital, which under-trips on a portfolio (an
-    account-level breaker on the shared-equity replay is tracked as
-    #603).
+    A bare multi-symbol ``TradeEngine`` is refused by its own
+    ``_resolve_loss_breaker_rule``: without the adapter there is no
+    shared-equity replay, and the engine would measure the breaker on its
+    own equity curve against the full capital, which under-trips on a
+    portfolio. ``NativeAdapter`` runs the account scope on that replay
+    (#603), and a ``JobSpec`` expands to one-symbol jobs, each its own
+    account-equivalent (its own ``initial_capital``), so the per-engine
+    breaker is exact there.
 
     ``enabled: false`` observes but never refuses — the stats keys are
     still published so a ruled run always reports its counters.
@@ -160,6 +160,41 @@ class LossBreakerRule(BaseModel):
     #: the trip bar's close and cancel resting entry orders on a new
     #: breach latch. ``False`` = live semantics (entries blocked only).
     flatten_on_trip: bool = False
+
+
+def resolve_loss_breaker_rule(
+    rule: LossBreakerRule,
+) -> tuple[LossBreakerLimits, bool]:
+    """Parse a configured ``loss_breaker`` rule into limits + flatten flag.
+
+    The pydantic ``LossBreakerRule`` already bounds the fractions to
+    (0, 1]; the values are re-parsed through ``shared.loss_breaker``'s
+    strict parsers so a config that bypassed validation fails the same
+    way live's env/config path does. ONE resolver for every scope that
+    applies the rule — each ``TradeEngine``'s per-symbol (deployment)
+    breaker and ``NativeAdapter``'s account scope on the shared-equity
+    replay (#603) — so the two scopes cannot drift on what the same
+    config means.
+    """
+    limits = LossBreakerLimits(
+        enabled=strict_bool(
+            rule.enabled,
+            field_name="rules.loss_breaker.enabled",
+        ),
+        daily_loss_fraction=strict_fraction(
+            rule.daily_loss_fraction,
+            field_name="rules.loss_breaker.daily_loss_fraction",
+        ),
+        max_drawdown_fraction=strict_fraction(
+            rule.max_drawdown_fraction,
+            field_name="rules.loss_breaker.max_drawdown_fraction",
+        ),
+    )
+    flatten = strict_bool(
+        rule.flatten_on_trip,
+        field_name="rules.loss_breaker.flatten_on_trip",
+    )
+    return limits, flatten
 
 
 class BacktestRuleSet(BaseModel):

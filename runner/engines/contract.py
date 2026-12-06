@@ -573,18 +573,28 @@ BROKER_VOLUME_DROPPED_KEY = "broker_volume_dropped"
 LOSS_BREAKER_TRIPS_KEY = "loss_breaker_trips"
 LOSS_BREAKER_REFUSED_ENTRIES_KEY = "loss_breaker_refused_entries"
 
-#: The refusal a ruled multi-symbol run raises, at EVERY seam that can carry
-#: a rule (the job spec, ``expand_jobs``, ``NativeAdapter.validate_config``,
-#: ``run()`` and the engine's ``_resolve_loss_breaker_rule``). One string
-#: lives here so the wording a caller sees cannot
-#: drift between seams — the drift is silent: each copy alone reads fine, and
-#: only a caller refusing at two seams in one run would notice.
+#: The refusal a BARE multi-symbol ``TradeEngine`` raises when handed
+#: ``rules.loss_breaker`` (#431, account scope #603). One ``TradeEngine``
+#: measures the breaker on its own equity curve against the full
+#: ``initial_capital`` — correct only when the engine IS the account
+#: (``NativeAdapter`` hands it one symbol per engine and evaluates the
+#: account scope itself on the shared-equity replay). The message lives
+#: here so the engine's wording cannot drift from the docs that quote it.
 LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE = (
-    "rules.loss_breaker requires a single-symbol run: the per-symbol "
-    "engines each measure the breaker against the full initial_capital "
-    "on their own equity curve, which under-trips on a portfolio — an "
-    "account-level breaker on the shared-equity replay is #603"
+    "rules.loss_breaker requires a single-symbol TradeEngine: the engine "
+    "measures the breaker on its own equity curve against the full "
+    "initial_capital, which under-trips on a portfolio — run through "
+    "NativeAdapter, which evaluates the account scope on the "
+    "shared-equity replay (#603)"
 )
+
+#: Maximum fixed-point iterations for the account loss-breaker gate.
+#: Convergence is normally two passes (probe + one gated pass whose own
+#: breaker view reproduces the gate). Five is a safety margin of three
+#: passes above the observed two; a non-convergent run raises RuntimeError
+#: rather than looping forever, since the last pass's trades would correspond
+#: to no self-consistent breaker application.
+ACCOUNT_BREAKER_MAX_PASSES: int = 5
 
 #: Stats keys each configured rule MUST publish (``NativeAdapter`` refuses
 #: a run whose engine result lacks them, so a rule that publishes nothing
