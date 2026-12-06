@@ -7722,12 +7722,17 @@ def test_close_positions_clears_book_maps_when_the_post_close_refetch_fails() ->
     """A failed post-close refetch must not reuse the known-stale pre-close
     snapshot: a sibling may have flattened a position during the close
     round-trips, and a lingering id could pin an exit to a dead - or
-    volume-coincidentally-live - position. The maps fail closed empty."""
+    volume-coincidentally-live - position. The book maps fail closed
+    empty, the open-timestamp map included."""
     positions = [
         _open_position(position_id=10, volume=5000),
         _open_position(position_id=11, volume=6000),
     ]
     adapter, _ = _close_positions_adapter(positions)
+    # The open-timestamp map is a position-book map too - #590's
+    # flatten_symbols shares this helper - so the failure branch must clear
+    # it as well: a surviving id may not keep serving an exit window.
+    adapter._position_open_ms = {10: 1_700_000_000_000, 11: 1_700_000_000_000}
     calls = {"n": 0}
     real_fetch = adapter._fetch_open_positions
 
@@ -7744,6 +7749,7 @@ def test_close_positions_clears_book_maps_when_the_post_close_refetch_fails() ->
     assert outcome.complete
     assert adapter._position_ids_by_symbol == {}
     assert adapter._position_volumes == {}
+    assert adapter._position_open_ms == {}
 
 
 def test_position_order_window_anchors_at_the_open_timestamp() -> None:
