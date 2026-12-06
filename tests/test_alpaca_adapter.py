@@ -19,6 +19,7 @@ from uuid import uuid4
 import pytest
 
 from live_runner import alpaca_adapter as alpaca_module
+from live_runner.account_order_lock import ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS
 from live_runner.alpaca_adapter import (
     _ALPACA_HELD_LEG_LOOKUP_LIMIT,
     AlpacaLiveAdapter,
@@ -1588,7 +1589,20 @@ def test_the_orphan_sweep_does_not_wait_out_other_symbols_working_orders() -> No
 
 
 @pytest.mark.parametrize(
-    "unsettled_status", ["new", "held", "pending_cancel", "accepted", "suspended"]
+    "unsettled_status",
+    [
+        "new",
+        "held",
+        "pending_cancel",
+        "accepted",
+        "suspended",
+        # The two spellings B1/B2 added to the resting set: a leg out for the
+        # session resumes with the next one, and a leg nobody could read is
+        # not proof of anything. Both keep the sweep from closing over a
+        # protection it cannot vouch for, so both have to hold the flatten.
+        "done_for_day",
+        "",
+    ],
 )
 def test_flatten_abandons_when_the_cancel_stays_listed_past_the_verify_window(
     monkeypatch, unsettled_status: str
@@ -1666,6 +1680,75 @@ def test_the_verify_window_itself_covers_papers_settle_lag() -> None:
     # needs, so the test holds it.
     assert sleeps == [alpaca_module._CANCEL_VERIFY_INTERVAL_SECONDS] * (reads - 1)
     assert sum(sleeps) >= 3.0
+    # ...and from above, because the window is paid once per symbol inside the
+    # account order lock: the ``_order_book_lock`` docstring's "~24 stuck
+    # symbols" is exactly ``ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`` / window, so
+    # widening the window silently shrinks how many symbols one kill-switch
+    # pass can dis-arm before every other submission on the account times out.
+    # The exit-marker window pins both sides for the same reason (#606 review).
+    assert ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS / sum(sleeps) >= 24
+
+
+def test_a_never_settling_done_for_day_leg_keeps_the_orphan_sweep_incomplete(
+    monkeypatch,
+) -> None:
+    """A leg out for the session is not a removed leg.
+
+    B1 moved ``done_for_day`` into the resting set: it resumes with the next
+    session, so a cancel that reads back that way is not proof the leg is
+    gone. The daemon gates the STOPPED stamp on this sweep being complete, so
+    if a leg in that state were called gone the deployment would be stamped
+    stopped over a leg that can open a short on the next session's open
+    (#606 pre-mortem).
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _LateSettlingBracketClient(
+        positions=[], settle_after_reads=None, unsettled_status="done_for_day"
+    )
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert outcome.complete is False
+    assert sorted(outcome.failed) == ["sl-leg:still-working", "tp-leg:still-working"]
+    assert outcome.completed == 2, "the broker did accept both cancels"
+
+
+def test_the_test_double_reserves_on_the_general_boundary_not_the_sweep_one() -> None:
+    """What this file's double refuses a close over, and why the shared fake differs.
+
+    ``_FakeTradingClient`` refuses a close while a reducing order still holds
+    the position's quantity, so ``_resting`` is a second spelling of the broker
+    rule ``tests/fakes/alpaca.py`` models - and a deliberately different one:
+    it reads the *general* terminal set, so ``done_for_day`` does not reserve
+    here even though the sweeps keep such a leg resting, and the six statuses
+    the shared fake names in ``_FAKE_NON_RESERVING_RESTING_STATUSES`` are not
+    named here at all. Neither model can be tied to the other by an assertion,
+    because a module outside ``tests/fakes`` that imports the fakes loses its
+    money-path gating (``tests/test_ci_skip_report.py`` enforces exactly that);
+    so both differences are named where they are written, and this is the
+    spelling this file's doubles are pinned to (#606 pre-mortem).
+    """
+    reserving = {
+        status
+        for status in _NON_TERMINAL_LEG_STATUSES
+        if _resting(SimpleNamespace(status=status))
+    }
+
+    assert reserving == {
+        "accepted",
+        "accepted_for_bidding",
+        "calculated",
+        "held",
+        "new",
+        "partially_filled",
+        "pending_cancel",
+        "pending_new",
+        "pending_replace",
+        "pending_review",
+        "stopped",
+        "suspended",
+    }
+    assert "done_for_day" not in reserving
 
 
 def test_the_verify_window_returns_cleared_once_the_book_clears() -> None:

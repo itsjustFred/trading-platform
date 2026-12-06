@@ -781,8 +781,8 @@ async def _reread_book_until_clear(
     ``(orders, cleared)`` - the last listing either way, and whether
     ``still_listed`` came back empty inside the window. ``sleep`` is
     injected so a test can record the waits without patching
-    ``asyncio.sleep`` process-wide, the way
-    ``_maybe_clear_exit_marker_on_full_fill`` takes its own. Its default is
+    ``asyncio.sleep`` process-wide - ``_maybe_clear_exit_marker_on_full_fill``
+    also takes its own ``sleep`` parameter. Its default is
     resolved at import, so a patch applied to ``asyncio.sleep`` later does
     not reach this window - the recorder is the supported way to observe
     it. In tests that means WRONG ``with patch("asyncio.sleep", rec)``, which
@@ -5856,7 +5856,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         lock - which every one of those per-symbol sweeps runs inside - for
         the whole pass, so N stuck symbols means N verify windows back to
         back - ~3 s of sleeps each, plus the reads and cancels that also run
-        under the lock - so a couple of dozen stuck symbols already reaches
+        under the lock - so ~24 stuck symbols already reaches
         the bound other waiters face. They time out at
         ``ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`` (120 s), refuse rather than
         size or submit on a stale read, and are retried next tick (#574).
