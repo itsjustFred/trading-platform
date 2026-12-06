@@ -346,6 +346,18 @@ clean-up.
   `pending_cancel` here, unlike the
   entry-cancel sweep: the daemon gates the STOPPED stamp on this sweep being `complete`, and
   `pending_cancel` does not make an outcome incomplete, so it would be read as a clean sweep.)
+  The same settle budget bounds the pending-entry re-protection reads too, and it is spent
+  twice per cancelled pending — once for the parent, once for its legs — so one cancelled
+  partial fill can hold the adapter's order-book lock
+  (`live_runner/alpaca_adapter.py::_order_book_lock`) for up to ~7 s
+  (2 × 7 × 0.5 s); that is the accepted cost of never sizing the
+  re-protection OCO on a guess (#562).
+  The named entry cancel (`live_runner/alpaca_adapter.py::AlpacaLiveAdapter.cancel_orders`,
+  used by the strategy exit, expiry and supersede sweeps, the kill switch's `entries` halt and
+  the scoped STOPPED sweep) re-reads its cancels inside the same bound too, adding up to ~3 s
+  of lock hold per call: an order still listed `pending_cancel` afterwards is reported as
+  `pending_cancel`, anything else still listed as `failed`, so none of those callers reads an
+  unsettled cancel as a retirement (#562).
 - That verification is scoped to the symbols the sweep cancelled, and the scope is those
   symbols however many cancels it took to clear them - both legs of one orphaned bracket, or two
   brackets on one symbol, do not widen it, because the daemon runs this sweep every sync tick
@@ -1239,6 +1251,41 @@ What counts as "this deployment's" depends on the book:
   own order-placement section has its own, longer, 120 s wait bound
   (`live_runner/account_order_lock.py::ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`).
 
+Working pending entries count against BOTH caps (#562): a resting
+stop/limit entry is committed-but-unfilled exposure no position row shows,
+so before this rule every deployment on an account could stack pendings
+past `max_positions` and `max_total_exposure` while the backtest engine
+counted them. The ledger's unfilled entry ORDERS
+(`live_runner/ledger/store.py::list_live_deployment_unfilled_entry_orders`) over every
+deployment on the account, filtered to the ones the broker still lists in
+`working_order_ids()`, are added to the account count — each also charged
+`max_risk_per_trade` in the risk-at-stake estimate — and this deployment's
+own working pendings are added to `deployment_count` on the attributed
+path (a sibling's pendings stay out of it, exactly like foreign positions).
+The count is per ORDER, not per ref: the ledger names one entry twice (its
+signal id, which is the broker's canonical client order id, plus the broker
+order id the placement persisted) and the broker lists a working order under
+both, so a single resting pending is one slot. The pending-entry read runs
+BEFORE the position read on both cap paths — a broker-side fill landing
+between the reads counts once (as the still-working order, or as the new
+position), never zero; only a fill inside the window itself double-counts,
+which over-refuses. A partially filled pending occupies two slots until its
+remainder resolves: the filled part is a broker position AND the unfilled
+remainder is still a working order. Only ledger-tracked pendings count — a
+working entry order placed manually at the broker consumes no cap slot,
+while manual positions do count through the position read.
+One exception (#562 decision (k)(a)): an internal-strategy signal that
+supersedes this deployment's own fill-less resting pendings carries their
+ids (`pending_entry_supersedes`), and the gate frees exactly those slots in
+the position counts and the risk-at-stake estimate, because the pre-submit
+hook then cancels them and refuses the entry unless every cancel is proven
+fill-less. The hookless `submit_order_with_risk` path drops the stamp. See
+`docs/live-risk-consistency.md`.
+An unreadable ledger or working-order read refuses the entry with
+`UnreadableWorkingOrdersError` and an ERROR alert
+(`alert=working_pending_entries_unreadable`), the same fail-closed rule as
+the unreadable-quantity case above.
+
 Both caps are validated when the deployment is written
 (`risk/live.py::deployment_position_limits`), so a malformed value is
 refused at creation rather than at the first entry.
@@ -1499,8 +1546,12 @@ stays on the account-equity scale, so the same fractions apply:
   operator reset, which also re-bases the peak to the current equity.
 
 On breach the breaker blocks **new entries only** — exits are never blocked
-(PAUSED semantics), and resting entry orders already at the broker are NOT
-cancelled; they are the same class of exposure a manual PAUSE leaves. A
+(PAUSED semantics). Resting pending entries are the exception to "orders left
+untouched": the internal strategy runner cancels a deployment's resting
+pendings whenever it stops managing it — PAUSED, opted out of the runner,
+unusable config, unloadable strategy, or an adapter that cannot serve its
+bars — because nothing would manage a later fill (#562). Each cancelled
+pending is logged at WARNING with the reason. A
 breach latches and alerts once per episode through the `data.alert` log path —
 until #331 lands that is an ERROR log line (picked up by Sentry), not a
 webhook. An unreadable breaker state, unreadable equity, or a deployment P&L
@@ -1693,7 +1744,7 @@ daemon reads it again on its first tick after starting.
 
 | Mode | New entries | Working orders | Open positions |
 |------|-------------|----------------|----------------|
-| `entries` | refused | left alone | left alone |
+| `entries` | refused | resting pending entries cancelled; other working orders left alone | left alone |
 | `orders` | refused | cancelled, except orders that protect or reduce a live position | left alone |
 | `flatten` | refused | cancelled | closed, then the protections the flatten orphaned are swept |
 
@@ -1786,7 +1837,9 @@ Every attempt, refused ones included, is attributed in `live_control_audit`
   *deployment execution* listeners are gated on the runnable set, so retention never grants
   trading permission; what stops an entry is the entry gate itself.
 - It does not stop the live trailing-stop loop (#167). A `flatten` sweep cancels what the flatten
-  orphaned; an `entries` halt leaves every working order exactly where it is.
+  orphaned; an `entries` halt leaves every working order exactly where it is except the
+  account's resting pending entries, which the sweep cancels — a pending is new exposure,
+  not a working order protecting a position.
 - It does not replace STOPPED. A STOPPED deployment is a deployment-level stop enforced once per
   transition; the kill switch is an account- or platform-level halt that stays in force until it
   is lifted.

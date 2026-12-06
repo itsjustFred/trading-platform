@@ -257,9 +257,9 @@ close), and applies live's two breakers:
   which a backtest has no equivalent of.
 
 A breach refuses NEW entries only — exits are never blocked; on a NEW
-latch every pending entry order still resting is cancelled (the same
-thing live does once #562 lands — live cancels resting pending entries
-on a breaker trip and on PAUSED) while positions stay open. Because the
+latch every pending entry order still resting is cancelled — live now
+cancels resting pending entries on a breaker trip and on PAUSED — while
+positions stay open. Because the
 observation runs after the bar's fills, an order that triggered on the
 trip bar keeps its fill — live's fills likewise precede the poll that
 trips — and only what is still resting afterwards is dropped. Breach
