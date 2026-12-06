@@ -749,6 +749,32 @@ def test_stats_payload_total_return_non_finite_stays_null():
         assert payload["total_return"] is None, f"{bad!r} must not become a guess"
 
 
+def test_stats_payload_win_rate_and_profit_factor_stay_unknown():
+    """No-trade runs must not publish coerced 0 for unmeasured ratios (G22)."""
+    from viewer import core
+
+    result = _result([])
+    result.stats = {
+        "total_pnl": 0.0,
+        "total_return": 0.0,
+        # Canonical keys present so the persisted stats are used as-is.
+        "sharpe_ratio": None,
+        "cagr": None,
+        "max_drawdown_pct": None,
+        "win_rate": None,
+        "profit_factor": None,
+        "undefined_metrics": ["win_rate", "profit_factor"],
+    }
+
+    payload = core._stats_payload_from_result(result)
+
+    assert payload["win_rate"] is None
+    assert payload["profit_factor"] is None
+    reasons = payload["missing_reasons"]
+    assert reasons["win_rate"] == "the engine could not compute this metric"
+    assert reasons["profit_factor"] == "the engine could not compute this metric"
+
+
 def test_backtest_all_item_keeps_measured_return_and_drawdown():
 
     item = viewer.routers.backtests._backtest_all_item_from_meta(

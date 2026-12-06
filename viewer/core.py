@@ -1689,11 +1689,18 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
         "max_drawdown_pct": _defined_stat_value(
             raw, "max_drawdown_pct", scale=100.0, digits=2
         ),
-        "win_rate": round(
-            (win_rate if net_pnls else _safe_float(raw.get("win_rate"), 0.0)) * 100,
-            1,
+        # Same unknown-stays-unknown rule as the ratios above: with no closed
+        # trades the stored figure is used only when the producer actually
+        # measured it - `undefined_metrics`, a null or a non-finite value all
+        # publish null, never a computed or coerced 0 (G22).
+        "win_rate": (
+            round(win_rate * 100, 1)
+            if net_pnls
+            else _defined_stat_value(raw, "win_rate", scale=100.0, digits=1)
         ),
-        "profit_factor": profit_factor if net_pnls else raw.get("profit_factor", 0),
+        "profit_factor": (
+            profit_factor if net_pnls else _defined_stat_value(raw, "profit_factor")
+        ),
         "total_trades": len(net_pnls) if net_pnls else raw.get("total_trades", 0),
         "winners": winners if net_pnls else raw.get("winners", 0),
         "losers": losers if net_pnls else raw.get("losers", 0),
@@ -1747,6 +1754,7 @@ _STATS_PAYLOAD_TO_METRIC = {
     "max_drawdown_pct": "max_drawdown_pct",
     "psr": "psr",
     "p_value": "p_value",
+    "win_rate": "win_rate",
     "profit_factor": "profit_factor",
     "total_return": "total_return",
     # net_profit/net_profit_pct/avg_trade_pnl all derive from the same PnL
