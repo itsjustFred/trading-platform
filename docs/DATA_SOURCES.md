@@ -515,6 +515,14 @@ a regeneration is a deliberate re-baseline, the `--reason` text plus the
 `trades_before`/`trades_after` counts are recorded in the golden under
 `regenerated`, and the PR must state why the trades moved.
 
+`tests/strategies/test_native_golden_entrypoints.py` (#556) reuses the same
+golden slices as a differential: `runner.cli run` and a `runner.backtest_grid`
+cell must produce exactly `run_job`'s trades and engine-stat values on every
+golden. It runs in its own strict step of `ohlcv-data-tests` next to the golden
+step and is covered by the same `--also-money-path` skip-report pattern; the
+comparison logic lives in `tests/helpers/entrypoint_differential.py` and is
+proven offline on a synthetic store by `tests/test_native_golden_entrypoints.py`.
+
 Dataset correctness is pinned by *window*, not by file: the weekly pipeline
 appends to the parquet files, so
 `tests/strategies/ohlcv_slice_pins.json` stores a SHA-256 per exact
