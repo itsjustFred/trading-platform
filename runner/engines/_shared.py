@@ -367,9 +367,13 @@ def resolve_ask_high_low(row: pd.Series, spread: float) -> tuple[float | None, f
     Byte-identical consolidation of ``TradeEngine._ask_bar`` and
     ``_vbt_ask_bar``: reads explicit ``ask_high``/``ask_low`` data columns
     when present, otherwise falls back to bid high/low plus ``spread``.
-    Returns (None, None) when unavailable. Callers supply the spread they
-    price with (native ``_bar_spread`` / ``_vbt_bar_spread``), so this helper
-    stays free of engine-specific config plumbing.
+    ``(None, None)`` means the row carries no ask information at all (no
+    ask columns and no configured spread) — NOT that a present bid cell
+    was unreadable: the fallback goes through :func:`bar_price`, which
+    refuses a corrupt or absent bid cell instead of degrading to
+    "unavailable" (#615). Callers supply the spread they price with
+    (native ``_bar_spread`` / ``_vbt_bar_spread``), so this helper stays
+    free of engine-specific config plumbing.
     """
     ask_high = _row_value(row, "ask_high")
     ask_low = _row_value(row, "ask_low")
@@ -389,7 +393,9 @@ def resolve_ask_price(row: Any, field: str, spread: float) -> float | None:
     real ask data beats a configured assumption. Otherwise the ask is the
     bid plus the caller's ``spread`` (``spread_price_col``); when that is
     zero the bar carries no ask information at all — on a single-sided row
-    ``None`` means "ask is the bid".
+    ``None`` means "ask is the bid". ``None`` is never returned for a
+    corrupt or absent bid cell: the base read goes through
+    :func:`bar_price` and refuses instead (#615).
     """
     if field not in ("open", "close"):
         raise ValueError(f"field must be 'open' or 'close', got {field!r}")

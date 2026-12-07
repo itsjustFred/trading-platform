@@ -1532,6 +1532,17 @@ def test_pynecore_bar_spread_refuses_corrupt_cell_keeps_nan_free() -> None:
         _pyne_bar_spread(_ohlcv_row(spread="abc"), {"spread_price_col": "spread"})
 
 
+def test_intrabar_price_absent_column_raises() -> None:
+    """An absent intrabar column stays loud — a KeyError/TypeError under
+    the earlier ``float()`` reads, not "unpriced": returning ``None`` here
+    would let a missing sub-bar column silently skip the chronology
+    checks (mutation survivor on 10771b10)."""
+    from runner.engines._shared import intrabar_price
+
+    with pytest.raises(ValueError, match="high"):
+        intrabar_price(_ohlcv_row().drop("high"), "high")
+
+
 # ── #615 follow-up: pin the READ field, not just the refusal ─────────────────
 # Mutation testing survived wrong-field reads (``bar_price(row, "close")``
 # where ``"open"``/``"high"``/``"low"`` belonged): refusal tests cannot tell
