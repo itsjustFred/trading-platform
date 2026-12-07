@@ -88,7 +88,11 @@ def resolve_bar_spread(row: pd.Series, raw_col: Any) -> float:
     same way data columns are lowercased on load, so an uppercase config
     cannot silently price 0.0 (A-L6). A present-but-corrupt cell —
     boolean, non-finite or unparseable — refuses loudly like
-    :func:`bar_price` instead of degrading to a zero spread (#615).
+    :func:`bar_price` instead of degrading to a zero spread (#615). An
+    ABSENT or NaN cell of a configured spread column is not corruption:
+    it is "no spread observation for this bar" and prices 0.0 — the same
+    missing-data convention the OHLC cells follow, so a gap in the spread
+    series degrades that bar's surcharge instead of aborting the run.
     """
     if not raw_col:
         return 0.0
@@ -205,7 +209,11 @@ def intrabar_price(row: Any, column: str) -> float | None:
     a NaN cell returns ``None``; an absent column stays loud (it was a
     KeyError/TypeError under the earlier ``float()`` reads, not "unpriced").
     Booleans, ``+/-inf`` and unreadable cells are corrupt data, not
-    absence, and raise like :func:`bar_price` (#615).
+    absence, and raise like :func:`bar_price` (#615). Coupling: this
+    parser and :func:`bar_price`'s ``parse_money`` must keep accepting and
+    refusing the SAME set of spellings (they reach the verdict through
+    different code today) — tighten them together or the engines diverge
+    on one cell (pre-mortem coincidental-correctness).
     """
     raw = _row_cell(row, column)
     if raw is None:
