@@ -841,6 +841,63 @@ def test_cmd_run_native_defaults_signal_exit_fill_next_open(monkeypatch, tmp_pat
     assert payload["meta"]["signal_exit_fill"] == "next_open"
 
 
+def test_cmd_run_survives_sqlite_persist_failure(monkeypatch, tmp_path: Path, caplog):
+    """A locked SQLite must not fail a CLI run that wrote its artifact.
+
+    ``backtest_store.save`` writes the artifact first, so a failing row write
+    raises ``BacktestSqlitePersistError`` with the JSON already on disk. The
+    CLI keeps the pre-S04 semantics (best-effort SQLite): it warns, completes,
+    and its "Saved to:" line says the row is missing so a standalone user does
+    not read it as a fully persisted run.
+    """
+    output_path = tmp_path / "cli-demo.trades.json"
+    monkeypatch.setattr(runner_cli, "get_engine", lambda _: _DummyEngine())
+    monkeypatch.setattr(runner_cli, "ensure_backtest_data", lambda **_kwargs: [])
+
+    real_save = runner_cli.backtest_store.save
+
+    def save_without_sqlite(result, **kwargs):
+        kwargs["sqlite"] = False
+        written = real_save(result, **kwargs)
+        raise runner_cli.backtest_store.BacktestSqlitePersistError(
+            "database is locked"
+        )
+
+    monkeypatch.setattr(runner_cli.backtest_store, "save", save_without_sqlite)
+
+    with caplog.at_level("INFO", logger="runner.cli"):
+        runner_cli.cmd_run(_cmd_run_args(output_path, engine="pynecore"))
+
+    assert output_path.is_file()
+    assert any(record.levelname == "WARNING" and "database is locked" in record.message for record in caplog.records)
+    # The caveat is its own line. "Saved to:" stays a bare path, because the
+    # viewer's run task parses that exact prefix for the artifact path — a
+    # decorated path would parse as prose and drop the run's result link.
+    caveats = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING" and "the SQLite row is missing" in record.getMessage()
+    ]
+    assert caveats and not any(c.startswith("Saved to:") for c in caveats), caveats
+    saved_lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "INFO" and record.getMessage().startswith("Saved to: ")
+    ]
+    assert saved_lines == [f"Saved to: {output_path}"]
+
+    # The contract the viewer actually consumes: feeding the emitted line back
+    # through the run-task parser must still recover the artifact path.
+    import viewer.http_helpers as _vh
+
+    parsed = _vh._consume_backtest_line(
+        json.dumps({"message": saved_lines[0]}), output_path="", backtest_id=""
+    )
+    assert parsed is not None
+    assert parsed[2] == str(output_path)
+    assert parsed[3] == output_path.stem.removesuffix(".trades")
+
+
 def test_cmd_run_progress_stdout_emits_progress_lines(monkeypatch, tmp_path: Path, capsys):
     """``--progress-stdout`` must print ``PROGRESS:<pct>:<msg>`` lines —
     the viewer's task log parses them."""

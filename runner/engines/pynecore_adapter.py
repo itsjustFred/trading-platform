@@ -17,7 +17,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from datetime import date as _date
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -47,7 +46,14 @@ from runner.fees import resolve_fee_model
 from runner.stats import compute_stats_for_result
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
-from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
+from shared.models import (
+    BacktestMeta,
+    BacktestResult,
+    EquityPoint,
+    Trade,
+    TradeExit,
+    backtest_duration_days,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -577,13 +583,7 @@ def _pyne_meta(
     total_bars: int,
 ) -> BacktestMeta:
     """Assemble the BacktestMeta for a pyne run."""
-    duration_days = 0
-    try:
-        d_start = _date.fromisoformat(config.start_date)
-        d_end = _date.fromisoformat(config.end_date)
-        duration_days = (d_end - d_start).days
-    except (ValueError, TypeError):
-        pass
+    duration_days = backtest_duration_days(config.start_date, config.end_date)
 
     now = datetime.now(timezone.utc)
     return BacktestMeta(

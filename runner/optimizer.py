@@ -43,8 +43,9 @@ from runner.universe_provenance import (
     survivorship_bias_diagnostic,
     unknown_universe_provenance,
 )
-from shared import ohlcv_store
+from shared import backtest_store, ohlcv_store
 from shared.atomic_io import write_text_atomically
+from shared.backtest_store import BACKTESTS_DIR
 from shared.constants import DATA_DIR, OPTIMIZATIONS_DIR, normalize_timeframe
 from shared.models import LEGACY_SIGNAL_EXIT_FILL, BacktestResult, resolve_defined_stat
 from shared.strategy_registry import find_strategy_entry
@@ -78,7 +79,6 @@ MAX_CANDIDATE_SYMBOL_UNIVERSES = 256
 NO_TRADE_PENALTY = -1_000_000.0
 NO_TRADE_PENALTY_MINIMIZE = 1_000_000.0
 
-BACKTESTS_DIR = DATA_DIR / "backtests"
 TARGET_METRIC_ALIASES = {
     "sharpe": "sharpe_ratio",
     "sharpe_ratio": "sharpe_ratio",
@@ -2022,10 +2022,23 @@ def _build_diagnostics_payload(
 
 
 def _load_base_backtest(backtest_id: str) -> BacktestResult:
-    path = BACKTESTS_DIR / f"{backtest_id}.trades.json"
-    if not path.exists():
-        raise FileNotFoundError(f"Base backtest {backtest_id!r} not found at {path}")
-    return BacktestResult.load(path)
+    # The id goes through the store's contained id branch — a traversal-shaped
+    # id resolves to None instead of joining a path outside BACKTESTS_DIR.
+    loaded = backtest_store.load(backtest_id, backtests_dir=BACKTESTS_DIR)
+    if loaded is None:
+        resolved = backtest_store.artifact_path(backtest_id, backtests_dir=BACKTESTS_DIR)
+        if resolved is None:
+            # No candidate exists: the id is outside the segment charset, so it
+            # was never loadable even before the store confined these reads.
+            # Say that rather than reporting a missing file, because the fix
+            # is at the boundary that accepted the id (the CLI's --result-id),
+            # not in the corpus.
+            raise FileNotFoundError(
+                f"Base backtest id {backtest_id!r} is not a valid artifact id "
+                "(expected a single segment of [A-Za-z0-9._-])"
+            )
+        raise FileNotFoundError(f"Base backtest {backtest_id!r} not found (looked at {resolved})")
+    return loaded
 
 
 def _resolve_strategy_reference(result: BacktestResult) -> tuple[str, Path, str]:

@@ -42,8 +42,7 @@ from runner.grid_identity import (
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
 from runner.stats import merge_canonical_stats
-from shared import ohlcv_store
-from shared.backtest_store import save_result_to_sqlite
+from shared import backtest_store, ohlcv_store
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
 from shared.logging import ensure_log_dir, get_logger
 from shared.models import BacktestResult, StrategyType
@@ -647,15 +646,24 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
     merge_canonical_stats(backtest_result)
     # Save to the exact path the cell record reports (result["output"]), so the
     # persisted artifact and the grid row can never diverge.
-    backtest_result.save(output_path_for(request.output_dir, backtest_result.meta.id))
-    if save_sqlite:
-        try:
-            save_result_to_sqlite(backtest_result)
-        except Exception as exc:  # except-kind: best-effort - SQLite persist is best-effort
-            logger.warning("Could not persist grid cell to SQLite: %s", exc, exc_info=True)
+    try:
+        backtest_store.save(
+            backtest_result,
+            path=output_path_for(request.output_dir, backtest_result.meta.id),
+            sqlite=save_sqlite,
+        )
+    except backtest_store.BacktestSqlitePersistError as exc:
+        logger.warning("Could not persist grid cell to SQLite: %s", exc, exc_info=True)
+        sqlite_persisted = False
+    else:
+        sqlite_persisted = True
 
     return {
         "grid_identity": identity["fingerprint"],
+        # A cell whose JSON landed but whose row did not is not a failure —
+        # the corpus scripts treat the same error as one — but the caller
+        # cannot tell from status/returncode alone, so the flag rides along.
+        "sqlite_persisted": sqlite_persisted,
         **({"auto_downloaded_data": downloaded} if downloaded else {}),
     }
 

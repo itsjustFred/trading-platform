@@ -29,7 +29,7 @@ from runner.engines.mtm_equity import (
 )
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
-from shared.models import BacktestMeta, BacktestResult
+from shared.models import BacktestMeta, BacktestResult, backtest_duration_days
 from shared.strategy_registry import engine_dead_signal_keys_for_path
 
 TIMEFRAME_ORDER = contract.TIMEFRAME_ORDER
@@ -558,19 +558,7 @@ class NativeAdapter(EngineAdapter):
         emit_progress(90.0, "Calculating statistics...")
 
         now = datetime.now(timezone.utc)
-        duration_days = 0
-        try:
-            # start_date/end_date may carry a time of day (job-spec
-            # sub-day ranges, #556): measure the elapsed span, not a
-            # date subtraction that cannot parse them.
-            duration_days = int(
-                (
-                    pd.to_datetime(config.end_date, utc=True)
-                    - pd.to_datetime(config.start_date, utc=True)
-                ).days
-            )
-        except Exception:  # except-kind: best-effort - bad dates yield duration_days=0
-            duration_days = 0
+        duration_days = backtest_duration_days(config.start_date, config.end_date)
 
         strategy_name = config.strategy_name
         if hasattr(strategy_module, "STRATEGY_META") and isinstance(
