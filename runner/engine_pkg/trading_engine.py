@@ -4743,6 +4743,25 @@ class TradeEngine:
 
         frame = data.copy()
         frame.columns = [str(col).lower() for col in frame.columns]
+        # A wholly-absent or wholly-NA OHLC column is a broken dataset, not
+        # a gap: ``shared/ohlcv_store.py::read_frame`` fills a column the
+        # dataset lacks with ``pd.NA``, and under ``bar_price``'s
+        # NaN-as-unpriced convention the run would otherwise complete
+        # silently with no intrabar stop/TP and NaN MFE/MAE (main aborted
+        # on ``float(pd.NA)`` the moment a position opened). Refuse it up
+        # front, naming the column (Opus re-check blocker A). Gapped data —
+        # some NaN cells in a present column — stays tolerated (the
+        # missing-bar convention, see ``bar_price``).
+        broken_columns = [
+            column
+            for column in ("open", "high", "low", "close")
+            if column not in frame.columns or bool(frame[column].isna().all())
+        ]
+        if broken_columns:
+            raise ValueError(
+                "OHLCV frame has no usable prices for required column(s) "
+                f"(absent or entirely NaN): {', '.join(broken_columns)}"
+            )
         self._resolve_two_sided_slippage(frame)
         if "timestamp" not in frame.columns:
             if isinstance(frame.index, pd.DatetimeIndex):

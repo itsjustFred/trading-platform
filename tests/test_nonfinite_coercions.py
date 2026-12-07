@@ -975,6 +975,66 @@ def test_native_engine_run_survives_partial_nan_close_in_position() -> None:
     assert any(math.isnan(point.equity) for point in result.equity_curve)
 
 
+def test_native_engine_run_refuses_absent_or_all_na_ohlcv_column() -> None:
+    """``shared/ohlcv_store.py::read_frame`` fills a dataset column that is
+    absent with ``pd.NA``; under the NaN-as-unpriced convention a wholly
+    NA ``high``/``low`` would run the whole backtest silently — no intrabar
+    stop/TP can ever fire and MFE/MAE stay NaN — where main aborted on
+    ``float(pd.NA)`` the moment a position opened. A wholly-absent or
+    wholly-NA OHLC column is a broken dataset, not a gap: refuse it up
+    front, naming the column (Opus re-check blocker A). Gapped data — some
+    NaN cells in a present column — stays tolerated."""
+    from runner.engine import TradeEngine
+    from runner.engines.base import BacktestConfig
+
+    closes = [100.0 - i for i in range(30)]
+    base = pd.DataFrame(
+        {
+            "timestamp": pd.date_range(
+                "2024-01-01T00:00:00Z", periods=30, freq="1h"
+            ),
+            "open": closes,
+            "high": closes,
+            "low": closes,
+            "close": closes,
+            "volume": [1000] * 30,
+        }
+    )
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[2] = True
+        return entries, exits, {}, []
+
+    cfg = BacktestConfig(
+        strategy_name="missing-col",
+        symbols=["TEST"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-02",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        parameters={"fees": "zero", "slippage": "none"},
+    )
+
+    # Absent column: refuse up front, naming it.
+    with pytest.raises(ValueError, match="low"):
+        TradeEngine(cfg, symbol="TEST").run(base.drop(columns=["low"]), strategy_fn)
+
+    # Entirely-NA column (what read_frame fabricates): same refusal.
+    all_na = base.copy()
+    all_na["high"] = pd.NA
+    with pytest.raises(ValueError, match="high"):
+        TradeEngine(cfg, symbol="TEST").run(all_na, strategy_fn)
+
+    # Gapped data stays tolerated: some NaN cells in a present column run.
+    gapped = base.copy()
+    gapped.loc[3:5, "high"] = NAN
+    result = TradeEngine(cfg, symbol="TEST").run(gapped, strategy_fn)
+    assert result.trades
+
+
 def test_native_engine_partial_nan_close_degrades_not_aborts() -> None:
     """Direct reads: a flat ``_update_equity`` keeps finite equity and an
     in-position mark degrades to NaN — neither raises (bundle32 blocker 1)."""
