@@ -383,6 +383,37 @@ def test_engine_equivalence_config_matches_legacy_kwargs():
     assert config.model_dump() == legacy.model_dump()
 
 
+@pytest.mark.parametrize(
+    "cap",
+    [
+        {"fixed_risk_max_total_exposure": 0.5},
+        {"fixed_risk_max_positions": 2},
+    ],
+)
+def test_multi_symbol_request_refuses_fixed_risk_caps(cap):
+    """#556 maintainer decision: a multi-symbol run — ``runner.cli run
+    --symbols A B`` or a ``symbols_mode: together`` job — gives every symbol
+    its own engine and ``RiskEngine``, so a declared fixed-risk cap would
+    bind per symbol, never to the basket. The shared builder refuses the
+    combination fail-closed, naming the cap, before any engine work."""
+    cap_name = next(iter(cap))
+    request = _minimal_request(symbols=("PARITY", "XAUUSD"), **cap)
+    with pytest.raises(ValueError, match=cap_name):
+        build_engine_run(request)
+
+
+def test_single_symbol_request_accepts_fixed_risk_caps():
+    """The refusal is multi-symbol only: one symbol keeps both caps."""
+    _, config = build_engine_run(
+        _minimal_request(
+            fixed_risk_max_total_exposure=0.5,
+            fixed_risk_max_positions=2,
+        )
+    )
+    assert config.fixed_risk_max_total_exposure == 0.5
+    assert config.fixed_risk_max_positions == 2
+
+
 def test_request_field_set_matches_backtest_config_fields():
     """Every ``BacktestConfig`` field must exist on ``EngineRunRequest``
     (minus ``engine_name``): a new config field the request lacks would be

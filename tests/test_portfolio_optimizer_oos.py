@@ -7,17 +7,23 @@ import shared.backtest_store as _backtest_store
 from runner.portfolio_optimizer import (
     StrategyEquityPoint,
     _align_equity_curves,
+    _build_objective,
     _build_optimization_result,
     _compute_correlation_matrix,
     _compute_oos_metrics,
+    _equity_points_from_result,
+    _is_date_only_end,
     _normalize_equity_matrix,
     _normalize_weights,
+    _optimize_portfolio_curves,
     _parse_time_to_ts,
     _period_percentage_returns,
     _persist_optimization_result,
+    _point_time_iso,
     _portfolio_sharpe_from_weights,
     _split_equity_curves_by_boundaries,
     _split_equity_curves_by_time,
+    _validate_portfolio_optimizer_arguments,
     _weighted_correlation_penalty,
     daily_observation_count,
     optimize_portfolio_allocation,
@@ -699,6 +705,110 @@ def test_load_strategy_equity_reads_sqlite_first(isolated_db_sandbox) -> None:
     assert points[0].time == 1704067200
 
 
+def _job_spec(index: int):
+    from runner.job import JobSpec
+
+    return JobSpec.model_validate(
+        {
+            "version": 1,
+            "strategy": f"strategy_{index}",
+            "symbols": [f"SYM{index}"],
+            "timeframes": ["1d"],
+            "range": {"from": "2024-01-01", "to": "2024-02-01"},
+            "data": {"source": "testsrc", "manifest_sha": "0" * 64},
+            "fills": "bid_ask",
+        }
+    )
+
+
+def _save_equity_result(path, *, strategy: str, start_equity: float) -> None:
+    points = [
+        EquityPoint(
+            time=f"2024-01-{day:02d}T00:00:00+00:00",
+            equity=start_equity + day,
+        )
+        for day in range(1, 29)
+    ]
+    BacktestResult(
+        meta=BacktestMeta(
+            id=strategy,
+            created_at="2026-01-01T00:00:00+00:00",
+            engine="native",
+            strategies=[strategy],
+            backtest_start="2024-01-01",
+            backtest_end="2024-01-28",
+            data={"symbols": ["SYM"], "timeframes": ["1d"]},
+        ),
+        trades=[],
+        equity_curve=points,
+    ).save(path)
+
+
+def test_optimize_portfolio_job_specs_runs_specs_and_uses_job_equity(
+    monkeypatch, tmp_path
+) -> None:
+    """A portfolio job set is the spec/run_job path, not DB backtest ids."""
+    from types import SimpleNamespace
+
+    import runner.portfolio_optimizer as po_module
+
+    result_a = tmp_path / "job_a" / "result.json"
+    result_b = tmp_path / "job_b" / "result.json"
+    result_a.parent.mkdir(parents=True)
+    result_b.parent.mkdir(parents=True)
+    _save_equity_result(result_a, strategy="strategy_a", start_equity=100000.0)
+    _save_equity_result(result_b, strategy="strategy_b", start_equity=50000.0)
+
+    run_calls = {}
+
+    def fake_run_jobs(specs, out_dir, *, data_dir="", strategies_dir=None):
+        run_calls["specs"] = list(specs)
+        run_calls["out_dir"] = out_dir
+        run_calls["data_dir"] = data_dir
+        run_calls["strategies_dir"] = strategies_dir
+        return [
+            SimpleNamespace(directory=tmp_path / "job_a", result_path=result_a),
+            SimpleNamespace(directory=tmp_path / "job_b", result_path=result_b),
+        ]
+
+    class CompletedTrial:
+        state = po_module.optuna.trial.TrialState.COMPLETE
+        value = 0.0
+
+    class FixedStudy:
+        trials = [CompletedTrial()]
+        best_trial = SimpleNamespace(params={"weight_0": 0.7, "weight_1": 0.3})
+
+        def get_trials(self, *, states=None, **_kwargs):
+            if states is None:
+                return self.trials
+            return [trial for trial in self.trials if trial.state in states]
+
+    monkeypatch.setattr(po_module, "run_jobs", fake_run_jobs)
+    monkeypatch.setattr(
+        po_module, "_run_optimization", lambda *_args, **_kwargs: FixedStudy()
+    )
+    monkeypatch.setattr(po_module, "OPTIMIZATIONS_DIR", tmp_path / "optimizations")
+
+    spec_a = _job_spec(1)
+    spec_b = _job_spec(2)
+    result = po_module.optimize_portfolio_job_specs(
+        [spec_a, spec_b],
+        out_dir=tmp_path / "jobs",
+        data_dir=tmp_path / "data",
+        strategies_dir=tmp_path / "strategies",
+        n_trials=1,
+    )
+
+    assert run_calls["specs"] == [spec_a, spec_b]
+    assert run_calls["out_dir"] == tmp_path / "jobs"
+    assert run_calls["data_dir"] == tmp_path / "data"
+    assert run_calls["strategies_dir"] == tmp_path / "strategies"
+    assert result["backtest_ids"] == ["job_a", "job_b"]
+    assert result["weights"] == {"job_a": 0.7, "job_b": 0.3}
+    assert result["job_out_dir"] == str(tmp_path / "jobs")
+
+
 class TestIssue87Guards:
     """#87: per-trial penalty differentiates weights; OOS status persists."""
 
@@ -725,6 +835,194 @@ class TestIssue87Guards:
         result = module.optimize_portfolio_allocation(["a", "b"], n_trials=2)
         assert result["oos_status"] == "no_oos_requested"
         assert "oos_sharpe" not in result
+
+
+def test_optimization_result_records_actual_equity_window(monkeypatch, tmp_path) -> None:
+    """The persisted result records the equity window the weight search
+    actually used: ``train_months``/``test_months`` are relative to the
+    curve's own span, so the artifact carries the measured first/last
+    timestamps instead of only the requested months."""
+    from datetime import datetime, timezone
+
+    import runner.portfolio_optimizer as po_module
+
+    seconds_per_day = 86_400
+    base_ts = 1_700_000_000
+
+    def _curve(slope: float) -> list[StrategyEquityPoint]:
+        return [
+            StrategyEquityPoint(
+                time=base_ts + i * seconds_per_day,
+                equity=100_000.0 + i * slope,
+            )
+            for i in range(400)
+        ]
+
+    curves = {"a": _curve(10.0), "b": _curve(5.0)}
+    monkeypatch.setattr(
+        po_module, "_load_strategy_equity", lambda bt_id: curves[bt_id]
+    )
+    monkeypatch.setattr(po_module, "OPTIMIZATIONS_DIR", tmp_path / "optimizations")
+
+    result = optimize_portfolio_allocation(["a", "b"], n_trials=2, test_months=3)
+
+    def _iso(ts: int) -> str:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+    window = result["equity_window"]
+    # 400 daily points; test_months=3 claims the last ~90 days, so the fit
+    # window ends where the OOS window begins.
+    assert window["fit_first"] == _iso(base_ts)
+    assert window["fit_last"] == _iso(base_ts + 308 * seconds_per_day)
+    assert window["oos_first"] == _iso(base_ts + 309 * seconds_per_day)
+    assert window["oos_last"] == _iso(base_ts + 399 * seconds_per_day)
+
+
+def test_equity_points_from_result_numeric_end_date_is_not_day_nudged() -> None:
+    """A numeric-string ``end_date`` is a Unix timestamp, not a date-only
+    ISO string — it must not get the inclusive-day nudge that would pull
+    the following day's equity points into the window."""
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="numeric_end",
+            created_at="2026-01-01T00:00:00+00:00",
+            engine="native",
+            strategies=["s"],
+        ),
+        trades=[],
+        equity_curve=[
+            EquityPoint(time="2024-01-01T00:00:00+00:00", equity=1.0),
+            EquityPoint(time="2024-01-01T12:00:00+00:00", equity=2.0),
+        ],
+    )
+    # 1704067200 == 2024-01-01T00:00:00Z: the cutoff is exact, so the
+    # noon point is out. With the bug the cutoff becomes ~2024-01-02 and
+    # both points pass.
+    points = _equity_points_from_result(result, end_date="1704067200")
+    assert [point.equity for point in points] == [1.0]
+
+
+def test_equity_points_from_result_date_only_end_includes_the_whole_day() -> None:
+    """A date-only ``end_date`` is inclusive: every point on that day stays,
+    the next day's first point does not."""
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="date_only_end",
+            created_at="2026-01-01T00:00:00+00:00",
+            engine="native",
+            strategies=["s"],
+        ),
+        trades=[],
+        equity_curve=[
+            EquityPoint(time="2024-01-01T00:00:00+00:00", equity=1.0),
+            EquityPoint(time="2024-01-01T23:59:00+00:00", equity=2.0),
+            EquityPoint(time="2024-01-02T00:00:00+00:00", equity=3.0),
+        ],
+    )
+    points = _equity_points_from_result(result, end_date="2024-01-01")
+    assert [point.equity for point in points] == [1.0, 2.0]
+
+
+def test_equity_points_from_result_rejects_unparseable_boundary() -> None:
+    """An unparseable ``start_date``/``end_date`` must raise, not silently
+    become epoch (0.0) and filter the wrong side of the equity curve."""
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="bad_boundary",
+            created_at="2026-01-01T00:00:00+00:00",
+            engine="native",
+            strategies=["s"],
+        ),
+        trades=[],
+        equity_curve=[
+            EquityPoint(time="2024-01-01T00:00:00+00:00", equity=1.0),
+        ],
+    )
+    with pytest.raises(ValueError, match="start_date"):
+        _equity_points_from_result(result, start_date="not-a-date")
+    with pytest.raises(ValueError, match="end_date"):
+        _equity_points_from_result(result, end_date="2024-13-99")
+
+
+def test_equity_points_from_result_rejects_unparseable_point_time() -> None:
+    """A corrupt equity-point timestamp must raise, not silently become
+    epoch (0.0) and enter the curve as a 1970 point."""
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="bad_point",
+            created_at="2026-01-01T00:00:00+00:00",
+            engine="native",
+            strategies=["s"],
+        ),
+        trades=[],
+        equity_curve=[
+            EquityPoint(time="2024-01-01T00:00:00+00:00", equity=1.0),
+            EquityPoint(time="not-a-time", equity=2.0),
+        ],
+    )
+    with pytest.raises(ValueError, match="unparseable"):
+        _equity_points_from_result(result)
+
+
+def test_point_time_iso_rejects_unparseable_timestamp() -> None:
+    """``equity_window`` must never silently render epoch for a timestamp
+    the parser could not read."""
+    with pytest.raises(ValueError, match="unparseable"):
+        _point_time_iso("not-a-timestamp")
+    assert _point_time_iso(1704067200) == "2024-01-01T00:00:00+00:00"
+
+
+def test_load_job_result_equity_surfaces_load_errors(tmp_path) -> None:
+    """A job artifact that cannot be loaded must raise with the job label
+    attached — decaying into ``[]`` would silently drop that strategy from
+    the portfolio instead of failing the optimization."""
+    from types import SimpleNamespace
+
+    import runner.portfolio_optimizer as po_module
+
+    job = SimpleNamespace(
+        directory=tmp_path / "job_missing_artifact",
+        result_path=tmp_path / "missing" / "result.json",
+    )
+    with pytest.raises(ValueError, match="job_missing_artifact"):
+        po_module._load_job_result_equity(job)
+
+
+def test_optimize_portfolio_job_specs_rejects_empty_spec_list(
+    monkeypatch, tmp_path
+) -> None:
+    """An empty spec list has no portfolio to optimize: fail fast with a
+    clear error instead of handing ``run_jobs`` nothing and reporting a
+    degenerate result later."""
+    import runner.portfolio_optimizer as po_module
+
+    def _no_run_jobs(*_args, **_kwargs):
+        raise AssertionError("run_jobs must not run for an empty spec list")
+
+    monkeypatch.setattr(po_module, "run_jobs", _no_run_jobs)
+    with pytest.raises(ValueError, match="requires at least one spec"):
+        po_module.optimize_portfolio_job_specs([], out_dir=tmp_path)
+
+
+def test_optimize_portfolio_job_specs_propagates_run_jobs_failure(
+    monkeypatch, tmp_path
+) -> None:
+    """A failing job in the set must propagate — the optimizer never runs
+    over a partial job set."""
+    import runner.portfolio_optimizer as po_module
+
+    spec = _job_spec(0)
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("job exploded")
+
+    def _no_optimize(*_args, **_kwargs):
+        raise AssertionError("optimizer ran on a partial job set")
+
+    monkeypatch.setattr(po_module, "run_jobs", _boom)
+    monkeypatch.setattr(po_module, "_optimize_portfolio_curves", _no_optimize)
+    with pytest.raises(RuntimeError, match="job exploded"):
+        po_module.optimize_portfolio_job_specs([spec, spec], out_dir=tmp_path)
 
 
 def test_load_strategy_equity_surfaces_load_errors(monkeypatch) -> None:
@@ -902,3 +1200,111 @@ class TestOosStatusLabels:
     ) -> None:
         result = self._build(oos_daily_observations=25)
         assert result["oos_status"] == "insufficient_overlap"
+
+
+# ─── Mutation-survivor coverage: guards the job-spec path relies on ──────────
+
+
+def test_normalize_equity_matrix_rejects_non_positive_baseline() -> None:
+    """A zero (or negative) first observation cannot normalise a curve —
+    the ratio would be inf/negative and poison every later weight trial."""
+    with pytest.raises(ValueError, match="positive first observation"):
+        _normalize_equity_matrix(np.array([[0.0, 100.0], [1.0, 101.0]]))
+
+
+def test_period_percentage_returns_empty_on_single_row() -> None:
+    """One observation has no period return; the column count is preserved."""
+    returns = _period_percentage_returns(np.array([[1.0, 2.0, 3.0]]))
+    assert returns.shape == (0, 3)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("2024-01-01", True),
+        ("2024-01-01T00:00:00Z", False),
+        ("2024-01-01 00:00:00", False),
+        ("1704067200", False),
+        ("1704067200.0", False),
+        ("-1704067200", False),
+    ],
+)
+def test_is_date_only_end_classifies_bare_dates(value, expected) -> None:
+    """Only a bare date gets the inclusive end-of-day nudge. Every numeric
+    string is a timestamp — including a negative (pre-1970) one, which a
+    digit-only check used to misread as a date and nudge a day forward."""
+    assert _is_date_only_end(value) is expected
+
+
+def test_optimizer_rejects_boolean_target_sharpe() -> None:
+    """``True`` is an int in Python; coercing it to 1.0 would silently
+    install a target the caller never asked for."""
+    with pytest.raises(ValueError, match="target_sharpe must be numeric"):
+        _validate_portfolio_optimizer_arguments(True, 1)
+
+
+def test_optimizer_rejects_partial_explicit_boundaries() -> None:
+    """A partial explicit window (here train_start only) must refuse: the
+    time-based split would otherwise silently run a different window."""
+    curves = [
+        [
+            StrategyEquityPoint(time=1700000000 + index * 86_400, equity=100.0 + index)
+            for index in range(20)
+        ]
+        for _ in range(2)
+    ]
+    with pytest.raises(
+        ValueError, match="All explicit portfolio train/test boundaries are required"
+    ):
+        _optimize_portfolio_curves(
+            ["a", "b"],
+            [lambda: curves[0], lambda: curves[1]],
+            target_sharpe=0.0,
+            n_trials=1,
+            progress_callback=None,
+            train_months=None,
+            test_months=None,
+            train_start="2024-01-01",
+            train_end=None,
+            test_start=None,
+            test_end=None,
+            min_oos_daily_observations=1,
+        )
+
+
+def test_objective_applies_weighted_correlation_penalty() -> None:
+    """The production objective — not a re-implementation of it — must score
+    a correlated pair worse when the weight is spread across both legs.
+    With identical curves the Sharpe and drawdown terms are weight-invariant,
+    so only the weighted correlation penalty can separate the two trials."""
+    seconds_per_day = 24 * 60 * 60
+    base = 1700000000
+
+    def make_curve() -> list[StrategyEquityPoint]:
+        return [
+            StrategyEquityPoint(
+                time=base + index * seconds_per_day, equity=100_000.0 + 100.0 * index
+            )
+            for index in range(40)
+        ]
+
+    matrix = _normalize_equity_matrix(_align_equity_curves([make_curve(), make_curve()]))
+    returns = _period_percentage_returns(matrix)
+    objective = _build_objective(["a", "b"], matrix, returns)
+
+    class _FixedTrial:
+        number = 0
+
+        def __init__(self, weights: list[float]) -> None:
+            self._weights = weights
+
+        def suggest_float(self, name: str, low: float, high: float) -> float:
+            return self._weights[int(name.rsplit("_", 1)[1])]
+
+        def report(self, value: float, step: int) -> None:
+            pass
+
+    concentrated = objective(_FixedTrial([1.0, 0.0]))
+    diversified = objective(_FixedTrial([0.5, 0.5]))
+    # The objective returns -score: a larger value means a worse trial.
+    assert diversified > concentrated

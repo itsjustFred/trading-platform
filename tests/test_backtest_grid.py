@@ -517,6 +517,42 @@ def test_read_backtest_stats_exposes_canonical_keys(tmp_path):
     assert poisoned_stats["net_profit_pct"] is None
 
 
+def test_read_backtest_stats_units_match_the_matrix_grid_contract(tmp_path):
+    """Pin the units the frontend's ``matrix_grid`` payload declares (G22).
+
+    ``frontend/src/api/metricScale.ts`` declares ``net_profit_pct`` "points"
+    and ``win_rate``/``cagr``/``max_drawdown_pct``/``psr`` "fraction" for the
+    matrix-grid artifact, and ``scripts/generate_matrix_grid_overview.py``
+    passes these values through unscaled. If the producer's units drift, the
+    strategy-selection grid prints 100x-off percents as measured values with
+    no error — this is the producer half of that pin.
+    """
+    path = tmp_path / "run.trades.json"
+    path.write_text(
+        json.dumps(
+            {
+                "meta": {"id": "run-units"},
+                "trades": [{}],
+                "stats": {
+                    "total_return": 0.05,
+                    "win_rate": 0.6,
+                    "cagr": 0.1,
+                    "max_drawdown_pct": 0.2,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    stats = bg.read_backtest_stats(path)
+    # total_return stays a fraction; net_profit_pct is derived as points.
+    assert stats["total_return"] == pytest.approx(0.05)
+    assert stats["net_profit_pct"] == pytest.approx(5.0)
+    # The rest pass through as the canonical fractions the frontend declares.
+    assert stats["win_rate"] == pytest.approx(0.6)
+    assert stats["cagr"] == pytest.approx(0.1)
+    assert stats["max_drawdown_pct"] == pytest.approx(0.2)
+
+
 def test_missing_data_fails_only_that_cell(monkeypatch, tmp_path):
     """CodeRabbit (cycle 2, critical): a cell whose data cannot be resolved must
     produce a failed cell record — not raise out of run_one_backtest and abort
@@ -594,6 +630,28 @@ def test_detect_date_range_handles_case_insensitive_timestamp_column(tmp_path):
 
     with pytest.raises(ValueError, match="valid timestamps"):
         bg._detect_date_range("BBB", "1d", str(data_dir))
+
+
+def test_detect_date_range_uses_the_dataset_the_engines_would_load(tmp_path):
+    """Grid date detection must resolve the same dataset ``find_dataset``
+    picks, not the alphabetically-first source (see
+    ``tests.test_runner_cli.test_detect_date_range_uses_the_dataset_the_engines_would_load``).
+    This test fails on the pre-fix code (``min(entries, key=path)``)."""
+    from shared import ohlcv_store
+    from tests.helpers import write_two_source_dataset
+
+    data_dir = tmp_path / "data"
+    write_two_source_dataset(
+        data_dir, "SPY", {"alpaca": ("2020-01-01", 250), "dukascopy": ("2022-01-01", 250)}
+    )
+
+    entry = ohlcv_store.find_dataset(data_dir, "SPY", "1d")
+    assert entry is not None
+    assert entry.source == "dukascopy"
+    assert bg._detect_date_range("SPY", "1d", str(data_dir)) == (
+        "2022-01-01",
+        "2022-09-07",
+    )
 
 
 def test_grid_tasks_carry_keep_indicators(tmp_path, monkeypatch):
@@ -978,3 +1036,61 @@ def test_subprocess_cell_that_cannot_be_stamped_is_a_failed_cell(monkeypatch, tm
         "resume is obliged to throw away"
     )
     assert "identity" in result["error"]
+
+
+def test_compute_stats_publishes_the_fractional_units_the_grid_declares():
+    """Pin the ENGINE's units, not a passthrough fixture's (G22).
+
+    ``metricScale.ts`` declares ``matrix_grid`` cells ``max_drawdown_pct``,
+    ``cagr`` and ``win_rate`` as fractions because ``runner/stats.py`` emits
+    fractions (``runner/stats.py`` docstring: "positive fraction (0.05 =
+    5%)"). A unit change in the engine must fail here — the artifact-side
+    pin feeds a hand-written fixture and cannot see it.
+    """
+    from runner.stats import compute_stats
+    from shared.models import EquityPoint, Trade, TradeExit
+
+    def trade(trade_id: int, day: str, pnl: float) -> Trade:
+        return Trade(
+            id=trade_id,
+            symbol="EURUSD",
+            direction="LONG",
+            entry_time=f"{day}T08:00:00Z",
+            entry_price=1.1,
+            quantity=1.0,
+            exits=[
+                TradeExit(
+                    time=f"{day}T16:00:00Z",
+                    price=1.1,
+                    quantity=1.0,
+                    pnl=pnl,
+                )
+            ],
+            pnl=pnl,
+            net_pnl=pnl,
+        )
+
+    trades = [
+        trade(1, "2024-01-02", 100.0),
+        trade(2, "2024-01-03", -50.0),
+        trade(3, "2024-01-04", 25.0),
+    ]
+    equity_curve = [
+        EquityPoint(time="2024-01-02T00:00:00Z", equity=100_000.0),
+        EquityPoint(time="2024-01-03T00:00:00Z", equity=100_100.0),
+        EquityPoint(time="2024-01-04T00:00:00Z", equity=100_050.0),
+        EquityPoint(time="2024-01-05T00:00:00Z", equity=100_075.0),
+    ]
+
+    stats = compute_stats(
+        trades, initial_capital=100_000.0, equity_curve=equity_curve
+    )
+
+    # Fractions, not percent points: a points convention would publish 50.0,
+    # ~0.075 and a CAGR near 4 for this curve.
+    assert stats["win_rate"] == pytest.approx(2 / 3, abs=1e-3)
+    # max_drawdown_pct is a signed fraction (peak 100100 -> trough 100050).
+    assert stats["max_drawdown_pct"] == pytest.approx(-0.0005, abs=1e-3)
+    assert stats["total_return"] == pytest.approx(0.00075, abs=1e-6)
+    assert stats["cagr"] is not None
+    assert abs(stats["cagr"]) < 1

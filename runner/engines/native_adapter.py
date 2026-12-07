@@ -102,13 +102,10 @@ def load_ohlcv(
     *,
     data_source: str = "",
 ) -> pd.DataFrame | None:
-    entry = ohlcv_store.find_dataset(
-        data_root, symbol, timeframe, data_source=data_source
+    entry, df = ohlcv_store.load_dataset(
+        data_root, symbol, timeframe, start=start, end=end, data_source=data_source
     )
-    if entry is None:
-        return None
-    df = ohlcv_store.read_frame(entry, start=start, end=end)
-    return df if not df.empty else None
+    return df if entry is not None and not df.empty else None
 
 
 #: Why ``rules.loss_breaker`` is single-symbol only (#431, follow-up

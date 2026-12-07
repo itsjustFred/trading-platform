@@ -1066,13 +1066,16 @@ def _load_ohlcv(
     data_source: str = "",
 ) -> tuple[pd.DataFrame | None, ohlcv_store.DatasetEntry | None]:
     """Find and load OHLCV data for a symbol via the manifest store."""
-    entry = ohlcv_store.find_dataset(
-        data_root, symbol, timeframe, data_source=data_source
+    entry, df = ohlcv_store.load_dataset(
+        data_root,
+        symbol,
+        timeframe,
+        start=start_date,
+        end=end_date,
+        data_source=data_source,
     )
     if entry is None:
         return None, None
-
-    df = ohlcv_store.read_frame(entry, start=start_date, end=end_date)
     return df, entry
 
 

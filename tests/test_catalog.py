@@ -381,3 +381,74 @@ def test_single_or_label_reads_the_module_sentinel(monkeypatch) -> None:
     literal behind would split producers from consumers silently."""
     monkeypatch.setattr(catalog_builder, "_MERGE_SENTINEL", "sentinel-x")
     assert catalog_builder._single_or_label(["a", "b"], "") == "sentinel-x"  # noqa: SLF001
+
+
+class TestSummaryIOPattern:
+    """The catalog summary stays on its cheap rule: statistics first, and a
+    boundary row read only when that row group's statistic is missing."""
+
+    @staticmethod
+    def _multi_group_file(path: Path) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        pq.write_table(
+            pa.table(
+                {
+                    "timestamp": pd.date_range(
+                        "2024-01-01", periods=4, freq="D", tz="UTC"
+                    ),
+                    "close": [1.0, 2.0, 3.0, 4.0],
+                }
+            ),
+            path,
+            row_group_size=1,
+        )
+
+    def test_complete_statistics_read_no_row_groups(self, tmp_path, monkeypatch):
+        """verify_edges=False: with statistics present the catalog summary
+        must not read row-group data at all (a regression to verify_edges=True
+        would read both boundary groups on every catalog build)."""
+        import pyarrow.parquet as pq
+
+        from tests.helpers.parquet_probe import (
+            NoRowGroupReadsParquetFile,
+            patch_parquet_file,
+        )
+
+        path = tmp_path / "bars.parquet"
+        self._multi_group_file(path)
+        real = pq.ParquetFile(str(path))
+        assert real.metadata.num_row_groups > 1
+        patch_parquet_file(monkeypatch, NoRowGroupReadsParquetFile(real))
+
+        summary = catalog_builder.read_parquet_summary(path)
+
+        assert summary["start"] == "2024-01-01"
+        assert summary["end"] == "2024-01-04"
+
+    def test_missing_bounds_are_omitted_not_crashed_on(self, tmp_path):
+        """A file whose timestamps parse to nothing has no bounds: the summary
+        omits start/end instead of raising."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "nulls.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "timestamp": pa.array(
+                        [None, None], type=pa.timestamp("us", tz="UTC")
+                    ),
+                    "close": [1.0, 2.0],
+                }
+            ),
+            path,
+            write_statistics=False,
+        )
+
+        summary = catalog_builder.read_parquet_summary(path)
+
+        assert summary["rows"] == 2
+        assert "start" not in summary
+        assert "end" not in summary

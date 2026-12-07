@@ -229,19 +229,25 @@ def _detect_date_range(symbol: str, timeframe: str, data_dir: str) -> tuple[str,
     several symbols on top of the same parquet scan). Kept here so grid cells
     resolve dates without importing runner.cli; both share the loud-failure
     contract (F19): no fabricated range may ever flow into a backtest.
+
+    Detection ranks datasets like ``find_dataset`` does; a caller's
+    ``--data-source`` filter is not applied here (it was not applied before
+    either), so with that flag set the detected window can still describe a
+    different source than the one the engines load.
     """
     data_root = Path(data_dir) if data_dir else DATA_DIR
     ohlcv_root = ohlcv_store.store_root(data_root)
-    entries = ohlcv_store.list_datasets(data_root, symbol=symbol, timeframe=timeframe)
-    if not entries:
-        # Same fallback as the old scan: any timeframe stored for the symbol.
-        entries = ohlcv_store.list_datasets(data_root, symbol=symbol)
-    if not entries:
+    entry = ohlcv_store.find_dataset(data_root, symbol, timeframe)
+    if entry is None:
+        # Same fallback as the old scan: the best-ranked dataset at any
+        # timeframe still contributes a covered period.
+        candidates = ohlcv_store.find_datasets(data_root, symbol)
+        entry = candidates[0] if candidates else None
+    if entry is None:
         raise ValueError(
             f"No OHLCV data found for {symbol}/{timeframe} under {ohlcv_root}; "
             "refusing to fabricate a backtest date range"
         )
-    entry = min(entries, key=lambda item: item.path.as_posix())
     bounds = ohlcv_store.dataset_bounds(entry)
     if bounds is None:
         # Same contract as runner.cli._detect_date_range: a dataset without

@@ -1490,8 +1490,16 @@ def _quick_stats_and_equity(
             equity.append(round(running, 2))
         total_pnl = running - initial_capital
 
-    total_return_fraction = (total_pnl / initial_capital) if initial_capital else 0.0
-    net_profit_pct = round(total_return_fraction * 100, 2)
+    total_return_fraction = (
+        (total_pnl / initial_capital)
+        if initial_capital and initial_capital > 0
+        else None
+    )
+    net_profit_pct = (
+        round(total_return_fraction * 100, 2)
+        if total_return_fraction is not None
+        else None
+    )
 
     if "max_drawdown_pct" in derived_stats:
         # A present-but-null drawdown is *unmeasured* (named in
@@ -1535,7 +1543,11 @@ def _quick_stats_and_equity(
         # A fraction, the engine definition (E_end / E_start - 1) that
         # frontend/src/api/metricScale.ts declares for total_return. The
         # net_profit_pct above is this same number in percent points.
-        "total_return": round(total_return_fraction, 8),
+        "total_return": (
+            round(total_return_fraction, 8)
+            if total_return_fraction is not None
+            else None
+        ),
         "psr": psr_val,
         "p_value": p_value,
         "equity_mini": equity_mini,
@@ -1636,7 +1648,12 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
         undefined_metrics, (list, tuple, set)
     ) and "total_return" in undefined_metrics
     total_return_measured = _safe_float(raw.get("total_return"), float("nan"))
-    if total_return_unmeasured:
+    if total_return_unmeasured or _total_return_recorded_unmeasured(raw):
+        # A recorded null - or a recorded value that cannot be read as a
+        # finite number - is a recorded "unmeasured" too: the net/capital
+        # fallback below exists only for artifacts that never recorded the
+        # key at all, so a present-but-unknown value must not become a
+        # computed guess published as a measurement.
         total_return_fraction = None
     elif math.isfinite(total_return_measured):
         total_return_fraction = total_return_measured
@@ -1666,16 +1683,17 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
         "max_drawdown_pct": _defined_stat_value(
             raw, "max_drawdown_pct", scale=100.0, digits=2
         ),
-        "win_rate": round(
-            (win_rate if net_pnls else _safe_float(raw.get("win_rate"), 0.0)) * 100,
-            1,
-        ),
-        "profit_factor": profit_factor if net_pnls else raw.get("profit_factor", 0),
+        # Same unknown-stays-unknown rule as the ratios above: with no closed
+        # trades there is nothing to measure, so publish null even when the
+        # producer stored its no-trades coercion (runner/stats.py sets 0.0
+        # without naming the metrics undefined) (G22).
+        "win_rate": round(win_rate * 100, 1) if net_pnls else None,
+        "profit_factor": profit_factor if net_pnls else None,
         "total_trades": len(net_pnls) if net_pnls else raw.get("total_trades", 0),
         "winners": winners if net_pnls else raw.get("winners", 0),
         "losers": losers if net_pnls else raw.get("losers", 0),
-        "avg_winner": round(avg_winner, 2) if net_pnls else raw.get("avg_winner", 0),
-        "avg_loser": round(avg_loser, 2) if net_pnls else raw.get("avg_loser", 0),
+        "avg_winner": round(avg_winner, 2) if net_pnls else None,
+        "avg_loser": round(avg_loser, 2) if net_pnls else None,
         "avg_trade_pnl": (
             round(
                 pnl_base
@@ -1687,8 +1705,8 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
         ),
         "avg_bars_held": raw.get("avg_holding_bars", 0),
         "max_consecutive_losses": raw.get("max_consecutive_losses", 0),
-        "best_trade": best_trade,
-        "worst_trade": worst_trade,
+        "best_trade": best_trade if net_pnls else None,
+        "worst_trade": worst_trade if net_pnls else None,
         "cagr": round(cagr_value * 100, 2) if cagr_value is not None else None,
         "total_return": (
             round(total_return_fraction, 6)
@@ -1698,11 +1716,15 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
         "expectancy": 0,  # computed below
     }
     # Expectancy
+    # Expectancy needs closed trades: a no-trade run publishes null, not the
+    # 0.0 the empty averages would fabricate (G22).
     wr = win_rate if net_pnls else _safe_float(raw.get("win_rate"), 0.0)
     winner_average = avg_winner if net_pnls else _safe_float(raw.get("avg_winner"), 0.0)
     loser_average = avg_loser if net_pnls else _safe_float(raw.get("avg_loser"), 0.0)
-    stats["expectancy"] = round(
-        wr * winner_average + (1 - wr) * loser_average, 2
+    stats["expectancy"] = (
+        round(wr * winner_average + (1 - wr) * loser_average, 2)
+        if net_pnls
+        else None
     )
     # PSR / p-value
     stats["psr"] = _defined_stat_value(raw, "psr")
@@ -1711,7 +1733,145 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
     # for "not computed". Legacy artifacts predate the flag and read as not ruined.
     stats["ruined"] = bool(raw.get("ruined", False))
     stats["ruin_time"] = raw.get("ruin_time")
+    stats["missing_reasons"] = _stats_missing_reasons(
+        raw, stats, closed_trades_measured=bool(net_pnls)
+    )
     return stats
+
+
+# Payload key -> the producer metric name ``undefined_metrics`` uses for it.
+# The right-hand spellings are owned by runner/stats.py; a rename there must
+# update this map or the reason silently degrades to "not measured".
+_STATS_PAYLOAD_TO_METRIC = {
+    "sharpe": "sharpe_ratio",
+    "sortino": "sortino_ratio",
+    "calmar": "calmar_ratio",
+    "cagr": "cagr",
+    "max_drawdown_pct": "max_drawdown_pct",
+    "psr": "psr",
+    "p_value": "p_value",
+    "win_rate": "win_rate",
+    "profit_factor": "profit_factor",
+    "total_return": "total_return",
+    # net_profit/net_profit_pct/avg_trade_pnl all derive from the same PnL
+    # basis, so they share total_pnl's reason rather than inventing a weaker
+    # generic one.
+    "net_profit": "total_pnl",
+    "net_profit_pct": "total_pnl",
+    "avg_trade_pnl": "total_pnl",
+    # expectancy is computed in this layer from the same closed-trade PnL
+    # basis, so it borrows total_pnl's producer spelling (G22). The trade
+    # extremes and win/loss averages are closed-trade derived too.
+    "expectancy": "total_pnl",
+    "best_trade": "total_pnl",
+    "worst_trade": "total_pnl",
+    "avg_winner": "total_pnl",
+    "avg_loser": "total_pnl",
+}
+
+
+def _total_return_recorded_unmeasured(raw: dict) -> bool:
+    """A recorded-but-unreadable ``total_return`` is "unmeasured", not absent.
+
+    Shared by the payload builder and the reason mapper so the two can never
+    disagree about whether the key was recorded (G22).
+    """
+    if "total_return" not in raw:
+        return False
+    value = raw.get("total_return")
+    return (
+        value is None
+        or isinstance(value, bool)
+        or not math.isfinite(_safe_float(value, float("nan")))
+    )
+
+
+def _stats_missing_reasons(
+    raw: dict, stats: dict, *, closed_trades_measured: bool
+) -> dict[str, str]:
+    """Why each null stat in the payload is missing (G22).
+
+    A null alone says "unknown"; the reason says *why*, so the client can
+    show it on the tile instead of a bare dash. The causes mirror the ones
+    the payload already encodes: a ruined run, a metric the producer named
+    in ``undefined_metrics``, no closed trades, or — when the producer
+    recorded trades whose rows were not loaded — unavailable trade rows.
+    """
+    reasons: dict[str, str] = {}
+    undefined = raw.get("undefined_metrics")
+    undefined_metrics = (
+        {str(item) for item in undefined}
+        if isinstance(undefined, (list, tuple, set))
+        else set()
+    )
+    ruined = bool(raw.get("ruined", False))
+    closed_trade_keys = {
+        "win_rate",
+        "profit_factor",
+        "expectancy",
+        "best_trade",
+        "worst_trade",
+        "avg_winner",
+        "avg_loser",
+    }
+    producer_trades = _safe_float(raw.get("total_trades"), float("nan"))
+    producer_has_trades = math.isfinite(producer_trades) and producer_trades > 0
+    for payload_key, metric_key in _STATS_PAYLOAD_TO_METRIC.items():
+        if payload_key not in stats or stats[payload_key] is not None:
+            continue
+        if ruined:
+            reasons[payload_key] = (
+                "ruined run: equity reached zero, so this metric is undefined"
+            )
+        elif metric_key in undefined_metrics:
+            reasons[payload_key] = "the engine could not compute this metric"
+        elif payload_key in closed_trade_keys:
+            reasons[payload_key] = _closed_trade_missing_reason(
+                payload_key,
+                stats,
+                raw,
+                closed_trades_measured=closed_trades_measured,
+                producer_has_trades=producer_has_trades,
+            )
+        elif (
+            payload_key == "total_return"
+            and _total_return_recorded_unmeasured(raw)
+        ):
+            reasons[payload_key] = "recorded as unmeasured"
+        else:
+            reasons[payload_key] = "not measured"
+    return reasons
+
+
+def _closed_trade_missing_reason(
+    payload_key: str,
+    stats: dict,
+    raw: dict,
+    *,
+    closed_trades_measured: bool,
+    producer_has_trades: bool,
+) -> str:
+    """Why a closed-trade-derived stat is null (G22).
+
+    The distinctions matter to the reader: an all-winners run has an
+    *unbounded* profit factor, a producer-counted run whose trade rows were
+    never loaded is *unavailable*, and only a producer ``total_trades == 0``
+    is genuinely "no closed trades".
+    """
+    if (
+        payload_key == "profit_factor"
+        and closed_trades_measured
+        and stats.get("losers") == 0
+        and (stats.get("winners") or 0) > 0
+    ):
+        # Every closed trade won: the ratio of gains to losses has no
+        # finite value, which is "unbounded", not "unmeasured".
+        return "no losing trades: profit factor unbounded"
+    if raw.get("total_trades") == 0:
+        return "no closed trades to measure"
+    if producer_has_trades:
+        return "closed trades were recorded but their rows are unavailable"
+    return "not measured"
 
 
 def _detect_indicators(strategy_file: str) -> list[dict]:
