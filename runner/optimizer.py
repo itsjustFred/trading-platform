@@ -2567,13 +2567,9 @@ def _asset_returns_frame_from_market_data(
     start_ts = pd.to_datetime(start, utc=True, errors="coerce")
     end_ts = pd.to_datetime(end, utc=True, errors="coerce")
     for symbol in symbols:
-        entries = ohlcv_store.list_datasets(
-            data_root, symbol=symbol, timeframe=timeframe
-        )
-        if not entries:
+        entry, frame = ohlcv_store.load_dataset(data_root, symbol, timeframe)
+        if entry is None or frame.empty:
             continue
-        entry = min(entries, key=lambda item: item.path.as_posix())
-        frame = ohlcv_store.read_frame(entry)
         if "timestamp" not in frame.columns or "close" not in frame.columns:
             continue
         timestamps = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")

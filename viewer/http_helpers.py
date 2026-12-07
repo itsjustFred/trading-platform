@@ -4031,18 +4031,6 @@ def _catalog_metadata_by_path(catalog_entries: list[dict[str, Any]]) -> dict[str
                 metadata_by_path[str(segment_path)] = merged_segment_entry
     return metadata_by_path
 
-def _read_row_group_stat(
-    metadata: Any,
-    column_index: int,
-    row_group_index: int,
-    *,
-    boundary: str,
-) -> object | None:
-    stats = metadata.row_group(row_group_index).column(column_index).statistics
-    if stats is None or not getattr(stats, "has_min_max", False):
-        return None
-    return stats.min if boundary == "min" else stats.max
-
 def _read_parquet_summary(parquet_path: Path) -> dict[str, Any]:
     parquet_file = pq.ParquetFile(parquet_path)
     metadata = parquet_file.metadata
@@ -4056,38 +4044,12 @@ def _read_parquet_summary(parquet_path: Path) -> dict[str, Any]:
     if metadata is None or metadata.num_rows == 0 or metadata.num_row_groups == 0:
         return summary
 
-    lowered = {column.lower(): column for column in columns}
-    timestamp_column = None
-    for candidate in ("timestamp", "datetime", "date", "time"):
-        if candidate in lowered:
-            timestamp_column = lowered[candidate]
-            break
-    if timestamp_column is None:
-        return summary
-
-    column_index = columns.index(timestamp_column)
-    start_value = _read_row_group_stat(metadata, column_index, 0, boundary="min")
-    end_value = _read_row_group_stat(
-        metadata,
-        column_index,
-        metadata.num_row_groups - 1,
-        boundary="max",
+    bounds = ohlcv_store.timestamp_bounds_from_parquet(
+        parquet_file, timestamp_column=None, verify_edges=False
     )
-
-    if start_value is None:
-        first_group = parquet_file.read_row_group(0, columns=[timestamp_column])
-        if first_group.num_rows > 0:
-            start_value = first_group.column(0)[0].as_py()
-    if end_value is None:
-        last_group = parquet_file.read_row_group(
-            metadata.num_row_groups - 1,
-            columns=[timestamp_column],
-        )
-        if last_group.num_rows > 0:
-            end_value = last_group.column(0)[last_group.num_rows - 1].as_py()
-
-    summary["start"] = _format_catalog_date(start_value)
-    summary["end"] = _format_catalog_date(end_value)
+    if bounds is not None:
+        summary["start"] = _format_catalog_date(bounds[0])
+        summary["end"] = _format_catalog_date(bounds[1])
     return summary
 
 def _scan_single_file_ohlcv_entries(

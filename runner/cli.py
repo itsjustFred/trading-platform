@@ -96,6 +96,12 @@ def _detect_date_range(symbols: list[str], timeframe: str, data_dir: str = "") -
     Single-symbol callers with a plain ``data_dir`` may use the cheaper
     per-symbol facet in ``runner.backtest_grid._detect_date_range``; both share
     the same loud-failure contract (F19) over the same parquet layout.
+
+    Detection ranks datasets like ``find_dataset`` does, so with no
+    ``--data-source`` the detected window describes the dataset the engines
+    load. A ``--data-source`` filter is NOT applied here (it was not applied
+    before either), so the two can still disagree when the flag selects a
+    different source than the ranking.
     """
     data_root = Path(data_dir) if data_dir else DATA_DIR
     ohlcv_root = ohlcv_store.store_root(data_root)
@@ -108,19 +114,17 @@ def _detect_date_range(symbols: list[str], timeframe: str, data_dir: str = "") -
         )
 
     for symbol in symbols:
-        entries = ohlcv_store.list_datasets(
-            data_root, symbol=symbol, timeframe=normalized_timeframe
-        )
-        if not entries:
-            # Same fallback as the old scan: any timeframe stored for the
-            # symbol still contributes a covered period.
-            entries = ohlcv_store.list_datasets(data_root, symbol=symbol)
-        if not entries:
+        entry = ohlcv_store.find_dataset(data_root, symbol, normalized_timeframe)
+        if entry is None:
+            # Same fallback as the old scan: the best-ranked dataset at any
+            # timeframe still contributes a covered period.
+            candidates = ohlcv_store.find_datasets(data_root, symbol)
+            entry = candidates[0] if candidates else None
+        if entry is None:
             raise ValueError(
                 f"No OHLCV data found for {symbol}/{normalized_timeframe} under "
                 f"{ohlcv_root}; refusing to fabricate a backtest date range"
             )
-        entry = min(entries, key=lambda item: item.path.as_posix())
         bounds = ohlcv_store.dataset_bounds(entry)
         if bounds is None:
             logger.warning(

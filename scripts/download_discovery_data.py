@@ -63,21 +63,39 @@ def out_path(symbol: str, timeframe: str) -> Path:
     return ohlcv_store.data_path(DATA_DIR, "yfinance", symbol, timeframe)
 
 
-def existing_is_sufficient(path: Path, timeframe: str) -> bool:
-    if not path.exists():
+def existing_is_sufficient(
+    entry: ohlcv_store.DatasetEntry | None, timeframe: str
+) -> bool:
+    """Enough bars already stored for ``timeframe``?
+
+    Counts rows after ``read_frame`` normalization (it used to count the raw
+    parquet rows): the two agree for files the store writer produced, and
+    rows with unparseable timestamps are dropped rather than counted as
+    bars.
+    """
+    if entry is None:
         return False
     try:
-        df = pd.read_parquet(path)
-        return len(df) >= MIN_ROWS.get(timeframe, 100)
+        frame = ohlcv_store.read_frame(entry, columns=["timestamp"])
+        return len(frame) >= MIN_ROWS.get(timeframe, 100)
     except Exception:
         return False
 
 
 def download_one(symbol: str, timeframe: str, retries: int = 4) -> dict[str, Any]:
-    path = out_path(symbol, timeframe)
-    if existing_is_sufficient(path, timeframe):
-        df = pd.read_parquet(path)
-        return {"symbol": symbol, "timeframe": timeframe, "status": "cached", "rows": len(df), "path": str(path)}
+    entry = ohlcv_store.find_dataset(
+        DATA_DIR, symbol, timeframe, data_source="yfinance"
+    )
+    path = entry.path if entry is not None else out_path(symbol, timeframe)
+    if entry is not None and existing_is_sufficient(entry, timeframe):
+        frame = ohlcv_store.read_frame(entry, columns=["timestamp"])
+        return {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "status": "cached",
+            "rows": len(frame),
+            "path": str(path),
+        }
 
     yf_symbol = YF_SYMBOLS.get(symbol, symbol.replace("USDT", "-USD"))
     start = TIMEFRAME_DEFAULT_START.get(timeframe, "2026-04-19")

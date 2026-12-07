@@ -552,6 +552,28 @@ def test_detect_date_range_handles_case_insensitive_timestamp_column(tmp_path):
         bg._detect_date_range("BBB", "1d", str(data_dir))
 
 
+def test_detect_date_range_uses_the_dataset_the_engines_would_load(tmp_path):
+    """Grid date detection must resolve the same dataset ``find_dataset``
+    picks, not the alphabetically-first source (see
+    ``tests.test_runner_cli.test_detect_date_range_uses_the_dataset_the_engines_would_load``).
+    This test fails on the pre-fix code (``min(entries, key=path)``)."""
+    from shared import ohlcv_store
+    from tests.helpers import write_two_source_dataset
+
+    data_dir = tmp_path / "data"
+    write_two_source_dataset(
+        data_dir, "SPY", {"alpaca": ("2020-01-01", 250), "dukascopy": ("2022-01-01", 250)}
+    )
+
+    entry = ohlcv_store.find_dataset(data_dir, "SPY", "1d")
+    assert entry is not None
+    assert entry.source == "dukascopy"
+    assert bg._detect_date_range("SPY", "1d", str(data_dir)) == (
+        "2022-01-01",
+        "2022-09-07",
+    )
+
+
 def test_grid_tasks_carry_keep_indicators(tmp_path, monkeypatch):
     """CodeRabbit (cycle 2, major): run_backtest_grid must forward
     keep_indicators into each cell request instead of silently dropping it."""

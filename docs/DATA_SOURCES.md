@@ -18,9 +18,15 @@ $TRADING_DATA_DIR/ohlcv/<source>/<SYMBOL>/<SYMBOL>_<TF>_<segment>.parquet
 `asset_class`, `region`, and `source_symbol` are NOT path components — they
 live in the source's `manifest.json` entry for each symbol, next to the
 per-file `rows`/`first`/`last` statistics every reader resolves through
-`ohlcv_store.list_datasets` / `find_dataset` / `entry_for_path`. The store
+`ohlcv_store.list_datasets` / `find_dataset` / `find_datasets` /
+`load_dataset` / `entry_for_path`. The store
 normalizes `asset_class` and `region` to lowercase on both read and write,
-so every consumer sees one spelling.
+so every consumer sees one spelling. `load_dataset` is the single
+select+read seam (`find_dataset` + `read_frame` in one call) and
+`parquet_timestamp_bounds` / `timestamp_bounds_from_parquet` are the single
+row-group-statistics boundary readers behind `timestamp_bounds`
+(`stats_only`: statistics only, `None` when any row group lacks them) and
+the catalog/resume readers.
 
 Examples:
 

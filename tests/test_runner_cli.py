@@ -691,6 +691,68 @@ def test_detect_date_range_allows_single_day_overlap(tmp_path):
     )
 
 
+def test_detect_date_range_uses_the_dataset_the_engines_would_load(tmp_path):
+    """The auto-detected window must come from the dataset ``find_dataset``
+    picks, not from the alphabetically-first source.
+
+    SPY is stored under two sources: ``alpaca`` sorts first by path while
+    ``selection_rank`` prefers ``dukascopy``. Detecting the alpaca window
+    while the engine loads dukascopy produced an auto-detected range that
+    lay outside the bars actually backtested. This test fails on the
+    pre-fix code (``min(entries, key=path)``).
+    """
+    from shared import ohlcv_store
+    from tests.helpers import write_two_source_dataset
+
+    data_dir = tmp_path / "data"
+    write_two_source_dataset(
+        data_dir, "SPY", {"alpaca": ("2020-01-01", 250), "dukascopy": ("2022-01-01", 250)}
+    )
+
+    entry = ohlcv_store.find_dataset(data_dir, "SPY", "1d")
+    assert entry is not None
+    assert entry.source == "dukascopy"
+    assert runner_cli._detect_date_range(["SPY"], "1d", str(data_dir)) == (
+        "2022-01-01",
+        "2022-09-07",
+    )
+
+
+def test_detect_date_range_falls_back_to_any_stored_timeframe(tmp_path):
+    """The no-data-at-this-timeframe fallback is timeframe-agnostic by
+    contract: the best-ranked dataset at ANY stored timeframe still
+    contributes its window (the requested timeframe's own miss would
+    otherwise fabricate nothing and fail loudly)."""
+    import pandas as pd
+
+    from shared import ohlcv_store
+
+    data_dir = tmp_path / "data"
+    stamps = pd.date_range("2024-03-01", periods=10, freq="D", tz="UTC")
+    ohlcv_store.write_frame(
+        data_dir,
+        "test",
+        "AAA",
+        "1d",
+        pd.DataFrame(
+            {
+                "timestamp": stamps,
+                "open": [1.0] * 10,
+                "high": [1.0] * 10,
+                "low": [1.0] * 10,
+                "close": [1.0] * 10,
+                "volume": [1.0] * 10,
+            }
+        ),
+        asset_class="equities",
+    )
+
+    assert runner_cli._detect_date_range(["AAA"], "1h", str(data_dir)) == (
+        "2024-03-01",
+        "2024-03-10",
+    )
+
+
 class TestMaxPositionPctHelpSemantics:
     """Mutation hardening (F7/D12): the CLI help must pin the flag semantics."""
 

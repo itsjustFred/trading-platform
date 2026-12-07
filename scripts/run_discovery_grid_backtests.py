@@ -15,8 +15,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
-
 # isort: split
 
 # --- import-origin guard ---
@@ -57,32 +55,46 @@ def load_trials() -> list[dict[str, Any]]:
         return json.load(f)
 
 
-def data_path(symbol: str, timeframe: str) -> Path:
-    return ohlcv_store.data_path(DATA_DIR, "yfinance", symbol, timeframe)
-
-
 def wait_for_data(symbol: str, timeframe: str, timeout_seconds: int = 1800) -> tuple[bool, str]:
-    path = data_path(symbol, timeframe)
+    # A malformed trials entry (a timeframe the store does not spell) must be
+    # refused for THIS cell: ``find_dataset`` raises ``ValueError`` on it, and
+    # raising inside the poll would abort the whole grid run before its
+    # summary is written. The caller turns the reason into a skipped cell.
+    try:
+        ohlcv_store.find_dataset(DATA_DIR, symbol, timeframe, data_source="yfinance")
+    except ValueError as exc:
+        return False, f"invalid {symbol}/{timeframe}: {exc}"
+
     deadline = time.time() + timeout_seconds
     while time.time() < deadline:
-        if path.exists() and path.stat().st_size > 0:
+        entry = ohlcv_store.find_dataset(
+            DATA_DIR, symbol, timeframe, data_source="yfinance"
+        )
+        if entry is not None:
             try:
-                df = pd.read_parquet(path)
-                if len(df) > 0:
-                    return True, str(path)
+                df = ohlcv_store.read_frame(entry, columns=["timestamp"])
+                if not df.empty:
+                    return True, str(entry.path)
             except Exception:  # noqa: S110 - unreadable parquet is retried until the deadline
                 pass
         time.sleep(10)
+    entry = ohlcv_store.find_dataset(DATA_DIR, symbol, timeframe, data_source="yfinance")
+    path = entry.path if entry is not None else ohlcv_store.data_path(
+        DATA_DIR, "yfinance", symbol, timeframe
+    )
     return False, str(path)
 
 
 def date_bounds(symbol: str, timeframe: str) -> tuple[str, str]:
-    path = data_path(symbol, timeframe)
-    df = pd.read_parquet(path)
-    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
-    start = df["timestamp"].min().strftime("%Y-%m-%d")
-    end = df["timestamp"].max().strftime("%Y-%m-%d")
-    return start, end
+    entry = ohlcv_store.find_dataset(
+        DATA_DIR, symbol, timeframe, data_source="yfinance"
+    )
+    if entry is None:
+        raise FileNotFoundError(f"No yfinance dataset for {symbol}/{timeframe}")
+    bounds = ohlcv_store.dataset_bounds(entry)
+    if bounds is None:
+        raise ValueError(f"No timestamp bounds for {symbol}/{timeframe}")
+    return bounds[0].strftime("%Y-%m-%d"), bounds[1].strftime("%Y-%m-%d")
 
 
 def params_for(trial: dict[str, Any]) -> dict[str, Any]:
