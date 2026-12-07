@@ -940,10 +940,10 @@ def backtest_duration_days(start_date: str, end_date: str) -> int:
         end = end.replace(tzinfo=timezone.utc)
     else:
         end = end.astimezone(timezone.utc)
-    try:
-        span = (end - start).days
-    except Exception:  # except-kind: best-effort - bad dates yield duration_days=0
-        return 0
+    # No guard around the subtraction: both operands are timezone-aware
+    # datetimes at this point, so ``end - start`` cannot raise. The parse
+    # failures this function must degrade from were caught above.
+    span = (end - start).days
     # Inverted bounds are a configuration error, not a negative duration:
     # ``duration_days`` is reported in the viewer and read by consumers that
     # treat it as a measured span, so it never goes negative. RUN-D03 forbids

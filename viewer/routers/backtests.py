@@ -2932,7 +2932,14 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
                     # "Saved to:" line was parsed. The import is idempotent,
                     # so a child that wrote its row correctly is untouched.
                     if output_path:
-                        output_path, backtest_id = _vh._resolve_backtest_output_id(output_path)
+                        # Merge rather than overwrite: _resolve_backtest_output_id
+                        # refuses a non-artifact payload with ("", ""), and
+                        # blanking the tracked values here would lose the path
+                        # the stdout loop already recorded. _update_saved_backtest
+                        # keeps the previous value when the new one is empty.
+                        output_path, backtest_id = _vh._update_saved_backtest(
+                            output_path, output_path, backtest_id
+                        )
                     result_payload = {
                         "output_path": output_path or None,
                         "backtest_id": backtest_id or None,
@@ -3548,7 +3555,9 @@ async def run_backtest_signals(payload: BacktestRunSignalsRequest) -> dict[str, 
 
                 report_stage(handle, percent=96.0, message=_vh.SAVING_RESULTS_MESSAGE)
                 _vh.BACKTESTS_DIR.mkdir(parents=True, exist_ok=True)
-                output_path = _vh.BACKTESTS_DIR / f"{result.meta.id}.trades.json"
+                output_path = backtest_store.artifact_path(
+                    result.meta.id, backtests_dir=_vh.BACKTESTS_DIR
+                ) or (_vh.BACKTESTS_DIR / f"{result.meta.id}.trades.json")
                 try:
                     backtest_store.save(result, path=output_path)
                 except backtest_store.BacktestSqlitePersistError as exc:
@@ -3563,6 +3572,13 @@ async def run_backtest_signals(payload: BacktestRunSignalsRequest) -> dict[str, 
                         exc,
                         exc_info=True,
                     )
+                else:
+                    # Best-effort back-fill, exactly like the run task's finish
+                    # path: if the row write above failed, retry the import so
+                    # the replay is not absent from the list and the equity
+                    # preview until the next restart. Idempotent, so a run that
+                    # wrote its row correctly is untouched.
+                    _vh._import_artifact_row(result)
                 _vh._upsert_backtest_meta_cache(result.meta.id)
                 compact_result = {
                     "output_path": str(output_path),
