@@ -305,13 +305,12 @@ def test_restore_json_backups_targets_the_stores_own_corpus_dir(
 def test_restore_json_backups_removes_artifacts_the_snapshot_never_had(
     isolated_db, monkeypatch, tmp_path
 ):
-    """"Previous corpus restored" must mean exactly the previous corpus.
+    """The opt-in sweep drops what the snapshot never had.
 
-    The restore copies the snapshot back; a JSON artifact written after the
-    snapshot (a failed strategy's leftover, or a partial success before the
-    whole batch failed) is not in the backup, so leaving it in place leaves
-    the corpus with an entry the backup never had — one the next startup
-    migration imports.
+    ``drop_unsnapshotted`` is passed only from ``_restore_empty_run``, where
+    the purge ran first so anything left in the corpus was written by the
+    failed run. A manual restore must not get it (see
+    ``test_manual_restore_keeps_post_snapshot_artifacts``).
     """
     from scripts import regenerate_backtests as script
 
@@ -324,12 +323,73 @@ def test_restore_json_backups_removes_artifacts_the_snapshot_never_had(
     # Written after the snapshot: a failed strategy's leftover artifact.
     (backtests_dir / "bt-failed-orphan.trades.json").write_text("{}", encoding="utf-8")
 
-    restored = script._restore_json_backups(backtests_dir, backup_dir)
+    restored = script._restore_json_backups(
+        backtests_dir, backup_dir, drop_unsnapshotted=True
+    )
 
     assert restored == 1
     assert sorted(path.name for path in backtests_dir.glob("*.trades.json")) == [
         "bt-seed.trades.json"
     ]
+
+
+def test_manual_restore_keeps_post_snapshot_artifacts(isolated_db, monkeypatch, tmp_path):
+    """The documented manual restore must not unlink artifacts made since the snapshot.
+
+    ``restore_backups`` is the manual entry point (the module docstring names
+    it), and an operator may restore an *older* snapshot days after the fact.
+    Every backtest created since then has its JSON artifact deleted from SQLite
+    by the SQLite half of the restore, so the artifact is the last copy — a
+    blanket unlink there is permanent data loss, and it is not needed: the
+    regeneration purge runs before the snapshot, so ``_restore_empty_run`` is
+    the only caller that needs the corpus emptied, and it passes the opt-in
+    sweep instead.
+    """
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir(parents=True)
+    backup_dir = tmp_path / "backup"
+    (backup_dir / "backtests").mkdir(parents=True)
+    (backup_dir / "backtests" / "bt-old.trades.json").write_text("{}", encoding="utf-8")
+    # Created after the snapshot was taken.
+    (backtests_dir / "bt-new-since-snapshot.trades.json").write_text("{}", encoding="utf-8")
+
+    sqlite_restored, json_restored = script.restore_backups(
+        backup_dir, data_dir=tmp_path
+    )
+
+    assert (sqlite_restored, json_restored) == (0, 1)
+    # The post-snapshot artifact survives, and the snapshot's file is back.
+    assert sorted(path.name for path in backtests_dir.glob("*.trades.json")) == [
+        "bt-new-since-snapshot.trades.json",
+        "bt-old.trades.json",
+    ]
+
+
+def test_restore_empty_run_sweeps_artifacts_the_snapshot_never_had(
+    isolated_db, monkeypatch, tmp_path
+):
+    """The automatic restore of a fully failed run does empty the corpus.
+
+    The purge already ran, so anything still in ``BACKTESTS_DIR`` at that
+    point was written by the run that just failed and is not in the snapshot.
+    That is the one caller allowed to drop it.
+    """
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir(parents=True)
+    (backtests_dir / "bt-failed-orphan.trades.json").write_text("{}", encoding="utf-8")
+
+    swept = script._restore_json_backups(
+        backtests_dir,
+        tmp_path / "no-such-backup",
+        drop_unsnapshotted=True,
+    )
+
+    assert swept == 0
+    assert list(backtests_dir.glob("*.trades.json")) == []
 
 
 def test_regenerate_sqlite_failure_leaves_no_orphan_artifact(

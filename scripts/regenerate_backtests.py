@@ -453,28 +453,43 @@ def _corpus_json_dir(data_dir: Path) -> Path:
     return backtests_dir_for_data_dir(data_dir)
 
 
-def _restore_json_backups(backtests_dir: Path, backup_dir: Path) -> int:
-    """Copy the snapshotted artifacts back and drop what the snapshot never had.
+def _restore_json_backups(
+    backtests_dir: Path,
+    backup_dir: Path,
+    *,
+    drop_unsnapshotted: bool = False,
+) -> int:
+    """Copy the snapshotted artifacts back; optionally drop the rest.
 
-    The corpus was purged before the run, so restoring means putting the
-    snapshot state back exactly: artifacts written after the snapshot (a
-    failed strategy's leftover) are not in the backup and must not survive,
-    or the restored corpus carries a backtest the snapshot never held — which
-    the next startup migration imports.
+    By default nothing is unlinked: ``restore_backups`` is the documented
+    *manual* entry point, and an operator restoring an older snapshot days
+    later must not lose the backtests created since — the SQLite half of the
+    restore already drops those rows, so the artifact is the last copy, and a
+    blanket unlink here is permanent data loss.
+
+    ``drop_unsnapshotted`` removes every ``*.trades.json`` the snapshot does
+    not name. Only ``_restore_empty_run`` passes it, and only because the
+    purge ran before the snapshot: at that point anything left in the corpus
+    was written by the run that just failed, and letting it survive would put
+    a backtest the run never produced into the restored corpus. A failed
+    strategy also unlinks its own artifact (see :func:`_run_strategy`), so the
+    sweep is a backstop, not the primary mechanism.
     """
     source_dir = backup_dir / "backtests"
     if not source_dir.exists():
-        return 0
+        if not drop_unsnapshotted:
+            return 0
+        snapshoted_names: set[str] = set()
+    else:
+        snapshoted_names = {entry.name for entry in source_dir.glob(TRADES_JSON_GLOB)}
     backtests_dir.mkdir(parents=True, exist_ok=True)
-    snapshoted_names = {entry.name for entry in source_dir.glob(TRADES_JSON_GLOB)}
-    for stale in sorted(backtests_dir.glob(TRADES_JSON_GLOB)):
-        if stale.name not in snapshoted_names:
-            # Named, not silent: the purge ran before the snapshot's restore,
-            # so anything left here was written by the failed run. If a drifted
-            # root ever pointed this at a live corpus, the log says which files
-            # went.
-            print(f"Removing artifact the snapshot does not hold: {stale}")
-            stale.unlink()
+    if drop_unsnapshotted:
+        for stale in sorted(backtests_dir.glob(TRADES_JSON_GLOB)):
+            if stale.name not in snapshoted_names:
+                # Named, not silent: if a drifted root ever pointed this at a
+                # live corpus, the log says which files went.
+                print(f"Removing artifact the snapshot does not hold: {stale}")
+                stale.unlink()
     restored = 0
     for path in sorted(source_dir.glob(TRADES_JSON_GLOB)):
         shutil.copy2(path, backtests_dir / path.name)
@@ -534,8 +549,18 @@ def _find_backup_db(resolved_backup_dir: Path) -> Path | None:
     )
 
 
-def restore_backups(backup_dir: Path, *, data_dir: Path | None = None) -> tuple[int, int]:
-    """Restore a regeneration backup into ``data_dir``. Returns (sqlite, json) counts."""
+def restore_backups(
+    backup_dir: Path,
+    *,
+    data_dir: Path | None = None,
+    drop_unsnapshotted: bool = False,
+) -> tuple[int, int]:
+    """Restore a regeneration backup into ``data_dir``. Returns (sqlite, json) counts.
+
+    Artifacts the snapshot does not name survive unless ``drop_unsnapshotted``
+    is set, which only :func:`_restore_empty_run` does (see
+    :func:`_restore_json_backups`).
+    """
     resolved_backup_dir = _validate_backup_dir(backup_dir)
     resolved_data_dir = data_dir if data_dir is not None else DATA_DIR
     db_path = _db_path_for_data_dir(resolved_data_dir, require_exists=False)
@@ -551,7 +576,9 @@ def restore_backups(backup_dir: Path, *, data_dir: Path | None = None) -> tuple[
         _restore_sqlite_backup(db_path, backup_db)
         sqlite_restored = 1
     corpus_dir = _corpus_json_dir(resolved_data_dir)
-    json_restored = _restore_json_backups(corpus_dir, resolved_backup_dir)
+    json_restored = _restore_json_backups(
+        corpus_dir, resolved_backup_dir, drop_unsnapshotted=drop_unsnapshotted
+    )
     return sqlite_restored, json_restored
 
 
@@ -916,7 +943,7 @@ def _restore_empty_run(
     """Put the previous corpus back when not a single strategy regenerated."""
     try:
         restored_sqlite, restored_json = restore_backups(
-            resolved_backup_dir, data_dir=DATA_DIR
+            resolved_backup_dir, data_dir=DATA_DIR, drop_unsnapshotted=True
         )
     except Exception as exc:
         # The purge already ran: never let a failed restore fail silently —
