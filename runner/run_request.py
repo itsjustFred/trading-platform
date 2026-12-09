@@ -142,8 +142,7 @@ def build_backtest_config(
         # without re-imposing an aggregate cap, so a declared fixed-risk
         # ceiling would bind per symbol, never to the basket. ``JobSpec``
         # refuses the same combination at spec validation; this seam refuses
-        # it for every other caller (defence in depth, like the
-        # ``rules.loss_breaker`` check in ``expand_jobs``).
+        # it for every other caller (defence in depth).
         raise ValueError(
             "fixed_risk_max_total_exposure/fixed_risk_max_positions cannot "
             "be set on a multi-symbol run: each symbol is sized by its own "
