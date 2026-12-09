@@ -325,6 +325,9 @@ def test_the_base_adapter_declares_no_pending_capability_by_default() -> None:
         async def connect(self) -> None:
             return None
 
+        async def disconnect(self) -> None:
+            return None
+
         async def submit_order(self, signal, *, qty=None) -> str:
             return "no-op"
 
