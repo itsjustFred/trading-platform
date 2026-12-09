@@ -228,7 +228,6 @@ def test_a_boolean_close_refuses_the_same_way_under_a_latched_breaker():
         daily_breached=True,
     )
     engine.equity = 9_000.0
-    assert engine._loss_breaker_refuses_entry() is True
     row = pd.Series(
         {
             "timestamp": pd.Timestamp("2024-01-01T00:00:00Z"),
@@ -240,6 +239,7 @@ def test_a_boolean_close_refuses_the_same_way_under_a_latched_breaker():
         },
         dtype=object,
     )
+    assert engine._loss_breaker_refuses_entry(row) is True
     with pytest.raises(ValueError, match="close must be a price"):
         engine._create_order(row, 0, "LONG")
     # The refusal counter did not move: the malformed bar never reached the
@@ -802,12 +802,14 @@ def test_drawdown_then_daily_latches_count_one_trip_each():
     assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 2
 
 
-def test_validate_config_refuses_a_ruled_multi_symbol_run():
-    # ``NativeAdapter.validate_config`` is the pre-run seam ``run_job``
-    # calls — the same single-symbol refusal ``run()`` raises must be
-    # reported there too, or a validate-only caller gets a config ``run``
-    # would refuse after work has been done.
-    from runner.engines.contract import LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE
+def test_validate_config_accepts_a_ruled_multi_symbol_run():
+    # #603: ``rules.loss_breaker`` on a multi-symbol run is no longer a
+    # config error — ``NativeAdapter`` evaluates the ACCOUNT scope on the
+    # shared-equity replay (each engine keeps its per-symbol scope too,
+    # like live gating account then deployment). ``validate_config`` must
+    # not report the old single-symbol refusal; the account-level
+    # behaviour itself is pinned in
+    # ``tests/test_backtest_account_loss_breaker.py``.
     from runner.engines.native_adapter import NativeAdapter
     from tests.builders import make_backtest_config
 
@@ -821,23 +823,7 @@ def test_validate_config_refuses_a_ruled_multi_symbol_run():
         risk_per_trade_pct=0.01,
         rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
     )
-    errors = NativeAdapter().validate_config(config)
-    assert LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE in errors
-    # A single-symbol ruled config — and a rule-free multi-symbol one —
-    # produce no such error.
-    single = make_backtest_config(
-        strategy_name="one_symbol",
-        symbols=["AAA"],
-        timeframe="1h",
-        start_date="2024-01-01",
-        end_date="2024-01-03",
-        initial_capital=100_000.0,
-        risk_per_trade_pct=0.01,
-        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
-    )
-    assert LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE not in NativeAdapter().validate_config(
-        single
-    )
+    assert NativeAdapter().validate_config(config) == []
 
 
 # ─── Engine that cannot apply rules ──────────────────────────────────────────
@@ -950,7 +936,7 @@ def test_an_unusable_baseline_never_latches_and_the_gate_fails_closed():
     assert engine._loss_breaker_series.daily_breached is False
     assert engine._loss_breaker_series.drawdown_breached is False
     assert engine._loss_breaker_trips == 0
-    assert engine._loss_breaker_refuses_entry() is True
+    assert engine._loss_breaker_refuses_entry(row) is True
 
 
 def test_a_post_fill_flatten_before_the_first_curve_point_logs_info(caplog):
@@ -1211,19 +1197,27 @@ def test_the_engine_itself_refuses_a_ruled_multi_symbol_config():
     TradeEngine(make_backtest_config(symbols=["AAA"], **base), symbol="AAA")
 
 
-def test_multi_symbol_loss_breaker_rule_is_refused():
-    # Each symbol's engine measures the breaker on its OWN equity curve
-    # against the FULL initial_capital, so on a portfolio the per-symbol
-    # approximation under-trips — three symbols each down 2 % is a 6 %
-    # account loss with no trip, while live's limits bind per account.
-    # Until an account-level breaker on the shared-equity replay exists
-    # (#603), the adapter refuses the ruled multi-symbol run
-    # as a config error rather than report an optimistic backtest as live
-    # parity. The refusal fires before any data is loaded, so no OHLCV
-    # fixtures are needed here.
+def test_multi_symbol_loss_breaker_rule_runs_the_account_scope(tmp_path):
+    # #603: the ruled multi-symbol run is no longer refused — the adapter
+    # evaluates the ACCOUNT scope on the shared-equity replay (covered
+    # end-to-end in ``tests/test_backtest_account_loss_breaker.py``). What
+    # this pins is the seam itself: ``run()`` gets PAST config validation
+    # and fails only on the missing data fixture, never on the old
+    # single-symbol refusal.
+    from runner.engines.contract import LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE
     from runner.engines.native_adapter import NativeAdapter
     from tests.builders import make_backtest_config
 
+    strategy_path = tmp_path / "strategy.py"
+    strategy_path.write_text(
+        "import pandas as pd\n\n"
+        "def generate_signals(df, params):\n"
+        "    out = pd.DataFrame(index=df.index)\n"
+        "    out['entries'] = False\n"
+        "    out['exits'] = False\n"
+        "    out['direction'] = 'LONG'\n"
+        "    return out\n"
+    )
     config = make_backtest_config(
         strategy_name="two_symbol_decline",
         symbols=["AAA", "BBB"],
@@ -1233,22 +1227,33 @@ def test_multi_symbol_loss_breaker_rule_is_refused():
         initial_capital=100_000.0,
         risk_per_trade_pct=0.01,
         rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+        data_dir=str(tmp_path),
     )
     adapter = NativeAdapter()
-    with pytest.raises(ValueError, match=r"loss_breaker.*single-symbol"):
-        adapter.run(config, "unused_strategy.py")
+    with pytest.raises(Exception) as run_error:
+        adapter.run(config, str(strategy_path))
+    assert LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE not in str(run_error.value)
 
 
-def test_multi_symbol_run_with_a_disabled_loss_breaker_is_still_refused():
-    # The refusal is about the CONFIGURED rule, not about it being armed:
-    # a ``loss_breaker: {enabled: false}`` block still observes one
-    # per-symbol series and would still report per-symbol trip counters
-    # on a portfolio — the misleading account-level aggregate the refusal
-    # exists to prevent. ``NativeAdapter`` therefore refuses any ruled
-    # multi-symbol run, enabled or not, before any data is loaded.
+def test_multi_symbol_run_with_a_disabled_loss_breaker_also_runs(tmp_path):
+    # ``enabled: false`` observes without gating — the account scope is
+    # still built and published (see the disabled-scope test in
+    # ``tests/test_backtest_account_loss_breaker.py``), so the run is
+    # accepted exactly like the armed one.
+    from runner.engines.contract import LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE
     from runner.engines.native_adapter import NativeAdapter
     from tests.builders import make_backtest_config
 
+    strategy_path = tmp_path / "strategy.py"
+    strategy_path.write_text(
+        "import pandas as pd\n\n"
+        "def generate_signals(df, params):\n"
+        "    out = pd.DataFrame(index=df.index)\n"
+        "    out['entries'] = False\n"
+        "    out['exits'] = False\n"
+        "    out['direction'] = 'LONG'\n"
+        "    return out\n"
+    )
     config = make_backtest_config(
         strategy_name="two_symbol_decline",
         symbols=["AAA", "BBB"],
@@ -1258,10 +1263,12 @@ def test_multi_symbol_run_with_a_disabled_loss_breaker_is_still_refused():
         initial_capital=100_000.0,
         risk_per_trade_pct=0.01,
         rules={"loss_breaker": {"enabled": False}},
+        data_dir=str(tmp_path),
     )
     adapter = NativeAdapter()
-    with pytest.raises(ValueError, match=r"loss_breaker.*single-symbol"):
-        adapter.run(config, "unused_strategy.py")
+    with pytest.raises(Exception) as run_error:
+        adapter.run(config, str(strategy_path))
+    assert LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE not in str(run_error.value)
 
 
 def test_multi_symbol_run_without_loss_breaker_still_runs(tmp_path):
@@ -1518,3 +1525,107 @@ def test_adapter_refuses_a_ruled_run_that_publishes_only_some_counters(
     adapter = native_adapter.NativeAdapter()
     with pytest.raises(RuntimeError, match="loss_breaker"):
         adapter.run(config, str(strategy_path))
+
+
+def test_flatten_refreshes_curve_point_on_end_of_bar_latch():
+    # Mutation #13: removed _refresh_loss_breaker_curve_point after
+    # per-symbol flatten. On an end-of-bar latch, the curve point is
+    # already appended pre-flatten; without the refresh it keeps the
+    # pre-flatten equity. The existing tests only check terminal equity
+    # (appended by _update_equity post-observation).
+    # Trigger a latch on the end-of-bar observation (via fees on a close
+    # exit), verify the curve point for that bar equals post-flatten equity.
+    closes = [100.0] * 10
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        out = pd.DataFrame(index=df.index)
+        out["entries"] = False
+        out["exits"] = False
+        out["direction"] = "LONG"
+        out.loc[0, "entries"] = True
+        out.loc[5, "entries"] = True
+        out.loc[5, "exits"] = True
+        return out
+
+    result = _engine(
+        rules={
+            "loss_breaker": {
+                "daily_loss_fraction": 0.05,
+                "flatten_on_trip": True,
+            }
+        },
+        parameters={
+            "fees": "zero",
+            "fee_flat_per_trade": 6000.0,
+            "slippage": "none",
+        },
+        # "close" fills the signal exit on bar 5 itself so its fees
+        # land inside bar 5's end-of-bar observation (the default
+        # "next_open" would book them on bar 6, after the latch).
+        signal_exit_fill="close",
+    ).run(_frame(closes), strategy_fn)
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 1
+    # Only the bar-0 position traded: it exited on bar 5's signal. The
+    # bar-5 MARKET entry was dropped unfilled — it must NOT open a
+    # position at bar 6's open.
+    assert len(result.trades) == 1
+    assert result.trades[0].entry_time == "2024-01-01T01:00:00+00:00"
+    assert result.trades[0].exits[-1].reason == "signal"
+    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 0
+    # The curve point for bar 5 must equal the post-flatten equity
+    bar5_time = pd.Timestamp("2024-01-01T06:00:00+00:00")
+    bar5_point = next(p for p in result.equity_curve if pd.Timestamp(p.time) == bar5_time)
+    expected_equity = 100_000.0 + result.trades[0].net_pnl
+    assert bar5_point.equity == pytest.approx(expected_equity, abs=0.01)
+
+
+@pytest.mark.parametrize(
+    "field, bad_value, expected_msg",
+    [
+        (
+            "daily_loss_fraction",
+            1.5,
+            r"daily_loss_fraction.*must be in \(0, 1\]",
+        ),
+        ("enabled", "yes", "enabled must be boolean"),
+    ],
+)
+def test_resolve_loss_breaker_rule_strict_parsers_reject_invalid(field, bad_value, expected_msg):
+    # Mutations #24/#25: removed strict_fraction/strict_bool for
+    # daily_loss_fraction/enabled. The resolver re-parses through
+    # shared.loss_breaker's strict parsers as defense-in-depth against
+    # configs that bypass pydantic validation. Pydantic already bounds
+    # the fields, so a valid config never exercises the strict parsers.
+    # Test with a LossBreakerRule constructed bypassing pydantic (via
+    # model_construct) carrying an invalid value.
+    from runner.engines.rules import LossBreakerRule, resolve_loss_breaker_rule
+
+    kwargs = {
+        "enabled": True,
+        "daily_loss_fraction": 0.05,
+        "max_drawdown_fraction": 0.20,
+        "flatten_on_trip": False,
+    }
+    kwargs[field] = bad_value
+    rule = LossBreakerRule.model_construct(**kwargs)
+    with pytest.raises(ValueError, match=expected_msg):
+        resolve_loss_breaker_rule(rule)
+
+
+def test_resolve_loss_breaker_rule_refuses_an_unwired_rule_field(monkeypatch):
+    # Pre-mortem on #634: one resolver feeds every scope (single-symbol
+    # engine, account schedule). A knob added to ``LossBreakerRule`` but not
+    # applied here would be silently ignored on every scope — it must fail
+    # loudly instead. Today's model is fully consumed.
+    from runner.engines import rules as rules_module
+    from runner.engines.rules import LossBreakerRule, resolve_loss_breaker_rule
+
+    rule = LossBreakerRule(daily_loss_fraction=0.05)
+    resolve_loss_breaker_rule(rule)
+    monkeypatch.setattr(
+        rules_module,
+        "_LOSS_BREAKER_RESOLVED_FIELDS",
+        rules_module._LOSS_BREAKER_RESOLVED_FIELDS - {"flatten_on_trip"},
+    )
+    with pytest.raises(ValueError, match="flatten_on_trip"):
+        resolve_loss_breaker_rule(rule)
