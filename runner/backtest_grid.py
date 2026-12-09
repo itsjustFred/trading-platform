@@ -45,8 +45,7 @@ from runner.job_grid import ROUTING_MARKERS, log_pin_fallback, probe_cell_job_sp
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
 from runner.stats import EXECUTION_CONTEXT_CELL_KEPT_KEYS, merge_canonical_stats
-from shared import ohlcv_store
-from shared.backtest_store import save_result_to_sqlite
+from shared import backtest_store, ohlcv_store
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
 from shared.logging import ensure_log_dir, get_logger
 from shared.models import BacktestResult, StrategyType
@@ -233,19 +232,25 @@ def _detect_date_range(symbol: str, timeframe: str, data_dir: str) -> tuple[str,
     several symbols on top of the same parquet scan). Kept here so grid cells
     resolve dates without importing runner.cli; both share the loud-failure
     contract (F19): no fabricated range may ever flow into a backtest.
+
+    Detection ranks datasets like ``find_dataset`` does; a caller's
+    ``--data-source`` filter is not applied here (it was not applied before
+    either), so with that flag set the detected window can still describe a
+    different source than the one the engines load.
     """
     data_root = Path(data_dir) if data_dir else DATA_DIR
     ohlcv_root = ohlcv_store.store_root(data_root)
-    entries = ohlcv_store.list_datasets(data_root, symbol=symbol, timeframe=timeframe)
-    if not entries:
-        # Same fallback as the old scan: any timeframe stored for the symbol.
-        entries = ohlcv_store.list_datasets(data_root, symbol=symbol)
-    if not entries:
+    entry = ohlcv_store.find_dataset(data_root, symbol, timeframe)
+    if entry is None:
+        # Same fallback as the old scan: the best-ranked dataset at any
+        # timeframe still contributes a covered period.
+        candidates = ohlcv_store.find_datasets(data_root, symbol)
+        entry = candidates[0] if candidates else None
+    if entry is None:
         raise ValueError(
             f"No OHLCV data found for {symbol}/{timeframe} under {ohlcv_root}; "
             "refusing to fabricate a backtest date range"
         )
-    entry = min(entries, key=lambda item: item.path.as_posix())
     bounds = ohlcv_store.dataset_bounds(entry)
     if bounds is None:
         # Same contract as runner.cli._detect_date_range: a dataset without
@@ -779,10 +784,12 @@ def _finalize_cell_artifact(
     *,
     start_date: str,
     end_date: str,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], bool]:
     """Stamp identity/provenance, attach equity and stats, persist the artifact.
 
-    Returns the cell identity the grid row reports.
+    Returns the cell identity the grid row reports and whether the SQLite
+    row landed (``False`` only when the artifact saved but the row did not;
+    a skipped SQLite write counts as persisted, like main's cell path).
     """
     backtest_result.meta.id = build_run_id(request.strategy, request.symbol, request.timeframe)
     if not request.keep_indicators:
@@ -827,13 +834,16 @@ def _finalize_cell_artifact(
     merge_canonical_stats(backtest_result)
     # Save to the exact path the cell record reports (result["output"]), so the
     # persisted artifact and the grid row can never diverge.
-    backtest_result.save(output_path_for(request.output_dir, backtest_result.meta.id))
-    if request.save_sqlite:
-        try:
-            save_result_to_sqlite(backtest_result)
-        except Exception as exc:  # except-kind: best-effort - SQLite persist is best-effort
-            logger.warning("Could not persist grid cell to SQLite: %s", exc, exc_info=True)
-    return identity
+    try:
+        backtest_store.save(
+            backtest_result,
+            path=output_path_for(request.output_dir, backtest_result.meta.id),
+            sqlite=request.save_sqlite,
+        )
+    except backtest_store.BacktestSqlitePersistError as exc:
+        logger.warning("Could not persist grid cell to SQLite: %s", exc, exc_info=True)
+        return identity, False
+    return identity, True
 
 
 def _resolve_cell_dates(request: CellRequest, normalized_timeframe: str) -> tuple[str, str]:
@@ -931,7 +941,7 @@ def _run_backtest_in_process_body(
             start_date=start_date,
             end_date=end_date,
         )
-    identity = _finalize_cell_artifact(
+    identity, sqlite_persisted = _finalize_cell_artifact(
         backtest_result,
         request,
         routing,
@@ -941,6 +951,10 @@ def _run_backtest_in_process_body(
 
     return {
         "grid_identity": identity["fingerprint"],
+        # A cell whose JSON landed but whose row did not is not a failure —
+        # the corpus scripts treat the same error as one — but the caller
+        # cannot tell from status/returncode alone, so the flag rides along.
+        "sqlite_persisted": sqlite_persisted,
         **({"auto_downloaded_data": downloaded} if downloaded else {}),
         # Marks the DEGRADED case only: a spec was built and its pin
         # failed mid-run, so this cell ran unpinned. Cells that were

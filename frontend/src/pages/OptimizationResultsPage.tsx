@@ -38,9 +38,14 @@ function formatComparisonValue(
     return `$${value.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
   }
   if (["cagr", "win_rate", "max_drawdown_pct"].includes(key)) {
-    return `${(
-      toPercentPointsForKey("optimization_panel_stats", key as "cagr", value) ?? 0
-    ).toFixed(2)}%`;
+    const points = toPercentPointsForKey(
+      "optimization_panel_stats",
+      key as "cagr",
+      value,
+    );
+    // A non-finite stat (NaN/Infinity) is unknown, not 0% (G22).
+    if (points == null) return "—";
+    return `${points.toFixed(2)}%`;
   }
   if (key === "total_trades") {
     return value.toFixed(0);

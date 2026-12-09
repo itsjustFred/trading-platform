@@ -1238,8 +1238,10 @@ class TestViewerSlippageWiring:
         monkeypatch.setattr(
             viewer.routers.backtests, "SignalReplayAdapter", _FakeAdapter
         )
+        import shared.backtest_store as backtest_store
+
         monkeypatch.setattr(
-            viewer.http_helpers, "save_result_to_sqlite", lambda _r: None
+            backtest_store, "save_result_to_sqlite", lambda _r: None
         )
         monkeypatch.setattr(
             viewer.http_helpers, "_upsert_backtest_meta_cache", lambda _i: None
