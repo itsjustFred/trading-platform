@@ -35,7 +35,7 @@ from __future__ import annotations
 import math
 from bisect import bisect_right
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import pandas as pd
@@ -272,7 +272,10 @@ def first_gating_divergence(
     mark-to-market curve depend only on the past — so two passes gated
     identically before bar ``T`` trade identically before ``T``, and the
     divergence point of consecutive passes must move strictly later each
-    pass. ``NativeAdapter`` uses that as its progress measure: a pass
+    pass. Nothing a gate decision at ``T`` causes is observed at ``T``: an
+    entry it allows fills at ``T+1`` at the earliest, and the costs of a
+    ``flatten_on_trip`` close at ``T`` are observed just after ``T``
+    (``_post_flatten_exit_legs``). ``NativeAdapter`` uses that as its progress measure: a pass
     whose divergence does not move later is genuine non-convergence (a
     gate that flips itself at the same bar), not a slow run.
     """
@@ -290,6 +293,46 @@ def first_gating_divergence(
                     earliest = old[0]
                 break
     return earliest
+
+
+#: How far after its bar a ``flatten_on_trip`` exit leg is observed. Any
+#: positive offset works: it only has to sort after the bar's own mark and
+#: before the next bar (``observation_index_at`` maps the next bar to the
+#: freshest observation at or before it, which is then this one).
+_POST_FLATTEN_OFFSET = pd.Timedelta(microseconds=1)
+
+
+def _post_flatten_exit_legs(trades: Sequence[Trade]) -> list[Trade]:
+    """Observe ``flatten_on_trip`` exits just AFTER the bar that latched.
+
+    A latch at bar T flattens every symbol at T's close, stamping those
+    exit legs T. Observed at T, their exit costs would land in the very
+    observation that latched — a second latch kind could appear at T in
+    the next pass, the passes' divergence could stay at T, and a run with
+    a fixed point would fail as non-convergent (#634 NB1). The single-symbol
+    rule judges its latch on the pre-flatten mark and books the flatten
+    afterwards; this keeps the account scope on the same order: the mark
+    at T decides the latch, the flatten's costs are a later observation.
+    The trades themselves (and the reporting curve) are untouched.
+    """
+    shifted: list[Trade] = []
+    for trade in trades:
+        if not any(leg.reason == "loss_breaker" for leg in trade.exits):
+            shifted.append(trade)
+            continue
+        exits = [
+            replace(
+                leg,
+                time=(
+                    _utc(pd.Timestamp(leg.time)) + _POST_FLATTEN_OFFSET
+                ).isoformat(),
+            )
+            if leg.reason == "loss_breaker"
+            else leg
+            for leg in trade.exits
+        ]
+        shifted.append(replace(trade, exits=exits))
+    return shifted
 
 
 def build_account_loss_breaker_schedule(
@@ -312,7 +355,7 @@ def build_account_loss_breaker_schedule(
     quantities, realized + unrealized at each bar's close mark).
     """
     curve, _unmarked = build_mark_to_market_curve(
-        trades,
+        _post_flatten_exit_legs(trades),
         closes,
         initial_capital,
         start_time=start_time,

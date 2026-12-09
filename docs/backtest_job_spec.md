@@ -327,7 +327,11 @@ shared-equity replay builds the account schedule, and the engines re-run
 with that gate injected until the gate's decisions on the run's own bar
 timelines reproduce themselves (a fixed point). The iteration is causal,
 so consecutive passes agree for strictly longer each pass
-(`runner/engines/account_loss_breaker.py::first_gating_divergence`); the
+(`runner/engines/account_loss_breaker.py::first_gating_divergence`) —
+nothing a gate decision at bar T causes is observed at T: an allowed
+entry fills at T+1 at the earliest, and a `flatten_on_trip` close at T
+is judged on the pre-flatten mark, its costs observed just after T
+(`runner/engines/account_loss_breaker.py::_post_flatten_exit_legs`); the
 pass count grows with the number of latches that move later trades (a
 month of frequent daily latches can take six or more passes). A pass
 whose divergence from the previous one does not move later is a hard
