@@ -56,7 +56,8 @@ from runner.job import (
     run_job,
 )
 from shared import ohlcv_store
-from shared.backtest_store import save_result_to_sqlite
+from shared import backtest_store as _backtest_store
+from shared.backtest_store import BACKTESTS_DIR
 from shared.constants import DATA_DIR
 from shared.logging import get_logger
 from shared.models import BacktestResult, StrategyType
@@ -75,8 +76,10 @@ logger = get_logger("runner")
 #: Where the persisted ``*.trades.json`` lands — the same directory
 #: ``viewer`` scans for backtest artifacts. The viewer passes its own
 #: ``BACKTESTS_DIR`` explicitly so a child resolving a different ``DATA_DIR``
-#: cannot scatter results outside the tree the UI reads.
-BACKTESTS_DIR = DATA_DIR / "backtests"
+#: cannot scatter results outside the tree the UI reads. It is the store's
+#: own constant, not a second definition: the store owns the artifact
+#: directory, and re-deriving it here is exactly the split
+#: ``BacktestStore`` exists to remove (#284 / S04).
 
 
 def _registry_strategy(
@@ -459,10 +462,16 @@ def run_spec_backtest(
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         safe_name = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in name) or "backtest"
         output_path = safe_join(out_dir, f"{safe_name}_{timestamp}.trades.json")
-        result.save(output_path)
+        # The store owns the artifact+SQLite pair, so this child writes it the
+        # same way ``runner.cli cmd_run`` does: artifact first, then the row.
+        # A SQLite failure (most plausibly a lock held by the viewer process
+        # that dispatched us) is best-effort — the artifact is on disk and the
+        # viewer's run task imports the row on the finish path — so the typed
+        # error is caught and warned about rather than failing a run that
+        # succeeded.
         try:
-            save_result_to_sqlite(result)
-        except Exception as exc:  # except-kind: best-effort - SQLite persist is best-effort
+            _backtest_store.save(result, path=output_path)
+        except _backtest_store.BacktestSqlitePersistError as exc:
             logger.warning("Could not persist backtest to SQLite: %s", exc, exc_info=True)
         logger.info("Saved to: %s", output_path)
         if progress_stdout:

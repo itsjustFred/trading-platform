@@ -16,9 +16,14 @@ function formatMetricValue(metric: string, value: number | string | boolean | nu
     return value == null ? "—" : String(value);
   }
   if (["cagr", "win_rate", "max_drawdown_pct"].includes(metric)) {
-    return `${(
-      toPercentPointsForKey("optimization_panel_stats", metric as "cagr", value) ?? 0
-    ).toFixed(2)}%`;
+    const points = toPercentPointsForKey(
+      "optimization_panel_stats",
+      metric as "cagr",
+      value,
+    );
+    // A non-finite stat (NaN/Infinity) is unknown, not 0% (G22).
+    if (points == null) return "—";
+    return `${points.toFixed(2)}%`;
   }
   if (metric === "total_pnl") {
     return `$${value.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
