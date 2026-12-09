@@ -397,7 +397,8 @@ def replay_shared_equity(
 
     # Exit events ordered by exit time release exposure AND credit realized
     # PnL back. Processed lazily: before each entry, release every trade
-    # whose last exit time is at or before this entry time. PnL is credited
+    # whose last exit time is before this entry time, or equal to it unless
+    # that exit is booked after the bar's observation (see below). PnL is credited
     # exactly at exit time (not when the entry is processed), so simultaneous
     # entries all size from the same pre-exit equity.
     # Exits an engine books AFTER its end-of-bar observation — the

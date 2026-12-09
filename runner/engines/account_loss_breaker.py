@@ -307,7 +307,6 @@ def first_gating_divergence(
 _POST_BAR_OFFSET = pd.Timedelta(microseconds=1)
 
 
-
 def _post_flatten_exit_legs(trades: Sequence[Trade]) -> list[Trade]:
     """Observe exits booked after a bar's breaker check just AFTER that bar.
 

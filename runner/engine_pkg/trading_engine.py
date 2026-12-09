@@ -4394,8 +4394,8 @@ class TradeEngine:
         The side effects run from the end-of-bar observation only, after
         the bar's own exits, so a flatten closes only what those exits
         left open. The cursor makes them fire exactly once per latch no
-        matter how many bars map to the same account observation. Account trips are NOT added to
-        ``_loss_breaker_trips`` here: the scope is account-wide, so the
+        matter how many bars map to the same account observation. Account
+        trips are NOT added to ``_loss_breaker_trips`` here: the scope is account-wide, so the
         adapter publishes the schedule's own count once — counting it per
         engine would multiply it by the symbol count. Refused ENTRIES do
         count per engine: each refusal is a distinct entry attempt.

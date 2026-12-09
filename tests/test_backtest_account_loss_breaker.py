@@ -1215,20 +1215,16 @@ def _open_close_frame(opens: list[float], closes: list[float]) -> pd.DataFrame:
     )
 
 
-@pytest.mark.parametrize("daily", [0.086, 0.089, 0.090, 0.092])
-def test_a_flatten_does_not_resize_an_entry_filled_on_the_latch_bar(tmp_path, daily):
-    # #634 NB4: AAA bleeds from 02:00; BBB's entry fills at the 06:00 open
-    # and closes that bar 10 % down — the account latches at 06:00 and the
-    # flatten closes AAA at the END of that bar. The shared-equity replay
-    # must not credit that end-of-bar close before BBB's same-stamp entry:
-    # it would re-size BBB, move the 06:00 mark the latch was judged on and
-    # drop the latch in the next pass — a 2-cycle (0.089 / 0.090 raised
-    # "did not reach a fixed point" before).
-    a_close = [200, 200, 196, 192, 188, 184, 184, 184, 184, 184]
-    b_close = [100, 100, 100, 100, 100, 90, 90, 90, 90, 90]
+_NB4_A_CLOSE = [200, 200, 196, 192, 188, 184, 184, 184, 184, 184]
+_NB4_B_CLOSE = [100, 100, 100, 100, 100, 90, 90, 90, 90, 90]
+
+
+def _run_nb4(tmp_path, daily: float, bars: int):
+    a_close = _NB4_A_CLOSE[:bars]
+    b_close = _NB4_B_CLOSE[:bars]
     _write_symbol(tmp_path, "AAA", _open_close_frame([200, *a_close[:-1]], a_close))
-    _write_symbol(tmp_path, "BBB", _open_close_frame([100] * 6 + b_close[6:], b_close))
-    result = _run_adapter(
+    _write_symbol(tmp_path, "BBB", _open_close_frame([100] * bars, b_close))
+    return _run_adapter(
         tmp_path,
         ["AAA", "BBB"],
         rules={"loss_breaker": {"daily_loss_fraction": daily, "flatten_on_trip": True}},
@@ -1236,4 +1232,98 @@ def test_a_flatten_does_not_resize_an_entry_filled_on_the_latch_bar(tmp_path, da
         end_date="2024-01-02",
         parameters={"fee_rate": 0.0, "slippage": "none"},
     )
-    assert "account" in result.meta.data["rules"]["loss_breaker"]
+
+
+@pytest.mark.parametrize(
+    ("daily", "trips"), [(0.086, 1), (0.089, 1), (0.092, 0)]
+)
+def test_a_flatten_does_not_resize_an_entry_filled_on_the_latch_bar(
+    tmp_path, daily, trips
+):
+    # #634 NB4: AAA bleeds from 02:00; BBB's entry fills at the 06:00 open
+    # and closes that bar 10 % down — the ungated account is 9.0 % down
+    # there, so a daily limit under 9 % latches at 06:00 and the flatten
+    # closes AAA at the END of that bar. The shared-equity replay must not
+    # credit that end-of-bar close before BBB's same-stamp entry: it would
+    # re-size BBB (500 -> 480), move the 06:00 mark the latch was judged on
+    # and drop the latch in the next pass — a 2-cycle (0.089 raised "did
+    # not reach a fixed point" before). The run must converge on the
+    # UNRESIZED answer, not merely converge.
+    result = _run_nb4(tmp_path, daily, bars=10)
+    account = result.meta.data["rules"]["loss_breaker"]["account"]
+    assert account["trips"] == trips
+    bbb = [trade for trade in result.trades if trade.symbol == "BBB"]
+    assert [trade.quantity for trade in bbb] == [500.0]
+    reasons = {leg.reason for trade in result.trades for leg in trade.exits}
+    if trips:
+        assert reasons == {"loss_breaker"}
+    else:
+        assert "loss_breaker" not in reasons
+
+
+def test_a_last_bar_latch_flattens_without_resizing_the_last_bar_entry(tmp_path):
+    # NB4 at the run's final bar: 06:00 is the last bar, so without the
+    # latch the positions close as ``end_of_data`` at the same stamp the
+    # flatten would — both are booked after the bar's observation and must
+    # release after BBB's same-stamp entry, or the end-of-data/flatten swap
+    # re-sizes BBB and flips the latch.
+    result = _run_nb4(tmp_path, 0.089, bars=6)
+    assert result.meta.data["rules"]["loss_breaker"]["account"]["trips"] == 1
+    bbb = [trade for trade in result.trades if trade.symbol == "BBB"]
+    assert [trade.quantity for trade in bbb] == [500.0]
+
+
+def _fixed_trade(trade_id, symbol, entry, exit_time, pnl, reason):
+    from shared.models import Trade, TradeExit
+
+    return Trade(
+        id=trade_id,
+        symbol=symbol,
+        direction="LONG",
+        entry_time=entry,
+        entry_price=100.0,
+        quantity=10.0,
+        exits=[
+            TradeExit(
+                time=exit_time,
+                price=100.0 + pnl / 10.0,
+                quantity=10.0,
+                pnl=pnl,
+                reason=reason,
+            )
+        ],
+        pnl=pnl,
+        fees=0.0,
+        net_pnl=pnl,
+        # Fixed-amount sizing: the replay keeps quantities, so the test reads
+        # the shared-equity ledger alone.
+        meta={"equity_at_entry": 100_000.0, "equity_proportional_sizing": False},
+    )
+
+
+def test_replay_credits_end_of_bar_exits_after_same_stamp_entries():
+    # #634 NB4 at the replay itself. At stamp T a stop-loss exit (booked
+    # during the bar) is credited BEFORE an entry filled at T's open, but a
+    # ``loss_breaker`` exit (booked after the bar's observation) is credited
+    # AFTER it — regardless of trade id order. A same-stamp ``loss_breaker``
+    # round trip is still credited and its exposure released by the next
+    # entry (the end-of-bar half of #659).
+    from runner.engines._shared import replay_shared_equity
+
+    t = "2024-01-01T05:00:00+00:00"
+    trades = [
+        _fixed_trade(1, "BBB", "2024-01-01T01:00:00+00:00", t, -3000.0, "loss_breaker"),
+        _fixed_trade(2, "AAA", "2024-01-01T00:00:00+00:00", t, -1000.0, "stop_loss"),
+        _fixed_trade(3, "CCC", t, "2024-01-01T08:00:00+00:00", 0.0, "signal"),
+        _fixed_trade(4, "DDD", t, t, -500.0, "loss_breaker"),
+        _fixed_trade(
+            5, "EEE", "2024-01-01T09:00:00+00:00", "2024-01-01T10:00:00+00:00", 0.0, "signal"
+        ),
+    ]
+    replayed, _, _ = replay_shared_equity(trades, 100_000.0)
+    by_symbol = {trade.symbol: trade.meta["portfolio"] for trade in replayed}
+    # The stop-loss at T is in, the loss_breaker close at T is not.
+    assert by_symbol["CCC"]["equity_at_entry"] == 99_000.0
+    # By 09:00 every loss is credited and every position released.
+    assert by_symbol["EEE"]["equity_at_entry"] == 95_500.0
+    assert by_symbol["EEE"]["open_positions"] == 0
