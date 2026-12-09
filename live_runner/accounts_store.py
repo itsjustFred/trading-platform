@@ -421,9 +421,9 @@ def get_latest_live_balances(account_ids: list[str]) -> dict[str, LiveBalanceRec
 
     missing_ids = [account_id for account_id in normalized_ids if account_id not in latest]
     for account_id in missing_ids:
-        record = get_latest_live_balance(account_id)
-        if record is not None:
-            latest[account_id] = record
+        fallback = get_latest_live_balance(account_id)
+        if fallback is not None:
+            latest[account_id] = fallback
     return latest
 
 
