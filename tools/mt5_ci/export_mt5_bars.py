@@ -150,13 +150,14 @@ def export_plan(
         end = str(item.get("to") or "")
         if not start or not end:
             raise ExportError(f"plan symbol {symbol!r} is missing from/to")
-        entry = ohlcv_store.find_dataset(root, symbol, timeframe, data_source=source)
+        entry, frame = ohlcv_store.load_dataset(
+            root, symbol, timeframe, start=start, end=end, data_source=source
+        )
         if entry is None:
             raise ExportError(
                 f"no {symbol}/{timeframe} dataset under source {source!r} in "
                 f"{ohlcv_store.store_root(root)}; run fetch-ohlcv first"
             )
-        frame = ohlcv_store.read_frame(entry, start=start, end=end)
         if frame.empty:
             raise ExportError(f"{symbol}/{timeframe} has no bars in {start}..{end}")
 

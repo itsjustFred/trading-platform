@@ -85,11 +85,10 @@ def _load_vix_data(start: str | None = None, end: str | None = None) -> pd.Serie
     from shared import ohlcv_store
     from shared.constants import DATA_DIR
 
-    entry = ohlcv_store.find_dataset(DATA_DIR, "VIX", "1d")
+    entry, df = ohlcv_store.load_dataset(DATA_DIR, "VIX", "1d")
     if entry is None:
         return None
 
-    df = ohlcv_store.read_frame(entry)
     df.columns = [c.lower() for c in df.columns]
     if "timestamp" in df.columns:
         df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)

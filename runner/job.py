@@ -44,7 +44,7 @@ import math
 import re
 import sys
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final, Iterable, Literal
@@ -56,6 +56,7 @@ from pydantic import (
     ConfigDict,
     Field,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -66,6 +67,7 @@ from runner.engines._shared import frame_has_ask_side
 from runner.engines.base import (
     VALID_RESOLUTIONS,
     BacktestConfig,
+    ProgressCallback,
     resolve_strategy_parameters,
 )
 from runner.engines.rules import BacktestRuleSet
@@ -115,6 +117,7 @@ _ENGINE_MT5: Final = "mt5"
 _ENGINE_REGISTRY_NAMES = {_ENGINE_PLATFORM: "native"}
 
 _MANIFEST_SHA_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 #: Same shape as ``shared.ohlcv_store``'s private component rule: store
 #: symbols are canonical names, and a spec symbol must never be able to
 #: carry a path separator or ``..`` into an output directory name.
@@ -130,6 +133,15 @@ class JobSpecError(ValueError):
 
 class ManifestMismatchError(JobSpecError):
     """The OHLCV manifest on disk does not match the spec's pinned hash."""
+
+
+def emit_progress_stdout(percent: float, message: str) -> None:
+    """Emit one ``PROGRESS:<percent>:<message>`` line on stdout.
+
+    Shared by ``runner.cli run --progress-stdout`` and ``runner.job_viewer``
+    so the viewer's task-log parser sees one wire format (#556).
+    """
+    print(f"PROGRESS:{percent:.2f}:{message}", flush=True)
 
 
 def _normalize_spec_timeframe(value: Any) -> str:
@@ -181,20 +193,127 @@ def _dedupe(values: list[str]) -> list[str]:
     return out
 
 
+def _parse_range_bound_text(value: str, *, alias: str) -> date | datetime:
+    """Parse the string form of a range bound: strict date or ISO datetime.
+
+    The returned datetime is not yet checked for its UTC offset; the caller
+    ``_parse_range_bound`` applies that check to every datetime bound.
+    """
+    text = value.strip()
+    error = ValueError(
+        f"range.{alias} must be an ISO date (YYYY-MM-DD) or a UTC "
+        f"datetime (YYYY-MM-DDTHH:MM:SSZ), got {value!r}"
+    )
+    if _ISO_DATE_RE.fullmatch(text):
+        if text != value:
+            raise error
+        try:
+            return date.fromisoformat(text)
+        except ValueError as exc:
+            raise error from exc
+    if not ohlcv_store.bound_has_time(text):
+        raise error
+    try:
+        return datetime.fromisoformat(re.sub(r"[Zz]$", "+00:00", text))
+    except ValueError as exc:
+        raise error from exc
+
+
+def _parse_range_bound(value: Any, *, alias: str) -> date | datetime:
+    """Validate one ``range.from``/``range.to`` bound (#556).
+
+    A whole date stays a ``date`` — the serialised form, canonical payload
+    and job-dir digest of a date-only spec are byte-identical to before.
+    Date spellings are exactly ``YYYY-MM-DD``; Python's lenient ISO parser
+    also accepts compact, week and padded forms, which are not part of the
+    spec grammar. A datetime must be ISO-8601 with an explicit UTC
+    designator (``Z`` or ``+00:00``) and is normalised to UTC; naive
+    datetimes and non-UTC offsets are refused rather than guessed.
+    """
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, date):
+        return value
+    elif isinstance(value, str):
+        parsed_text = _parse_range_bound_text(value, alias=alias)
+        if not isinstance(parsed_text, datetime):
+            return parsed_text
+        parsed = parsed_text
+    else:
+        raise ValueError(
+            f"range.{alias} must be an ISO date or UTC datetime, got "
+            f"{type(value).__name__}"
+        )
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(
+            f"range.{alias} datetime {value!r} carries no UTC offset — "
+            "sub-day bounds must be UTC (suffix Z or +00:00); naive "
+            "datetimes are refused"
+        )
+    if parsed.utcoffset() != timedelta(0):
+        raise ValueError(
+            f"range.{alias} datetime {value!r} is not UTC — sub-day bounds "
+            "must be written in UTC (suffix Z or +00:00)"
+        )
+    return parsed.astimezone(timezone.utc)
+
+
+def _range_bound_instant(bound: date | datetime) -> datetime:
+    """The UTC instant a range bound denotes (a whole date is its midnight)."""
+    if isinstance(bound, datetime):
+        return bound
+    return datetime(bound.year, bound.month, bound.day, tzinfo=timezone.utc)
+
+
 class JobDateRange(BaseModel):
-    """The ``range: {from, to}`` block; both bounds are inclusive dates."""
+    """The ``range: {from, to}`` block; bounds are inclusive.
+
+    Each bound is either a whole date (``2024-01-01``) or an ISO-8601 UTC
+    datetime (``2024-01-01T13:30:00Z`` or ``+00:00``) for the sub-day
+    windows the optimizer/walk-forward produce (#556). Bars are selected by
+    their open ``timestamp`` within the window — the same convention dates
+    already use — so a datetime ``to`` includes the bar that OPENS exactly
+    at that instant, and a date ``to`` still covers its whole day
+    (end-of-day bound, ``ohlcv_store.parse_date_bound``). A midnight
+    datetime is an instant, not a whole day: write ``YYYY-MM-DD`` for a
+    full day. Naive datetimes and non-UTC offsets are refused at validation.
+    """
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    start: date = Field(alias="from")
-    end: date = Field(alias="to")
+    start: date | datetime = Field(alias="from")
+    end: date | datetime = Field(alias="to")
+
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def _bound_is_iso(cls, value: Any, info: ValidationInfo) -> Any:
+        alias = cls.model_fields[info.field_name].alias or info.field_name
+        return _parse_range_bound(value, alias=str(alias))
 
     @model_validator(mode="after")
     def _ordered(self) -> "JobDateRange":
-        if self.start > self.end:
+        start_instant = _range_bound_instant(self.start)
+        end_instant = _range_bound_instant(self.end)
+        # A date-only ``to`` covers its whole day (the F9 end-of-day bound
+        # in ``ohlcv_store.parse_date_bound``); a datetime ``to`` is exact.
+        # The window must be non-empty: ``attach_daily_equity`` refuses
+        # equal bounds, so a range collapsing to a single instant is a
+        # spec error here rather than a late crash.
+        effective_end = (
+            end_instant
+            if isinstance(self.end, datetime)
+            else end_instant + timedelta(days=1) - timedelta(microseconds=1)
+        )
+        if start_instant > effective_end:
             raise ValueError(
                 f"range.from ({self.start.isoformat()}) must not be after "
                 f"range.to ({self.end.isoformat()})"
+            )
+        if start_instant >= effective_end:
+            raise ValueError(
+                f"range.from ({self.start.isoformat()}) and range.to "
+                f"({self.end.isoformat()}) resolve to the same instant — "
+                "the window must be non-empty"
             )
         return self
 
@@ -288,6 +407,14 @@ class JobSpec(BaseModel):
     engine: Literal["platform", "mt5"] = _ENGINE_PLATFORM
     params: dict[str, Any] | list[dict[str, Any]] = Field(default_factory=dict)
     symbols: list[str] = Field(min_length=1)
+    #: ``None``/``"expand"`` keeps the historical matrix semantics: every
+    #: symbol becomes its own single-symbol job. ``"together"`` keeps the
+    #: symbol list inside ONE job for portfolio-style strategies that trade a
+    #: basket in a single engine run (#556). ``"expand"`` is normalized to
+    #: ``None`` and excluded from the canonical payload so existing job
+    #: digests stay stable — a spec written with ``symbols_mode: "expand"``
+    #: round-trips as ``None`` and ``job.json`` shows no ``symbols_mode``.
+    symbols_mode: Literal["together"] | None = None
     timeframes: list[str] = Field(min_length=1)
     range: JobDateRange
     #: Optional ISO date before ``range.from`` that extends the loaded data
@@ -307,6 +434,14 @@ class JobSpec(BaseModel):
     #: on native, the legacy ``close`` on the frozen engines); an explicit
     #: value passes through to ``BacktestConfig`` like every other engine knob.
     signal_exit_fill: Literal["next_open", "close"] | None = None
+    #: Risk/exit guards the shared engine request carries. ``None`` leaves the
+    #: ``EngineRunRequest`` default in place, so old specs keep their digests
+    #: and semantics; an explicit value is passed through verbatim (#556).
+    allow_fallback_stop: bool | None = None
+    reject_missing_stop: bool | None = None
+    require_explicit_column_roles: bool | None = None
+    fixed_risk_max_total_exposure: float | None = Field(None, gt=0.0, le=1.0)
+    fixed_risk_max_positions: int | None = Field(None, ge=1)
     fees: str | dict[str, Any] | None = None
     slippage: Literal["none", "zero", "spread", "bps", "auto"] | None = None
     slippage_bps: float | None = Field(None, ge=0.0)
@@ -324,6 +459,18 @@ class JobSpec(BaseModel):
         if not text:
             raise ValueError("strategy must be a non-empty string")
         return text
+
+    @field_validator("symbols_mode", mode="before")
+    @classmethod
+    def _symbols_mode_normalized(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        text = str(value).strip().lower()
+        if text in {"", "expand"}:
+            return None
+        if text == "together":
+            return "together"
+        raise ValueError("symbols_mode must be 'expand' or 'together'")
 
     @field_validator("params", mode="before")
     @classmethod
@@ -364,11 +511,19 @@ class JobSpec(BaseModel):
 
     @model_validator(mode="after")
     def _warmup_not_after_range_start(self) -> "JobSpec":
-        if self.warmup_start and date.fromisoformat(self.warmup_start) > self.range.start:
-            raise ValueError(
-                f"warmup_start ({self.warmup_start}) must not be after "
-                f"range.from ({self.range.start.isoformat()})"
+        if self.warmup_start:
+            warmup_day = date.fromisoformat(self.warmup_start)
+            warmup_instant = datetime(
+                warmup_day.year,
+                warmup_day.month,
+                warmup_day.day,
+                tzinfo=timezone.utc,
             )
+            if warmup_instant > _range_bound_instant(self.range.start):
+                raise ValueError(
+                    f"warmup_start ({self.warmup_start}) must not be after "
+                    f"range.from ({self.range.start.isoformat()})"
+                )
         return self
 
     @model_validator(mode="after")
@@ -433,6 +588,29 @@ class JobSpec(BaseModel):
             )
         return self
 
+    @model_validator(mode="after")
+    def _together_mode_constraints(self) -> "JobSpec":
+        if self.symbols_mode != "together":
+            return self
+        # Basket order is not semantic: sort so [B, A] and [A, B] specs
+        # dedupe to one job and one output digest (#556).
+        self.symbols = sorted(self.symbols)
+        if len(self.symbols) > 1 and (
+            self.fixed_risk_max_total_exposure is not None
+            or self.fixed_risk_max_positions is not None
+        ):
+            raise ValueError(
+                "symbols_mode 'together' with multiple symbols cannot carry "
+                "fixed_risk_max_total_exposure/fixed_risk_max_positions: each "
+                "symbol runs its own engine and RiskEngine, and the "
+                "shared-equity replay re-scales quantities without "
+                "re-imposing an aggregate cap — the declared ceiling would "
+                "apply per symbol, not to the basket. Use expand mode or "
+                "drop the fixed-risk caps until an account-level cap exists "
+                "(#556)."
+            )
+        return self
+
     @property
     def param_sets(self) -> list[dict[str, Any]]:
         """The params mappings the spec expands over (one or many)."""
@@ -441,10 +619,16 @@ class JobSpec(BaseModel):
         return [dict(self.params)]
 
     @property
+    def symbols_expand(self) -> bool:
+        """True when ``symbols`` form the job matrix (default)."""
+        return self.symbols_mode in (None, "expand")
+
+    @property
     def is_single_job(self) -> bool:
         """True when the spec expands to exactly one job."""
+        symbol_jobs = 1 if not self.symbols_expand else len(self.symbols)
         return (
-            len(self.symbols) == 1
+            symbol_jobs == 1
             and len(self.timeframes) == 1
             and len(self.param_sets) == 1
         )
@@ -470,8 +654,10 @@ def expand_jobs(spec: JobSpec) -> list[JobSpec]:
     """Expand a spec's matrix into single jobs, deterministically ordered.
 
     Order: params sets (outermost), then symbols, then timeframes. Identical
-    ``(symbol, timeframe, params)`` combinations are collapsed so a repeated
+    ``(symbol(s), timeframe, params)`` combinations are collapsed so a repeated
     entry can never produce two jobs writing the same output directory.
+    ``symbols_mode: together`` keeps the whole symbol list inside each job —
+    params and timeframes still expand, symbols do not.
 
     ``model_copy`` runs no validators, so the spec-level
     ``rules.loss_breaker`` single-symbol refusal cannot fire on the jobs
@@ -483,16 +669,21 @@ def expand_jobs(spec: JobSpec) -> list[JobSpec]:
     the full ``initial_capital`` (the portfolio under-trip #431/#603
     tracks).
     """
+    symbol_groups: list[list[str]] = (
+        [[symbol] for symbol in spec.symbols]
+        if spec.symbols_expand
+        else [list(spec.symbols)]
+    )
     if spec.rules is not None and spec.rules.loss_breaker is not None:
         if len(spec.symbols) != 1:
             raise ValueError(engine_contract.LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE)
     jobs: list[JobSpec] = []
     seen: set[str] = set()
     for params in spec.param_sets:
-        for symbol in spec.symbols:
+        for symbols in symbol_groups:
             for timeframe in spec.timeframes:
                 marker = json.dumps(
-                    {"symbol": symbol, "timeframe": timeframe, "params": params},
+                    {"symbols": symbols, "timeframe": timeframe, "params": params},
                     sort_keys=True,
                     separators=(",", ":"),
                     default=str,
@@ -503,7 +694,7 @@ def expand_jobs(spec: JobSpec) -> list[JobSpec]:
                 jobs.append(
                     spec.model_copy(
                         update={
-                            "symbols": [symbol],
+                            "symbols": list(symbols),
                             "timeframes": [timeframe],
                             "params": dict(params),
                         }
@@ -661,6 +852,46 @@ def _engine_parameters(job: JobSpec, strategy_path: Path) -> dict[str, Any]:
     return {**parameters, **cost_params}
 
 
+def _engine_run_request(
+    job: JobSpec,
+    data_root: Path,
+    parameters: dict[str, Any],
+) -> EngineRunRequest:
+    """The ``EngineRunRequest`` one expanded job resolves to.
+
+    Extracted so parity checks (and the viewer dispatch tests, #556) can
+    build the spec side's request without running the engine.
+    ``symbols_mode: together`` jobs carry every basket member.
+    """
+    optional_fields = {
+        "allow_fallback_stop": job.allow_fallback_stop,
+        "reject_missing_stop": job.reject_missing_stop,
+        "require_explicit_column_roles": job.require_explicit_column_roles,
+        "fixed_risk_max_total_exposure": job.fixed_risk_max_total_exposure,
+        "fixed_risk_max_positions": job.fixed_risk_max_positions,
+    }
+    return EngineRunRequest(
+        engine_name=_ENGINE_REGISTRY_NAMES[job.engine],
+        strategy_name=job.strategy,
+        symbols=tuple(job.symbols),
+        timeframe=job.timeframes[0],
+        start_date=job.range.start.isoformat(),
+        end_date=job.range.end.isoformat(),
+        warmup_start=job.warmup_start,
+        initial_capital=job.initial_capital,
+        risk_per_trade_pct=job.risk_per_trade_pct,
+        max_position_exposure_pct=job.max_position_exposure_pct,
+        max_leverage=job.max_leverage,
+        modeling_resolution=job.modeling_resolution,
+        signal_exit_fill=job.signal_exit_fill,
+        data_dir=str(data_root),
+        data_source=job.data.source,
+        parameters=parameters,
+        rules=job.rules,
+        **{key: value for key, value in optional_fields.items() if value is not None},
+    )
+
+
 def _require_single_job(spec: JobSpec) -> JobSpec:
     jobs = expand_jobs(spec)
     if len(jobs) != 1:
@@ -672,13 +903,22 @@ def _require_single_job(spec: JobSpec) -> JobSpec:
     return jobs[0]
 
 
+#: Longest joined symbol token kept verbatim in a job directory name.
+_MAX_SYMBOL_TOKEN_CHARS = 120
+
+
 def _job_dir_name(job: JobSpec, strategy_path: Path) -> str:
     """Deterministic, collision-free output directory name for one job."""
     slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", strategy_slug_for_path(strategy_path))
-    symbol = job.symbols[0]
+    symbol_token = "_".join(job.symbols)
+    if len(symbol_token) > _MAX_SYMBOL_TOKEN_CHARS:
+        # A large together basket would push the name past NAME_MAX (255)
+        # and fail only after the engine ran; the digest stays the
+        # uniqueness key, the token just stays readable.
+        symbol_token = f"{job.symbols[0]}_and_{len(job.symbols) - 1}_more"
     timeframe_token = ohlcv_store.tf_token(job.timeframes[0])
     digest = hashlib.sha256(_canonical_job_payload(job).encode("utf-8")).hexdigest()[:16]
-    return f"{slug}__{symbol}__{timeframe_token}__{digest}"
+    return f"{slug}__{symbol_token}__{timeframe_token}__{digest}"
 
 
 def _trades_frame(trades: list[Trade]) -> pd.DataFrame:
@@ -856,12 +1096,84 @@ def _record_price_basis(result: BacktestResult) -> None:
         result.stats["price_basis"] = basis
 
 
+def _resolve_job_dataset_entries(
+    job: JobSpec, data_root: Path
+) -> list[tuple[str, ohlcv_store.DatasetEntry]]:
+    """Resolve and source-check the store entry for every job symbol.
+
+    Fails before the engine loads bars when the pinned manifest declares no
+    dataset for a symbol/timeframe under the pinned source — the engine
+    would fail too, but with a less precise message. ``symbols_mode:
+    together`` jobs probe each basket member; expand-mode jobs probe their
+    single symbol exactly as before.
+    """
+    timeframe = job.timeframes[0]
+    entries: list[tuple[str, ohlcv_store.DatasetEntry]] = []
+    for symbol in job.symbols:
+        entry = ohlcv_store.find_dataset(
+            data_root, symbol, timeframe, data_source=job.data.source
+        )
+        if entry is None:
+            raise JobSpecError(
+                f"no {symbol}/{timeframe} dataset under source "
+                f"{job.data.source!r} in {ohlcv_store.store_root(data_root)}; "
+                "the spec's data pin does not cover this run"
+            )
+        # ``find_dataset``'s data_source filter also matches asset class and
+        # region, not only the source name — but the manifest pin was verified
+        # against ``ohlcv/<data.source>``, so the dataset actually read must
+        # come from that same source directory or the pin proves nothing.
+        if str(entry.source).strip().lower() != job.data.source.strip().lower():
+            raise JobSpecError(
+                f"data.source {job.data.source!r} resolved {symbol} to a "
+                f"dataset under source {entry.source!r} (via asset-class/"
+                "region match); the manifest pin only covers the named "
+                "source — refusing to run unpinned data"
+            )
+        entries.append((symbol, entry))
+    return entries
+
+
+def _require_two_sided_frames(
+    job: JobSpec,
+    entries: list[tuple[str, ohlcv_store.DatasetEntry]],
+) -> None:
+    """Refuse ``fills: bid_ask`` when a job frame carries no usable ask side.
+
+    ``fills: bid_ask`` is a contract, not a hope: the spec declares buys
+    fill at ask and sells at bid, which is only true when the loaded frame
+    is two-sided. Probe the exact frame the engine will load (same store
+    entry, same window) for every symbol and refuse BEFORE engine work when
+    any is empty or carries no usable ask_* quote columns — a silent degrade to
+    bid == ask would publish bid_ask-labelled outputs for single-price fills.
+    """
+    if job.fills != FILLS_BID_ASK:
+        return
+    timeframe = job.timeframes[0]
+    for symbol, entry in entries:
+        probe = ohlcv_store.read_frame(
+            entry,
+            start=job.range.start.isoformat(),
+            end=job.range.end.isoformat(),
+        )
+        if probe.empty or not frame_has_ask_side(probe):
+            raise JobSpecError(
+                f"fills: bid_ask requires a two-sided frame for "
+                f"{symbol}/{timeframe} under source {job.data.source!r}, but "
+                "the probed window is empty or carries no usable ask_* quote "
+                "columns (single-price feed or missing data). Point "
+                "data.source at a two-sided store or fix the dataset; "
+                "run_job does not degrade fills silently."
+            )
+
+
 def run_job(
     spec: JobSpec,
     out_dir: str | Path,
     *,
     data_dir: str | Path = "",
     strategies_dir: str | Path = DEFAULT_STRATEGIES_DIR,
+    progress_callback: ProgressCallback | None = None,
 ) -> JobResult:
     """Run ONE expanded job spec and write ``trades.parquet`` + ``stats.json``.
 
@@ -871,6 +1183,11 @@ def run_job(
     ``shared.ohlcv_store`` under ``data_dir`` (default ``DATA_DIR``), and the
     source's ``manifest.json`` must hash to ``spec.data.manifest_sha`` before
     any engine work starts.
+
+    ``progress_callback``, when given, is forwarded to ``engine.run`` and
+    receives ``(percent, message)`` updates; the viewer's child process
+    passes :func:`emit_progress_stdout` so its task log sees ``PROGRESS:``
+    lines.
     """
     job = _require_single_job(spec)
     if job.engine == _ENGINE_MT5:
@@ -883,53 +1200,8 @@ def run_job(
     data_root = Path(data_dir) if str(data_dir or "").strip() else DATA_DIR
     verify_manifest_pin(data_root, job.data.source, job.data.manifest_sha)
 
-    # Fail before the engine loads bars when the pinned manifest declares no
-    # dataset for this symbol/timeframe under the pinned source — the engine
-    # would fail too, but with a less precise message.
-    timeframe = job.timeframes[0]
-    symbol = job.symbols[0]
-    entry = ohlcv_store.find_dataset(
-        data_root, symbol, timeframe, data_source=job.data.source
-    )
-    if entry is None:
-        raise JobSpecError(
-            f"no {symbol}/{timeframe} dataset under source "
-            f"{job.data.source!r} in {ohlcv_store.store_root(data_root)}; "
-            "the spec's data pin does not cover this run"
-        )
-    # ``find_dataset``'s data_source filter also matches asset class and
-    # region, not only the source name — but the manifest pin was verified
-    # against ``ohlcv/<data.source>``, so the dataset actually read must
-    # come from that same source directory or the pin proves nothing.
-    if str(entry.source).strip().lower() != job.data.source.strip().lower():
-        raise JobSpecError(
-            f"data.source {job.data.source!r} resolved to a dataset under "
-            f"source {entry.source!r} (via asset-class/region match); the "
-            "manifest pin only covers the named source — refusing to run "
-            "unpinned data"
-        )
-
-    # ``fills: bid_ask`` is a contract, not a hope: the spec declares buys
-    # fill at ask and sells at bid, which is only true when the loaded frame
-    # is two-sided. Probe the exact frame the engine will load (same store
-    # entry, same window) and refuse BEFORE engine work when it carries no
-    # usable ask_* quote columns — a silent degrade to bid == ask would
-    # publish bid_ask-labelled outputs for single-price fills.
-    if job.fills == FILLS_BID_ASK:
-        probe = ohlcv_store.read_frame(
-            entry,
-            start=job.range.start.isoformat(),
-            end=job.range.end.isoformat(),
-        )
-        if not probe.empty and not frame_has_ask_side(probe):
-            raise JobSpecError(
-                f"fills: bid_ask requires a two-sided frame for "
-                f"{symbol}/{timeframe} under source {job.data.source!r}, but "
-                "the loaded data carries no usable ask_* quote columns "
-                "(single-price feed). Point data.source at a two-sided "
-                "store or fix the dataset; run_job does not degrade fills "
-                "silently."
-            )
+    entries = _resolve_job_dataset_entries(job, data_root)
+    _require_two_sided_frames(job, entries)
 
     strategy_path = resolve_strategy_path(job.strategy, strategies_dir)
     strategy_type = detect_strategy_type(strategy_path, strategy_path.parent)
@@ -941,32 +1213,16 @@ def run_job(
 
     parameters = _engine_parameters(job, strategy_path)
     engine, config = build_engine_run(
-        EngineRunRequest(
-            engine_name=_ENGINE_REGISTRY_NAMES[job.engine],
-            strategy_name=job.strategy,
-            symbols=(symbol,),
-            timeframe=timeframe,
-            start_date=job.range.start.isoformat(),
-            end_date=job.range.end.isoformat(),
-            warmup_start=job.warmup_start,
-            initial_capital=job.initial_capital,
-            risk_per_trade_pct=job.risk_per_trade_pct,
-            max_position_exposure_pct=job.max_position_exposure_pct,
-            max_leverage=job.max_leverage,
-            modeling_resolution=job.modeling_resolution,
-            signal_exit_fill=job.signal_exit_fill,
-            data_dir=str(data_root),
-            data_source=job.data.source,
-            parameters=parameters,
-            rules=job.rules,
-        )
+        _engine_run_request(job, data_root, parameters)
     )
     assert_slippage_supported(engine.name, parameters)
     errors = engine.validate_config(config)
     if errors:
         raise JobSpecError("; ".join(errors))
 
-    result = engine.run(config, str(strategy_path))
+    result = engine.run(
+        config, str(strategy_path), progress_callback=progress_callback
+    )
     _annotate_result(
         result, job, config, data_root, engine.name, strategy_path,
         Path(strategies_dir),
@@ -1020,6 +1276,7 @@ def _summary_payload(
                 "directory": result.directory.name,
                 "strategy": result.spec.strategy,
                 "symbol": result.spec.symbols[0],
+                "symbols": list(result.spec.symbols),
                 "timeframe": result.spec.timeframes[0],
                 "engine": result.spec.engine,
                 "fills": result.spec.fills,
@@ -1038,6 +1295,7 @@ def _summary_payload(
                 "status": "failed",
                 "strategy": job.strategy,
                 "symbol": job.symbols[0],
+                "symbols": list(job.symbols),
                 "timeframe": job.timeframes[0],
                 "engine": job.engine,
                 "fills": job.fills,

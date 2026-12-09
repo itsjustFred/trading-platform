@@ -98,6 +98,49 @@ against the account cap alone. Unreadable attribution refuses the entry
 `PositionLimitError` naming the scope (`account`/`deployment`), the count and
 the limit; the submission records it as `<scope>_position_cap`.
 
+Working pending entries count against both caps (#562): a resting
+stop/limit entry is committed-but-unfilled exposure no position row shows,
+matching the backtest engine, which counts pendings against its position
+cap. The account's unfilled entry ORDERS that the broker still lists as
+working are added to the `max_positions` count and each is charged
+`max_risk_per_trade` in the `max_total_exposure` estimate; this
+deployment's own working pendings are added to the attributed
+`max_deployment_positions` count. One slot per ORDER, not per ref: the
+ledger names an entry under its signal id and its broker order id, and the
+broker reports a working order under both. The pending-entry read runs
+BEFORE the position read on both cap paths: a broker-side fill landing
+between the reads then counts once — as the still-working order when the
+fill preceded the working-order read, as the new position when it
+followed — and the only double-count is a fill inside the window itself,
+which over-counts (fail closed). A partially filled pending deliberately
+occupies two slots until its remainder resolves: the filled part is a
+broker position AND the unfilled remainder is still a working order.
+Only LEDGER-tracked pendings count: a working entry order placed manually
+at the broker is not in the ledger and consumes no cap slot, while manual
+positions do count through the position read. An unreadable ledger or
+working-order read refuses the entry (`UnreadableWorkingOrdersError`),
+fail closed like the unreadable-quantity case.
+
+**Superseded pendings at the account and deployment caps (#562 decision
+(k)(a)):** the internal runner's per-symbol cap (`internal_max_open_per_symbol`)
+subtracts the resting pendings the incoming signal supersedes, exactly as the
+engine does, and it stamps their signal ids into the signal's metadata
+(`live_runner/pending_entries.py::PENDING_ENTRY_SUPERSEDES_KEY`). The entry
+gate (`live_runner/entry_gate.py::EntryGate._without_superseded_pendings`)
+then frees exactly those slots in the account `max_positions` and the
+attributed `max_deployment_positions` counts, and in the `max_total_exposure`
+risk-at-stake estimate that charges each pending `max_risk_per_trade` - but only for the submitting
+deployment's own working pendings the read actually counted, so a stamp
+naming a sibling's order or a dead one frees nothing, and a malformed stamp
+frees nothing. A cancel/replace at the cap therefore goes out as the backtest
+would replace it. It stays safe because the pre-submit supersede hook refuses
+the entry unless the cancel of every superseded pending is proven (nothing
+outstanding, no target whose refs all came back unmatched - it may have
+filled - and no fill-less target whose order the cancel found executed,
+partially before the cancel or filled instead of it), so a freed slot can
+never hide a fill. The hookless `submit_order_with_risk` path drops the stamp. A signal without the stamp
+(any non-runner source) keeps the old, conservative count.
+
 Risk policy comes exclusively from deployment/runtime config (`RiskConfig`), state
 (`current_positions`, `current_exposure`) from the portfolio/broker source of truth. The
 former `qty`/`explicit_qty` bypass around the whole risk engine is removed;

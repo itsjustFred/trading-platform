@@ -108,9 +108,9 @@ class LossBreakerRule(BaseModel):
       backtest has no equivalent of (live default 0.20).
     - A breach refuses NEW entries only — exits are never blocked. On a
       NEW latch every working pending entry order still resting is
-      cancelled (live does the same once #562 lands: resting pending
-      entries are cancelled on a breaker trip and on PAUSED) while
-      positions stay open. The observation runs AFTER the bar's fills
+      cancelled (live now cancels resting pending entries on a breaker
+      trip and on PAUSED) while positions stay open. The observation
+      runs AFTER the bar's fills
       and fill-bar stop check but BEFORE new entries are decided, so a
       resting order that triggered on the trip bar keeps its fill —
       live's fills likewise precede the poll that trips — and only what
