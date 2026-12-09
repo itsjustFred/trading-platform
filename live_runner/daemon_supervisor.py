@@ -970,6 +970,10 @@ async def sync_services_loop(
     *,
     interval_seconds: int = SERVICE_SYNC_INTERVAL_SECONDS,
 ) -> None:
+    # Per-process by design, like the runner's pending-cancel pass counts: a
+    # daemon restart resets the backoff and a persistent outage re-escalates
+    # from its first tick - the restart itself is the operator-visible event
+    # that re-arms the alert.
     consecutive_enforce_failures = 0
     while True:
         # Fail closed (#126): a deployment with an unresolved broker order id conflict

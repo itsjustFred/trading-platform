@@ -3002,6 +3002,103 @@ def test_pending_entry_cancels_run_inside_the_mutation_gate(
         ], "a refused cancel is not a failed sweep: no ERROR may be logged"
 
 
+@pytest.mark.parametrize(
+    "cancel_path",
+    ["expiry", "paused_sweep", "orphan_sweep"],
+    ids=["expiry", "paused-sweep", "orphan-sweep"],
+)
+def test_pending_entry_cancel_gate_verdict_is_read_after_the_account_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    cancel_path: str,
+) -> None:
+    """A shutdown requested while a pending-entry cancel queues on the
+    account lock must still refuse it: the gate verdict is read after the
+    lock is held, so it cannot go stale across the wait - the same ordering
+    ``test_entry_cancel_gate_verdict_is_read_after_the_account_lock`` pins
+    for ``_cancel_working_entry_orders``, here for the expiry and both
+    unmanaged/orphan sweep paths."""
+    import contextlib
+    import logging
+
+    from live_runner.account_order_lock import account_order_placement
+
+    events: list[str] = []
+    admitted = True
+
+    @contextlib.asynccontextmanager
+    async def _gate():
+        events.append("gate-enter")
+        yield admitted
+        events.append("gate-exit")
+
+    resting = _pending_order(
+        metadata={
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_time": "2020-01-01T00:00:00+00:00",
+        }
+    )
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(
+        submit,
+        path=path,
+        module=_module_with(_entry_strategy),
+        mutation_gate=_gate,
+    )
+    deployment = _deployment()
+
+    async def _drive() -> Any:
+        if cancel_path == "expiry":
+            return await runner._expire_pending_entries(
+                adapter,
+                deployment,
+                "AAPL",
+                moment=BASE,
+                bar_seconds=60,
+                orders=[resting],
+            )
+        if cancel_path == "paused_sweep":
+            return await runner._sweep_paused_pending_entries(
+                adapter, deployment, reason="paused"
+            )
+        return await runner._sweep_orphaned_pending_entries(adapter, deployment, [])
+
+    async def scenario() -> Any:
+        nonlocal admitted
+        async with account_order_placement(str(deployment.account_id)):
+            task = asyncio.create_task(_drive())
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            # Still queued on the lock (or in its pre-lock reads): the gate
+            # must not have been entered yet - its verdict has to be read
+            # after the wait, not before.
+            assert events == []
+            admitted = False  # shutdown lands during the lock wait
+        return await asyncio.wait_for(task, timeout=5)
+
+    with caplog.at_level(logging.WARNING):
+        result = asyncio.run(scenario())
+
+    assert events == ["gate-enter", "gate-exit"]
+    assert adapter.cancelled == []
+    assert result == {"expiry": set(), "paused_sweep": False, "orphan_sweep": None}[
+        cancel_path
+    ]
+    skipped = [
+        r
+        for r in caplog.records
+        if "shutdown was requested" in r.getMessage()
+    ]
+    assert len(skipped) == 1
+    assert skipped[0].levelno == logging.WARNING
+
+
 class _CTraderFakeAdapter(FakeAdapter):
     """Name carries 'ctrader' so ``_adapter_calendar_source`` routes it."""
 

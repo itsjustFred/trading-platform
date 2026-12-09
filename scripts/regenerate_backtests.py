@@ -319,9 +319,11 @@ def _ensure_sqlite_schema(db_path: Path) -> None:
 def _dump_sqlite_backup(db_path: Path, backup_dir: Path) -> Path | None:
     if not db_path.exists():
         return None
-    # The snapshot name is canonical so restore can find it regardless of the
-    # live engine's filename (DATABASE_URL may point at e.g. engine.db while a
-    # standalone data dir restores into backtests.db).
+    # The snapshot is written under the canonical name so restore prefers it
+    # regardless of the live engine's filename (DATABASE_URL may point at
+    # e.g. engine.db while a standalone data dir restores into backtests.db);
+    # restore still accepts a legacy non-canonical snapshot when it is the
+    # only valid one.
     destination = backup_dir / DB_FILENAME
     # Snapshot the live database with SQLite's online backup API instead of
     # copying the file: the engine runs in WAL mode, so a raw copy can miss
