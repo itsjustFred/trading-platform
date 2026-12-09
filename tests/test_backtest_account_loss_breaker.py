@@ -1179,3 +1179,61 @@ def test_end_of_data_closes_are_observed_after_the_last_bar():
     )
     at_bar = schedule.observation_index_at(last_bar)
     assert schedule.latch_kinds_between(-1, at_bar) == ("daily",)
+
+
+_STRATEGY_STAGGERED_LONGS = '''
+import pandas as pd
+
+def generate_signals(df, params):
+    first = float(df["close"].iloc[0]) > 150
+    out = pd.DataFrame(index=df.index)
+    entries = [False] * len(df)
+    entries[0 if first else 4] = True
+    out["entries"] = entries
+    out["exits"] = [False] * len(df)
+    out["direction"] = "LONG"
+    return out
+'''
+
+
+def _open_close_frame(opens: list[float], closes: list[float]) -> pd.DataFrame:
+    import numpy as np
+
+    o = np.array(opens, dtype=float)
+    c = np.array(closes, dtype=float)
+    return pd.DataFrame(
+        {
+            "timestamp": pd.date_range(
+                "2024-01-01 01:00", periods=len(c), freq="h", tz="UTC"
+            ),
+            "open": o,
+            "high": np.maximum(o, c) * 1.0005,
+            "low": np.minimum(o, c) * 0.9995,
+            "close": c,
+            "volume": 1000.0,
+        }
+    )
+
+
+@pytest.mark.parametrize("daily", [0.086, 0.089, 0.090, 0.092])
+def test_a_flatten_does_not_resize_an_entry_filled_on_the_latch_bar(tmp_path, daily):
+    # #634 NB4: AAA bleeds from 02:00; BBB's entry fills at the 06:00 open
+    # and closes that bar 10 % down — the account latches at 06:00 and the
+    # flatten closes AAA at the END of that bar. The shared-equity replay
+    # must not credit that end-of-bar close before BBB's same-stamp entry:
+    # it would re-size BBB, move the 06:00 mark the latch was judged on and
+    # drop the latch in the next pass — a 2-cycle (0.089 / 0.090 raised
+    # "did not reach a fixed point" before).
+    a_close = [200, 200, 196, 192, 188, 184, 184, 184, 184, 184]
+    b_close = [100, 100, 100, 100, 100, 90, 90, 90, 90, 90]
+    _write_symbol(tmp_path, "AAA", _open_close_frame([200, *a_close[:-1]], a_close))
+    _write_symbol(tmp_path, "BBB", _open_close_frame([100] * 6 + b_close[6:], b_close))
+    result = _run_adapter(
+        tmp_path,
+        ["AAA", "BBB"],
+        rules={"loss_breaker": {"daily_loss_fraction": daily, "flatten_on_trip": True}},
+        strategy_src=_STRATEGY_STAGGERED_LONGS,
+        end_date="2024-01-02",
+        parameters={"fee_rate": 0.0, "slippage": "none"},
+    )
+    assert "account" in result.meta.data["rules"]["loss_breaker"]

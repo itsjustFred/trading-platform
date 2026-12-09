@@ -333,7 +333,10 @@ entry fills at T+1 at the earliest, and a `flatten_on_trip` close runs
 at the END of bar T — after the bar's own signal/level exits, so it never
 replaces one — judged on the pre-flatten mark, its costs (like the
 end-of-data close's) observed just after T
-(`runner/engines/account_loss_breaker.py::_post_flatten_exit_legs`); the
+(`runner/engines/account_loss_breaker.py::_post_flatten_exit_legs`) and
+credited to shared equity only after every entry filled at T's open
+(`runner/engines/_shared.py::POST_OBSERVATION_EXIT_REASONS`), so it
+cannot re-size them; the
 pass count grows with the number of latches that move later trades (a
 month of frequent daily latches can take six or more passes). A pass
 whose divergence from the previous one does not move later is a hard

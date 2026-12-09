@@ -342,6 +342,15 @@ def _volume_grid_from_meta(trade: Trade) -> tuple[str, float, float] | None:
     return str(mode), min_volume, volume_step
 
 
+#: Exit reasons an engine books AFTER its end-of-bar breaker observation:
+#: the ``flatten_on_trip`` close an account loss-breaker latch fires at the
+#: end of the bar, and the forced close after the last bar. The shared-equity
+#: replay releases them after same-stamp entries, and the account schedule
+#: observes them just after their bar
+#: (``runner/engines/account_loss_breaker.py::_post_flatten_exit_legs``).
+POST_OBSERVATION_EXIT_REASONS = frozenset({"loss_breaker", "end_of_data"})
+
+
 def replay_shared_equity(
     trades: list[Trade],
     initial_capital: float,
@@ -391,9 +400,19 @@ def replay_shared_equity(
     # whose last exit time is at or before this entry time. PnL is credited
     # exactly at exit time (not when the entry is processed), so simultaneous
     # entries all size from the same pre-exit equity.
-    by_exit = sorted(
-        ordered, key=lambda t: (str(t.last_exit_time or t.entry_time), t.id or 0)
-    )
+    # Exits an engine books AFTER its end-of-bar observation — the
+    # ``flatten_on_trip`` close an account loss-breaker latch fires at the
+    # end of the bar, and the forced close after the last bar — release
+    # AFTER every entry with the same stamp: that entry filled at the bar's
+    # open, before the close existed. Releasing it first would re-size the
+    # entry from equity the close produced later, move the bar's mark the
+    # latch was judged on, and flip the latch in the next pass (#634 NB4).
+    def _release_key(t: Trade) -> tuple[str, int, int]:
+        last_reason = t.exits[-1].reason if t.exits else None
+        late = 1 if last_reason in POST_OBSERVATION_EXIT_REASONS else 0
+        return (str(t.last_exit_time or t.entry_time), late, t.id or 0)
+
+    by_exit = sorted(ordered, key=_release_key)
     released_idx = 0
     pending_pnl: dict[int, float] = {}
     # #431: proportional trades sized under ``rules.broker_volume`` carry
@@ -416,8 +435,8 @@ def replay_shared_equity(
         nonlocal released_idx, open_notional, open_risk, shared
         while released_idx < len(by_exit):
             candidate = by_exit[released_idx]
-            exit_key = str(candidate.last_exit_time or candidate.entry_time)
-            if exit_key > cutoff:
+            exit_key, late, _ = _release_key(candidate)
+            if exit_key > cutoff or (late and exit_key == cutoff):
                 break
             booked = open_ledger.pop(candidate.id, None)
             if booked is not None:

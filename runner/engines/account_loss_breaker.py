@@ -40,6 +40,7 @@ from typing import Any
 
 import pandas as pd
 
+from runner.engines._shared import POST_OBSERVATION_EXIT_REASONS
 from runner.engines.mtm_equity import build_mark_to_market_curve
 from shared.loss_breaker import (
     LossBreakerLimits,
@@ -276,7 +277,9 @@ def first_gating_divergence(
     entry it allows fills at ``T+1`` at the earliest, and a
     ``flatten_on_trip`` close runs at the END of ``T`` — after the bar's
     own exits, so it never replaces one — with its costs observed just
-    after ``T`` (``_post_flatten_exit_legs``). ``NativeAdapter`` uses
+    after ``T`` (``_post_flatten_exit_legs``) and credited by the
+    shared-equity replay only after the entries filled at ``T``, so it
+    cannot re-size them. ``NativeAdapter`` uses
     that as its progress measure: a pass whose divergence does not move
     later is genuine non-convergence (a gate that flips itself at the
     same bar), not a slow run.
@@ -303,10 +306,6 @@ def first_gating_divergence(
 #: freshest observation at or before it, which is then this one).
 _POST_BAR_OFFSET = pd.Timedelta(microseconds=1)
 
-#: Exit reasons an engine books AFTER its end-of-bar breaker observation:
-#: the ``flatten_on_trip`` close an account latch fires at the end of the
-#: bar, and the forced close after the last bar.
-_POST_OBSERVATION_EXIT_REASONS = frozenset({"loss_breaker", "end_of_data"})
 
 
 def _post_flatten_exit_legs(trades: Sequence[Trade]) -> list[Trade]:
@@ -327,7 +326,7 @@ def _post_flatten_exit_legs(trades: Sequence[Trade]) -> list[Trade]:
     shifted: list[Trade] = []
     for trade in trades:
         if not any(
-            leg.reason in _POST_OBSERVATION_EXIT_REASONS for leg in trade.exits
+            leg.reason in POST_OBSERVATION_EXIT_REASONS for leg in trade.exits
         ):
             shifted.append(trade)
             continue
@@ -336,7 +335,7 @@ def _post_flatten_exit_legs(trades: Sequence[Trade]) -> list[Trade]:
                 leg,
                 time=(_utc(pd.Timestamp(leg.time)) + _POST_BAR_OFFSET).isoformat(),
             )
-            if leg.reason in _POST_OBSERVATION_EXIT_REASONS
+            if leg.reason in POST_OBSERVATION_EXIT_REASONS
             else leg
             for leg in trade.exits
         ]
