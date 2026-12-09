@@ -2886,6 +2886,113 @@ def test_run_internal_strategy_loop_forwards_the_mutation_gate(
     assert captured["mutation_gate"] is gate
 
 
+@pytest.mark.parametrize("admit", [True, False], ids=["admitted", "refused"])
+@pytest.mark.parametrize(
+    "cancel_path",
+    ["expiry", "paused_sweep", "orphan_sweep"],
+    ids=["expiry", "paused-sweep", "orphan-sweep"],
+)
+def test_pending_entry_cancels_run_inside_the_mutation_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    admit: bool,
+    cancel_path: str,
+) -> None:
+    """#562's pending-entry cancels are broker mutations too: expiry and the
+    unmanaged/orphan sweeps must sit inside the shutdown ledger gate exactly
+    like the pre-exit entry-order cancel (#624). A shutdown-requested verdict
+    must skip ``adapter.cancel_orders`` entirely - the refs keep resting
+    until the next start - while an admitted cancel registers on the ledger
+    for the whole broker call. The supersede hook is NOT covered here: it
+    runs inside the daemon's submission section, already on the ledger."""
+    import contextlib
+    import logging
+
+    events: list[str] = []
+
+    @contextlib.asynccontextmanager
+    async def _gate():
+        events.append("gate-enter")
+        yield admit
+        events.append("gate-exit")
+
+    resting = _pending_order(
+        metadata={
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_time": "2020-01-01T00:00:00+00:00",
+        }
+    )
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+    original_cancel = adapter.cancel_orders
+
+    async def _recording_cancel(order_refs: Any, *, symbol: str) -> Any:
+        events.append("cancel_orders")
+        return await original_cancel(order_refs, symbol=symbol)
+
+    adapter.cancel_orders = _recording_cancel  # type: ignore[method-assign]
+
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(
+        submit,
+        path=path,
+        module=_module_with(_entry_strategy),
+        mutation_gate=_gate,
+    )
+    deployment = _deployment()
+
+    with caplog.at_level(logging.WARNING):
+        if cancel_path == "expiry":
+            asyncio.run(
+                runner._expire_pending_entries(
+                    adapter,
+                    deployment,
+                    "AAPL",
+                    moment=BASE,
+                    bar_seconds=60,
+                    orders=[resting],
+                )
+            )
+        elif cancel_path == "paused_sweep":
+            asyncio.run(
+                runner._sweep_paused_pending_entries(
+                    adapter, deployment, reason="paused"
+                )
+            )
+        else:
+            # No configured symbols: every ledger row is orphaned.
+            asyncio.run(
+                runner._sweep_orphaned_pending_entries(adapter, deployment, [])
+            )
+
+    expected = (
+        ["gate-enter", "cancel_orders", "gate-exit"]
+        if admit
+        else ["gate-enter", "gate-exit"]
+    )
+    assert events == expected
+    if admit:
+        assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
+        assert not [
+            r for r in caplog.records if "shutdown was requested" in r.getMessage()
+        ]
+    else:
+        # The cancel never reached the broker and nothing was marked
+        # cancelled: the refs keep resting until the next start, and that
+        # refusal must be on the record.
+        assert adapter.cancelled == []
+        skipped = [
+            r
+            for r in caplog.records
+            if "shutdown was requested" in r.getMessage()
+        ]
+        assert len(skipped) == 1
+        assert skipped[0].levelno == logging.WARNING
+
+
 class _CTraderFakeAdapter(FakeAdapter):
     """Name carries 'ctrader' so ``_adapter_calendar_source`` routes it."""
 

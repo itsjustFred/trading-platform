@@ -2504,3 +2504,126 @@ def test_the_loop_roster_puts_every_broker_mutation_on_the_shutdown_ledger(
         "run_broker_reconciliation_loop",
     ):
         assert "mutation_gate" not in captured[name], name
+
+
+def test_every_runner_cancel_orders_call_sits_on_the_shutdown_ledger() -> None:
+    """AST pin (#624): every ``cancel_orders`` broker call in
+    ``live_runner/internal_strategy_runner.py`` must run inside the
+    shutdown ledger's mutation gate or the submission chokepoint.
+
+    "Inside the gate" means an ``async with _mutation_gate_or_admit(...)``
+    ancestor. The one exception is the ``_cancel`` closure inside
+    ``_cancel_pending_refs``: its broker call cannot sit inside the ``with``
+    lexically, so the pin instead requires every ``_cancel()`` invocation in
+    that function to be either inside the gate or inside the
+    ``order_lock_held`` branch — the shape the daemon's submission section
+    (already on the ledger via ``_begin_submission``) takes. A new cancel
+    path added without one of those wrappers fails here rather than reaching
+    the broker mid-drain.
+    """
+    import ast
+
+    import live_runner.internal_strategy_runner as runner_module
+
+    tree = ast.parse(Path(runner_module.__file__).read_text())
+
+    class _Scan(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.funcs: list[str] = []
+            self.gate_depth = 0
+            self.lock_held_depth = 0
+            self.cancel_sites: list[dict[str, Any]] = []
+            self.closure_calls: list[dict[str, Any]] = []
+
+        @staticmethod
+        def _callee_name(func: ast.expr) -> str | None:
+            if isinstance(func, ast.Attribute):
+                return func.attr
+            if isinstance(func, ast.Name):
+                return func.id
+            return None
+
+        def _context(self, node: ast.AST) -> dict[str, Any]:
+            return {
+                "funcs": list(self.funcs),
+                "gate": self.gate_depth > 0,
+                "lock_held": self.lock_held_depth > 0,
+                "line": getattr(node, "lineno", -1),
+            }
+
+        def _visit_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            self.funcs.append(node.name)
+            self.generic_visit(node)
+            self.funcs.pop()
+
+        visit_FunctionDef = _visit_func
+        visit_AsyncFunctionDef = _visit_func
+
+        def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
+            gated = any(
+                isinstance(item.context_expr, ast.Call)
+                and isinstance(item.context_expr.func, ast.Name)
+                and item.context_expr.func.id == "_mutation_gate_or_admit"
+                for item in node.items
+            )
+            if gated:
+                self.gate_depth += 1
+            self.generic_visit(node)
+            if gated:
+                self.gate_depth -= 1
+
+        def visit_If(self, node: ast.If) -> None:
+            held = (
+                isinstance(node.test, ast.Name)
+                and node.test.id == "order_lock_held"
+            )
+            if held:
+                self.lock_held_depth += 1
+            for stmt in node.body:
+                self.visit(stmt)
+            if held:
+                self.lock_held_depth -= 1
+            for stmt in node.orelse:
+                self.visit(stmt)
+
+        def visit_Call(self, node: ast.Call) -> None:
+            name = self._callee_name(node.func)
+            if name == "cancel_orders":
+                self.cancel_sites.append(self._context(node))
+            elif name == "_cancel":
+                self.closure_calls.append(self._context(node))
+            self.generic_visit(node)
+
+    scan = _Scan()
+    scan.visit(tree)
+
+    # The pin must actually see the known sites, not pass vacuously.
+    enclosing = {site["funcs"][-1] for site in scan.cancel_sites}
+    assert {"_cancel_working_entry_orders", "_cancel"} <= enclosing, (
+        f"expected cancel_orders sites inside "
+        f"_cancel_working_entry_orders and _cancel_pending_refs' _cancel "
+        f"closure; found {sorted(enclosing)}"
+    )
+    for site in scan.cancel_sites:
+        if site["gate"]:
+            continue
+        assert site["funcs"][-2:] == ["_cancel_pending_refs", "_cancel"], (
+            f"cancel_orders at line {site['line']} is outside the mutation "
+            "gate and outside _cancel_pending_refs' chokepoint path"
+        )
+
+    # Every _cancel() invocation in _cancel_pending_refs must be on the
+    # ledger: inside the gate, or inside the order_lock_held branch the
+    # submission chokepoint already covers.
+    invocations = [
+        call
+        for call in scan.closure_calls
+        if call["funcs"] and call["funcs"][-1] == "_cancel_pending_refs"
+    ]
+    assert invocations, "expected the _cancel() invocations in _cancel_pending_refs"
+    for call in invocations:
+        assert call["gate"] or call["lock_held"], (
+            f"_cancel() at line {call['line']} runs outside both the "
+            "mutation gate and the order_lock_held submission-chokepoint "
+            "branch"
+        )
