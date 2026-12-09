@@ -37,8 +37,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-import pandas as pd
-import pyarrow.parquet as pq
 from dotenv import load_dotenv
 from pydantic import ValidationError
 from sqlalchemy import delete
@@ -78,8 +76,8 @@ from runner.fees import (
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_COST_PARAM_KEYS, slippage_declared
 from runner.stats import compute_stats_for_result
-from shared import ohlcv_store
-from shared.backtest_store import save_result_to_sqlite
+from shared import backtest_store, ohlcv_store
+from shared.backtest_store import BACKTESTS_DIR, backtests_dir_for_data_dir
 from shared.db import core as _db_core
 from shared.db.core import DB_FILENAME, get_session, init_db
 from shared.db.models import (
@@ -106,7 +104,6 @@ DATA_DIR = (
     if _data_dir_env
     else (PROJECT_ROOT / "data").resolve()
 )
-BACKTESTS_DIR = DATA_DIR / "backtests"
 TIMEFRAME_PRIORITY = ["1h", "4h", "1d", "15m", "5m", "30m", "1m"]
 
 _SQLITE_BACKUP_TABLES = (
@@ -186,59 +183,16 @@ def _select_symbol_timeframe(
     return fallback_symbol, first_timeframe, timeframe_map[first_timeframe][0]
 
 
-def _select_timestamp_column(columns: list[str]) -> str | None:
-    lowered = {column.lower(): column for column in columns}
-    for candidate in ("timestamp", "datetime", "date", "time"):
-        if candidate in lowered:
-            return lowered[candidate]
-    return None
-
-
 def _read_parquet_date_range(parquet_path: Path) -> tuple[str, str]:
-    parquet_file = pq.ParquetFile(parquet_path)
-    metadata = parquet_file.metadata
-    if metadata is None or metadata.num_rows == 0 or metadata.num_row_groups == 0:
-        raise RuntimeError(f"File {parquet_path} has no rows")
-
-    columns = list(parquet_file.schema_arrow.names)
-    timestamp_column = _select_timestamp_column(columns)
-    if timestamp_column is None:
-        raise RuntimeError(f"No timestamp-like column in {parquet_path}")
-
-    column_index = columns.index(timestamp_column)
-    first_stats = metadata.row_group(0).column(column_index).statistics
-    last_stats = metadata.row_group(metadata.num_row_groups - 1).column(column_index).statistics
-
-    start_value = (
-        first_stats.min
-        if (first_stats is not None and getattr(first_stats, "has_min_max", False))
-        else None
-    )
-    end_value = (
-        last_stats.max
-        if (last_stats is not None and getattr(last_stats, "has_min_max", False))
-        else None
-    )
-
-    if start_value is None:
-        first_group = parquet_file.read_row_group(0, columns=[timestamp_column])
-        if first_group.num_rows == 0:
-            raise RuntimeError(f"Could not determine start timestamp for {parquet_path}")
-        start_value = first_group.column(0)[0].as_py()
-    if end_value is None:
-        last_group = parquet_file.read_row_group(
-            metadata.num_row_groups - 1,
-            columns=[timestamp_column],
+    try:
+        bounds = ohlcv_store.parquet_timestamp_bounds(
+            parquet_path, timestamp_column=None, verify_edges=False
         )
-        if last_group.num_rows == 0:
-            raise RuntimeError(f"Could not determine end timestamp for {parquet_path}")
-        end_value = last_group.column(0)[last_group.num_rows - 1].as_py()
-
-    start_ts = pd.to_datetime(start_value, utc=True, errors="coerce")
-    end_ts = pd.to_datetime(end_value, utc=True, errors="coerce")
-    if pd.isna(start_ts) or pd.isna(end_ts):
-        raise RuntimeError(f"Could not parse timestamp range for {parquet_path}")
-    return start_ts.date().isoformat(), end_ts.date().isoformat()
+    except (OSError, ValueError, IndexError, AttributeError, KeyError) as exc:
+        raise RuntimeError(f"Could not read timestamps from {parquet_path}: {exc}") from exc
+    if bounds is None:
+        raise RuntimeError(f"Could not determine timestamp range for {parquet_path}")
+    return bounds[0].date().isoformat(), bounds[1].date().isoformat()
 
 
 @dataclass
@@ -445,13 +399,58 @@ def _backup_json_files(backtests_dir: Path, backup_dir: Path) -> int:
     return copied
 
 
-def _restore_json_backups(backtests_dir: Path, backup_dir: Path) -> int:
+def _corpus_json_dir(data_dir: Path) -> Path:
+    """The artifact directory a ``data_dir`` maps to, in the store's layout.
+
+    Not an ad-hoc ``data_dir / "backtests"`` join: the store owns that suffix
+    now, and this script's snapshot and purge both go through
+    ``BACKTESTS_DIR``. Deriving the restore target any other way would let the
+    restore write into a corpus that was never purged — and the restore
+    *unlinks* what the snapshot does not name, so a drifted root would delete
+    live artifacts.
+    """
+    return backtests_dir_for_data_dir(data_dir)
+
+
+def _restore_json_backups(
+    backtests_dir: Path,
+    backup_dir: Path,
+    *,
+    drop_unsnapshotted: bool = False,
+) -> int:
+    """Copy the snapshotted artifacts back; optionally drop the rest.
+
+    By default nothing is unlinked: ``restore_backups`` is the documented
+    *manual* entry point, and an operator restoring an older snapshot days
+    later must not lose the backtests created since — the SQLite half of the
+    restore already drops those rows, so the artifact is the last copy, and a
+    blanket unlink here is permanent data loss.
+
+    ``drop_unsnapshotted`` removes every ``*.trades.json`` the snapshot does
+    not name. Only ``_restore_empty_run`` passes it, and only because the
+    purge ran before the snapshot: at that point anything left in the corpus
+    was written by the run that just failed, and letting it survive would put
+    a backtest the run never produced into the restored corpus. A failed
+    strategy also unlinks its own artifact (see :func:`_run_strategy`), so the
+    sweep is a backstop, not the primary mechanism.
+    """
     source_dir = backup_dir / "backtests"
     if not source_dir.exists():
-        return 0
+        if not drop_unsnapshotted:
+            return 0
+        snapshoted_names: set[str] = set()
+    else:
+        snapshoted_names = {entry.name for entry in source_dir.glob(TRADES_JSON_GLOB)}
     backtests_dir.mkdir(parents=True, exist_ok=True)
+    if drop_unsnapshotted:
+        for stale in sorted(backtests_dir.glob(TRADES_JSON_GLOB)):
+            if stale.name not in snapshoted_names:
+                # Named, not silent: if a drifted root ever pointed this at a
+                # live corpus, the log says which files went.
+                print(f"Removing artifact the snapshot does not hold: {stale}")
+                stale.unlink()
     restored = 0
-    for path in source_dir.glob(TRADES_JSON_GLOB):
+    for path in sorted(source_dir.glob(TRADES_JSON_GLOB)):
         shutil.copy2(path, backtests_dir / path.name)
         restored += 1
     return restored
@@ -509,8 +508,18 @@ def _find_backup_db(resolved_backup_dir: Path) -> Path | None:
     )
 
 
-def restore_backups(backup_dir: Path, *, data_dir: Path | None = None) -> tuple[int, int]:
-    """Restore a regeneration backup into ``data_dir``. Returns (sqlite, json) counts."""
+def restore_backups(
+    backup_dir: Path,
+    *,
+    data_dir: Path | None = None,
+    drop_unsnapshotted: bool = False,
+) -> tuple[int, int]:
+    """Restore a regeneration backup into ``data_dir``. Returns (sqlite, json) counts.
+
+    Artifacts the snapshot does not name survive unless ``drop_unsnapshotted``
+    is set, which only :func:`_restore_empty_run` does (see
+    :func:`_restore_json_backups`).
+    """
     resolved_backup_dir = _validate_backup_dir(backup_dir)
     resolved_data_dir = data_dir if data_dir is not None else DATA_DIR
     db_path = _db_path_for_data_dir(resolved_data_dir, require_exists=False)
@@ -525,7 +534,10 @@ def restore_backups(backup_dir: Path, *, data_dir: Path | None = None) -> tuple[
         print(f"Restoring SQLite snapshot: {backup_db}")
         _restore_sqlite_backup(db_path, backup_db)
         sqlite_restored = 1
-    json_restored = _restore_json_backups(resolved_data_dir / "backtests", resolved_backup_dir)
+    corpus_dir = _corpus_json_dir(resolved_data_dir)
+    json_restored = _restore_json_backups(
+        corpus_dir, resolved_backup_dir, drop_unsnapshotted=drop_unsnapshotted
+    )
     return sqlite_restored, json_restored
 
 
@@ -566,7 +578,10 @@ def plan_regeneration(
     live corpus — counting them afterwards always yields 0.
     """
     resolved_data_dir = DATA_DIR
-    backtests_dir = resolved_data_dir / "backtests"
+    # Derived from the same binding as the store's ``BACKTESTS_DIR``: a test
+    # that patches only one of the two must not split the corpus root from
+    # the artifacts it counts and purges.
+    backtests_dir = BACKTESTS_DIR
     plan = RegenerationPlan(
         sqlite_backtests=_count_sqlite_backtests(),
         json_backtests=len(list(backtests_dir.glob(TRADES_JSON_GLOB)))
@@ -783,9 +798,19 @@ def _run_strategy(
     try:
         result = engine.run(config, str(strategy_path))
         result.stats = {**(result.stats or {}), **compute_stats_for_result(result)}
-        save_result_to_sqlite(result)
         output_name = f"{result.meta.id}.trades.json"
-        result.save(str(backtests_dir / output_name))
+        try:
+            backtest_store.save(result, path=backtests_dir / output_name)
+        except backtest_store.BacktestSqlitePersistError as exc:
+            # The artifact lands before the row is written, so a failed
+            # SQLite half has already left a JSON file behind. The run counts
+            # as failed (the failure is reported below), so the artifact must
+            # go with it: a failed strategy's JSON would otherwise be imported
+            # by the next startup ``migrate_json_to_sqlite`` as a backtest the
+            # run never produced, and a corpus restore would keep it as an
+            # extra entry the corpus never had.
+            (backtests_dir / output_name).unlink(missing_ok=True)
+            raise BacktestRunError(f"{strategy_name}: run failed ({exc})") from exc
     except (
         OSError,
         RuntimeError,
@@ -877,7 +902,7 @@ def _restore_empty_run(
     """Put the previous corpus back when not a single strategy regenerated."""
     try:
         restored_sqlite, restored_json = restore_backups(
-            resolved_backup_dir, data_dir=DATA_DIR
+            resolved_backup_dir, data_dir=DATA_DIR, drop_unsnapshotted=True
         )
     except Exception as exc:
         # The purge already ran: never let a failed restore fail silently —

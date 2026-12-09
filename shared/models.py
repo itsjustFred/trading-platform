@@ -201,6 +201,29 @@ class LiveAccount(BaseModel):
     ctid: str | None = None
 
 
+@dataclass(frozen=True)
+class LiveKillSwitchState:
+    """One halt scope as stored, with the history of its latest episode."""
+
+    scope: str
+    mode: str
+    halted_at: datetime | None = None
+    halted_by: str = "unknown"
+    reason: str = ""
+    cleared_at: datetime | None = None
+    cleared_by: str | None = None
+
+    @property
+    def active(self) -> bool:
+        """Whether this scope is halted right now.
+
+        A cleared row is kept rather than deleted, so "who halted this account,
+        when, and who lifted it" stays answerable after the fact.
+        """
+        return self.cleared_at is None
+
+
+
 class LiveDeploymentConfig(BaseModel):
     """Live deployment record (strategy + account + market + runtime status)."""
 
@@ -879,6 +902,61 @@ class EquityPoint:
 #: bar's close. Reading it as ``"next_open"`` would re-run (e.g. re-optimise)
 #: a legacy result under a different exit model than its stored stats.
 LEGACY_SIGNAL_EXIT_FILL = "close"
+
+
+def backtest_duration_days(start_date: str, end_date: str) -> int:
+    """Whole days between two configured bounds; 0 on any parse failure.
+
+    Shared by the engine adapters that stamp ``BacktestMeta.duration_days`` —
+    a malformed configured date must degrade to 0, never fail the run (RUN-D03).
+
+    Both bounds accept either a whole date (``YYYY-MM-DD``) or an ISO-8601 UTC
+    datetime: the elapsed span is measured, so a date-only end keeps its exact
+    historical meaning (a whole-day difference, as a date subtraction gives)
+    while a sub-day job-spec range (#556) measures its real duration instead of
+    degrading to 0. Naive datetimes are read as UTC, offsets are normalised
+    first, and the span is truncated to whole days.
+    """
+    try:
+        start = datetime.fromisoformat(str(start_date).strip().replace("Z", "+00:00"))
+        end = datetime.fromisoformat(str(end_date).strip().replace("Z", "+00:00"))
+    except Exception as exc:  # except-kind: best-effort - bad dates yield duration_days=0
+        # The degradation is deliberate (RUN-D03: a bad date must never fail a
+        # run) but it is not invisible: the stored ``duration_days: 0`` is
+        # otherwise indistinguishable from a real zero-length window, and the
+        # viewer reports it.
+        logger.warning(
+            "Unparseable backtest bound(s) %r/%r; duration_days degrades to 0 (%s)",
+            start_date,
+            end_date,
+            exc,
+        )
+        return 0
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    else:
+        start = start.astimezone(timezone.utc)
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    else:
+        end = end.astimezone(timezone.utc)
+    # No guard around the subtraction: both operands are timezone-aware
+    # datetimes at this point, so ``end - start`` cannot raise. The parse
+    # failures this function must degrade from were caught above.
+    span = (end - start).days
+    # Inverted bounds are a configuration error, not a negative duration:
+    # ``duration_days`` is reported in the viewer and read by consumers that
+    # treat it as a measured span, so it never goes negative. RUN-D03 forbids
+    # failing the run over a bad date, so this degrades too - but it is not
+    # silent: a real window and a typo would otherwise both read 0.
+    if span < 0:
+        logger.warning(
+            "Inverted backtest bounds %r/%r; duration_days reports 0 instead of %d",
+            start_date,
+            end_date,
+            span,
+        )
+    return max(span, 0)
 
 
 @dataclass

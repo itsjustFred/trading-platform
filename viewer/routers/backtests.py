@@ -11,6 +11,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import traceback
 import uuid
@@ -36,6 +37,7 @@ from pydantic import Field as PydanticField
 from sqlmodel import SQLModel
 
 from data_tools.signal_import import load_signals_from_csv
+from live_runner.ledger.store import list_live_signals_for_replay
 from risk.config import RiskConfig
 from runner.agent_process import build_backtest_child_env
 from runner.capm import (
@@ -51,11 +53,9 @@ from runner.grid_identity import (
     data_staleness_reason,
     read_identity,
 )
+from shared import backtest_store
 from shared.backtest_store import (
     list_backtest_fingerprint_rows,
-)
-from shared.database import (
-    list_live_signals_for_replay,
 )
 from viewer import http_helpers as _vh
 from viewer import state as _viewer_state
@@ -472,6 +472,9 @@ def _backtest_summary_from_meta(meta: dict[str, Any]) -> dict[str, Any]:
         "psr": _vh._round_optional(psr, 4),
         "p_value": _vh._round_optional(p_value, 6),
         "win_rate": round(win_rate, 6) if win_rate is not None else None,
+        # A ruined run's undefined metrics must stay distinguishable from a
+        # measured result in the list, not only on the detail page (#132).
+        "ruined": bool(meta.get("ruined", False)),
         "equity_mini": [],
     }
 
@@ -507,6 +510,7 @@ def _backtest_all_item_from_meta(meta: dict[str, Any]) -> dict[str, Any]:
         "max_drawdown": _magnitude_or_none(meta.get("max_drawdown")),
         "trade_count": max(int(meta.get("trade_count", 0) or 0), 0),
         "win_rate": win_rate,
+        "ruined": bool(meta.get("ruined", False)),
         "start_date": str(meta.get("start_date") or ""),
         "end_date": str(meta.get("end_date") or ""),
         "created_at": str(meta.get("created_at") or ""),
@@ -754,7 +758,11 @@ def _delete_backtest_with_artifacts(backtest_id: str) -> dict[str, Any]:
             "database": "absent",
             "artifact": "absent",
         }
-    json_path = _vh._contained_asset_path(_vh.BACKTESTS_DIR, normalized_id, _vh.BACKTEST_TRADES_SUFFIX)
+    # The store owns the backtests path (#230 containment, same
+    # ``safe_path_segment`` + ``safe_join(..., refuse_symlinks=True)`` contract
+    # ``_contained_asset_path`` applies), so the delete route resolves its
+    # artifact through it too rather than keeping a second implementation.
+    json_path = backtest_store.artifact_path(normalized_id, backtests_dir=_vh.BACKTESTS_DIR)
     result = _vh._delete_asset_with_artifacts(
         normalized_id,
         kind="backtest",
@@ -1668,12 +1676,13 @@ async def rename_backtest(backtest_id: str, payload: _vh.NameUpdateRequest) -> d
     _vh.BACKTESTS_DIR.mkdir(parents=True, exist_ok=True)
     # The write side of the same id→path join the loader contains (#230): a
     # stored row loaded by id must never be written outside BACKTESTS_DIR.
-    output_path = _vh._contained_asset_path(_vh.BACKTESTS_DIR, backtest_id, _vh.BACKTEST_TRADES_SUFFIX)
+    # The store owns the backtests path, so the rename routes through it
+    # instead of a second containment implementation.
+    output_path = backtest_store.artifact_path(backtest_id, backtests_dir=_vh.BACKTESTS_DIR)
     if output_path is None:
         raise HTTPException(status_code=400, detail="Invalid backtest id")
     try:
-        result.save(output_path)
-        _vh.save_result_to_sqlite(result)
+        backtest_store.save(result, path=output_path)
         _vh._upsert_backtest_meta_cache(backtest_id)
         return {
             "id": backtest_id,
@@ -2584,6 +2593,18 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail="; ".join(parameter_errors))
     timeframe = _vh.normalize_timeframe(str(payload.timeframe or "1d"))
     data_source = str(payload.data_source or "").strip()
+    if data_source:
+        # ``runner.cli run`` has no --data-source flag and data preparation
+        # does not consume one either — the field was a dead end that used
+        # to reach the child as an unrecognized argument. Refuse it at the
+        # edge instead of queueing a run that cannot honour it (#556 review).
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "data_source is not supported: backtests always read the "
+                "pinned OHLCV store dataset; omit the field"
+            ),
+        )
     start = str(payload.start or "")
     end = str(payload.end or "")
     capital = float(payload.capital or 100000.0)
@@ -2653,7 +2674,7 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
         },
     )
 
-
+    job_spec_file: str | None = None
 
     def _build_command(env: dict[str, str]) -> list[str]:
         env["PYTHONUNBUFFERED"] = "1"
@@ -2671,7 +2692,6 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
             *symbols,
             "--timeframe",
             timeframe,
-            *([] if not data_source else ["--data-source", data_source]),
             "--capital",
             str(capital),
             "--progress-stdout",
@@ -2693,9 +2713,84 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
         _vh._update_task_fields(task_id, command=list(cmd))
         return cmd
 
+    def _job_spec_command() -> list[str] | None:
+        """``runner.job_viewer`` command for spec-expressible requests (#556).
+
+        Returns ``None`` — keeping the ``runner.cli run`` fallback — for
+        anything ``viewer_job_spec`` cannot express without changing the
+        run's semantics (see ``runner/job_viewer.py``). The gate runs AFTER
+        data preparation so the manifest pin covers freshly downloaded
+        data, and any gate failure falls back rather than breaking
+        dispatch.
+        """
+        nonlocal job_spec_file
+        try:
+            from runner.job_viewer import ViewerJobSpecRequest, viewer_job_spec
+
+            spec = viewer_job_spec(
+                ViewerJobSpecRequest(
+                    strategy_path=strategy_path,
+                    engine=engine,
+                    symbols=symbols,
+                    timeframe=timeframe,
+                    start=start,
+                    end=end,
+                    capital=capital,
+                    risk_per_trade_pct=risk_pct,
+                    max_position_pct=max_position_pct,
+                    max_leverage=max_leverage,
+                    modeling_resolution=modeling_resolution,
+                    parameters=params,
+                ),
+                data_dir=str(_vh.DATA_DIR),
+                strategies_dir=_vh.STRATEGIES_DIR,
+                data_source=data_source,
+            )
+        except Exception:  # except-kind: fallback - a gate error keeps legacy dispatch
+            logger.exception("job-spec dispatch gate failed; using runner.cli run")
+            return None
+        if spec is None:
+            return None
+        spec_file = tempfile.NamedTemporaryFile(
+            "w",
+            suffix=".job.json",
+            prefix="viewer-job-",
+            delete=False,
+            encoding="utf-8",
+        )
+        with spec_file:
+            spec_file.write(spec.model_dump_json(by_alias=True))
+        job_spec_file = spec_file.name
+        cmd = [
+            sys.executable,
+            "-u",
+            "-m",
+            "runner.job_viewer",
+            "run",
+            "--spec",
+            spec_file.name,
+            "--name",
+            strategy_path.stem,
+            "--data-dir",
+            str(_vh.DATA_DIR),
+            "--backtests-dir",
+            str(_vh.BACKTESTS_DIR),
+            "--strategies-dir",
+            str(_vh.STRATEGIES_DIR),
+            "--progress-stdout",
+        ]
+        _vh._update_task_fields(task_id, command=list(cmd))
+        return cmd
+
+    def _dispatch_command(env: dict[str, str]) -> list[str]:
+        return _job_spec_command() or _build_command(env)
+
     def _run() -> None:
         env = build_backtest_child_env()
-        cmd = _build_command(env)
+        # Publish the legacy command before data preparation so the task
+        # record carries it while downloads run; _dispatch_command may
+        # replace it with the job-spec command once the store is pinned.
+        _build_command(env)
 
         latest_message = ""
         output_path = ""
@@ -2749,6 +2844,12 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
                     report_stage=report_stage,
                     report_download_phase=report_download_phase,
                 )
+
+                # Dispatch is decided here, after data preparation: the
+                # job-spec gate pins the manifest of the store as it now
+                # stands (post-download), and inexpressible requests keep
+                # the legacy runner.cli run command (#556).
+                cmd = _dispatch_command(env)
 
                 proc, latest_message, output_path, backtest_id = _vh._run_backtest_process(
                     task_id=task_id,
@@ -2825,6 +2926,20 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
                     )
                 if returncode == 0:
                     report_stage(handle, percent=96.0, message=_vh.SAVING_RESULTS_MESSAGE)
+                    # Re-resolve on the finish path too: the child's SQLite
+                    # write may have failed while the artifact landed, and
+                    # the database may have been locked at the moment the
+                    # "Saved to:" line was parsed. The import is idempotent,
+                    # so a child that wrote its row correctly is untouched.
+                    if output_path:
+                        # Merge rather than overwrite: _resolve_backtest_output_id
+                        # refuses a non-artifact payload with ("", ""), and
+                        # blanking the tracked values here would lose the path
+                        # the stdout loop already recorded. _update_saved_backtest
+                        # keeps the previous value when the new one is empty.
+                        output_path, backtest_id = _vh._update_saved_backtest(
+                            output_path, output_path, backtest_id
+                        )
                     result_payload = {
                         "output_path": output_path or None,
                         "backtest_id": backtest_id or None,
@@ -2881,6 +2996,8 @@ async def run_backtest(payload: _vh.BacktestRunRequest) -> dict[str, Any]:
                 _vh._finish_job(task_id, status="failed", result=None, error=str(exc))
             finally:
                 _vh._update_task_fields(task_id, process=None)
+                if job_spec_file:
+                    Path(job_spec_file).unlink(missing_ok=True)
 
     thread = threading.Thread(target=_run, daemon=True)
     _vh._update_task_fields(task_id, thread=thread)
@@ -3438,9 +3555,30 @@ async def run_backtest_signals(payload: BacktestRunSignalsRequest) -> dict[str, 
 
                 report_stage(handle, percent=96.0, message=_vh.SAVING_RESULTS_MESSAGE)
                 _vh.BACKTESTS_DIR.mkdir(parents=True, exist_ok=True)
-                output_path = _vh.BACKTESTS_DIR / f"{result.meta.id}.trades.json"
-                result.save(output_path)
-                _vh.save_result_to_sqlite(result)
+                output_path = backtest_store.artifact_path(
+                    result.meta.id, backtests_dir=_vh.BACKTESTS_DIR
+                ) or (_vh.BACKTESTS_DIR / f"{result.meta.id}.trades.json")
+                try:
+                    backtest_store.save(result, path=output_path)
+                except backtest_store.BacktestSqlitePersistError as exc:
+                    # The artifact landed; only the row is missing. Same rule as
+                    # the CLI and grid paths: a transient SQLite lock must not
+                    # fail a replay that succeeded — the store is JSON-only
+                    # until the next import, and the viewer's read path serves
+                    # the artifact.
+                    logger.warning(
+                        "Signal replay %s persisted to JSON but not SQLite: %s",
+                        result.meta.id,
+                        exc,
+                        exc_info=True,
+                    )
+                else:
+                    # Best-effort back-fill, exactly like the run task's finish
+                    # path: if the row write above failed, retry the import so
+                    # the replay is not absent from the list and the equity
+                    # preview until the next restart. Idempotent, so a run that
+                    # wrote its row correctly is untouched.
+                    _vh._import_artifact_row(result)
                 _vh._upsert_backtest_meta_cache(result.meta.id)
                 compact_result = {
                     "output_path": str(output_path),

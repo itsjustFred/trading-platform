@@ -2,12 +2,13 @@
 
 Split out of ``shared/database.py``: this module owns engine construction,
 the SQLite URL helpers, ``init_db``/``get_session`` and the schema migration
-sequence. Store modules (``shared.backtest_store``, ``shared.tasks_store``) and
-the live-ledger module (``shared.database``) build on it.
+sequence. Store modules (``shared.backtest_store``, ``shared.tasks_store``,
+``shared.services_store``) and the live state stores under ``live_runner/``
+build on it.
 
 Note for tests: ``get_session``/``init_db`` are bound *by value* into each
 consumer module's namespace, so patching ``shared.db.core.get_session`` does
-not reach ``shared.database``/store callers — patch the name on the module
+not reach store callers — patch the name on the module
 that reads it (or patch ``ENGINE``/``DB_PATH``/``DATA_DIR`` here, which every
 reader resolves through this module's globals).
 """
@@ -408,7 +409,7 @@ def _create_database_engine() -> Any:
     # SQLite-specific connect args (and the WAL pragma listener) are only
     # meaningful for SQLite: passing check_same_thread/timeout to another
     # dialect is an error. This factory stays dialect-agnostic on purpose -
-    # ``shared.database`` serves backtests and tools too - while the daemon's
+    # the stores serve backtests, tools and live state too - while the daemon's
     # file-based single-instance lock is what refuses non-SQLite URLs
     # (``database_file_for_url``).
     connect_args = (
@@ -450,7 +451,7 @@ def _warn_if_data_dir_drifted() -> None:
     if DATA_DIR != _constants.DATA_DIR:
         _WARNED_DRIFT = True
         logger.warning(
-            "DATA_DIR drift detected: shared.database is using %s while "
+            "DATA_DIR drift detected: shared.db.core is using %s while "
             "shared.constants uses %s. Rebind via shared.constants.set_data_dir() "
             "only — direct assignment does not update the database paths.",
             DATA_DIR,
@@ -465,7 +466,7 @@ def get_engine() -> Any:
     Lazy creation keeps imports side-effect free (no engine bound to a
     possibly stale DATA_DIR) while guaranteeing a single engine per process.
     An explicit ``ENGINE`` override (set by tests or embedders via
-    ``shared.database.ENGINE = engine``) always wins — it is used as handed
+    ``shared.db.core.ENGINE = engine``) always wins — it is used as handed
     over, so the override owns its own pragmas (the test fixtures register
     ``_configure_sqlite_connection`` themselves).
     """
@@ -525,6 +526,14 @@ _CACHED_GIT_SHA: str | None = None
 def _utcnow_naive() -> datetime:
     """Timezone-aware UTC now, stored naive to keep the existing schema."""
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+
+def _naive_utc(value: datetime) -> datetime:
+    """``value`` as the naive UTC wall time SQLite stores, so bounds compare like with like."""
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 
@@ -682,11 +691,13 @@ def get_session() -> Iterator[Session]:
 
 def init_db() -> None:
     global _DB_INITIALIZED
-    # Live-ledger models are defined in ``shared.database``; importing it here
-    # (lazily, to keep the dependency one-way) registers them on
-    # ``SQLModel.metadata`` before ``create_all`` runs. Backtest and task models
-    # are registered by the ``shared.db.models`` import at module top.
-    import shared.database  # noqa: F401
+    # Live-state and service models are defined in ``shared.db.live_models``
+    # and ``shared.services_store``; importing them here (lazily, to keep the
+    # dependency one-way) registers them on ``SQLModel.metadata`` before
+    # ``create_all`` runs. Backtest and task models are registered by the
+    # ``shared.db.models`` import at module top.
+    import shared.db.live_models  # noqa: F401
+    import shared.services_store  # noqa: F401
 
     _warn_if_data_dir_drifted()
     if _DB_INITIALIZED:

@@ -62,9 +62,9 @@ from live_runner.shutdown import (
     release_twisted_reactor_threads_bounded,
 )
 from live_runner.signal_archive import get_signal_archive
-from shared.database import list_services
 from shared.db.core import database_lock_path, live_db_path
 from shared.logging import get_logger
+from shared.services_store import list_services
 
 if TYPE_CHECKING:
     from scheduler.scheduler import ServiceScheduler

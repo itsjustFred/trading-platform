@@ -113,6 +113,13 @@ class _Adapter(BaseLiveAdapter):
     resolve_error: Exception | None = None
     submitted: list[tuple[LiveSignal, float | None]] = field(default_factory=list)
     resolve_calls: list[set[str]] = field(default_factory=list)
+    # The broker's working-order ids: #562 counts a persisted unfilled entry
+    # against the caps only while the broker still works it.
+    working: set[str] = field(default_factory=set)
+    # How many ``working_order_ids()`` round-trips the path spent. The account
+    # count and the deployment count share ONE read, so an attributed entry
+    # costs one, not two.
+    working_reads: int = 0
 
     async def connect(self) -> None:
         return None
@@ -158,6 +165,10 @@ class _Adapter(BaseLiveAdapter):
     async def account_type(self) -> str | None:
         return self.account_type_value
 
+    async def working_order_ids(self) -> set[str]:
+        self.working_reads += 1
+        return set(self.working)
+
     async def resolve_owned_positions(
         self, owned_entry_signal_ids: Any
     ) -> OwnedPositionsResolution:
@@ -199,6 +210,27 @@ def _siblings(monkeypatch: pytest.MonkeyPatch, deployments: list[LiveDeploymentC
 def _entry_ids(monkeypatch: pytest.MonkeyPatch, ids: list[str]) -> None:
     monkeypatch.setattr(
         daemon, "list_live_deployment_entry_signal_ids", lambda _d: list(ids)
+    )
+
+
+def _unfilled_entry_refs(
+    monkeypatch: pytest.MonkeyPatch,
+    orders_by_deployment: dict[str, list[tuple[str, ...]]],
+) -> None:
+    """The ledger's unfilled entry ORDERS per deployment id (#562 cap count).
+
+    One entry per tuple, in the production shape: the signal id (the broker's
+    canonical client order id) plus the broker order id the placement
+    persisted - both of which the adapter lists for a working order."""
+    monkeypatch.setattr(
+        daemon,
+        "list_live_deployment_unfilled_entry_orders",
+        lambda deployment_id, symbol=None: [
+            daemon.LiveUnfilledEntryOrder(
+                signal_id=refs[0], symbol="AAPL", refs=tuple(refs)
+            )
+            for refs in orders_by_deployment.get(str(deployment_id), ())
+        ],
     )
 
 
@@ -473,6 +505,295 @@ def test_unresolved_attribution_is_logged_not_silently_dropped(
     assert getattr(attribution_logs[0], "data", {})[
         "unresolved_positions"
     ] == 1
+
+
+def test_own_working_pending_entries_count_against_the_deployment_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#562 x #588: on a shared hedged book the deployment cap counts this
+    deployment's OWN working pending entries - attributable exactly via the
+    ledger - while a sibling's resting pendings stay out of the deployment
+    count (they still count against the account cap)."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=2)
+    sibling = make_live_deployment(
+        id=uuid4(), account_id=ACCOUNT, symbols=["MSFT"], timeframe="1h"
+    )
+    _siblings(monkeypatch, [deployment, sibling])
+    _entry_ids(monkeypatch, ["entry-signal-1"])
+    _unfilled_entry_refs(
+        monkeypatch,
+        {
+            # Production shape: the ledger names one resting order twice - the
+            # signal id (the broker's client order id) and the broker order id
+            # the placement persisted - and the adapter lists both.
+            str(deployment.id): [
+                ("pend-own-1-signal", "pend-own-1-broker"),
+                ("pend-own-2-signal", "pend-own-2-broker"),
+            ],
+            str(sibling.id): [
+                ("pend-sibling-signal", "pend-sibling-broker"),
+            ],
+        },
+    )
+    adapter = _Adapter(
+        positions=_positions(1.0, 1.0, 1.0),
+        account_type_value="hedged",
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(),
+            unresolved=(),
+            foreign_position_ids=(100, 101, 102),
+        ),
+        working={
+            "pend-own-1-signal",
+            "pend-own-1-broker",
+            "pend-own-2-signal",
+            "pend-own-2-broker",
+            "pend-sibling-signal",
+            "pend-sibling-broker",
+        },
+    )
+
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _prepare(adapter, deployment)
+
+    assert excinfo.value.scope == "deployment"
+    # 0 owned + 0 unresolved + 2 own working pendings - one slot PER ORDER,
+    # not per ref, though the ledger names each one twice.
+    assert excinfo.value.count == 2
+    assert excinfo.value.limit == 2
+    assert adapter.submitted == []
+
+
+def test_one_own_working_pending_entry_charges_one_deployment_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sibling's resting pendings stay out of the deployment count on
+    the same ledger shape as above - so this is also what proves one own
+    pending charged ONE slot of ``max_deployment_positions: 2`` and the next
+    entry still fits (charging two would have refused it)."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=2)
+    sibling = make_live_deployment(
+        id=uuid4(), account_id=ACCOUNT, symbols=["MSFT"], timeframe="1h"
+    )
+    _siblings(monkeypatch, [deployment, sibling])
+    _entry_ids(monkeypatch, ["entry-signal-1"])
+    _unfilled_entry_refs(
+        monkeypatch,
+        {
+            str(deployment.id): [("pend-own-signal", "pend-own-broker")],
+            str(sibling.id): [("pend-sibling-signal", "pend-sibling-broker")],
+        },
+    )
+    adapter = _Adapter(
+        positions=_positions(1.0, 1.0, 1.0),
+        account_type_value="hedged",
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(),
+            unresolved=(),
+            foreign_position_ids=(100, 101, 102),
+        ),
+        working={"pend-own-signal", "pend-own-broker"},
+    )
+
+    _, qty = _prepare(adapter, deployment)
+
+    assert qty > 0
+
+
+class _FillDuringResolveAdapter(_Adapter):
+    """The pending's stop triggers while the position book is read (#562).
+
+    ``resolve_owned_positions`` answers with a resolution built from the
+    pre-fill snapshot and lands the fill on the way out: a position appears
+    and the order leaves the working book. A pending read that runs AFTER
+    this therefore counts the order zero times while a real position sits at
+    the broker - the direction the caps must never take."""
+
+    async def resolve_owned_positions(self, owned_entry_signal_ids):
+        self.resolve_calls.append(
+            {str(signal_id) for signal_id in owned_entry_signal_ids}
+        )
+        resolution = self.resolution
+        self.positions = _positions(1.0)
+        self.working = set()
+        return resolution
+
+
+def _attributed_pending_setup(
+    monkeypatch: pytest.MonkeyPatch, deployment_cap: int = 1
+) -> tuple[LiveDeploymentConfig, _FillDuringResolveAdapter]:
+    """One resting own pending on a hedged shared book, ready to be counted.
+
+    Returns the deployment the ledger rows were written for, so a caller that
+    counts a different row counts another deployment's pendings as foreign.
+    ``deployment_cap`` is the per-deployment cap the pending is charged to; the
+    default of 1 refuses the entry, which is what the fill-order tests need."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=deployment_cap)
+    sibling = make_live_deployment(
+        id=uuid4(), account_id=ACCOUNT, symbols=["MSFT"], timeframe="1h"
+    )
+    _siblings(monkeypatch, [deployment, sibling])
+    _entry_ids(monkeypatch, ["entry-signal-1"])
+    _unfilled_entry_refs(
+        monkeypatch,
+        {
+            str(deployment.id): [("pend-own-signal", "pend-own-broker")],
+            str(sibling.id): [],
+        },
+    )
+    adapter = _FillDuringResolveAdapter(
+        positions=_positions(1.0, 1.0, 1.0),
+        account_type_value="hedged",
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(),
+            unresolved=(),
+            foreign_position_ids=(100, 101, 102),
+        ),
+        working={"pend-own-signal", "pend-own-broker"},
+    )
+    return deployment, adapter
+
+
+def test_own_pending_filling_during_attribution_still_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#562 fix round: on the attributed path this deployment's own working
+    pendings are read BEFORE ``resolve_owned_positions`` reads the position
+    book - the same fill-between-reads rule as the account count. A pending
+    whose stop triggers inside that read must count: read position-first,
+    the snapshot predates the fill and the working read no longer sees the
+    order, so the deployment cap counted 0 while a real position existed."""
+    deployment, adapter = _attributed_pending_setup(monkeypatch)
+
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _prepare(adapter, deployment)
+
+    assert excinfo.value.scope == "deployment"
+    assert excinfo.value.count >= 1
+    assert adapter.submitted == []
+
+
+def test_the_pending_read_is_fresh_for_every_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#562: the shared account read is per ENTRY, never reused.
+
+    Two entries on one adapter must each pay their own
+    ``working_order_ids()`` read: a cached list would keep charging a pending
+    that already filled (hiding the position that replaced it) or miss one
+    that started resting after the first entry was gated. Both numbers below
+    are the truth after the fill - four positions, no resting pending."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=5)
+    sibling = make_live_deployment(
+        id=uuid4(), account_id=ACCOUNT, symbols=["MSFT"], timeframe="1h"
+    )
+    _siblings(monkeypatch, [deployment, sibling])
+    _entry_ids(monkeypatch, ["entry-signal-1"])
+    _unfilled_entry_refs(
+        monkeypatch,
+        {
+            str(deployment.id): [("pend-signal", "pend-broker")],
+            str(sibling.id): [],
+        },
+    )
+    adapter = _Adapter(
+        positions=_positions(1.0, 1.0, 1.0),
+        account_type_value="hedged",
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(),
+            unresolved=(),
+            foreign_position_ids=(100, 101, 102),
+        ),
+        working={"pend-signal", "pend-broker"},
+    )
+
+    first, _first_qty = _prepare(adapter, deployment)
+    # Three positions plus the one working pending.
+    assert first.metadata["current_positions"] == 4
+    assert adapter.working_reads == 1
+
+    # The pending fills between the two entries.
+    adapter.working = set()
+    adapter.positions = _positions(1.0, 1.0, 1.0, 1.0)
+
+    second, _second_qty = _prepare(adapter, deployment)
+    assert second.metadata["current_positions"] == 4
+    assert adapter.working_reads == 2
+
+
+def test_the_deployment_pending_read_precedes_attribution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#562 fix round, the direct call: ``_deployment_open_positions_count``
+    reads its OWN working pendings before ``resolve_owned_positions``.
+
+    The entry gate hands the account-wide read's own-deployment slice down,
+    so the gate test above cannot prove this function's own read order - a
+    direct call, with no slice supplied, is the only path that exercises it.
+    ``own_pending_entries`` defaults to ``None`` there, exactly like a caller
+    that has nothing to share."""
+    deployment, adapter = _attributed_pending_setup(monkeypatch)
+
+    async def _count() -> tuple[int | None, str]:
+        # Production callers hold the account order-placement lock around
+        # attribution; so does the helper here, for the same reason.
+        async with account_order_placement(ACCOUNT):
+            return await daemon._deployment_open_positions_count(
+                adapter, deployment, account_positions_count=3
+            )
+
+    count, basis = asyncio.run(_count())
+
+    assert count == 1
+    assert basis == daemon.ATTRIBUTED_BASIS
+    # The fill landed inside the attribution read, so the position book this
+    # count measured is not the snapshot the resolution answered from - which
+    # is exactly why the pending read cannot come second.
+    assert adapter.positions == _positions(1.0)
+
+
+def test_one_working_order_read_per_attributed_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#562 fix round: the account pending read is SHARED with the deployment
+    count, so an entry on the attributed path spends one
+    ``working_order_ids()`` round-trip, not two - both inside the account's
+    order-placement lock and the attribution timeout."""
+    # A cap of 2 lets the entry through, so the whole gated path (gate, caps,
+    # submit) runs and the count is the one a real entry pays.
+    deployment, adapter = _attributed_pending_setup(monkeypatch, deployment_cap=2)
+
+    prepared, qty = _prepare(adapter, deployment)
+
+    assert prepared is not None
+    assert qty > 0
+    assert adapter.working_reads == 1
+
+
+def test_a_partially_filled_pending_occupies_two_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#562 pin: a pending entry that PARTIALLY filled occupies two slots
+    until the remainder resolves - the filled part is a broker position AND
+    the unfilled remainder is still a working order. Count == 2 is the
+    documented, fail-closed over-count; a later "fix" must not swing it to
+    0."""
+    deployment = _deployment(max_positions=10)
+    _siblings(monkeypatch, [deployment])
+    _unfilled_entry_refs(
+        monkeypatch,
+        {str(deployment.id): [("pend-part-signal", "pend-part-broker")]},
+    )
+    adapter = _Adapter(
+        positions=_positions(1.0),
+        working={"pend-part-signal", "pend-part-broker"},
+    )
+
+    count, _exposure = asyncio.run(
+        daemon._broker_exposure_estimate(adapter, deployment)
+    )
+
+    assert count == 2
 
 
 @dataclass

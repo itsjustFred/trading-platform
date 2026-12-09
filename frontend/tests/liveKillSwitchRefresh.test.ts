@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import test, { after, beforeEach } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { build, type Plugin } from "esbuild";
 import { act, createElement } from "react";
 
+import { bundleComponent, frontendRoot } from "./componentBundle.ts";
 import { installJsdom, killSwitchState } from "./killSwitchTestEnv.ts";
 
 // Behavioural tests for useLiveKillSwitch, the hook LiveHubPage uses for the
@@ -21,9 +19,6 @@ import { installJsdom, killSwitchState } from "./killSwitchTestEnv.ts";
 // The real hook is bundled with esbuild (so the extensionless .ts imports
 // resolve the way Vite resolves them), the API client is swapped for a
 // recording shim, and a harness component is rendered into jsdom.
-
-const here = path.dirname(fileURLToPath(import.meta.url));
-const frontendRoot = path.resolve(here, "..");
 
 declare global {
   var __ksRefreshCalls: number;
@@ -43,20 +38,6 @@ export async function getLiveKillSwitch() {
   return { readable: true, global_scope: "global", modes: [], halts: [], halted_accounts: [], global_halted: false, halt_details: [] };
 }
 `;
-
-const shimPlugin: Plugin = {
-  name: "kill-switch-refresh-shims",
-  setup(build) {
-    build.onResolve({ filter: /api\/client$/ }, () => ({
-      path: "api-shim",
-      namespace: "ks-refresh-shim",
-    }));
-    build.onLoad({ filter: /.*/, namespace: "ks-refresh-shim" }, () => ({
-      contents: API_SHIM,
-      loader: "js",
-    }));
-  },
-};
 
 const HARNESS = `
 import { createElement } from "react";
@@ -90,28 +71,17 @@ export function Harness() {
 }
 `;
 
-const outDir = path.join(frontendRoot, "node_modules", ".cache", "ks-refresh-test");
-mkdirSync(outDir, { recursive: true });
-const outfile = path.join(outDir, "harness.mjs");
-await build({
-  stdin: {
-    contents: HARNESS,
-    loader: "tsx",
-    resolveDir: path.join(frontendRoot, "tests"),
-    sourcefile: "ksHarness.tsx",
+const { Harness, KILL_SWITCH_POLL_MS } = (await bundleComponent(
+  "ks-refresh-test",
+  {
+    stdin: {
+      contents: HARNESS,
+      sourcefile: "ksHarness.tsx",
+      resolveDir: path.join(frontendRoot, "tests"),
+    },
   },
-  bundle: true,
-  format: "esm",
-  platform: "node",
-  jsx: "automatic",
-  mainFields: ["module", "main"],
-  outfile,
-  plugins: [shimPlugin],
-  external: ["react", "react/jsx-runtime"],
-  logLevel: "silent",
-});
-
-const { Harness, KILL_SWITCH_POLL_MS } = (await import(pathToFileURL(outfile).href)) as {
+  [{ match: /api\/client$/, contents: API_SHIM }],
+)) as {
   Harness: () => ReturnType<typeof createElement>;
   KILL_SWITCH_POLL_MS: number;
 };

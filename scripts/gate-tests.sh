@@ -100,8 +100,10 @@ run_one "gate harness self-check" \
 GUARDED_SCRIPTS=(
     scripts/adaptive_harvester.py
     scripts/backtest_to_validation_ref.py
+    scripts/ci/backtest_job_inputs.py
     scripts/db_backup.py
     scripts/dedupe_executions.py
+    scripts/dispatch_backtest_job.py
     scripts/fetch_differential_slice.py
     scripts/overnight_strategy_discovery.py
     scripts/recalculate_backtest_stats.py

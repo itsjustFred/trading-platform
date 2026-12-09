@@ -44,6 +44,10 @@ import live_runner.daemon_supervisor as supervisor
 import live_runner.shutdown as shutdown_module
 from live_runner.base_adapter import ControlOutcome
 from live_runner.daemon_cli import EXIT_WORKER_JOIN_TIMEOUT
+from live_runner.deployments_store import (
+    get_live_deployment,
+    list_live_deployment_submission_claims,
+)
 from live_runner.kill_switch import (
     KillSwitchMode,
     KillSwitchState,
@@ -65,7 +69,6 @@ from live_runner.shutdown import (
     release_twisted_reactor_threads_bounded,
 )
 from risk import TradeSignal
-from shared.database import get_live_deployment, list_live_deployment_submission_claims
 from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig
 from tests.conftest import sandboxed_env

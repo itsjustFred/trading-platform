@@ -23,8 +23,8 @@ import asyncio
 import pytest
 
 from live_runner import daemon
+from live_runner.control_state import list_stopped_enforced_deployment_ids
 from live_runner.runtime import current_runtime
-from shared.database import list_stopped_enforced_deployment_ids
 from shared.models import LiveAccountConfig
 from tests.test_daemon_control_plane import (
     ACCOUNT_ID,

@@ -15,9 +15,11 @@ import viewer.routers.live
 import viewer.routers.services
 import viewer.routers.verification
 import viewer.routers.ws
+from live_runner.accounts_store import ensure_live_account
 from live_runner.broker_order_conflicts import CONFLICT_SCAN_LIMIT
 from shared.db import core as _db_core
 from shared.db import models as _db_models
+from shared.db.live_models import LiveAccountModel
 from shared.models import (
     LiveAccount,
     LiveAccountConfig,
@@ -204,7 +206,8 @@ def test_live_endpoints_return_expected_payloads(monkeypatch, isolated_db):
     assert stats_payload["total_trades"] == 0
     assert stats_payload["winning_trades"] == 0
     assert stats_payload["losing_trades"] == 0
-    assert stats_payload["win_rate"] == 0.0
+    assert stats_payload["win_rate"] is None
+    assert stats_payload["missing_reasons"]["win_rate"]
     assert stats_payload["total_pnl"] == 0.0
     assert stats_payload["max_drawdown"] == 0.0
     assert stats_payload["max_drawdown_pct"] == 0.0
@@ -642,7 +645,7 @@ def test_arming_a_deployment_with_an_unresolved_conflict_is_refused(
 
     # A duplicate delivery carrying a different broker order id: the conflict is
     # recorded on the signal and the deployment is halted by the same transaction.
-    from shared.database import save_live_signal
+    from live_runner.ledger.store import save_live_signal
     from shared.models import LiveSignal
 
     _signal = LiveSignal(
@@ -690,7 +693,7 @@ def test_arming_a_deployment_with_an_unresolved_conflict_is_refused(
     assert broker_round_trips == []
 
     # The refusal is audited like every other refused live control.
-    from shared.database import list_live_control_audit
+    from live_runner.control_state import list_live_control_audit
 
     entries = [
         entry
@@ -741,7 +744,7 @@ def test_resolving_on_a_missing_deployment_is_a_404_and_is_audited(
     )
 
     assert response.status_code == 404, response.text
-    from shared.database import list_live_control_audit
+    from live_runner.control_state import list_live_control_audit
 
     entries = [
         entry
@@ -766,7 +769,7 @@ def test_resolving_reports_a_submission_lease_taken_before_the_call(
     from datetime import timedelta
 
     import viewer.main as viewer_main_module
-    from shared.database import LiveDeploymentSubmissionClaim
+    from live_runner.deployments_store import LiveDeploymentSubmissionClaim
 
     deployment_id = "55555555-5555-5555-5555-555555555555"
     monkeypatch.setattr(
@@ -1377,12 +1380,14 @@ def test_live_stats_endpoint_returns_defaults_for_missing_data(monkeypatch):
     assert payload["total_trades"] == 0
     assert payload["winning_trades"] == 0
     assert payload["losing_trades"] == 0
-    assert payload["win_rate"] == 0.0
+    assert payload["win_rate"] is None
+    assert payload["missing_reasons"]["win_rate"]
     assert payload["total_pnl"] == 0.0
-    assert payload["current_balance"] == 0.0
-    assert payload["current_equity"] == 0.0
-    assert payload["max_drawdown"] == 0.0
-    assert payload["max_drawdown_pct"] == 0.0
+    # No balance snapshots and no closed trades: unknown, not a measured 0 (G22).
+    assert payload["current_balance"] is None
+    assert payload["current_equity"] is None
+    assert payload["max_drawdown"] is None
+    assert payload["max_drawdown_pct"] is None
 
 
 def test_live_stats_endpoint_uses_realized_pnl_and_balance_drawdown(monkeypatch):
@@ -1575,6 +1580,88 @@ def test_live_quote_and_positions_endpoints(monkeypatch):
     ]
 
 
+def test_live_positions_endpoint_keeps_unknown_unrealized_pnl_null(monkeypatch):
+    """An absent or non-finite unrealized P&L is unknown, not a measured 0 (G22)."""
+    import viewer.main as viewer_main_module
+
+    account_id = "alpaca-paper"
+    monkeypatch.setattr(
+        viewer.http_helpers,
+        "get_live_account",
+        lambda _account_id: (
+            LiveAccountConfig(
+                id=account_id,
+                broker="alpaca",
+                name="Alpaca Paper",
+                broker_login="paper-login",
+            )
+            if _account_id == account_id
+            else None
+        ),
+    )
+    monkeypatch.setattr(
+        viewer.http_helpers,
+        "resolve_alpaca_credentials",
+        lambda **kwargs: ("api-key", "secret-key", True),
+    )
+
+    class _FakeAlpacaAdapter:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        async def get_positions(self):
+            return [
+                {
+                    "symbol": "AAPL",
+                    "qty": 2.0,
+                    "entry_price": 100.0,
+                    "current_price": 101.5,
+                    # The broker did not state it: absent, not zero.
+                },
+                {
+                    "symbol": "MSFT",
+                    "qty": -1.0,
+                    "entry_price": 200.0,
+                    "current_price": 199.0,
+                    "unrealized_pnl": float("nan"),
+                },
+                {
+                    "symbol": "TSLA",
+                    "qty": 1.0,
+                    "entry_price": 300.0,
+                    "current_price": 310.0,
+                    # A bool is corrupt data, not a measured 1.0/0.0.
+                    "unrealized_pnl": True,
+                },
+            ]
+
+    monkeypatch.setattr(viewer.http_helpers, "AlpacaLiveAdapter", _FakeAlpacaAdapter)
+
+    client = TestClient(viewer_main_module.app)
+    response = client.get(f"/api/live/positions/{account_id}")
+    assert response.status_code == 200
+    positions = response.json()["positions"]
+    assert positions[0]["unrealized_pnl"] is None
+    assert positions[1]["unrealized_pnl"] is None
+    assert positions[2]["unrealized_pnl"] is None
+
+
+def test_optional_float_rejects_bool_and_non_finite():
+    """Corrupt stored values stay unknown, never a measured 1.0/0.0 (G22)."""
+    import viewer.http_helpers
+
+    assert viewer.http_helpers._optional_float(True) is None
+    assert viewer.http_helpers._optional_float(False) is None
+    assert viewer.http_helpers._optional_float(float("nan")) is None
+    assert viewer.http_helpers._optional_float(float("inf")) is None
+    assert viewer.http_helpers._optional_float("garbage") is None
+    assert viewer.http_helpers._optional_float(None) is None
+    assert viewer.http_helpers._optional_float(1.5) == 1.5
+    # An int outside float64 range raises OverflowError in float(), not
+    # ValueError: it must degrade to unknown, not crash the endpoint.
+    assert viewer.http_helpers._optional_float(10**5000) is None
+
+
 def test_live_quote_endpoint_returns_404_when_no_data(monkeypatch):
     import viewer.main as viewer_main_module
 
@@ -1670,6 +1757,57 @@ def test_live_signals_endpoint_returns_signal_log(monkeypatch):
     assert signal["waiting_for_candle_close"] is True
     assert signal["raw_message"] == "BUY AAPL @ 150.25"
     assert signal["execution_id"] is None
+
+
+def test_live_signals_endpoint_keeps_unknown_commission_unknown(monkeypatch):
+    """A corrupt stored commission is null on the signals payload too (G22)."""
+    import viewer.main as viewer_main_module
+
+    account_id = "alpaca-paper"
+    deployment_id = "55555555-5555-5555-5555-555555555555"
+    now = datetime.now(timezone.utc)
+
+    monkeypatch.setattr(
+        viewer.http_helpers,
+        "list_live_deployments_for_account",
+        lambda _account_id: [],
+    )
+    monkeypatch.setattr(
+        viewer.http_helpers,
+        "_deployment_ids_for_account",
+        lambda _account_id, _deployments: [deployment_id],
+    )
+    bad_commissions = [None, float("nan"), "garbage", True, -1.0]
+    monkeypatch.setattr(
+        viewer.http_helpers,
+        "list_live_signals_for_deployments",
+        lambda _deployment_ids, limit=200: [
+            {
+                "signal_id": f"sig-{index}",
+                "deployment_id": deployment_id,
+                "symbol": "AAPL",
+                "action": "buy",
+                "source": "internal",
+                "theoretical_price": 150.25,
+                "signal_timestamp": now,
+                "signal_metadata": {},
+                "execution_id": None,
+                "execution_timestamp": None,
+                "actual_price": None,
+                "filled_qty": None,
+                "commission": commission,
+                "broker_order_id": None,
+            }
+            for index, commission in enumerate(bad_commissions)
+        ],
+    )
+
+    client = TestClient(viewer_main_module.app)
+    response = client.get(f"/api/live/signals/{account_id}?limit=50")
+    assert response.status_code == 200
+
+    commissions = [signal["commission"] for signal in response.json()["signals"]]
+    assert commissions == [None] * len(bad_commissions)
 
 
 def test_live_accounts_websocket_streams_snapshot_and_update(monkeypatch):
@@ -2019,7 +2157,7 @@ def test_get_live_accounts_still_creates_unknown_accounts(isolated_db, monkeypat
     Persistence exists so an account seen in discovery can be picked as a
     deployment target, and the guarded re-point only accepts a stored account.
     """
-    database = isolated_db[0]
+    _database = isolated_db[0]
 
     _call_get_live_accounts(
         monkeypatch,
@@ -2027,7 +2165,7 @@ def test_get_live_accounts_still_creates_unknown_accounts(isolated_db, monkeypat
     )
 
     with _db_core.get_session() as session:
-        row = session.get(database.LiveAccountModel, "acc-new")
+        row = session.get(LiveAccountModel, "acc-new")
         assert row is not None
         assert row.broker == "alpaca"
         assert row.name == "new"
@@ -2041,8 +2179,8 @@ def test_discovery_does_not_erase_a_stored_identity(isolated_db, monkeypatch) ->
     ``None`` over the stored value would unarm a deployment that is still trading,
     and no later read could put the identity back.
     """
-    database = isolated_db[0]
-    database.ensure_live_account(
+    _database = isolated_db[0]
+    ensure_live_account(
         "acc-keep",
         "ctrader",
         name="keep",
@@ -2057,7 +2195,7 @@ def test_discovery_does_not_erase_a_stored_identity(isolated_db, monkeypatch) ->
     )
 
     with _db_core.get_session() as session:
-        row = session.get(database.LiveAccountModel, "acc-keep")
+        row = session.get(LiveAccountModel, "acc-keep")
         assert row.name == "renamed", "the observed field should still be updated"
         assert row.ctid == "ctid-keep"
         assert row.broker_login == "login-keep"
@@ -2173,7 +2311,7 @@ def test_arming_an_internal_source_deployment_is_refused_by_the_api(
 
     # The refusal is on the audit record, so "who tried to arm this" is
     # answerable after the fact.
-    from shared.database import list_live_control_audit
+    from live_runner.control_state import list_live_control_audit
 
     entries = [
         entry
@@ -2231,7 +2369,9 @@ def test_a_submission_claim_expires_while_the_first_submit_is_still_running(
     # first claim here uses a short TTL and the second a long one. A fake clock
     # moves the lease past its TTL without a real sleep.
     now = [_db_core._utcnow_naive()]
-    monkeypatch.setattr(database_module, "_utcnow_naive", lambda: now[0])
+    import live_runner.deployments_store as _deployments_store
+
+    monkeypatch.setattr(_deployments_store, "_utcnow_naive", lambda: now[0])
     first = database_module.claim_live_deployment_submission(
         deployment_id, "token-first", ttl_seconds=0.3
     )
@@ -2583,7 +2723,7 @@ def test_an_omitted_confirmation_reports_428_precondition_required(
     # A skipped confirmation is a live-control attempt like any other and must
     # land on the audit trail: this is how "something tried to arm this" is
     # answerable after the fact.
-    from shared.database import list_live_control_audit
+    from live_runner.control_state import list_live_control_audit
 
     entries = [
         entry
@@ -2636,7 +2776,7 @@ def test_a_refused_repoint_is_audited(isolated_db_sandbox):
 
     assert response.status_code == 400, response.text
 
-    from shared.database import list_live_control_audit
+    from live_runner.control_state import list_live_control_audit
 
     entries = [
         entry
@@ -3242,7 +3382,7 @@ def test_a_repoint_of_an_active_deployment_is_refused(isolated_db_sandbox, monke
         "an ACTIVE re-point must be refused before spending a broker round-trip"
     )
 
-    from shared.database import list_live_control_audit
+    from live_runner.control_state import list_live_control_audit
 
     entries = [
         entry
@@ -3279,7 +3419,7 @@ def test_a_repoint_is_refused_when_the_broker_cannot_confirm_the_target(
     assert "demo account" in response.json()["detail"]
     assert database_module.get_live_deployment(did).account_id == "acc-old"
 
-    from shared.database import list_live_control_audit
+    from live_runner.control_state import list_live_control_audit
 
     entries = [
         entry
@@ -3370,7 +3510,7 @@ def test_an_acknowledged_expired_lease_allows_the_repoint_and_is_audited(
     # it would make every later control read the outcome as unknown forever.
     assert database_module.list_live_deployment_submission_claims(did) == []
 
-    from shared.database import list_live_control_audit
+    from live_runner.control_state import list_live_control_audit
 
     entries = [
         entry
@@ -3716,3 +3856,49 @@ def test_creating_a_deployment_with_a_discord_signal_source_is_refused(isolated_
 
     assert response.status_code == 400
     assert "retired" in response.json()["detail"]
+
+
+def test_live_dashboard_keeps_unknown_equity_unknown(monkeypatch):
+    """A null stats equity must not fold into a measured $0 (G22)."""
+    import viewer.main as viewer_main_module
+
+    account = LiveAccountConfig(id="acct-1", broker="alpaca", name="Account One")
+    deployment = LiveDeploymentConfig(
+        id="66666666-6666-6666-6666-666666666666",
+        strategy_name="live_strategy",
+        account_id="acct-1",
+        symbols=["AAPL"],
+        timeframe="1h",
+        status="ACTIVE",
+    )
+
+    monkeypatch.setattr(viewer.http_helpers, "list_live_accounts", lambda: [account])
+    monkeypatch.setattr(viewer.http_helpers, "list_live_deployments", lambda: [deployment])
+    monkeypatch.setattr(
+        viewer.live_stats,
+        "live_account_stats_payload",
+        lambda _account_id: {
+            "account_id": _account_id,
+            "current_equity": None,
+            "current_balance": None,
+            "total_trades": 0,
+            "total_pnl": None,
+        },
+    )
+
+    async def _fake_trades(_account_id):
+        return {"account_id": _account_id, "deployment_ids": [], "trades": []}
+
+    monkeypatch.setattr(viewer.http_helpers, "_live_trades_payload", _fake_trades)
+
+    client = TestClient(viewer_main_module.app)
+    response = client.get("/api/live/dashboard")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["accounts"][0]["current_equity"] is None
+    assert payload["accounts"][0]["current_balance"] is None
+    # One unknown account makes the fleet total unknown, not a smaller sum.
+    assert payload["capital"]["total_equity"] is None
+    assert payload["active_strategies"][0]["capital_allocation"] is None
+    assert payload["active_strategies"][0]["account_equity"] is None

@@ -24,12 +24,37 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 import numpy as np
 import pytest
 from alpaca.trading.enums import OrderSide, OrderStatus, OrderType, TimeInForce
+from sqlalchemy import text
+from sqlmodel import (
+    SQLModel,
+    select,
+)
 
+from live_runner.accounts_store import ensure_live_account
 from live_runner.base_adapter import BaseLiveAdapter, LiveQuote, is_order_not_submitted
+from live_runner.deployments_store import create_live_deployment
+from live_runner.ledger.store import (
+    _insert_live_execution_locked,
+    find_live_signal_id_by_broker_order_id,
+    get_live_signal_broker_order_id,
+    get_live_signal_filled_qty,
+    get_live_signal_reconciliation_cursor,
+    get_live_signal_timestamp,
+    list_live_signal_ids_for_reconciliation,
+    list_live_signal_ids_missing_executions,
+    save_live_execution,
+    save_live_execution_up_to_cumulative,
+    save_live_signal,
+    set_live_signal_broker_order_id,
+)
 from risk.config import RiskConfig
 from risk.engine import RiskEngine
 from risk.models import TradeSignal
 from shared.db import core as _db_core
+from shared.db.live_models import (
+    LiveExecutionModel,
+    LiveSignalModel,
+)
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.conftest import seed_live_deployments
 from tests.fakes import ctrader as ctrader_fakes
@@ -429,6 +454,10 @@ class _PositionsAdapter(BaseLiveAdapter):
     positions: list[dict[str, Any]] = field(default_factory=list)
     submitted_signal: LiveSignal | None = None
     submitted_qty: float | None = None
+    # The broker's working-order id set (broker ids and client order ids):
+    # #562 counts a persisted unfilled entry against the caps only while the
+    # broker still works it.
+    working: set[str] = field(default_factory=set)
     # A double has to prove it is a demo account (`_adapter_is_demo`); without
     # the flag it is real money and the promotion gate (#165) refuses entries.
     demo: bool = True
@@ -449,6 +478,9 @@ class _PositionsAdapter(BaseLiveAdapter):
 
     async def get_positions(self) -> list[dict[str, Any]]:
         return list(self.positions)
+
+    async def working_order_ids(self) -> set[str]:
+        return set(self.working)
 
     async def get_used_margin(self) -> float | None:
         return 0.0
@@ -2409,6 +2441,553 @@ def test_submit_order_with_risk_rejects_zero_size_when_budget_exhausted():
     assert adapter.submitted_signal is None
 
 
+# ── #562: working pending entries count against the account caps ──────────────
+#
+# A resting pending entry is committed-but-unfilled exposure: no position row
+# shows it, so before this change ``max_positions`` and ``max_total_exposure``
+# could not see it and every deployment on the account could stack pendings
+# past both caps. The ledger's unfilled entry refs, intersected with the
+# broker's working orders, are the count; an unreadable working read refuses
+# the entry (fail closed).
+
+
+def _cap_pending_signal(deployment: LiveDeploymentConfig) -> LiveSignal:
+    return LiveSignal(
+        deployment_id=str(deployment.id),
+        symbol="EURUSD",
+        action="buy",
+        theoretical_price=100.0,
+        timestamp=datetime.now(timezone.utc),
+        metadata={
+            "stop_loss": 95.0,
+            "take_profit": 110.0,
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 94.0,
+            "qty": 1.0,
+            "explicit_qty": 1.0,
+        },
+    )
+
+
+def _persist_pending_entry(
+    database: Any,
+    deployment_id: str,
+    *,
+    symbol: str = "EURUSD",
+    broker_order_id: str = "",
+) -> str:
+    """Persist one unfilled pending entry signal; return its id (the broker's
+    client order id).
+
+    ``broker_order_id`` is what both adapters persist when the placement is
+    accepted, so a row that models production carries it: the broker then
+    lists the order under that id AND under the client order id (the signal
+    id), which names one resting order twice."""
+    signal = LiveSignal(
+        deployment_id=deployment_id,
+        symbol=symbol,
+        action="buy",
+        theoretical_price=100.0,
+        timestamp=datetime.now(timezone.utc),
+        metadata={
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 94.0,
+            "qty": 1.0,
+            "explicit_qty": 1.0,
+        },
+    )
+    signal_id, created = database.save_live_signal(signal)
+    assert created
+    if broker_order_id:
+        assert database.set_live_signal_broker_order_id(signal_id, broker_order_id)
+    return signal_id
+
+
+def _seed_account_deployments(database: Any, *deployments: LiveDeploymentConfig) -> None:
+    seed_live_deployments(
+        database, [str(deployment.id) for deployment in deployments],
+        account_id="acc-1",
+    )
+
+
+def test_working_pending_entries_count_against_max_positions(isolated_db):
+    """``max_positions: 2`` with two resting pendings refuses BOTH a third
+    pending and a market entry: each working pending is one committed slot."""
+    from live_runner.daemon import (
+        PositionLimitError,
+        prepare_order_with_risk,
+        submit_order_with_risk,
+    )
+
+    database = isolated_db
+    deployment = _deployment(max_positions=2)
+    _seed_account_deployments(database, deployment)
+    working = {
+        _persist_pending_entry(database, str(deployment.id)) for _ in range(2)
+    }
+    adapter = _PositionsAdapter(working=working)
+
+    with pytest.raises(PositionLimitError) as pending_exc:
+        asyncio.run(
+            prepare_order_with_risk(
+                adapter, deployment, _cap_pending_signal(deployment)
+            )
+        )
+    assert pending_exc.value.scope == "account"
+    assert pending_exc.value.count == 2
+    assert pending_exc.value.limit == 2
+
+    with pytest.raises(PositionLimitError) as market_exc:
+        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+    assert market_exc.value.scope == "account"
+    assert market_exc.value.count == 2
+    assert adapter.submitted_signal is None
+
+
+def test_working_pending_entries_count_across_deployments_on_one_account(isolated_db):
+    """The account cap is account-wide: one pending resting under EACH of two
+    deployments fills ``max_positions: 2`` for both."""
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=2)
+    sibling = _deployment()
+    _seed_account_deployments(database, deployment, sibling)
+    working = {
+        _persist_pending_entry(database, str(deployment.id)),
+        _persist_pending_entry(database, str(sibling.id)),
+    }
+    adapter = _PositionsAdapter(working=working)
+
+    with pytest.raises(PositionLimitError) as excinfo:
+        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count == 2
+    assert excinfo.value.limit == 2
+    assert adapter.submitted_signal is None
+
+
+def test_one_working_pending_entry_counts_one_slot_not_two(isolated_db):
+    """One resting pending is ONE committed slot, priced as ONE risk.
+
+    Production shape: the placement persists the broker order id, and both
+    adapters report a working order under its broker id AND its client order
+    id (the canonical signal id), so the ledger names one order twice. Counting
+    refs instead of orders charged two ``max_positions`` slots and twice the
+    ``max_total_exposure`` risk for a single resting entry, which refused a
+    legitimate entry while reporting a count no single order supports."""
+    from live_runner.daemon import _broker_exposure_estimate, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(
+        max_positions=2, max_risk_per_trade=0.01, max_total_exposure=0.05
+    )
+    _seed_account_deployments(database, deployment)
+    signal_id = _persist_pending_entry(
+        database, str(deployment.id), broker_order_id="broker-order-1"
+    )
+    adapter = _PositionsAdapter(working={"broker-order-1", signal_id})
+
+    count, exposure = asyncio.run(_broker_exposure_estimate(adapter, deployment))
+
+    assert count == 1
+    assert exposure == pytest.approx(0.01)
+    # One slot is taken, so the second entry still fits under ``max_positions: 2``.
+    asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert adapter.submitted_signal is not None
+
+
+def test_two_working_pending_entries_with_broker_ids_count_two(isolated_db):
+    """Two resting pendings in the production shape (broker order ids
+    persisted, both ids working) fill ``max_positions: 2`` exactly - the count
+    is per order, so it grows by one per resting entry, not per ref."""
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=2)
+    _seed_account_deployments(database, deployment)
+    working: set[str] = set()
+    for order_id in ("broker-order-1", "broker-order-2"):
+        signal_id = _persist_pending_entry(
+            database, str(deployment.id), broker_order_id=order_id
+        )
+        working |= {order_id, signal_id}
+    adapter = _PositionsAdapter(working=working)
+
+    with pytest.raises(PositionLimitError) as excinfo:
+        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count == 2
+    assert excinfo.value.limit == 2
+    assert adapter.submitted_signal is None
+
+
+def test_broker_exposure_estimate_charges_each_working_pending_entry(isolated_db):
+    """``max_total_exposure`` sees pendings in the same risk-at-stake units:
+    two working pendings contribute ``2 * max_risk_per_trade``."""
+    from live_runner.daemon import _broker_exposure_estimate
+
+    database = isolated_db
+    deployment = _deployment(max_risk_per_trade=0.01, max_total_exposure=0.05)
+    _seed_account_deployments(database, deployment)
+    working = {
+        _persist_pending_entry(database, str(deployment.id)) for _ in range(2)
+    }
+    adapter = _PositionsAdapter(working=working)
+
+    count, exposure = asyncio.run(_broker_exposure_estimate(adapter, deployment))
+
+    assert count == 2
+    assert exposure == pytest.approx(0.02)
+
+
+def test_pending_entries_the_broker_no_longer_works_do_not_count(isolated_db):
+    """The ledger's unfilled refs are candidates only: a persisted entry the
+    broker no longer lists as working (cancelled, filled, expired) commits
+    nothing and must not consume a cap slot."""
+    from live_runner.daemon import submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=2)
+    _seed_account_deployments(database, deployment)
+    for _ in range(2):
+        _persist_pending_entry(database, str(deployment.id))
+    adapter = _PositionsAdapter(working=set())
+
+    asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert adapter.submitted_signal is not None
+
+
+def test_unreadable_working_orders_refuses_the_entry(isolated_db):
+    """Fail closed: when the broker's working-order read fails, a persisted
+    unfilled entry cannot be told from a dead one, so the entry is refused
+    rather than sized on a guess."""
+    from live_runner import daemon
+    from live_runner.daemon import submit_order_with_risk
+
+    class _WorkingOrdersDownAdapter(_PositionsAdapter):
+        async def working_order_ids(self) -> set[str]:
+            raise RuntimeError("working orders endpoint down")
+
+    database = isolated_db
+    deployment = _deployment(max_positions=2)
+    _seed_account_deployments(database, deployment)
+    _persist_pending_entry(database, str(deployment.id))
+    adapter = _WorkingOrdersDownAdapter()
+
+    with pytest.raises(daemon.UnreadableWorkingOrdersError):
+        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert adapter.submitted_signal is None
+
+
+def test_pending_filling_between_the_cap_reads_still_counts(isolated_db):
+    """#562 fix round: the working pending-entry read runs BEFORE the
+    position read, so a pending whose stop triggers in between can never
+    count zero times - the unsafe direction for the caps.
+
+    The double's ``get_positions`` returns the pre-fill snapshot and THEN
+    lands the fill (a position appears, the working ids clear): read in the
+    old order the position snapshot missed the fill AND the working read no
+    longer saw the order, so the caps counted 0 while a real position sat
+    at the broker. Read pending-first, the order is still working when the
+    pending read runs, so it counts once."""
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=1)
+    _seed_account_deployments(database, deployment)
+    signal_id = _persist_pending_entry(
+        database, str(deployment.id), broker_order_id="broker-order-1"
+    )
+
+    class _FillBetweenReadsAdapter(_PositionsAdapter):
+        async def get_positions(self) -> list[dict[str, Any]]:
+            snapshot = list(self.positions)
+            # The pending's stop triggers now: the fill lands and the order
+            # leaves the working book - AFTER this snapshot was taken.
+            self.positions.append(
+                {"symbol": "EURUSD", "qty": 1.0, "position_id": 7}
+            )
+            self.working = set()
+            return snapshot
+
+    adapter = _FillBetweenReadsAdapter(working={"broker-order-1", signal_id})
+
+    with pytest.raises(PositionLimitError) as excinfo:
+        asyncio.run(
+            submit_order_with_risk(adapter, deployment, _live_signal(deployment))
+        )
+
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count >= 1
+    assert adapter.submitted_signal is None
+
+
+def test_same_side_pending_replace_without_a_supersede_stamp_is_refused(
+    isolated_db,
+):
+    """#562: a signal that carries no ``pending_entry_supersedes`` stamp gives
+    the gate no supersede information, so the account cap counts the resting
+    pending the replace would vacate and REFUSES it - over-refusal, never
+    under-counting. Decision (k)(a): only the runner's stamp frees a slot
+    (see the stamped twin below)."""
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=1)
+    _seed_account_deployments(database, deployment)
+    working = {_persist_pending_entry(database, str(deployment.id))}
+    adapter = _PositionsAdapter(working=working)
+
+    with pytest.raises(PositionLimitError) as excinfo:
+        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert excinfo.value.scope == "account"
+    # The one slot is the resting pending the replaced order would vacate.
+    assert excinfo.value.count == 1
+    assert excinfo.value.limit == 1
+    assert adapter.submitted_signal is None
+
+
+def _stamped_signal(
+    deployment: LiveDeploymentConfig, supersedes: object
+) -> LiveSignal:
+    signal = _live_signal(deployment)
+    return signal.model_copy(
+        update={
+            "metadata": {
+                **signal.metadata,
+                "pending_entry_supersedes": supersedes,
+            }
+        }
+    )
+
+
+@pytest.mark.parametrize("max_deployment_positions", [None, 1])
+def test_a_supersede_stamp_frees_its_own_pending_slot_at_the_caps(
+    isolated_db, max_deployment_positions
+):
+    """#562 decision (k)(a): the runner stamps the counted resting pendings a
+    signal supersedes, and the gate subtracts exactly those of THIS
+    deployment's working pendings from the account and deployment counts -
+    engine parity for a cancel/replace at the cap. The pre-submit hook still
+    refuses the entry unless that cancel is proven, so the freed slot cannot
+    hide a fill. Measured through ``prepare_order_with_risk`` - the gate the
+    leased (hooked) path runs."""
+    from live_runner.daemon import prepare_order_with_risk
+
+    database = isolated_db
+    caps: dict[str, Any] = {"max_positions": 1}
+    if max_deployment_positions is not None:
+        caps["max_deployment_positions"] = max_deployment_positions
+    deployment = _deployment(**caps)
+    _seed_account_deployments(database, deployment)
+    resting_id = _persist_pending_entry(
+        database, str(deployment.id), broker_order_id="bo-1"
+    )
+    adapter = _PositionsAdapter(working={resting_id, "bo-1"})
+
+    prepared, _qty = asyncio.run(
+        prepare_order_with_risk(
+            adapter, deployment, _stamped_signal(deployment, [resting_id])
+        )
+    )
+
+    assert prepared is not None
+
+
+def test_the_hookless_chokepoint_ignores_a_supersede_stamp(isolated_db):
+    """``submit_order_with_risk`` has no pre-submit hook to prove the
+    supersede cancel, so it drops the stamp: the superseded pending keeps its
+    slot and the entry is refused at the cap (Opus bundle 131 N1)."""
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=1)
+    _seed_account_deployments(database, deployment)
+    resting_id = _persist_pending_entry(database, str(deployment.id))
+    adapter = _PositionsAdapter(working={resting_id})
+
+    with pytest.raises(PositionLimitError):
+        asyncio.run(
+            submit_order_with_risk(
+                adapter, deployment, _stamped_signal(deployment, [resting_id])
+            )
+        )
+    assert adapter.submitted_signal is None
+
+
+def test_a_supersede_stamp_never_frees_a_siblings_pending(isolated_db):
+    """The stamp only subtracts the submitting deployment's own pendings: a
+    stamp naming a sibling's resting pending (a bug or a forged signal) leaves
+    that slot counted, and the entry is refused."""
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=1)
+    sibling = _deployment()
+    _seed_account_deployments(database, deployment, sibling)
+    sibling_id = _persist_pending_entry(database, str(sibling.id))
+    adapter = _PositionsAdapter(working={sibling_id})
+
+    with pytest.raises(PositionLimitError) as excinfo:
+        asyncio.run(
+            submit_order_with_risk(
+                adapter, deployment, _stamped_signal(deployment, [sibling_id])
+            )
+        )
+
+    assert excinfo.value.count == 1
+    assert adapter.submitted_signal is None
+
+
+@pytest.mark.parametrize("stamp", ["not-a-list", [None, 7], {"a": 1}])
+def test_a_malformed_supersede_stamp_frees_nothing(isolated_db, stamp):
+    """A stamp that is not a list of signal ids is ignored - nothing is
+    subtracted, so the cap fails closed."""
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=1)
+    _seed_account_deployments(database, deployment)
+    resting_id = _persist_pending_entry(database, str(deployment.id))
+    adapter = _PositionsAdapter(working={resting_id})
+
+    with pytest.raises(PositionLimitError):
+        asyncio.run(
+            submit_order_with_risk(
+                adapter, deployment, _stamped_signal(deployment, stamp)
+            )
+        )
+    assert adapter.submitted_signal is None
+
+
+def test_a_deployment_the_listing_misses_still_counts_its_pendings(
+    isolated_db, monkeypatch
+):
+    """#562 fail-closed pin: the current deployment is UNIONED into the
+    account's pending count, so a ledger race that drops it from
+    ``list_live_deployments_for_account`` cannot drop its resting pendings out
+    of the account caps."""
+    from live_runner import daemon
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=1)
+    _seed_account_deployments(database, deployment)
+    working = {_persist_pending_entry(database, str(deployment.id))}
+
+    # The listing answers for the account but omits this deployment.
+    monkeypatch.setattr(
+        daemon, "list_live_deployments_for_account", lambda _account: []
+    )
+    adapter = _PositionsAdapter(working=working)
+
+    with pytest.raises(PositionLimitError) as excinfo:
+        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count == 1
+    assert excinfo.value.limit == 1
+    assert adapter.submitted_signal is None
+
+
+def test_stopped_siblings_working_pending_still_counts(isolated_db):
+    """#562: ``list_live_deployments_for_account`` has no status filter on
+    purpose - a STOPPED deployment's uncancelled pending can still fill, so
+    it keeps counting against the account caps. A status filter added later
+    would silently drop it."""
+    from live_runner.daemon import PositionLimitError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=1)
+    sibling = _deployment()
+    _seed_account_deployments(database, deployment, sibling)
+    database.update_live_deployment_status(str(sibling.id), "STOPPED")
+    working = {_persist_pending_entry(database, str(sibling.id))}
+    adapter = _PositionsAdapter(working=working)
+
+    with pytest.raises(PositionLimitError) as excinfo:
+        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count == 1
+    assert excinfo.value.limit == 1
+    assert adapter.submitted_signal is None
+
+
+def test_unreadable_sibling_listing_refuses_the_entry(
+    isolated_db, monkeypatch, live_runner_logs
+):
+    """#562 fail-closed pin: the account pending count needs EVERY deployment
+    sharing the account; when the sibling listing cannot be read the count is
+    unprovable, so the entry is refused - never silently counted as zero."""
+    from live_runner import daemon
+    from live_runner.daemon import UnreadableWorkingOrdersError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=2)
+    sibling = _deployment()
+    _seed_account_deployments(database, deployment, sibling)
+    _persist_pending_entry(database, str(sibling.id))
+
+    def _listing_down(_account_id: str):
+        raise RuntimeError("deployments endpoint down")
+
+    monkeypatch.setattr(
+        daemon, "list_live_deployments_for_account", _listing_down
+    )
+    adapter = _PositionsAdapter()
+
+    with pytest.raises(UnreadableWorkingOrdersError):
+        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert adapter.submitted_signal is None
+    assert any(
+        getattr(record, "data", {}).get("alert")
+        == "working_pending_entries_unreadable"
+        for record in live_runner_logs.records
+    )
+
+
+def test_unreadable_unfilled_entry_ledger_refuses_the_entry(
+    isolated_db, monkeypatch, live_runner_logs
+):
+    """#562 fail-closed pin: the ledger's unfilled-entry read feeds the same
+    count; when it fails for a deployment the pending count is unprovable,
+    so the entry is refused - never silently counted as zero."""
+    from live_runner import daemon
+    from live_runner.daemon import UnreadableWorkingOrdersError, submit_order_with_risk
+
+    database = isolated_db
+    deployment = _deployment(max_positions=2)
+    _seed_account_deployments(database, deployment)
+    _persist_pending_entry(database, str(deployment.id))
+
+    def _ledger_down(*_args: Any, **_kwargs: Any):
+        raise RuntimeError("ledger read failed")
+
+    monkeypatch.setattr(
+        daemon, "list_live_deployment_unfilled_entry_orders", _ledger_down
+    )
+    adapter = _PositionsAdapter()
+
+    with pytest.raises(UnreadableWorkingOrdersError):
+        asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+
+    assert adapter.submitted_signal is None
+    assert any(
+        getattr(record, "data", {}).get("alert")
+        == "working_pending_entries_unreadable"
+        for record in live_runner_logs.records
+    )
+
+
 @pytest.fixture
 def live_runner_logs(caplog):
     """Capture ``live-runner`` records: that logger does not propagate (#263 alert)."""
@@ -3119,8 +3698,9 @@ def test_alpaca_invalid_action_never_persists_signal(monkeypatch):
 
 @pytest.fixture
 def isolated_db(monkeypatch, tmp_path: Path):
-    import shared.database as database
+    from tests.conftest import _live_database_namespace
 
+    database = _live_database_namespace()
     engine = _db_core.create_engine(
         f"sqlite:///{(tmp_path / 'test.db').as_posix()}",
         connect_args={"check_same_thread": False},
@@ -3145,12 +3725,12 @@ def _persist_signal(database: Any) -> LiveSignal:
         timestamp=datetime.now(timezone.utc),
         metadata={},
     )
-    database.save_live_signal(signal)
+    save_live_signal(signal)
     return signal
 
 
 def test_save_live_signal_returns_canonical_discord_claim(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     discord_message_id = "discord-123"
     first = LiveSignal(
         deployment_id="dep-1",
@@ -3169,16 +3749,16 @@ def test_save_live_signal_returns_canonical_discord_claim(isolated_db):
         metadata={"discord_message_id": discord_message_id},
     )
 
-    assert database.save_live_signal(first) == (str(first.id), True)
-    assert database.save_live_signal(second) == (str(first.id), False)
+    assert save_live_signal(first) == (str(first.id), True)
+    assert save_live_signal(second) == (str(first.id), False)
 
     with _db_core.get_session() as session:
-        rows = session.exec(database.select(database.LiveSignalModel)).all()
+        rows = session.exec(select(LiveSignalModel)).all()
     assert [row.id for row in rows] == [str(first.id)]
 
 
 def test_save_live_signal_scopes_discord_claim_by_deployment(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     discord_message_id = "discord-fanout-123"
     first = LiveSignal(
         deployment_id="dep-1",
@@ -3197,13 +3777,13 @@ def test_save_live_signal_scopes_discord_claim_by_deployment(isolated_db):
         metadata={"discord_message_id": discord_message_id},
     )
 
-    assert database.save_live_signal(first) == (str(first.id), True)
-    assert database.save_live_signal(second) == (str(second.id), True)
+    assert save_live_signal(first) == (str(first.id), True)
+    assert save_live_signal(second) == (str(second.id), True)
 
     with _db_core.get_session() as session:
         rows = session.exec(
-            database.select(database.LiveSignalModel).where(
-                database.LiveSignalModel.discord_message_id == discord_message_id
+            select(LiveSignalModel).where(
+                LiveSignalModel.discord_message_id == discord_message_id
             )
         ).all()
     assert {(row.deployment_id, row.id) for row in rows} == {
@@ -3217,9 +3797,9 @@ def _legacy_live_signal_table(database: Any, *, table_unique: bool = False) -> N
     with _db_core.ENGINE.begin() as connection:
         # Replaces whatever the fixture's `init_db()` created: these tests stage the *legacy* shape,
         # which by definition predates the deployment foreign key and the deployment-scoped indexes.
-        connection.execute(database.text("DROP TABLE IF EXISTS live_signals"))
+        connection.execute(text("DROP TABLE IF EXISTS live_signals"))
         connection.execute(
-            database.text(
+            text(
                 "CREATE TABLE live_signals ("
                 "id TEXT PRIMARY KEY, deployment_id TEXT NOT NULL, symbol TEXT NOT NULL, "
                 "action TEXT NOT NULL, theoretical_price FLOAT NOT NULL, timestamp TEXT NOT NULL, "
@@ -3230,7 +3810,7 @@ def _legacy_live_signal_table(database: Any, *, table_unique: bool = False) -> N
         )
         if not table_unique:
             connection.execute(
-                database.text(
+                text(
                     "CREATE UNIQUE INDEX uq_live_signals_discord_msg_id "
                     "ON live_signals(discord_message_id) WHERE discord_message_id IS NOT NULL"
                 )
@@ -3247,7 +3827,7 @@ def _insert_legacy_live_signal(
     metadata = {"discord_message_id": discord_message_id} if discord_message_id else {}
     with _db_core.ENGINE.begin() as connection:
         connection.execute(
-            database.text(
+            text(
                 "INSERT INTO live_signals (id, deployment_id, symbol, action, theoretical_price, "
                 "timestamp, source, broker_order_id, discord_message_id, metadata) "
                 "VALUES (:id, :deployment_id, 'EURUSD', 'buy', 1.1, :timestamp, "
@@ -3264,20 +3844,20 @@ def _insert_legacy_live_signal(
 
 
 def _run_legacy_live_signal_migration(database: Any) -> None:
-    database.SQLModel.metadata.create_all(_db_core.ENGINE)
+    SQLModel.metadata.create_all(_db_core.ENGINE)
     _db_core._migrate_schema()
 
 
 def _discord_unique_indexes(database: Any) -> dict[str, list[str]]:
     with _db_core.ENGINE.connect() as connection:
-        indexes = connection.execute(database.text("PRAGMA index_list('live_signals')")).fetchall()
+        indexes = connection.execute(text("PRAGMA index_list('live_signals')")).fetchall()
         result = {}
         for row in indexes:
             if not bool(row[2]):
                 continue
             name = str(row[1])
             columns = connection.execute(
-                database.text(f'PRAGMA index_info("{name}")')
+                text(f'PRAGMA index_info("{name}")')
             ).fetchall()
             result[name] = [str(column[2]) for column in columns]
         return {
@@ -3309,7 +3889,7 @@ def test_migration_replaces_global_discord_index_with_deployment_scope(isolated_
     }
     with _db_core.ENGINE.connect() as connection:
         sql = connection.execute(
-            database.text(
+            text(
                 "SELECT sql FROM sqlite_master WHERE type='index' "
                 "AND name='uq_live_signals_deployment_discord_msg'"
             )
@@ -3336,7 +3916,7 @@ def test_migration_allows_legacy_fanout_across_deployments(isolated_db):
     )
     with _db_core.ENGINE.begin() as connection:
         connection.execute(
-            database.text("UPDATE live_signals SET metadata = :metadata WHERE id = 'dep-2-signal'"),
+            text("UPDATE live_signals SET metadata = :metadata WHERE id = 'dep-2-signal'"),
             {"metadata": json.dumps({"discord_message_id": "fanout-message"})},
         )
 
@@ -3344,7 +3924,7 @@ def test_migration_allows_legacy_fanout_across_deployments(isolated_db):
 
     with _db_core.ENGINE.connect() as connection:
         rows = connection.execute(
-            database.text(
+            text(
                 "SELECT deployment_id, discord_message_id FROM live_signals ORDER BY deployment_id"
             )
         ).fetchall()
@@ -3368,7 +3948,7 @@ def test_migration_fails_closed_for_duplicate_composite_claim(isolated_db):
     )
     with _db_core.ENGINE.begin() as connection:
         connection.execute(
-            database.text("UPDATE live_signals SET metadata = :metadata WHERE id = 'duplicate-b'"),
+            text("UPDATE live_signals SET metadata = :metadata WHERE id = 'duplicate-b'"),
             {"metadata": json.dumps({"discord_message_id": "duplicate-message"})},
         )
 
@@ -3377,18 +3957,18 @@ def test_migration_fails_closed_for_duplicate_composite_claim(isolated_db):
 
     with _db_core.ENGINE.connect() as connection:
         foreign_keys_enabled = int(
-            connection.execute(database.text("PRAGMA foreign_keys")).scalar_one()
+            connection.execute(text("PRAGMA foreign_keys")).scalar_one()
         )
         row_count = connection.execute(
-            database.text("SELECT COUNT(*) FROM live_signals")
+            text("SELECT COUNT(*) FROM live_signals")
         ).scalar_one()
         rolled_back_claim = connection.execute(
-            database.text(
+            text(
                 "SELECT discord_message_id FROM live_signals WHERE id = 'duplicate-b'"
             )
         ).scalar_one()
         legacy_table_count = connection.execute(
-            database.text(
+            text(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' "
                 "AND name = 'live_signals__discord_legacy'"
             )
@@ -3428,7 +4008,7 @@ def test_migration_rebuilds_table_backed_global_unique_constraint(isolated_db):
     }
     with _db_core.ENGINE.connect() as connection:
         rows = connection.execute(
-            database.text(
+            text(
                 "SELECT id, deployment_id, discord_message_id FROM live_signals "
                 "ORDER BY deployment_id"
             )
@@ -3451,16 +4031,16 @@ def test_migration_rebuild_preserves_live_execution_foreign_key(isolated_db):
     with _db_core.ENGINE.begin() as connection:
         # Replaces the fixture's table: the point is a minimal legacy one whose only feature is the
         # child foreign key the rebuild must not rewrite.
-        connection.execute(database.text("DROP TABLE IF EXISTS live_executions"))
+        connection.execute(text("DROP TABLE IF EXISTS live_executions"))
         connection.execute(
-            database.text(
+            text(
                 "CREATE TABLE live_executions ("
                 "id TEXT PRIMARY KEY, signal_id TEXT NOT NULL, "
                 "FOREIGN KEY(signal_id) REFERENCES live_signals(id))"
             )
         )
         connection.execute(
-            database.text(
+            text(
                 "INSERT INTO live_executions (id, signal_id) "
                 "VALUES ('execution-1', 'signal-with-execution')"
             )
@@ -3468,7 +4048,7 @@ def test_migration_rebuild_preserves_live_execution_foreign_key(isolated_db):
 
     with _db_core.ENGINE.connect() as connection:
         foreign_keys_before = int(
-            connection.execute(database.text("PRAGMA foreign_keys")).scalar_one()
+            connection.execute(text("PRAGMA foreign_keys")).scalar_one()
         )
 
     _run_legacy_live_signal_migration(database)
@@ -3476,14 +4056,14 @@ def test_migration_rebuild_preserves_live_execution_foreign_key(isolated_db):
 
     with _db_core.ENGINE.connect() as connection:
         foreign_keys_after = int(
-            connection.execute(database.text("PRAGMA foreign_keys")).scalar_one()
+            connection.execute(text("PRAGMA foreign_keys")).scalar_one()
         )
         foreign_keys = connection.execute(
-            database.text("PRAGMA foreign_key_list('live_executions')")
+            text("PRAGMA foreign_key_list('live_executions')")
         ).fetchall()
-        violations = connection.execute(database.text("PRAGMA foreign_key_check")).fetchall()
+        violations = connection.execute(text("PRAGMA foreign_key_check")).fetchall()
         execution = connection.execute(
-            database.text("SELECT id, signal_id FROM live_executions")
+            text("SELECT id, signal_id FROM live_executions")
         ).one()
     assert foreign_keys_before == 1
     assert foreign_keys_after == foreign_keys_before
@@ -3502,7 +4082,7 @@ def _concurrent_discord_claims(database: Any, deployments: list[str]) -> list[tu
             timestamp=datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc),
             metadata={"discord_message_id": "concurrent-message"},
         )
-        return database.save_live_signal(signal)
+        return save_live_signal(signal)
 
     _db_core.init_db()
     with ThreadPoolExecutor(max_workers=len(deployments)) as executor:
@@ -3526,10 +4106,10 @@ def test_concurrent_discord_claims_are_independent_across_deployments(isolated_d
 
 
 def test_ctrader_reconciliation_candidates_include_partially_executed_signal(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     deployment = _deployment()
-    database.ensure_live_account("acc-1", "ctrader")
-    database.create_live_deployment(deployment)
+    ensure_live_account("acc-1", "ctrader")
+    create_live_deployment(deployment)
     signal = LiveSignal(
         deployment_id=str(deployment.id),
         symbol="EURUSD",
@@ -3538,8 +4118,8 @@ def test_ctrader_reconciliation_candidates_include_partially_executed_signal(iso
         timestamp=datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc),
         metadata={"broker_order_id": "45678"},
     )
-    database.save_live_signal(signal)
-    database.save_live_execution(
+    save_live_signal(signal)
+    save_live_execution(
         LiveExecution(
             signal_id=signal.id,
             actual_price=1.1,
@@ -3551,19 +4131,19 @@ def test_ctrader_reconciliation_candidates_include_partially_executed_signal(iso
         )
     )
 
-    assert str(signal.id) in database.list_live_signal_ids_for_reconciliation("acc-1")
+    assert str(signal.id) in list_live_signal_ids_for_reconciliation("acc-1")
 
 
 def test_reconciliation_candidates_are_scoped_to_account(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     deployment_a = _deployment()
     deployment_b = LiveDeploymentConfig(
         **{**deployment_a.model_dump(), "id": str(uuid4()), "account_id": "acc-2"}
     )
-    database.ensure_live_account("acc-1", "ctrader")
-    database.ensure_live_account("acc-2", "ctrader")
-    database.create_live_deployment(deployment_a)
-    database.create_live_deployment(deployment_b)
+    ensure_live_account("acc-1", "ctrader")
+    ensure_live_account("acc-2", "ctrader")
+    create_live_deployment(deployment_a)
+    create_live_deployment(deployment_b)
 
     signal_a = LiveSignal(
         deployment_id=str(deployment_a.id),
@@ -3579,19 +4159,19 @@ def test_reconciliation_candidates_are_scoped_to_account(isolated_db):
         theoretical_price=1.1,
         timestamp=datetime.now(timezone.utc),
     )
-    database.save_live_signal(signal_a)
-    database.save_live_signal(signal_b)
+    save_live_signal(signal_a)
+    save_live_signal(signal_b)
 
-    assert database.list_live_signal_ids_for_reconciliation("acc-1") == [str(signal_a.id)]
-    assert database.list_live_signal_ids_for_reconciliation("acc-2") == [str(signal_b.id)]
-    assert database.list_live_signal_ids_for_reconciliation("") == []
+    assert list_live_signal_ids_for_reconciliation("acc-1") == [str(signal_a.id)]
+    assert list_live_signal_ids_for_reconciliation("acc-2") == [str(signal_b.id)]
+    assert list_live_signal_ids_for_reconciliation("") == []
 
 
 def test_reconciliation_candidates_support_keyset_pagination(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     deployment = _deployment()
-    database.ensure_live_account("acc-1", "alpaca")
-    database.create_live_deployment(deployment)
+    ensure_live_account("acc-1", "alpaca")
+    create_live_deployment(deployment)
     timestamps = [
         datetime(2026, 7, 15, 10, minute, tzinfo=timezone.utc)
         for minute in range(5)
@@ -3605,16 +4185,16 @@ def test_reconciliation_candidates_support_keyset_pagination(isolated_db):
             theoretical_price=200.0,
             timestamp=timestamp,
         )
-        database.save_live_signal(signal)
+        save_live_signal(signal)
         signals.append(signal)
 
-    first_page = database.list_live_signal_ids_for_reconciliation("acc-1", limit=2)
-    first_cursor = database.get_live_signal_reconciliation_cursor(first_page[-1])
-    second_page = database.list_live_signal_ids_for_reconciliation(
+    first_page = list_live_signal_ids_for_reconciliation("acc-1", limit=2)
+    first_cursor = get_live_signal_reconciliation_cursor(first_page[-1])
+    second_page = list_live_signal_ids_for_reconciliation(
         "acc-1", limit=2, before=first_cursor
     )
-    second_cursor = database.get_live_signal_reconciliation_cursor(second_page[-1])
-    third_page = database.list_live_signal_ids_for_reconciliation(
+    second_cursor = get_live_signal_reconciliation_cursor(second_page[-1])
+    third_page = list_live_signal_ids_for_reconciliation(
         "acc-1", limit=2, before=second_cursor
     )
 
@@ -3625,10 +4205,10 @@ def test_reconciliation_candidates_support_keyset_pagination(isolated_db):
 
 
 def test_reconciliation_keyset_is_stable_when_newer_signal_arrives(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     deployment = _deployment()
-    database.ensure_live_account("acc-1", "alpaca")
-    database.create_live_deployment(deployment)
+    ensure_live_account("acc-1", "alpaca")
+    create_live_deployment(deployment)
     shared_timestamp = datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc)
     original_ids = []
     for _ in range(4):
@@ -3639,11 +4219,11 @@ def test_reconciliation_keyset_is_stable_when_newer_signal_arrives(isolated_db):
             theoretical_price=200.0,
             timestamp=shared_timestamp,
         )
-        database.save_live_signal(signal)
+        save_live_signal(signal)
         original_ids.append(str(signal.id))
 
-    first_page = database.list_live_signal_ids_for_reconciliation("acc-1", limit=2)
-    first_cursor = database.get_live_signal_reconciliation_cursor(first_page[-1])
+    first_page = list_live_signal_ids_for_reconciliation("acc-1", limit=2)
+    first_cursor = get_live_signal_reconciliation_cursor(first_page[-1])
     newer_signal = LiveSignal(
         deployment_id=str(deployment.id),
         symbol="AAPL",
@@ -3651,8 +4231,8 @@ def test_reconciliation_keyset_is_stable_when_newer_signal_arrives(isolated_db):
         theoretical_price=201.0,
         timestamp=shared_timestamp + timedelta(minutes=1),
     )
-    database.save_live_signal(newer_signal)
-    second_page = database.list_live_signal_ids_for_reconciliation(
+    save_live_signal(newer_signal)
+    second_page = list_live_signal_ids_for_reconciliation(
         "acc-1", limit=2, before=first_cursor
     )
 
@@ -3663,8 +4243,8 @@ def test_reconciliation_keyset_is_stable_when_newer_signal_arrives(isolated_db):
 
 def test_save_live_execution_is_durable(isolated_db):
     """Kills mutant: removing the commit (fills silently rolled back)."""
-    database = isolated_db
-    signal = _persist_signal(database)
+    _database = isolated_db
+    signal = _persist_signal(isolated_db)
     execution = LiveExecution(
         signal_id=signal.id,
         actual_price=100.5,
@@ -3675,10 +4255,10 @@ def test_save_live_execution_is_durable(isolated_db):
         dedupe_key="alpaca:exec:e-1",
     )
 
-    assert database.save_live_execution(execution) is True
+    assert save_live_execution(execution) is True
 
     with _db_core.get_session() as session:
-        rows = session.exec(database.select(database.LiveExecutionModel)).all()
+        rows = session.exec(select(LiveExecutionModel)).all()
     assert len(rows) == 1
     assert rows[0].filled_qty == 10.0
     assert rows[0].dedupe_key == "alpaca:exec:e-1"
@@ -3699,19 +4279,19 @@ def test_save_live_execution_skips_duplicate_dedupe_key(isolated_db):
             dedupe_key="alpaca:exec:dup",
         )
 
-    assert database.save_live_execution(_execution()) is True
-    assert database.save_live_execution(_execution()) is False
+    assert save_live_execution(_execution()) is True
+    assert save_live_execution(_execution()) is False
 
     with _db_core.get_session() as session:
-        rows = session.exec(database.select(database.LiveExecutionModel)).all()
+        rows = session.exec(select(LiveExecutionModel)).all()
     assert len(rows) == 1
 
 
 def test_live_signal_timestamp_lookup_normalizes_to_utc(isolated_db):
-    database = isolated_db
+    _database = isolated_db
 
-    assert database.get_live_signal_timestamp("") is None
-    assert database.get_live_signal_timestamp(str(uuid4())) is None
+    assert get_live_signal_timestamp("") is None
+    assert get_live_signal_timestamp(str(uuid4())) is None
 
     # Deliberately naive: this is the timestamp the normalisation under test
     # exists to stamp, so the fixture has to stay naive.
@@ -3724,8 +4304,8 @@ def test_live_signal_timestamp_lookup_normalizes_to_utc(isolated_db):
         timestamp=naive_timestamp,
         metadata={},
     )
-    database.save_live_signal(naive_signal)
-    assert database.get_live_signal_timestamp(str(naive_signal.id)) == naive_timestamp.replace(
+    save_live_signal(naive_signal)
+    assert get_live_signal_timestamp(str(naive_signal.id)) == naive_timestamp.replace(
         tzinfo=timezone.utc
     )
 
@@ -3738,34 +4318,34 @@ def test_live_signal_timestamp_lookup_normalizes_to_utc(isolated_db):
         timestamp=datetime(2026, 7, 15, 12, 30, tzinfo=plus_two),
         metadata={},
     )
-    database.save_live_signal(aware_signal)
-    assert database.get_live_signal_timestamp(str(aware_signal.id)) == datetime(
+    save_live_signal(aware_signal)
+    assert get_live_signal_timestamp(str(aware_signal.id)) == datetime(
         2026, 7, 15, 10, 30, tzinfo=timezone.utc
     )
 
 
 def test_broker_order_id_roundtrip_and_missing_execution_lookup(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     deployment = _deployment()
-    database.ensure_live_account("acc-1", "ctrader")
-    database.create_live_deployment(deployment)
+    ensure_live_account("acc-1", "ctrader")
+    create_live_deployment(deployment)
     signal = LiveSignal(
         deployment_id=str(deployment.id), symbol="AAPL", action="buy",
         theoretical_price=100.0, timestamp=datetime.now(timezone.utc), metadata={},
     )
-    database.save_live_signal(signal)
+    save_live_signal(signal)
 
-    assert database.set_live_signal_broker_order_id(str(signal.id), "bo-42") is True
-    assert database.set_live_signal_broker_order_id(str(signal.id), "bo-42") is True
-    assert database.set_live_signal_broker_order_id(str(signal.id), "bo-43") is False
-    assert database.get_live_signal_broker_order_id(str(signal.id)) == "bo-42"
-    assert database.find_live_signal_id_by_broker_order_id("acc-1", "bo-42") == str(signal.id)
-    assert database.find_live_signal_id_by_broker_order_id("acc-1", "missing") is None
+    assert set_live_signal_broker_order_id(str(signal.id), "bo-42") is True
+    assert set_live_signal_broker_order_id(str(signal.id), "bo-42") is True
+    assert set_live_signal_broker_order_id(str(signal.id), "bo-43") is False
+    assert get_live_signal_broker_order_id(str(signal.id)) == "bo-42"
+    assert find_live_signal_id_by_broker_order_id("acc-1", "bo-42") == str(signal.id)
+    assert find_live_signal_id_by_broker_order_id("acc-1", "missing") is None
 
     # Signal has no execution yet -> reported for reconciliation.
-    assert database.list_live_signal_ids_missing_executions() == [str(signal.id)]
+    assert list_live_signal_ids_missing_executions() == [str(signal.id)]
 
-    database.save_live_execution(
+    save_live_execution(
         LiveExecution(
             signal_id=signal.id,
             actual_price=100.0,
@@ -3776,21 +4356,21 @@ def test_broker_order_id_roundtrip_and_missing_execution_lookup(isolated_db):
             dedupe_key=None,
         )
     )
-    assert database.list_live_signal_ids_missing_executions() == []
+    assert list_live_signal_ids_missing_executions() == []
 
 
 def test_live_execution_filled_qty_sum_tracks_partial_events(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     deployment = _deployment()
-    database.ensure_live_account("acc-1", "alpaca")
-    database.create_live_deployment(deployment)
+    ensure_live_account("acc-1", "alpaca")
+    create_live_deployment(deployment)
     signal = LiveSignal(
         deployment_id=str(deployment.id), symbol="AAPL", action="buy",
         theoretical_price=100.0, timestamp=datetime.now(timezone.utc), metadata={},
     )
-    database.save_live_signal(signal)
+    save_live_signal(signal)
     for index, qty in enumerate((1.0, 1.5), start=1):
-        database.save_live_execution(
+        save_live_execution(
             LiveExecution(
                 signal_id=signal.id,
                 actual_price=100.0 + index,
@@ -3802,20 +4382,20 @@ def test_live_execution_filled_qty_sum_tracks_partial_events(isolated_db):
             )
         )
 
-    assert database.get_live_signal_filled_qty(str(signal.id)) == pytest.approx(2.5)
-    assert database.get_live_signal_filled_qty(str(uuid4())) == 0.0
+    assert get_live_signal_filled_qty(str(signal.id)) == pytest.approx(2.5)
+    assert get_live_signal_filled_qty(str(uuid4())) == 0.0
 
 
 def test_live_execution_cumulative_cap_rejects_delayed_duplicate_fill(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     deployment = _deployment()
-    database.ensure_live_account("acc-1", "alpaca")
-    database.create_live_deployment(deployment)
+    ensure_live_account("acc-1", "alpaca")
+    create_live_deployment(deployment)
     signal = LiveSignal(
         deployment_id=str(deployment.id), symbol="AAPL", action="buy",
         theoretical_price=100.0, timestamp=datetime.now(timezone.utc), metadata={},
     )
-    database.save_live_signal(signal)
+    save_live_signal(signal)
     reconciled = LiveExecution(
         signal_id=signal.id,
         actual_price=101.0,
@@ -3835,10 +4415,10 @@ def test_live_execution_cumulative_cap_rejects_delayed_duplicate_fill(isolated_d
         dedupe_key="alpaca:exec:delayed-first-fill",
     )
 
-    assert database.save_live_execution_up_to_cumulative(reconciled, 3.0) == pytest.approx(3.0)
-    assert database.save_live_execution_up_to_cumulative(delayed_stream, 1.0) == 0.0
-    assert database.save_live_execution_up_to_cumulative(delayed_stream, 3.0) == 0.0
-    assert database.get_live_signal_filled_qty(str(signal.id)) == pytest.approx(3.0)
+    assert save_live_execution_up_to_cumulative(reconciled, 3.0) == pytest.approx(3.0)
+    assert save_live_execution_up_to_cumulative(delayed_stream, 1.0) == 0.0
+    assert save_live_execution_up_to_cumulative(delayed_stream, 3.0) == 0.0
+    assert get_live_signal_filled_qty(str(signal.id)) == pytest.approx(3.0)
 
 
 def test_live_execution_cumulative_propagates_unrelated_integrity_error(isolated_db, monkeypatch):
@@ -3859,24 +4439,24 @@ def test_live_execution_cumulative_propagates_unrelated_integrity_error(isolated
     def _raise(*_args, **_kwargs):
         raise IntegrityError("INSERT", {}, Exception("CHECK failed"))
 
-    monkeypatch.setattr(database, "_insert_live_execution_locked", _raise)
+    monkeypatch.setattr("live_runner.ledger.store._insert_live_execution_locked", _raise)
     with pytest.raises(IntegrityError):
-        database.save_live_execution_up_to_cumulative(execution, 1.0)
+        save_live_execution_up_to_cumulative(execution, 1.0)
 
 
 def test_live_execution_cumulative_cap_serializes_concurrent_writers(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     deployment = _deployment()
-    database.ensure_live_account("acc-1", "alpaca")
-    database.create_live_deployment(deployment)
+    ensure_live_account("acc-1", "alpaca")
+    create_live_deployment(deployment)
     signal = LiveSignal(
         deployment_id=str(deployment.id), symbol="AAPL", action="buy",
         theoretical_price=100.0, timestamp=datetime.now(timezone.utc), metadata={},
     )
-    database.save_live_signal(signal)
+    save_live_signal(signal)
 
     def _persist(index: int) -> float:
-        return database.save_live_execution_up_to_cumulative(
+        return save_live_execution_up_to_cumulative(
             LiveExecution(
                 signal_id=signal.id,
                 actual_price=100.0 + index,
@@ -3893,19 +4473,19 @@ def test_live_execution_cumulative_cap_serializes_concurrent_writers(isolated_db
         results = list(executor.map(_persist, (1, 2)))
 
     assert sorted(results) == [0.0, 3.0]
-    assert database.get_live_signal_filled_qty(str(signal.id)) == pytest.approx(3.0)
+    assert get_live_signal_filled_qty(str(signal.id)) == pytest.approx(3.0)
 
 
 def test_broker_order_id_lookup_is_scoped_to_account(isolated_db):
-    database = isolated_db
+    _database = isolated_db
     deployment_a = _deployment()
     deployment_b = LiveDeploymentConfig(
         **{**deployment_a.model_dump(), "id": str(uuid4()), "account_id": "acc-2"}
     )
-    database.ensure_live_account("acc-1", "ctrader")
-    database.ensure_live_account("acc-2", "ctrader")
-    database.create_live_deployment(deployment_a)
-    database.create_live_deployment(deployment_b)
+    ensure_live_account("acc-1", "ctrader")
+    ensure_live_account("acc-2", "ctrader")
+    create_live_deployment(deployment_a)
+    create_live_deployment(deployment_b)
     signal_a = LiveSignal(
         deployment_id=str(deployment_a.id), symbol="EURUSD", action="buy",
         theoretical_price=1.1, timestamp=datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc),
@@ -3916,14 +4496,14 @@ def test_broker_order_id_lookup_is_scoped_to_account(isolated_db):
         theoretical_price=1.2, timestamp=datetime(2026, 7, 15, 10, 1, tzinfo=timezone.utc),
         metadata={},
     )
-    database.save_live_signal(signal_a)
-    database.save_live_signal(signal_b)
-    assert database.set_live_signal_broker_order_id(str(signal_a.id), "45678") is True
-    assert database.set_live_signal_broker_order_id(str(signal_b.id), "45678") is True
+    save_live_signal(signal_a)
+    save_live_signal(signal_b)
+    assert set_live_signal_broker_order_id(str(signal_a.id), "45678") is True
+    assert set_live_signal_broker_order_id(str(signal_b.id), "45678") is True
 
-    assert database.find_live_signal_id_by_broker_order_id("acc-1", "45678") == str(signal_a.id)
-    assert database.find_live_signal_id_by_broker_order_id("acc-2", "45678") == str(signal_b.id)
-    assert database.find_live_signal_id_by_broker_order_id("", "45678") is None
+    assert find_live_signal_id_by_broker_order_id("acc-1", "45678") == str(signal_a.id)
+    assert find_live_signal_id_by_broker_order_id("acc-2", "45678") == str(signal_b.id)
+    assert find_live_signal_id_by_broker_order_id("", "45678") is None
 
 
 def test_broker_order_id_lookup_fails_closed_on_ambiguous_match(isolated_db):
@@ -3931,10 +4511,10 @@ def test_broker_order_id_lookup_fails_closed_on_ambiguous_match(isolated_db):
     can share it (a recovered duplicate, a broker-side id reuse). Picking the
     newest would attribute a fill to a possibly-wrong signal, so the lookup
     returns None and callers take their unresolved path instead."""
-    database = isolated_db
+    _database = isolated_db
     deployment = _deployment()
-    database.ensure_live_account("acc-1", "ctrader")
-    database.create_live_deployment(deployment)
+    ensure_live_account("acc-1", "ctrader")
+    create_live_deployment(deployment)
     signal_a = LiveSignal(
         deployment_id=str(deployment.id), symbol="EURUSD", action="buy",
         theoretical_price=1.1,
@@ -3947,12 +4527,12 @@ def test_broker_order_id_lookup_fails_closed_on_ambiguous_match(isolated_db):
         timestamp=datetime(2026, 7, 15, 10, 1, tzinfo=timezone.utc),
         metadata={},
     )
-    database.save_live_signal(signal_a)
-    database.save_live_signal(signal_b)
-    assert database.set_live_signal_broker_order_id(str(signal_a.id), "99999") is True
-    assert database.set_live_signal_broker_order_id(str(signal_b.id), "99999") is True
+    save_live_signal(signal_a)
+    save_live_signal(signal_b)
+    assert set_live_signal_broker_order_id(str(signal_a.id), "99999") is True
+    assert set_live_signal_broker_order_id(str(signal_b.id), "99999") is True
 
-    assert database.find_live_signal_id_by_broker_order_id("acc-1", "99999") is None
+    assert find_live_signal_id_by_broker_order_id("acc-1", "99999") is None
 
 
 def test_alpaca_partial_fill_persists_event_qty_not_cumulative(monkeypatch):
@@ -5285,6 +5865,205 @@ def test_ctrader_new_order_request_carries_sl_tp_prices():
     assert request.relativeTakeProfit == round(abs(1.2 - 1.1) * 100_000)
 
 
+def _pending_ctrader_request_builder():
+    """The request-builder adapter with the pending-order enum members."""
+    _module, adapter = _make_ctrader_request_builder_adapter()
+    adapter._ProtoOAOrderType = SimpleNamespace(
+        MARKET=1, LIMIT=2, STOP=3
+    )
+    adapter._ProtoOATimeInForce = SimpleNamespace(
+        GOOD_TILL_DATE=1, GOOD_TILL_CANCEL=2, IMMEDIATE_OR_CANCEL=3
+    )
+    return adapter
+
+
+def _pending_live_signal(metadata_extra: dict, *, theoretical_price: float = 105.0):
+    return LiveSignal(
+        deployment_id="dep-1",
+        symbol="EURUSD",
+        action="buy",
+        theoretical_price=theoretical_price,
+        timestamp=datetime.now(timezone.utc),
+        metadata={
+            "qty": 1.0,
+            "stop_loss": 95.0,
+            "take_profit": 110.0,
+            **metadata_extra,
+        },
+    )
+
+
+def test_ctrader_pending_stop_request_carries_level_and_protection():
+    """#527: a pending stop entry is a STOP order resting at the level, GTC
+    when no wall-clock expiry, with the same relative SL/TP distances a
+    market entry gets."""
+    adapter = _pending_ctrader_request_builder()
+    signal = _pending_live_signal(
+        {"pending_entry_order_type": "stop", "pending_entry_level": 105.0}
+    )
+
+    request = adapter._build_new_order_request(
+        signal, symbol_id=7, volume=1000
+    )
+
+    assert request.orderType == 3  # STOP
+    assert request.stopPrice == pytest.approx(105.0)
+    assert request.timeInForce == 2  # GOOD_TILL_CANCEL — runner sweeps expiry
+    assert request.clientOrderId == str(signal.id)
+    # SL/TP distances are measured from the resting level (the resolved
+    # entry), exactly like the engine measures them from the pending fill.
+    assert request.relativeStopLoss == round(abs(105.0 - 95.0) * 100_000)
+    assert request.relativeTakeProfit == round(abs(110.0 - 105.0) * 100_000)
+
+
+def test_ctrader_pending_limit_request_uses_limit_price():
+    adapter = _pending_ctrader_request_builder()
+    signal = _pending_live_signal(
+        {"pending_entry_order_type": "limit", "pending_entry_level": 99.0},
+        theoretical_price=99.0,
+    )
+    signal = signal.model_copy(
+        update={"metadata": {**signal.metadata, "stop_loss": 90.0, "take_profit": 115.0}}
+    )
+
+    request = adapter._build_new_order_request(
+        signal, symbol_id=7, volume=1000
+    )
+
+    assert request.orderType == 2  # LIMIT
+    assert request.limitPrice == pytest.approx(99.0)
+    assert request.timeInForce == 2
+
+
+def test_ctrader_pending_expiry_time_maps_to_good_till_date():
+    """A wall-clock ``entry_expiry_time`` rides the broker's own
+    GOOD_TILL_DATE + expirationTimestamp so the order dies on time even if
+    the runner is down. The instant is in the future: an expiry the runner's
+    clock already passed is refused before the wire (see
+    ``test_ctrader_pending_expiry_that_already_passed_refuses_before_the_wire``)."""
+    adapter = _pending_ctrader_request_builder()
+    expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    signal = _pending_live_signal(
+        {
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_time": expiry.isoformat(),
+        }
+    )
+
+    request = adapter._build_new_order_request(
+        signal, symbol_id=7, volume=1000
+    )
+
+    assert request.timeInForce == 1  # GOOD_TILL_DATE
+    assert request.expirationTimestamp == int(expiry.timestamp() * 1000)
+
+
+def test_ctrader_pending_expiry_that_already_passed_refuses_before_the_wire():
+    """An absolute expiry at or before the moment the request is built died on
+    the runner's clock already (a delayed submission, a clock skew, a replayed
+    stale signal). The broker can only reject an already-expired
+    GOOD_TILL_DATE with a generic error, so the wire is refused here instead."""
+    adapter = _pending_ctrader_request_builder()
+    signal = _pending_live_signal(
+        {
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_time": "2020-01-01T00:00:00+00:00",
+        }
+    )
+
+    with pytest.raises(ValueError, match="expired at"):
+        adapter._build_new_order_request(signal, symbol_id=7, volume=1000)
+
+
+def test_ctrader_pending_sl_tp_are_measured_from_the_resting_trigger() -> None:
+    """#562 pre-mortem/`code-review` blocker: the resting trigger is the
+    distance reference, not the strategy's resolved level.
+
+    The gate rounds a pending trigger onto the instrument's tick and keeps
+    the strategy's *unrounded* level in ``theoretical_price`` as the sizing
+    reference. cTrader sends SL/TP as relative distances from a reference
+    price, so measuring them from the unrounded level puts the broker's stop
+    further from the REAL fill than the sized and validated distance: a stop
+    resting at 100.00 with a stop at 95.00 must send 5.00 (500000 units),
+    not the 5.004 a 100.004 reference would produce.
+    """
+    adapter = _pending_ctrader_request_builder()
+    signal = _pending_live_signal(
+        {
+            "pending_entry_order_type": "stop",
+            # The rounded trigger the gate persisted ...
+            "pending_entry_level": 100.00,
+        },
+        theoretical_price=100.004,
+    )
+
+    request = adapter._build_new_order_request(signal, symbol_id=7, volume=1000)
+
+    assert request.stopPrice == pytest.approx(100.0)
+    assert request.relativeStopLoss == 500_000
+    assert request.relativeTakeProfit == 1_000_000
+
+
+def test_ctrader_wire_builder_refuses_an_undeclared_pending_type() -> None:
+    """Mutation guard (#562): cTrader's wire-builder capability check.
+
+    The entry gate and the runner both refuse an unsupported pending type
+    before the adapter is reached, so the builder's own refusal is defence in
+    depth and nothing else drives it. It must stay: a cTrader adapter that
+    declared no pending capability at all (or a type its bracket classes
+    cannot protect) would otherwise have a STOP/LIMIT request built straight
+    onto the wire with the resting trigger as a stop or limit price and no
+    SL/TP leg behind it.
+    """
+    from live_runner import ctrader_adapter as module
+    from live_runner.pending_entries import pending_entry_spec
+
+    signal = _pending_live_signal(
+        {"pending_entry_order_type": "stop", "pending_entry_level": 105.0}
+    )
+
+    class _NoPendingCapability(module.CTraderLiveAdapter):
+        @property
+        def pending_entry_order_types(self) -> frozenset[str]:
+            return frozenset()
+
+    _module, adapter = _make_ctrader_request_builder_adapter()
+    adapter.__class__ = _NoPendingCapability
+
+    with pytest.raises(ValueError, match="cannot carry protective SL/TP"):
+        adapter._apply_pending_order_type(
+            SimpleNamespace(), signal, pending_entry_spec(signal.metadata)
+        )
+
+
+def test_ctrader_pending_entry_request_carries_the_deployment_label() -> None:
+    """#422 + #527: a resting stop/limit entry is still an entry order, so the
+    deployment tag rides the wire exactly like a market entry's."""
+    adapter = _pending_ctrader_request_builder()
+    signal = _pending_live_signal(
+        {"pending_entry_order_type": "stop", "pending_entry_level": 105.0}
+    )
+
+    request = adapter._build_new_order_request(
+        signal, symbol_id=7, volume=1000, label="dep12345-grid-scalper"
+    )
+
+    assert request.orderType == 3  # STOP
+    assert request.label == "dep12345-grid-scalper"
+
+
+def test_ctrader_pending_entry_rejects_malformed_spec():
+    """A pending marker the contract cannot parse refuses before the wire —
+    never a MARKET fallback."""
+    adapter = _pending_ctrader_request_builder()
+    signal = _pending_live_signal({"pending_entry_order_type": "stop"})
+
+    with pytest.raises(ValueError, match="pending_entry_level"):
+        adapter._build_new_order_request(signal, symbol_id=7, volume=1000)
+
+
 @pytest.mark.parametrize(
     "alias", ["stop_loss", "sl_price", "stop_price", "resolved_stop_loss"]
 )
@@ -5613,6 +6392,122 @@ def test_alpaca_build_order_request_carries_bracket_legs():
     assert kwargs["order_class"] is module.OrderClass.BRACKET
     assert kwargs["take_profit"].limit_price == pytest.approx(110.0)
     assert kwargs["stop_loss"].stop_price == pytest.approx(95.0)
+
+
+def _alpaca_pending_signal(metadata_extra: dict, *, symbol: str = "AAPL"):
+    return LiveSignal(
+        deployment_id="dep-1",
+        symbol=symbol,
+        action="buy",
+        theoretical_price=99.0,
+        timestamp=datetime.now(timezone.utc),
+        metadata={
+            "qty": 2.0,
+            "stop_loss": 95.0,
+            "take_profit": 110.0,
+            **metadata_extra,
+        },
+    )
+
+
+def _alpaca_request_kwargs():
+    return dict(
+        qty=2.0,
+        order_side=SimpleNamespace(BUY="buy", SELL="sell"),
+        time_in_force=SimpleNamespace(DAY="day", GTC="gtc"),
+        market_request_cls=lambda **kwargs: ("market", kwargs),
+        client_order_id="cid-pending",
+    )
+
+
+def test_alpaca_pending_limit_builds_limit_parent_with_bracket():
+    """#527: a pending LIMIT entry rests at its level as a bracket parent —
+    the same protective legs a market entry gets."""
+    from live_runner import alpaca_adapter as module
+
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    signal = _alpaca_pending_signal(
+        {"pending_entry_order_type": "limit", "pending_entry_level": 99.0}
+    )
+
+    request = adapter._build_order_request(signal, **_alpaca_request_kwargs())
+
+    assert request.limit_price == pytest.approx(99.0)
+    assert request.order_class is module.OrderClass.BRACKET
+    assert request.stop_loss.stop_price == pytest.approx(95.0)
+    assert request.take_profit.limit_price == pytest.approx(110.0)
+    assert request.time_in_force == "gtc"
+    assert request.client_order_id == "cid-pending"
+
+
+def test_alpaca_pending_stop_is_refused_loudly():
+    """Alpaca's bracket/OTO classes reject stop parents, so a pending STOP
+    entry would open unprotected — the adapter refuses instead."""
+    from live_runner import alpaca_adapter as module
+
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    signal = _alpaca_pending_signal(
+        {"pending_entry_order_type": "stop", "pending_entry_level": 105.0},
+        symbol="AAPL",
+    )
+
+    kwargs = _alpaca_request_kwargs()
+    with pytest.raises(ValueError, match="cannot carry protective SL/TP"):
+        adapter._build_order_request(signal, **kwargs)
+
+
+def test_alpaca_pending_entry_refuses_non_equity_symbol():
+    """The #241 crypto split still holds for pending entries: a crypto
+    pending limit cannot carry bracket legs, so it is refused."""
+    from live_runner import alpaca_adapter as module
+
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    signal = _alpaca_pending_signal(
+        {"pending_entry_order_type": "limit", "pending_entry_level": 99000.0},
+        symbol="BTCUSD",
+    )
+
+    kwargs = _alpaca_request_kwargs()
+    with pytest.raises(ValueError, match="US-equity"):
+        adapter._build_order_request(signal, **kwargs)
+
+
+def test_alpaca_pending_expiry_that_already_passed_refuses():
+    """#562 pre-mortem (moderate): Alpaca's GTC parent carries no broker-side
+    wall-clock expiry, so a pending whose absolute expiry the runner's clock
+    already passed (a delayed submission, a clock skew, a replayed stale
+    signal) must be refused at the wire instead of resting until the next
+    pass's sweep. The cTrader builder already refuses this case; the two
+    adapters must not disagree."""
+    from live_runner import alpaca_adapter as module
+
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    signal = _alpaca_pending_signal(
+        {
+            "pending_entry_order_type": "limit",
+            "pending_entry_level": 99.0,
+            "pending_entry_expiry_time": "2020-01-01T00:00:00+00:00",
+        }
+    )
+
+    with pytest.raises(ValueError, match="expired at"):
+        adapter._build_order_request(signal, **_alpaca_request_kwargs())
+
+
+def test_alpaca_pending_order_types_declares_limit_only():
+    from live_runner import alpaca_adapter as module
+
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+
+    assert adapter.pending_entry_order_types == frozenset({"limit"})
+
+
+def test_ctrader_pending_order_types_declares_stop_and_limit():
+    from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+    adapter = CTraderLiveAdapter.__new__(CTraderLiveAdapter)
+
+    assert adapter.pending_entry_order_types == frozenset({"stop", "limit"})
 
 
 def test_alpaca_build_order_request_fails_closed_without_sl_tp():
@@ -6702,9 +7597,8 @@ def test_non_duplicate_integrity_error_propagates(isolated_db) -> None:
     import pytest
     from sqlalchemy.exc import IntegrityError
 
-    import shared.database as database
 
-    signal = _persist_signal(database)
+    signal = _persist_signal(isolated_db)
     execution = LiveExecution(
         signal_id=signal.id,
         actual_price=100.5,
@@ -6714,7 +7608,7 @@ def test_non_duplicate_integrity_error_propagates(isolated_db) -> None:
         broker_order_id="bo-1",
         dedupe_key="alpaca:exec:conflict-check",
     )
-    record = database.LiveExecutionModel.from_live_execution(execution)
+    record = LiveExecutionModel.from_live_execution(execution)
 
     class _ExplodingSession:
         def exec(self, *args, **kwargs):
@@ -6734,7 +7628,7 @@ def test_non_duplicate_integrity_error_propagates(isolated_db) -> None:
             return None
 
     with pytest.raises(IntegrityError):
-        database._insert_live_execution_locked(_ExplodingSession(), record)
+        _insert_live_execution_locked(_ExplodingSession(), record)
 
 
 def test_processor_signal_price_attribution_is_explicit() -> None:
@@ -6773,7 +7667,7 @@ def test_processor_signal_price_attribution_is_explicit() -> None:
 
 def test_save_live_signal_dedups_non_discord_redelivery_by_idempotency_key(isolated_db):
     """C1: internal/replay redeliveries with a stable key return canonical."""
-    database = isolated_db
+    _database = isolated_db
 
     def _signal():
         return LiveSignal(
@@ -6785,8 +7679,8 @@ def test_save_live_signal_dedups_non_discord_redelivery_by_idempotency_key(isola
             metadata={"idempotency_key": "replay-abc-123"},
         )
 
-    first_id, first_created = database.save_live_signal(_signal())
-    second_id, second_created = database.save_live_signal(_signal())
+    first_id, first_created = save_live_signal(_signal())
+    second_id, second_created = save_live_signal(_signal())
 
     assert first_created is True
     assert second_created is False
@@ -6795,7 +7689,7 @@ def test_save_live_signal_dedups_non_discord_redelivery_by_idempotency_key(isola
 
 def test_save_live_signal_distinct_keys_persist_separately(isolated_db):
     """Different idempotency keys must not collapse distinct signals."""
-    database = isolated_db
+    _database = isolated_db
 
     def _signal(key: str):
         return LiveSignal(
@@ -6807,13 +7701,13 @@ def test_save_live_signal_distinct_keys_persist_separately(isolated_db):
             metadata={"idempotency_key": key},
         )
 
-    assert database.save_live_signal(_signal("k-1"))[1] is True
-    assert database.save_live_signal(_signal("k-2"))[1] is True
+    assert save_live_signal(_signal("k-1"))[1] is True
+    assert save_live_signal(_signal("k-2"))[1] is True
 
 
 def test_save_live_execution_derives_stable_key_without_dedupe_key(isolated_db):
     """C1: key-less fills get a deterministic key — redelivery skips."""
-    database = isolated_db
+    _database = isolated_db
     parent = LiveSignal(
         deployment_id="dep-1",
         symbol="AAPL",
@@ -6822,7 +7716,7 @@ def test_save_live_execution_derives_stable_key_without_dedupe_key(isolated_db):
         timestamp=datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc),
         metadata={},
     )
-    database.save_live_signal(parent)
+    save_live_signal(parent)
     signal_id = parent.id
     execution = LiveExecution(
         signal_id=signal_id,
@@ -6833,8 +7727,8 @@ def test_save_live_execution_derives_stable_key_without_dedupe_key(isolated_db):
         broker_order_id="bo-1",
         dedupe_key=None,
     )
-    assert database.save_live_execution(execution) is True
-    assert database.save_live_execution(execution) is False
+    assert save_live_execution(execution) is True
+    assert save_live_execution(execution) is False
 
 
 def test_ctrader_adapter_treats_incoming_qty_as_binding(monkeypatch) -> None:
@@ -7515,7 +8409,7 @@ def test_create_live_deployment_validates_against_the_broker_identity(
     correctly routed deployment is rejected; if it skips the accounts-env, the
     route resolves to the stale static table instead of the configured label.
     """
-    database = isolated_db
+    _database = isolated_db
     monkeypatch.setattr(
         "live_runner.accounts_env.load",
         lambda *_args, **_kwargs: {
@@ -7547,14 +8441,14 @@ def test_create_live_deployment_validates_against_the_broker_identity(
         context={STORED_ROW_CONTEXT: True},
     )
 
-    database.ensure_live_account("acc-1", "alpaca", broker_login="PA-LABELLED-RAMJET")
-    created = database.create_live_deployment(deployment)
+    ensure_live_account("acc-1", "alpaca", broker_login="PA-LABELLED-RAMJET")
+    created = create_live_deployment(deployment)
     assert str(created.id) == str(deployment.id)
 
     # An account on a different broker number must be refused, not stored.
-    database.ensure_live_account("acc-2", "alpaca", broker_login="PA-SOMEONE-ELSE")
+    ensure_live_account("acc-2", "alpaca", broker_login="PA-SOMEONE-ELSE")
     with pytest.raises(ValueError, match="must route to Alpaca account"):
-        database.create_live_deployment(
+        create_live_deployment(
             deployment.model_copy(update={"id": str(uuid4()), "account_id": "acc-2"})
         )
 
@@ -8223,3 +9117,114 @@ def test_ensure_no_exit_in_flight_fails_closed_without_working_order_ids(
 
     with pytest.raises(ExitInFlightError, match="cannot list its working orders"):
         asyncio.run(_ensure_no_exit_in_flight(FakeLiveAdapter(), deployment, "AAPL"))
+
+
+def test_ctrader_pending_entry_expired_at_the_exact_instant_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """#562 mutation pin (mutate #13): the boundary instants.
+
+    The builder refuses an expiry at or before the moment it builds the
+    request. Clock resolution is microseconds, so "at the exact instant" is
+    reachable (a submission racing its own clock read, a replayed signal
+    whose expiry stamp is the runner's now), and dropping ``<=`` to ``<``
+    quietly lets that instant through: the broker then refuses the
+    GOOD_TILL_DATE with a generic error instead of a named reason. Frozen
+    clock so the boundary is deterministic.
+    """
+    from live_runner import ctrader_adapter as module
+
+    wire_instant = datetime(2026, 12, 6, 9, 30, 0, tzinfo=timezone.utc)
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return wire_instant
+
+    monkeypatch.setattr(module, "datetime", _FrozenDatetime)
+    adapter = _pending_ctrader_request_builder()
+    signal = _pending_live_signal(
+        {
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_time": wire_instant.isoformat(),
+        }
+    )
+
+    with pytest.raises(ValueError, match="expired at"):
+        adapter._build_new_order_request(signal, symbol_id=7, volume=1000)
+
+
+def test_alpaca_pending_entry_expired_at_the_exact_instant_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """#562 mutation pin (mutate #14): the same boundary instants as cTrader.
+
+    An Alpaca GTC parent rides no broker-side expiry, so an expiry the
+    runner's clock reaches at the exact instant the request is built must be
+    refused here rather than resting until the next sweep - and a ``<``
+    comparison would let that one instant through on both adapters.
+    """
+    from live_runner import alpaca_adapter as module
+
+    wire_instant = datetime(2026, 12, 6, 9, 30, 0, tzinfo=timezone.utc)
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return wire_instant
+
+    monkeypatch.setattr(module, "datetime", _FrozenDatetime)
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    signal = _alpaca_pending_signal(
+        {
+            "pending_entry_order_type": "limit",
+            "pending_entry_level": 99.0,
+            "pending_entry_expiry_time": wire_instant.isoformat(),
+        }
+    )
+
+    with pytest.raises(ValueError, match="expired at"):
+        adapter._build_order_request(signal, **_alpaca_request_kwargs())
+
+
+def test_dead_unfilled_entries_do_not_occupy_an_account_cap_slot(isolated_db):
+    """#562 mutation pin (mutate #22): the broker's working-order list decides
+    which ledger candidates count.
+
+    The cap's pending count must name only entries the broker still works:
+    an entry the ledger still shows as unfilled but the broker no longer
+    lists (cancelled, filled, expired) commits nothing and cannot keep a slot
+    blocked - otherwise a deployment whose entries all died while the ledger
+    kept their rows could never place another entry at all. The earlier
+    sibling test proved the count stays under a cap of 2 with two dead rows,
+    which two dead rows would satisfy either way; a cap of 1 is what tells
+    "excluded" from "counted but tolerated"."""
+    from live_runner.daemon import (
+        _account_working_pending_entries,
+        submit_order_with_risk,
+    )
+
+    database = isolated_db
+    deployment = _deployment(max_positions=1)
+    _seed_account_deployments(database, deployment)
+    signal_id = _persist_pending_entry(
+        database, str(deployment.id), broker_order_id="broker-order-1"
+    )
+    adapter = _PositionsAdapter(working=set())
+
+    by_deployment = asyncio.run(
+        _account_working_pending_entries(adapter, deployment)
+    )
+    assert by_deployment[str(deployment.id)] == []
+
+    asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
+    assert adapter.submitted_signal is not None
+    # Resting again at the broker, the same row counts.
+    adapter.working = {signal_id, "broker-order-1"}
+    by_deployment = asyncio.run(
+        _account_working_pending_entries(adapter, deployment)
+    )
+    assert [order.signal_id for order in by_deployment[str(deployment.id)]] == [
+        signal_id
+    ]

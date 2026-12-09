@@ -19,7 +19,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 
-from shared.database import get_latest_live_balances
+from live_runner.accounts_store import get_latest_live_balances
 from viewer import http_helpers as _vh
 from viewer import state as _viewer_state
 

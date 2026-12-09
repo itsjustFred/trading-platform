@@ -61,6 +61,14 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from shared.loss_breaker import (
+    DEFAULT_DAILY_LOSS_FRACTION,
+    DEFAULT_MAX_DRAWDOWN_FRACTION,
+    LossBreakerLimits,
+    strict_bool,
+    strict_fraction,
+)
+
 BrokerVolumeMode = Literal["refuse", "round_up"]
 
 
@@ -85,6 +93,127 @@ class BrokerVolumeRule(BaseModel):
     volume_step: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
 
+class LossBreakerRule(BaseModel):
+    """The ``rules.loss_breaker`` block of a run/job spec (#431).
+
+    Live parity with ``live_runner/loss_breaker.py``: the engine observes
+    its mark-to-market equity once per bar (the same equity the equity
+    curve reports — realized P&L plus unrealized, fees included) and
+    applies the shared ``shared.loss_breaker`` state machine:
+
+    - ``daily_loss_fraction`` — equity down this fraction of the
+      start-of-day equity. "Start of day" is the last equity observed
+      before the UTC day boundary; the first observation of the new day
+      re-bases to it and clears the daily latch (live default 0.05).
+    - ``max_drawdown_fraction`` — equity down this fraction from the peak
+      equity ever observed. The latch never resets inside a run — live
+      clears it only via the operator ``reset-drawdown`` command, which a
+      backtest has no equivalent of (live default 0.20).
+    - A breach refuses NEW entries only — exits are never blocked. On a
+      NEW latch every working pending entry order still resting is
+      cancelled (live now cancels resting pending entries on a breaker
+      trip and on PAUSED) while positions stay open. The observation
+      runs AFTER the bar's fills
+      and fill-bar stop check but BEFORE new entries are decided, so a
+      resting order that triggered on the trip bar keeps its fill —
+      live's fills likewise precede the poll that trips — and only what
+      is still resting is dropped. Entries are gated on the breaker
+      state observed through the CURRENT bar's post-fill mark-to-market
+      — the entry bar's own close-marked equity is observed before its
+      signal is processed, matching live's freshest-equity read at bar
+      close. What stays approximate is intrabar: live polls inside the
+      bar, so a loss that develops and recovers within one bar is never
+      seen — the approximation can be lenient there.
+    - ``flatten_on_trip`` is the prop-firm extension live does not have:
+      on a NEW breach latch every open position is closed at that bar's
+      close (``exit_reason="loss_breaker"``) and resting entry orders are
+      cancelled. Default ``False`` keeps live semantics exactly.
+
+    A bare multi-symbol ``TradeEngine`` is refused by its own
+    ``_resolve_loss_breaker_rule``: without the adapter there is no
+    shared-equity replay, and the engine would measure the breaker on its
+    own equity curve against the full capital, which under-trips on a
+    portfolio. ``NativeAdapter`` runs the account scope on that replay
+    (#603). A ``JobSpec`` with ``symbols_mode: together`` is such a
+    multi-symbol adapter run and gets the account scope; an expand-mode
+    spec with more than one symbol is refused (its one-symbol jobs would
+    each measure against the full capital and under-trip once combined
+    into a portfolio).
+
+    ``enabled: false`` observes but never refuses — the stats keys are
+    still published so a ruled run always reports its counters.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    enabled: bool = True
+    #: Fraction of start-of-day equity (live ``daily_loss_fraction``).
+    #: The default is ``shared.loss_breaker.DEFAULT_DAILY_LOSS_FRACTION``
+    #: — live's own default, not a restated copy of it.
+    daily_loss_fraction: float = Field(
+        default=DEFAULT_DAILY_LOSS_FRACTION, gt=0, le=1, allow_inf_nan=False
+    )
+    #: Fraction of peak equity (live ``max_drawdown_fraction``), default
+    #: ``shared.loss_breaker.DEFAULT_MAX_DRAWDOWN_FRACTION``.
+    max_drawdown_fraction: float = Field(
+        default=DEFAULT_MAX_DRAWDOWN_FRACTION, gt=0, le=1, allow_inf_nan=False
+    )
+    #: Prop-firm option with no live equivalent: close all positions at
+    #: the trip bar's close and cancel resting entry orders on a new
+    #: breach latch. ``False`` = live semantics (entries blocked only).
+    flatten_on_trip: bool = False
+
+
+#: The ``LossBreakerRule`` fields ``resolve_loss_breaker_rule`` applies.
+_LOSS_BREAKER_RESOLVED_FIELDS = frozenset(
+    {"enabled", "daily_loss_fraction", "max_drawdown_fraction", "flatten_on_trip"}
+)
+
+
+def resolve_loss_breaker_rule(
+    rule: LossBreakerRule,
+) -> tuple[LossBreakerLimits, bool]:
+    """Parse a configured ``loss_breaker`` rule into limits + flatten flag.
+
+    The pydantic ``LossBreakerRule`` already bounds the fractions to
+    (0, 1]; the values are re-parsed through ``shared.loss_breaker``'s
+    strict parsers so a config that bypassed validation fails the same
+    way live's env/config path does. ONE resolver for every scope that
+    applies the rule — a single-symbol ``TradeEngine``'s own breaker and
+    ``NativeAdapter``'s account scope on the shared-equity replay (#603)
+    — so the two cannot drift on what the same config means.
+
+    Every ``LossBreakerRule`` field must be consumed here: a knob added to
+    the model but not wired into this resolver would be silently ignored by
+    every scope, so an unconsumed field fails loudly instead.
+    """
+    unconsumed = set(type(rule).model_fields) - _LOSS_BREAKER_RESOLVED_FIELDS
+    if unconsumed:
+        raise ValueError(
+            "rules.loss_breaker has fields resolve_loss_breaker_rule does not "
+            f"apply: {sorted(unconsumed)} — wire them into every scope"
+        )
+    limits = LossBreakerLimits(
+        enabled=strict_bool(
+            rule.enabled,
+            field_name="rules.loss_breaker.enabled",
+        ),
+        daily_loss_fraction=strict_fraction(
+            rule.daily_loss_fraction,
+            field_name="rules.loss_breaker.daily_loss_fraction",
+        ),
+        max_drawdown_fraction=strict_fraction(
+            rule.max_drawdown_fraction,
+            field_name="rules.loss_breaker.max_drawdown_fraction",
+        ),
+    )
+    flatten = strict_bool(
+        rule.flatten_on_trip,
+        field_name="rules.loss_breaker.flatten_on_trip",
+    )
+    return limits, flatten
+
+
 class BacktestRuleSet(BaseModel):
     """The ``rules`` section: named rule blocks a run applies.
 
@@ -95,6 +224,7 @@ class BacktestRuleSet(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     broker_volume: BrokerVolumeRule | None = None
+    loss_breaker: LossBreakerRule | None = None
 
 
 @dataclass(frozen=True)

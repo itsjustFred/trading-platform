@@ -25,6 +25,7 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
+import shared.backtest_store
 import viewer.core
 import viewer.http_helpers
 import viewer.routers.backtests
@@ -80,34 +81,10 @@ def security_client(monkeypatch, tmp_path) -> TestClient:
     """Viewer client with DATA_DIR pointed at an isolated tmp tree."""
     import viewer.http_helpers
     import viewer.main as viewer_app_module
-    import viewer.routers.optimizations
     import viewer.state as state_module
-    from viewer import core as legacy_module
+    from tests.conftest import patch_viewer_dir_constants
 
-    # Dir constants are bound per-module after the S07 router split: shared
-    # ones live in ``viewer.http_helpers`` (read via ``_vh.<name>``), the
-    # optimizations router keeps its own ``OPTIMIZATIONS_DIR`` alias, and the
-    # legacy copies stay on ``viewer.core``. Patch exactly the names each
-    # module binds — a missing attribute must fail loudly, not be skipped.
-    dir_values = {
-        "DATA_DIR": tmp_path,
-        "BACKTESTS_DIR": tmp_path / "backtests",
-        "LOG_DIR": tmp_path / "logs",
-        "LOGS_DIR": tmp_path / "logs",
-        "TASK_LOGS_DIR": tmp_path / "logs" / "tasks",
-        "OPTIMIZATIONS_DIR": tmp_path / "optimizations",
-        "PORTFOLIOS_DIR": tmp_path / "portfolios",
-    }
-    for module, names in (
-        (
-            viewer.http_helpers,
-            ("DATA_DIR", "BACKTESTS_DIR", "LOG_DIR", "TASK_LOGS_DIR", "PORTFOLIOS_DIR"),
-        ),
-        (viewer.routers.optimizations, ("OPTIMIZATIONS_DIR",)),
-        (legacy_module, tuple(dir_values)),
-    ):
-        for name in names:
-            monkeypatch.setattr(module, name, dir_values[name])
+    patch_viewer_dir_constants(monkeypatch, tmp_path)
 
     viewer.http_helpers.DATA_TASKS.clear()
     state_module._COALESCED_CLEANUP_PENDING.clear()
@@ -890,7 +867,7 @@ def test_signal_replay_accepts_csv_inside_data_dir(
             return result
 
     monkeypatch.setattr(viewer.routers.backtests, "SignalReplayAdapter", _FakeAdapter)
-    monkeypatch.setattr(viewer.http_helpers, "save_result_to_sqlite", lambda _r: None)
+    monkeypatch.setattr(shared.backtest_store, "save_result_to_sqlite", lambda _r: None)
     monkeypatch.setattr(viewer.http_helpers, "_upsert_backtest_meta_cache", lambda _i: None)
     monkeypatch.setattr(
         viewer.http_helpers,
@@ -948,7 +925,6 @@ def test_resample_rejects_source_path_outside_data_dir(security_client, tmp_path
 def test_resample_accepts_source_path_inside_data_dir(
     security_client, tmp_path, monkeypatch
 ):
-    from viewer import core as legacy_module
 
     source = tmp_path / "ohlcv" / "dukascopy" / "forex" / "EURUSD" / "1h.parquet"
     _make_parquet(source)
@@ -960,8 +936,6 @@ def test_resample_accepts_source_path_inside_data_dir(
         started["cmd"] = list(cmd)
         return {"task_id": task_id, "status": "starting"}
 
-    monkeypatch.setattr(legacy_module, "_start_data_task", fake_start)
-    monkeypatch.setattr(viewer.http_helpers, "_start_data_task", legacy_module._start_data_task)
     monkeypatch.setattr(viewer.http_helpers, "_LEGACY_START_DATA_TASK", fake_start)
 
     response = security_client.post(
@@ -1702,7 +1676,6 @@ def test_main_load_result_never_reads_outside_backtests_dir(monkeypatch, tmp_pat
     backtests_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(viewer.http_helpers, "BACKTESTS_DIR", backtests_dir)
     monkeypatch.setattr(viewer.http_helpers, "load_backtest_result", lambda _id: None)
-    monkeypatch.setattr(viewer.http_helpers, "save_result_to_sqlite", lambda _r: None)
     calls = _spy_backtest_result_load(monkeypatch)
 
     _trades_result("escape").save(tmp_path / "escape.trades.json")
@@ -1715,3 +1688,69 @@ def test_main_load_result_never_reads_outside_backtests_dir(monkeypatch, tmp_pat
         assert viewer.http_helpers._load_result(bad_id) is None, bad_id
     assert viewer.http_helpers._load_result("real") is not None
     assert calls == [str((backtests_dir / "real.trades.json").resolve())]
+
+
+def test_run_output_id_imports_artifact_row_when_child_write_failed(
+    isolated_db, monkeypatch, tmp_path
+):
+    """A viewer run whose child SQLite write failed stays visible (S04 fix).
+
+    ``runner.cli run`` names the artifact ``{strategy}_{ts}.trades.json``
+    while the id it stamps is ``native-{strategy}-{ts}``, so the run task
+    resolves its result link from the artifact's own meta. The child writes
+    the artifact and the SQLite row in two steps; when the row write fails
+    (most plausibly a locked database under contention with the viewer) the
+    run still succeeded, and before this fix the task's ``backtest_id``
+    answered 404 — and vanished from the list — until the viewer restarted.
+
+    The read path is read-only, so the write path back-fills the row instead.
+    """
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(viewer.http_helpers, "BACKTESTS_DIR", backtests_dir)
+
+    result = _trades_result("native-demo-20260101-120000")
+    artifact = backtests_dir / "demo_20260101-120000.trades.json"
+    result.save(artifact)
+
+    output_path, backtest_id = viewer.http_helpers._resolve_backtest_output_id(str(artifact))
+
+    assert output_path == str(artifact)
+    assert backtest_id == "native-demo-20260101-120000"
+    # The row the child failed to write is back-filled, so the result link,
+    # the trades/stats reads and the list entry all resolve instead of 404ing.
+    assert shared.backtest_store.load_backtest_metadata_row(backtest_id) is not None
+    assert viewer.http_helpers._load_result(backtest_id) is not None
+
+
+def test_load_result_json_fallback_never_writes_sqlite(isolated_db, monkeypatch, tmp_path):
+    """The ``_load_result`` JSON fallback is read-only (S04/VIEW-D02).
+
+    A GET that misses the stored row used to back-fill SQLite from the
+    artifact on every read; the write now lives only in the explicit
+    ``migrate_json_to_sqlite`` startup pass and in the run-task import, so
+    the read must leave the database exactly as it found it.
+
+    The assertion is on observable database state, not on a module binding:
+    a spy on ``shared.backtest_store.save_result_to_sqlite`` cannot see a
+    caller that imported the name directly (which is exactly how the old
+    back-fill was wired), so it would pass on the unfixed code.
+    """
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(viewer.http_helpers, "BACKTESTS_DIR", backtests_dir)
+    monkeypatch.setattr(viewer.http_helpers, "load_backtest_result", lambda _id: None)
+
+    _trades_result("json-only").save(backtests_dir / "json-only.trades.json")
+
+    loaded = viewer.http_helpers._load_result("json-only")
+
+    assert loaded is not None
+    assert loaded.meta.id == "json-only"
+    assert shared.backtest_store.load_backtest_metadata_row("json-only") is None
+
+    # Positive control: the same assertion can see a row once something
+    # writes one, so the pass above proves "nothing wrote" rather than
+    # "the sandbox database is not the one under test".
+    shared.backtest_store.save_result_to_sqlite(loaded)
+    assert shared.backtest_store.load_backtest_metadata_row("json-only") is not None

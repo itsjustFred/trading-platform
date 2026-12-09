@@ -72,7 +72,8 @@ export interface PricedFill {
   symbol?: string | null;
   actual_price: number | null;
   actual_price_observed?: string | null;
-  filled_qty: number;
+  /** null: the broker did not state a usable size; the fill is skipped, not zero-sized (G22). */
+  filled_qty: number | null;
   execution_time: number;
 }
 
@@ -87,6 +88,33 @@ export function fillPriceIsUsable(
   }
   const price = fill.actual_price;
   return typeof price === "number" && Number.isFinite(price) && price > 0;
+}
+
+/**
+ * Whether a signal's theoretical price may anchor a P&L: a finite positive
+ * number. Deliberately NOT `fillPriceIsUsable` — that gate also judges the
+ * execution-price verdict allowlist, which a signal price does not carry;
+ * reusing it here would couple the entry leg to the exit leg's verdict set.
+ */
+export function signalPriceIsUsable(price: unknown): boolean {
+  return typeof price === "number" && Number.isFinite(price) && price > 0;
+}
+
+/**
+ * The PnL a closed-trade row may claim: the first finite candidate, but only
+ * when the fill's price is usable. An unpriced or mispriced fill
+ * (`sent_bad`/`absent`/`derived_unavailable`, or a stored 0.0) has no
+ * measurable PnL, whatever the signal metadata happens to carry (#124, G22).
+ */
+export function resolveTradePnl(
+  fill: Pick<PricedFill, "actual_price" | "actual_price_observed">,
+  ...candidates: readonly (number | null)[]
+): number | null {
+  if (!fillPriceIsUsable(fill)) return null;
+  for (const candidate of candidates) {
+    if (candidate !== null && Number.isFinite(candidate)) return candidate;
+  }
+  return null;
 }
 
 export interface RealizedTradeStats extends RealizedStats {
@@ -125,8 +153,18 @@ export function calculateRealizedTradeStats(trades: readonly PricedFill[]): Real
       continue;
     }
 
-    const rawQuantity = Number(trade.filled_qty);
-    const quantity = Number.isFinite(rawQuantity) ? Math.abs(rawQuantity) : 0;
+    // A null or non-numeric size is unknown, not zero: dropping the fill
+    // silently would publish a P&L that omits an executed trade while
+    // claiming `complete` (G22). Same fail-closed rule as an unpriced fill.
+    // (`Number(null)` is 0, so the null case must be checked explicitly.)
+    const rawQuantity =
+      trade.filled_qty === null ? Number.NaN : Number(trade.filled_qty);
+    if (!Number.isFinite(rawQuantity)) {
+      stats.unpricedFills += 1;
+      stats.complete = false;
+      continue;
+    }
+    const quantity = Math.abs(rawQuantity);
     if (quantity <= 0) {
       continue;
     }

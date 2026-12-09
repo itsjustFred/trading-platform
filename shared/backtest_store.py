@@ -2,13 +2,23 @@
 
 Split out of ``shared/database.py`` by owner: everything that reads or writes
 the backtest/portfolio/grid tables lives here. Engine, session and migrations
-stay in ``shared.db.core``; live-ledger storage stays in ``shared.database``.
+stay in ``shared.db.core``; live-state storage lives under ``live_runner/``.
+
+Concurrency: every write that needs "only if the row is missing" takes that
+decision inside its own transaction (``save_result_to_sqlite(only_if_absent=
+True)``), so two concurrent writers cannot both pass the check — the second
+blocks on the first one's lock and then sees the row. The plain
+``save_result_to_sqlite`` is an upsert, so a caller that must overwrite an
+existing row still can. What is *not* enforced here is mutual exclusion on
+the JSON artifact itself: two writers of the same id can both write the file,
+and the last one wins. Nothing in the store arbitrates that.
 """
 
 from __future__ import annotations
 
 import json
 import math
+from pathlib import Path
 from typing import (
     Any,
 )
@@ -25,7 +35,7 @@ from sqlmodel import (
 )
 
 from shared.db import core as _db_core
-from shared.db.core import _now_iso, get_session, init_db
+from shared.db.core import _SQLITE_BEGIN_IMMEDIATE, _now_iso, get_session, init_db
 from shared.db.models import (
     BacktestRecord,
     DrawingRecord,
@@ -55,8 +65,48 @@ from shared.models import (
 from shared.models import (
     PortfolioComponent as PortfolioComponentModel,
 )
+from shared.paths import (
+    PathContainmentError,
+    safe_join,
+    safe_path_segment,
+)
 
 logger = get_logger("database")
+
+
+#: The single backtests artifact directory. Every former definition imports
+#: this one, and code that must follow a redirected ``DATA_DIR`` (test
+#: sandboxes, ``set_data_dir``) calls :func:`backtests_dir` instead.
+BACKTESTS_DIR = _db_core.DATA_DIR / "backtests"
+
+BACKTEST_TRADES_SUFFIX = ".trades.json"
+
+
+def backtests_dir() -> Path:
+    """``DATA_DIR / "backtests"`` resolved at call time.
+
+    ``shared.db.core.DATA_DIR`` is the same binding the SQLite store uses, so
+    a sandboxed or ``set_data_dir``-redirected data directory moves both the
+    database and the artifact tree together.
+    """
+    return _db_core.DATA_DIR / "backtests"
+
+
+def _resolve_backtests_dir(override: Path | None) -> Path:
+    """The ``backtests_dir`` override when given, else :func:`backtests_dir`."""
+    return Path(override) if override is not None else backtests_dir()
+
+
+def backtests_dir_for_data_dir(data_dir: Path) -> Path:
+    """The artifact directory a ``data_dir`` maps to, in the store's layout.
+
+    The store owns the ``backtests`` suffix, so a caller holding a data
+    directory (a restore target, a sandbox) resolves it here rather than
+    re-joining the suffix itself and drifting from where the snapshot and the
+    purge actually wrote. The store's own :data:`BACKTESTS_DIR` is the same
+    rule applied to ``shared.db.core.DATA_DIR`` at import time.
+    """
+    return Path(data_dir).expanduser().resolve() / "backtests"
 
 
 
@@ -139,10 +189,39 @@ def _scalar_stats_for_save(
 
 
 
-def save_result_to_sqlite(result: BacktestResult) -> None:
+def _take_write_lock(session: Session) -> None:
+    """Upgrade ``session``'s transaction to a SQLite write lock.
+
+    ``BEGIN IMMEDIATE`` acquires the write lock before any statement runs,
+    which is what makes a read-then-write decision atomic under WAL. The
+    session has no transaction yet at this point, so the BEGIN is legal.
+    """
+    session.connection().exec_driver_sql(_SQLITE_BEGIN_IMMEDIATE)
+
+
+def save_result_to_sqlite(
+    result: BacktestResult, *, only_if_absent: bool = False
+) -> bool:
+    """Write the backtest row and its children; return whether a row was written.
+
+    With ``only_if_absent`` the existence check runs *inside* the write
+    transaction, so two concurrent writers cannot both pass it: the second
+    one blocks on the first one's write lock and then sees the row. The row
+    is still written with :meth:`session.merge`, so an ordinary call is an
+    upsert either way — ``only_if_absent`` is about not redoing work, and is
+    the JSON→SQLite import path's contract.
+    """
     init_db()
     with get_session() as session:
         backtest_id = result.meta.id
+        if only_if_absent:
+            # WAL lets a reader run beside a writer, so a plain check inside a
+            # deferred transaction does not block anyone. Take the write lock
+            # first: the second importer waits here (busy_timeout) and then
+            # sees the row the first one committed.
+            _take_write_lock(session)
+            if session.get(BacktestRecord, backtest_id) is not None:
+                return False
         session.exec(delete(TradeRecord).where(TradeRecord.backtest_id == backtest_id))
         session.exec(delete(EquityPoint).where(EquityPoint.backtest_id == backtest_id))
         session.exec(delete(DrawingRecord).where(DrawingRecord.backtest_id == backtest_id))
@@ -234,6 +313,139 @@ def save_result_to_sqlite(result: BacktestResult) -> None:
             )
 
         session.commit()
+    return True
+
+
+
+class BacktestSqlitePersistError(RuntimeError):
+    """The SQLite half of :func:`save` failed after the artifact was written.
+
+    Raised only for the database write, never for the artifact write, so a
+    caller that treats SQLite as best-effort can catch exactly this type
+    without also swallowing artifact failures.
+    """
+
+
+def save(
+    result: BacktestResult,
+    *,
+    path: str | Path | None = None,
+    sqlite: bool = True,
+    backtests_dir: Path | None = None,
+) -> Path:
+    """Persist a backtest: the JSON artifact, then the SQLite row.
+
+    ``path`` is the artifact location; when omitted the result lands at
+    ``{backtests_dir()}/{meta.id}.trades.json`` — or under the ``backtests_dir``
+    override when one is given. The parent directory is created when missing.
+
+    An explicit ``path`` is the caller's chosen destination and is **not**
+    containment-checked here: the runner CLI's ``--output`` and the test
+    sandboxes both write outside the resolved backtests directory on purpose.
+    Containment is applied where the path is *derived from a client-supplied
+    id*, the only place a traversal can appear — a caller that builds one goes
+    through :func:`artifact_path` first (the viewer's rename route does) and
+    hands the store a path the store already approved. A client-supplied id
+    never reaches this function as a ``path``.
+
+    Error rule — the pair is deliberately **not** atomic. The artifact is
+    written first: if that fails, SQLite is never touched and the original
+    error propagates. If the artifact succeeds and the SQLite write fails,
+    :class:`BacktestSqlitePersistError` is raised and the artifact remains on
+    disk — the store then holds a JSON-only backtest until the next
+    ``migrate_json_to_sqlite`` pass. ``sqlite=False`` writes the artifact
+    only (the ``--skip-sqlite`` escape hatch). Callers that purge the corpus
+    first (``scripts.regenerate_backtests.py``) delete the artifact on
+    ``BacktestSqlitePersistError``; callers that treat SQLite as best-effort
+    (CLI, grid, viewer replay) keep it.
+    """
+    if path is None:
+        artifact_path = _resolve_backtests_dir(backtests_dir) / (
+            f"{result.meta.id}{BACKTEST_TRADES_SUFFIX}"
+        )
+    else:
+        artifact_path = Path(path)
+    artifact_path.parent.mkdir(parents=True, exist_ok=True)
+    written = result.save(artifact_path)
+    if sqlite:
+        try:
+            save_result_to_sqlite(result)
+        except Exception as exc:
+            raise BacktestSqlitePersistError(
+                f"Backtest artifact written to {written} but the SQLite row "
+                f"for {result.meta.id!r} could not be saved"
+            ) from exc
+    return written
+
+
+def artifact_path(
+    backtest_id: object, *, backtests_dir: Path | None = None
+) -> Path | None:
+    """The contained ``{id}.trades.json`` path for a backtest id, or ``None``.
+
+    The id must be a single safe path segment (:func:`safe_path_segment`) and
+    the resolved candidate must stay inside the resolved backtests directory
+    with no symlink in the way — an id can never resolve a read or write
+    outside the tree (#230). ``backtests_dir`` defaults to
+    :func:`backtests_dir`.
+    """
+    segment = safe_path_segment(backtest_id)
+    if not segment:
+        return None
+    base = _resolve_backtests_dir(backtests_dir)
+    try:
+        return safe_join(base, f"{segment}{BACKTEST_TRADES_SUFFIX}", refuse_symlinks=True)
+    except PathContainmentError:
+        return None
+
+
+def load(
+    backtest_id: str, *, backtests_dir: Path | None = None
+) -> BacktestResult | None:
+    """Read a stored backtest artifact by id. **Never writes anywhere.**
+
+    The id resolves through :func:`artifact_path` under ``backtests_dir``
+    (default :func:`backtests_dir`) — a single safe path segment joined under
+    the resolved base with ``root=`` confinement, so a client-supplied id can
+    never read outside the backtests tree (#230). An unsafe id or an id with
+    no artifact returns ``None``; filesystem and parse errors on the artifact
+    propagate.
+
+    This is the artifact reader only: the SQLite row is
+    :func:`load_backtest_result`'s job, and callers that want "DB first,
+    artifact fallback" compose the two — which is exactly what the viewer's
+    ``_load_result`` does. There is deliberately no by-path reader: everything
+    the store serves is either a row or a contained artifact, and an id that
+    resolves outside the tree is refused rather than read.
+    """
+    path = artifact_path(backtest_id, backtests_dir=backtests_dir)
+    if path is None or not path.is_file():
+        return None
+    return BacktestResult.load(path, root=_resolve_backtests_dir(backtests_dir))
+
+
+def import_artifact(result: BacktestResult) -> bool:
+    """Write the SQLite row for an artifact that has none; return whether it did.
+
+    The explicit JSON→SQLite back-fill for artifacts that appear after
+    startup. A runner child writes the artifact and the row in two steps; when
+    its row write fails (most plausibly a locked database under contention
+    with the viewer) the run still succeeded and the artifact is the only copy
+    left, so the write path — never a read — imports it here.
+
+    Idempotent and non-destructive: a row that already exists is left exactly
+    as it is, so calling it after every run cannot overwrite database-side
+    edits (notes, tags, renames) or re-write a row the child wrote correctly.
+    Reads never call this; ``migrate_json_to_sqlite`` covers the startup pass.
+
+    Atomic with respect to other writers: the existence check and the write
+    share one transaction (``only_if_absent``), so two concurrent imports of
+    the same id cannot both write — the second blocks and then sees the row.
+    """
+    backtest_id = str(result.meta.id or "").strip()
+    if not backtest_id:
+        return False
+    return save_result_to_sqlite(result, only_if_absent=True)
 
 
 
@@ -264,12 +476,20 @@ def migrate_json_to_sqlite(*, skip_existing: bool = True) -> dict[str, int]:
     By default this is idempotent for app startup: existing backtest IDs are
     skipped instead of being re-written on every boot. Set ``skip_existing`` to
     false for an explicit repair/rebuild pass.
+
+    The authoritative per-file existence check lives inside the write
+    transaction (``only_if_absent``), so a row another writer inserted after
+    this pass started is still seen. ``existing_ids`` is seeded once as a
+    read-only fast path — without it a fully-migrated startup takes a write
+    lock per artifact — but it is only a cache: it can say "absent" for a row
+    that appeared since, and the transactional check is what refuses the
+    second write.
     """
     init_db()
-    backtests_dir = _db_core.DATA_DIR / "backtests"
+    artifacts_dir = backtests_dir()
     summary = {"migrated": 0, "skipped": 0, "failed": 0, "total": 0}
 
-    if not backtests_dir.exists():
+    if not artifacts_dir.exists():
         return summary
 
     existing_ids: set[str] = set()
@@ -282,7 +502,7 @@ def migrate_json_to_sqlite(*, skip_existing: bool = True) -> dict[str, int]:
             if (row_id := _coerce_backtest_row_id(row)) is not None
         }
 
-    for path in sorted(backtests_dir.glob("*.trades.json")):
+    for path in sorted(artifacts_dir.glob(f"*{BACKTEST_TRADES_SUFFIX}")):
         summary["total"] += 1
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
@@ -293,7 +513,13 @@ def migrate_json_to_sqlite(*, skip_existing: bool = True) -> dict[str, int]:
                 else:
                     summary["skipped"] += 1
                 continue
-            save_result_to_sqlite(result)
+            wrote = save_result_to_sqlite(result, only_if_absent=skip_existing)
+            if not wrote:
+                # Another writer put the row there between this pass's read
+                # and its write: treat it as skipped, not migrated.
+                existing_ids.add(result.meta.id)
+                summary["skipped"] += 1
+                continue
             existing_ids.add(result.meta.id)
             summary["migrated"] += 1
         except Exception as exc:
