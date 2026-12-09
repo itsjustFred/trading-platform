@@ -17,9 +17,10 @@
  * Every payload declares EVERY key, either with its unit or as
  * "not-applicable" when that payload does not emit the key at all. The
  * `satisfies` clause makes a missing key a compile error, so a new key cannot
- * slip past a payload that never declared it, and
- * `tests/test_metric_scale_contract.py` parses this file and probes the
- * matching backend producer for every non-"not-applicable" cell.
+ * slip past a payload that never declared it.
+ * `frontend/tests/metricScale.test.ts` pins the declared cells, and
+ * `tests/test_backtest_grid.py` pins the matrix-grid producer's units to the
+ * `matrix_grid` row of this table.
  */
 
 export type PercentScale = "fraction" | "points";
@@ -58,6 +59,7 @@ export const METRIC_PAYLOADS = [
   "portfolio_contributions",
   "live_account_stats",
   "optimization_panel_stats",
+  "matrix_grid",
 ] as const;
 
 export type MetricPayload = (typeof METRIC_PAYLOADS)[number];
@@ -170,6 +172,20 @@ export const PERCENT_METRIC_SCALES_BY_PAYLOAD = {
     psr: "fraction",
     total_return: "fraction",
   },
+  // GET /api/grid/{strategy} — the matrix-grid-overview.json artifact
+  // produced by scripts/generate_matrix_grid_overview.py from
+  // runner/backtest_grid.py canonical stats. net_profit_pct is derived as
+  // total_return * 100 (percent points); cagr, win_rate and max_drawdown_pct
+  // stay canonical fractions. psr is a raw 0-1 ratio, not a percent.
+  matrix_grid: {
+    net_profit_pct: "points",
+    win_rate: "fraction",
+    max_drawdown_pct: "fraction",
+    max_drawdown: "not-applicable",
+    cagr: "fraction",
+    psr: "fraction",
+    total_return: "not-applicable",
+  },
 } as const satisfies Record<
   MetricPayload,
   Record<PercentMetricKey, PercentScaleEntry>
@@ -232,17 +248,6 @@ export function toPercentPointsForKey(
   value: number | null | undefined,
 ): number | null {
   return toPercentPoints(value, requireMetricScale(payload, key));
-}
-
-/** Normalize a win rate that may arrive as a fraction or percent points. */
-export function normalizeWinRate(
-  value: number | null | undefined,
-): number | null {
-  if (value == null || !Number.isFinite(value)) return null;
-  if (value > 1 && value <= 100) return value / 100;
-  if (value < 0) return 0;
-  if (value > 1) return 1;
-  return value;
 }
 
 /**

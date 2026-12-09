@@ -14,6 +14,7 @@ from pathlib import Path
 
 from data_tools.catalog_builder import scan_ohlcv
 from runner.cli import _detect_date_range
+from shared.backtest_store import BACKTESTS_DIR
 from shared.constants import DATA_DIR
 from shared.logging import get_logger
 from shared.strategy_registry import DEFAULT_STRATEGIES_DIR
@@ -22,7 +23,6 @@ logger = get_logger("runner.agent_backtest_target")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STRATEGIES_DIR = DEFAULT_STRATEGIES_DIR
-BACKTESTS_DIR = DATA_DIR / "backtests"
 
 TIMEFRAME_RANK = {
     "1h": 0,

@@ -199,14 +199,75 @@ class TestResumeTrust:
                 return self._real.read_row_group(index, columns=columns)
 
         monkeypatch.setattr(
-            "data_tools.downloaders.base.pq.ParquetFile",
-            lambda path, *args, **kwargs: _StaleStatsParquetFile(),
+            pq, "ParquetFile", lambda path, *args, **kwargs: _StaleStatsParquetFile()
         )
 
         resolved = downloader._resolve_resume_start(out_path, None)
         assert resolved == "2024-06-30", (
             "resume must not trust statistics that understate the newest stored row"
         )
+
+
+def test_resume_reads_only_the_last_row_group_when_statistics_present(
+    downloader, tmp_path, monkeypatch
+):
+        """With statistics present the resume check is a stats read plus the
+        last row of the final row group — the leading row group is not read
+        (the stale-statistics risk lives at the tail)."""
+        out_path = tmp_path / "1m.parquet"
+        frame = pd.DataFrame(
+            {
+                "timestamp": pd.to_datetime(
+                    [
+                        "2024-01-01T00:00:00Z",
+                        "2024-01-02T00:00:00Z",
+                        "2024-06-29T00:00:00Z",
+                        "2024-06-30T00:00:00Z",
+                    ],
+                    utc=True,
+                ),
+                "close": [1.0, 2.0, 3.0, 4.0],
+            }
+        )
+        import pyarrow as pa
+
+        pq.write_table(
+            pa.Table.from_pandas(frame, preserve_index=False),
+            out_path,
+            row_group_size=2,
+            write_statistics=True,
+        )
+
+        real_file = pq.ParquetFile(out_path)
+        reads: list[int] = []
+
+        class _RecordingParquetFile:
+            def __init__(self):
+                self._real = real_file
+                self.metadata = real_file.metadata
+                self.schema_arrow = real_file.schema_arrow
+
+            def read_row_group(self, index, columns=None):
+                reads.append(index)
+                return self._real.read_row_group(index, columns=columns)
+
+        monkeypatch.setattr(
+            pq, "ParquetFile", lambda path, *args, **kwargs: _RecordingParquetFile()
+        )
+
+        resolved = downloader._resolve_resume_start(out_path, None)
+        assert resolved == "2024-06-30"
+        assert reads == [real_file.metadata.num_row_groups - 1]
+
+
+def test_resume_returns_none_without_a_timestamp_column(downloader, tmp_path):
+    """A parquet with no timestamp-like column cannot support resume: the
+    shared reader's ``None`` must reach the caller as ``None``, not a
+    crash on ``bounds[1]``."""
+    out_path = tmp_path / "no_timestamps.parquet"
+    pd.DataFrame({"close": [1.0, 2.0]}).to_parquet(out_path, index=False)
+
+    assert downloader._read_latest_timestamp(out_path) is None
 
 
 class TestDownloadResultContract:
