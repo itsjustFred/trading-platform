@@ -1072,6 +1072,49 @@ def list_live_execution_broker_position_ids(signal_id: str) -> list[int]:
     )
 
 
+def list_live_broker_position_attributions(account_id: str) -> list[dict[str, Any]]:
+    """Every ``(signal_id, deployment_id, broker_position_id)`` the ledger recorded (#422).
+
+    Distinct triples from ``live_executions.broker_position_id`` joined through
+    the signal to its deployment on ``account_id`` - entry fills and closing
+    fills alike, whatever the deployment's status (a stopped deployment's
+    recorded positions are still broker truth). The per-position
+    reconciler uses it two ways: signal -> position ids (the persisted answer
+    that beats an order-list read) and position id -> deployment ids
+    (cross-attribution evidence: one position named by two deployments' fills
+    cannot belong cleanly to either).
+    """
+    normalized_account_id = str(account_id or "").strip()
+    if not normalized_account_id:
+        raise ValueError("An account id is required for broker position attribution")
+    init_db()
+    with get_session() as session:
+        rows = session.exec(
+            select(
+                LiveExecutionModel.signal_id,
+                LiveSignalModel.deployment_id,
+                LiveExecutionModel.broker_position_id,
+            )
+            .join(LiveSignalModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
+            .join(
+                LiveDeploymentModel,
+                LiveSignalModel.deployment_id == LiveDeploymentModel.id,
+            )
+            .where(LiveDeploymentModel.account_id == normalized_account_id)
+            .where(LiveExecutionModel.broker_position_id.is_not(None))
+            .distinct()
+        ).all()
+    return [
+        {
+            "signal_id": str(signal_id),
+            "deployment_id": str(deployment_id),
+            "broker_position_id": int(position_id),
+        }
+        for signal_id, deployment_id, position_id in rows
+        if position_id is not None and int(position_id) > 0
+    ]
+
+
 def live_execution_dedupe_keys_present(dedupe_keys: Iterable[str]) -> set[str]:
     """The subset of ``dedupe_keys`` an execution row already carries.
 
