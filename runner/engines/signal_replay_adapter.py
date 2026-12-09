@@ -18,7 +18,11 @@ from risk.engine import RiskEngine
 from risk.models import TradeSignal as RiskTradeSignal
 from risk.models import realized_risk_amount, realized_risk_percent
 from runner.engines import contract
-from runner.engines._shared import frame_has_ask_side
+from runner.engines._shared import (
+    ASK_COLUMNS,
+    bar_price,
+    frame_has_ask_side,
+)
 from runner.fees import resolve_fee_model
 from runner.slippage import BarSpreadSlippage, resolve_slippage_model
 from runner.stats import compute_stats_for_result
@@ -32,7 +36,12 @@ from shared.models import (
     Trade,
     TradeExit,
 )
-from shared.money import MoneyParseError, parse_money, parse_optional
+from shared.money import (
+    MoneyParseError,
+    is_bool_value,
+    parse_money,
+    parse_optional,
+)
 from shared.trailing import (
     REPLAY_SUPPORTED_TRAILING_MODES,
     TRAILING_SL_CONFIG_METADATA_KEY,
@@ -278,6 +287,36 @@ class SignalReplayAdapter:
             raise ValueError("OHLCV frame requires timestamp column")
 
         frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
+        missing = [
+            column
+            for column in ("open", "high", "low", "close")
+            if column not in frame.columns
+        ]
+        if missing:
+            raise ValueError(
+                f"OHLCV frame requires columns: {', '.join(missing)}"
+            )
+        # #615: to_numeric would silently turn a boolean cell into 1.0/0.0
+        # before bar_price ever sees it — refuse the corrupt column here.
+        # ask_* cells skip to_numeric but _row_value refuses booleans just
+        # the same, so they are gated up front for a consistent failure
+        # point instead of a mid-run surprise. A boolean-dtype column
+        # (numpy ``bool``, ``BooleanDtype``, arrow ``bool``, bool
+        # categorical) is boolean outright; only plain object-dtype columns
+        # need the per-cell scan, so numeric columns skip the O(rows) map
+        # (bundle32 nit 3). ``is_bool_dtype`` — not a ``kind == "b"`` check
+        # — because a bool categorical reports kind "O" and would otherwise
+        # slip past the gate into ``to_numeric``'s silent 1.0/0.0.
+        for column in ("open", "high", "low", "close", *ASK_COLUMNS):
+            if column not in frame.columns:
+                continue
+            series = frame[column]
+            if pd.api.types.is_bool_dtype(series.dtype) or (
+                series.dtype == object and series.map(is_bool_value).any()
+            ):
+                raise ValueError(
+                    f"{column} contains boolean values; price columns must be numeric"
+                )
         frame["open"] = pd.to_numeric(frame.get("open"), errors="coerce")
         frame["high"] = pd.to_numeric(frame.get("high"), errors="coerce")
         frame["low"] = pd.to_numeric(frame.get("low"), errors="coerce")
@@ -341,7 +380,7 @@ class SignalReplayAdapter:
             if frame is not None and not frame.empty:
                 bars = frame[frame["timestamp"] <= as_of]
                 if not bars.empty:
-                    mark = float(bars.iloc[-1]["close"])
+                    mark = bar_price(bars.iloc[-1], "close")
             total += float(position.quantity) * mark
         return total
 
@@ -391,7 +430,10 @@ class SignalReplayAdapter:
         leverage = effective_max_leverage(self._max_leverage)
         open_notional = self._open_position_notionals(open_positions, frames, as_of)
         available_notional = equity * leverage - open_notional
-        if available_notional <= 0:
+        if not math.isfinite(available_notional) or available_notional <= 0:
+            # A NaN mark must read as "nothing fits" (0.0), not slip this
+            # gate: NaN <= 0 is False, so the cap would hand back a NaN
+            # notional and poison the sizing call (pre-mortem nan-or-unknown).
             return 0.0
         # pip_value is 1.0 in replay, so notional = qty * price.
         return available_notional / entry_price
@@ -421,7 +463,7 @@ class SignalReplayAdapter:
             bars = frame[frame["timestamp"] <= as_of]
             if bars.empty:
                 continue
-            mark = float(bars.iloc[-1]["close"])
+            mark = bar_price(bars.iloc[-1], "close")
             if position.direction == "LONG":
                 unrealized += (mark - position.entry_price) * position.quantity
             else:
@@ -430,8 +472,8 @@ class SignalReplayAdapter:
 
     @staticmethod
     def _update_excursions(position: _OpenPosition, bar: pd.Series) -> None:
-        high = float(bar["high"])
-        low = float(bar["low"])
+        high = bar_price(bar, "high")
+        low = bar_price(bar, "low")
         if position.direction == "LONG":
             favorable = (high - position.entry_price) * position.quantity
             adverse = (low - position.entry_price) * position.quantity
@@ -460,7 +502,7 @@ class SignalReplayAdapter:
             # (#601) ``float(bar["close"])`` turned a boolean close into a
             # fabricated 1.0 quote before ``_finite_number`` could refuse
             # it — parse through the shared money validator instead.
-            market_price=parse_money(bar["close"]),
+            market_price=bar_price(bar, "close"),
         )
         if next_stop is None:
             return
@@ -627,12 +669,12 @@ class SignalReplayAdapter:
         # price actually available), not at the skipped level - the gap is
         # checked BEFORE the stop-first range test, mirroring native
         # _check_stops. Intrabar touches keep filling at the level.
-        bar_open = float(bar["open"])
+        bar_open = bar_price(bar, "open")
         event, gapped = contract.resolve_protective_exit(
             direction=position.direction,
             bar_open=bar_open,
-            high=float(bar["high"]),
-            low=float(bar["low"]),
+            high=bar_price(bar, "high"),
+            low=bar_price(bar, "low"),
             stop_price=stop_level,
             take_profit_price=tp_level,
         )
@@ -703,6 +745,11 @@ class SignalReplayAdapter:
         try:
             processed = self.signal_processor.process_signal(raw_signal, context)
         except ValueError:
+            # Only the processor call may be swallowed: the ReplaySignal
+            # build below (incl. the `_to_required_price` refusal on
+            # processed.entry_price) must stay OUTSIDE this try, or a
+            # refused price would silently drop the signal instead of
+            # failing the run (pre-mortem coincidental-correctness).
             return None
 
         processed_metadata = dict(signal.metadata)
@@ -713,7 +760,7 @@ class SignalReplayAdapter:
             timestamp=signal.timestamp,
             symbol=signal.symbol,
             action=_coerce_action(processed.action),
-            entry_price=float(processed.entry_price),
+            entry_price=_to_required_price(processed.entry_price, "processed.entry_price"),
             stop_loss=processed.stop_loss,
             take_profit=processed.take_profit,
             timeframe=processed.timeframe or signal.timeframe,
@@ -850,7 +897,7 @@ class SignalReplayAdapter:
             if filled is None:
                 continue
             fill_index, fill_bar = filled
-            raw_fill_price = float(fill_bar["close"])
+            raw_fill_price = bar_price(fill_bar, "close")
             fill_time = pd.Timestamp(fill_bar["timestamp"])
             target_direction = "LONG" if effective_signal.action == "buy" else "SHORT"
             # #130: the entry leg slips adversely (buy pays up, sell receives
@@ -981,7 +1028,7 @@ class SignalReplayAdapter:
             closed = self._close_position(
                 position,
                 exit_time=pd.Timestamp(last_bar["timestamp"]),
-                exit_price=float(last_bar["close"]),
+                exit_price=bar_price(last_bar, "close"),
                 exit_reason="end_of_data",
                 exit_bar_index=last_index,
                 bar=last_bar,
