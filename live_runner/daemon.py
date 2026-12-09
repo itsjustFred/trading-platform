@@ -4787,6 +4787,13 @@ async def _cancel_pending_entries_for_tripped_loss_breakers(
     covers every deployment on the account; a deployment scope covers only
     its own. Best-effort like the runner's expiry sweep: an unreadable
     ledger or a failed cancel is logged and retried on the next poll.
+
+    Each deployment's cancel is a broker mutation, so it runs under
+    ``_broker_mutation`` per deployment - the same ledger registration the
+    kill-switch sweep takes: the drain waits for a cancel already at the
+    broker, and once shutdown was requested the gate refuses a new one. A
+    refused cancel reports nothing retired; the refs keep resting at the
+    broker until the next start.
     """
     breached = await _breached_loss_breaker_scopes(account_id)
     if not breached:
@@ -4803,9 +4810,25 @@ async def _cancel_pending_entries_for_tripped_loss_breakers(
     cancelled_any = False
     all_clean = True
     for deployment in affected:
-        attempted, clean = await _cancel_pending_entries_for_one_deployment(
-            account_id, adapter, str(deployment.id), working
-        )
+        async with _broker_mutation() as may_cancel:
+            if not may_cancel:
+                logger.warning(
+                    "Loss breaker tripped: pending-entry cancel skipped; "
+                    "shutdown was requested; the refs keep resting until "
+                    "the next start",
+                    extra={
+                        "data": {
+                            "account_id": account_id,
+                            "deployment_id": str(deployment.id),
+                            "breached_scopes": sorted(breached),
+                        }
+                    },
+                )
+                all_clean = False
+                continue
+            attempted, clean = await _cancel_pending_entries_for_one_deployment(
+                account_id, adapter, str(deployment.id), working
+            )
         cancelled_any |= attempted
         all_clean &= clean
     if cancelled_any and all_clean:

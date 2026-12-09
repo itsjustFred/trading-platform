@@ -2365,9 +2365,13 @@ def test_the_exit_codes_are_the_values_the_service_manager_sees() -> None:
 #     (STOPPED enforcement, the kill-switch sweep, submissions) register on the
 #     ledger inside the loop - pinned by source so a refactor cannot drop it
 #     silently;
-#   * the remaining loops are read-only (balances, service sync, commission
-#     backfill, broker reconciliation) and must not grow a gate they do not
-#     need.
+#   * the balance poller takes no gate parameter either, but it is NOT
+#     read-only: its tripped-loss-breaker pending-entry cancel is a broker
+#     mutation registered on the ledger inside
+#     ``_cancel_pending_entries_for_tripped_loss_breakers`` - pinned by
+#     source the same way;
+#   * the remaining loops are read-only (service sync, commission backfill,
+#     broker reconciliation) and must not grow a gate they do not need.
 
 
 def test_the_loop_roster_puts_every_broker_mutation_on_the_shutdown_ledger(
@@ -2495,11 +2499,24 @@ def test_the_loop_roster_puts_every_broker_mutation_on_the_shutdown_ledger(
     assert "_broker_mutation" in inspect.getsource(daemon._enforce_stopped_deployments)
     assert "mutation_gate" not in captured["sync_deployments_loop"]
 
+    # The balance poller is not read-only either: the only broker mutation on
+    # its path is the tripped-loss-breaker pending-entry cancel, which must
+    # keep registering on the ledger. Pin both links of that path - the poll
+    # reaching the sweep and the sweep sitting under ``_broker_mutation`` -
+    # so a refactor cannot silently ungate it the way the roster probe
+    # (which only sees a ``mutation_gate`` kwarg) cannot.
+    assert "_cancel_pending_entries_for_tripped_loss_breakers" in inspect.getsource(
+        daemon._poll_adapter_balance
+    )
+    assert "_broker_mutation" in inspect.getsource(
+        daemon._cancel_pending_entries_for_tripped_loss_breakers
+    )
+    assert "mutation_gate" not in captured["balance_poller"]
+
     # Read-only loops take no gate; none of them may grow broker mutations
     # without also joining this roster's gated set above.
     for name in (
         "sync_services_loop",
-        "balance_poller",
         "_backfill_commissions_loop",
         "run_broker_reconciliation_loop",
     ):
