@@ -869,6 +869,11 @@ def test_the_mid_run_quota_skip_reports_instead_of_failing(tmp_path) -> None:
             (runner_temp / stage / "meta.json").write_text("{}", encoding="utf-8")
             (runner_temp / stage / "scope.txt").write_text("f.txt\n", encoding="utf-8")
             env = sandboxed_env(
+                # run_agent.sh drives the step's python3 helpers
+                # (quota_comment.py, parse_verdict.py) with the system
+                # interpreter: stdlib-only, no ``.env`` imports, no network -
+                # the deliberate opt-in case.
+                allow_unguarded_child=True,
                 PATH=os.pathsep.join([str(_stub_bin(case)), os.environ["PATH"]]),
                 STUB_OPENCODE_MODE=mode,
                 RUNNER_TEMP=str(runner_temp),
