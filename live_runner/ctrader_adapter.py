@@ -12,6 +12,7 @@ from collections import deque
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -87,6 +88,7 @@ from live_runner.ledger.store import (
     set_live_signal_broker_order_id,
 )
 from live_runner.ledger.writer import LedgerReconciliationCause
+from live_runner.pending_entries import PendingEntrySpec, pending_entry_spec
 from live_runner.reconciliation.ctrader_scan import (
     BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
     CTraderBrokerCloseScan,
@@ -946,6 +948,34 @@ def _floor_to_volume_step(volume: int, step_volume: int) -> int:
     if step <= 1:
         return int(volume)
     return (int(volume) // step) * step
+
+
+def _entry_sl_tp_levels(
+    metadata: Mapping[str, Any] | None, signal: LiveSignal
+) -> tuple[float, float | None]:
+    """Resolve an entry's required SL/TP prices, refusing an unbounded entry.
+
+    One allowlist and one resolver for both levels (G19). Money parsing is
+    the only mode (maintainer decision 2026-11-29): a boolean level refuses
+    here instead of reaching the broker as the price 1.0, and a non-finite
+    or non-positive level is still refused in the caller's relative-distance
+    resolution, after this missing-level guard.
+    """
+    stop_loss = resolve_signal_level(metadata, SL_METADATA_KEYS).price
+    take_profit = resolve_signal_level(metadata, TP_METADATA_KEYS).price
+    unbounded_tp = take_profit is None and is_unbounded_tp(metadata)
+    if stop_loss is None or (take_profit is None and not unbounded_tp):
+        missing = [
+            name
+            for name, value in (("stop_loss", stop_loss), ("take_profit", take_profit))
+            if value is None
+        ]
+        raise ValueError(
+            "Refusing to submit cTrader order without "
+            f"{' and '.join(missing)} (signal_id={signal.id}, "
+            f"symbol={signal.symbol}); opening an unbounded position is not allowed."
+        )
+    return stop_loss, take_profit
 
 
 def _still_open_wanted_symbols(
@@ -4903,7 +4933,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         request = self._ProtoOANewOrderReq()
         request.ctidTraderAccountId = self.ctid_trader_account_id
         request.symbolId = int(symbol_id)
-        request.orderType = self._ProtoOAOrderType.MARKET
+        pending = pending_entry_spec(metadata)
+        if pending is None:
+            request.orderType = self._ProtoOAOrderType.MARKET
+        else:
+            self._apply_pending_order_type(request, signal, pending)
         request.tradeSide = (
             self._ProtoOATradeSide.BUY if signal.action == "buy" else self._ProtoOATradeSide.SELL
         )
@@ -4913,7 +4947,41 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         request.volume = _validate_broker_volume(
             volume, field_name="cTrader new-order volume"
         )
-        request.timeInForce = self._ProtoOATimeInForce.IMMEDIATE_OR_CANCEL
+        if pending is None:
+            request.timeInForce = self._ProtoOATimeInForce.IMMEDIATE_OR_CANCEL
+        elif pending.expiry_time is not None:
+            # Every expiry bound is persisted as an absolute instant at
+            # placement (#527 review): the bar-count bound is converted to
+            # ``bar_open + (expiry_bars + 1)`` bars, so it rides the broker's
+            # own GOOD_TILL_DATE too. Only a pending with NO expiry bound at
+            # all stays a GTC order retired by the runner's sweeps.
+            # The instant is the RUNNER's clock and the broker honours ITS
+            # own: the two are assumed NTP-synced (the same assumption the
+            # quote-freshness rule makes, ``LIVE_QUOTE_FUTURE_SKEW_SECONDS``),
+            # and a skew can only make the broker retire the order earlier or
+            # later than this clock would - the runner's own wall-clock sweep
+            # is the primary enforcement either way.
+            now = datetime.now(timezone.utc)
+            if pending.expiry_time <= now:
+                # The order already died on the runner's clock before the
+                # request was built (a delayed submission, a clock skew, a
+                # restart that replayed a stale signal): the broker can only
+                # reject an already-expired GOOD_TILL_DATE with a generic
+                # error, so refuse HERE, where the reason is nameable and the
+                # refusal is a pre-wire ValueError like every other malformed
+                # spec on this path.
+                raise ValueError(
+                    f"cTrader pending entry for {signal.symbol} expired at "
+                    f"{pending.expiry_time.isoformat()} - at or before the "
+                    "order was built; refusing instead of resting an "
+                    "already-expired order."
+                )
+            request.timeInForce = self._ProtoOATimeInForce.GOOD_TILL_DATE
+            request.expirationTimestamp = int(
+                pending.expiry_time.timestamp() * 1000
+            )
+        else:
+            request.timeInForce = self._ProtoOATimeInForce.GOOD_TILL_CANCEL
         request.clientOrderId = str(signal.id)
         # #422: the deployment tag for broker-side visibility and recovery.
         # Sanitised and truncated here, at the wire boundary, so no caller can
@@ -4921,27 +4989,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         order_label = _sanitize_order_label(str(label or "").strip())
         if order_label:
             request.label = order_label
-        # One allowlist and one resolver for both levels (G19). Money parsing
-        # is the only mode (maintainer decision 2026-11-29): a boolean level
-        # refuses here instead of reaching the broker as the price 1.0, and a
-        # non-finite or non-positive level is still refused in
-        # _resolve_relative_sl_tp, after the missing-level guard below.
-        stop_loss = resolve_signal_level(metadata, SL_METADATA_KEYS).price
-        take_profit = resolve_signal_level(metadata, TP_METADATA_KEYS).price
-        unbounded_tp = take_profit is None and is_unbounded_tp(metadata)
-        if stop_loss is None or (take_profit is None and not unbounded_tp):
-            missing = [
-                name
-                for name, value in (("stop_loss", stop_loss), ("take_profit", take_profit))
-                if value is None
-            ]
-            raise ValueError(
-                "Refusing to submit cTrader order without "
-                f"{' and '.join(missing)} (signal_id={signal.id}, "
-                f"symbol={signal.symbol}); opening an unbounded position is not allowed."
-            )
+        stop_loss, take_profit = _entry_sl_tp_levels(metadata, signal)
         relative_stop, relative_take = self._resolve_relative_sl_tp(
-            signal, stop_loss, take_profit
+            signal, stop_loss, take_profit, pending=pending
         )
         request.relativeStopLoss = relative_stop
         if relative_take is not None and relative_take > 0:
@@ -4952,8 +5002,39 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             request.relativeTakeProfit = relative_take
         return request
 
+    def _apply_pending_order_type(
+        self, request: Any, signal: LiveSignal, pending: PendingEntrySpec
+    ) -> None:
+        """Set ``orderType`` and the trigger price on a pending entry request (#527).
+
+        Defence in depth — the gate already refuses an unsupported pending
+        type, but the wire request must never be built for a type this
+        adapter did not declare.
+        """
+        if pending.order_type not in self.pending_entry_order_types:
+            raise ValueError(
+                f"cTrader cannot carry protective SL/TP on a "
+                f"{pending.order_type} pending entry "
+                f"(signal_id={signal.id}, symbol={signal.symbol}); "
+                "refusing to submit."
+            )
+        request.orderType = (
+            self._ProtoOAOrderType.STOP
+            if pending.order_type == "stop"
+            else self._ProtoOAOrderType.LIMIT
+        )
+        if pending.order_type == "stop":
+            request.stopPrice = pending.level
+        else:
+            request.limitPrice = pending.level
+
     def _resolve_relative_sl_tp(
-        self, signal: LiveSignal, stop_loss: float, take_profit: float | None
+        self,
+        signal: LiveSignal,
+        stop_loss: float,
+        take_profit: float | None,
+        *,
+        pending: PendingEntrySpec | None = None,
     ) -> tuple[int, int | None]:
         """Convert absolute SL/TP prices into cTrader relative units.
 
@@ -4978,7 +5059,18 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         ``relativeTakeProfit`` unset on the wire, because a present zero is a
         broker rejection, not "no take profit".
         """
-        reference_price = float(signal.theoretical_price)
+        # The legs are distances from the price the ORDER is at: for a resting
+        # pending entry that is its tick-rounded trigger (``pending.level``),
+        # not the strategy's resolved level the gate keeps in
+        # ``theoretical_price`` as the sizing reference. Measured from the
+        # unrounded level, a buy stop at 100.004 resting at 100.00 sends a stop
+        # 0.504 away from a reference that sits 0.004 above the real fill: the
+        # broker places the stop 0.504 below 100.00, so the actual risk exceeds
+        # the sized and validated 0.500.
+        if pending is not None:
+            reference_price = float(pending.level)
+        else:
+            reference_price = float(signal.theoretical_price)
         if not math.isfinite(reference_price) or reference_price <= 0:
             raise ValueError(
                 f"Invalid reference price for {signal.symbol}: "
@@ -6003,6 +6095,48 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
     def supports_flatten(self) -> bool:
         return True
 
+    @property
+    def pending_entry_order_types(self) -> frozenset[str]:
+        # cTrader attaches the same relative SL/TP to STOP/LIMIT parents that
+        # a MARKET order gets, and GOOD_TILL_DATE carries a wall-clock expiry.
+        return frozenset({"stop", "limit"})
+
+    def round_pending_entry_level(
+        self,
+        *,
+        symbol: str,
+        order_type: str,
+        action: str,
+        level: float,
+    ) -> float:
+        """Round a pending trigger price onto the symbol's price grid (#527).
+
+        The grid is ``10 ** -price_digits`` — the same precision the symbol
+        scale already enforces on quotes (``_format_price``). Non-aggressive:
+        a buy stop rounds UP, a buy limit DOWN, a sell stop DOWN, a sell
+        limit UP, so rounding never makes the resting order fill earlier or
+        on better terms than the strategy asked.
+
+        A non-finite level fails closed with a ``ValueError``: ``Decimal``
+        would raise ``InvalidOperation`` on NaN/inf, an unhandled decimal
+        error rather than a named refusal, and a resting trigger that is not
+        a real price can never fire honestly (#562 code-review).
+        """
+        if not math.isfinite(level):
+            raise ValueError(
+                f"pending entry level must be finite to round onto the tick, "
+                f"got {level!r}"
+            )
+        digits = int(self._scale_for(symbol).price_digits)
+        tick = Decimal(1).scaleb(-max(0, digits))
+        value = Decimal(repr(float(level)))
+        buy = str(action).strip().lower() == "buy"
+        is_stop = str(order_type).strip().lower() == "stop"
+        # Non-aggressive: buy stop / sell limit round up, buy limit / sell
+        # stop round down — never earlier or better than the strategy asked.
+        rounding = ROUND_CEILING if buy == is_stop else ROUND_FLOOR
+        return float(value.quantize(tick, rounding=rounding))
+
     async def _reconcile_state(self) -> Any:
         """The account's current orders and positions, from one call.
 
@@ -6755,6 +6889,12 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         unidentified: list[str] = []
         failed: list[str] = []
         unknown: list[str] = []
+        # Refs that named a listed working order on their own symbol; the
+        # rest are reported ``unmatched`` (Opus bundle 129 B2).
+        named: set[str] = set()
+        # Refs of an acted-on order that states executed volume: not a
+        # fill-less retirement (Opus bundle 131 D1).
+        executed: set[str] = set()
         for order in getattr(reconcile_res, "order", []) or []:
             order_id = self._positive_int(getattr(order, "orderId", 0))
             client_order_id = str(getattr(order, "clientOrderId", "") or "").strip()
@@ -6840,6 +6980,22 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     f"order:{order_id if order_id is not None else client_order_id}"
                 )
                 continue
+            # Named only once the order is one this cancel acts on: an
+            # attached STOP_LOSS_TAKE_PROFIT that echoes a FILLED pending's
+            # clientOrderId (#519) must leave the row's refs ``unmatched``,
+            # or the runner counts the filled pending as retired (Opus bundle
+            # 130 C1).
+            order_refs: set[str] = set()
+            if matched_by_client:
+                order_refs.add(client_order_id)
+            if matched_by_id:
+                order_refs.add(str(order_id))
+            named |= order_refs
+            stated_executed = self._stated_order_cumulative_volume(order)
+            if stated_executed is not None and (
+                not math.isfinite(stated_executed) or stated_executed > 0
+            ):
+                executed |= order_refs
             if matched_by_id and not matched_by_client:
                 # Reaching here with an id-only match means the order's
                 # clientOrderId is empty, so nothing on the order itself
@@ -6894,6 +7050,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             unidentified=tuple(unidentified),
             failed=tuple(failed),
             unknown=tuple(unknown),
+            unmatched=tuple(sorted(all_refs - named)),
+            executed=tuple(sorted(executed)),
         )
 
     async def cancel_orphaned_protections(self) -> ControlOutcome:

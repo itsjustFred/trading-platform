@@ -5739,6 +5739,62 @@ def test_cancel_orders_leaves_other_symbols_working_and_dead_orders(monkeypatch)
     # The GBPUSD order is named by a ref but is not provably this symbol's to
     # cancel: it is reported, never silently skipped (#422).
     assert outcome.unidentified == ("order:1",)
+    # No ref named a listed WORKING order on EURUSD (#562 B2).
+    assert outcome.unmatched == ("1", "2", "9")
+
+
+def test_cancel_orders_reports_only_refs_that_named_nothing_as_unmatched(
+    monkeypatch,
+) -> None:
+    """The cancelled order's refs are not ``unmatched``; a ref naming no
+    listed working order is - it may have filled before the cancel, so it
+    proves no retirement (#562, Opus bundle 129 B2)."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch, [_book_order(2, order_type=2, client_order_id="sig-2")]
+    )
+
+    outcome = asyncio.run(
+        adapter.cancel_orders({"2", "sig-2", "sig-gone"}, symbol="EURUSD")
+    )
+
+    assert cancelled == [2]
+    assert outcome.completed == 1
+    assert outcome.unmatched == ("sig-gone",)
+    assert outcome.outstanding is False
+
+
+def test_a_filled_pendings_protection_echo_is_not_a_named_match(monkeypatch) -> None:
+    """The pending FILLED before the cancel; its position's
+    ``STOP_LOSS_TAKE_PROFIT`` order echoes the entry's clientOrderId (#519).
+    The cancel acts on nothing, so every ref of the row is ``unmatched`` -
+    otherwise the runner counts the filled pending as retired (#562, Opus
+    bundle 130 C1)."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch, [_book_order(7, order_type=5, client_order_id="sig-1")]
+    )
+
+    outcome = asyncio.run(adapter.cancel_orders({"sig-1", "55"}, symbol="EURUSD"))
+
+    assert cancelled == []
+    assert not outcome.outstanding
+    assert set(outcome.unmatched) == {"sig-1", "55"}, outcome
+
+
+def test_cancel_orders_reports_a_partially_executed_pending_as_executed(
+    monkeypatch,
+) -> None:
+    """A pending with executed volume is cancelled (its remainder) but it is
+    not a fill-less retirement: its refs come back ``executed`` (#562, Opus
+    bundle 131 D1)."""
+    order = _book_order(3, order_type=2, client_order_id="sig-3")
+    order.executedVolume = 1000
+    adapter, cancelled = _cancel_test_adapter(monkeypatch, [order])
+
+    outcome = asyncio.run(adapter.cancel_orders({"sig-3", "3"}, symbol="EURUSD"))
+
+    assert cancelled == [3]
+    assert set(outcome.executed) == {"sig-3", "3"}
+    assert not outcome.outstanding
 
 
 def test_cancel_orders_unresolvable_symbol_is_unidentified(monkeypatch) -> None:
@@ -6640,6 +6696,54 @@ def test_order_cancel_rejected_close_submit_stays_an_unknown_outcome() -> None:
     assert not isinstance(excinfo.value, BrokerOrderRejectedError)
 
 
+# ── #527 review: pending-entry trigger rounding ──────────────────────────────
+
+
+@pytest.mark.parametrize("level", [float("nan"), float("inf"), float("-inf")])
+def test_round_pending_entry_level_refuses_a_non_finite_level(level: float) -> None:
+    """#562 code-review: a resting trigger that is not a real price can never
+    fire honestly. ``Decimal`` would raise ``InvalidOperation`` on NaN/inf -
+    an unhandled decimal error instead of a named refusal - so the rounding
+    hook fails closed here, the same direction the gate's finiteness guard
+    already refuses."""
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+    adapter._scale_for = lambda symbol: SimpleNamespace(price_digits=5)  # type: ignore[method-assign]
+
+    with pytest.raises(ValueError, match="must be finite"):
+        adapter.round_pending_entry_level(
+            symbol="EURUSD", order_type="limit", action="buy", level=level
+        )
+
+
+@pytest.mark.parametrize(
+    ("order_type", "action", "level", "expected"),
+    [
+        # EURUSD resolves to the fx fallback scale: price_digits=5.
+        # Buy limit rounds DOWN, sell limit UP, buy stop UP, sell stop DOWN.
+        ("limit", "buy", 1.123456, 1.12345),
+        ("limit", "sell", 1.123451, 1.12346),
+        ("stop", "buy", 1.123451, 1.12346),
+        ("stop", "sell", 1.123456, 1.12345),
+        # Already on the grid: unchanged.
+        ("limit", "buy", 1.12345, 1.12345),
+    ],
+)
+def test_round_pending_entry_level_uses_symbol_price_digits(
+    order_type: str, action: str, level: float, expected: float
+) -> None:
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+
+    rounded = adapter.round_pending_entry_level(
+        symbol="EURUSD", order_type=order_type, action=action, level=level
+    )
+
+    assert rounded == pytest.approx(expected)
+
+
 # ── Foreign fills (#429) ──────────────────────────────────────────────────────────────
 #
 # A second process trading the same cTrader account produces fills whose
@@ -6782,6 +6886,58 @@ def test_a_foreign_deal_fill_redelivery_alerts_once_per_deal(
     data = errors[0].data
     assert data["deal_id"] == 9001
     assert data["alert_key"] == "foreign-fill:acc-1:deal:9001"
+
+
+def test_a_pending_entry_fill_for_another_accounts_signal_is_not_booked(
+    isolated_db, caplog
+) -> None:
+    """#521 + #527: the ownership refusal is order-type-agnostic. A resting
+    stop/limit entry's fill names its signal by clientOrderId exactly like a
+    market entry's, so a pending-entry signal persisted under another
+    account's deployment is refused and alerted, never booked."""
+    import logging
+    from datetime import datetime, timezone
+
+    database = isolated_db[0]
+    with database.get_session() as session:
+        session.add(database.LiveAccountModel(id="acc-2", broker="ctrader", name="acc-2"))
+        session.add(
+            database.LiveDeploymentModel(
+                id="dep-2",
+                strategy_name="other",
+                account_id="acc-2",
+                symbols_json=["EURUSD"],
+                timeframe="1m",
+            )
+        )
+        session.add(
+            database.LiveSignalModel(
+                id="99999999-9999-4999-8999-999999999999",
+                deployment_id="dep-2",
+                symbol="EURUSD",
+                action="BUY",
+                theoretical_price=1.2,
+                source="internal",
+                broker_order_id="",
+                timestamp=datetime.now(timezone.utc),
+                metadata_json={
+                    "pending_entry_order_type": "stop",
+                    "pending_entry_level": 1.25,
+                },
+            )
+        )
+        session.commit()
+    adapter = _execution_adapter()
+    event = _order_fill_event(
+        signal_id="99999999-9999-4999-8999-999999999999",
+        executed_volume=500_000,
+    )
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _rows(database) == []
+    assert len(_foreign_fill_errors(caplog)) == 1
 
 
 # ── #422 step 3: persisted positionId + order label ──────────────────────────

@@ -4352,9 +4352,9 @@ class TradeEngine:
             "+".join(newly_latched),
             self.symbol,
         )
-        # Live cancels the deployment's working pending entries when a
-        # breaker trips (#562: ``_cancel_pending_entries_for_tripped_
-        # loss_breakers``) and on PAUSED — a resting order left working
+        # Live now cancels the deployment's resting pending entries when
+        # a breaker trips (``_cancel_pending_entries_for_tripped_loss_
+        # breakers``) and on PAUSED — a resting order left working
         # would open the exposure the trip just froze. Positions are
         # untouched; only ``flatten_on_trip`` closes them.
         self._cancel_working_pending_entries()
