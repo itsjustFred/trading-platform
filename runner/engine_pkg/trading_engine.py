@@ -45,6 +45,7 @@ from runner.engines._shared import (
     resolve_ask_price,
     resolve_bar_spread,
 )
+from runner.engines.account_loss_breaker import AccountLossBreakerSchedule
 from runner.engines.base import BacktestConfig
 from runner.engines.contract import (
     EXIT_LEVEL_GAPPED,
@@ -64,6 +65,7 @@ from runner.engines.rules import (
     BrokerVolumeRule,
     InstrumentVolumeSpec,
     instrument_volume_spec,
+    resolve_loss_breaker_rule,
 )
 from runner.fees import resolve_fee_model
 from runner.slippage import EXTERNAL_SPREAD_PARAMS, resolve_slippage_model
@@ -73,8 +75,6 @@ from shared.loss_breaker import (
     loss_breaker_baseline_usable,
     loss_breaker_breached_kinds,
     observe_loss_breaker_series,
-    strict_bool,
-    strict_fraction,
 )
 from shared.lot_grid import floor_qty_to_step
 from shared.models import (
@@ -294,6 +294,8 @@ class TradeEngine:
         progress_start: float = 10.0,
         progress_end: float = 90.0,
         asset_class: str = "",
+        account_loss_breaker: AccountLossBreakerSchedule | None = None,
+        loss_breaker_account_scope_only: bool = False,
     ):
         self.config = config
         self.symbol = symbol
@@ -478,6 +480,25 @@ class TradeEngine:
         self._loss_breaker_series: LossBreakerSeries | None = None
         self._loss_breaker_trips = 0
         self._loss_breaker_refused_entries = 0
+        # #603: the ACCOUNT scope of ``rules.loss_breaker`` on a
+        # multi-symbol run. ``NativeAdapter`` precomputes the schedule
+        # from the shared-equity replay and injects it here; ``None``
+        # (single-symbol runs, rule-free runs, direct engine use) leaves
+        # every path byte-identical. The cursor is the last account
+        # observation index this engine processed — latch side effects
+        # (cancel resting pending entries, ``flatten_on_trip``) fire once
+        # per latch on THIS symbol's bar timeline.
+        self._account_loss_breaker = account_loss_breaker
+        self._account_loss_breaker_cursor = -1
+        # #634 B1: on a multi-symbol ``NativeAdapter`` run the backtest is
+        # ONE deployment across all its symbols, so live's deployment scope
+        # is the portfolio curve — exactly what the account schedule above
+        # evaluates. This engine's own per-symbol series would measure one
+        # symbol's P&L against the full capital (over-tripping a symbol
+        # whose loss another symbol offsets), so it neither observes,
+        # gates, latches, cancels nor flattens; only the account schedule
+        # does. The probe pass (schedule ``None``) is therefore ungated.
+        self._loss_breaker_account_scope_only = loss_breaker_account_scope_only
 
     def _resolve_loss_breaker_rule(
         self,
@@ -510,24 +531,7 @@ class TradeEngine:
         # tracks), and no seam below this one could refuse it.
         if len(self.config.symbols) != 1:
             raise ValueError(contract.LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE)
-        limits = LossBreakerLimits(
-            enabled=strict_bool(
-                rule.enabled,
-                field_name="rules.loss_breaker.enabled",
-            ),
-            daily_loss_fraction=strict_fraction(
-                rule.daily_loss_fraction,
-                field_name="rules.loss_breaker.daily_loss_fraction",
-            ),
-            max_drawdown_fraction=strict_fraction(
-                rule.max_drawdown_fraction,
-                field_name="rules.loss_breaker.max_drawdown_fraction",
-            ),
-        )
-        flatten = strict_bool(
-            rule.flatten_on_trip,
-            field_name="rules.loss_breaker.flatten_on_trip",
-        )
+        limits, flatten = resolve_loss_breaker_rule(rule)
         logger.info(
             "rules.loss_breaker resolved for %s: enabled=%s "
             "daily_loss_fraction=%s max_drawdown_fraction=%s "
@@ -2207,7 +2211,7 @@ class TradeEngine:
         if is_bool_value(raw_close):
             raise ValueError(f"close must be a price, got boolean {raw_close!r}")
         entry_price = float(raw_close)
-        if self._loss_breaker_refuses_entry():
+        if self._loss_breaker_refuses_entry(row):
             self._loss_breaker_refused_entries += 1
             logger.info(
                 "Loss breaker refuses %s %s entry at %s (rules.loss_breaker)",
@@ -4266,7 +4270,7 @@ class TradeEngine:
         self.equity = self._mark_to_market_equity(row)
         self._observe_loss_breaker(row, i, curve_point_appended=False)
 
-    def _loss_breaker_refuses_entry(self) -> bool:
+    def _loss_breaker_refuses_entry(self, row: pd.Series) -> bool:
         """Whether ``rules.loss_breaker`` refuses a NEW entry right now.
 
         Live's entry gate observes the freshest equity then evaluates; the
@@ -4280,7 +4284,20 @@ class TradeEngine:
         observation, the drawdown latch for the rest of the run. An
         unusable equity or baseline fails closed, exactly like live's
         ``state_unreadable``.
+
+        #603: on a multi-symbol run only the account schedule
+        ``NativeAdapter`` built from the shared-equity replay gates: the
+        run is one deployment on one account, so live's deployment and
+        account scopes both measure that portfolio curve, and this
+        engine's own per-symbol series does not gate (#634 B1).
         """
+        account = self._account_loss_breaker
+        if account is not None:
+            index = account.observation_index_at(row["timestamp"])
+            if index is not None and account.refused_at(index):
+                return True
+        if self._loss_breaker_account_scope_only:
+            return False
         limits = self._loss_breaker_limits
         if limits is None or not limits.enabled:
             return False
@@ -4309,6 +4326,11 @@ class TradeEngine:
         has. ``enabled=False`` still observes (live always observes its
         account scope) but never evaluates.
         """
+        self._observe_account_loss_breaker(
+            row, i, curve_point_appended=curve_point_appended
+        )
+        if self._loss_breaker_account_scope_only:
+            return
         limits = self._loss_breaker_limits
         if limits is None:
             return
@@ -4372,6 +4394,65 @@ class TradeEngine:
             self._refresh_loss_breaker_curve_point(
                 row, curve_point_appended=curve_point_appended
             )
+
+    def _observe_account_loss_breaker(
+        self, row: pd.Series, i: int, *, curve_point_appended: bool
+    ) -> None:
+        """Advance the ACCOUNT scope of ``rules.loss_breaker`` (#603).
+
+        ``NativeAdapter`` precomputes an
+        ``AccountLossBreakerSchedule`` from the shared-equity (portfolio)
+        mark-to-market replay — the same ``shared.loss_breaker`` state
+        machine live's ``account:<id>`` scope runs — and injects it here.
+        This engine does not re-observe equity: it maps each bar to the
+        freshest account observation at or before it (live's gate reads
+        the latest equity, never a future one) and acts on the latches it
+        has not processed yet: cancel this symbol's resting pending
+        entries and, under ``flatten_on_trip``, close its positions — the
+        same side effects a per-symbol latch fires, on THIS symbol's own
+        bar timeline so every deployment flattens at its first bar
+        at/after the account latch.
+
+        The side effects run from the end-of-bar observation only, after
+        the bar's own exits, so a flatten closes only what those exits
+        left open. The cursor makes them fire exactly once per latch no
+        matter how many bars map to the same account observation. Account
+        trips are NOT added to ``_loss_breaker_trips`` here: the scope is account-wide, so the
+        adapter publishes the schedule's own count once — counting it per
+        engine would multiply it by the symbol count. Refused ENTRIES do
+        count per engine: each refusal is a distinct entry attempt.
+        """
+        schedule = self._account_loss_breaker
+        if schedule is None or not curve_point_appended:
+            # Account latches act at the END of the bar only (#634 NB2):
+            # a flatten from the pre-entry observation would pre-empt this
+            # bar's own close/level exits — exits the schedule already
+            # counted in the observation that latched — and flip that
+            # latch in the next pass. The entry gate still reads the
+            # latch at this bar (``_loss_breaker_refuses_entry``); orders
+            # it would have cancelled fill at the next bar at the earliest.
+            return
+        index = schedule.observation_index_at(row["timestamp"])
+        if index is None or index <= self._account_loss_breaker_cursor:
+            return
+        kinds = schedule.latch_kinds_between(
+            self._account_loss_breaker_cursor, index
+        )
+        self._account_loss_breaker_cursor = index
+        if not kinds:
+            return
+        logger.error(
+            "Account loss breaker tripped: %s scope backtest:account - "
+            "new entries are blocked on every symbol, exits stay allowed",
+            "+".join(kinds),
+        )
+        self._cancel_working_pending_entries()
+        if schedule.flatten:
+            self._flatten_for_loss_breaker(row, i)
+            # Same post-flatten curve refresh the per-symbol latch needs:
+            # a flatten books exit costs into realized P&L after this
+            # bar's mark was taken.
+            self._refresh_loss_breaker_curve_point(row, curve_point_appended=True)
 
     def _refresh_loss_breaker_curve_point(
         self, row: pd.Series, *, curve_point_appended: bool
@@ -4684,13 +4765,18 @@ class TradeEngine:
             result.stats[contract.LOSS_BREAKER_REFUSED_ENTRIES_KEY] = (
                 self._loss_breaker_refused_entries
             )
+            symbol_entry: dict[str, Any] = {
+                "enabled": limits.enabled,
+                "daily_loss_fraction": limits.daily_loss_fraction,
+                "max_drawdown_fraction": limits.max_drawdown_fraction,
+                "flatten_on_trip": self._loss_breaker_flatten,
+            }
+            if self._loss_breaker_account_scope_only:
+                # Provenance: this symbol's limits are evaluated only on
+                # the account curve (``["account"]``), never on its own.
+                symbol_entry["scope"] = "account"
             result.meta.data.setdefault("rules", {})["loss_breaker"] = {
-                self.symbol: {
-                    "enabled": limits.enabled,
-                    "daily_loss_fraction": limits.daily_loss_fraction,
-                    "max_drawdown_fraction": limits.max_drawdown_fraction,
-                    "flatten_on_trip": self._loss_breaker_flatten,
-                }
+                self.symbol: symbol_entry
             }
         # The CONFIGURED rule set, verbatim: ``meta.data["rules"]`` above
         # carries engine-resolved grids with provenance keys (``sources``,
