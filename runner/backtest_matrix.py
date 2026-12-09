@@ -41,7 +41,18 @@ from runner.backtest_grid import (
     parse_params,
     run_backtest_grid,
 )
-from runner.engines.base import resolve_legacy_max_position_kwarg
+from runner.engines.base import (
+    resolve_legacy_max_position_kwarg,
+    resolve_strategy_parameters,
+)
+from runner.job import ManifestMismatchError
+from runner.job_grid import (
+    ROUTING_MARKERS,
+    cell_stats,
+    log_pin_fallback,
+    probe_cell_job_spec,
+    run_cell_job,
+)
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import assert_slippage_supported
 from shared.backtest_store import save_grid_result
@@ -105,28 +116,78 @@ def run_strategy_grid(
                 progress_callback(progress, msg)
 
             # Try to run backtest
+            pin_fallback = False
+            spec_inexpressible = False
+            spec_inexpressible_reason = ""
             try:
-                # Shared request->config builder (#556); ``signal_exit_fill``
-                # stays unset so the builder declares the engine default —
-                # the legacy close fill on frozen engines, next_open on
-                # native — same as the inline construction did.
-                config = build_backtest_config(
-                    EngineRunRequest(
-                        engine_name=engine_name,
-                        strategy_name=strategy_slug,
-                        symbols=(symbol,),
-                        timeframe=timeframe,
-                        start_date=start,
-                        end_date=end,
-                        initial_capital=capital,
-                        risk_per_trade_pct=risk_per_trade_pct,
-                    ),
-                    engine=engine,
+                # Expressible cells run through the job-spec entry point
+                # (#556); inexpressible ones keep the direct engine path,
+                # with the probe's reason recorded next to the marker.
+                spec, inexpressible_reason = probe_cell_job_spec(
+                    engine_name=engine_name,
+                    strategy=strategy_slug,
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    start=start,
+                    end=end,
+                    capital=capital,
+                    risk_per_trade_pct=risk_per_trade_pct,
                 )
-                result = engine.run(config, str(entry.file_path))
-
-                # Collect stats
-                stats = result.stats if result.stats else {}
+                job_result = None
+                spec_inexpressible = spec is None
+                spec_inexpressible_reason = inexpressible_reason or ""
+                if spec is not None:
+                    try:
+                        job_result = run_cell_job(spec, data_root=DATA_DIR)
+                    except ManifestMismatchError as exc:
+                        # A concurrent data refresh rewrote the manifest
+                        # between the spec pin and run_job's re-verify —
+                        # same fallback as ``backtest_grid``: the unpinned
+                        # legacy path below. Log it at WARNING: the cell
+                        # record cannot distinguish pinned from unpinned,
+                        # so a degraded pin must be loud.
+                        log_pin_fallback(logger, "Matrix", symbol, timeframe, exc)
+                        job_result = None
+                        pin_fallback = True
+                if job_result is not None:
+                    # ``cell_stats`` mirrors ``result.stats`` on the
+                    # legacy path below — the canonical merge must not add
+                    # metrics to routed cells that inexpressible cells
+                    # (and every pre-#556 cell) never reported.
+                    stats = cell_stats(job_result)
+                else:
+                    # Shared request->config builder (#556);
+                    # ``signal_exit_fill`` stays unset so the builder
+                    # declares the engine default — the legacy close fill on
+                    # frozen engines, next_open on native — same as the
+                    # inline construction did.
+                    config = build_backtest_config(
+                        EngineRunRequest(
+                            engine_name=engine_name,
+                            strategy_name=strategy_slug,
+                            symbols=(symbol,),
+                            timeframe=timeframe,
+                            start_date=start,
+                            end_date=end,
+                            initial_capital=capital,
+                            risk_per_trade_pct=risk_per_trade_pct,
+                            # The parameter resolution the grid runners
+                            # have always used — STRATEGY_META.parameters
+                            # defaults merged under the (empty) cell
+                            # params — which ``probe_cell_job_spec``
+                            # reproduces for a routed cell (raw params
+                            # forwarded, ``modeling_resolution`` pinned to
+                            # the historical ``"main_timeframe"``), so
+                            # routed and legacy cells hand the engine
+                            # identical parameters.
+                            parameters=resolve_strategy_parameters(
+                                entry.file_path, {}
+                            ),
+                        ),
+                        engine=engine,
+                    )
+                    result = engine.run(config, str(entry.file_path))
+                    stats = result.stats if result.stats else {}
 
                 # C3: None-preserving reads — a missing metric stays None
                 # (missing data), never a fabricated 0.0 that outranks real
@@ -145,7 +206,7 @@ def run_strategy_grid(
                             continue
                     return None
 
-                results_matrix[symbol][timeframe] = {
+                cell = {
                     "status": "success",
                     "sharpe": _num_or_none("sharpe", "sharpe_ratio"),
                     "cagr": _num_or_none("cagr"),
@@ -154,12 +215,60 @@ def run_strategy_grid(
                     "total_trades": _num_or_none("total_trades"),
                     "net_profit_pct": _derive_net_profit_pct(stats.get("total_return")),
                 }
+                # Marks the DEGRADED case only: a spec was built and its
+                # pin failed mid-run, so this cell ran unpinned.
+                # Never-expressible cells carry no marker.
+                if pin_fallback:
+                    cell["pin_fallback"] = True
+                # Routing provenance: the spec could not express this
+                # cell at all, so it ran unpinned by definition.
+                # Mutually exclusive with ``pin_fallback``. The reason
+                # (store fault vs data shape vs non-native engine) is
+                # recorded next to the marker.
+                if spec_inexpressible:
+                    cell["spec_inexpressible"] = True
+                    if spec_inexpressible_reason:
+                        cell["spec_inexpressible_reason"] = (
+                            spec_inexpressible_reason
+                        )
+                results_matrix[symbol][timeframe] = cell
             except Exception as e:  # except-kind: loop-survival - error recorded in output
                 logger.exception("Matrix cell failed: %s/%s", symbol, timeframe)
-                results_matrix[symbol][timeframe] = {
+                error_cell: dict[str, Any] = {
                     "status": "error",
                     "error": str(e),
                 }
+                # Keep the routing markers on error rows too — a degraded
+                # or inexpressible cell that then fails must still count
+                # as unpinned.
+                if pin_fallback:
+                    error_cell["pin_fallback"] = True
+                if spec_inexpressible:
+                    error_cell["spec_inexpressible"] = True
+                    if spec_inexpressible_reason:
+                        error_cell["spec_inexpressible_reason"] = (
+                            spec_inexpressible_reason
+                        )
+                results_matrix[symbol][timeframe] = error_cell
+
+    inexpressible = sum(
+        1
+        for cells in results_matrix.values()
+        for cell in cells.values()
+        if cell.get("spec_inexpressible")
+    )
+    if inexpressible:
+        # An unpinned grid must be loud, not just countable: these cells
+        # published "ok" rows with no manifest pin and no bid_ask
+        # enforcement — by design for inexpressible engines/datasets,
+        # degraded when the cause is unpinnable data.
+        logger.warning(
+            "backtest_matrix: %d/%d cells are spec-inexpressible and ran "
+            "unpinned (legacy path — no manifest pin, no bid_ask "
+            "enforcement)",
+            inexpressible,
+            len(symbols) * len(timeframes),
+        )
 
     # Save grid results
     GRID_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -176,6 +285,24 @@ def run_strategy_grid(
         "timeframes": timeframes,
         "results": results_matrix,
         "engine": engine_name,
+        # Cells whose manifest/content pin failed mid-run and degraded to
+        # the unpinned legacy path — a nonzero count means the grid ran
+        # partly without the #556 pin guarantee.
+        "pin_fallback_cells": sum(
+            1
+            for cells in results_matrix.values()
+            for cell in cells.values()
+            if cell.get("pin_fallback")
+        ),
+        # Cells the spec could not express at all — they ran the
+        # unpinned legacy path by definition; a nonzero count means the
+        # grid published "ok" rows without the #556 pin guarantee.
+        "spec_inexpressible_cells": sum(
+            1
+            for cells in results_matrix.values()
+            for cell in cells.values()
+            if cell.get("spec_inexpressible")
+        ),
     }
 
     output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -351,6 +478,11 @@ def write_matrix_csv(output_dir: Path, rows: list[dict[str, Any]]) -> Path:
         "grid_identity",
         "output",
         "error",
+        # Routing-provenance markers — the shared list, so a marker added
+        # to ``ROUTING_MARKERS`` lands here (and in
+        # ``_reuse_existing_cell_result``) instead of being dropped
+        # silently.
+        *ROUTING_MARKERS,
     ]
     with path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -636,6 +768,17 @@ def run_backtest_matrix(
     matrix_csv = write_matrix_csv(output_dir, all_rows)
     daily_csv = write_daily_equity_csv(output_dir, all_daily_rows)
 
+    # Routing-provenance marker counts, derived from ``ROUTING_MARKERS``
+    # so EVERY marker the per-strategy ``grid_summary.json`` files count
+    # (``<marker>_cells`` there) lands at the top level too — a marker
+    # added to the shared list cannot be dropped silently here again,
+    # and a resumed matrix of pre-routing artifacts cannot report zero
+    # unpinned cells in the file people actually read.
+    routing_marker_counts = {
+        f"{marker}_cells": sum(1 for row in all_rows if row.get(marker))
+        for marker in ROUTING_MARKERS
+    }
+
     summary: dict[str, Any] = {
         "started_at": started_at,
         "completed_at": datetime.now(timezone.utc).isoformat(),
@@ -670,6 +813,13 @@ def run_backtest_matrix(
         "skipped_existing_cells": sum(
             1 for row in all_rows if row.get("status") == "skipped_existing"
         ),
+        # ``<marker>_cells`` for every ``ROUTING_MARKERS`` entry — see
+        # ``routing_marker_counts`` above. ``pin_fallback_cells`` counts
+        # cells degraded to the unpinned legacy path after a mid-run pin
+        # failure (``backtest_grid``'s summary reports the same); the
+        # rest count cells that ran unpinned by spec refusal,
+        # subprocess mode, or pre-routing reuse.
+        **routing_marker_counts,
         "daily_equity_rows": len(all_daily_rows),
         "matrix_csv": str(matrix_csv),
         "daily_equity_csv": str(daily_csv),

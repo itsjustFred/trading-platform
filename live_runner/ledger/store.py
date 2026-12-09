@@ -15,6 +15,7 @@ from collections.abc import (
     Iterable,
     Mapping,
 )
+from dataclasses import dataclass
 from datetime import (
     datetime,
     timezone,
@@ -1071,6 +1072,49 @@ def list_live_execution_broker_position_ids(signal_id: str) -> list[int]:
     )
 
 
+def list_live_broker_position_attributions(account_id: str) -> list[dict[str, Any]]:
+    """Every ``(signal_id, deployment_id, broker_position_id)`` the ledger recorded (#422).
+
+    Distinct triples from ``live_executions.broker_position_id`` joined through
+    the signal to its deployment on ``account_id`` - entry fills and closing
+    fills alike, whatever the deployment's status (a stopped deployment's
+    recorded positions are still broker truth). The per-position
+    reconciler uses it two ways: signal -> position ids (the persisted answer
+    that beats an order-list read) and position id -> deployment ids
+    (cross-attribution evidence: one position named by two deployments' fills
+    cannot belong cleanly to either).
+    """
+    normalized_account_id = str(account_id or "").strip()
+    if not normalized_account_id:
+        raise ValueError("An account id is required for broker position attribution")
+    init_db()
+    with get_session() as session:
+        rows = session.exec(
+            select(
+                LiveExecutionModel.signal_id,
+                LiveSignalModel.deployment_id,
+                LiveExecutionModel.broker_position_id,
+            )
+            .join(LiveSignalModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
+            .join(
+                LiveDeploymentModel,
+                LiveSignalModel.deployment_id == LiveDeploymentModel.id,
+            )
+            .where(LiveDeploymentModel.account_id == normalized_account_id)
+            .where(LiveExecutionModel.broker_position_id.is_not(None))
+            .distinct()
+        ).all()
+    return [
+        {
+            "signal_id": str(signal_id),
+            "deployment_id": str(deployment_id),
+            "broker_position_id": int(position_id),
+        }
+        for signal_id, deployment_id, position_id in rows
+        if position_id is not None and int(position_id) > 0
+    ]
+
+
 def live_execution_dedupe_keys_present(dedupe_keys: Iterable[str]) -> set[str]:
     """The subset of ``dedupe_keys`` an execution row already carries.
 
@@ -1599,29 +1643,23 @@ def get_live_deployment_net_filled_qty(deployment_id: str, symbol: str) -> float
     return net
 
 
-def list_live_deployment_unfilled_entry_order_refs(
-    deployment_id: str, symbol: str | None = None
-) -> set[str]:
-    """Order references of this deployment's entries that have no fills yet (#360).
+def _unfilled_entry_signal_rows(
+    normalized_deployment_id: str, normalized_symbol: str
+) -> tuple[list[Any], dict[str, float]]:
+    """Entry-signal rows and their filled quantities for one deployment.
 
-    Returns every broker order id *and* signal id (the broker's client order
-    id is the canonical signal id) carried by entry signals whose persisted
-    fill quantity is at most ``_EXIT_FILL_TOLERANCE``. Only the broker can say
-    whether such an order is still working or dead, so the caller asks for the
-    working-order list only when this set is non-empty. ``symbol`` narrows
-    the refs to one symbol's entries (#382: a strategy exit retires only that
-    symbol's still-working entries).
+    Shared by :func:`list_live_deployment_unfilled_entry_order_refs` and
+    :func:`list_live_deployment_pending_entry_orders` (#360/#527): the same
+    "unfilled entry" query — entry signals for one deployment/symbol with
+    their persisted fill quantities — feeding each caller's own row filter.
     """
-    normalized_deployment_id = str(deployment_id or "").strip()
-    if not normalized_deployment_id:
-        raise ValueError("A deployment id is required for the unfilled entry refs")
-    normalized_symbol = str(symbol or "").strip().upper()
     init_db()
     with get_session() as session:
         statement = select(
             LiveSignalModel.id,
             LiveSignalModel.symbol,
             LiveSignalModel.broker_order_id,
+            LiveSignalModel.action,
             LiveSignalModel.source,
             LiveSignalModel.metadata_json,
         ).where(LiveSignalModel.deployment_id == normalized_deployment_id)
@@ -1639,25 +1677,225 @@ def list_live_deployment_unfilled_entry_order_refs(
             .where(LiveSignalModel.deployment_id == normalized_deployment_id)
             .group_by(LiveExecutionModel.signal_id)
         ).all()
-    filled_by_signal = {str(signal_id): float(filled or 0.0) for signal_id, filled in fill_rows}
+    filled_by_signal = {
+        str(signal_id): float(filled or 0.0) for signal_id, filled in fill_rows
+    }
+    return signal_rows, filled_by_signal
 
-    refs: set[str] = set()
-    for signal_id, symbol, broker_order_id, source, metadata in signal_rows:
-        if not str(symbol or "").strip():
+
+def _requested_signal_qty(metadata: Mapping[str, Any]) -> float | None:
+    """The quantity an entry signal asked for, or ``None`` when unreadable.
+
+    Same source as the unfilled-exit listing: ``explicit_qty`` wins over the
+    sizing stamp's ``qty``. Non-finite and unparseable values are ``None`` —
+    callers decide whether that fails open or closed.
+    """
+    try:
+        requested = abs(float(metadata.get("explicit_qty", metadata.get("qty"))))
+    except (TypeError, ValueError):
+        return None
+    return requested if math.isfinite(requested) else None
+
+
+def _unfilled_entry_row_metadata(
+    signal_id: Any,
+    symbol: Any,
+    source: Any,
+    metadata: Any,
+    filled_by_signal: Mapping[str, float],
+) -> dict[str, Any] | None:
+    """Normalized metadata for an unfilled, non-close entry row, else ``None``.
+
+    The shared row filter behind
+    :func:`list_live_deployment_unfilled_entry_order_refs` and
+    :func:`list_live_deployment_pending_entry_orders`: the symbol must be
+    present, the row must not be exit-only or a broker-side close, and its
+    outstanding quantity must remain.
+
+    A plain entry counts while its persisted fill quantity is at most
+    ``_EXIT_FILL_TOLERANCE`` — a partially filled market/IOC order's
+    remainder is dead at the broker and must not look working. A *pending*
+    entry (``pending_entry_order_type`` set, #527) is different: a LIMIT can
+    partially fill and the unfilled remainder keeps resting at the broker
+    (GTC), so it stays listed until the persisted fills reach the requested
+    quantity. An unreadable requested quantity fails closed — the row is
+    still listed, because it cannot be shown to be done.
+    """
+    from live_runner.pending_entries import PENDING_ENTRY_ORDER_TYPE_KEY
+
+    if not str(symbol or "").strip():
+        return None
+    metadata_dict = metadata if isinstance(metadata, dict) else {}
+    is_close = (
+        is_exit_only_signal_metadata(metadata_dict)
+        or str(source or "") == BROKER_CLOSE_SIGNAL_SOURCE
+    )
+    if is_close:
+        return None
+    filled_qty = filled_by_signal.get(str(signal_id), 0.0)
+    if metadata_dict.get(PENDING_ENTRY_ORDER_TYPE_KEY) is not None:
+        requested_qty = _requested_signal_qty(metadata_dict)
+        if requested_qty is None or filled_qty < requested_qty - _EXIT_FILL_TOLERANCE:
+            return metadata_dict
+        return None
+    if filled_qty > _EXIT_FILL_TOLERANCE:
+        return None
+    return metadata_dict
+
+
+@dataclass(frozen=True)
+class LiveUnfilledEntryOrder:
+    """One unfilled entry row with the order refs that name it (#562).
+
+    A resting pending entry is one order the ledger can name twice: its signal
+    id (the broker's canonical client order id) and the broker order id the
+    placement persisted - and the broker lists a working order under both.
+    Callers that COUNT orders need the grouping kept; the flat ref set
+    :func:`list_live_deployment_unfilled_entry_order_refs` returns is for
+    callers that MATCH refs, where a second name for the same order is free.
+    """
+
+    signal_id: str
+    symbol: str
+    refs: tuple[str, ...]
+
+
+def list_live_deployment_unfilled_entry_orders(
+    deployment_id: str, symbol: str | None = None
+) -> list[LiveUnfilledEntryOrder]:
+    """One :class:`LiveUnfilledEntryOrder` per unfilled entry of a deployment (#562).
+
+    Same row filter as :func:`list_live_deployment_unfilled_entry_order_refs`
+    (entry signals whose persisted fill quantity leaves quantity outstanding:
+    at most ``_EXIT_FILL_TOLERANCE`` for a plain entry, below the requested
+    quantity for a pending entry whose unfilled remainder still rests at the
+    broker, #527), kept grouped per entry so a caller counting committed
+    exposure charges one order once.
+    """
+    normalized_deployment_id = str(deployment_id or "").strip()
+    if not normalized_deployment_id:
+        raise ValueError("A deployment id is required for the unfilled entry refs")
+    normalized_symbol = str(symbol or "").strip().upper()
+    signal_rows, filled_by_signal = _unfilled_entry_signal_rows(
+        normalized_deployment_id, normalized_symbol
+    )
+
+    orders: list[LiveUnfilledEntryOrder] = []
+    for signal_id, row_symbol, broker_order_id, _action, source, metadata in signal_rows:
+        if (
+            _unfilled_entry_row_metadata(
+                signal_id, row_symbol, source, metadata, filled_by_signal
+            )
+            is None
+        ):
             continue
-        metadata_dict = metadata if isinstance(metadata, dict) else {}
-        is_close = (
-            is_exit_only_signal_metadata(metadata_dict)
-            or str(source or "") == BROKER_CLOSE_SIGNAL_SOURCE
-        )
-        if is_close:
-            continue
-        if filled_by_signal.get(str(signal_id), 0.0) > _EXIT_FILL_TOLERANCE:
-            continue
-        refs.add(str(signal_id))
+        normalized_signal_id = str(signal_id)
+        refs = [normalized_signal_id]
         if broker_order_id:
-            refs.add(str(broker_order_id))
+            refs.append(str(broker_order_id))
+        orders.append(
+            LiveUnfilledEntryOrder(
+                signal_id=normalized_signal_id,
+                symbol=str(row_symbol or "").strip().upper(),
+                refs=tuple(refs),
+            )
+        )
+    return orders
+
+
+def list_live_deployment_unfilled_entry_order_refs(
+    deployment_id: str, symbol: str | None = None
+) -> set[str]:
+    """Order references of this deployment's entries that still have quantity outstanding (#360).
+
+    The flat ref set of :func:`list_live_deployment_unfilled_entry_orders`:
+    every broker order id *and* signal id (the broker's client order
+    id is the canonical signal id) carried by entry signals whose persisted
+    fill quantity leaves quantity outstanding. ``symbol`` narrows
+    the refs to one symbol's entries (#382: a strategy exit retires only that
+    symbol's still-working entries).
+
+    One order can appear under two refs, so ``len()`` of this set is NOT an
+    order count - #562's cap count uses the grouped form for that reason.
+    """
+    refs: set[str] = set()
+    for order in list_live_deployment_unfilled_entry_orders(deployment_id, symbol):
+        refs.update(order.refs)
     return refs
+
+
+@dataclass(frozen=True)
+class LivePendingEntryOrder:
+    """One persisted, still-unfilled pending (resting) entry order (#527).
+
+    ``metadata`` is the stored signal metadata verbatim — the caller parses
+    the ``pending_entry_*`` contract keys itself so a malformed row surfaces
+    as data, not a hidden default. ``filled_qty`` is the persisted fill
+    quantity: a partially filled pending's filled part is a real position,
+    so cap accounting must not treat it as a bare resting order.
+    """
+
+    signal_id: str
+    broker_order_id: str
+    action: str
+    symbol: str
+    metadata: dict[str, Any]
+    filled_qty: float
+
+    @property
+    def has_booked_fills(self) -> bool:
+        """Whether persisted fills exceed ``_EXIT_FILL_TOLERANCE``.
+
+        A partially filled pending's filled part is a real open position;
+        only a fill-less row is a bare resting order the cap can exclude
+        when a signal supersedes it.
+        """
+        return self.filled_qty > _EXIT_FILL_TOLERANCE
+
+
+def list_live_deployment_pending_entry_orders(
+    deployment_id: str, symbol: str | None = None
+) -> list[LivePendingEntryOrder]:
+    """This deployment's persisted pending entries with quantity outstanding (#527).
+
+    Same "unfilled entry" definition as
+    :func:`list_live_deployment_unfilled_entry_order_refs` — entry signals
+    (not exit-only, not broker-side closes) whose persisted fills leave the
+    requested quantity outstanding (a partially filled LIMIT's remainder
+    still rests at the broker) — narrowed to rows whose metadata carries
+    ``pending_entry_order_type``. The broker's working-order list, not this
+    query, decides whether such an order still rests.
+    """
+    normalized_deployment_id = str(deployment_id or "").strip()
+    if not normalized_deployment_id:
+        raise ValueError("A deployment id is required for the pending entry orders")
+    from live_runner.pending_entries import PENDING_ENTRY_ORDER_TYPE_KEY
+
+    normalized_symbol = str(symbol or "").strip().upper()
+    signal_rows, filled_by_signal = _unfilled_entry_signal_rows(
+        normalized_deployment_id, normalized_symbol
+    )
+
+    orders: list[LivePendingEntryOrder] = []
+    for signal_id, row_symbol, broker_order_id, action, source, metadata in signal_rows:
+        metadata_dict = _unfilled_entry_row_metadata(
+            signal_id, row_symbol, source, metadata, filled_by_signal
+        )
+        if metadata_dict is None:
+            continue
+        if metadata_dict.get(PENDING_ENTRY_ORDER_TYPE_KEY) is None:
+            continue
+        orders.append(
+            LivePendingEntryOrder(
+                signal_id=str(signal_id),
+                broker_order_id=str(broker_order_id or ""),
+                action=str(action or ""),
+                symbol=str(row_symbol),
+                metadata=metadata_dict,
+                filled_qty=filled_by_signal.get(str(signal_id), 0.0),
+            )
+        )
+    return orders
 
 
 def list_live_deployment_order_refs_by_symbol(
@@ -1848,6 +2086,13 @@ def list_live_deployment_open_entry_counts_by_symbol(
     means the position state could not be proven, so such an entry still
     counts — again fail-closed. Entries with neither fills nor any order
     reference never reached the broker and do not count.
+
+    A *resting pending entry* (``pending_entry_order_type`` metadata, #527)
+    counts like any other unfilled entry: while it works it is committed
+    intent, and the runner subtracts only the working pendings the incoming
+    signal's supersede will retire. A filled-but-unbooked pending keeps the
+    #360 held-symbol protection — it is no longer working, so no supersede
+    can reach it and it must keep counting.
 
     Returns ``{SYMBOL: open entry count}`` for symbols with at least one
     open entry; flat symbols are absent.
