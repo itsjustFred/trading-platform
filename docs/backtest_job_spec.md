@@ -16,8 +16,11 @@ the `scripts/` backtest utilities (`engine_equivalence`,
 built through the one shared request→config builder,
 `runner/run_request.py` (`EngineRunRequest`, `build_backtest_config`,
 `build_engine_run`), so "spec/request → engine config" has a single
-definition (#556). Routing the remaining entry points onto actual job sets
-(`expand_jobs`) is follow-up work.
+definition (#556). The optimizer and walk-forward window runs express each
+window as a single-job spec and build their config through the same
+spec→request function as `run_job` (`runner/job.py::job_engine_request`) —
+see "Optimizer and walk-forward windows" below. Routing the remaining entry
+points onto actual job sets (`expand_jobs`) is follow-up work.
 
 ## Spec schema (version 1)
 
@@ -417,6 +420,71 @@ exactly: entries blocked, everything else untouched.
 exactly as before this field existed — no grid floor, no minimum raise
 beyond the strategy's `min_lot`, no refusals, and no loss-breaker
 observation at all (results stay byte-identical, stats keys included).
+
+## Optimizer and walk-forward windows (#556)
+
+The optimizer (`runner/optimizer.py`: train trials, validation runs, the
+test-holdout run and the risk-parity holdout run) and the walk-forward runner
+(`runner/walkforward.py::_run_fold_backtest`: every IS and OOS fold) run
+hundreds of *window runs* per study. They go through the job spec in
+`runner/job_trials.py::route_window_config`:
+
+1. the window (symbol, timeframe, `range`, sizing, parameters) is expressed as a
+   single-job `JobSpec`, with sub-day train/validation/test/fold boundaries in
+   the datetime `range` form (#637);
+2. the engine config is built by `runner/job.py::job_engine_request` +
+   `runner/run_request.py::build_backtest_config` — the exact function pair
+   `run_job` builds from (`tests/test_job_spec_window_routing.py` spies both
+   callers);
+3. the caller then runs the engine and its **own** stats pipeline on that
+   config, exactly as before.
+
+A window run deliberately does **not** call `run_job`: it needs the result in
+memory, not a result directory, and `run_job`'s `attach_daily_equity` +
+canonical-stats pipeline publishes a superset of the stats the optimizer and
+walk-forward store (extra `daily_returns`, `daily_return_count`, `price_basis`
+keys) — routing trials through it would change every persisted trial table
+and add ~12 % wall time per run (0.62 s vs 0.56 s per window on a synthetic
+hourly benchmark). Results are byte-identical to the pre-routing construction:
+`tests/test_job_spec_window_routing.py` runs an optimizer study and a
+walk-forward run with sub-day boundaries both ways
+(`runner.job_trials.ROUTING_ENABLED` on/off) and compares trades, equity
+curves and stats exactly.
+
+The data pin of a window spec (`data.source`, `data.manifest_sha`) is derived
+from the store the run reads (hash cached on the manifest's mtime/size), not
+supplied from outside, so it documents the run rather than gating it.
+
+**Fallback, never silent.** A window the spec cannot express keeps the legacy
+`EngineRunRequest` build, is counted in the result payload's `job_routing`
+block (`{"job_spec": n, "legacy": m, "fallback_reasons": {reason: count}}`,
+on the optimizer result and the walk-forward report) and logged once per
+reason at WARNING; a fallback caused by a routing or builder bug logs at
+ERROR with its traceback every time it happens. Reasons (`runner/job_trials.py`):
+
+| reason | when |
+| --- | --- |
+| `routing_disabled` | `ROUTING_ENABLED` is off (differential tests, escape hatch) |
+| `engine_not_expressible` | anything but the native adapter |
+| `symbols_not_single` | a multi-symbol window (a spec expands to one-symbol jobs; the shared-account `symbols_mode: together` form is #608) |
+| `engine_knob_not_in_spec` | `allow_fallback_stop` off, `reject_missing_stop`, `require_explicit_column_roles`, `fixed_risk_*`, or a `data_source` the spec has no field for |
+| `strategy_unresolvable` | the strategy file is not a registered strategy under `strategies/` (or its slug resolves to another file) |
+| `data_shape` | no dataset, datasets under several sources, the pinned source selecting a different file than the unfiltered lookup (base or intrabar timeframe), or a single-price frame (`fills: bid_ask` cannot be honoured) |
+| `store_fault` | a store/manifest/frame read raised (`OSError`/`ValueError`); the legacy path reports its own error. Any other exception type is a routing bug: still marked, but logged at ERROR with its traceback |
+| `spec_invalid` | the assembled spec failed validation (e.g. a naive or non-UTC window bound). A valid spec the shared builder then refuses is a builder bug: logged at ERROR with its traceback |
+| `request_not_canonical` | the spec cannot reproduce the request's own spelling of a carried field (`eurusd` symbol, a `...Z` window bound, a `strategy_name` that is not the registry slug), or drops one — `runner/job_trials.py::_not_echoed` compares every `EngineRunRequest` field the spec carries, so the routed config can never differ from the legacy one by spelling or by a dropped field |
+
+`tests/test_job_spec_window_routing.py::test_every_engine_run_request_field_is_carried_or_falls_back`
+walks every `EngineRunRequest` field and fails until a newly added field is
+classified as carried by the spec or as a fallback knob;
+`...::test_routed_config_equals_legacy_with_every_knob_non_default` compares the
+routed and legacy configs field by field with every spec-carried knob off its
+default. `active_routing_payload()` raises outside a
+`runner/job_trials.py::routing_ledger` block instead of publishing zero counts.
+
+A request the legacy builder refuses (unknown engine, `signal_exit_fill:
+open`, a timeframe outside the vocabulary) still fails with the legacy
+builder's error — routing never rescues a malformed request.
 
 ## Expansion: spec → single jobs
 

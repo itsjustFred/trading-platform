@@ -102,7 +102,8 @@ live daemon installs the sink today; other entry points are unaffected.
 `live_runner/deployment_validation.py::validate_deployment` is the single validity check. Every
 entry point runs it: deployment create and account re-point (the viewer API delegates to
 `live_runner/deployments_store.py::create_live_deployment` and `live_runner/deployments_store.py::update_live_deployment_account`,
-which compose the same rule functions because `shared` must not import `live_runner`), the YAML
+which compose the same rule functions (they moved here from `shared.database`,
+where `shared` had to avoid importing `live_runner`), the YAML
 config load (`live_runner/config_parser.py::parse_live_deployments_config`, used by preflight) and
 the daemon's stored-row load (`live_runner/daemon.py::_load_db_accounts_and_deployments`).
 

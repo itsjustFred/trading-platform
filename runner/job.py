@@ -989,6 +989,23 @@ def _engine_parameters(job: JobSpec, strategy_path: Path) -> dict[str, Any]:
     return {**parameters, **cost_params}
 
 
+def job_engine_request(
+    job: JobSpec, *, strategy_path: Path, data_root: Path
+) -> EngineRunRequest:
+    """The one definition of "single-job spec -> engine run request" (#556).
+
+    ``run_job`` builds its engine config from this, and so do the optimizer
+    and walk-forward window runners (``runner.job_trials``): a window run
+    that is expressible as a spec resolves exactly the knobs a spec run
+    does. ``job`` must already be a single job (one symbol, one timeframe,
+    one params mapping); the caller owns the data-pin and ``fills`` checks
+    that precede an engine run.
+    """
+    return _engine_run_request(
+        job, data_root, _engine_parameters(job, strategy_path)
+    )
+
+
 def _engine_run_request(
     job: JobSpec,
     data_root: Path,
@@ -1401,10 +1418,9 @@ def run_job(
             "market_data strategies only (same restriction as runner.cli run)"
         )
 
-    parameters = _engine_parameters(job, strategy_path)
-    engine, config = build_engine_run(
-        _engine_run_request(job, data_root, parameters)
-    )
+    request = job_engine_request(job, strategy_path=strategy_path, data_root=data_root)
+    parameters = dict(request.parameters)
+    engine, config = build_engine_run(request)
     assert_slippage_supported(engine.name, parameters)
     errors = engine.validate_config(config)
     if errors:
