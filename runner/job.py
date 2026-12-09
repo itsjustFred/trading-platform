@@ -135,6 +135,15 @@ class ManifestMismatchError(JobSpecError):
     """The OHLCV manifest on disk does not match the spec's pinned hash."""
 
 
+class DatasetContentDriftError(ManifestMismatchError):
+    """A dataset file read by the run changed while the engine ran.
+
+    A subclass so every existing ``ManifestMismatchError`` handler still
+    catches it, while callers that fall back to an unpinned path can tell
+    data drift (the run's inputs moved under it) from a manifest race.
+    """
+
+
 def emit_progress_stdout(percent: float, message: str) -> None:
     """Emit one ``PROGRESS:<percent>:<message>`` line on stdout.
 
@@ -319,12 +328,19 @@ class JobDateRange(BaseModel):
 
 
 class JobData(BaseModel):
-    """The pinned OHLCV store selection: source plus manifest content hash."""
+    """The pinned OHLCV store selection: source plus manifest content hash.
+
+    ``root`` records the data root the pin was taken against (empty means
+    "unspecified — legacy specs"). ``run_job`` refuses a spec whose pin
+    root does not resolve to the same store it was asked to read, so a
+    caller cannot pin store A and run store B.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     source: str = Field(min_length=1)
     manifest_sha: str
+    root: str = ""
 
     @field_validator("source")
     @classmethod
@@ -649,6 +665,14 @@ def _canonical_job_payload(job: JobSpec) -> str:
         for key, value in job.model_dump(mode="python", by_alias=True).items()
         if value is not None
     }
+    # ``data.root`` is the machine-local path the pin was taken against: it
+    # guards which store ``run_job`` reads, but it is not part of WHAT the
+    # job computes (``manifest_sha`` pins the data). Keeping it out of the
+    # identity keeps every existing job's digest and dir name stable and
+    # makes the same job hash the same on every machine.
+    data = payload.get("data")
+    if isinstance(data, dict):
+        payload["data"] = {key: value for key, value in data.items() if key != "root"}
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
 
 
@@ -770,7 +794,14 @@ def manifest_sha256(data_root: str | Path, source: str) -> str:
     timeframe — a refresh of an unrelated symbol invalidates every spec
     pinned to that source). What it does NOT cover: file contents. An
     in-place rewrite that keeps rows, bounds and columns identical — e.g.
-    a price correction — hashes the same and passes the pin.
+    a price correction — hashes the same and passes the pin;
+    ``run_job`` additionally fingerprints the dataset files it reads
+    (``_dataset_content_pin``) and refuses to persist when they changed
+    mid-run. That fingerprint is STAT-BASED (``mtime_ns`` + size), not a
+    content hash — best-effort drift detection: a rewrite preserving
+    both stat fields (``copystat``/``rsync -a``) is NOT detected. A
+    per-byte hash was rejected: it would double the dataset read I/O on
+    every cell of a grid.
     """
     path = ohlcv_store.manifest_path(data_root, source)
     try:
@@ -796,6 +827,105 @@ def verify_manifest_pin(
         )
 
 
+def _dataset_content_pin(
+    data_root: Path,
+    symbol: str,
+    timeframe: str,
+    source: str,
+    *,
+    intrabar_timeframe: str | None = None,
+) -> dict[str, tuple[int, int] | None]:
+    """Fingerprint of the dataset files a run reads: ``(mtime_ns, size)``
+    per parquet segment, keyed by resolved path — the same file list
+    ``ohlcv_store.read_frame`` loads (``entry.segments or (entry.path,)``)
+    for the base timeframe and, when ``modeling_resolution`` selects one,
+    the intrabar timeframe.
+
+    The manifest pin proves the DECLARATION (rows/bounds/columns per
+    file); it cannot see an in-place rewrite that keeps that shape —
+    e.g. the downloader's ``keep="last"`` re-file of an already-covered
+    window. Comparing this fingerprint before and after ``engine.run``
+    catches the common case: any rewrite bumps ``mtime_ns`` (and usually
+    ``size``), so a dataset that changed mid-run fails the re-verify
+    instead of persisting trades computed on drifted data. This is
+    STAT-BASED best-effort detection, NOT a content hash — a rewrite
+    engineered to preserve ``mtime_ns`` and ``size`` (``copystat``,
+    ``rsync -a``) passes; hashing bytes was rejected for doubling the
+    dataset read I/O per cell. A file that cannot be stat'ed
+    fingerprints as ``None`` — disappearance is itself a change signal.
+    """
+    pin: dict[str, tuple[int, int] | None] = {}
+    candidates = [timeframe]
+    if intrabar_timeframe and intrabar_timeframe != timeframe:
+        candidates.append(intrabar_timeframe)
+    for candidate in candidates:
+        try:
+            entry = ohlcv_store.find_dataset(
+                data_root, symbol, candidate, data_source=source
+            )
+        except (ValueError, OSError) as exc:
+            # Fail closed: skipping would leave this frame unfingerprinted
+            # — before/after pins would BOTH lack it, the compare would
+            # pass, and an in-place rewrite would go undetected. Only a
+            # genuine miss (``entry is None``) is skippable: no dataset
+            # means no file to drift. ``JobSpecError``, NOT
+            # ``ManifestMismatchError``: this is a STORE fault, not a pin
+            # race — grid cells degrade to the unpinned legacy path on the
+            # latter, which would let a persistently faulty store turn
+            # every routed cell of a grid into a silent unpinned "ok".
+            # Failing the cell keeps the degradation loud (and
+            # ``_all_cells_failed``/``failed_cells`` then fails the grid).
+            raise JobSpecError(
+                f"cannot resolve OHLCV dataset for {symbol} {candidate} "
+                f"under source {source!r}: {exc}"
+            ) from exc
+        if entry is None:
+            # No dataset resolved for this timeframe — there is no file
+            # to fingerprint and the engine's own load will fail loudly.
+            continue
+        if str(entry.source).strip().lower() != source.strip().lower():
+            # ``find_dataset`` matched by asset-class/region and returned
+            # a FOREIGN-source entry: the files the engine may read are
+            # not covered by the pinned source manifest, and skipping
+            # them would leave that frame unfingerprinted — an in-place
+            # rewrite would pass the re-verify. Refuse the pin instead,
+            # same as the base-timeframe refusal in ``run_job``.
+            raise ManifestMismatchError(
+                f"OHLCV dataset for {symbol} {candidate} resolved to "
+                f"source {entry.source!r}, not pinned source {source!r} "
+                "— cannot fingerprint the files the engine reads"
+            )
+        for path in list(entry.segments) or [entry.path]:
+            try:
+                stat = path.stat()
+                pin[str(path.resolve())] = (stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                pin[str(path.resolve())] = None
+    return pin
+
+
+def verify_dataset_content_pin(
+    before: dict[str, tuple[int, int] | None],
+    after: dict[str, tuple[int, int] | None],
+    *,
+    symbol: str,
+    source: str,
+) -> None:
+    """Fail loudly when a dataset file changed while the engine ran."""
+    if before != after:
+        changed = sorted(
+            path
+            for path in set(before) | set(after)
+            if before.get(path) != after.get(path)
+        )
+        raise DatasetContentDriftError(
+            f"OHLCV dataset content changed during the run for "
+            f"{symbol} under source {source!r}: {changed[:3]} "
+            f"(manifest declaration unchanged — an in-place rewrite "
+            "bypasses the manifest pin); re-sync the data and re-run"
+        )
+
+
 # ─── Run ─────────────────────────────────────────────────────────────────────
 
 
@@ -810,6 +940,11 @@ class JobResult:
     result_path: Path
     spec_path: Path
     stats: dict[str, Any]
+    #: The engine's own ``result.stats`` captured BEFORE the canonical
+    #: merge — exactly what a direct ``engine.run`` caller would have
+    #: seen. Grid/matrix cell runners consume this so a routed cell
+    #: reports the same stats dict the legacy path produced.
+    engine_stats: dict[str, Any]
     trade_count: int
 
 
@@ -1075,6 +1210,17 @@ def _annotate_result(
     result.meta.data["job_spec"]["strategy_sha256"] = hashlib.sha256(
         contained_strategy.read_bytes()
     ).hexdigest()
+    # The manifest pin covers the manifest DECLARATION (row counts, first/
+    # last bounds, columns — see ``manifest_sha256``), not file contents:
+    # an in-place rewrite that keeps the declared shape hashes the same.
+    # Record that on the artifact so no reader mistakes ``data.manifest_sha``
+    # for a content hash.
+    result.meta.data["job_spec"]["manifest_sha_scope"] = (
+        "manifest declaration only (row counts, bounds, columns); "
+        "not a file-content hash — drift detection is a stat-based "
+        "(mtime+size) best-effort fingerprint, not byte-identical proof "
+        "(a rewrite preserving mtime+size, e.g. copystat/rsync -a, evades it)"
+    )
 
 
 def _record_price_basis(result: BacktestResult) -> None:
@@ -1126,11 +1272,16 @@ def _resolve_job_dataset_entries(
         # against ``ohlcv/<data.source>``, so the dataset actually read must
         # come from that same source directory or the pin proves nothing.
         if str(entry.source).strip().lower() != job.data.source.strip().lower():
-            raise JobSpecError(
+            # ManifestMismatchError, not JobSpecError: this is a PIN failure,
+            # and grid cells degrade to the legacy path on exactly that
+            # exception — a JobSpecError would become a hard cell failure
+            # where the intrabar foreign-source refusal in
+            # ``_dataset_content_pin`` falls back.
+            raise ManifestMismatchError(
                 f"data.source {job.data.source!r} resolved {symbol} to a "
                 f"dataset under source {entry.source!r} (via asset-class/"
-                "region match); the manifest pin only covers the named "
-                "source — refusing to run unpinned data"
+                "region match) — not pinned source data; the manifest pin "
+                "only covers the named source, refusing to run unpinned data"
             )
         entries.append((symbol, entry))
     return entries
@@ -1159,7 +1310,10 @@ def _require_two_sided_frames(
             end=job.range.end.isoformat(),
         )
         if probe.empty or not frame_has_ask_side(probe):
-            raise JobSpecError(
+            # ``ManifestMismatchError`` (a ``JobSpecError``) so grid cells
+            # fall back to the legacy path on this data-shape race too —
+            # the spec contract is unhonourable for THIS data, not wrong.
+            raise ManifestMismatchError(
                 f"fills: bid_ask requires a two-sided frame for "
                 f"{symbol}/{timeframe} under source {job.data.source!r}, but "
                 "the probed window is empty or carries no usable ask_* quote "
@@ -1200,9 +1354,43 @@ def run_job(
         )
 
     data_root = Path(data_dir) if str(data_dir or "").strip() else DATA_DIR
+    pinned_root = str(job.data.root or "").strip()
+    if pinned_root and Path(pinned_root).resolve() != data_root.resolve():
+        # The manifest pin was taken against a different store than the
+        # one this run would read — running anyway would publish "ok"
+        # results on data the pin never proved. JobSpecError, NOT
+        # ManifestMismatchError: this is a caller bug, and grid cells
+        # degrade to the unpinned legacy path on the latter — exactly the
+        # silent divergence the pin exists to prevent.
+        raise JobSpecError(
+            f"spec.data.root {pinned_root!r} does not resolve to the data "
+            f"root {data_root} this run uses — the manifest pin covers a "
+            "different store; refusing to run"
+        )
     verify_manifest_pin(data_root, job.data.source, job.data.manifest_sha)
 
     entries = _resolve_job_dataset_entries(job, data_root)
+
+    # Content fingerprint of the exact files the engine is about to read
+    # (base + intrabar datasets, every basket member). The manifest pin
+    # covers the declaration only; an in-place rewrite that keeps
+    # rows/bounds/columns identical passes it, so the post-run re-verify
+    # below also compares these.
+    timeframe = job.timeframes[0]
+    intrabar_tf = engine_contract.resolve_intrabar_timeframe(
+        timeframe, job.modeling_resolution
+    )
+    content_pins = {
+        symbol: _dataset_content_pin(
+            data_root,
+            symbol,
+            timeframe,
+            job.data.source,
+            intrabar_timeframe=intrabar_tf,
+        )
+        for symbol, _entry in entries
+    }
+
     _require_two_sided_frames(job, entries)
 
     strategy_path = resolve_strategy_path(job.strategy, strategies_dir)
@@ -1225,6 +1413,30 @@ def run_job(
     result = engine.run(
         config, str(strategy_path), progress_callback=progress_callback
     )
+    # The pre-run pin above only proves the manifest at spec start; a
+    # sibling grid cell's auto-download can rewrite it while the engine
+    # reads frames. Re-verify before persisting so a drifted run fails
+    # loudly (grid cells fall back to the unpinned legacy path) instead
+    # of saving trades computed on partially rewritten data.
+    verify_manifest_pin(data_root, job.data.source, job.data.manifest_sha)
+    for symbol, pinned in content_pins.items():
+        verify_dataset_content_pin(
+            pinned,
+            _dataset_content_pin(
+                data_root,
+                symbol,
+                timeframe,
+                job.data.source,
+                intrabar_timeframe=intrabar_tf,
+            ),
+            symbol=symbol,
+            source=job.data.source,
+        )
+    # Snapshot the engine's own stats BEFORE the canonical merge below —
+    # grid/matrix cell runners consume ``engine_stats`` so routed cells
+    # report exactly what the legacy direct ``engine.run`` path returned.
+    # Never rebind this to ``result.stats`` after ``merge_canonical_stats``.
+    engine_stats = dict(result.stats or {})
     _annotate_result(
         result, job, config, data_root, engine.name, strategy_path,
         Path(strategies_dir),
@@ -1263,6 +1475,7 @@ def run_job(
         result_path=result_path,
         spec_path=spec_path,
         stats=dict(result.stats),
+        engine_stats=engine_stats,
         trade_count=len(result.trades),
     )
 

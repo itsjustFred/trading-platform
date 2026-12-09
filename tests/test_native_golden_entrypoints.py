@@ -82,6 +82,27 @@ def _bump_risk(request: Any, **kwargs: Any) -> Any:
     )
 
 
+def _force_grid_legacy_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        backtest_grid,
+        "probe_cell_job_spec",
+        lambda **_kwargs: (None, "spec_invalid"),
+    )
+
+
+def test_the_grid_legacy_fallback_still_matches_run_job_exactly(
+    data_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #589: expressible grid cells ARE ``run_job`` now, so the differential
+    # above compares the routed path. The legacy fallback an inexpressible
+    # cell takes must still produce the same backtest.
+    _force_grid_legacy_path(monkeypatch)
+    reference = diff.assert_entry_point_matches_run_job(
+        "grid_cell", _golden(), data_root, STRATEGIES_DIR, tmp_path / "work"
+    )
+    assert len(reference.trades) >= 2
+
+
 @pytest.mark.parametrize(
     ("entry_point", "module"),
     [("cli_run", cli), ("grid_cell", backtest_grid)],
@@ -95,6 +116,11 @@ def test_a_legacy_path_that_differs_fails_the_comparison(
 ) -> None:
     """Mutation: the legacy path sizes with 2% risk instead of the golden's 1%."""
     monkeypatch.setattr(module, "build_backtest_config", _bump_risk)
+    if module is backtest_grid:
+        # #589 routes an expressible grid cell through ``run_job`` itself,
+        # so the mutated builder is only reachable on the legacy fallback
+        # an inexpressible cell takes — force that path.
+        _force_grid_legacy_path(monkeypatch)
     golden = _golden()
     with pytest.raises(
         AssertionError, match=f"{entry_point} diverges from run_job"

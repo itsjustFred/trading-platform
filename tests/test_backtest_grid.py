@@ -86,10 +86,63 @@ def test_run_backtest_grid_runs_all_cells_with_same_risk(monkeypatch, tmp_path):
     assert summary["requested"] == 4
     assert summary["ok"] == 4
     assert summary["failed"] == 0
+    # Mocked rows carry no routing markers — all unpinned-cell counts
+    # are present and zero.
+    assert summary["pin_fallback_cells"] == 0
+    assert summary["spec_inexpressible_cells"] == 0
+    assert summary["subprocess_unpinned_cells"] == 0
     assert [call["risk_pct"] for call in calls] == [0.01, 0.01, 0.01, 0.01]
     assert (output_dir / "grid_matrix.csv").exists()
     assert (output_dir / "grid_summary.json").exists()
     assert json.loads((output_dir / "grid_summary.json").read_text(encoding="utf-8"))["requested"] == 4
+
+
+def test_grid_summary_counts_unpinned_cell_markers(monkeypatch, tmp_path):
+    """``run_backtest_grid`` folds each routing marker on a cell row into
+    its summary count — a grid that ran partly unpinned (mid-run pin
+    fallback, spec-inexpressible cells) is countable in the summary file,
+    not only visible in per-cell logs (mutation survivors: zeroing either
+    count survived because every existing assertion checked ``== 0``
+    against mocked marker-free rows)."""
+    strategy = tmp_path / "trend_following.py"
+    strategy.write_text("STRATEGY_META = {'name': 'trend_following'}\n", encoding="utf-8")
+
+    markers = iter([{"pin_fallback": True}, {"spec_inexpressible": True}])
+
+    def fake_run_one(**kwargs):
+        row = {
+            "symbol": kwargs["symbol"],
+            "timeframe": kwargs["timeframe"],
+            "status": "ok",
+            "total_trades": 0,
+            "total_pnl": 0.0,
+            "net_profit_pct": 0.0,
+            "sharpe_ratio": 0.0,
+            "cagr": 0.0,
+            "max_drawdown_pct": 0.0,
+            "win_rate": 0.0,
+            "output": str(kwargs["output_dir"] / "fake.trades.json"),
+        }
+        row.update(next(markers))
+        return row
+
+    monkeypatch.setattr("runner.backtest_grid.run_one_backtest", fake_run_one)
+
+    summary = run_backtest_grid(
+        strategy=str(strategy),
+        symbols=["XAUUSD", "SP500"],
+        timeframes=["1h"],
+        start="2025-01-01",
+        end="2025-01-31",
+        capital=10000.0,
+        risk_pct=0.01,
+        output_dir=tmp_path / "grid_out",
+        max_workers=1,
+    )
+
+    assert summary["pin_fallback_cells"] == 1
+    assert summary["spec_inexpressible_cells"] == 1
+    assert summary["subprocess_unpinned_cells"] == 0
 
 
 def test_subprocess_timeout_is_isolated_to_cell(monkeypatch, tmp_path):
@@ -831,6 +884,143 @@ def test_resume_reuses_an_artifact_whose_identity_still_holds(tmp_path):
 
     assert record["status"] == "skipped_existing"
     assert record["grid_identity"], "a reused cell must report the identity it matched"
+
+
+def test_resume_row_carries_unpinned_markers_from_the_artifact(tmp_path):
+    """``--resume`` must not launder an unpinned run into a pinned one.
+
+    The artifact's ``pin_fallback``/``spec_inexpressible`` stamps are the
+    only surviving record that the cell ran without a manifest pin; the
+    reused row has to carry them or the summary reports zero unpinned
+    cells for a grid that ran entirely unpinned.
+    """
+    from shared.models import BacktestResult
+
+    request, artifact, _parquet = _identity_fixture(tmp_path)
+    result = BacktestResult.load(artifact)
+    result.meta.data = {
+        **result.meta.data,
+        "pin_fallback": True,
+        "spec_inexpressible": True,
+        "subprocess_unpinned": True,
+    }
+    result.save(artifact)
+
+    record = _cell_record(request)
+
+    assert record["status"] == "skipped_existing"
+    assert record["pin_fallback"] is True
+    assert record["spec_inexpressible"] is True
+    assert record["subprocess_unpinned"] is True
+
+
+def test_resume_counts_a_markerless_legacy_artifact_as_unpinned(tmp_path):
+    """A pre-routing artifact carries NO routing marker and NO ``job_spec``
+    provenance — ``--resume`` must not launder it into a pinned cell: the
+    reused row has to carry ``reused_unpinned`` and the artifact keeps the
+    stamp so the NEXT resume still counts it."""
+    from shared.models import BacktestResult
+
+    request, artifact, _parquet = _identity_fixture(tmp_path)
+
+    record = _cell_record(request)
+
+    assert record["status"] == "skipped_existing"
+    assert record["reused_unpinned"] is True
+    persisted = BacktestResult.load(artifact)
+    assert persisted.meta.data["reused_unpinned"] is True
+
+
+def test_grid_summary_counts_reused_unpinned_cells(tmp_path, monkeypatch):
+    """The row marker must reach ``grid_summary.json``: a resumed grid
+    whose only cell is a pre-routing artifact reports
+    ``reused_unpinned_cells=1``, not zero unpinned cells."""
+    request, _artifact, _parquet = _identity_fixture(tmp_path)
+    monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda s: None)
+
+    summary = run_backtest_grid(
+        strategy=request.strategy,
+        symbols=["AAPL"],
+        timeframes=["1d"],
+        start="2024-01-01",
+        end="2024-01-05",
+        engine="native",
+        capital=10_000.0,
+        risk_pct=0.01,
+        output_dir=bg.Path(request.output_dir),
+        data_dir=request.data_dir,
+        skip_existing=True,
+        save_sqlite=False,
+    )
+
+    assert summary["reused_unpinned_cells"] == 1
+    assert summary["runs"][0]["reused_unpinned"] is True
+    # A marker-carrying or routed artifact must NOT be double-counted.
+    assert summary["pin_fallback_cells"] == 0
+    assert summary["spec_inexpressible_cells"] == 0
+    assert summary["subprocess_unpinned_cells"] == 0
+
+
+def test_subprocess_cell_is_marked_unpinned(monkeypatch, tmp_path):
+    """The subprocess path never attempts ``cell_job_spec`` — every such
+    cell ran without a manifest pin BY REQUESTED MODE, so its row AND its
+    artifact carry ``subprocess_unpinned`` (kept distinct from
+    ``spec_inexpressible`` so --subprocess grids cannot mask genuinely
+    inexpressible cells)."""
+    from shared.models import BacktestMeta, BacktestResult
+
+    request, artifact, _parquet = _identity_fixture(tmp_path, stamp=False)
+    artifact.unlink()
+    output_dir = bg.Path(request.output_dir)
+
+    def fake_run(cmd, **kwargs):
+        BacktestResult(
+            meta=BacktestMeta(
+                id=bg.build_run_id(request.strategy, "AAPL", "1d"),
+                created_at="2024-01-06T00:00:00+00:00",
+                engine="native",
+                strategies=["demo"],
+                backtest_start="2024-01-01",
+                backtest_end="2024-01-05",
+                initial_capital=10_000.0,
+                data={"symbols": ["AAPL"], "timeframes": ["1d"]},
+            ),
+            trades=[],
+            equity_curve=[],
+            stats={},
+        ).save(artifact)
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="ok")
+
+    monkeypatch.setattr("runner.backtest_grid.subprocess.run", fake_run)
+    monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda s: None)
+
+    result = bg.run_one_backtest(
+        strategy=request.strategy,
+        symbol=request.symbol,
+        timeframe=request.timeframe,
+        start=request.start,
+        end=request.end,
+        engine=request.engine,
+        capital=request.capital,
+        risk_pct=request.risk_pct,
+        max_position_exposure_pct=request.max_position_exposure_pct,
+        max_leverage=request.max_leverage,
+        intrabar_resolution=request.intrabar_resolution,
+        params=request.params,
+        output_dir=output_dir,
+        data_dir=request.data_dir,
+        timeout_seconds=30,
+        skip_existing=False,
+        use_subprocess=True,
+        save_sqlite=False,
+    )
+
+    assert result["status"] == "ok", result.get("error")
+    assert result["subprocess_unpinned"] is True
+    assert "spec_inexpressible" not in result
+    persisted = BacktestResult.load(artifact)
+    assert persisted.meta.data["subprocess_unpinned"] is True
+    assert persisted.meta.data["grid_identity"]
 
 
 def test_in_process_cell_stamps_its_identity(monkeypatch, tmp_path):

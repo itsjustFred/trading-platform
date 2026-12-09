@@ -289,9 +289,9 @@ close), and applies live's two breakers:
   which a backtest has no equivalent of.
 
 A breach refuses NEW entries only — exits are never blocked; on a NEW
-latch every pending entry order still resting is cancelled (the same
-thing live does once #562 lands — live cancels resting pending entries
-on a breaker trip and on PAUSED) while positions stay open. Because the
+latch every pending entry order still resting is cancelled — live now
+cancels resting pending entries on a breaker trip and on PAUSED — while
+positions stay open. Because the
 observation runs after the bar's fills, an order that triggered on the
 trip bar keeps its fill — live's fills likewise precede the poll that
 trips — and only what is still resting afterwards is dropped. Breach
@@ -512,6 +512,36 @@ so a crash mid-write never leaves a partial file behind.
   when the set aborts, so a partial result tree is never left unindexed.
   `run_jobs` deduplicates jobs on their full canonical payload across all
   input specs: two specs expanding to an identical single job run once.
+
+Grid/matrix cell artifacts are a special case: a cell routed through
+`run_job` persists this same `result.json` shape, so its `meta.data`
+carries strictly MORE provenance keys than a legacy-path cell artifact —
+`pnl_basis`, `risk_config`, `execution_context`, `job_spec` (with the
+`manifest_sha_scope` note) and universe provenance. Cell consumers must
+not assume key-set equality across routed and legacy cells in one grid;
+the venue-context keys inside `execution_context` are stripped before
+the cell's stats are computed so both paths annualise identically.
+
+This holds for in-process grids only. A `--subprocess` cell runs through
+`runner.cli`, which writes `execution_context` under the full CLI
+persisted-meta contract — venue keys (`data_dir`, `data_source`) intact,
+no strip is applied — so a subprocess cell annualises Sharpe/Sortino
+under the manifest asset class where a routed in-process cell falls back
+to the symbol-shape heuristics the legacy path uses. Such cells are
+stamped `subprocess_unpinned` (below), so a consumer can tell them
+apart; #596 tracks the deliberate reconciliation.
+
+Routing provenance is what lets a grid summary count its unpinned
+cells: `pin_fallback`, `spec_inexpressible` (with the reason the spec
+refused — `store_fault`, `data_shape`, `engine_not_expressible`,
+`strategy_unresolvable`, `window_unparseable` or `spec_invalid` — on
+`spec_inexpressible_reason`) and `subprocess_unpinned` are stamped on
+the cell row AND the artifact. A `--resume`d artifact carrying none of
+them and no `job_spec` predates routing: it ran with no manifest pin
+and no `fills: bid_ask` enforcement, so the reused row is stamped
+`reused_unpinned` (and the artifact re-stamped) and the grid summary
+counts it under `reused_unpinned_cells` rather than reporting the
+cell as pinned.
 
 ## Viewer dispatch (#556)
 
