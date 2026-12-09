@@ -38,7 +38,7 @@ def _stubbed_paths() -> Iterator[None]:
 
     with (
         patch.object(Path, "exists", lambda self: False),
-        patch.object(Path, "mkdir", lambda self, *a, **kw: None),
+        patch.object(Path, "mkdir", return_value=None),
         patch.object(Path, "open", _fake_open),
     ):
         yield
@@ -53,7 +53,8 @@ class _Capture(io.StringIO):
 
 def _load_generator() -> Any:
     spec = importlib.util.spec_from_file_location("matrix_grid_overview_under_test", str(SCRIPT))
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     with _stubbed_paths():
         spec.loader.exec_module(module)
@@ -85,7 +86,8 @@ def test_generated_at_has_no_double_offset() -> None:
 def test_the_written_artifact_carries_the_same_stamp() -> None:
     """What lands in the artifact file is the stamped overview itself."""
     spec = importlib.util.spec_from_file_location("matrix_grid_overview_written", str(SCRIPT))
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     written = _Capture()
 
@@ -94,7 +96,7 @@ def test_the_written_artifact_carries_the_same_stamp() -> None:
 
     with (
         patch.object(Path, "exists", lambda self: False),
-        patch.object(Path, "mkdir", lambda self, *a, **kw: None),
+        patch.object(Path, "mkdir", return_value=None),
         patch.object(Path, "open", _fake_open),
     ):
         spec.loader.exec_module(module)
@@ -128,10 +130,117 @@ def test_the_stamp_comes_from_utc_not_the_machine_clock() -> None:
             return datetime(2026, 11, 20, 22, 13, 5, tzinfo=tz)
 
     spec = importlib.util.spec_from_file_location("matrix_grid_overview_utc_clock", str(SCRIPT))
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     with _stubbed_paths(), patch("datetime.datetime", _RecordingDatetime):
         spec.loader.exec_module(module)
 
     assert seen == [timezone.utc]
     assert module.overview["generated_at"] == "2026-11-20T22:13:05Z"
+
+
+def test_failed_cells_emit_null_metrics_not_zero() -> None:
+    """A cell that never measured a metric stores null, not a fabricated 0.
+
+    ``runner/backtest_grid.py`` failed cells carry no metric keys; the
+    overview must keep them null so the artifact cannot print "+0.00%"
+    beside the cell's other em-dashes, and ``build_summary`` must refuse to
+    fold an unmeasured cell into ``total_pnl`` as a zero (G22).
+    """
+    report = json.dumps(
+        {
+            "strategies": [
+                {
+                    "strategy": "strat_a",
+                    "status": "done",
+                    "ok": 1,
+                    "failed": 1,
+                    "requested": 2,
+                    "trades": 3,
+                }
+            ],
+            "started_at": None,
+            "updated_at": None,
+        }
+    )
+    grid = json.dumps(
+        {
+            "capital": 100000,
+            "matrix_csv": "grid.csv",
+            "runs": [
+                {
+                    "symbol": "EURUSD",
+                    "timeframe": "H1",
+                    "status": "failed",
+                    "returncode": 1,
+                    "run_id": "r-fail",
+                },
+                {
+                    "symbol": "GBPUSD",
+                    "timeframe": "H1",
+                    "status": "ok",
+                    "returncode": 0,
+                    "run_id": "r-ok",
+                    "total_pnl": 100.0,
+                    "net_profit_pct": 0.1,
+                    "sharpe": 1.0,
+                    "total_trades": 3,
+                },
+            ],
+        }
+    )
+    written = _Capture()
+    spec = importlib.util.spec_from_file_location(
+        "matrix_grid_overview_failed_cells", str(SCRIPT)
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+
+    def _fake_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if "w" in mode:
+            return written
+        if self.name == "grid_summary.json":
+            return io.StringIO(grid)
+        return io.StringIO(report)
+
+    with (
+        patch.object(
+            Path, "exists", lambda self: self.name == "grid_summary.json"
+        ),
+        patch.object(Path, "mkdir", return_value=None),
+        patch.object(Path, "open", _fake_open),
+    ):
+        spec.loader.exec_module(module)
+
+    rows = {(row["symbol"], row["timeframe"]): row for row in module.overview["rows"]}
+    failed = rows[("EURUSD", "H1")]
+    for key in (
+        "total_pnl",
+        "net_profit_pct",
+        "sharpe",
+        "cagr",
+        "max_drawdown_pct",
+        "win_rate",
+        "total_trades",
+    ):
+        assert failed[key] is None, f"failed cell must keep {key} unknown"
+
+    summary = module.overview["strategy_summaries"][0]
+    assert summary["total_pnl"] is None, (
+        "one unmeasured cell must make the strategy total unknown, not a "
+        "sum of the measured subset"
+    )
+    assert summary["total_trades"] is None, (
+        "one unmeasured cell must make the trade count unknown, not a "
+        "count of the measured subset"
+    )
+
+
+def test_as_float_rejects_bool() -> None:
+    """A boolean is not a measurement: as_float must not read True as 1.0."""
+    module = _load_generator()
+
+    assert module.as_float(True) is None
+    assert module.as_float(False) is None

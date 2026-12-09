@@ -14,6 +14,7 @@ import math
 import os
 import shutil
 import tempfile
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pandas as pd
@@ -158,16 +159,67 @@ def two_sided_ohlcv_frame(bid: pd.DataFrame, *, spread: float = 0.02) -> pd.Data
     )
 
 
+def write_two_source_dataset(
+    data_dir,
+    symbol: str,
+    windows: Mapping[str, tuple[str, int]],
+    closes_by_source: Mapping[str, Sequence[float]] | None = None,
+    *,
+    timeframe: str = "1d",
+    asset_class: str = "equities",
+) -> dict[str, Path]:
+    """Store ``symbol`` under two sources whose selection rules disagree.
+
+    ``alpaca`` sorts first by path while ``selection_rank`` prefers
+    ``dukascopy``, so callers that must pick "the dataset the engines load"
+    can tell the two rules apart with one fixture. ``windows`` maps each
+    source to a ``(start, periods)`` daily window; ``closes_by_source`` pins
+    each source's close series (same length as its window) so the loaded
+    data itself identifies the winning source — a flat close is used when
+    omitted.
+
+    Returns the written paths keyed by source.
+    """
+    written: dict[str, Path] = {}
+    for source, (start, periods) in windows.items():
+        stamps = pd.date_range(start, periods=periods, freq="D", tz="UTC")
+        if closes_by_source is None:
+            closes: Sequence[float] = [100.0] * periods
+        else:
+            closes = closes_by_source[source]
+            assert len(closes) == len(stamps), (
+                f"{source}: {len(closes)} closes for {len(stamps)} bars"
+            )
+        written[source] = write_ohlcv(
+            data_dir,
+            symbol,
+            pd.DataFrame(
+                {
+                    "timestamp": stamps,
+                    "open": list(closes),
+                    "high": [value + 1.0 for value in closes],
+                    "low": [value - 1.0 for value in closes],
+                    "close": list(closes),
+                    "volume": [1000.0] * len(stamps),
+                }
+            ),
+            timeframe=timeframe,
+            source=source,
+            asset_class=asset_class,
+        )
+    return written
+
+
 def write_ohlcv(
     data_dir, symbol: str, frame: pd.DataFrame, *, timeframe: str = "1h",
     source: str = "test_source", asset_class: str = "equities",
-) -> None:
+) -> Path:
     """Write ``frame`` as the OHLCV dataset for ``symbol`` under ``data_dir``.
 
     Routes through ``ohlcv_store.write_frame`` so fixtures land in the
     manifest layout (``ohlcv/<source>/<SYMBOL>/<SYMBOL>_<TF>.parquet``).
     The frame is normalised to the store's write contract first — sorted,
-    unique, UTC timestamps.
+    unique, UTC timestamps. Returns the written parquet path.
     """
     from shared import ohlcv_store
 
@@ -181,7 +233,7 @@ def write_ohlcv(
         prepared = prepared.sort_values("timestamp").drop_duplicates(
             subset=["timestamp"], keep="last"
         )
-    ohlcv_store.write_frame(
+    return ohlcv_store.write_frame(
         data_dir, source, symbol, timeframe, prepared, asset_class=asset_class
     )
 

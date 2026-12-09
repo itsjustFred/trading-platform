@@ -34,6 +34,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from runner.engines import native_adapter, pynecore_adapter
 from runner.engines.base import BacktestConfig
 from runner.engines.contract import (
     EngineStatsKeys,
@@ -69,6 +70,7 @@ from runner.stats import compute_stats
 from shared.models import Trade, TradeExit
 from tests.conftest import sandboxed_env
 from tests.helpers import with_zero_fees
+from tests.helpers import write_ohlcv as write_ohlcv_fixture
 
 # ─── Shared fixture builders ─────────────────────────────────────────────────
 
@@ -116,10 +118,13 @@ def _deterministic_ohlcv(
 
 
 def _write_ohlcv(data_dir: Path, symbol: str, timeframe: str, frame: pd.DataFrame) -> Path:
-    from shared import ohlcv_store
-
-    return ohlcv_store.write_frame(
-        data_dir, "test_source", symbol, timeframe, frame, asset_class="equities"
+    return write_ohlcv_fixture(
+        data_dir,
+        symbol,
+        frame,
+        timeframe=timeframe,
+        source="test_source",
+        asset_class="equities",
     )
 
 
@@ -180,6 +185,42 @@ def test_contract_document_exists_and_covers_required_facets():
 
 
 # ─── Date filter convention (F9) ─────────────────────────────────────────────
+
+
+class TestEngineNoDataContracts:
+    """The unified loader seam must hand the engines their no-data contracts.
+
+    ``load_dataset`` returns ``(None, empty frame)`` on a miss, and the
+    adapters must turn that into their documented "no data" values instead
+    of feeding callers an empty frame they may not check.
+    """
+
+    def test_native_load_ohlcv_has_no_data_for_missing_symbol(self, tmp_path: Path):
+        assert (
+            native_adapter.load_ohlcv(tmp_path, "NOSTORE", "1h", "2024-01-01", "2024-01-31")
+            is None
+        )
+
+    def test_native_load_ohlcv_has_no_data_when_the_filter_empties_the_frame(
+        self, tmp_path: Path
+    ):
+        """Bars exist, but outside the requested window: the engine must get
+        ``None`` rather than an empty frame (a zero-bar backtest would look
+        like a traded strategy that never signalled)."""
+        frame = _deterministic_ohlcv(periods=24, freq="h")  # 2024-01-01 .. 2024-01-24
+        _write_ohlcv(tmp_path, "PARITY", "1h", frame)
+
+        assert (
+            native_adapter.load_ohlcv(
+                tmp_path, "PARITY", "1h", "2024-02-01", "2024-02-28"
+            )
+            is None
+        )
+
+    def test_pynecore_load_ohlcv_has_no_data_for_missing_symbol(self, tmp_path: Path):
+        assert pynecore_adapter._load_ohlcv(
+            tmp_path, "NOSTORE", "1h", "2024-01-01", "2024-01-31"
+        ) == (None, None)
 
 
 class TestDateFilterConvention:

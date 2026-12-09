@@ -38,6 +38,7 @@ from runner.job import (
 )
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared import ohlcv_store
+import shared.backtest_store
 from shared.models import BacktestResult, IndicatorSeries
 from shared.strategy_registry import DEFAULT_STRATEGIES_DIR
 from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
@@ -667,8 +668,12 @@ def test_run_spec_backtest_refuses_internal_gaps_without_saving(
     spec_path = _write_spec_file(spec, tmp_path / "job.json")
     backtests_dir = tmp_path / "backtests"
     saved: list[BacktestResult] = []
+    # The store owns the artifact+SQLite pair, so the spy sits on the store's
+    # own write - the name job_viewer no longer binds.
     monkeypatch.setattr(
-        job_viewer, "save_result_to_sqlite", lambda result: saved.append(result)
+        shared.backtest_store,
+        "save_result_to_sqlite",
+        lambda result, **_kwargs: saved.append(result),
     )
 
     with pytest.raises(RuntimeError, match="internal gaps"):
@@ -776,8 +781,12 @@ def test_run_spec_backtest_persists_viewer_contract(store, tmp_path, monkeypatch
     backtests_dir = tmp_path / "backtests"
     monkeypatch.setattr(job_viewer, "BACKTESTS_DIR", backtests_dir)
     saved: list[Any] = []
+    # The store owns the artifact+SQLite pair, so the spy sits on the store's
+    # own write - the name job_viewer no longer binds.
     monkeypatch.setattr(
-        job_viewer, "save_result_to_sqlite", lambda result: saved.append(result)
+        shared.backtest_store,
+        "save_result_to_sqlite",
+        lambda result, **_kwargs: saved.append(result),
     )
 
     with _capture_runner_logs() as records:
@@ -822,7 +831,9 @@ def test_run_spec_backtest_progress_stdout(store, tmp_path, monkeypatch, capsys)
     spec_path = _write_spec_file(spec, tmp_path / "job.json")
 
     monkeypatch.setattr(job_viewer, "BACKTESTS_DIR", tmp_path / "backtests")
-    monkeypatch.setattr(job_viewer, "save_result_to_sqlite", lambda result: None)
+    monkeypatch.setattr(
+        shared.backtest_store, "save_result_to_sqlite", lambda *_a, **_kw: None
+    )
 
     job_viewer.run_spec_backtest(
         spec_path,
@@ -914,7 +925,9 @@ def test_run_spec_backtest_forwards_progress_callback(store, tmp_path, monkeypat
     assert spec is not None
     spec_path = _write_spec_file(spec, tmp_path / "job.json")
     monkeypatch.setattr(job_viewer, "BACKTESTS_DIR", tmp_path / "backtests")
-    monkeypatch.setattr(job_viewer, "save_result_to_sqlite", lambda result: None)
+    monkeypatch.setattr(
+        shared.backtest_store, "save_result_to_sqlite", lambda *_a, **_kw: None
+    )
 
     seen: dict[str, Any] = {}
     original_run = NativeAdapter.run
@@ -951,7 +964,9 @@ def test_run_spec_backtest_strips_indicators(store, tmp_path, monkeypatch):
     assert spec is not None
     spec_path = _write_spec_file(spec, tmp_path / "job.json")
     monkeypatch.setattr(job_viewer, "BACKTESTS_DIR", tmp_path / "backtests")
-    monkeypatch.setattr(job_viewer, "save_result_to_sqlite", lambda result: None)
+    monkeypatch.setattr(
+        shared.backtest_store, "save_result_to_sqlite", lambda *_a, **_kw: None
+    )
 
     real_load = BacktestResult.load.__func__
 
@@ -1041,7 +1056,9 @@ def test_job_viewer_main_cli(store, tmp_path, monkeypatch, capsys):
     spec_path = _write_spec_file(spec, tmp_path / "job.json")
 
     monkeypatch.setattr(job_viewer, "BACKTESTS_DIR", tmp_path / "backtests")
-    monkeypatch.setattr(job_viewer, "save_result_to_sqlite", lambda result: None)
+    monkeypatch.setattr(
+        shared.backtest_store, "save_result_to_sqlite", lambda *_a, **_kw: None
+    )
 
     with _capture_runner_logs() as records:
         rc = job_viewer.main(
@@ -1063,6 +1080,106 @@ def test_job_viewer_main_cli(store, tmp_path, monkeypatch, capsys):
     assert rc == 0
     out = capsys.readouterr().out
     assert "PROGRESS:" in out
+    assert any(
+        record.getMessage().startswith("Saved to: ") for record in records
+    )
+
+
+def test_job_viewer_persists_through_the_store(store, tmp_path, monkeypatch):
+    """The job-path child must write through ``shared.backtest_store``, not
+    its own artifact+SQLite pair (S04: one writer, one error rule).
+
+    Spying on the store's ``save`` is the point: a regression that goes back
+    to ``result.save`` + ``save_result_to_sqlite`` here would leave the spy
+    empty. It also pins that a failing SQLite half warns instead of failing a
+    run that already wrote its artifact.
+    """
+    import runner.job_viewer as job_viewer
+    from runner.job_viewer import viewer_job_spec
+
+    data_root, _sha = store
+    spec = viewer_job_spec(
+        _request(parameters={**_VIEWER_PARAMS, "fee_rate": 0.001}),
+        data_dir=data_root,
+    )
+    assert spec is not None
+    spec_path = _write_spec_file(spec, tmp_path / "job.json")
+
+    backtests_dir = tmp_path / "backtests"
+    monkeypatch.setattr(job_viewer, "BACKTESTS_DIR", backtests_dir)
+    store_saves: list[Any] = []
+    real_save = shared.backtest_store.save
+
+    def spy_save(result, **kwargs):
+        written = real_save(result, **kwargs)
+        store_saves.append((result, written))
+        return written
+
+    monkeypatch.setattr(shared.backtest_store, "save", spy_save)
+
+    with _capture_runner_logs() as records:
+        output_path = job_viewer.run_spec_backtest(
+            spec_path,
+            name="example_sma",
+            data_dir=data_root,
+            backtests_dir=backtests_dir,
+            strategies_dir=DEFAULT_STRATEGIES_DIR,
+            progress_stdout=False,
+        )
+
+    assert len(store_saves) == 1, "the job-path child must persist via the store"
+    result, written = store_saves[0]
+    assert result.meta.id.startswith("native-")
+    assert written == output_path
+    assert output_path.is_file()
+    # The row is in the database too, which is the store's second half.
+    assert shared.backtest_store.load_backtest_result(result.meta.id) is not None
+
+
+def test_job_viewer_survives_a_sqlite_persist_failure(store, tmp_path, monkeypatch):
+    """A locked SQLite must not fail a job-path run that wrote its artifact.
+
+    Same rule as ``runner.cli`` and the grid: the artifact is on disk, so the
+    typed error is warned about and the run completes. The viewer's finish
+    path imports the row afterwards.
+    """
+    import runner.job_viewer as job_viewer
+    from runner.job_viewer import viewer_job_spec
+
+    data_root, _sha = store
+    spec = viewer_job_spec(
+        _request(parameters={**_VIEWER_PARAMS, "fee_rate": 0.001}),
+        data_dir=data_root,
+    )
+    assert spec is not None
+    spec_path = _write_spec_file(spec, tmp_path / "job.json")
+
+    backtests_dir = tmp_path / "backtests"
+    monkeypatch.setattr(job_viewer, "BACKTESTS_DIR", backtests_dir)
+    real_save = shared.backtest_store.save
+
+    def save_without_sqlite(result, **kwargs):
+        kwargs["sqlite"] = False
+        written = real_save(result, **kwargs)
+        raise shared.backtest_store.BacktestSqlitePersistError("database is locked")
+
+    monkeypatch.setattr(shared.backtest_store, "save", save_without_sqlite)
+
+    with _capture_runner_logs() as records:
+        output_path = job_viewer.run_spec_backtest(
+            spec_path,
+            name="example_sma",
+            data_dir=data_root,
+            backtests_dir=backtests_dir,
+            strategies_dir=DEFAULT_STRATEGIES_DIR,
+            progress_stdout=False,
+        )
+
+    assert output_path.is_file()
+    assert any(
+        record.levelname == "WARNING" and "database is locked" in record.getMessage()
+        for record in records
+    )
     assert any(
         record.getMessage().startswith("Saved to: ") for record in records
     )

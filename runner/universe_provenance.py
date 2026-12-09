@@ -383,11 +383,12 @@ def observe_symbol_coverage(
 ) -> dict[str, SymbolCoverage | None]:
     """Read each symbol's stored bar bounds, or None when they cannot be read.
 
-    Reads only parquet metadata (row-group statistics, with a boundary-row
-    fallback already implemented in :mod:`data_tools.auto_download`), so this
-    stays cheap for a full index-sized universe. A symbol with no frame, an
-    unreadable frame, or a source filter that matches nothing is reported as
-    ``None`` — "unknown", never "listed later".
+    Reads only parquet metadata (row-group statistics via
+    :func:`shared.ohlcv_store.timestamp_bounds`, which returns ``None`` when a
+    file's statistics are incomplete), so this stays cheap for a full
+    index-sized universe. A symbol with no frame, an unreadable frame, or a
+    source filter that matches nothing is reported as ``None`` — "unknown",
+    never "listed later".
     """
     from shared import ohlcv_store
 
