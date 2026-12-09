@@ -968,29 +968,29 @@ class InternalStrategyRunner:
             # the last blocking wait, immediately before the broker call: a
             # shutdown requested while queued on the lock must still refuse
             # the cancel, not slip through on a verdict taken before the wait.
-            async with account_order_placement(str(deployment.account_id)):
-                async with _mutation_gate_or_admit(
-                    self._mutation_gate
-                ) as may_mutate:
-                    if not may_mutate:
-                        # The cancel is skipped, not failed: the exit is
-                        # refused by the same stop flag; the refs keep
-                        # resting until the next start - say so, or a late
-                        # fill opens a lot nothing records.
-                        logger.warning(
-                            "Internal strategy exit skipped cancelling "
-                            "still-working entry orders: shutdown was "
-                            "requested before the mutation gate admitted",
-                            extra={
-                                "data": {
-                                    "deployment_id": deployment_id,
-                                    "symbol": symbol,
-                                    "refs": sorted(refs, key=str),
-                                }
-                            },
-                        )
-                        return set()
-                    outcome = await adapter.cancel_orders(refs, symbol=symbol)
+            async with (
+                account_order_placement(str(deployment.account_id)),
+                _mutation_gate_or_admit(self._mutation_gate) as may_mutate,
+            ):
+                if not may_mutate:
+                    # The cancel is skipped, not failed: the exit is
+                    # refused by the same stop flag; the refs keep
+                    # resting until the next start - say so, or a late
+                    # fill opens a lot nothing records.
+                    logger.warning(
+                        "Internal strategy exit skipped cancelling "
+                        "still-working entry orders: shutdown was "
+                        "requested before the mutation gate admitted",
+                        extra={
+                            "data": {
+                                "deployment_id": deployment_id,
+                                "symbol": symbol,
+                                "refs": sorted(refs, key=str),
+                            }
+                        },
+                    )
+                    return set()
+                outcome = await adapter.cancel_orders(refs, symbol=symbol)
         except Exception as exc:  # except-kind: money-decision
             logger.exception(
                 "Internal strategy exit could not cancel the deployment's "
@@ -1150,32 +1150,32 @@ class InternalStrategyRunner:
         account_id = str(deployment.account_id)
         deployment_id = str(deployment.id)
         try:
-            async with account_order_placement(account_id):
-                async with _mutation_gate_or_admit(
-                    self._mutation_gate
-                ) as may_mutate:
-                    if not may_mutate:
-                        logger.warning(
-                            "Internal strategy %s skipped cancelling resting "
-                            "pending entries: shutdown was requested before "
-                            "the mutation gate admitted; the refs keep "
-                            "resting until the next start",
-                            what,
-                            extra={
-                                "data": {
-                                    "deployment_id": deployment_id,
-                                    "symbols": sorted(by_symbol),
-                                }
-                            },
-                        )
-                        return None
-                    _attempted, clean = await sweep_pending_entry_cancels(
-                        account_id,
-                        adapter,
-                        by_symbol,
-                        deployment_id=deployment_id,
+            async with (
+                account_order_placement(account_id),
+                _mutation_gate_or_admit(self._mutation_gate) as may_mutate,
+            ):
+                if not may_mutate:
+                    logger.warning(
+                        "Internal strategy %s skipped cancelling resting "
+                        "pending entries: shutdown was requested before "
+                        "the mutation gate admitted; the refs keep "
+                        "resting until the next start",
+                        what,
+                        extra={
+                            "data": {
+                                "deployment_id": deployment_id,
+                                "symbols": sorted(by_symbol),
+                            }
+                        },
                     )
-                    return clean
+                    return None
+                _attempted, clean = await sweep_pending_entry_cancels(
+                    account_id,
+                    adapter,
+                    by_symbol,
+                    deployment_id=deployment_id,
+                )
+                return clean
         except AccountOrderLockTimeoutError as exc:
             logger.exception(
                 "Pending-entry cancel refused: the account's "
@@ -1508,30 +1508,30 @@ class InternalStrategyRunner:
             # the last blocking wait, immediately before the broker call: a
             # shutdown requested while queued on the lock must still refuse
             # the cancel, not slip through on a verdict taken before the wait.
-            async with account_order_placement(str(deployment.account_id)):
-                async with _mutation_gate_or_admit(
-                    self._mutation_gate
-                ) as may_mutate:
-                    if not may_mutate:
-                        # Refused only once a stop was requested: nothing was
-                        # cancelled and no ref is marked retired — they keep
-                        # resting at the broker until the next start.
-                        logger.warning(
-                            "Internal strategy %s skipped cancelling pending "
-                            "entry orders: shutdown was requested before the "
-                            "mutation gate admitted; the refs keep resting "
-                            "until the next start",
-                            what,
-                            extra={
-                                "data": {
-                                    "deployment_id": deployment_id,
-                                    "symbol": symbol,
-                                    "refs": sorted(refs, key=str),
-                                }
-                            },
-                        )
-                        return None
-                    return await _cancel()
+            async with (
+                account_order_placement(str(deployment.account_id)),
+                _mutation_gate_or_admit(self._mutation_gate) as may_mutate,
+            ):
+                if not may_mutate:
+                    # Refused only once a stop was requested: nothing was
+                    # cancelled and no ref is marked retired — they keep
+                    # resting at the broker until the next start.
+                    logger.warning(
+                        "Internal strategy %s skipped cancelling pending "
+                        "entry orders: shutdown was requested before the "
+                        "mutation gate admitted; the refs keep resting "
+                        "until the next start",
+                        what,
+                        extra={
+                            "data": {
+                                "deployment_id": deployment_id,
+                                "symbol": symbol,
+                                "refs": sorted(refs, key=str),
+                            }
+                        },
+                    )
+                    return None
+                return await _cancel()
         except Exception as exc:  # except-kind: money-decision
             logger.exception(
                 f"Internal strategy {what} could not cancel pending entry "

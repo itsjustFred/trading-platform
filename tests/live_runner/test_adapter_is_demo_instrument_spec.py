@@ -408,7 +408,8 @@ def test_disconnect_adapter_counts_a_raising_implementation_as_failed(
             is False
         )
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert errors and "cannot be verified closed" in errors[0].getMessage()
+    assert errors
+    assert "cannot be verified closed" in errors[0].getMessage()
 
 
 def test_disconnect_adapter_keeps_a_transient_failure_at_warning(
