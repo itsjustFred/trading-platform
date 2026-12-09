@@ -785,6 +785,13 @@ class BaseLiveAdapter(ABC):
         adapter without the method as a FAILED disconnect - never a clean
         one. An implementation that raises ``NotImplementedError`` is a
         contract violation and counts as a failed disconnect too.
+
+        A correct implementation releases everything the session opened:
+        stop websocket/data streams, drop REST and websocket client
+        references, clear cached broker state (symbol properties, order
+        mappings), and mark the adapter disconnected/authenticated flags
+        accordingly — the daemon's disconnect phase is the last chance to
+        close the broker session before the process exits.
         """
         raise NotImplementedError(f"{type(self).__name__} cannot disconnect")
 
