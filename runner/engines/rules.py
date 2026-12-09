@@ -173,10 +173,9 @@ def resolve_loss_breaker_rule(
     (0, 1]; the values are re-parsed through ``shared.loss_breaker``'s
     strict parsers so a config that bypassed validation fails the same
     way live's env/config path does. ONE resolver for every scope that
-    applies the rule — each ``TradeEngine``'s per-symbol (deployment)
-    breaker and ``NativeAdapter``'s account scope on the shared-equity
-    replay (#603) — so the two scopes cannot drift on what the same
-    config means.
+    applies the rule — a single-symbol ``TradeEngine``'s own breaker and
+    ``NativeAdapter``'s account scope on the shared-equity replay (#603)
+    — so the two cannot drift on what the same config means.
     """
     limits = LossBreakerLimits(
         enabled=strict_bool(

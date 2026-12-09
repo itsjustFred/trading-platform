@@ -9,11 +9,10 @@ This module pins the account-level breaker #603 adds: on a multi-symbol
 native run the adapter replays the shared-equity (portfolio) mark-to-market
 curve — the same basis the multi-symbol reporting equity uses — through the
 same ``shared.loss_breaker`` state machine live's ``account:<id>`` scope
-runs, and feeds the resulting gate back into every symbol's engine. Live
-parity is BOTH scopes: each symbol engine keeps its per-symbol
-(deployment-scope) breaker AND the account scope gates entries account-wide
-— an entry is refused when either scope is breached, exactly like live's
-``refuse_entry_if_loss_breaker_tripped`` checking account then deployment.
+runs, and feeds the resulting gate back into every symbol's engine. A
+multi-symbol backtest is ONE deployment on one account, so live's
+deployment and account scopes both measure that portfolio curve: it is the
+only gate, and the per-symbol engines' own series do not gate (#634 B1).
 """
 
 import pandas as pd
@@ -1016,3 +1015,31 @@ def test_a_many_latch_month_converges_past_the_old_pass_cap(tmp_path, monkeypatc
     assert account["trips"] >= 10
     # The published trips are the converged (last) schedule's.
     assert account["trips"] == passes[-1].trips
+
+
+# AAA falls 10 % while BBB rises 10 % over the same hours of one UTC day.
+_FALL_TO_90 = [100.0] * 2 + [99.0 - k for k in range(10)] + [90.0] * 40
+_RISE_TO_110 = [100.0] * 2 + [101.0 + k for k in range(10)] + [110.0] * 40
+
+
+def test_a_symbol_loss_the_account_offsets_never_gates_a_multi_symbol_run(tmp_path):
+    # Live's deployment is ONE strategy across all its symbols, so its
+    # deployment scope is the portfolio curve, not each symbol's (#634 B1,
+    # maintainer decision (a)). Run alone, AAA's loss trips a 2 % daily
+    # breaker; run next to BBB's offsetting gain the account never breaches,
+    # and nothing may be refused — the per-symbol series only observe.
+    _write_symbol(tmp_path, "AAA", _frame(_FALL_TO_90))
+    _write_symbol(tmp_path, "BBB", _frame(_RISE_TO_110))
+    rules = {"loss_breaker": {"daily_loss_fraction": 0.02}}
+    alone = _run_adapter(tmp_path, ["AAA"], rules=rules, strategy_src=_STRATEGY_EXIT_DAY2)
+    assert alone.stats[LOSS_BREAKER_TRIPS_KEY] >= 1
+
+    basket = _run_adapter(
+        tmp_path, ["AAA", "BBB"], rules=rules, strategy_src=_STRATEGY_EXIT_DAY2
+    )
+    assert basket.meta.data["rules"]["loss_breaker"]["account"]["trips"] == 0
+    assert basket.stats[LOSS_BREAKER_TRIPS_KEY] == 0
+    assert basket.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 0
+    assert all(
+        trade.exit_reason != "loss_breaker" for trade in basket.trades
+    )

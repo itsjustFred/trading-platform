@@ -259,20 +259,22 @@ class NativeAdapter(EngineAdapter):
             else config.start_date
         )
         # #603: a configured ``rules.loss_breaker`` on a MULTI-symbol run
-        # gets an ACCOUNT scope on top of each engine's per-symbol
-        # (deployment) scope — live refuses a new entry when EITHER scope
-        # is breached. The account equity only exists once every symbol's
-        # trades are known, so the adapter iterates: a probe pass runs
-        # ungated, the shared-equity replay builds the account schedule,
-        # and the engines re-run with that gate injected until the gate's
-        # decisions on the run's own bar timelines reproduce themselves
-        # (a fixed point — see ``gating_signature``). Each pass must agree
-        # with the next for strictly longer (``first_gating_divergence``);
-        # one that does not is a HARD ERROR below, not a last-pass
-        # fallback: there is no self-consistent result to report. Single-symbol runs
-        # keep the per-engine path only: there is no shared equity to hang
-        # an account scope on, and the two scopes would observe the same
-        # curve anyway.
+        # is gated on the ACCOUNT curve only. The run is ONE deployment
+        # (one strategy across its symbols) on one account, so live's
+        # deployment and account scopes both measure the portfolio; each
+        # engine's per-symbol series would measure one symbol against the
+        # full capital and over-trip, so it does not gate (#634 B1). The
+        # account equity only exists once every symbol's trades are known,
+        # so the adapter iterates: a probe pass runs ungated, the
+        # shared-equity replay builds the account schedule, and the engines
+        # re-run with that gate injected until the gate's decisions on the
+        # run's own bar timelines reproduce themselves (a fixed point — see
+        # ``gating_signature``). Each pass must agree with the next for
+        # strictly longer (``first_gating_divergence``); one that does not
+        # is a HARD ERROR below, not a last-pass fallback: there is no
+        # self-consistent result to report. Single-symbol runs keep the
+        # per-engine path only: there the engine's own curve IS the
+        # account curve.
         account_breaker: LossBreakerLimits | None = None
         account_flatten = False
         if rules_config is not None and len(config.symbols) > 1:
@@ -430,6 +432,7 @@ class NativeAdapter(EngineAdapter):
                     progress_end=symbol_end,
                     asset_class=asset_class,
                     account_loss_breaker=account_schedule,
+                    loss_breaker_account_scope_only=account_breaker is not None,
                 )
                 symbol_result = engine.run(data, strategy_module.generate_signals)
                 for rule_name, per_symbol in (
@@ -705,8 +708,9 @@ class NativeAdapter(EngineAdapter):
             parameters=resolved_parameters,
         )
         # #603: the ACCOUNT scope's resolved limits, flatten flag and
-        # latch count sit next to the per-symbol (deployment) scopes under
-        # the same rule name — live reports both scopes for one account.
+        # latch count sit next to the per-symbol entries (``scope:
+        # "account"``: their limits are evaluated on this curve only)
+        # under the same rule name.
         # ``trips`` counts latch KINDS like ``LOSS_BREAKER_TRIPS_KEY``;
         # the engines deliberately do not count account latches into
         # their own stats (the scope is account-wide — a per-engine count

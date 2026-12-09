@@ -309,10 +309,14 @@ even when the breaker is disabled).
 
 Live gates an entry when EITHER scope breaches — the account scope
 (`account:<id>`, broker account equity including unrealized) or the
-deployment scope. A direct multi-symbol `BacktestConfig` run through
-`NativeAdapter` reproduces both: each symbol's engine keeps its
-per-symbol (deployment) breaker AND the adapter evaluates the account
-scope on the shared-equity replay — the same portfolio mark-to-market
+deployment scope (one strategy's P&L across all its symbols). A
+multi-symbol backtest is ONE deployment on one account, so both scopes
+measure the same portfolio curve. A multi-symbol `BacktestConfig` run
+through `NativeAdapter` therefore gates on that curve only: the adapter
+evaluates the account scope on the shared-equity replay, and each
+symbol's engine does NOT gate on its own per-symbol series — one
+symbol's loss that another symbol offsets trips neither live scope
+(#634 B1). The account curve is the same portfolio mark-to-market
 curve the run's reporting equity uses, replayed through the same
 `shared/loss_breaker.py` state machine
 (`runner/engines/account_loss_breaker.py::build_account_loss_breaker_schedule`).
@@ -334,19 +338,18 @@ freshest account observation at or before it — live's gate reads the
 latest equity, never a future one — and a new account latch cancels that
 symbol's resting pending entries and, under `flatten_on_trip`, closes
 its positions at that symbol's first bar at/after the latch, exactly
-like a per-symbol latch. An entry is refused when either scope is
-breached.
+like a single-symbol latch.
 
 The account scope publishes under the same rule name at
 `result.meta.data["rules"]["loss_breaker"]["account"]` (resolved limits,
-`flatten_on_trip`, `trips`) next to the per-symbol entries.
-`loss_breaker_trips` in `result.stats` sums the per-symbol (deployment)
-latches plus the account scope's latch count ONCE — the scope is
-account-wide, so counting it per engine would multiply by the symbol
-count. `loss_breaker_refused_entries` sums every refused entry attempt
-across both scopes and all symbols. Single-symbol runs keep the
-per-engine path only: there is no shared equity to hang an account scope
-on, and the two scopes observe the same curve.
+`flatten_on_trip`, `trips`) next to the per-symbol entries, which carry
+`scope: "account"` (their limits are evaluated on the account curve
+only). `loss_breaker_trips` in `result.stats` is the account scope's
+latch count, counted ONCE — the scope is account-wide, so counting it
+per engine would multiply by the symbol count.
+`loss_breaker_refused_entries` sums the account gate's refused entry
+attempts across all symbols. Single-symbol runs keep the per-engine path
+only: there the engine's own curve IS the account curve.
 
 On a `JobSpec`, `symbols_mode: together` keeps the basket in ONE
 multi-symbol run, so a ruled `together` job gets the account scope above.
@@ -379,11 +382,11 @@ Documented approximations vs live:
   last bar-close mark before the boundary (the previous bar's end-of-bar
   equity) — live would use its last intraday poll before midnight,
   which differs only by the move between that bar's close and the poll.
-- **Scope.** Live gates per account AND per deployment; the backtest
-  reproduces both on a multi-symbol run — the account scope observes the
-  shared-equity replay's mark-to-market curve (one observation per bar
-  timestamp, built from the run's own replayed trades) while each engine
-  keeps its per-symbol series. What stays approximate is the BASIS: the
+- **Scope.** Live gates per account AND per deployment; a backtest run
+  is one deployment on one account, so both are the same curve — on a
+  multi-symbol run the shared-equity replay's mark-to-market curve (one
+  observation per bar timestamp, built from the run's own replayed
+  trades). What stays approximate is the BASIS: the
   account curve values positions at bar closes through
   `runner/engines/mtm_equity.py::build_mark_to_market_curve` (unthinned —
   the reporting thinning would drop flat-at-peak points whose timestamps

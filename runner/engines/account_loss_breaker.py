@@ -12,9 +12,11 @@ This module is the account scope live already runs
 mark-to-market equity — the same basis the multi-symbol reporting curve
 uses — replayed through the SAME ``shared.loss_breaker`` state machine,
 producing a :class:`AccountLossBreakerSchedule` the per-symbol engines
-consult bar-by-bar. Live gates entries when EITHER scope breaches, so a
-multi-symbol ruled run keeps each engine's per-symbol (deployment-scope)
-breaker AND this account gate: an entry is refused when either trips.
+consult bar-by-bar. A multi-symbol backtest is ONE deployment (one strategy
+across all its symbols) on one account, so live's deployment scope and
+account scope both measure this portfolio curve; the per-symbol engines'
+own series only observe and never gate (#634 B1) — one symbol's loss that
+another offsets trips neither live scope.
 
 Gate timing mirrors the per-symbol rule: the schedule is precomputed from
 the run's own trades (the account curve only exists once every symbol

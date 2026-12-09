@@ -293,6 +293,7 @@ class TradeEngine:
         progress_end: float = 90.0,
         asset_class: str = "",
         account_loss_breaker: AccountLossBreakerSchedule | None = None,
+        loss_breaker_account_scope_only: bool = False,
     ):
         self.config = config
         self.symbol = symbol
@@ -487,6 +488,15 @@ class TradeEngine:
         # per latch on THIS symbol's bar timeline.
         self._account_loss_breaker = account_loss_breaker
         self._account_loss_breaker_cursor = -1
+        # #634 B1: on a multi-symbol ``NativeAdapter`` run the backtest is
+        # ONE deployment across all its symbols, so live's deployment scope
+        # is the portfolio curve — exactly what the account schedule above
+        # evaluates. This engine's own per-symbol series would measure one
+        # symbol's P&L against the full capital (over-tripping a symbol
+        # whose loss another symbol offsets), so it neither observes,
+        # gates, latches, cancels nor flattens; only the account schedule
+        # does. The probe pass (schedule ``None``) is therefore ungated.
+        self._loss_breaker_account_scope_only = loss_breaker_account_scope_only
 
     def _resolve_loss_breaker_rule(
         self,
@@ -4253,18 +4263,19 @@ class TradeEngine:
         unusable equity or baseline fails closed, exactly like live's
         ``state_unreadable``.
 
-        #603: on a multi-symbol run TWO scopes gate, exactly like live's
-        ``refuse_entry_if_loss_breaker_tripped`` checking the account
-        scope then the deployment scope — this engine's own per-symbol
-        series (deployment scope) OR the account schedule
-        ``NativeAdapter`` built from the shared-equity replay. Either
-        breach refuses.
+        #603: on a multi-symbol run only the account schedule
+        ``NativeAdapter`` built from the shared-equity replay gates: the
+        run is one deployment on one account, so live's deployment and
+        account scopes both measure that portfolio curve, and this
+        engine's own per-symbol series does not gate (#634 B1).
         """
         account = self._account_loss_breaker
         if account is not None:
             index = account.observation_index_at(row["timestamp"])
             if index is not None and account.refused_at(index):
                 return True
+        if self._loss_breaker_account_scope_only:
+            return False
         limits = self._loss_breaker_limits
         if limits is None or not limits.enabled:
             return False
@@ -4296,6 +4307,8 @@ class TradeEngine:
         self._observe_account_loss_breaker(
             row, i, curve_point_appended=curve_point_appended
         )
+        if self._loss_breaker_account_scope_only:
+            return
         limits = self._loss_breaker_limits
         if limits is None:
             return
@@ -4724,13 +4737,18 @@ class TradeEngine:
             result.stats[contract.LOSS_BREAKER_REFUSED_ENTRIES_KEY] = (
                 self._loss_breaker_refused_entries
             )
+            symbol_entry: dict[str, Any] = {
+                "enabled": limits.enabled,
+                "daily_loss_fraction": limits.daily_loss_fraction,
+                "max_drawdown_fraction": limits.max_drawdown_fraction,
+                "flatten_on_trip": self._loss_breaker_flatten,
+            }
+            if self._loss_breaker_account_scope_only:
+                # Provenance: this symbol's limits are evaluated only on
+                # the account curve (``["account"]``), never on its own.
+                symbol_entry["scope"] = "account"
             result.meta.data.setdefault("rules", {})["loss_breaker"] = {
-                self.symbol: {
-                    "enabled": limits.enabled,
-                    "daily_loss_fraction": limits.daily_loss_fraction,
-                    "max_drawdown_fraction": limits.max_drawdown_fraction,
-                    "flatten_on_trip": self._loss_breaker_flatten,
-                }
+                self.symbol: symbol_entry
             }
         # The CONFIGURED rule set, verbatim: ``meta.data["rules"]`` above
         # carries engine-resolved grids with provenance keys (``sources``,
