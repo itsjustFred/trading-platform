@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from itertools import combinations
 from pathlib import Path
-from typing import Any, Callable, NoReturn
+from typing import Any, Callable, NoReturn, get_args
 from uuid import uuid4
 
 import optuna
@@ -19,6 +19,7 @@ from data_tools.auto_download import ensure_backtest_data, has_sufficient_segmen
 from runner.cli import _detect_date_range
 from runner.engines.base import BacktestConfig
 from runner.engines.native_adapter import NativeAdapter
+from runner.engines.rules import BacktestRuleSet
 from runner.optimization_diagnostics import (
     ThreeWaySplit,
     deflated_sharpe_ratio,
@@ -42,8 +43,9 @@ from runner.universe_provenance import (
     survivorship_bias_diagnostic,
     unknown_universe_provenance,
 )
-from shared import ohlcv_store
+from shared import backtest_store, ohlcv_store
 from shared.atomic_io import write_text_atomically
+from shared.backtest_store import BACKTESTS_DIR
 from shared.constants import DATA_DIR, OPTIMIZATIONS_DIR, normalize_timeframe
 from shared.models import LEGACY_SIGNAL_EXIT_FILL, BacktestResult, resolve_defined_stat
 from shared.strategy_registry import find_strategy_entry
@@ -77,7 +79,6 @@ MAX_CANDIDATE_SYMBOL_UNIVERSES = 256
 NO_TRADE_PENALTY = -1_000_000.0
 NO_TRADE_PENALTY_MINIMIZE = 1_000_000.0
 
-BACKTESTS_DIR = DATA_DIR / "backtests"
 TARGET_METRIC_ALIASES = {
     "sharpe": "sharpe_ratio",
     "sharpe_ratio": "sharpe_ratio",
@@ -2021,10 +2022,23 @@ def _build_diagnostics_payload(
 
 
 def _load_base_backtest(backtest_id: str) -> BacktestResult:
-    path = BACKTESTS_DIR / f"{backtest_id}.trades.json"
-    if not path.exists():
-        raise FileNotFoundError(f"Base backtest {backtest_id!r} not found at {path}")
-    return BacktestResult.load(path)
+    # The id goes through the store's contained id branch — a traversal-shaped
+    # id resolves to None instead of joining a path outside BACKTESTS_DIR.
+    loaded = backtest_store.load(backtest_id, backtests_dir=BACKTESTS_DIR)
+    if loaded is None:
+        resolved = backtest_store.artifact_path(backtest_id, backtests_dir=BACKTESTS_DIR)
+        if resolved is None:
+            # No candidate exists: the id is outside the segment charset, so it
+            # was never loadable even before the store confined these reads.
+            # Say that rather than reporting a missing file, because the fix
+            # is at the boundary that accepted the id (the CLI's --result-id),
+            # not in the corpus.
+            raise FileNotFoundError(
+                f"Base backtest id {backtest_id!r} is not a valid artifact id "
+                "(expected a single segment of [A-Za-z0-9._-])"
+            )
+        raise FileNotFoundError(f"Base backtest {backtest_id!r} not found (looked at {resolved})")
+    return loaded
 
 
 def _resolve_strategy_reference(result: BacktestResult) -> tuple[str, Path, str]:
@@ -2201,7 +2215,107 @@ def _runtime_config_from_base_result(result: BacktestResult) -> dict[str, Any]:
         "allow_fallback_stop": value("allow_fallback_stop", True),
         "reject_missing_stop": value("reject_missing_stop", False),
         "require_explicit_column_roles": value("require_explicit_column_roles", False),
+        # #431: the configured rule set must reach every trial and the OOS
+        # holdout — a snapshot without it would optimise (and promote on) a
+        # rule-FREE run while the base artifact advertised the rule, and the
+        # only trace would be a ``loss_breaker_trips`` key that never
+        # appears. Read back from ``meta.data["rules_config"]``, the
+        # configured ``BacktestRuleSet`` the engine publishes verbatim —
+        # NOT the resolved per-symbol limits under ``meta.data["rules"]``,
+        # whose provenance keys (``sources`` …) ``BacktestRuleSet``
+        # forbids and whose resolved ``None`` overrides would pin a grid
+        # the configuration never chose.
+        **_rules_runtime_entry(result),
     }
+
+
+def _rules_runtime_entry(result: BacktestResult) -> dict[str, Any]:
+    """The ``rules`` runtime-snapshot entry, omitted entirely when unset.
+
+    ``EngineRunRequest.rules`` defaults to ``None``, so a rule-free base
+    must not grow a ``"rules": None`` key — the snapshot stays
+    byte-identical to what a rule-free run published.
+    """
+    rules = _configured_rules_from_base_result(result)
+    return {"rules": rules} if rules is not None else {}
+
+
+def _configured_rules_from_base_result(
+    result: BacktestResult,
+) -> dict[str, Any] | None:
+    """The rule set a base backtest ran under, re-read from its meta.
+
+    ``meta.data["rules_config"]`` — the configured ``BacktestRuleSet``
+    dumped verbatim — is the authoritative source. ``None`` for a
+    rule-free base.
+
+    Legacy artifacts predating ``rules_config`` only carry the resolved
+    per-symbol grids under ``meta.data["rules"]``; those are re-read as
+    a fallback, filtered to each rule model's own fields so provenance
+    keys the models forbid cannot fail ``BacktestRuleSet`` validation.
+
+    A LEGACY block covering more than one symbol is refused, not guessed
+    at: each symbol's grid is RESOLVED from its own instrument spec
+    (``min_volume``/``volume_step`` differ per symbol), so re-reading one
+    of them as the configured rule would size every symbol under the
+    other's grid — a trial configuration no spec ever chose. Refusing
+    names the artifact's age instead.
+    """
+    data = result.meta.data if isinstance(result.meta.data, dict) else {}
+    configured = data.get("rules_config")
+    if isinstance(configured, dict) and configured:
+        return dict(configured)
+    return _configured_rules_from_legacy_meta(data.get("rules"))
+
+
+def _configured_rules_from_legacy_meta(published: object) -> dict[str, Any] | None:
+    """Re-read a pre-``rules_config`` artifact's resolved ``meta.data["rules"]``.
+
+    The per-symbol grids are RESOLVED values (``min_volume``/``volume_step``
+    already resolved from the instrument spec, provenance keys attached),
+    so a re-read can only approximate the configuration: it keeps each rule
+    model's own fields and refuses a block covering more than one symbol.
+    """
+    if not isinstance(published, dict) or not published:
+        return None
+    rules: dict[str, Any] = {}
+    for rule_name, per_symbol in published.items():
+        if not isinstance(per_symbol, dict) or not per_symbol:
+            continue
+        if len(per_symbol) > 1:
+            raise ValueError(
+                f"cannot rebuild the configured {rule_name!r} rule from a "
+                f"legacy artifact: meta.data['rules'][{rule_name!r}] carries "
+                f"{len(per_symbol)} resolved per-symbol grids "
+                f"({', '.join(sorted(per_symbol))}), each resolved from its "
+                "own instrument spec, and choosing one would size every "
+                "symbol under the other's grid. Re-run the base with this "
+                "version so it publishes meta.data['rules_config']."
+            )
+        resolved = next(iter(per_symbol.values()))
+        if not isinstance(resolved, dict):
+            continue
+        model_fields = _backtest_rule_model_fields(rule_name)
+        kept = {k: v for k, v in resolved.items() if k in model_fields}
+        if kept:
+            rules[rule_name] = kept
+    return rules or None
+
+
+def _backtest_rule_model_fields(rule_name: str) -> set[str]:
+    """The pydantic field names of one ``BacktestRuleSet`` member rule.
+
+    ``model_fields[rule_name].annotation`` is ``<Rule> | None`` — unwrap
+    the union to the model so its ``extra="forbid"`` field set is what
+    the resolved-meta fallback filters against. An unknown rule name
+    yields an empty set (nothing kept).
+    """
+    field = BacktestRuleSet.model_fields.get(rule_name)
+    annotation = getattr(field, "annotation", None)
+    for arg in get_args(annotation) or (annotation,):
+        if isinstance(arg, type) and issubclass(arg, BaseModel):
+            return set(arg.model_fields)
+    return set()
 
 
 def _run_native_backtest(config: BacktestConfig, strategy_path: Path) -> BacktestResult:
@@ -2466,13 +2580,9 @@ def _asset_returns_frame_from_market_data(
     start_ts = pd.to_datetime(start, utc=True, errors="coerce")
     end_ts = pd.to_datetime(end, utc=True, errors="coerce")
     for symbol in symbols:
-        entries = ohlcv_store.list_datasets(
-            data_root, symbol=symbol, timeframe=timeframe
-        )
-        if not entries:
+        entry, frame = ohlcv_store.load_dataset(data_root, symbol, timeframe)
+        if entry is None or frame.empty:
             continue
-        entry = min(entries, key=lambda item: item.path.as_posix())
-        frame = ohlcv_store.read_frame(entry)
         if "timestamp" not in frame.columns or "close" not in frame.columns:
             continue
         timestamps = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")

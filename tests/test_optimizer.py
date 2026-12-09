@@ -779,6 +779,111 @@ def test_run_risk_parity_covariance_optimization_saves_weights(monkeypatch, tmp_
     assert saved_payload["engine"] == "native"
 
 
+def test_asset_returns_frame_uses_the_dataset_the_engines_would_load(
+    monkeypatch, tmp_path: Path
+):
+    """Risk-parity covariance inputs must come from the dataset
+    ``find_dataset`` picks, not the alphabetically-first source.
+
+    Both symbols are stored under ``alpaca`` (sorts first by path) and
+    ``dukascopy`` (what ``selection_rank`` — and the engines — pick). The
+    pre-fix code built returns from the alpaca bars, so a multi-source
+    symbol's covariance inputs disagreed with the bars the engine traded.
+    This test fails on the pre-fix code (``min(entries, key=path)``).
+    """
+    from tests.helpers import write_two_source_dataset
+
+    data_dir = tmp_path / "data"
+    windows = {"alpaca": ("2024-01-01", 3), "dukascopy": ("2024-01-01", 3)}
+    write_two_source_dataset(
+        data_dir, "SPY", windows,
+        {"alpaca": [1.0, 2.0, 3.0], "dukascopy": [10.0, 20.0, 25.0]},
+    )
+    write_two_source_dataset(
+        data_dir, "TLT", windows,
+        {"alpaca": [1.0, 2.0, 3.0], "dukascopy": [10.0, 15.0, 25.0]},
+    )
+
+    monkeypatch.setattr(optimizer_module, "ensure_backtest_data", lambda **kwargs: None)
+
+    returns = optimizer_module._asset_returns_frame_from_market_data(
+        symbols=["SPY", "TLT"],
+        timeframe="1d",
+        start="2024-01-01",
+        end="2024-01-31",
+        data_dir=str(data_dir),
+    )
+
+    # dukascopy closes 10,20,25 -> returns 1.0 then 0.25; alpaca (1,2,3)
+    # would give 1.0 then 0.5.
+    assert list(returns.index) == [
+        pd.Timestamp("2024-01-02", tz="UTC"),
+        pd.Timestamp("2024-01-03", tz="UTC"),
+    ]
+    assert returns["SPY"].tolist() == pytest.approx([1.0, 0.25])
+    assert returns["TLT"].tolist() == pytest.approx([0.5, 2.0 / 3.0])
+
+
+def test_asset_returns_frame_skips_a_symbol_without_stored_data(
+    monkeypatch, tmp_path: Path
+):
+    """A missing symbol is skipped, not crashed on: the returns frame covers
+    the symbols that do have data (a one-symbol frame is empty, so this uses
+    two present symbols plus one absent)."""
+    from tests.helpers import write_two_source_dataset
+
+    data_dir = tmp_path / "data"
+    windows = {"alpaca": ("2024-01-01", 3), "dukascopy": ("2024-01-01", 3)}
+    for symbol, dukascopy_closes in (
+        ("SPY", [10.0, 20.0, 25.0]),
+        ("TLT", [10.0, 15.0, 25.0]),
+    ):
+        write_two_source_dataset(
+            data_dir, symbol, windows,
+            {"alpaca": [1.0, 2.0, 3.0], "dukascopy": dukascopy_closes},
+        )
+
+    monkeypatch.setattr(optimizer_module, "ensure_backtest_data", lambda **kwargs: None)
+
+    returns = optimizer_module._asset_returns_frame_from_market_data(
+        symbols=["SPY", "TLT", "NOSTORE"],
+        timeframe="1d",
+        start="2024-01-01",
+        end="2024-01-31",
+        data_dir=str(data_dir),
+    )
+
+    assert list(returns.columns) == ["SPY", "TLT"]
+
+
+def test_asset_returns_frame_keeps_the_end_bound_bar(tmp_path: Path, monkeypatch):
+    """The end bound is inclusive: a bar stored exactly on ``end`` belongs to
+    the window (an exclusive bound silently drops the last bar from
+    covariance inputs)."""
+    from tests.helpers import write_two_source_dataset
+
+    data_dir = tmp_path / "data"
+    windows = {"alpaca": ("2024-01-01", 3), "dukascopy": ("2024-01-01", 3)}
+    for symbol, closes in (("SPY", [10.0, 20.0, 25.0]), ("TLT", [10.0, 15.0, 25.0])):
+        write_two_source_dataset(
+            data_dir, symbol, windows,
+            {"alpaca": [1.0, 2.0, 3.0], "dukascopy": closes},
+        )
+
+    monkeypatch.setattr(optimizer_module, "ensure_backtest_data", lambda **kwargs: None)
+
+    returns = optimizer_module._asset_returns_frame_from_market_data(
+        symbols=["SPY", "TLT"],
+        timeframe="1d",
+        start="2024-01-01",
+        end="2024-01-03",
+        data_dir=str(data_dir),
+    )
+
+    # Three bars, first dropped by pct_change: the 01-03 bar must survive.
+    assert returns.index[-1] == pd.Timestamp("2024-01-03", tz="UTC")
+
+
 def test_no_trade_trials_lose_against_honest_negative_trials(monkeypatch, tmp_path: Path):
     """A no-trade trial must not return penalty 0.0 and beat honest negatives."""
     _patch_optimizer_env(monkeypatch, tmp_path, grid_choices=[1, 2], pass_through_stats=True)

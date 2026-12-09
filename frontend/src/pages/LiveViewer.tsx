@@ -23,7 +23,22 @@ import type {
 import { getLiveAccounts, getLiveDeployments, getLiveTrades } from "../api/client";
 import { useLivePositions, useLiveQuotes, useLiveSignalLog } from "../api/queries";
 import { toChartTime as toChartTimeUnix } from "../lib/liveChartTime";
+import { describeError } from "../lib/errorMessage";
+import { formatSignedPercent, formatSignedUsd, formatUsd } from "../lib/statFormat";
+import {
+  formatMetricValue,
+  metricValue,
+  metricValueTooltip,
+  type MetricValue,
+} from "../lib/metricValue";
 import { stringifyUnknownValue } from "../lib/unknownValue";
+import {
+  closedTradePnlSummary,
+  positionPnlPercent,
+  toTradeHistoryRows,
+  unknownLegLabel,
+  type ViewerTrade,
+} from "../lib/liveViewerTrades";
 import {
   useLiveExecutionsStream,
   useLivePositionsStream,
@@ -39,26 +54,14 @@ import type {
 } from "../api/types";
 import { TradeTable, type TradeTableRow } from "../components/TradeTable";
 
-type AccountHeaderStats = {
-  balance: number;
-  equity: number;
-  totalPnl: number;
-  dailyPnl: number;
-  dailyPnlPct: number;
-};
+type ViewerTone = "neutral" | "positive" | "negative";
 
-type ViewerTrade = {
-  id: string;
-  symbol: string;
-  side: "BUY" | "SELL";
-  size: number;
-  entry: number;
-  exit: number | null;
-  pnl: number | null;
-  exitReason: string;
-  time: string;
-  /** Unix seconds of the exit fill; falls back to the signal time when no execution exists. */
-  exitTimeUnix: number;
+type AccountHeaderStats = {
+  balance: number | null;
+  equity: number | null;
+  totalPnl: MetricValue;
+  dailyPnl: MetricValue;
+  dailyPnlPct: number | null;
 };
 
 type TradeMarker = {
@@ -113,7 +116,7 @@ function exitMarker(trade: ViewerTrade): TradeMarker | null {
     position: trade.side === "BUY" ? "aboveBar" : "belowBar",
     color: "#eab308",
     shape: trade.side === "BUY" ? "arrowDown" : "arrowUp",
-    text: `EXIT ${trade.size.toFixed(2)} @ ${formatPrice(trade.exit)} · ${trade.exitReason}`,
+    text: `EXIT ${trade.size === null ? "—" : trade.size.toFixed(2)} @ ${formatPrice(trade.exit)} · ${trade.exitReason}`,
   };
 }
 
@@ -186,7 +189,7 @@ export function LiveViewerPage() {
       } catch (error_: unknown) {
         if (ignore) return;
         const message =
-          error_ instanceof Error ? error_.message : "Failed to load live viewer context";
+          describeError(error_, "Failed to load live viewer context");
         setHeaderError(message);
       } finally {
         if (!ignore) {
@@ -241,9 +244,7 @@ export function LiveViewerPage() {
           return;
         }
         setFillsError(
-          error instanceof Error
-            ? error.message
-            : "Failed to refresh live trades.",
+          describeError(error, "Failed to refresh live trades."),
         );
       }
     };
@@ -344,34 +345,79 @@ export function LiveViewerPage() {
   );
 
   const headerStats = useMemo<AccountHeaderStats>(() => {
-    const currentBalance = account?.balance ?? 0;
-    const currentEquity =
-      positions.length > 0
-        ? currentBalance + positions.reduce((sum, item) => sum + asFinite(item.unrealized_pnl, 0), 0)
-        : currentBalance;
-    const realizedPnl = trades.reduce((sum, row) => sum + asFinite(row.pnl, 0), 0);
-    const unrealizedPnl = positions.reduce((sum, row) => sum + asFinite(row.unrealized_pnl, 0), 0);
-    const totalPnl = realizedPnl + unrealizedPnl;
+    // The account may not be loaded (or the fetch failed): an unknown
+    // balance is null, never a measured $0.00 — and it must not become the
+    // base of the daily percent either (G22).
+    const currentBalance = account?.balance ?? null;
+    // An open position whose unrealized P&L the broker did not state is
+    // unknown, not zero: it makes equity and the P&L totals unknown too
+    // (G22), the same rule the closed-trade leg already follows.
+    const unknownUnrealizedCount = positions.filter((position) =>
+      unrealizedPnlIsUnknown(position.unrealized_pnl),
+    ).length;
+    const unrealizedPnl =
+      unknownUnrealizedCount > 0
+        ? null
+        : positions.reduce((sum, row) => sum + asFinite(row.unrealized_pnl, 0), 0);
+    // Positions not yet loaded (or the fetch failed) are unknown, not an
+    // empty book: equity cannot be claimed measured from the balance alone.
+    const positionsKnown = positionsPayload !== undefined;
+    const currentEquity = headerEquity(
+      currentBalance,
+      unrealizedPnl,
+      positions.length,
+      positionsKnown,
+    );
+    // A trade whose exit price was unknown maps to pnl: null; summing it as
+    // zero would report a smaller, wrong-looking total as if it were real
+    // (#124). One unknown PnL makes the whole reduction unknown (G22).
+    const closedSummary = closedTradePnlSummary(trades);
+    const unknownPnlCount = closedSummary.unknownCount;
+    const missingReasons: string[] = [];
+    if (unknownPnlCount > 0) {
+      const legs = closedSummary.unknownLegs;
+      missingReasons.push(
+        `${unknownPnlCount} closed trade(s) have an unknown ${unknownLegLabel(legs)}`,
+      );
+    }
+    if (unknownUnrealizedCount > 0) {
+      missingReasons.push(
+        `${unknownUnrealizedCount} open position(s) have an unknown unrealized P&L`,
+      );
+    }
+    const pnlMissingReason = missingReasons.length > 0 ? missingReasons.join("; ") : null;
+    const realizedPnl = closedSummary.total;
+    const totalPnl =
+      realizedPnl === null || unrealizedPnl === null ? null : realizedPnl + unrealizedPnl;
 
     const now = Date.now();
     const oneDayAgo = now - 24 * 60 * 60 * 1000;
-    const dailyPnl = trades
-      .filter((trade) => {
-        const ts = Date.parse(trade.time);
-        return Number.isFinite(ts) && ts >= oneDayAgo;
-      })
-      .reduce((sum, trade) => sum + asFinite(trade.pnl, 0), 0);
-    const base = Math.max(1, currentBalance - dailyPnl);
-    const dailyPnlPct = (dailyPnl / base) * 100;
+    const dailyTrades = trades.filter((trade) => {
+      const ts = Date.parse(trade.time);
+      return Number.isFinite(ts) && ts >= oneDayAgo;
+    });
+    const dailySummary = closedTradePnlSummary(dailyTrades);
+    const dailyPnl = dailySummary.total;
+    const dailyPnlPct =
+      dailyPnl === null || currentBalance === null
+        ? null
+        : (dailyPnl / Math.max(1, currentBalance - dailyPnl)) * 100;
+    // The daily card's reason counts only the trades inside its own window;
+    // reusing the all-time count would name trades the figure does not cover.
+    const dailyLegs = dailySummary.unknownLegs;
+    const dailyPnlReason =
+      dailySummary.unknownCount > 0
+        ? `${dailySummary.unknownCount} closed trade(s) in the last 24h have an unknown ${unknownLegLabel(dailyLegs)}`
+        : pnlMissingReason;
 
     return {
       balance: currentBalance,
       equity: currentEquity,
-      totalPnl,
-      dailyPnl,
+      totalPnl: metricValue(totalPnl, pnlMissingReason),
+      dailyPnl: metricValue(dailyPnl, dailyPnlReason),
       dailyPnlPct,
     };
-  }, [account, positions, trades]);
+  }, [account, positions, positionsPayload, trades]);
 
   if (loadingHeader) {
     return (
@@ -449,16 +495,30 @@ export function LiveViewerPage() {
           }}
         >
           <HeaderStatCard label="Balance" value={formatUsd(headerStats.balance)} />
-          <HeaderStatCard label="Equity" value={formatUsd(headerStats.equity)} />
+          <HeaderStatCard
+            label="Equity"
+            value={formatUsd(headerStats.equity)}
+            title={
+              headerStats.equity === null
+                ? "an open position has an unknown unrealized P&L"
+                : undefined
+            }
+          />
           <HeaderStatCard
             label="Daily P&L"
-            value={`${formatSignedUsd(headerStats.dailyPnl)} (${formatSignedPct(headerStats.dailyPnlPct)})`}
-            tone={headerStats.dailyPnl >= 0 ? "positive" : "negative"}
+            value={
+              headerStats.dailyPnl.value === null
+                ? formatMetricValue(headerStats.dailyPnl, (v) => formatSignedUsd(v))
+                : `${formatSignedUsd(headerStats.dailyPnl.value)} (${formatSignedPercent(headerStats.dailyPnlPct)})`
+            }
+            title={metricValueTooltip(headerStats.dailyPnl)}
+            tone={pnlTone(headerStats.dailyPnl.value)}
           />
           <HeaderStatCard
             label="Total P&L"
-            value={formatSignedUsd(headerStats.totalPnl)}
-            tone={headerStats.totalPnl >= 0 ? "positive" : "negative"}
+            value={formatMetricValue(headerStats.totalPnl, (v) => formatSignedUsd(v))}
+            title={metricValueTooltip(headerStats.totalPnl)}
+            tone={pnlTone(headerStats.totalPnl.value)}
           />
           <HeaderStatCard
             label="Open Positions"
@@ -524,7 +584,7 @@ export function LiveViewerPage() {
           />
           {quoteError && (
             <div style={{ marginTop: "8px", color: "#fca5a5", fontSize: "0.76rem" }}>
-              {(quoteError as Error).message || "No live quote bars available"}
+              {describeError(quoteError, "No live quote bars available")}
             </div>
           )}
           {!quoteError && quoteFetching && (
@@ -549,7 +609,9 @@ export function LiveViewerPage() {
             <EmptyState label="No open positions" />
           ) : (
             <div style={{ display: "grid", gap: "8px", maxHeight: "520px", overflowY: "auto", paddingRight: "2px" }}>
-              {positions.map((position) => (
+              {positions.map((position) => {
+                const pnlPct = positionPnlPercent(position);
+                return (
                 <button
                   key={`${position.symbol}-${position.qty}`}
                   type="button"
@@ -558,8 +620,8 @@ export function LiveViewerPage() {
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <strong style={{ fontSize: "0.9rem" }}>{position.symbol}</strong>
-                    <span style={sideBadgeStyle(position.qty)}>
-                      {position.qty >= 0 ? "LONG" : "SHORT"}
+                    <span style={sideBadgeStyle(position.qty ?? 0)}>
+                      {positionSideLabel(position.qty)}
                     </span>
                   </div>
                   <div style={positionGridStyle}>
@@ -569,16 +631,17 @@ export function LiveViewerPage() {
                     <MiniMetric
                       label="P&L"
                       value={formatSignedUsd(position.unrealized_pnl)}
-                      tone={position.unrealized_pnl >= 0 ? "positive" : "negative"}
+                      tone={unrealizedPnlTone(position.unrealized_pnl)}
                     />
                     <MiniMetric
                       label="P&L%"
-                      value={formatSignedPct(calcPnlPercent(position))}
-                      tone={position.unrealized_pnl >= 0 ? "positive" : "negative"}
+                      value={formatSignedPercent(pnlPct)}
+                      tone={unrealizedPnlTone(pnlPct)}
                     />
                   </div>
                 </button>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -865,8 +928,33 @@ function LiveCandlestickChart({
   );
 }
 
+/** Equity is balance + unrealized P&L; unknown stays unknown (G22). */
+function headerEquity(
+  balance: number | null,
+  unrealizedPnl: number | null,
+  positionCount: number,
+  positionsKnown: boolean,
+): number | null {
+  if (balance === null || !positionsKnown) return null;
+  if (positionCount === 0) return balance;
+  if (unrealizedPnl === null) return null;
+  return balance + unrealizedPnl;
+}
+
+/** Side badge text: an unstated size is unknown, not a direction (G22). */
+function positionSideLabel(qty: number | null): string {
+  if (qty === null) return "—";
+  return qty >= 0 ? "LONG" : "SHORT";
+}
+
+/** Sign tone for a PnL that may be unknown; unknown is neutral, never green. */
+function pnlTone(value: number | null): ViewerTone {
+  if (value == null) return "neutral";
+  return value >= 0 ? "positive" : "negative";
+}
+
 /** Shared tone color for viewer status chips. */
-function viewerToneColor(tone: "neutral" | "positive" | "negative" | undefined): string {
+function viewerToneColor(tone: ViewerTone | undefined): string {
   if (tone === "positive") {
     return "#86efac";
   }
@@ -939,11 +1027,13 @@ const HeaderStatCard = memo(function HeaderStatCard({
   value,
   subtitle,
   tone = "neutral",
+  title,
 }: {
   label: string;
   value: string;
   subtitle?: string;
-  tone?: "neutral" | "positive" | "negative";
+  tone?: ViewerTone;
+  title?: string;
 }) {
   const toneColor = viewerToneColor(tone);
   return (
@@ -958,7 +1048,7 @@ const HeaderStatCard = memo(function HeaderStatCard({
       <div style={{ fontSize: "0.68rem", color: "var(--color-text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }}>
         {label}
       </div>
-      <div style={{ marginTop: "5px", fontWeight: 700, fontSize: "0.96rem", color: toneColor }}>
+      <div style={{ marginTop: "5px", fontWeight: 700, fontSize: "0.96rem", color: toneColor }} title={title}>
         {value}
       </div>
       {subtitle ? (
@@ -977,7 +1067,7 @@ const MiniMetric = memo(function MiniMetric({
 }: {
   label: string;
   value: string;
-  tone?: "neutral" | "positive" | "negative";
+  tone?: ViewerTone;
 }) {
   return (
     <div style={{ display: "grid", gap: "3px" }}>
@@ -1017,28 +1107,6 @@ const EmptyState = memo(function EmptyState({ label }: { label: string }) {
 
 function sortLiveTrades(rows: LiveTradeSlippage[]): LiveTradeSlippage[] {
   return [...rows].sort((left, right) => right.execution_time - left.execution_time);
-}
-
-function toTradeHistoryRows(rows: LiveTradeSlippage[]): ViewerTrade[] {
-  return rows.map((row) => {
-    const entry = asFinite(row.theoretical_price, 0);
-    const exit = Number.isFinite(row.actual_price) ? asFinite(row.actual_price, 0) : null;
-    const side = String(row.action || "").toLowerCase() === "sell" ? "SELL" : "BUY";
-    const sideFactor = side === "BUY" ? 1 : -1;
-    const pnl = exit == null ? null : (exit - entry) * asFinite(row.filled_qty, 0) * sideFactor;
-    return {
-      id: `${row.execution_id || row.signal_id}`,
-      symbol: row.symbol,
-      side,
-      size: asFinite(row.filled_qty, 0),
-      entry,
-      exit,
-      pnl,
-      exitReason: row.exit_reason || stringifyUnknownValue(row.signal_metadata?.exit_reason),
-      time: row.execution_timestamp || row.signal_timestamp,
-      exitTimeUnix: asFinite(row.execution_time, 0) || asFinite(row.signal_time, 0),
-    };
-  });
 }
 
 function uniqueSymbols(
@@ -1215,35 +1283,17 @@ function asFinite(value: unknown, fallback: number): number {
   return fallback;
 }
 
-function formatUsd(value: number): string {
-  return `$${asFinite(value, 0).toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
-}
-
-function formatSignedUsd(value: number): string {
-  const numeric = asFinite(value, 0);
-  return `${numeric >= 0 ? "+" : "-"}$${Math.abs(numeric).toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
-}
-
-function formatPrice(value: number): string {
-  return asFinite(value, 0).toLocaleString("en-US", {
+function formatPrice(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return "—";
+  return value.toLocaleString("en-US", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 5,
   });
 }
 
-function formatSignedPct(value: number): string {
-  const numeric = asFinite(value, 0);
-  return `${numeric >= 0 ? "+" : ""}${numeric.toFixed(2)}%`;
-}
-
-function formatQty(value: number): string {
-  return asFinite(value, 0).toLocaleString("en-US", {
+function formatQty(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return "—";
+  return value.toLocaleString("en-US", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 4,
   });
@@ -1255,13 +1305,14 @@ function formatTableTime(value: string): string {
   return new Date(parsed).toISOString().slice(0, 19).replace("T", " ");
 }
 
-function calcPnlPercent(position: LivePosition): number {
-  const entry = asFinite(position.entry_price, 0);
-  const qty = Math.abs(asFinite(position.qty, 0));
-  if (entry <= 0 || qty <= 0) return 0;
-  const notional = entry * qty;
-  if (notional <= 0) return 0;
-  return (asFinite(position.unrealized_pnl, 0) / notional) * 100;
+/** Anything that is not a finite number is an unstated unrealized P&L (G22). */
+function unrealizedPnlIsUnknown(value: unknown): boolean {
+  return typeof value !== "number" || !Number.isFinite(value);
+}
+
+function unrealizedPnlTone(value: number | null): ViewerTone {
+  if (value === null) return "neutral";
+  return value >= 0 ? "positive" : "negative";
 }
 
 function formatCountdown(totalSeconds: number): string {

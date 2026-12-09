@@ -61,6 +61,11 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from shared.loss_breaker import (
+    DEFAULT_DAILY_LOSS_FRACTION,
+    DEFAULT_MAX_DRAWDOWN_FRACTION,
+)
+
 BrokerVolumeMode = Literal["refuse", "round_up"]
 
 
@@ -85,6 +90,78 @@ class BrokerVolumeRule(BaseModel):
     volume_step: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
 
+class LossBreakerRule(BaseModel):
+    """The ``rules.loss_breaker`` block of a run/job spec (#431).
+
+    Live parity with ``live_runner/loss_breaker.py``: the engine observes
+    its mark-to-market equity once per bar (the same equity the equity
+    curve reports — realized P&L plus unrealized, fees included) and
+    applies the shared ``shared.loss_breaker`` state machine:
+
+    - ``daily_loss_fraction`` — equity down this fraction of the
+      start-of-day equity. "Start of day" is the last equity observed
+      before the UTC day boundary; the first observation of the new day
+      re-bases to it and clears the daily latch (live default 0.05).
+    - ``max_drawdown_fraction`` — equity down this fraction from the peak
+      equity ever observed. The latch never resets inside a run — live
+      clears it only via the operator ``reset-drawdown`` command, which a
+      backtest has no equivalent of (live default 0.20).
+    - A breach refuses NEW entries only — exits are never blocked. On a
+      NEW latch every working pending entry order still resting is
+      cancelled (live now cancels resting pending entries on a breaker
+      trip and on PAUSED) while positions stay open. The observation
+      runs AFTER the bar's fills
+      and fill-bar stop check but BEFORE new entries are decided, so a
+      resting order that triggered on the trip bar keeps its fill —
+      live's fills likewise precede the poll that trips — and only what
+      is still resting is dropped. Entries are gated on the breaker
+      state observed through the CURRENT bar's post-fill mark-to-market
+      — the entry bar's own close-marked equity is observed before its
+      signal is processed, matching live's freshest-equity read at bar
+      close. What stays approximate is intrabar: live polls inside the
+      bar, so a loss that develops and recovers within one bar is never
+      seen — the approximation can be lenient there.
+    - ``flatten_on_trip`` is the prop-firm extension live does not have:
+      on a NEW breach latch every open position is closed at that bar's
+      close (``exit_reason="loss_breaker"``) and resting entry orders are
+      cancelled. Default ``False`` keeps live semantics exactly.
+
+    Single-symbol runs only, refused at every seam that can carry a
+    rule: the job spec (``runner.job.JobSpec``, so nothing expands into
+    one-symbol jobs first, and ``expand_jobs`` re-checks the copies it
+    builds), ``NativeAdapter.validate_config`` (``run_job``'s pre-run
+    seam), ``NativeAdapter.run`` for a run built directly, and the
+    engine's own ``_resolve_loss_breaker_rule`` for a ``TradeEngine``
+    constructed without the adapter. Each
+    engine would otherwise measure the breaker on its own equity curve
+    against the full capital, which under-trips on a portfolio (an
+    account-level breaker on the shared-equity replay is tracked as
+    #603).
+
+    ``enabled: false`` observes but never refuses — the stats keys are
+    still published so a ruled run always reports its counters.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    enabled: bool = True
+    #: Fraction of start-of-day equity (live ``daily_loss_fraction``).
+    #: The default is ``shared.loss_breaker.DEFAULT_DAILY_LOSS_FRACTION``
+    #: — live's own default, not a restated copy of it.
+    daily_loss_fraction: float = Field(
+        default=DEFAULT_DAILY_LOSS_FRACTION, gt=0, le=1, allow_inf_nan=False
+    )
+    #: Fraction of peak equity (live ``max_drawdown_fraction``), default
+    #: ``shared.loss_breaker.DEFAULT_MAX_DRAWDOWN_FRACTION``.
+    max_drawdown_fraction: float = Field(
+        default=DEFAULT_MAX_DRAWDOWN_FRACTION, gt=0, le=1, allow_inf_nan=False
+    )
+    #: Prop-firm option with no live equivalent: close all positions at
+    #: the trip bar's close and cancel resting entry orders on a new
+    #: breach latch. ``False`` = live semantics (entries blocked only).
+    flatten_on_trip: bool = False
+
+
 class BacktestRuleSet(BaseModel):
     """The ``rules`` section: named rule blocks a run applies.
 
@@ -95,6 +172,7 @@ class BacktestRuleSet(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     broker_volume: BrokerVolumeRule | None = None
+    loss_breaker: LossBreakerRule | None = None
 
 
 @dataclass(frozen=True)

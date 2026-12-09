@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -11,7 +12,11 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+import runner.engines.native_adapter as native_adapter
 import runner.job as rjob
+from runner.daily_equity import attach_daily_equity
+from runner.engines.base import BacktestConfig, resolve_strategy_parameters
+from runner.engines.contract import LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE
 from runner.engines.native_adapter import NativeAdapter
 from runner.job import (
     JobSpec,
@@ -20,64 +25,28 @@ from runner.job import (
     expand_jobs,
     load_spec,
     manifest_sha256,
+    resolve_strategy_path,
     run_job,
     run_jobs,
     verify_manifest_pin,
 )
+from runner.run_request import EngineRunRequest, build_engine_run
 from shared import ohlcv_store
-from shared.models import Trade, TradeExit
+from shared.models import BacktestResult, Trade, TradeExit
+from tests.helpers import deterministic_ohlcv_frame, two_sided_ohlcv_frame
 
 
 def _deterministic_ohlcv(periods: int = 1500) -> pd.DataFrame:
     """Oscillating closes -> repeated SMA crossovers (same shape as the
     engine-contract fixture, sized for an hourly job-spec run)."""
-    closes: list[float] = []
-    price = 100.0
-    for _ in range(max(1, periods // 80)):
-        for _ in range(30):
-            price += 0.5
-            closes.append(price)
-        closes.extend(price for _ in range(20))
-        for _ in range(30):
-            price -= 0.5
-            closes.append(price)
-        closes.extend(price for _ in range(20))
-    closes = closes[:periods]
-    timestamps = pd.date_range("2024-01-01", periods=periods, freq="1h", tz="UTC")
-    return pd.DataFrame(
-        {
-            "timestamp": timestamps,
-            "open": closes,
-            "high": [c + 0.25 for c in closes],
-            "low": [c - 0.25 for c in closes],
-            "close": closes,
-            "volume": [1000.0] * periods,
-        }
-    )
+    return deterministic_ohlcv_frame(periods=periods)
 
 
 def _deterministic_two_sided_ohlcv(periods: int = 1500) -> pd.DataFrame:
     """The same price path as ``_deterministic_ohlcv`` on the BID side, with
     ``ask_*`` quotes half a spread above — the Dukascopy-style two-sided
     layout ``fills: bid_ask`` requires."""
-    bid = _deterministic_ohlcv(periods)
-    spread = 0.02
-    frame = pd.DataFrame(
-        {
-            "timestamp": bid["timestamp"],
-            "bid_open": bid["open"],
-            "bid_high": bid["high"],
-            "bid_low": bid["low"],
-            "bid_close": bid["close"],
-            "bid_volume": bid["volume"],
-            "ask_open": bid["open"] + spread,
-            "ask_high": bid["high"] + spread,
-            "ask_low": bid["low"] + spread,
-            "ask_close": bid["close"] + spread,
-            "ask_volume": bid["volume"],
-        }
-    )
-    return frame
+    return two_sided_ohlcv_frame(deterministic_ohlcv_frame(periods=periods))
 
 
 @pytest.fixture
@@ -162,6 +131,132 @@ def test_single_job_spec_flag(store):
     assert len(expand_jobs(spec)) == 1
 
 
+def test_symbols_mode_together_keeps_symbol_list_in_one_job(store):
+    """Portfolio-style strategies need one job over several symbols (#556)."""
+    _data_root, sha = store
+    spec = _spec(
+        sha,
+        symbols=["PARITY", "PARITY2"],
+        symbols_mode="together",
+    )
+
+    assert spec.is_single_job is True
+    jobs = expand_jobs(spec)
+    assert len(jobs) == 1
+    assert jobs[0].symbols == ["PARITY", "PARITY2"]
+    assert jobs[0].timeframes == ["1h"]
+
+
+def test_symbols_mode_expands_by_default(store):
+    _data_root, sha = store
+    spec = _spec(sha, symbols=["PARITY", "PARITY2"])
+
+    assert spec.is_single_job is False
+    assert [job.symbols for job in expand_jobs(spec)] == [["PARITY"], ["PARITY2"]]
+
+
+def test_symbols_mode_expand_normalizes_to_none(store):
+    """An explicit ``symbols_mode: expand`` is the same spec as omitting it:
+    it normalizes to ``None`` and therefore stays out of the canonical job
+    payload — otherwise writing the default out would move every job's
+    output-dir digest, forking it from the spec that leaves the field out
+    (#566)."""
+    _data_root, sha = store
+    explicit = _spec(sha, symbols=["PARITY", "PARITY2"], symbols_mode="expand")
+    omitted = _spec(sha, symbols=["PARITY", "PARITY2"])
+
+    assert explicit.symbols_mode is None
+    # Same expansion: one single-symbol job per symbol.
+    assert [job.symbols for job in expand_jobs(explicit)] == [["PARITY"], ["PARITY2"]]
+    assert rjob._canonical_job_payload(expand_jobs(explicit)[0]) == (
+        rjob._canonical_job_payload(expand_jobs(omitted)[0])
+    )
+
+
+@pytest.mark.parametrize("mode", ["basket", "expand,together", "single", "1"])
+def test_symbols_mode_rejects_unknown_values(store, mode):
+    """Only ``expand``/``together`` (and their case/whitespace spellings)
+    are valid — an unrecognised mode must fail validation instead of being
+    silently treated as ``together`` and running a basket job."""
+    _data_root, sha = store
+    with pytest.raises(ValidationError, match="symbols_mode must be"):
+        _spec(sha, symbols=["PARITY", "PARITY2"], symbols_mode=mode)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [("TOGETHER", "together"), (" Together ", "together"), ("EXPAND", None), ("Expand ", None)],
+)
+def test_symbols_mode_is_case_and_whitespace_insensitive(store, mode, expected):
+    """The validator strips and lowercases before matching; the normalized
+    value is what the rest of the spec (and the canonical payload) sees."""
+    _data_root, sha = store
+    spec = _spec(sha, symbols=["PARITY", "PARITY2"], symbols_mode=mode)
+    assert spec.symbols_mode == expected
+
+
+def test_symbols_mode_together_normalizes_symbol_order(store):
+    """``together`` sorts the basket: [B, A] and [A, B] are the same job —
+    the dedupe marker and output digest must not fork on list order (#556)."""
+    _data_root, sha = store
+    spec_ba = _spec(sha, symbols=["PARITY2", "PARITY"], symbols_mode="together")
+    spec_ab = _spec(sha, symbols=["PARITY", "PARITY2"], symbols_mode="together")
+
+    assert spec_ba.symbols == ["PARITY", "PARITY2"]
+    assert spec_ab.symbols == ["PARITY", "PARITY2"]
+    assert rjob._canonical_job_payload(expand_jobs(spec_ba)[0]) == (
+        rjob._canonical_job_payload(expand_jobs(spec_ab)[0])
+    )
+
+
+@pytest.mark.parametrize(
+    "cap",
+    [
+        {"fixed_risk_max_total_exposure": 0.5},
+        {"fixed_risk_max_positions": 2},
+    ],
+)
+def test_symbols_mode_together_multi_symbol_refuses_fixed_risk_caps(store, cap):
+    """Each basket member gets its own engine and RiskEngine; the
+    shared-equity replay re-scales quantities but never re-imposes an
+    aggregate ceiling, so a multi-symbol ``together`` job would silently
+    exceed the declared cap. Refuse until an account-level cap exists."""
+    _data_root, sha = store
+    with pytest.raises(ValidationError, match="fixed_risk"):
+        _spec(
+            sha,
+            symbols=["PARITY", "PARITY2"],
+            symbols_mode="together",
+            **cap,
+        )
+
+
+def test_symbols_mode_together_single_symbol_allows_fixed_risk_caps(store):
+    """One symbol means one engine: the cap is exact, not per-symbol."""
+    _data_root, sha = store
+    spec = _spec(
+        sha,
+        symbols=["PARITY"],
+        symbols_mode="together",
+        fixed_risk_max_total_exposure=0.5,
+        fixed_risk_max_positions=2,
+    )
+    assert spec.fixed_risk_max_total_exposure == 0.5
+    assert spec.fixed_risk_max_positions == 2
+
+
+def test_expand_mode_multi_symbol_allows_fixed_risk_caps(store):
+    """Expand mode runs one single-symbol job per spec job — the cap applies
+    to the only engine in each job, so the combination stays legal."""
+    _data_root, sha = store
+    spec = _spec(
+        sha,
+        symbols=["PARITY", "PARITY2"],
+        fixed_risk_max_positions=2,
+    )
+    assert len(expand_jobs(spec)) == 2
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -172,6 +267,7 @@ def test_single_job_spec_flag(store):
         {"timeframes": ["bogus"]},
         {"symbols": []},
         {"symbols": ["BAD/SYMBOL"]},
+        {"modeling_resolution": "bogus"},
         {"params": [1, 2]},
         {"params": "fast=5"},
         {"fees": "lots"},
@@ -199,6 +295,55 @@ def test_bad_specs_rejected(store, overrides):
     # own field, not on an earlier validation error.
     with pytest.raises(ValidationError):
         JobSpec.model_validate(payload)
+
+
+def test_loss_breaker_rule_is_refused_on_a_multi_symbol_spec(store):
+    # #431/#603: `expand_jobs` splits a spec into ONE-symbol jobs, so the
+    # adapter's `len(config.symbols) > 1` refusal never fires on the job
+    # path — a 2-symbol `rules.loss_breaker` spec would silently run each
+    # symbol's breaker on its own curve against the FULL capital (the
+    # portfolio under-trip the refusal exists to prevent). The spec
+    # boundary must refuse it, before any job is expanded or run.
+    _data_root, sha = store
+    payload = _spec_payload(
+        sha,
+        symbols=["PARITY", "OTHER"],
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    with pytest.raises(ValidationError, match=r"loss_breaker.*single-symbol"):
+        JobSpec.model_validate(payload)
+
+
+def test_loss_breaker_rule_is_refused_even_when_disabled_on_a_multi_symbol_spec(store):
+    # An `enabled: false` block still observes one per-symbol series and
+    # still reports per-symbol trip counters, so it is refused on a
+    # multi-symbol spec exactly like the armed rule.
+    _data_root, sha = store
+    payload = _spec_payload(
+        sha,
+        symbols=["PARITY", "OTHER"],
+        rules={"loss_breaker": {"enabled": False}},
+    )
+    with pytest.raises(ValidationError, match=r"loss_breaker.*single-symbol"):
+        JobSpec.model_validate(payload)
+
+
+def test_single_symbol_loss_breaker_spec_still_validates(store):
+    # The refusal is scoped to multi-symbol specs: a single-symbol ruled
+    # spec is the supported shape and must validate (and expand to one
+    # job carrying the rule).
+    _data_root, sha = store
+    payload = _spec_payload(
+        sha,
+        symbols=["PARITY"],
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    spec = JobSpec.model_validate(payload)
+    assert spec.rules is not None
+    assert spec.rules.loss_breaker is not None
+    assert len(expand_jobs(spec)) == 1
+    assert expand_jobs(spec)[0].rules is not None
+    assert expand_jobs(spec)[0].rules.loss_breaker is not None
 
 
 def test_missing_required_fields_rejected(store):
@@ -276,6 +421,68 @@ def test_load_spec_rejects_garbage(tmp_path):
     bad.write_text("strategy: [unclosed\n", encoding="utf-8")
     with pytest.raises(JobSpecError):
         load_spec(bad)
+
+
+def test_load_spec_refuses_a_multi_symbol_loss_breaker(store, tmp_path):
+    # The production path a caller actually takes — a YAML spec file through
+    # ``load_spec`` — refuses the multi-symbol ``rules.loss_breaker`` spec
+    # with the reason in the error, not silently as expanded per-symbol
+    # jobs (the portfolio under-trip #431/#603 tracks).
+    _data_root, sha = store
+    payload = _spec_payload(
+        sha,
+        symbols=["PARITY", "OTHER"],
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    spec_path = tmp_path / "multi_symbol_breaker.yaml"
+    spec_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+    with pytest.raises(JobSpecError, match=r"loss_breaker.*single-symbol"):
+        load_spec(spec_path)
+
+
+def test_every_seam_raises_the_same_single_symbol_message(store, tmp_path):
+    # One message at all FOUR seams. The spec boundary and ``expand_jobs``
+    # each carried their own inline copy and drifted from the adapter's
+    # constant ("per-symbol jobs" vs "per-symbol engines"); each copy read
+    # fine alone, so only a caller refused at two seams in one run would
+    # notice the words change. The message now lives in
+    # ``runner.engines.contract`` and every seam raises that one string.
+    _data_root, sha = store
+    payload = _spec_payload(
+        sha,
+        symbols=["PARITY", "OTHER"],
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    with pytest.raises(ValidationError) as spec_error:
+        JobSpec.model_validate(payload)
+    assert LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE in str(spec_error.value)
+
+    # ``expand_jobs`` checks the copy it builds (``model_copy`` runs no
+    # validators), so widen one and refuse at the second seam.
+    spec = _spec(
+        sha,
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    widened = spec.model_copy(update={"symbols": ["PARITY", "OTHER"]})
+    with pytest.raises(ValueError) as expand_error:
+        expand_jobs(widened)
+    assert str(expand_error.value) == LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE
+
+    config = BacktestConfig(
+        strategy_name="two_symbol_decline",
+        symbols=["AAA", "BBB"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-03",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}},
+    )
+    adapter = NativeAdapter()
+    assert adapter.validate_config(config) == [LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE]
+    with pytest.raises(ValueError) as run_error:
+        adapter.run(config, "unused_strategy.py")
+    assert str(run_error.value) == LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE
 
 
 # ─── Expansion ───────────────────────────────────────────────────────────────
@@ -450,6 +657,9 @@ def test_run_jobs_writes_summary_and_runs_matrix(store, tmp_path):
     )
     assert len(summary["jobs"]) == 1
     assert summary["jobs"][0]["trade_count"] == results[0].trade_count
+    # Every entry names its whole symbol list; ``symbol`` stays the first.
+    assert summary["jobs"][0]["symbols"] == ["PARITY"]
+    assert summary["jobs"][0]["symbol"] == "PARITY"
 
 
 def test_cli_manifest_sha_and_expand(store, tmp_path, capsys):
@@ -570,6 +780,172 @@ def test_run_job_engine_config_carries_spec_fields(store, tmp_path, monkeypatch)
     assert model["bps"] == 5.0
     assert model["price_basis"] == "bid_ask"
     assert full["meta"]["data"]["execution_context"]["data_source"] == "testsrc"
+
+
+def test_run_job_symbols_mode_together_runs_one_multi_symbol_job(
+    store, tmp_path, monkeypatch
+):
+    data_root, _sha = store
+    ohlcv_store.write_frame(
+        data_root,
+        "testsrc",
+        "PARITY2",
+        "1h",
+        _deterministic_two_sided_ohlcv(),
+        asset_class="equities",
+    )
+    sha = manifest_sha256(data_root, "testsrc")
+    captured = _spy_on_native_run(monkeypatch)
+    spec = _spec(
+        sha,
+        symbols=["PARITY", "PARITY2"],
+        symbols_mode="together",
+        fees="zero",
+        slippage="none",
+    )
+
+    result = run_job(spec, tmp_path / "out", data_dir=data_root)
+
+    assert captured["config"].symbols == ["PARITY", "PARITY2"]
+    job_json = json.loads(result.spec_path.read_text(encoding="utf-8"))
+    assert job_json["symbols"] == ["PARITY", "PARITY2"]
+    assert job_json["symbols_mode"] == "together"
+
+
+def test_run_job_symbols_mode_together_publishes_broker_volume_stats(
+    store, tmp_path, monkeypatch
+):
+    """#431 on the ``together`` path: ``rules.broker_volume`` reaches the
+    engine config, the summed ``broker_volume_refusals`` count lands in
+    stats.json, and the shared-equity replay's ``broker_volume_dropped``
+    counter is published for the basket."""
+    data_root, _sha = store
+    ohlcv_store.write_frame(
+        data_root,
+        "testsrc",
+        "PARITY2",
+        "1h",
+        _deterministic_two_sided_ohlcv(),
+        asset_class="equities",
+    )
+    sha = manifest_sha256(data_root, "testsrc")
+    captured = _spy_on_native_run(monkeypatch)
+    spec = _spec(
+        sha,
+        symbols=["PARITY", "PARITY2"],
+        symbols_mode="together",
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 1e9,
+                "volume_step": 0.1,
+            }
+        },
+    )
+
+    result = run_job(spec, tmp_path / "out", data_dir=data_root)
+
+    rules = captured["config"].rules
+    assert rules is not None
+    assert rules.broker_volume is not None
+    assert rules.broker_volume.mode == "refuse"
+    stats = json.loads(result.stats_path.read_text(encoding="utf-8"))
+    # Every entry is below the absurd minimum, so each attempted entry
+    # counts as a refusal across both symbols' engines.
+    assert stats["broker_volume_refusals"] > 0
+    assert "broker_volume_dropped" in stats
+
+
+def test_run_job_symbols_mode_together_matches_direct_engine_run(
+    store, tmp_path
+):
+    """Differential (#556): a ``symbols_mode: together`` job must produce the
+    same trades and equity curve as the direct engine invocation a portfolio
+    runner would have made with the same resolved config — the spec path
+    changes plumbing and provenance, never results."""
+    data_root, _sha = store
+    ohlcv_store.write_frame(
+        data_root,
+        "testsrc",
+        "PARITY2",
+        "1h",
+        _deterministic_two_sided_ohlcv(),
+        asset_class="equities",
+    )
+    sha = manifest_sha256(data_root, "testsrc")
+    spec = _spec(
+        sha,
+        symbols=["PARITY", "PARITY2"],
+        symbols_mode="together",
+        fees="zero",
+        slippage="none",
+    )
+
+    job_result = run_job(spec, tmp_path / "job", data_dir=data_root)
+    job_full = BacktestResult.load(job_result.result_path)
+
+    # The legacy path: the same request a portfolio runner would hand to the
+    # shared builder directly — spec params + declared cost model on top of
+    # strategy defaults, JobSpec's own defaults for everything else.
+    strategy_path = resolve_strategy_path("example_sma")
+    parameters = {
+        **resolve_strategy_parameters(
+            strategy_path, {"fast_length": 5, "slow_length": 20}
+        ),
+        "fees": "zero",
+        "slippage": "none",
+    }
+    _engine, config = build_engine_run(
+        EngineRunRequest(
+            engine_name="native",
+            strategy_name="example_sma",
+            symbols=("PARITY", "PARITY2"),
+            timeframe="1h",
+            start_date="2024-01-01",
+            end_date="2024-12-31",
+            initial_capital=100_000.0,
+            risk_per_trade_pct=0.01,
+            modeling_resolution="open_close",
+            data_dir=str(data_root),
+            data_source="testsrc",
+            parameters=parameters,
+        )
+    )
+    direct = NativeAdapter().run(config, str(strategy_path))
+    # run_job's only equity-curve transformation is the shared daily-equity
+    # attachment every persisted backtest gets; apply the same step to the
+    # direct result before comparing.
+    attach_daily_equity(direct, start="2024-01-01", end="2024-12-31")
+
+    assert job_full.trades == direct.trades
+    assert job_full.equity_curve == direct.equity_curve
+    # run_job layers canonical stats and provenance over the engine's own
+    # stats; every engine stat key must still be present with its value.
+    for key, value in direct.stats.items():
+        assert job_full.stats.get(key) == value
+
+
+def test_run_job_engine_config_carries_risk_guard_fields(store, tmp_path, monkeypatch):
+    """The optimizer's runtime snapshot fields must survive the spec path."""
+    data_root, sha = store
+    captured = _spy_on_native_run(monkeypatch)
+    spec = _spec(
+        sha,
+        allow_fallback_stop=False,
+        reject_missing_stop=True,
+        require_explicit_column_roles=True,
+        fixed_risk_max_total_exposure=0.5,
+        fixed_risk_max_positions=3,
+    )
+
+    run_job(spec, tmp_path / "out", data_dir=data_root)
+
+    config = captured["config"]
+    assert config.allow_fallback_stop is False
+    assert config.reject_missing_stop is True
+    assert config.require_explicit_column_roles is True
+    assert config.fixed_risk_max_total_exposure == 0.5
+    assert config.fixed_risk_max_positions == 3
 
 
 def test_run_job_rules_reach_engine_config(store, tmp_path, monkeypatch):
@@ -819,6 +1195,22 @@ def test_run_job_refuses_all_nan_ask_columns(tmp_path):
     assert not (tmp_path / "out").exists()
 
 
+def test_run_job_refuses_empty_window_frame(store, tmp_path, monkeypatch):
+    """``fills: bid_ask`` probes the exact window the engine loads: a window
+    with zero bars carries no ask side — refuse BEFORE engine work rather
+    than letting the engine fail on an empty frame."""
+    data_root, sha = store
+
+    def _engine_must_not_run(self, config, strategy_path, progress_callback=None):
+        raise AssertionError("engine.run must not be reached")
+
+    monkeypatch.setattr(NativeAdapter, "run", _engine_must_not_run)
+    spec = _spec(sha, range={"from": "2030-01-01", "to": "2030-02-01"})
+    with pytest.raises(JobSpecError, match="two-sided"):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
+    assert not (tmp_path / "out").exists()
+
+
 def test_run_job_two_sided_run_records_price_basis(store, tmp_path):
     """A completed job's stats.json carries the realized price basis — the
     fills: bid_ask claim is verifiable, not just declared."""
@@ -895,6 +1287,96 @@ def test_job_dir_name_digest_is_16_hex(store):
     assert re.fullmatch(r"[0-9a-f]{16}", digest), name
 
 
+def test_job_dir_name_stays_under_name_max_for_a_large_together_basket(store):
+    """A together basket joins its symbols into the directory name; a large
+    basket must not exceed NAME_MAX (255) and fail only after the engine ran.
+    The digest stays the uniqueness key."""
+    _data_root, sha = store
+    symbols = [f"SYM{index:03d}" for index in range(40)]
+    job = expand_jobs(_spec(sha, symbols=symbols, symbols_mode="together"))[0]
+    strategy_path = rjob.resolve_strategy_path(job.strategy)
+    name = rjob._job_dir_name(job, strategy_path)
+    assert len(name.encode("utf-8")) <= 255, name
+    other = expand_jobs(
+        _spec(sha, symbols=[*symbols[:-1], "SYM999"], symbols_mode="together")
+    )[0]
+    assert rjob._job_dir_name(other, strategy_path) != name
+
+
+def test_run_job_together_refuses_single_price_second_member(
+    store, tmp_path, monkeypatch
+):
+    """Every basket member is probed for ``fills: bid_ask``, not just the
+    first: a single-price second member must refuse before the engine runs."""
+    data_root, _sha = store
+    ohlcv_store.write_frame(
+        data_root,
+        "testsrc",
+        "PARITY2",
+        "1h",
+        _deterministic_ohlcv(),
+        asset_class="equities",
+    )
+    sha = manifest_sha256(data_root, "testsrc")
+
+    def _engine_must_not_run(*_a, **_k):
+        raise AssertionError("engine ran despite a single-price basket member")
+
+    monkeypatch.setattr(NativeAdapter, "run", _engine_must_not_run)
+    spec = _spec(sha, symbols=["PARITY", "PARITY2"], symbols_mode="together")
+    with pytest.raises(JobSpecError, match=r"PARITY2.*two-sided|two-sided.*PARITY2"):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
+    assert not (tmp_path / "out").exists()
+
+
+def test_run_job_together_refuses_missing_second_member_dataset(store, tmp_path):
+    """Every basket member is probed for its dataset under the pinned source."""
+    data_root, sha = store
+    spec = _spec(sha, symbols=["PARITY", "ZZMISSING"], symbols_mode="together")
+    with pytest.raises(JobSpecError, match=r"no ZZMISSING/1h dataset"):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
+    assert not (tmp_path / "out").exists()
+
+
+def test_run_job_refuses_cross_source_resolution(store, tmp_path):
+    """``find_dataset``'s ``data_source`` filter also matches asset class and
+    region, so a dataset stored under another source can win the lookup. The
+    manifest pin only covers the named source directory, so a cross-source
+    hit must refuse before the engine reads unpinned data."""
+    data_root, sha = store
+    ohlcv_store.write_frame(
+        data_root,
+        "othersrc",
+        "PARITY2",
+        "1h",
+        _deterministic_two_sided_ohlcv(),
+        asset_class="testsrc",
+    )
+    spec = _spec(sha, symbols=["PARITY2"])
+    with pytest.raises(
+        JobSpecError, match=r"resolved PARITY2 to a dataset under source 'othersrc'"
+    ):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
+    assert not (tmp_path / "out").exists()
+
+
+def test_job_dir_name_keeps_a_token_of_exactly_the_limit(store):
+    """The 120-char cap is inclusive: a joined token of exactly 120 chars
+    stays verbatim, one char more collapses to the ``..._and_N_more`` form."""
+    _data_root, sha = store
+    at_limit = [f"SYM{index:02d}" for index in range(19)] + ["SYM019"]
+    assert len("_".join(at_limit)) == 120
+    over_limit = [f"SYM{index:02d}" for index in range(19)] + ["SYM0199"]
+    assert len("_".join(over_limit)) == 121
+
+    job = expand_jobs(_spec(sha, symbols=at_limit, symbols_mode="together"))[0]
+    strategy_path = rjob.resolve_strategy_path(job.strategy)
+    assert "_".join(job.symbols) in rjob._job_dir_name(job, strategy_path)
+
+    job_over = expand_jobs(_spec(sha, symbols=over_limit, symbols_mode="together"))[0]
+    assert "_and_19_more" in rjob._job_dir_name(job_over, strategy_path)
+
+
 def test_job_payload_excludes_unset_optional_fields(store):
     """Unset optional spec fields must not enter the canonical payload:
     ``None``-valued keys would change every job's output-dir digest whenever
@@ -955,6 +1437,7 @@ def test_run_jobs_writes_summary_on_partial_failure(store, tmp_path):
     assert failed["status"] == "failed"
     assert "manifest" in failed["error"].lower() or "mismatch" in failed["error"].lower()
     assert failed["symbol"] == "PARITY"
+    assert failed["symbols"] == ["PARITY"]
     assert failed["timeframe"] == "1h"
 
 
@@ -1075,3 +1558,430 @@ def test_run_job_matches_legacy_cli_style_engine_run(store, tmp_path):
                 legacy_value, rel=1e-12, abs=1e-12
             ), key
     assert len(job_full.equity_curve) == len(legacy.equity_curve)
+
+
+# ─── Sub-day (datetime) ranges (#556) ────────────────────────────────────────
+#
+# ``range.from``/``range.to`` accept a whole date (the original form) or an
+# ISO-8601 UTC datetime for the optimizer/walk-forward windows that start
+# and end inside a day. A date-only spec must keep its exact meaning,
+# serialised form and job identity — pinned below against values computed
+# on the parent commit.
+
+
+def test_range_accepts_utc_datetimes(store):
+    _data_root, sha = store
+    spec = _spec(
+        sha,
+        range={"from": "2024-01-10T13:30:00Z", "to": "2024-01-10T15:45:00+00:00"},
+    )
+    assert spec.range.start == datetime(2024, 1, 10, 13, 30, tzinfo=timezone.utc)
+    assert spec.range.end == datetime(2024, 1, 10, 15, 45, tzinfo=timezone.utc)
+    # The JSON serialised form carries the canonical UTC instant.
+    assert spec.model_dump(mode="json", by_alias=True)["range"] == {
+        "from": "2024-01-10T13:30:00Z",
+        "to": "2024-01-10T15:45:00Z",
+    }
+
+
+def test_range_accepts_mixed_date_and_datetime_bounds(store):
+    _data_root, sha = store
+    spec = _spec(
+        sha, range={"from": "2024-01-10", "to": "2024-01-10T15:45:00Z"}
+    )
+    # A date bound stays a ``date`` (whole-day semantics); a datetime bound
+    # stays an aware UTC ``datetime``.
+    assert type(spec.range.start) is date
+    assert spec.range.end == datetime(2024, 1, 10, 15, 45, tzinfo=timezone.utc)
+    # Ordering is by instant across the two forms.
+    assert _spec(
+        sha, range={"from": "2024-01-10T23:00:00Z", "to": "2024-01-11"}
+    )
+    with pytest.raises(ValidationError, match="must not be after"):
+        _spec(sha, range={"from": "2024-01-11T00:00:00Z", "to": "2024-01-10"})
+
+
+@pytest.mark.parametrize(
+    "bound",
+    [
+        "2024-01-10T13:30:00",  # naive
+        "2024-01-10 13:30:00",  # naive, space separator
+        "2024-01-10T13:30:00+02:00",  # non-UTC offset
+        "2024-01-10T13:30:00-05:00",
+    ],
+)
+def test_range_refuses_non_utc_datetimes(store, bound):
+    _data_root, sha = store
+    for key in ("from", "to"):
+        other = "2024-12-31" if key == "from" else "2024-01-01"
+        with pytest.raises(ValidationError, match="UTC"):
+            _spec(sha, range={key: bound, ("to" if key == "from" else "from"): other})
+
+
+def test_range_refuses_zero_width_instant_window(store):
+    """``from == to`` stays valid for whole dates (one day) but a window
+    that resolves to a single instant is refused: ``attach_daily_equity``
+    rejects equal bounds, so the spec boundary must fail first."""
+    _data_root, sha = store
+    _spec(sha, range={"from": "2024-01-10", "to": "2024-01-10"})
+    with pytest.raises(ValidationError, match="non-empty"):
+        _spec(
+            sha,
+            range={"from": "2024-01-10T13:00:00Z", "to": "2024-01-10T13:00:00Z"},
+        )
+    # A date ``to`` still covers its whole day, so this one is a real window.
+    _spec(sha, range={"from": "2024-01-10T13:00:00Z", "to": "2024-01-10"})
+    # ...but a datetime ``to`` at the same instant is not.
+    with pytest.raises(ValidationError, match="non-empty"):
+        _spec(sha, range={"from": "2024-01-10", "to": "2024-01-10T00:00:00Z"})
+
+
+def test_warmup_start_with_datetime_range(store):
+    _data_root, sha = store
+    rng = {"from": "2024-01-10T13:30:00Z", "to": "2024-01-10T15:45:00Z"}
+    spec = _spec(sha, warmup_start="2024-01-09", range=rng)
+    assert spec.warmup_start == "2024-01-09"
+    # warmup_start is a whole date: the same day as a sub-day range.from is
+    # still "before" it (midnight < 13:30) and loads the warmup bars.
+    assert _spec(sha, warmup_start="2024-01-10", range=rng)
+    with pytest.raises(ValidationError, match="must not be after"):
+        _spec(sha, warmup_start="2024-01-11", range=rng)
+
+
+def test_date_only_range_keeps_parent_commit_job_identity(store):
+    """Backward compatibility pin (#556): a date-only spec must keep its
+    current meaning, serialised form, canonical payload, job hash and
+    result-dir name. The expected values were computed on the parent
+    commit (fd1e1b6) before ``range`` learned datetimes."""
+    _data_root, _sha = store
+    job = expand_jobs(_spec("0" * 64))[0]
+    canonical = rjob._canonical_job_payload(job)
+    assert (
+        hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        == "fa6a76bf4f5a7bda583b72f380e9d761a8c4203f39dee9d55fe7636459a9a4aa"
+    )
+    assert json.loads(canonical)["range"] == {
+        "from": "2024-01-01",
+        "to": "2024-12-31",
+    }
+    assert job.model_dump(mode="json", by_alias=True)["range"] == {
+        "from": "2024-01-01",
+        "to": "2024-12-31",
+    }
+    strategy_path = rjob.resolve_strategy_path(job.strategy)
+    assert rjob._job_dir_name(job, strategy_path).endswith("__fa6a76bf4f5a7bda")
+
+
+def test_datetime_range_gets_its_own_job_identity(store):
+    """A sub-day window is a different job: the canonical payload (and so
+    the output-dir digest) must differ from any whole-date spec."""
+    _data_root, _sha = store
+    date_job = expand_jobs(_spec("0" * 64))[0]
+    dt_job = expand_jobs(
+        _spec(
+            "0" * 64,
+            range={"from": "2024-01-10T13:00:00Z", "to": "2024-01-10T15:00:00Z"},
+        )
+    )[0]
+    assert rjob._canonical_job_payload(dt_job) != rjob._canonical_job_payload(
+        date_job
+    )
+
+
+def test_run_job_applies_datetime_range_at_bar_open_granularity(
+    store, tmp_path, monkeypatch
+):
+    """A datetime range filters the loaded bars by their open ``timestamp``:
+    inclusive on both ends, exactly like the date convention. On the
+    synthetic 1h store, ``13:00Z..15:00Z`` loads the bars opening at
+    13:00, 14:00 and 15:00 — the 15:00 bar (which covers 15:00-16:00) is
+    inside, the 16:00 bar is not."""
+    data_root, sha = store
+    reads: list[tuple[str, str, pd.DataFrame]] = []
+    real_read_frame = ohlcv_store.read_frame
+
+    def _spy(entry, **kwargs):
+        frame = real_read_frame(entry, **kwargs)
+        reads.append((str(kwargs.get("start")), str(kwargs.get("end")), frame))
+        return frame
+
+    monkeypatch.setattr(ohlcv_store, "read_frame", _spy)
+    spec = _spec(
+        sha,
+        range={"from": "2024-01-10T13:00:00Z", "to": "2024-01-10T15:00:00Z"},
+    )
+    result = run_job(spec, tmp_path / "out", data_dir=data_root)
+
+    # Every data read (the fills probe AND the engine's own load) must carry
+    # the full sub-day bounds — nothing may silently truncate to a date.
+    assert reads, "expected read_frame calls"
+    for start, end, _frame in reads:
+        assert "T" in start
+        assert "T" in end
+        assert start == "2024-01-10T13:00:00+00:00"
+        assert end == "2024-01-10T15:00:00+00:00"
+
+    # The probe frame IS the loaded window (no warmup_start): bars are
+    # selected by open timestamp, inclusive of both bounds.
+    probe = reads[0][2]
+    stamps = list(pd.to_datetime(probe["timestamp"], utc=True))
+    assert stamps == list(
+        pd.date_range("2024-01-10T13:00:00Z", "2024-01-10T15:00:00Z", freq="1h")
+    )
+
+    full = json.loads(result.result_path.read_text(encoding="utf-8"))
+    assert full["meta"]["total_bars"] == 3
+    job_doc = json.loads(result.spec_path.read_text(encoding="utf-8"))
+    assert job_doc["range"] == {
+        "from": "2024-01-10T13:00:00Z",
+        "to": "2024-01-10T15:00:00Z",
+    }
+
+
+def _write_intrabar_probe_strategy(strategies_dir: Path) -> None:
+    strategy_dir = strategies_dir / "intrabar_probe"
+    strategy_dir.mkdir(parents=True)
+    (strategy_dir / "intrabar_probe.py").write_text(
+        "STRATEGY_META = {'name': 'intrabar_probe', 'parameters': {}}\n"
+        "import pandas as pd\n"
+        "\n"
+        "\n"
+        "def generate_signals(df, params):\n"
+        "    signals = pd.DataFrame(index=df.index)\n"
+        "    signals['entries'] = False\n"
+        "    signals['exits'] = False\n"
+        "    signals['direction'] = 'LONG'\n"
+        "    signals['stop_loss'] = pd.NA\n"
+        "    signals['tp1'] = pd.NA\n"
+        "    signals['tp2'] = pd.NA\n"
+        "    signals['tp1_pct'] = pd.NA\n"
+        "    signals['tp2_pct'] = pd.NA\n"
+        "    signals.loc[0, 'entries'] = True\n"
+        "    signals.loc[0, 'stop_loss'] = 95.0\n"
+        "    signals.loc[0, 'tp1'] = 105.0\n"
+        "    signals.loc[0, 'tp2'] = 999.0\n"
+        "    signals.loc[0, 'tp1_pct'] = 0.5\n"
+        "    signals.loc[0, 'tp2_pct'] = 0.5\n"
+        "    return signals\n",
+        encoding="utf-8",
+    )
+
+
+def test_datetime_to_loads_subbars_for_whole_last_base_bar(tmp_path, monkeypatch):
+    """``to`` is a base-bar bound: the last included H1 bar owns every M1
+    sub-bar through 15:59, even though the window ends at 15:00."""
+    data_root = tmp_path / "data"
+    strategies_dir = tmp_path / "strategies"
+    h1 = pd.DataFrame(
+        {
+            "timestamp": pd.date_range(
+                "2024-01-10T13:00:00Z", periods=3, freq="1h"
+            ),
+            "open": [100.0, 100.0, 100.0],
+            "high": [100.5, 100.5, 106.0],
+            "low": [99.5, 99.5, 94.0],
+            "close": [100.0, 100.0, 100.0],
+            "volume": [1000.0, 1000.0, 1000.0],
+            "ask_open": [100.1, 100.1, 100.1],
+            "ask_high": [100.6, 100.6, 106.1],
+            "ask_low": [99.6, 99.6, 94.1],
+            "ask_close": [100.1, 100.1, 100.1],
+            "ask_volume": [1000.0, 1000.0, 1000.0],
+        }
+    )
+    m1_rows = []
+    for timestamp in pd.date_range(
+        # through 16:59: sub-bars past the last included base bar exist in
+        # the store, so a load that reaches into the 16:00 bar is visible.
+        "2024-01-10T13:00:00Z", periods=240, freq="1min"
+    ):
+        high = 100.2
+        low = 99.8
+        if timestamp == pd.Timestamp("2024-01-10T15:20:00Z"):
+            high = 106.0
+        if timestamp == pd.Timestamp("2024-01-10T15:37:00Z"):
+            low = 94.0
+        m1_rows.append(
+            {
+                "timestamp": timestamp,
+                "open": 100.0,
+                "high": high,
+                "low": low,
+                "close": 100.0,
+                "volume": 10.0,
+            }
+        )
+    m1 = pd.DataFrame(m1_rows)
+    ohlcv_store.write_frame(
+        data_root, "testsrc", "PARITY", "1h", h1, asset_class="equities"
+    )
+    ohlcv_store.write_frame(
+        data_root, "testsrc", "PARITY", "1m", m1, asset_class="equities"
+    )
+    sha = manifest_sha256(data_root, "testsrc")
+    _write_intrabar_probe_strategy(strategies_dir)
+
+    reads: list[tuple[str, str, str, pd.DataFrame]] = []
+    real_read_frame = ohlcv_store.read_frame
+
+    def _spy(entry, **kwargs):
+        frame = real_read_frame(entry, **kwargs)
+        reads.append(
+            (
+                entry.timeframe,
+                str(kwargs.get("start")),
+                str(kwargs.get("end")),
+                frame,
+            )
+        )
+        return frame
+
+    captured_intrabar: list[pd.DataFrame | None] = []
+    real_trade_engine = native_adapter.TradeEngine
+
+    def _capture_engine(config, *args, **kwargs):
+        captured_intrabar.append(kwargs.get("intrabar_data"))
+        return real_trade_engine(config, *args, **kwargs)
+
+    monkeypatch.setattr(ohlcv_store, "read_frame", _spy)
+    monkeypatch.setattr(native_adapter, "TradeEngine", _capture_engine)
+
+    spec = _spec(
+        sha,
+        strategy="intrabar_probe",
+        timeframes=["H1"],
+        modeling_resolution="1m",
+        range={"from": "2024-01-10T13:00:00Z", "to": "2024-01-10T15:00:00Z"},
+    )
+    result = run_job(
+        spec,
+        tmp_path / "out",
+        data_dir=data_root,
+        strategies_dir=strategies_dir,
+    )
+
+    m1_reads = [read for read in reads if read[0] == "1m"]
+    assert len(m1_reads) == 1
+    _, m1_start, m1_end, m1_frame = m1_reads[0]
+    assert m1_start == "2024-01-10T13:00:00+00:00"
+    assert "T" in m1_end
+    last_hour = m1_frame[
+        pd.to_datetime(m1_frame["timestamp"], utc=True).dt.floor("h")
+        == pd.Timestamp("2024-01-10T15:00:00Z")
+    ]
+    assert len(last_hour) == 60
+    assert last_hour["timestamp"].min() == pd.Timestamp(
+        "2024-01-10T15:00:00Z"
+    )
+    assert last_hour["timestamp"].max() == pd.Timestamp(
+        "2024-01-10T15:59:00Z"
+    )
+    # Nothing from the next base bar is loaded (upper bound of the load).
+    assert pd.to_datetime(m1_frame["timestamp"], utc=True).max() == pd.Timestamp(
+        "2024-01-10T15:59:00Z"
+    )
+
+    assert len(captured_intrabar) == 1
+    intrabar = captured_intrabar[0]
+    assert intrabar is not None
+    intrabar_hour = intrabar[
+        pd.to_datetime(intrabar["timestamp"], utc=True).dt.floor("h")
+        == pd.Timestamp("2024-01-10T15:00:00Z")
+    ]
+    assert len(intrabar_hour) == 60
+    assert intrabar_hour["timestamp"].max() == pd.Timestamp(
+        "2024-01-10T15:59:00Z"
+    )
+    assert pd.to_datetime(intrabar["timestamp"], utc=True).max() == pd.Timestamp(
+        "2024-01-10T15:59:00Z"
+    )
+
+    from shared.models import BacktestResult
+
+    full = BacktestResult.load(result.result_path)
+    assert len(full.trades) == 1
+    trade = full.trades[0]
+    assert [exit_leg.reason for exit_leg in trade.exits] == ["tp1", "stop_loss"]
+    assert trade.exits[0].price == pytest.approx(105.0)
+    assert trade.exits[1].price == pytest.approx(95.0)
+    assert trade.meta.get("same_bar_priority") is None
+
+
+def test_midnight_datetime_to_is_an_instant_not_a_day(store):
+    """``2024-01-10T00:00:00Z`` is the instant at midnight, not the whole
+    Jan 10 date; the canonical payload keeps the two spellings distinct."""
+    _data_root, sha = store
+    datetime_spec = _spec(
+        sha, range={"from": "2024-01-09", "to": "2024-01-10T00:00:00Z"}
+    )
+    date_spec = _spec(
+        sha, range={"from": "2024-01-09", "to": "2024-01-10"}
+    )
+
+    assert type(datetime_spec.range.end) is datetime
+    assert datetime_spec.range.end == datetime(
+        2024, 1, 10, tzinfo=timezone.utc
+    )
+
+    datetime_job = expand_jobs(datetime_spec)[0]
+    date_job = expand_jobs(date_spec)[0]
+    datetime_payload = json.loads(rjob._canonical_job_payload(datetime_job))
+    date_payload = json.loads(rjob._canonical_job_payload(date_job))
+    assert datetime_payload["range"]["to"] == "2024-01-10 00:00:00+00:00"
+    assert date_payload["range"]["to"] == "2024-01-10"
+    assert rjob._canonical_job_payload(datetime_job) != rjob._canonical_job_payload(
+        date_job
+    )
+
+
+@pytest.mark.parametrize(
+    "bound", ["20240101", "2024-W01-1", " 2024-01-01 ", "2024-01-01\t"]
+)
+def test_range_refuses_non_canonical_date_spellings(store, bound):
+    """Date bounds are exactly ``YYYY-MM-DD``; Python's lenient ISO parser
+    must not widen the accepted job-spec grammar."""
+    _data_root, sha = store
+    for key in ("from", "to"):
+        range_spec = {"from": "2024-01-01", "to": "2024-12-31", key: bound}
+        with pytest.raises(ValidationError):
+            _spec(sha, range=range_spec)
+
+
+def test_datetime_job_identity_hash_and_dir_name_are_pinned():
+    """The canonical payload digest feeds both job identity and the result
+    directory suffix; pin one datetime spec so a serializer drift cannot
+    silently change where results land."""
+    spec = _spec(
+        "0" * 64,
+        range={"from": "2024-01-10T13:00:00Z", "to": "2024-01-10T15:00:00Z"},
+    )
+    job = expand_jobs(spec)[0]
+    canonical = rjob._canonical_job_payload(job)
+
+    assert hashlib.sha256(canonical.encode()).hexdigest() == (
+        "cc33d1b181d747f4f9974f26aa4640634e0a5c82ff61456b4237727dbc91eb4c"
+    )
+    assert json.loads(canonical)["range"] == {
+        "from": "2024-01-10 13:00:00+00:00",
+        "to": "2024-01-10 15:00:00+00:00",
+    }
+    assert rjob._job_dir_name(
+        job, rjob.resolve_strategy_path(job.strategy)
+    ).endswith("__cc33d1b181d747f4")
+
+
+def test_run_job_datetime_range_reports_elapsed_duration_days(store, tmp_path):
+    """``duration_days`` is the elapsed span between the bounds: 50 hours is
+    2 whole days, where the parent code could not parse the datetimes and
+    reported 0."""
+    data_root, sha = store
+    spec = _spec(
+        sha,
+        range={"from": "2024-01-10T13:00:00Z", "to": "2024-01-12T15:00:00Z"},
+    )
+    result = run_job(spec, tmp_path / "out", data_dir=data_root)
+
+    from shared.models import BacktestResult
+
+    full = BacktestResult.load(result.result_path)
+    assert full.meta.duration_days == 2

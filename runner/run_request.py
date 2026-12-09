@@ -110,9 +110,9 @@ def build_backtest_config(
                 f"engine {engine_label!r} does not apply backtest rules "
                 f"({', '.join(sorted(configured_rules))}); only 'native' does"
             )
-        # The coarse flag alone is not enough: ``BacktestRuleSet`` will grow
-        # sibling rules (``loss_breaker``, drawdown, …) before every engine
-        # implements them, and a configured-but-unimplemented rule would
+        # The coarse flag alone is not enough: ``BacktestRuleSet`` grows sibling
+        # rules (``loss_breaker`` today, drawdown and others later) before every
+        # engine implements them, and a configured-but-unimplemented rule would
         # pass the gate above while touching no sizing or exit path. Each
         # configured rule must be one the engine declares it applies.
         unsupported = configured_rules - set(
@@ -131,6 +131,28 @@ def build_backtest_config(
         # non-string value must fail loudly (the optimizer's snapshot guard
         # does the same), not silently resolve to the default (#566).
         signal_exit_fill = normalize_signal_exit_fill(request.signal_exit_fill)
+    if len(request.symbols) > 1 and (
+        request.fixed_risk_max_total_exposure is not None
+        or request.fixed_risk_max_positions is not None
+    ):
+        # #556 maintainer decision: a multi-symbol run — ``runner.cli run
+        # --symbols A B`` or a ``symbols_mode: together`` job — gives every
+        # symbol its own ``RiskEngine`` (the native engine instantiates one
+        # per symbol), and the shared-equity replay re-scales quantities
+        # without re-imposing an aggregate cap, so a declared fixed-risk
+        # ceiling would bind per symbol, never to the basket. ``JobSpec``
+        # refuses the same combination at spec validation; this seam refuses
+        # it for every other caller (defence in depth, like the
+        # ``rules.loss_breaker`` check in ``expand_jobs``).
+        raise ValueError(
+            "fixed_risk_max_total_exposure/fixed_risk_max_positions cannot "
+            "be set on a multi-symbol run: each symbol is sized by its own "
+            "RiskEngine, and the shared-equity replay re-scales "
+            "quantities without re-imposing an aggregate cap — the declared "
+            "ceiling would apply per symbol, not to the basket. Run one "
+            "symbol per backtest or drop the fixed-risk caps until an "
+            "account-level cap exists (#556)."
+        )
     return BacktestConfig(
         strategy_name=request.strategy_name,
         symbols=list(request.symbols),

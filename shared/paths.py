@@ -49,6 +49,7 @@ that already translate ``ValueError`` into their own error keep working.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 
@@ -171,3 +172,34 @@ def safe_join(
             f"refusing a path outside {resolved_base}: {user_path!r} resolves to {resolved}"
         )
     return resolved
+
+
+_SAFE_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def safe_path_segment(raw_id: object) -> str:
+    """Normalize a client-supplied id to a single safe path segment.
+
+    The return value is a *segment* (never a ``Path``), and an **empty string
+    means "refused"** — not "no id given". Callers treat ``""`` as "build no
+    path" (:func:`shared.backtest_store.artifact_path` returns ``None`` for
+    it), so an empty result is a security decision, not a value.
+
+    Returns ``""`` for blank ids and for anything that could participate in
+    path traversal: separators, ``.``/``..`` segments, and characters outside
+    ``[A-Za-z0-9._-]``. The result is still only a *segment* — callers join it
+    onto a base and containment-check the join (e.g. :func:`safe_join`),
+    because a segment that passes here can still name a symlink.
+
+    On the dots: ``.`` and ``..`` are refused only as *whole segments*, which
+    is all a single-segment id can be — there is no separator left for them to
+    mean "parent" or "self" with, and the join is contained anyway. A dot
+    *inside* a name (``file.name``, ``a..b``) is a legitimate character and
+    stays.
+    """
+    normalized = str(raw_id or "").strip()
+    if not normalized or normalized in {".", ".."}:
+        return ""
+    if not _SAFE_PATH_SEGMENT_RE.match(normalized):
+        return ""
+    return normalized

@@ -9,7 +9,12 @@ schema against goldens captured on the pre-split ``main``.
 If a viewer request/response model legitimately changes, regenerate the
 goldens deliberately (never to silence an accidental diff):
 
-    uv run python tests/test_viewer_route_table.py
+    uv run python -m tests.test_viewer_route_table
+
+(The module form is required: ``python tests/test_viewer_route_table.py``
+puts ``tests/`` on ``sys.path`` and its ``live_runner/`` test package shadows
+the real one. Regenerated JSON key order can differ between runs - the
+tests compare parsed JSON, so only semantic diffs matter.)
 """
 
 from __future__ import annotations

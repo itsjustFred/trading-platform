@@ -36,9 +36,11 @@ from runner.engine_pkg.orders import (
 from runner.engine_pkg.result import build_indicator_series, build_result
 from runner.engines import contract
 from runner.engines._shared import (
+    bar_price,
     bar_spread_units,
     frame_has_ask_side,
     has_ask_side,
+    intrabar_price,
     resolve_ask_high_low,
     resolve_ask_price,
     resolve_bar_spread,
@@ -65,6 +67,15 @@ from runner.engines.rules import (
 )
 from runner.fees import resolve_fee_model
 from runner.slippage import EXTERNAL_SPREAD_PARAMS, resolve_slippage_model
+from shared.loss_breaker import (
+    LossBreakerLimits,
+    LossBreakerSeries,
+    loss_breaker_baseline_usable,
+    loss_breaker_breached_kinds,
+    observe_loss_breaker_series,
+    strict_bool,
+    strict_fraction,
+)
 from shared.lot_grid import floor_qty_to_step
 from shared.models import (
     BacktestResult,
@@ -448,6 +459,86 @@ class TradeEngine:
         # it onto ``order.applied_volume_grid`` so the fill-time quantity —
         # not a later sizing call — decides the stamped grid.
         self._last_volume_grid: BrokerVolumeGrid | None = None
+        # #431: the ``loss_breaker`` rule keeps the same equity-series state
+        # machine live runs (``shared.loss_breaker``), observed once per bar
+        # at the close on the reporting (mark-to-market) equity. ``None``
+        # limits (no rule configured) leave every path byte-identical to
+        # before the rule existed. A configured rule observes the series
+        # even with ``enabled=False`` — live always observes its account
+        # scope — but only evaluates, gates entries and flattens when
+        # enabled. Counters publish on ``result.stats`` only when the rule
+        # is configured.
+        self._loss_breaker_limits: LossBreakerLimits | None = None
+        self._loss_breaker_flatten = False
+        resolved_loss_breaker = self._resolve_loss_breaker_rule()
+        if resolved_loss_breaker is not None:
+            self._loss_breaker_limits, self._loss_breaker_flatten = (
+                resolved_loss_breaker
+            )
+        self._loss_breaker_series: LossBreakerSeries | None = None
+        self._loss_breaker_trips = 0
+        self._loss_breaker_refused_entries = 0
+
+    def _resolve_loss_breaker_rule(
+        self,
+    ) -> tuple[LossBreakerLimits, bool] | None:
+        """Resolve ``rules.loss_breaker`` into shared limits + flatten flag.
+
+        The pydantic ``LossBreakerRule`` already bounds the fractions to
+        (0, 1]; the values are re-parsed through ``shared.loss_breaker``'s
+        strict parsers so a config that bypassed validation fails the same
+        way live's env/config path does. ``None`` (no rule configured)
+        leaves every path untouched; ``enabled=False`` still resolves —
+        the series is observed but never evaluated.
+
+        The rule's fields are read DIRECTLY, not through ``getattr`` with a
+        default: the frozen pydantic model guarantees every field exists,
+        so a future rename is a loud ``AttributeError`` here instead of a
+        breaker silently running at live's default thresholds (the
+        optimistic direction for a prop-firm limit).
+        """
+        rules = getattr(self.config, "rules", None)
+        rule = getattr(rules, "loss_breaker", None)
+        if rule is None:
+            return None
+        # The same single-symbol refusal the four outer seams raise, at the
+        # one place that can still be handed a multi-symbol config: this
+        # engine is constructed directly by ``internal_strategy_runner`` and
+        # by the equivalence script, neither of which passes through the
+        # adapter. Two symbols here would each measure their own curve
+        # against the FULL capital (the portfolio under-trip #431/#603
+        # tracks), and no seam below this one could refuse it.
+        if len(self.config.symbols) != 1:
+            raise ValueError(contract.LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE)
+        limits = LossBreakerLimits(
+            enabled=strict_bool(
+                rule.enabled,
+                field_name="rules.loss_breaker.enabled",
+            ),
+            daily_loss_fraction=strict_fraction(
+                rule.daily_loss_fraction,
+                field_name="rules.loss_breaker.daily_loss_fraction",
+            ),
+            max_drawdown_fraction=strict_fraction(
+                rule.max_drawdown_fraction,
+                field_name="rules.loss_breaker.max_drawdown_fraction",
+            ),
+        )
+        flatten = strict_bool(
+            rule.flatten_on_trip,
+            field_name="rules.loss_breaker.flatten_on_trip",
+        )
+        logger.info(
+            "rules.loss_breaker resolved for %s: enabled=%s "
+            "daily_loss_fraction=%s max_drawdown_fraction=%s "
+            "flatten_on_trip=%s",
+            self.symbol,
+            limits.enabled,
+            limits.daily_loss_fraction,
+            limits.max_drawdown_fraction,
+            flatten,
+        )
+        return limits, flatten
 
     def _emit_progress(self, percent: float, message: str) -> None:
         if self._progress_callback is None:
@@ -2099,14 +2190,32 @@ class TradeEngine:
         return False
 
     def _create_order(self, row: pd.Series, i: int, direction: str) -> None:
+        # #431 INVARIANT: every entry order is created here, so the breaker
+        # gate below sees every one of them. A new entry path in this area
+        # (a scale-in, a re-entry, a bracket child) that appends an order
+        # without passing through here would fill while the breaker is
+        # latched — the refusal failing open. Today ``pending_orders.append``
+        # has exactly one caller, the tail of this method.
         # (#601) ``float(True)`` is ``1.0`` — a boolean bar close used to price
         # the order at 1.0 (it survives every downstream finite/>0 check as a
         # perfectly valid price). Refuse like the level parsers do; NaN and
-        # non-finite still refuse inside ``TradeSignal``.
+        # non-finite still refuse inside ``TradeSignal``. This runs BEFORE the
+        # breaker gate so a malformed bar refuses the same way with and
+        # without the rule: a latched breaker must not swallow it into a
+        # silent "no order and no error".
         raw_close = row["close"]
         if is_bool_value(raw_close):
             raise ValueError(f"close must be a price, got boolean {raw_close!r}")
         entry_price = float(raw_close)
+        if self._loss_breaker_refuses_entry():
+            self._loss_breaker_refused_entries += 1
+            logger.info(
+                "Loss breaker refuses %s %s entry at %s (rules.loss_breaker)",
+                self.symbol,
+                direction,
+                self._to_iso(row["timestamp"]),
+            )
+            return
         order_type, pending_level, expires_index, expires_time = (
             self._entry_order_spec(row, i)
         )
@@ -2455,16 +2564,22 @@ class TradeEngine:
         Used for the mid-bar ``entry_expiry_time`` clip and the fill-bar
         trigger-time resolution.
         """
+        sub_high = intrabar_price(sub_row, "high")
+        sub_low = intrabar_price(sub_row, "low")
         ask_high, ask_low = self._ask_bar(sub_row)
-        buy_high = ask_high if ask_high is not None else float(sub_row["high"])
-        buy_low = ask_low if ask_low is not None else float(sub_row["low"])
+        buy_high = ask_high if ask_high is not None else sub_high
+        buy_low = ask_low if ask_low is not None else sub_low
         # LONG entries trade the ask book; SHORT entries the canonical bid
         # series. ``up``/``down`` are the sides each order type watches.
         if order.direction == "LONG":
             up, down = buy_high, buy_low
         else:
-            up = float(sub_row["high"])
-            down = float(sub_row["low"])
+            up, down = sub_high, sub_low
+        # An unpriced side degrades to NaN — its comparisons stay False,
+        # exactly like the earlier float(nan) read — while the side the
+        # order type actually watches still decides the trigger.
+        up = math.nan if up is None else up
+        down = math.nan if down is None else down
         if order.order_type == OrderType.LIMIT:
             if order.limit_price is None:
                 return False
@@ -2563,9 +2678,9 @@ class TradeEngine:
             return
 
         remaining: list[Order] = []
-        bar_open = float(row["open"])
-        bar_high = float(row["high"])
-        bar_low = float(row["low"])
+        bar_open = bar_price(row, "open")
+        bar_high = bar_price(row, "high")
+        bar_low = bar_price(row, "low")
         # #472: the side each order trades on. A buy trades on the ask book,
         # a sell on the bid book; on a one-sided frame both are the canonical
         # series (ask == bid), so the values are identical there.
@@ -2611,7 +2726,7 @@ class TradeEngine:
                 sub_open = (
                     self._buy_open(expiry_row)
                     if order.direction == "LONG"
-                    else float(expiry_row["open"])
+                    else bar_price(expiry_row, "open")
                 )
                 # ``_pending_order_triggered`` only fires when the levels the
                 # order type needs are present.
@@ -3254,7 +3369,7 @@ class TradeEngine:
         # #472: a market BUY fills at the ask, a market SELL at the bid — so a
         # SHORT's close exit is the ask close on a two-sided frame, a LONG's is
         # the bid close (unchanged).
-        base_exit = float(row["close"])
+        base_exit = bar_price(row, "close")
         base_exit_short = self._buy_close(row)
         time_iso = self._to_iso(row["timestamp"])
         next_positions: list[Position] = []
@@ -3319,11 +3434,7 @@ class TradeEngine:
                 # A missing/non-finite open degrades to the close, never to a
                 # NaN fill.
                 trigger_open = self._trigger_open(position, row)
-                fill_price = (
-                    trigger_open
-                    if math.isfinite(trigger_open)
-                    else float(row["close"])
-                )
+                fill_price = trigger_open if math.isfinite(trigger_open) else base_exit
             else:
                 fill_price = (
                     base_exit_short if position.direction != "LONG" else base_exit
@@ -3424,30 +3535,44 @@ class TradeEngine:
             return None
 
         for _, row in window.iterrows():
-            sub_high = float(row["high"])
-            sub_low = float(row["low"])
-            if position.direction == "SHORT":
-                sub_ask_high, sub_ask_low = self._ask_bar(row)
-                if sub_ask_high is not None:
-                    sub_high = sub_ask_high
-                if sub_ask_low is not None:
-                    sub_low = sub_ask_low
-
-            # Conformance (Cleanup 16-A, F8): with intrabar data available the
-            # actual chronological event wins — the shared helper classifies
-            # each intrabar step in time order, so the first event seen is the
-            # first event that happened, not the stop-first tie-break.
-            event = resolve_same_bar_exit(
-                direction=position.direction,
-                high=sub_high,
-                low=sub_low,
-                stop_price=stop_price,
-                take_profit_price=tp_price,
+            event = self._intrabar_step_event(
+                position, row, stop_price, tp_price
             )
             if event is not None:
                 return event
 
         return None
+
+    def _intrabar_step_event(
+        self,
+        position: Position,
+        row: pd.Series,
+        stop_price: float | None,
+        tp_price: float | None,
+    ) -> str | None:
+        sub_high = intrabar_price(row, "high")
+        sub_low = intrabar_price(row, "low")
+        if position.direction == "SHORT":
+            sub_ask_high, sub_ask_low = self._ask_bar(row)
+            if sub_ask_high is not None:
+                sub_high = sub_ask_high
+            if sub_ask_low is not None:
+                sub_low = sub_ask_low
+
+        # Conformance (Cleanup 16-A, F8): with intrabar data available the
+        # actual chronological event wins — the shared helper classifies
+        # each intrabar step in time order, so the first event seen is the
+        # first event that happened, not the stop-first tie-break. An
+        # unpriced side stays NaN here exactly like the earlier float()
+        # read: its comparisons are False, so the other side can still
+        # order the event while a fully unpriced step resolves to None.
+        return resolve_same_bar_exit(
+            direction=position.direction,
+            high=math.nan if sub_high is None else sub_high,
+            low=math.nan if sub_low is None else sub_low,
+            stop_price=stop_price,
+            take_profit_price=tp_price,
+        )
 
     def _ask_bar(self, row: pd.Series) -> tuple[float | None, float | None]:
         """Per-bar ask-side high/low in price units.
@@ -3490,12 +3615,12 @@ class TradeEngine:
         Falls back to the bid open on a one-sided frame, where ask == bid.
         """
         ask = self._ask_open(row)
-        return float(row["open"]) if ask is None else ask
+        return bar_price(row, "open") if ask is None else ask
 
     def _buy_close(self, row: pd.Series) -> float:
         """Close price a market BUY fills at: the ask close (#472)."""
         ask = self._ask_close(row)
-        return float(row["close"]) if ask is None else ask
+        return bar_price(row, "close") if ask is None else ask
 
     def _record_bar_excursion(
         self,
@@ -3547,8 +3672,8 @@ class TradeEngine:
         if qty <= 0:
             return
         if position.direction == "LONG":
-            high = float(row["high"])
-            low = float(row["low"])
+            high = bar_price(row, "high")
+            low = bar_price(row, "low")
             if favorable_cap is not None:
                 high = min(high, favorable_cap)
             if adverse_cap is not None:
@@ -3557,8 +3682,8 @@ class TradeEngine:
             adverse = (low - position.entry_price) * qty
         else:
             ask_high, ask_low = self._ask_bar(row)
-            ref_high = ask_high if ask_high is not None else float(row["high"])
-            ref_low = ask_low if ask_low is not None else float(row["low"])
+            ref_high = ask_high if ask_high is not None else bar_price(row, "high")
+            ref_low = ask_low if ask_low is not None else bar_price(row, "low")
             if favorable_cap is not None:
                 ref_low = max(ref_low, favorable_cap)
             if adverse_cap is not None:
@@ -3580,7 +3705,7 @@ class TradeEngine:
             ask = self._ask_open(row)
             if ask is not None:
                 return ask
-        return float(row["open"])
+        return bar_price(row, "open")
 
     def _level_fill_price(
         self,
@@ -3624,7 +3749,7 @@ class TradeEngine:
         #472: a SHORT exit buys, so it fills at the ask open; a LONG exit
         sells at the bid open.
         """
-        fill = self._buy_open(row) if position.direction != "LONG" else float(row["open"])
+        fill = self._buy_open(row) if position.direction != "LONG" else bar_price(row, "open")
         # The position is out at the open: nothing later in the bar belongs to it.
         self._record_bar_excursion(position, row, favorable_cap=fill, adverse_cap=fill)
         self._close_partial(
@@ -3647,8 +3772,8 @@ class TradeEngine:
         if not self.positions:
             return
 
-        bar_high = float(row["high"])
-        bar_low = float(row["low"])
+        bar_high = bar_price(row, "high")
+        bar_low = bar_price(row, "low")
         bar_time = pd.Timestamp(row["timestamp"])
         if bar_time.tzinfo is None:
             bar_time = bar_time.tz_localize("UTC")
@@ -3767,17 +3892,21 @@ class TradeEngine:
                 eff_high = float("-inf")
                 eff_low = float("inf")
                 for _, sub_row in entry_window.iterrows():
-                    sub_high = float(sub_row["high"])
-                    sub_low = float(sub_row["low"])
+                    sub_high = intrabar_price(sub_row, "high")
+                    sub_low = intrabar_price(sub_row, "low")
                     if position.direction != "LONG":
                         sub_ask_high, sub_ask_low = self._ask_bar(sub_row)
                         if sub_ask_high is not None:
                             sub_high = sub_ask_high
                         if sub_ask_low is not None:
                             sub_low = sub_ask_low
-                    if math.isfinite(sub_high):
+                    # The ask-side fallback can hand back NaN (a NaN bid
+                    # cell is unpriced, not corrupt) — skip it explicitly
+                    # rather than leaning on ``max(x, nan)`` returning the
+                    # first argument (bundle32 nit 2).
+                    if sub_high is not None and math.isfinite(sub_high):
                         eff_high = max(eff_high, sub_high)
-                    if math.isfinite(sub_low):
+                    if sub_low is not None and math.isfinite(sub_low):
                         eff_low = min(eff_low, sub_low)
                 if not (math.isfinite(eff_high) and math.isfinite(eff_low)):
                     # Every eligible sub-bar was unpriced on at least one
@@ -4042,31 +4171,54 @@ class TradeEngine:
 
         self.positions = remaining_positions
 
+    def _unrealized_pnl(self, close_price: float) -> float:
+        """Unrealized P&L of the open positions marked at ``close_price``.
+
+        ONE basis for both the equity curve (``_update_equity``) and the
+        breaker's pre-entry mark (``_mark_to_market_equity``). The breaker
+        gates entries on the equity the curve reports, so a position-type
+        or sign change that lands on one side only would refuse or clear
+        an entry the curve contradicts — the shared helper is the seam
+        that keeps them the same.
+        """
+        total = 0.0
+        for position in self.positions:
+            if position.direction == "LONG":
+                total += (
+                    close_price - position.entry_price
+                ) * position.remaining_qty
+            else:
+                total += (
+                    position.entry_price - close_price
+                ) * position.remaining_qty
+        return total
+
     def _update_equity(self, row: pd.Series, i: int) -> None:
-        close_price = float(row["close"])
-        unrealized = 0.0
+        close_price = bar_price(row, "close")
 
         for position in self.positions:
             if position.direction == "LONG":
-                unrealized += (close_price - position.entry_price) * position.remaining_qty
-                high_pnl = (float(row["high"]) - position.entry_price) * position.remaining_qty
-                low_pnl = (float(row["low"]) - position.entry_price) * position.remaining_qty
+                high_pnl = (bar_price(row, "high") - position.entry_price) * position.remaining_qty
+                low_pnl = (bar_price(row, "low") - position.entry_price) * position.remaining_qty
             else:
                 # A-L5/#472: SHORT exits trigger on the ASK whenever the
                 # frame carries ask data — MAE/MFE must be measured on the
                 # same side the position would actually trade, not on bid
                 # high/low.
                 ask_high, ask_low = self._ask_bar(row)
-                ref_high = ask_high if ask_high is not None else float(row["high"])
-                ref_low = ask_low if ask_low is not None else float(row["low"])
-                unrealized += (position.entry_price - close_price) * position.remaining_qty
+                ref_high = ask_high if ask_high is not None else bar_price(row, "high")
+                ref_low = ask_low if ask_low is not None else bar_price(row, "low")
                 high_pnl = (position.entry_price - ref_low) * position.remaining_qty
                 low_pnl = (position.entry_price - ref_high) * position.remaining_qty
 
             position.mfe = max(position.mfe, high_pnl)
             position.mae = min(position.mae, low_pnl)
 
-        self.equity = self.config.initial_capital + self._realized_pnl + unrealized
+        self.equity = (
+            self.config.initial_capital
+            + self._realized_pnl
+            + self._unrealized_pnl(close_price)
+        )
         # NOTE (Cleanup 16-D1, F21 / decision record D2): ``self.equity`` is the
         # mark-to-market REPORTING equity (it feeds the equity curve); it
         # deliberately does NOT feed position sizing. Sizing draws on
@@ -4076,6 +4228,280 @@ class TradeEngine:
         self.equity_curve.append(
             EquityPoint(time=self._to_iso(row["timestamp"]), equity=round(float(self.equity), 2))
         )
+        self._observe_loss_breaker(row, i, curve_point_appended=True)
+
+    def _mark_to_market_equity(self, row: pd.Series) -> float:
+        """Mark-to-market equity at ``row``'s close.
+
+        The same basis ``_update_equity`` reports (realized + unrealized
+        at the close, through the shared ``_unrealized_pnl``) without its
+        mfe/mae bookkeeping or equity-curve append — used for the
+        pre-entry breaker observation.
+        """
+        return (
+            self.config.initial_capital
+            + self._realized_pnl
+            + self._unrealized_pnl(bar_price(row, "close"))
+        )
+
+    def _observe_loss_breaker_mark(self, row: pd.Series, i: int) -> None:
+        """Post-fill, pre-entry mark-to-market observation for the breaker.
+
+        Runs after this bar's pending-order fills and the fill-bar stop
+        check but before new entries are decided: live's fills happen
+        before the poll that trips the breaker, so the close mark — and
+        any latch it fires — already includes this bar's fills, and a
+        resting order that triggered on the trip bar keeps its fill.
+        Live's entry gate reads the freshest broker equity; observing
+        the current bar's mark-to-market here makes the gate at least as
+        strict as live at bar close — an entry signal on the bar where
+        equity first breaches is refused, not just entries from the next
+        bar. ``self.equity`` is updated to the same mark so the gate's
+        fail-closed read sees the freshest equity like live's;
+        ``_update_equity`` recomputes it (and appends the curve point) at
+        end of bar as before.
+        """
+        if self._loss_breaker_limits is None:
+            return
+        self.equity = self._mark_to_market_equity(row)
+        self._observe_loss_breaker(row, i, curve_point_appended=False)
+
+    def _loss_breaker_refuses_entry(self) -> bool:
+        """Whether ``rules.loss_breaker`` refuses a NEW entry right now.
+
+        Live's entry gate observes the freshest equity then evaluates; the
+        backtest evaluates the series observed through the current bar's
+        post-fill mark-to-market — the entry bar's own close IS observed
+        before its signal is processed. What stays approximate is
+        intrabar: live polls inside the bar, so a loss that develops and
+        recovers within one bar is never seen (the approximation can be
+        lenient there). A latched kind refuses even after equity
+        recovered: the daily latch holds until the UTC rollover
+        observation, the drawdown latch for the rest of the run. An
+        unusable equity or baseline fails closed, exactly like live's
+        ``state_unreadable``.
+        """
+        limits = self._loss_breaker_limits
+        if limits is None or not limits.enabled:
+            return False
+        equity = float(self.equity)
+        if not math.isfinite(equity) or equity <= 0:
+            return True
+        state = self._loss_breaker_series
+        if state is None:
+            # No observation yet — live's first-ever observation only seeds
+            # the baseline and cannot breach.
+            return False
+        if not loss_breaker_baseline_usable(state):
+            return True
+        return bool(loss_breaker_breached_kinds(state, limits))
+
+    def _observe_loss_breaker(
+        self, row: pd.Series, i: int, *, curve_point_appended: bool
+    ) -> None:
+        """Advance the ``rules.loss_breaker`` series on this bar's close.
+
+        Live observes the breaker on every balance poll and latches inside
+        the entry gate's evaluation; the backtest observes once per bar on
+        the same mark-to-market equity the curve reports. Evaluation runs
+        here — not only at entry gates — so a breach latches and counts
+        even when no entry signal follows, the poll-side behaviour live
+        has. ``enabled=False`` still observes (live always observes its
+        account scope) but never evaluates.
+        """
+        limits = self._loss_breaker_limits
+        if limits is None:
+            return
+        equity = float(self.equity)
+        if not math.isfinite(equity) or equity <= 0:
+            # Live skips the observation on unusable equity; the entry
+            # gate's own fail-closed read of ``self.equity`` — the same
+            # value — already refuses until a usable bar clears it.
+            return
+        self._loss_breaker_series = observe_loss_breaker_series(
+            self._loss_breaker_series,
+            equity,
+            pd.Timestamp(row["timestamp"]).to_pydatetime(),
+        )
+        if not limits.enabled:
+            return
+        state = self._loss_breaker_series
+        if not loss_breaker_baseline_usable(state):
+            return
+        breached = loss_breaker_breached_kinds(state, limits)
+        newly_latched = [
+            kind
+            for kind in breached
+            if not (
+                state.daily_breached
+                if kind == "daily"
+                else state.drawdown_breached
+            )
+        ]
+        if not newly_latched:
+            return
+        for kind in newly_latched:
+            if kind == "daily":
+                state.daily_breached = True
+            else:
+                state.drawdown_breached = True
+        self._loss_breaker_trips += len(newly_latched)
+        logger.error(
+            "Loss circuit breaker tripped: %s scope backtest:%s - new "
+            "entries are blocked, exits stay allowed",
+            "+".join(newly_latched),
+            self.symbol,
+        )
+        # Live now cancels the deployment's resting pending entries when
+        # a breaker trips (``_cancel_pending_entries_for_tripped_loss_
+        # breakers``) and on PAUSED — a resting order left working
+        # would open the exposure the trip just froze. Positions are
+        # untouched; only ``flatten_on_trip`` closes them.
+        self._cancel_working_pending_entries()
+        if self._loss_breaker_flatten:
+            self._flatten_for_loss_breaker(row, i)
+            # The flatten books exit costs (fees, a SHORT's ask spread)
+            # into realized P&L. On the post-fill observation this bar's
+            # curve point is still to come, so ``_update_equity`` appends
+            # the post-flatten mark itself and the refresh below no-ops
+            # (its last point is the previous bar's). It matters for an
+            # end-of-bar latch, whose point is already appended and would
+            # otherwise keep the pre-flatten mark — and on the run's last
+            # bar the terminal equity and every curve-derived stat in
+            # ``stats.json`` with it.
+            self._refresh_loss_breaker_curve_point(
+                row, curve_point_appended=curve_point_appended
+            )
+
+    def _refresh_loss_breaker_curve_point(
+        self, row: pd.Series, *, curve_point_appended: bool
+    ) -> None:
+        """Re-mark this bar's equity point after a flatten closed positions.
+
+        ``curve_point_appended`` says which observation ran: ``True`` for
+        the end-of-bar one, where this bar's point is already in the curve
+        and MUST be the last one (a miss is a broken invariant, so it is
+        an ERROR); ``False`` for the post-fill pre-entry one, where the
+        point is still to come and the last point is legitimately the
+        previous bar's (INFO — ``_update_equity`` appends the post-flatten
+        point itself).
+        """
+        bar_time = self._to_iso(row["timestamp"])
+        if not self.equity_curve:
+            # An empty curve is the NORMAL post-fill state (``_update_equity``
+            # is still to append the post-flatten point), so it is INFO there;
+            # ERROR is kept for the end-of-bar case, where the missing point
+            # is a broken one-point-per-bar invariant.
+            if curve_point_appended:
+                logger.error(
+                    "Loss breaker flatten on %s at %s has no equity point "
+                    "to refresh — the curve keeps the pre-flatten mark",
+                    self.symbol,
+                    bar_time,
+                )
+            else:
+                logger.info(
+                    "Loss breaker flatten on %s at %s precedes its equity "
+                    "point — _update_equity appends the post-flatten mark "
+                    "below",
+                    self.symbol,
+                    bar_time,
+                )
+            return
+        point = self.equity_curve[-1]
+        if point.time != bar_time:
+            if curve_point_appended:
+                logger.error(
+                    "Loss breaker flatten on %s at %s cannot refresh curve "
+                    "point %s — expected one point per bar with a unique "
+                    "bar timestamp; the curve keeps the pre-flatten mark",
+                    self.symbol,
+                    bar_time,
+                    point.time,
+                )
+            else:
+                logger.info(
+                    "Loss breaker flatten on %s at %s precedes its equity "
+                    "point — _update_equity appends the post-flatten mark "
+                    "below",
+                    self.symbol,
+                    bar_time,
+                )
+            return
+        self.equity = self._mark_to_market_equity(row)
+        point.equity = round(float(self.equity), 2)
+
+    def _cancel_working_pending_entries(self) -> None:
+        """Drop every resting pending entry order, counted as ``cancelled``.
+
+        Called on a NEW breaker latch: live's trip handler cancels working
+        pending entries (#562), so orders still resting — including ones
+        created on the latch bar itself — must not fill afterwards. The
+        observation runs AFTER this bar's fills, so an order that already
+        triggered on the trip bar keeps its fill (live's fills likewise
+        precede the poll that trips); only what is still resting is
+        dropped. MARKET orders are
+        not pending entries and stay: like live's already-filled
+        orders they become positions the latch does not close (only
+        ``flatten_on_trip`` does). Live's submit path acks a MARKET order
+        to the broker immediately, so a MARKET order resting across the
+        latch bar still opens the position the next bar's open the way
+        live would fill it; ``flatten_on_trip`` — the prop-firm extension
+        that removes exposure rather than mirroring live — drops unfilled
+        MARKET orders too (see ``_flatten_for_loss_breaker``).
+        """
+        if not self.pending_orders:
+            return
+        keep = [
+            order for order in self.pending_orders if not is_pending_entry(order)
+        ]
+        cancelled = len(self.pending_orders) - len(keep)
+        if cancelled:
+            self._pending_entry_stats["cancelled"] += cancelled
+            logger.info(
+                "Loss breaker cancelled %d resting pending entr%s on %s",
+                cancelled,
+                "y" if cancelled == 1 else "ies",
+                self.symbol,
+            )
+        self.pending_orders[:] = keep
+
+    def _flatten_for_loss_breaker(self, row: pd.Series, i: int) -> None:
+        """Prop-firm flatten: close every position, drop every entry order.
+
+        ``flatten_on_trip`` is the documented extension live does not
+        have. Positions close at this bar's close with reason
+        ``loss_breaker``; pending entry orders of EVERY type are dropped —
+        a flatten that leaves a working order would re-open the exposure
+        it just removed. Resting entries count under the pending-entry
+        stats; MARKET orders created this bar have no fill yet and are
+        dropped with a log line, like the end-of-data path.
+        """
+        if self.positions:
+            self._close_position(row, i, reason="loss_breaker")
+        if self.pending_orders:
+            # ``_cancel_working_pending_entries`` has already run on the
+            # latch that got us here, so every RESTING entry order is gone
+            # and this sum counts zero today; it stays so the count cannot
+            # silently double if a future caller flattens without the
+            # preceding cancel.
+            self._pending_entry_stats["cancelled"] += sum(
+                1 for order in self.pending_orders if is_pending_entry(order)
+            )
+            dropped_market = sum(
+                1
+                for order in self.pending_orders
+                if order.order_type == OrderType.MARKET
+            )
+            if dropped_market:
+                logger.info(
+                    "Loss breaker flatten dropped %d unfilled MARKET "
+                    "entr%s on %s",
+                    dropped_market,
+                    "y" if dropped_market == 1 else "ies",
+                    self.symbol,
+                )
+            self.pending_orders.clear()
 
     def _normalize_strategy_output(
         self, output: Any, data: pd.DataFrame
@@ -4242,9 +4668,41 @@ class TradeEngine:
                 )
             if self._broker_volume_unit_ambiguous:
                 entry["unit_ambiguous"] = True
-            result.meta.data["rules"] = {
-                "broker_volume": {self.symbol: entry}
+            result.meta.data.setdefault("rules", {})["broker_volume"] = {
+                self.symbol: entry
             }
+        # #431: loss-breaker trips and refused entries, published only when
+        # the rule is configured — same byte-identical-defaults contract as
+        # ``broker_volume``. The resolved limits and the flatten flag belong
+        # to the result: two ruled runs are comparable from
+        # ``meta.data["rules"]`` alone.
+        if self._loss_breaker_limits is not None:
+            limits = self._loss_breaker_limits
+            result.stats[contract.LOSS_BREAKER_TRIPS_KEY] = (
+                self._loss_breaker_trips
+            )
+            result.stats[contract.LOSS_BREAKER_REFUSED_ENTRIES_KEY] = (
+                self._loss_breaker_refused_entries
+            )
+            result.meta.data.setdefault("rules", {})["loss_breaker"] = {
+                self.symbol: {
+                    "enabled": limits.enabled,
+                    "daily_loss_fraction": limits.daily_loss_fraction,
+                    "max_drawdown_fraction": limits.max_drawdown_fraction,
+                    "flatten_on_trip": self._loss_breaker_flatten,
+                }
+            }
+        # The CONFIGURED rule set, verbatim: ``meta.data["rules"]`` above
+        # carries engine-resolved grids with provenance keys (``sources``,
+        # ``pct_*``) that the rule models forbid, so it cannot round-trip
+        # through ``BacktestRuleSet`` — the optimizer crashed re-validating
+        # it. ``rules_config`` is what a consumer rebuilds trials from.
+        # Published only when a rule is configured, keeping rule-free
+        # results byte-identical (golden fixtures pin that).
+        if self.config.rules is not None:
+            rules_config = self.config.rules.model_dump(exclude_none=True)
+            if rules_config:
+                result.meta.data["rules_config"] = rules_config
         return result
 
     def _resolve_two_sided_slippage(self, frame: pd.DataFrame) -> None:
@@ -4285,6 +4743,25 @@ class TradeEngine:
 
         frame = data.copy()
         frame.columns = [str(col).lower() for col in frame.columns]
+        # A wholly-absent or wholly-NA OHLC column is a broken dataset, not
+        # a gap: ``shared/ohlcv_store.py::read_frame`` fills a column the
+        # dataset lacks with ``pd.NA``, and under ``bar_price``'s
+        # NaN-as-unpriced convention the run would otherwise complete
+        # silently with no intrabar stop/TP and NaN MFE/MAE (main aborted
+        # on ``float(pd.NA)`` the moment a position opened). Refuse it up
+        # front, naming the column (Opus re-check blocker A). Gapped data —
+        # some NaN cells in a present column — stays tolerated (the
+        # missing-bar convention, see ``bar_price``).
+        broken_columns = [
+            column
+            for column in ("open", "high", "low", "close")
+            if column not in frame.columns or bool(frame[column].isna().all())
+        ]
+        if broken_columns:
+            raise ValueError(
+                "OHLCV frame has no usable prices for required column(s) "
+                f"(absent or entirely NaN): {', '.join(broken_columns)}"
+            )
         self._resolve_two_sided_slippage(frame)
         if "timestamp" not in frame.columns:
             if isinstance(frame.index, pd.DatetimeIndex):
@@ -4363,6 +4840,15 @@ class TradeEngine:
             # + pricing, so fill-bar exits follow the same convention with no
             # special case here.
             self._check_stops(row, i, next_time, only_entry_index=i)
+            # #431: observe this bar's mark-to-market AFTER its fills and
+            # the fill-bar stop check but BEFORE new entries are decided —
+            # live's fills happen before the poll that trips the breaker,
+            # so a resting order that triggers on the trip bar FILLS (the
+            # just-filled positions are inside the close mark) and only
+            # orders still resting are cancelled. Observing before the
+            # fills was look-ahead: the bar's close vetoed a fill that
+            # happened earlier in the same bar.
+            self._observe_loss_breaker_mark(row, i)
 
             if self._eager_signal_rows:
                 entry_fired = bool(entries.iloc[i])

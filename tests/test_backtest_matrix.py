@@ -376,3 +376,125 @@ def test_single_strategy_run_honours_the_requested_worker_count(monkeypatch, tmp
 
     assert seen == [12]
     assert summary["per_strategy_max_workers"] == 12
+
+
+def test_matrix_summary_counts_reused_unpinned_cells(tmp_path, monkeypatch):
+    """``matrix_summary.json`` must count unpinned cells at the TOP level.
+
+    A ``--resume`` matrix over pre-routing artifacts reuses each cell
+    through ``run_backtest_grid``: the per-strategy ``grid_summary.json``
+    reports ``reused_unpinned_cells``, and the matrix top-level summary
+    has to carry the same count — otherwise the file people actually
+    read shows zero unpinned cells for a grid that ran entirely unpinned.
+    The count is derived from ``ROUTING_MARKERS`` so every marker the
+    per-strategy summaries carry (``pin_fallback``,
+    ``spec_inexpressible``, ``subprocess_unpinned``,
+    ``reused_unpinned``) lands here as ``<marker>_cells``.
+    """
+    import pandas as pd
+
+    import runner.backtest_grid as bg
+    from shared import ohlcv_store
+    from shared.models import BacktestMeta, BacktestResult
+
+    strategies_dir = tmp_path / "strategies"
+    _write_strategy(strategies_dir / "demo", "demo")
+    strategy_file = strategies_dir / "demo" / "demo.py"
+
+    data_dir = tmp_path / "data"
+    closes = [float(index + 1) for index in range(5)]
+    ohlcv_store.write_frame(
+        data_dir,
+        "testsrc",
+        "AAPL",
+        "1d",
+        pd.DataFrame(
+            {
+                "timestamp": pd.date_range(
+                    "2024-01-01", periods=5, freq="D", tz="UTC"
+                ),
+                "open": closes,
+                "high": closes,
+                "low": closes,
+                "close": closes,
+                "volume": [1.0] * 5,
+            }
+        ),
+        asset_class="equity",
+        region="US",
+    )
+
+    output_dir = tmp_path / "matrix_out"
+    cell_output_dir = output_dir / "demo"
+    # The CellRequest ``run_one_backtest`` builds for this cell — the
+    # artifact's recorded identity must match it field-for-field or the
+    # resume gate refuses the artifact and the cell recomputes.
+    request = bg.CellRequest(
+        strategy=str(strategy_file),
+        symbol="AAPL",
+        timeframe="1d",
+        start="2024-01-01",
+        end="2024-01-05",
+        engine="native",
+        capital=100_000.0,
+        risk_pct=0.01,
+        params={},
+        output_dir=cell_output_dir,
+        data_dir=str(data_dir),
+        skip_existing=True,
+        save_sqlite=False,
+    )
+    identity = bg._cell_identity(request, "2024-01-01", "2024-01-05")
+    artifact = BacktestResult(
+        meta=BacktestMeta(
+            id=bg.build_run_id(str(strategy_file), "AAPL", "1d"),
+            created_at="2024-01-06T00:00:00+00:00",
+            engine="native",
+            strategies=["demo"],
+            backtest_start="2024-01-01",
+            backtest_end="2024-01-05",
+            initial_capital=100_000.0,
+            data={"symbols": ["AAPL"], "timeframes": ["1d"]},
+        ),
+        trades=[],
+        equity_curve=[],
+        stats={},
+    )
+    # A PRE-ROUTING artifact: identity stamp but no routing marker and
+    # no ``job_spec`` provenance.
+    artifact.meta.data = {**artifact.meta.data, "grid_identity": identity}
+    artifact.save(bg.output_path_for(cell_output_dir, artifact.meta.id))
+
+    monkeypatch.setattr(
+        "runner.backtest_matrix.require_generated_strategy_approval",
+        lambda *a, **k: None,
+    )
+    monkeypatch.setattr(
+        "runner.backtest_grid.require_generated_strategy_approval",
+        lambda *a, **k: None,
+    )
+
+    summary = run_backtest_matrix(
+        strategy_identifiers=["demo"],
+        strategies_dir=strategies_dir,
+        symbols=["AAPL"],
+        timeframes=["1d"],
+        start="2024-01-01",
+        end="2024-01-05",
+        output_dir=output_dir,
+        data_dir=str(data_dir),
+        skip_existing=True,
+        save_sqlite=False,
+        max_workers=1,
+        strategy_workers=1,
+    )
+
+    assert summary["runs"][0]["status"] == "skipped_existing"
+    assert summary["runs"][0]["reused_unpinned"] is True
+    # The per-strategy grid summary already counted it; the matrix
+    # top-level summary must too — every ROUTING_MARKERS count is
+    # present, the rest zero.
+    assert summary["reused_unpinned_cells"] == 1
+    assert summary["pin_fallback_cells"] == 0
+    assert summary["spec_inexpressible_cells"] == 0
+    assert summary["subprocess_unpinned_cells"] == 0

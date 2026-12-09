@@ -18,9 +18,15 @@ $TRADING_DATA_DIR/ohlcv/<source>/<SYMBOL>/<SYMBOL>_<TF>_<segment>.parquet
 `asset_class`, `region`, and `source_symbol` are NOT path components — they
 live in the source's `manifest.json` entry for each symbol, next to the
 per-file `rows`/`first`/`last` statistics every reader resolves through
-`ohlcv_store.list_datasets` / `find_dataset` / `entry_for_path`. The store
+`ohlcv_store.list_datasets` / `find_dataset` / `find_datasets` /
+`load_dataset` / `entry_for_path`. The store
 normalizes `asset_class` and `region` to lowercase on both read and write,
-so every consumer sees one spelling.
+so every consumer sees one spelling. `load_dataset` is the single
+select+read seam (`find_dataset` + `read_frame` in one call) and
+`parquet_timestamp_bounds` / `timestamp_bounds_from_parquet` are the single
+row-group-statistics boundary readers behind `timestamp_bounds`
+(`stats_only`: statistics only, `None` when any row group lacks them) and
+the catalog/resume readers.
 
 Examples:
 
@@ -498,6 +504,12 @@ from the strict pytest run by `--ignore`, since `fetch_ohlcv` would abort
 on a pair with no remote files. `TP_TEST_OHLCV_DIR` there names the *store
 root* (`<dest>/ohlcv`).
 
+`.github/workflows/backtest-job.yml` uses it to run a dispatched
+`runner.job` spec (#556): the fetch list comes from the spec's own
+`symbols`/`timeframes`/`data.source` via
+`scripts/ci/backtest_job_inputs.py`, and the synced `manifest.json` is what
+lets the spec's `data.manifest_sha` pin verify on a partial sync.
+
 Integrated strategies also carry a native golden at
 `strategies/<name>/reference/native_golden.json` (#479): the `runner.job`
 spec (with `data.manifest_sha` injected at run time, never pinned in the
@@ -508,6 +520,14 @@ expected `trades`/`stats` produced by `run_job`. Regenerate with
 a regeneration is a deliberate re-baseline, the `--reason` text plus the
 `trades_before`/`trades_after` counts are recorded in the golden under
 `regenerated`, and the PR must state why the trades moved.
+
+`tests/strategies/test_native_golden_entrypoints.py` (#556) reuses the same
+golden slices as a differential: `runner.cli run` and a `runner.backtest_grid`
+cell must produce exactly `run_job`'s trades and engine-stat values on every
+golden. It runs in its own strict step of `ohlcv-data-tests` next to the golden
+step and is covered by the same `--also-money-path` skip-report pattern; the
+comparison logic lives in `tests/helpers/entrypoint_differential.py` and is
+proven offline on a synthetic store by `tests/test_native_golden_entrypoints.py`.
 
 Dataset correctness is pinned by *window*, not by file: the weekly pipeline
 appends to the parquet files, so

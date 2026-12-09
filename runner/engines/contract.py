@@ -29,6 +29,7 @@ from typing import Any, Mapping
 
 import pandas as pd
 
+from shared.constants import normalize_timeframe
 from shared.models import VALID_TIMEFRAMES
 from shared.money import is_bool_value
 from shared.ohlcv_store import (
@@ -46,6 +47,7 @@ __all__ = [
     "resolve_same_bar_exit",
     "normalize_intrabar_resolution",
     "resolve_intrabar_timeframe",
+    "is_plain_bar_modeling_resolution",
     "normalize_exit_order_type",
     "exit_order_type_is_present",
     "usable_exit_price",
@@ -58,6 +60,7 @@ __all__ = [
     "EngineStatsKeys",
     "TIMEFRAME_ORDER",
     "ONE_LOWER_SPELLINGS",
+    "LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE",
 ]
 
 
@@ -139,6 +142,27 @@ def resolve_intrabar_timeframe(base_timeframe: str, intrabar_resolution: str | N
     if target_index >= base_index:
         return None
     return normalized
+
+
+def is_plain_bar_modeling_resolution(resolution: Any, timeframe: str) -> bool:
+    """True only for modeling resolutions that cannot request a different data frame.
+
+    ``open_close``/``main_timeframe`` and an explicit resolution equal to the
+    run's own timeframe all leave the engine on the main bar frame. Every
+    other spelling — ``1-lower`` or any explicit finer/coarser timeframe —
+    leaves it. This is the predicate callers that must pin the bar frame
+    (the viewer's job-spec gate, #556) share with the engine contract, so a
+    future change to the resolution vocabulary updates one place. Unknown
+    spellings normalize to ``open_close`` but are NOT plain-bar here: they
+    decline rather than silently inheriting the conservative default.
+    """
+    text = str(resolution or "open_close").strip()
+    if text in {"", "open_close", "main_timeframe"}:
+        return True
+    normalized = normalize_intrabar_resolution(text)
+    if normalized == "open_close":
+        return False
+    return normalized == normalize_timeframe(timeframe)
 
 
 # ─── Explicit exit order type ───────────────────────────────────────────────
@@ -558,6 +582,42 @@ BROKER_VOLUME_REFUSALS_KEY = "broker_volume_refusals"
 #: Single-symbol ruled runs do NOT publish it (the replay only runs for
 #: ``len(symbols) > 1``) — consumers must ``.get()`` it.
 BROKER_VOLUME_DROPPED_KEY = "broker_volume_dropped"
+
+#: ``TradeEngine`` publishes the number of NEW breaker latches and the
+#: number of entry signals the ``rules.loss_breaker`` breaker refused
+#: (#431) on ``result.stats``; ``NativeAdapter`` sums both across symbols
+#: like the broker-volume counters. Present only when a ``loss_breaker``
+#: rule is configured, so rule-free runs keep byte-identical stats.
+#:
+#: ``LOSS_BREAKER_TRIPS_KEY`` counts LATCH KINDS, not episodes: one
+#: observation that breaches both the daily and the drawdown limit raises
+#: it by 2 (``test_both_breakers_can_trip_on_one_observation`` pins the
+#: arithmetic), so a sweep comparing it across runs reads latch events.
+LOSS_BREAKER_TRIPS_KEY = "loss_breaker_trips"
+LOSS_BREAKER_REFUSED_ENTRIES_KEY = "loss_breaker_refused_entries"
+
+#: The refusal a ruled multi-symbol run raises, at EVERY seam that can carry
+#: a rule (the job spec, ``expand_jobs``, ``NativeAdapter.validate_config``,
+#: ``run()`` and the engine's ``_resolve_loss_breaker_rule``). One string
+#: lives here so the wording a caller sees cannot
+#: drift between seams — the drift is silent: each copy alone reads fine, and
+#: only a caller refusing at two seams in one run would notice.
+LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE = (
+    "rules.loss_breaker requires a single-symbol run: the per-symbol "
+    "engines each measure the breaker against the full initial_capital "
+    "on their own equity curve, which under-trips on a portfolio — an "
+    "account-level breaker on the shared-equity replay is #603"
+)
+
+#: Stats keys each configured rule MUST publish (``NativeAdapter`` refuses
+#: a run whose engine result lacks them, so a rule that publishes nothing
+#: cannot pass the declared-support gate silently). A rule added to
+#: ``supported_rule_names`` must be listed here — the check is
+#: table-driven, not per-rule ``if`` blocks.
+RULE_STAT_KEYS: dict[str, tuple[str, ...]] = {
+    "broker_volume": (BROKER_VOLUME_REFUSALS_KEY,),
+    "loss_breaker": (LOSS_BREAKER_TRIPS_KEY, LOSS_BREAKER_REFUSED_ENTRIES_KEY),
+}
 
 
 # ─── Stats key set (F5) ─────────────────────────────────────────────────────

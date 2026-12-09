@@ -34,11 +34,13 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from runner.engines import native_adapter, pynecore_adapter
 from runner.engines.base import BacktestConfig
 from runner.engines.contract import (
     EngineStatsKeys,
     apply_date_filter,
     flag_missing_intrabar,
+    is_plain_bar_modeling_resolution,
     level_fill_price,
     level_gapped_at_open,
     normalize_ohlcv_frame,
@@ -68,6 +70,7 @@ from runner.stats import compute_stats
 from shared.models import Trade, TradeExit
 from tests.conftest import sandboxed_env
 from tests.helpers import with_zero_fees
+from tests.helpers import write_ohlcv as write_ohlcv_fixture
 
 # ─── Shared fixture builders ─────────────────────────────────────────────────
 
@@ -115,10 +118,13 @@ def _deterministic_ohlcv(
 
 
 def _write_ohlcv(data_dir: Path, symbol: str, timeframe: str, frame: pd.DataFrame) -> Path:
-    from shared import ohlcv_store
-
-    return ohlcv_store.write_frame(
-        data_dir, "test_source", symbol, timeframe, frame, asset_class="equities"
+    return write_ohlcv_fixture(
+        data_dir,
+        symbol,
+        frame,
+        timeframe=timeframe,
+        source="test_source",
+        asset_class="equities",
     )
 
 
@@ -179,6 +185,42 @@ def test_contract_document_exists_and_covers_required_facets():
 
 
 # ─── Date filter convention (F9) ─────────────────────────────────────────────
+
+
+class TestEngineNoDataContracts:
+    """The unified loader seam must hand the engines their no-data contracts.
+
+    ``load_dataset`` returns ``(None, empty frame)`` on a miss, and the
+    adapters must turn that into their documented "no data" values instead
+    of feeding callers an empty frame they may not check.
+    """
+
+    def test_native_load_ohlcv_has_no_data_for_missing_symbol(self, tmp_path: Path):
+        assert (
+            native_adapter.load_ohlcv(tmp_path, "NOSTORE", "1h", "2024-01-01", "2024-01-31")
+            is None
+        )
+
+    def test_native_load_ohlcv_has_no_data_when_the_filter_empties_the_frame(
+        self, tmp_path: Path
+    ):
+        """Bars exist, but outside the requested window: the engine must get
+        ``None`` rather than an empty frame (a zero-bar backtest would look
+        like a traded strategy that never signalled)."""
+        frame = _deterministic_ohlcv(periods=24, freq="h")  # 2024-01-01 .. 2024-01-24
+        _write_ohlcv(tmp_path, "PARITY", "1h", frame)
+
+        assert (
+            native_adapter.load_ohlcv(
+                tmp_path, "PARITY", "1h", "2024-02-01", "2024-02-28"
+            )
+            is None
+        )
+
+    def test_pynecore_load_ohlcv_has_no_data_for_missing_symbol(self, tmp_path: Path):
+        assert pynecore_adapter._load_ohlcv(
+            tmp_path, "NOSTORE", "1h", "2024-01-01", "2024-01-31"
+        ) == (None, None)
 
 
 class TestDateFilterConvention:
@@ -1470,6 +1512,24 @@ def test_intrabar_resolution_equal_to_base_resolves_to_none():
     assert resolve_intrabar_timeframe("1d", "1d") is None
     assert resolve_intrabar_timeframe("1h", "1m") == "1m"
     assert resolve_intrabar_timeframe("1h", "4h") is None
+
+
+def test_is_plain_bar_modeling_resolution_rejects_unknown_spelling():
+    """#556: only resolutions that leave the engine on the main bar frame are
+    plain-bar. An unknown spelling normalizes to ``open_close`` but must NOT
+    be treated as plain-bar — the caller that pins the bar frame declines it
+    instead of silently inheriting the conservative default."""
+    assert is_plain_bar_modeling_resolution("open_close", "1h") is True
+    assert is_plain_bar_modeling_resolution("main_timeframe", "1h") is True
+    assert is_plain_bar_modeling_resolution("", "1h") is True
+    assert is_plain_bar_modeling_resolution("1h", "1h") is True
+    assert is_plain_bar_modeling_resolution("1-lower", "1h") is False
+    assert is_plain_bar_modeling_resolution("30m", "1h") is False
+    assert is_plain_bar_modeling_resolution("4h", "1h") is False
+    assert is_plain_bar_modeling_resolution("bogus", "1h") is False
+    # The fallback normalization must not leak through when the timeframe
+    # itself normalizes to ``open_close``: an unknown spelling still declines.
+    assert is_plain_bar_modeling_resolution("bogus", "open_close") is False
 
 
 # ─── Protective-exit gap helpers (#287) ──────────────────────────────────────

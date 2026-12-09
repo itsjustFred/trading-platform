@@ -274,6 +274,50 @@ class TestManifest:
 
 
 class TestWriteFrame:
+    def test_normalize_ohlcv_frame_fills_canonical_columns_from_the_bid_side(
+        self,
+    ) -> None:
+        """C-1: missing canonical values are filled per-value from the
+        ``bid_`` counterpart (existing values win), and the input frame is
+        never modified in place."""
+        frame = pd.DataFrame(
+            {
+                "timestamp": pd.to_datetime(["2024-01-01T00:00Z"], utc=True),
+                "close": [float("nan")],
+                "bid_close": [100.0],
+                "bid_open": [99.0],
+            }
+        )
+        original = frame.copy()
+
+        normalized = ohlcv_store.normalize_ohlcv_frame(frame)
+
+        assert normalized["close"].iloc[0] == 100.0
+        assert normalized["open"].iloc[0] == 99.0
+        pd.testing.assert_frame_equal(frame, original)
+
+    def test_dataset_bounds_prefers_the_manifest_over_segment_statistics(
+        self, tmp_path: Path
+    ) -> None:
+        """Manifest ``first``/``last`` win when both are readable: the manifest
+        is what every reader was told to trust for this dataset."""
+        path = _write(tmp_path, periods=4, freq="D", start="2024-01-01")
+        entry = ohlcv_store.entry_for_path(tmp_path, path)
+        assert entry is not None
+        manifest = ohlcv_store.read_manifest(tmp_path, "testsrc")
+        symbol = next(iter(manifest))
+        manifest[symbol]["files"][path.name]["first"] = "2020-01-01 00:00:00+00:00"
+        manifest[symbol]["files"][path.name]["last"] = "2024-12-31 00:00:00+00:00"
+        ohlcv_store.write_manifest(tmp_path, "testsrc", manifest)
+
+        entry = ohlcv_store.entry_for_path(tmp_path, path)
+        assert entry is not None
+        bounds = ohlcv_store.dataset_bounds(entry)
+        assert bounds == (
+            pd.Timestamp("2020-01-01", tz="UTC"),
+            pd.Timestamp("2024-12-31", tz="UTC"),
+        )
+
     def test_writes_expected_path_and_manifest(self, tmp_path: Path) -> None:
         path = _write(tmp_path, source="dukascopy", symbol="EURUSD", timeframe="4h")
         assert path == (
@@ -595,6 +639,102 @@ class TestListAndFind:
         assert entry.source == "aaa"
 
 
+class TestFindDatasets:
+    def test_blank_timeframe_lists_every_timeframe_ranked(
+        self, tmp_path: Path
+    ) -> None:
+        _write(tmp_path, source="beta", symbol="AAA", timeframe="1d")
+        _write(tmp_path, source="alpha", symbol="AAA", timeframe="1h")
+        entries = ohlcv_store.find_datasets(tmp_path, "AAA")
+        assert [entry.timeframe for entry in entries] == ["1h", "1d"]
+        assert entries[0].source == "alpha"
+
+    def test_timeframe_filter_and_alias(self, tmp_path: Path) -> None:
+        _write(tmp_path, symbol="AAA", timeframe="1h")
+        _write(tmp_path, symbol="AAA", timeframe="1d")
+        entries = ohlcv_store.find_datasets(tmp_path, "AAA", timeframe="h1")
+        assert [entry.timeframe for entry in entries] == ["1h"]
+
+    def test_first_candidate_matches_find_dataset(self, tmp_path: Path) -> None:
+        for source in ("yfinance", "dukascopy", "huggingface"):
+            _write(tmp_path, source=source, symbol="AAPL", asset_class="equity")
+        entries = ohlcv_store.find_datasets(tmp_path, "AAPL", timeframe="1h")
+        chosen = ohlcv_store.find_dataset(tmp_path, "AAPL", "1h")
+        assert entries[0] == chosen
+        assert chosen is not None
+        assert chosen.source == "huggingface"
+
+    def test_data_source_filter(self, tmp_path: Path) -> None:
+        _write(tmp_path, source="alpha", symbol="AAA", asset_class="equity")
+        _write(tmp_path, source="beta", symbol="AAA", asset_class="equity")
+        entries = ohlcv_store.find_datasets(
+            tmp_path, "AAA", timeframe="1h", data_source="beta"
+        )
+        assert [entry.source for entry in entries] == ["beta"]
+        assert (
+            ohlcv_store.find_datasets(
+                tmp_path, "AAA", timeframe="1h", data_source="gamma"
+            )
+            == []
+        )
+
+    @pytest.mark.parametrize("symbol", ["", "   ", None])
+    def test_blank_symbol_raises(
+        self, tmp_path: Path, symbol: str | None
+    ) -> None:
+        with pytest.raises(ValueError, match="symbol"):
+            ohlcv_store.find_datasets(tmp_path, symbol)  # type: ignore[arg-type]
+
+    def test_unknown_timeframe_raises(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="timeframe"):
+            ohlcv_store.find_datasets(tmp_path, "AAA", timeframe="bogus")
+
+
+class TestLoadDataset:
+    def test_returns_entry_and_frame(self, tmp_path: Path) -> None:
+        _write(tmp_path, symbol="AAA", timeframe="1h", periods=5)
+        entry, frame = ohlcv_store.load_dataset(tmp_path, "AAA", "1h")
+        assert entry is not None
+        assert entry.symbol == "AAA"
+        assert len(frame) == 5
+        assert "timestamp" in frame.columns
+        assert "close" in frame.columns
+
+    def test_miss_returns_none_and_empty_frame(self, tmp_path: Path) -> None:
+        entry, frame = ohlcv_store.load_dataset(tmp_path, "NOPE", "1h")
+        assert entry is None
+        assert frame.empty
+
+    def test_forwards_filters_and_columns(self, tmp_path: Path) -> None:
+        _write(
+            tmp_path,
+            symbol="AAA",
+            timeframe="1h",
+            periods=4,
+            freq="D",
+            start="2024-01-01",
+        )
+        entry, frame = ohlcv_store.load_dataset(
+            tmp_path,
+            "AAA",
+            "1h",
+            start="2024-01-02",
+            end="2024-01-03",
+            columns=["timestamp", "close"],
+        )
+        assert entry is not None
+        assert list(frame.columns) == ["timestamp", "close"]
+        assert len(frame) == 2
+
+    def test_data_source_filter_miss(self, tmp_path: Path) -> None:
+        _write(tmp_path, source="alpha", symbol="AAA", asset_class="equity")
+        entry, frame = ohlcv_store.load_dataset(
+            tmp_path, "AAA", "1h", data_source="beta"
+        )
+        assert entry is None
+        assert frame.empty
+
+
 class TestDateBounds:
     def test_offset_without_time_component_is_still_end_of_day(self) -> None:
         """``2024-01-15+00:00`` carries a zone but no time: it is a date-only
@@ -766,6 +906,259 @@ class TestReadFrame:
 
     def test_timestamp_bounds_missing_file(self, tmp_path: Path) -> None:
         assert ohlcv_store.timestamp_bounds(tmp_path / "nope.parquet") is None
+
+    def test_parquet_timestamp_bounds_matches_store_wrapper(
+        self, tmp_path: Path
+    ) -> None:
+        import pyarrow.parquet as pq
+
+        path = _write(tmp_path, periods=4, freq="D", start="2024-01-01")
+        with pq.ParquetFile(str(path)) as parquet:
+            bounds = ohlcv_store.timestamp_bounds_from_parquet(parquet)
+        assert bounds == ohlcv_store.timestamp_bounds(path)
+        assert bounds is not None
+        assert bounds[0] == pd.Timestamp("2024-01-01", tz="UTC")
+        assert bounds[1] == pd.Timestamp("2024-01-04", tz="UTC")
+
+    def test_timestamp_bounds_from_parquet_auto_selects_column(
+        self, tmp_path: Path
+    ) -> None:
+        """``timestamp_column=None`` picks the first timestamp-like column,
+        like the downloader/catalog readers it replaces."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "bars.parquet"
+        table = pa.table(
+            {
+                "datetime": pd.to_datetime(
+                    ["2024-02-01", "2024-02-03"], utc=True
+                ),
+                "close": [1.0, 2.0],
+            }
+        )
+        pq.write_table(table, path)
+        with pq.ParquetFile(str(path)) as parquet:
+            bounds = ohlcv_store.timestamp_bounds_from_parquet(
+                parquet, timestamp_column=None
+            )
+        assert bounds is not None
+        assert bounds[0] == pd.Timestamp("2024-02-01", tz="UTC")
+        assert bounds[1] == pd.Timestamp("2024-02-03", tz="UTC")
+
+    def test_timestamp_bounds_from_parquet_missing_column(self, tmp_path: Path) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "bars.parquet"
+        pq.write_table(pa.table({"close": [1.0]}), path)
+        with pq.ParquetFile(str(path)) as parquet:
+            assert (
+                ohlcv_store.timestamp_bounds_from_parquet(
+                    parquet, timestamp_column=None
+                )
+                is None
+            )
+            assert (
+                ohlcv_store.timestamp_bounds_from_parquet(
+                    parquet, timestamp_column="timestamp"
+                )
+                is None
+            )
+
+    def test_timestamp_bounds_from_parquet_without_statistics_uses_edges(
+        self, tmp_path: Path
+    ) -> None:
+        """Files written without column statistics still get bounds from the
+        boundary rows — the catalog/verify_edges=False contract."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "bars.parquet"
+        table = pa.table(
+            {
+                "timestamp": pd.to_datetime(
+                    ["2024-03-01", "2024-03-05"], utc=True
+                ),
+                "close": [1.0, 2.0],
+            }
+        )
+        pq.write_table(table, path, write_statistics=False)
+        for verify_edges in (True, False):
+            bounds = ohlcv_store.parquet_timestamp_bounds(
+                path, verify_edges=verify_edges
+            )
+            assert bounds is not None
+            assert bounds[0] == pd.Timestamp("2024-03-01", tz="UTC")
+            assert bounds[1] == pd.Timestamp("2024-03-05", tz="UTC")
+
+    def test_timestamp_bounds_returns_none_without_statistics(
+        self, tmp_path: Path
+    ) -> None:
+        """The store wrapper keeps its stats-only contract: a file written
+        without column statistics yields ``None`` (callers fall back to a real
+        read) instead of bounds built from partial statistics."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "bars.parquet"
+        table = pa.table(
+            {
+                "timestamp": pd.to_datetime(
+                    ["2024-03-01", "2024-03-05"], utc=True
+                ),
+                "close": [1.0, 2.0],
+            }
+        )
+        pq.write_table(table, path, write_statistics=False)
+
+        assert ohlcv_store.timestamp_bounds(path) is None
+
+    def test_timestamp_bounds_returns_none_when_any_row_group_lacks_statistics(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """One row group without statistics is enough to lose the bounds.
+
+        The row-group statistics of every OTHER group stay readable, so this
+        pins the "any group missing → None" rule itself rather than an
+        everywhere-missing file (that case is
+        ``test_timestamp_bounds_returns_none_without_statistics``).
+        """
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "bars.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "timestamp": pd.date_range("2024-01-01", periods=4, freq="D", tz="UTC"),
+                    "close": [1.0, 2.0, 3.0, 4.0],
+                }
+            ),
+            path,
+            row_group_size=1,
+        )
+        real = pq.ParquetFile(str(path))
+        assert real.metadata.num_row_groups > 1
+        hidden_group = 1
+
+        class _HiddenColumn:
+            statistics = None
+
+        class _HiddenRowGroup:
+            def __init__(self, group, index):
+                self._group = group
+                self._index = index
+
+            def __getattr__(self, name):
+                return getattr(self._group, name)
+
+            def column(self, column_index):
+                if column_index == 0 and self._index == hidden_group:
+                    return _HiddenColumn()
+                return self._group.column(column_index)
+
+        class _HiddenMetadata:
+            def __init__(self, metadata):
+                self._metadata = metadata
+
+            def __getattr__(self, name):
+                return getattr(self._metadata, name)
+
+            def row_group(self, index):
+                return _HiddenRowGroup(self._metadata.row_group(index), index)
+
+        class _PartialStatsParquetFile:
+            """One row group has no timestamp statistics; the others do."""
+
+            def __init__(self):
+                self._real = real
+                self.metadata = _HiddenMetadata(real.metadata)
+                self.schema_arrow = real.schema_arrow
+
+            def read_row_group(self, index, columns=None):
+                return self._real.read_row_group(index, columns=columns)
+
+        monkeypatch.setattr(
+            pq, "ParquetFile", lambda path, *args, **kwargs: _PartialStatsParquetFile()
+        )
+
+        assert ohlcv_store.timestamp_bounds(path) is None
+
+    def test_timestamp_bounds_stats_only_does_not_read_row_groups(
+        self, tmp_path: Path
+    ) -> None:
+        """The stats-only rule never reads row-group data: a guard that fails
+        on the first read still returns bounds from complete statistics."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "bars.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "timestamp": pd.date_range("2024-01-01", periods=4, freq="D", tz="UTC"),
+                    "close": [1.0, 2.0, 3.0, 4.0],
+                }
+            ),
+            path,
+            row_group_size=1,
+        )
+        real = pq.ParquetFile(str(path))
+        assert real.metadata.num_row_groups > 1
+
+        class _NoRowGroupReads:
+            """ParquetFile stand-in that fails loudly if data is read."""
+
+            def __init__(self, parquet):
+                self._parquet = parquet
+                self.metadata = parquet.metadata
+                self.schema_arrow = parquet.schema_arrow
+
+            def read_row_group(self, *args, **kwargs):
+                raise AssertionError("stats-only mode must not read row groups")
+
+        bounds = ohlcv_store.timestamp_bounds_from_parquet(
+            _NoRowGroupReads(real), stats_only=True
+        )
+        assert bounds == (
+            pd.Timestamp("2024-01-01", tz="UTC"),
+            pd.Timestamp("2024-01-04", tz="UTC"),
+        )
+
+    def test_timestamp_bounds_from_parquet_unparseable_timestamps_return_none(
+        self, tmp_path: Path
+    ) -> None:
+        """A timestamp column that parses to nothing must yield ``None``, not
+        ``min() arg is an empty sequence``."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "nulls.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "timestamp": pa.array([None, None, None], type=pa.timestamp("us", tz="UTC")),
+                    "close": [1.0, 2.0, 3.0],
+                }
+            ),
+            path,
+            write_statistics=False,
+        )
+        with pq.ParquetFile(str(path)) as parquet:
+            assert (
+                ohlcv_store.timestamp_bounds_from_parquet(
+                    parquet, verify_edges=False
+                )
+                is None
+            )
+
+    def test_parquet_timestamp_bounds_unreadable_raises(self, tmp_path: Path) -> None:
+        """The path-level helper raises on unreadable files; the store-facing
+        ``timestamp_bounds`` wrapper is the one that swallows them."""
+        missing = tmp_path / "nope.parquet"
+        with pytest.raises(OSError):
+            ohlcv_store.parquet_timestamp_bounds(missing)
 
 
 class TestEntryForPath:
