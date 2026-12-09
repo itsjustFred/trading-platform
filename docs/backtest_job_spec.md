@@ -112,6 +112,12 @@ Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
   `max_position_exposure_pct` are not refused but are
   likewise enforced **per symbol** in a together basket, not across it
   (see `docs/sizing-semantics.md`, "Per symbol, not per account").
+- `rules.loss_breaker` with **more than one symbol needs
+  `symbols_mode: together`**: an expand-mode spec is refused, because its
+  one-symbol jobs would each measure the breaker against the full
+  `initial_capital` and under-trip once combined into a portfolio. A
+  `together` job gets the account scope on the shared-equity replay (see
+  "Account scope on multi-symbol runs" below).
 - `strategy` must resolve to a **registered strategy under `strategies/`**:
   a registry slug/alias or the `strategies/<slug>/<slug>.py` folder
   convention. Arbitrary `.py` paths are refused — spec content must never
@@ -299,27 +305,74 @@ the rule is configured — including `enabled: false`, which observes the
 equity series but never refuses (live always observes its account scope
 even when the breaker is disabled).
 
-`loss_breaker` is **single-symbol only**, and per SPEC: one job spec is
-one account-equivalent (its own `initial_capital` and its own output
-directory), so a ruled spec may not carry more than one symbol — the
-native adapter refuses a ruled run with more than one symbol as a config
-error. Each symbol's
-engine would measure the breaker on its own equity curve against the
-full `initial_capital` — an account-level limit (prop-firm daily/total
-rules, live's per-account gate) approximated per symbol under-trips on
-a portfolio: three symbols each down 2 % is a 6 % account loss with no
-trip. An account-level breaker evaluated on the shared-equity replay is
-tracked as #603. Five seams refuse it, with the same message: the job
-spec (`runner/job.py::JobSpec`, so a spec file, the API, the CLI and an
-optimization sweep all fail before any job is expanded — a spec's
-`symbols` × `timeframes` matrix otherwise expands into one-symbol jobs
-that each slip past an adapter-only check), `expand_jobs`
-(`runner/job.py::expand_jobs`, which re-checks the copies it builds),
-`NativeAdapter.validate_config`
-(the pre-run seam `run_job` calls), `NativeAdapter.run` itself for a
-run built directly, and the engine's own resolver
-(`runner/engine_pkg/trading_engine.py::TradeEngine._resolve_loss_breaker_rule`)
-for a `TradeEngine` constructed without the adapter.
+### Account scope on multi-symbol runs (#603)
+
+Live gates an entry when EITHER scope breaches — the account scope
+(`account:<id>`, broker account equity including unrealized) or the
+deployment scope (one strategy's P&L across all its symbols). A
+multi-symbol backtest is ONE deployment on one account, so both scopes
+measure the same portfolio curve. A multi-symbol `BacktestConfig` run
+through `NativeAdapter` therefore gates on that curve only: the adapter
+evaluates the account scope on the shared-equity replay, and each
+symbol's engine does NOT gate on its own per-symbol series — one
+symbol's loss that another symbol offsets trips neither live scope
+(#634 B1). The account curve is the same portfolio mark-to-market
+curve the run's reporting equity uses, replayed through the same
+`shared/loss_breaker.py` state machine
+(`runner/engines/account_loss_breaker.py::build_account_loss_breaker_schedule`).
+
+The account equity only exists once every symbol's trades are known, so
+the adapter iterates engine passes: a probe pass runs ungated, the
+shared-equity replay builds the account schedule, and the engines re-run
+with that gate injected until the gate's decisions on the run's own bar
+timelines reproduce themselves (a fixed point). The iteration is causal,
+so consecutive passes agree for strictly longer each pass
+(`runner/engines/account_loss_breaker.py::first_gating_divergence`) —
+nothing a gate decision at bar T causes is observed at T: an allowed
+entry fills at T+1 at the earliest, and a `flatten_on_trip` close runs
+at the END of bar T — after the bar's own signal/level exits, so it never
+replaces one — judged on the pre-flatten mark, its costs (like the
+end-of-data close's) observed just after T
+(`runner/engines/account_loss_breaker.py::_post_flatten_exit_legs`) and
+credited to shared equity only after every entry filled at T's open
+(`runner/engines/_shared.py::POST_OBSERVATION_EXIT_REASONS`), so it
+cannot re-size them; the
+pass count grows with the number of latches that move later trades (a
+month of frequent daily latches can take six or more passes). A pass
+whose divergence from the previous one does not move later is a hard
+error, not a last-pass fallback: there is no self-consistent result to
+report. A probe whose schedule never refuses and never latches is
+already the fixed point and costs no second pass. On each bar an engine maps to the
+freshest account observation at or before it — live's gate reads the
+latest equity, never a future one — and a new account latch cancels that
+symbol's resting pending entries and, under `flatten_on_trip`, closes
+its positions at the end of that symbol's first bar at/after the latch
+(after the bar's own exits). The entry gate on that bar already refuses.
+
+The account scope publishes under the same rule name at
+`result.meta.data["rules"]["loss_breaker"]["account"]` (resolved limits,
+`flatten_on_trip`, `trips`) next to the per-symbol entries, which carry
+`scope: "account"` (their limits are evaluated on the account curve
+only). `loss_breaker_trips` in `result.stats` is the account scope's
+latch count, counted ONCE — the scope is account-wide, so counting it
+per engine would multiply by the symbol count.
+`loss_breaker_refused_entries` sums the account gate's refused entry
+attempts across all symbols. Single-symbol runs keep the per-engine path
+only: there the engine's own curve IS the account curve.
+
+On a `JobSpec`, `symbols_mode: together` keeps the basket in ONE
+multi-symbol run, so a ruled `together` job gets the account scope above.
+An expand-mode spec with more than one symbol and `rules.loss_breaker` is
+refused (`runner/job.py::JobSpec._loss_breaker_needs_one_account`, message
+`runner/engines/contract.py::LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE`):
+its one-symbol jobs would each measure the breaker against the full
+`initial_capital`, and a portfolio built from them
+(`runner/portfolio_optimizer.py::optimize_portfolio_job_specs`) would
+never see the account trip. A bare multi-symbol `TradeEngine`
+constructed without the adapter is refused too
+(`runner/engine_pkg/trading_engine.py::TradeEngine._resolve_loss_breaker_rule`,
+message `runner/engines/contract.py::LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE`)
+— one engine cannot see the account curve, so it must not pretend to.
 
 Documented approximations vs live:
 
@@ -338,10 +391,16 @@ Documented approximations vs live:
   last bar-close mark before the boundary (the previous bar's end-of-bar
   equity) — live would use its last intraday poll before midnight,
   which differs only by the move between that bar's close and the poll.
-- **Scope.** Live gates per account AND per deployment; the backtest
-  has one equity series per symbol-engine and refuses multi-symbol
-  ruled runs outright (above) rather than approximate the account
-  level per symbol.
+- **Scope.** Live gates per account AND per deployment; a backtest run
+  is one deployment on one account, so both are the same curve — on a
+  multi-symbol run the shared-equity replay's mark-to-market curve (one
+  observation per bar timestamp, built from the run's own replayed
+  trades). What stays approximate is the BASIS: the
+  account curve values positions at bar closes through
+  `runner/engines/mtm_equity.py::build_mark_to_market_curve` (unthinned —
+  the reporting thinning would drop flat-at-peak points whose timestamps
+  carry the UTC-day boundaries the daily breaker re-bases on), where
+  live's account equity is the broker's own balance-plus-unrealized.
 - **Unusable equity.** Live skips the observation on non-positive or
   non-finite equity and the entry gate fails closed; the backtest does
   the same per bar — entries are refused while the latest mark is
