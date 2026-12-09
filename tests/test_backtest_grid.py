@@ -204,6 +204,86 @@ def test_subprocess_launch_failure_is_isolated_to_cell(monkeypatch, tmp_path):
     assert "python executable missing" in result["error"]
 
 
+def test_in_process_reports_missing_sqlite_row_without_failing(monkeypatch, tmp_path):
+    """A locked SQLite must not fail a grid cell whose artifact landed.
+
+    ``backtest_store.save`` writes the artifact first, so a failing row
+    write raises ``BacktestSqlitePersistError`` with the JSON already on
+    disk. The cell keeps its ``ok`` status (the pre-S04 best-effort rule)
+    but reports ``sqlite_persisted=False``, so the grid summary can surface
+    a row that is missing without the cell looking like a failure.
+    """
+    from shared.models import BacktestMeta, BacktestResult
+
+    strategy = tmp_path / "trend_following.py"
+    strategy.write_text("STRATEGY_META = {'name': 'trend_following'}\n", encoding="utf-8")
+
+    monkeypatch.setattr(bg, "detect_strategy_type", lambda p: bg.StrategyType.MARKET_DATA)
+    monkeypatch.setattr(bg, "resolve_strategy_parameters", lambda s, p: dict(p or {}))
+    monkeypatch.setattr(bg, "_detect_date_range", lambda *a, **k: ("2024-01-01", "2024-02-01"))
+    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **k: [])
+    monkeypatch.setattr(bg, "attach_daily_equity", lambda r, **k: r)
+    monkeypatch.setattr(bg, "merge_canonical_stats", lambda r: None)
+
+    class FakeEngine:
+        def validate_config(self, config):
+            return []
+
+        def run(self, config, strategy):
+            return BacktestResult(
+                meta=BacktestMeta(
+                    id="grid-cell-demo",
+                    created_at="2024-01-01T00:00:00+00:00",
+                    engine="native",
+                    strategies=["trend_following"],
+                    backtest_start="2024-01-01",
+                    backtest_end="2024-02-01",
+                    data={"symbols": ["SP500"], "timeframes": ["1h"]},
+                ),
+                trades=[],
+                equity_curve=[],
+                stats={},
+            )
+
+    monkeypatch.setattr(bg, "get_engine", lambda e: FakeEngine())
+    monkeypatch.setattr(bg, "read_backtest_stats", lambda _path: {})
+
+    real_save = bg.backtest_store.save
+
+    def save_without_sqlite(result, **kwargs):
+        kwargs["sqlite"] = False
+        written = real_save(result, **kwargs)
+        raise bg.backtest_store.BacktestSqlitePersistError("database is locked")
+
+    monkeypatch.setattr(bg.backtest_store, "save", save_without_sqlite)
+
+    result = bg.run_one_backtest_in_process(
+        bg.CellRequest(
+            strategy=str(strategy),
+            symbol="SP500",
+            timeframe="1h",
+            start="",
+            end="",
+            engine="native",
+            capital=10000.0,
+            risk_pct=0.01,
+            max_position_pct=None,
+            max_leverage=None,
+            intrabar_resolution="open_close",
+            params=None,
+            output_dir=tmp_path / "out",
+            data_dir="/tmp/data",
+            skip_existing=False,
+            save_sqlite=True,
+        )
+    )
+
+    assert result["status"] == "ok"
+    assert result["sqlite_persisted"] is False
+    expected_run_id = bg.build_run_id(str(strategy), "SP500", "1h")
+    assert (tmp_path / "out" / f"{expected_run_id}.trades.json").is_file()
+
+
 def test_in_process_uses_resolved_dates_for_daily_equity(monkeypatch, tmp_path):
     # Regression: attach_daily_equity must receive the resolved date range, not
     # the original (empty) start/end.
@@ -550,6 +630,28 @@ def test_detect_date_range_handles_case_insensitive_timestamp_column(tmp_path):
 
     with pytest.raises(ValueError, match="valid timestamps"):
         bg._detect_date_range("BBB", "1d", str(data_dir))
+
+
+def test_detect_date_range_uses_the_dataset_the_engines_would_load(tmp_path):
+    """Grid date detection must resolve the same dataset ``find_dataset``
+    picks, not the alphabetically-first source (see
+    ``tests.test_runner_cli.test_detect_date_range_uses_the_dataset_the_engines_would_load``).
+    This test fails on the pre-fix code (``min(entries, key=path)``)."""
+    from shared import ohlcv_store
+    from tests.helpers import write_two_source_dataset
+
+    data_dir = tmp_path / "data"
+    write_two_source_dataset(
+        data_dir, "SPY", {"alpaca": ("2020-01-01", 250), "dukascopy": ("2022-01-01", 250)}
+    )
+
+    entry = ohlcv_store.find_dataset(data_dir, "SPY", "1d")
+    assert entry is not None
+    assert entry.source == "dukascopy"
+    assert bg._detect_date_range("SPY", "1d", str(data_dir)) == (
+        "2022-01-01",
+        "2022-09-07",
+    )
 
 
 def test_grid_tasks_carry_keep_indicators(tmp_path, monkeypatch):

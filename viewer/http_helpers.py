@@ -72,20 +72,21 @@ from live_runner.ledger.store import (
     list_live_signals_for_deployments,
 )
 from live_runner.market_data_stream import LiveMarketDataStreamService
-from shared import ohlcv_store
+from shared import backtest_store, ohlcv_store
 from shared.atomic_io import write_text_atomically
-
-# Re-exported for ``_vh.<name>`` access from viewer routers.
-from shared.backtest_store import delete_backtest as delete_backtest  # noqa: F401, PLC2701
-from shared.backtest_store import delete_portfolio as delete_portfolio_record  # noqa: F401, PLC2701
 from shared.backtest_store import (
+    BACKTEST_TRADES_SUFFIX,  # noqa: F401 - re-exported for ``_vh.<name>`` router access
+    BACKTESTS_DIR,
     list_backtest_metadata_rows,
     load_backtest_equity_preview_map,
     load_backtest_equity_preview_points,
     load_backtest_metadata_row,
     load_backtest_result,
-    save_result_to_sqlite,
 )
+
+# Re-exported for ``_vh.<name>`` access from viewer routers.
+from shared.backtest_store import delete_backtest as delete_backtest  # noqa: F401, PLC2701
+from shared.backtest_store import delete_portfolio as delete_portfolio_record  # noqa: F401, PLC2701
 from shared.backtest_store import (
     list_portfolios as list_portfolio_records,
 )
@@ -171,11 +172,7 @@ except ModuleNotFoundError:  # pragma: no cover - optional dependency for accoun
 
 logger = get_logger("viewer")
 
-BACKTEST_TRADES_SUFFIX = ".trades.json"
-
 OHLCV_PARQUET_SUFFIX = ".parquet"
-
-BACKTESTS_DIR = DATA_DIR / "backtests"
 
 LIVE_DEPLOYMENTS_PATH = "/api/live/deployments"
 
@@ -533,24 +530,26 @@ def _load_result(backtest_id: str) -> BacktestResult | None:
     try:
         result = _load_stored_result_or_raise(backtest_id)
     except _StoredResultViolatesContract:
-        # The row exists: never fall back to the JSON artifact here, since that
-        # path rewrites the stored rows on a read.
+        # The row exists: never fall back to the JSON artifact here.
         return None
     if result is not None:
         return result
 
-    # Containment, not a bare join: the id is a route parameter, and an
-    # unresolved `..`/absolute form must never read outside BACKTESTS_DIR (#230).
-    path = _contained_asset_path(BACKTESTS_DIR, backtest_id, BACKTEST_TRADES_SUFFIX)
-    if path is None or not path.exists():
-        return None
-
+    # Read-only JSON fallback: the artifact is served as-is and SQLite is
+    # never written on a read — the startup ``migrate_json_to_sqlite`` pass
+    # owns the JSON→SQLite back-fill (#230 containment lives in the store).
     try:
-        fallback_result = BacktestResult.load(path, root=BACKTESTS_DIR)
-        save_result_to_sqlite(fallback_result)
-        return fallback_result
+        return backtest_store.load(backtest_id, backtests_dir=BACKTESTS_DIR)
     except Exception as exc:
-        logger.warning("Could not load fallback JSON backtest %s: %s", backtest_id, exc)
+        # The type name rides along: a ``ValueError`` (path escape), an
+        # ``OSError`` (disk) and a ``JSONDecodeError`` (corrupt artifact) all
+        # end up here, and the message alone does not tell them apart.
+        logger.warning(
+            "Could not load fallback JSON backtest %s: %s: %s",
+            backtest_id,
+            type(exc).__name__,
+            exc,
+        )
         return None
 
 def _validated_task_id(task_id: str) -> str:
@@ -1380,20 +1379,56 @@ def _ensure_backtest_meta_cache() -> None:
             return
     _refresh_backtest_meta_cache()
 
+def _import_artifact_row(result: BacktestResult | None) -> None:
+    """Back-fill the SQLite row of a finished run whose child write failed.
+
+    A runner child writes the artifact and the SQLite row in two steps; when
+    its row write fails (most plausibly a locked database under contention
+    with the viewer) the run still succeeded, and before the explicit
+    back-fill the task's result link answered 404 and dropped out of the list
+    until the viewer restarted. Reads stay read-only, so this lives on the
+    write path only, and the store's import is a no-op once a row exists.
+
+    A failure here is logged, never fatal: the run already succeeded, and the
+    startup ``migrate_json_to_sqlite`` pass can still import the artifact.
+    """
+    if result is None:
+        return
+    try:
+        backtest_store.import_artifact(result)
+    except Exception as exc:
+        backtest_id = str(getattr(result.meta, "id", "") or "")
+        logger.warning(
+            "Could not import backtest %s into SQLite: %s", backtest_id, exc, exc_info=True
+        )
+
+
 def _resolve_backtest_output_id(output_path: str) -> tuple[str, str]:
-    """Map a 'saved to' path to (output_path, backtest_id) for a trades result file."""
+    """Map a 'saved to' path to (output_path, backtest_id) for a trades result file.
+
+    A payload that is not an artifact file is refused, not passed through:
+    ``("", "")`` makes the caller keep whatever it already tracked, while
+    returning the payload would store a prose string as the run's output path.
+    The suffix test is the whole gate — a decorated ``Saved to: <path>
+    (note)`` fails it, so prose can never become a path. A path-shaped payload
+    that names nothing is still passed through: the child may be mid-run, and
+    the caller keeps its previous value rather than losing it.
+    """
     if not output_path:
         return "", ""
     filename = Path(output_path).name
-    if not filename.endswith(".trades.json"):
-        return output_path, ""
-    backtest_id = filename[: -len(".trades.json")]
+    if not filename.endswith(BACKTEST_TRADES_SUFFIX):
+        return "", ""
+    backtest_id = filename[: -len(BACKTEST_TRADES_SUFFIX)]
     if backtest_id:
         loaded_result = _load_result(backtest_id)
         if loaded_result is not None:
             meta_id = str(getattr(loaded_result.meta, "id", "") or "").strip()
             if meta_id:
                 backtest_id = meta_id
+            # The run wrote an artifact; if its own SQLite write failed, the
+            # row is imported here instead of on a read.
+            _import_artifact_row(loaded_result)
     return output_path, backtest_id
 
 def _update_saved_backtest(
@@ -4031,18 +4066,6 @@ def _catalog_metadata_by_path(catalog_entries: list[dict[str, Any]]) -> dict[str
                 metadata_by_path[str(segment_path)] = merged_segment_entry
     return metadata_by_path
 
-def _read_row_group_stat(
-    metadata: Any,
-    column_index: int,
-    row_group_index: int,
-    *,
-    boundary: str,
-) -> object | None:
-    stats = metadata.row_group(row_group_index).column(column_index).statistics
-    if stats is None or not getattr(stats, "has_min_max", False):
-        return None
-    return stats.min if boundary == "min" else stats.max
-
 def _read_parquet_summary(parquet_path: Path) -> dict[str, Any]:
     parquet_file = pq.ParquetFile(parquet_path)
     metadata = parquet_file.metadata
@@ -4056,38 +4079,12 @@ def _read_parquet_summary(parquet_path: Path) -> dict[str, Any]:
     if metadata is None or metadata.num_rows == 0 or metadata.num_row_groups == 0:
         return summary
 
-    lowered = {column.lower(): column for column in columns}
-    timestamp_column = None
-    for candidate in ("timestamp", "datetime", "date", "time"):
-        if candidate in lowered:
-            timestamp_column = lowered[candidate]
-            break
-    if timestamp_column is None:
-        return summary
-
-    column_index = columns.index(timestamp_column)
-    start_value = _read_row_group_stat(metadata, column_index, 0, boundary="min")
-    end_value = _read_row_group_stat(
-        metadata,
-        column_index,
-        metadata.num_row_groups - 1,
-        boundary="max",
+    bounds = ohlcv_store.timestamp_bounds_from_parquet(
+        parquet_file, timestamp_column=None, verify_edges=False
     )
-
-    if start_value is None:
-        first_group = parquet_file.read_row_group(0, columns=[timestamp_column])
-        if first_group.num_rows > 0:
-            start_value = first_group.column(0)[0].as_py()
-    if end_value is None:
-        last_group = parquet_file.read_row_group(
-            metadata.num_row_groups - 1,
-            columns=[timestamp_column],
-        )
-        if last_group.num_rows > 0:
-            end_value = last_group.column(0)[last_group.num_rows - 1].as_py()
-
-    summary["start"] = _format_catalog_date(start_value)
-    summary["end"] = _format_catalog_date(end_value)
+    if bounds is not None:
+        summary["start"] = _format_catalog_date(bounds[0])
+        summary["end"] = _format_catalog_date(bounds[1])
     return summary
 
 def _scan_single_file_ohlcv_entries(

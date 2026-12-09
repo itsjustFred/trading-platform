@@ -17,7 +17,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
-import pyarrow.parquet as pq
 
 from shared import ohlcv_store
 from shared.atomic_io import atomic_replace
@@ -279,66 +278,23 @@ class Downloader(ABC):
     def _read_latest_timestamp(self, output_path: Path) -> pd.Timestamp | None:
         """Read max timestamp from an existing parquet without loading full OHLCV payload.
 
-        Row-group max statistics are only a *lower bound* for the newest stored
-        timestamp: writers may disable statistics, drop them per row group, or
-        (for a file that was appended out of order) report a max below the
-        actual newest row. The statistics are therefore used as a fast path and
-        are always cross-checked against the last row of the final row group;
-        whichever value is newer wins, so resume can never rewind to a stale
-        point and re-download data that is already stored.
+        Delegates to the shared parquet boundary reader: the final row
+        group's max statistic is cross-checked against the last stored row
+        of that same group, whichever is newer wins, so resume can never
+        rewind to a stale point and re-download data that is already stored
+        — and can never jump past a stored bar either, which would leave a
+        hole that no later download fills.
         """
         if not output_path.exists():
             return None
 
         try:
-            parquet_file = pq.ParquetFile(output_path)
-        except (OSError, ValueError) as exc:
+            bounds = ohlcv_store.parquet_timestamp_bounds(
+                output_path, timestamp_column=None
+            )
+        except (OSError, ValueError, IndexError, AttributeError, KeyError) as exc:
             raise RuntimeError(f"Could not open parquet '{output_path}': {exc}") from exc
-
-        metadata = parquet_file.metadata
-        if metadata is None or metadata.num_rows == 0 or metadata.num_row_groups == 0:
-            return None
-
-        columns = list(parquet_file.schema_arrow.names)
-        timestamp_column = self._select_timestamp_column(columns)
-        if timestamp_column is None:
-            return None
-
-        column_index = columns.index(timestamp_column)
-
-        stats_latest: pd.Timestamp | None = None
-        for row_group_index in range(metadata.num_row_groups - 1, -1, -1):
-            stats = metadata.row_group(row_group_index).column(column_index).statistics
-            if stats is None or not getattr(stats, "has_min_max", False):
-                continue
-            latest = pd.to_datetime(stats.max, utc=True, errors="coerce")
-            if not pd.isna(latest):
-                stats_latest = pd.Timestamp(latest)
-                break
-
-        row_group = parquet_file.read_row_group(
-            metadata.num_row_groups - 1, columns=[timestamp_column]
-        )
-        if row_group.num_rows == 0:
-            return stats_latest
-
-        latest_value = row_group.column(0)[row_group.num_rows - 1].as_py()
-        row_latest = pd.to_datetime(latest_value, utc=True, errors="coerce")
-        if pd.isna(row_latest):
-            return stats_latest
-
-        row_latest = pd.Timestamp(row_latest)
-        if stats_latest is None or row_latest > stats_latest:
-            return row_latest
-        return stats_latest
-
-    @staticmethod
-    def _select_timestamp_column(columns: list[str]) -> str | None:
-        lowered = {column.lower(): column for column in columns}
-        for candidate in ("timestamp", "datetime", "date", "time"):
-            if candidate in lowered:
-                return lowered[candidate]
-        return None
+        return bounds[1] if bounds is not None else None
 
     @staticmethod
     def _normalize_timestamps(df: pd.DataFrame) -> pd.DataFrame:
