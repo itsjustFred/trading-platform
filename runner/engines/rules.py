@@ -164,6 +164,12 @@ class LossBreakerRule(BaseModel):
     flatten_on_trip: bool = False
 
 
+#: The ``LossBreakerRule`` fields ``resolve_loss_breaker_rule`` applies.
+_LOSS_BREAKER_RESOLVED_FIELDS = frozenset(
+    {"enabled", "daily_loss_fraction", "max_drawdown_fraction", "flatten_on_trip"}
+)
+
+
 def resolve_loss_breaker_rule(
     rule: LossBreakerRule,
 ) -> tuple[LossBreakerLimits, bool]:
@@ -176,7 +182,17 @@ def resolve_loss_breaker_rule(
     applies the rule — a single-symbol ``TradeEngine``'s own breaker and
     ``NativeAdapter``'s account scope on the shared-equity replay (#603)
     — so the two cannot drift on what the same config means.
+
+    Every ``LossBreakerRule`` field must be consumed here: a knob added to
+    the model but not wired into this resolver would be silently ignored by
+    every scope, so an unconsumed field fails loudly instead.
     """
+    unconsumed = set(type(rule).model_fields) - _LOSS_BREAKER_RESOLVED_FIELDS
+    if unconsumed:
+        raise ValueError(
+            "rules.loss_breaker has fields resolve_loss_breaker_rule does not "
+            f"apply: {sorted(unconsumed)} — wire them into every scope"
+        )
     limits = LossBreakerLimits(
         enabled=strict_bool(
             rule.enabled,

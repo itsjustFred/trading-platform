@@ -2062,3 +2062,17 @@ def test_run_job_datetime_range_reports_elapsed_duration_days(store, tmp_path):
 
     full = BacktestResult.load(result.result_path)
     assert full.meta.duration_days == 2
+
+
+def test_loss_breaker_expand_refusal_message_exact_text():
+    # Mutation survivor on #634: the refusal is matched by substring
+    # elsewhere; pin the exact wording so the docs that quote it cannot
+    # drift from it.
+    assert LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE == (
+        "rules.loss_breaker on a multi-symbol spec needs symbols_mode: "
+        "together: expand mode splits the spec into one-symbol jobs whose "
+        "per-symbol breakers each measure against the full initial_capital, "
+        "which under-trips once the jobs are combined into a portfolio — a "
+        "together job runs the account scope on the shared-equity replay "
+        "(#603)"
+    )

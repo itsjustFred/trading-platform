@@ -788,7 +788,8 @@ def test_account_cursor_handles_multiple_bars_per_observation(tmp_path, caplog):
     assert len(trip_logs) == 2
 
 
-def test_account_trip_cancels_resting_pending_entries(tmp_path):
+@pytest.mark.parametrize("flatten", [True, False])
+def test_account_trip_cancels_resting_pending_entries(tmp_path, flatten):
     # Mutation #9: when the account loss breaker trips, resting pending
     # entry orders on each symbol should be cancelled. The existing test
     # test_account_latch_trip_side_effects_fire_exactly_once checks log
@@ -820,7 +821,9 @@ def generate_signals(df, params):
     result = _run_adapter(
         tmp_path,
         ["AAA", "BBB"],
-        rules={"loss_breaker": {"daily_loss_fraction": 0.05, "flatten_on_trip": True}},
+        # ``flatten=False`` isolates the latch's own cancel: the flatten
+        # drops every pending order too, which hid a deleted cancel.
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05, "flatten_on_trip": flatten}},
         strategy_src=_STRATEGY_STOP_BEFORE_TRIP,
         fixed_risk_max_positions=1,
     )

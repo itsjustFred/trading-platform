@@ -1610,3 +1610,22 @@ def test_resolve_loss_breaker_rule_strict_parsers_reject_invalid(field, bad_valu
     rule = LossBreakerRule.model_construct(**kwargs)
     with pytest.raises(ValueError, match=expected_msg):
         resolve_loss_breaker_rule(rule)
+
+
+def test_resolve_loss_breaker_rule_refuses_an_unwired_rule_field(monkeypatch):
+    # Pre-mortem on #634: one resolver feeds every scope (single-symbol
+    # engine, account schedule). A knob added to ``LossBreakerRule`` but not
+    # applied here would be silently ignored on every scope — it must fail
+    # loudly instead. Today's model is fully consumed.
+    from runner.engines import rules as rules_module
+    from runner.engines.rules import LossBreakerRule, resolve_loss_breaker_rule
+
+    rule = LossBreakerRule(daily_loss_fraction=0.05)
+    resolve_loss_breaker_rule(rule)
+    monkeypatch.setattr(
+        rules_module,
+        "_LOSS_BREAKER_RESOLVED_FIELDS",
+        rules_module._LOSS_BREAKER_RESOLVED_FIELDS - {"flatten_on_trip"},
+    )
+    with pytest.raises(ValueError, match="flatten_on_trip"):
+        resolve_loss_breaker_rule(rule)

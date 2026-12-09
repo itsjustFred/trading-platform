@@ -638,7 +638,8 @@ class NativeAdapter(EngineAdapter):
             previous_signature = signature
             emit_progress(
                 80.0,
-                "Re-running under the account loss breaker gate...",
+                "Re-running under the account loss breaker gate "
+                f"(pass {pass_index + 2})...",
             )
 
         equity_curve, unmarked_symbols = build_mark_to_market_curve(
