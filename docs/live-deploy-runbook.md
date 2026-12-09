@@ -1587,9 +1587,9 @@ with the lock held until the process dies. The daemon requires CPython's `asynci
 worker join reads CPython's private `_default_executor`, and a foreign loop policy (e.g.
 `uvloop`, already in `requirements.txt` for other components) has no executor the join can
 verify, so the daemon refuses to start at all - `WorkerJoinUnsupportedError`, exit 5, before
-the lock is taken. Do not install a loop policy for the live daemon. `systemctl stop` sends SIGTERM, which this build does
-not handle: the daemon dies immediately with no drain (graceful SIGTERM shutdown is a separate
-change). Deploy this build as stop, deploy, start - the first rollout is **not** protected against
+the lock is taken. Do not install a loop policy for the live daemon. `systemctl stop` sends SIGTERM, which this build
+handles with the bounded drain documented under "Stopping the daemon" below - the same SIGTERM/SIGINT path, exit code
+and worst-case budget apply. Deploy this build as stop, deploy, start - the first rollout is **not** protected against
 a daemon already running an older, lockless build: stop the old daemon before starting this one.
 A systemd unit with `Restart=always` (see `scripts/setup_services.sh`)
 therefore retries a second-instance refusal (exit 3) every `RestartSec` and logs it each time:
@@ -2074,6 +2074,15 @@ not warned at.
   an `INFO` summary naming the deployments it re-halted. An already-halted
   deployment logs nothing (re-writing it would move `updated_at` every pass), and
   a halt that cannot be written is its own `ERROR` alert.
+- The re-halt pass itself is bounded and backing off
+  (`live_runner/daemon_supervisor.py::CONFLICT_ENFORCE_TIMEOUT_SECONDS`,
+  `CONFLICT_ENFORCE_ALERT_THRESHOLD`): one wedged enforcement call is
+  abandoned after 30 s rather than pinning an executor worker, a failed pass
+  alerts `ERROR` on each of the first 3 consecutive ticks, escalates once at
+  `CRITICAL`, then continues at `INFO` until a success resets the count. Both
+  are compile-time safety bounds - deliberately not runtime-tunable - so
+  changing the paging sensitivity means a code change and a deploy, not a
+  config edit.
 
 **`PAUSED` still allows exits** (maintainer decision, #126). A pause blocks new
 entries and still dispatches exit-only signals, matching the `PAUSED` row of the

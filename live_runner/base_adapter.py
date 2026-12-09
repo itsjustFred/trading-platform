@@ -774,14 +774,24 @@ class BaseLiveAdapter(ABC):
     # raises a different exception, which callers treat as unreadable rather
     # than unsupported.
 
+    @abstractmethod
     async def disconnect(self) -> None:
         """Release broker clients and streams.
 
-        The daemon treats an adapter that does not override this method as
-        already disconnected (``adapter_implements`` reads the inherited
-        default as "unsupported"). An override that raises
-        ``NotImplementedError`` is a contract violation and counts as a
-        failed disconnect, not a clean one.
+        Required lifecycle surface, like ``connect``: every adapter must
+        implement it. The daemon's disconnect phase counts a session that
+        did not close as a failed phase, and
+        ``live_runner.daemon_supervisor.disconnect_adapter`` treats an
+        adapter without the method as a FAILED disconnect - never a clean
+        one. An implementation that raises ``NotImplementedError`` is a
+        contract violation and counts as a failed disconnect too.
+
+        A correct implementation releases everything the session opened:
+        stop websocket/data streams, drop REST and websocket client
+        references, clear cached broker state (symbol properties, order
+        mappings), and mark the adapter disconnected/authenticated flags
+        accordingly — the daemon's disconnect phase is the last chance to
+        close the broker session before the process exits.
         """
         raise NotImplementedError(f"{type(self).__name__} cannot disconnect")
 

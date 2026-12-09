@@ -18,6 +18,7 @@ from uuid import uuid4
 import pytest
 
 import live_runner.daemon as daemon
+import live_runner.daemon_supervisor as daemon_supervisor
 import live_runner.loss_breaker as loss_breaker
 from live_runner.accounts_store import (
     get_latest_live_balance,
@@ -1736,6 +1737,9 @@ def test_base_adapter_get_equity_defaults_to_balance_equity_slot():
     from live_runner.base_adapter import BaseLiveAdapter
 
     class _MinimalAdapter(BaseLiveAdapter):
+
+        async def disconnect(self) -> None:
+            return None
         async def connect(self):
             pass
 
@@ -1937,7 +1941,7 @@ def test_run_daemon_points_loss_breaker_env_at_accounts_env(monkeypatch, tmp_pat
     monkeypatch.setattr(daemon, "_recover_failed_services", _noop_sync)
     monkeypatch.setattr(daemon, "ServiceScheduler", lambda: _Scheduler())
     monkeypatch.setattr(daemon, "sync_deployments_loop", _noop_async)
-    monkeypatch.setattr(daemon, "sync_services_loop", _noop_async)
+    monkeypatch.setattr(daemon_supervisor, "sync_services_loop", _noop_async)
     monkeypatch.setattr(daemon, "run_trailing_stops_loop", _noop_async)
     monkeypatch.setattr(daemon, "_backfill_commissions_loop", _noop_async)
     # Runs forever by design; stub it like the other gather members so
@@ -3338,3 +3342,110 @@ def test_the_balance_poll_retires_resting_pendings_of_a_scope_it_trips(
     assert state is not None and state.daily_breached is True
     assert adapter.cancelled == [{signal_id, "bo-pending"}]
     assert "other-working" in adapter.working
+
+
+def test_shutdown_requested_balance_poll_never_cancels_resting_pendings(
+    isolated_db_sandbox, caplog
+) -> None:
+    """Once shutdown is requested the tripped-breaker pending cancel is a
+    broker mutation the drain refuses: the poll must not reach
+    ``adapter.cancel_orders`` at all - the refs keep resting at the broker
+    until the next start, and that refusal must be on the record (#624 B1).
+    """
+    from live_runner.runtime import current_runtime
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    account_id = "acc-poll-shutdown"
+    deployment = _deployment(account_id=account_id)
+    signal_id = _persist_resting_pending(database, deployment)
+    # Seed the account scope's start-of-day equity so THIS poll's 6 % drop
+    # trips the 5 % daily limit on the poll itself.
+    observe_live_loss_breaker(
+        account_loss_breaker_scope(account_id), account_id, 100_000.0, DAY1
+    )
+
+    class _PollPendingAdapter(PendingCancelRecordingAdapter):
+        def __init__(self) -> None:
+            super().__init__({signal_id, "bo-pending", "other-working"})
+            self._equity = 100_000.0
+
+        async def get_balance(self) -> tuple[float, float]:
+            self._equity = 94_000.0
+            return (self._equity, self._equity)
+
+    adapter = _PollPendingAdapter()
+    current_runtime().active_shutdown.request("SIGTERM")
+    with caplog.at_level("WARNING"):
+        asyncio.run(
+            daemon._poll_adapter_balance(
+                {account_id: adapter},
+                account_id,
+                adapter,
+                DAY1 + timedelta(minutes=1),
+                current_deployments=lambda: [deployment],
+            )
+        )
+
+    # The breaker still observed and latched; only the broker mutation was
+    # refused, so nothing was cancelled and nothing claims a retirement.
+    state = get_live_loss_breaker_state(account_loss_breaker_scope(account_id))
+    assert state is not None and state.daily_breached is True
+    assert adapter.cancelled == []
+    assert {signal_id, "bo-pending", "other-working"} <= adapter.working
+    skipped = [
+        record
+        for record in caplog.records
+        if "shutdown was requested" in record.getMessage()
+    ]
+    assert skipped, "the refused cancel must be logged, not silent"
+    assert all(record.levelno == logging.WARNING for record in skipped)
+
+
+def test_tripped_loss_breaker_pending_cancel_runs_on_the_shutdown_ledger(
+    isolated_db_sandbox,
+) -> None:
+    """Outside a shutdown the per-deployment pending cancel registers on the
+    shutdown ledger for the whole broker call: ``coordinator.inflight`` must
+    be >= 1 while ``adapter.cancel_orders`` runs, so the drain waits for it
+    instead of cancelling it mid-request (#624 B1)."""
+    from live_runner.runtime import current_runtime
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    account_id = "acc-breaker-ledger"
+    deployment = _deployment(account_id=account_id)
+    signal_id = _persist_resting_pending(database, deployment)
+    observe_live_loss_breaker(
+        account_loss_breaker_scope(account_id), account_id, 90_000.0, DAY1
+    )
+    from live_runner.control_state import latch_live_loss_breaker_breach
+
+    latch_live_loss_breaker_breach(
+        account_loss_breaker_scope(account_id),
+        "daily",
+        {"reason": "test"},
+        DAY1,
+    )
+
+    coordinator = current_runtime().active_shutdown
+    inflight_during_cancel: list[int] = []
+
+    class _InflightAdapter(PendingCancelRecordingAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            inflight_during_cancel.append(coordinator.inflight)
+            return await super().cancel_orders(order_refs, symbol=symbol)
+
+    adapter = _InflightAdapter({signal_id, "bo-pending"})
+    asyncio.run(
+        daemon._cancel_pending_entries_for_tripped_loss_breakers(
+            account_id, adapter, [deployment]
+        )
+    )
+
+    assert adapter.cancelled == [{signal_id, "bo-pending"}]
+    assert inflight_during_cancel, "the cancel never reached the broker"
+    assert all(count >= 1 for count in inflight_during_cancel), (
+        f"the pending-entry cancel ran outside the shutdown ledger: "
+        f"inflight={inflight_during_cancel}"
+    )

@@ -23,8 +23,9 @@ class FakeLiveAdapter(BaseLiveAdapter):
     raise ``NotImplementedError``, ``account_type`` returns ``None`` and
     ``supports_market_data_timeframe`` returns ``True`` (the pre-interface
     probe treated a missing serves-flag as "serves everything"). ``disconnect``
-    reads as "already disconnected" through the inherited default, while an
-    override raising ``NotImplementedError`` counts as a failed disconnect.
+    is a required lifecycle member (abstract on the base), so the fake
+    implements it as a no-op; a test that needs a failing disconnect
+    overrides it, exactly like a real adapter would.
     ``get_balance`` returns ``(balance, equity)`` from the constructor.
     """
 
@@ -49,6 +50,9 @@ class FakeLiveAdapter(BaseLiveAdapter):
         return self._pending_entry_order_types
 
     async def connect(self) -> None:
+        return None
+
+    async def disconnect(self) -> None:
         return None
 
     async def submit_order(self, signal: LiveSignal, *, qty: float | None = None) -> str:

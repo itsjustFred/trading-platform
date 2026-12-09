@@ -125,9 +125,10 @@ and adapter persistence all apply unchanged.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import math
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -135,7 +136,10 @@ from typing import Any
 
 import pandas as pd
 
-from live_runner.account_order_lock import account_order_placement
+from live_runner.account_order_lock import (
+    AccountOrderLockTimeoutError,
+    account_order_placement,
+)
 from live_runner.base_adapter import (
     UNBOUNDED_TP_POLICY,
     BaseLiveAdapter,
@@ -176,6 +180,7 @@ from live_runner.promotion import (
     deployment_signal_processor_name,
     strategy_target,
 )
+from live_runner.shutdown import BrokerMutationGate
 from live_runner.signal_sources.execution_timing import timeframe_seconds
 from live_runner.symbol_class import classify_symbol
 from risk.models import TradeSignal
@@ -664,6 +669,24 @@ class _StrategyBundle:
     generate_signals: Any
 
 
+@contextlib.asynccontextmanager
+async def _mutation_gate_or_admit(
+    gate: BrokerMutationGate | None,
+) -> AsyncIterator[bool]:
+    """The runner's mutation gate, or an always-admitting stand-in without one.
+
+    ``None`` means the runner was built without a shutdown ledger (standalone
+    or test construction): broker mutations run ungated, exactly as before.
+    With a gate, ``may_mutate`` is the gate's verdict - ``False`` once shutdown
+    was requested, so no new broker mutation starts during the drain.
+    """
+    if gate is None:
+        yield True
+        return
+    async with gate() as may_mutate:
+        yield may_mutate
+
+
 class InternalStrategyRunner:
     """Evaluates ACTIVE internal deployments on newly closed bars."""
 
@@ -674,11 +697,13 @@ class InternalStrategyRunner:
         load_target: Callable[[str], Any] = strategy_target,
         load_module: Callable[..., Any] = load_strategy_module,
         bar_limit: int = INTERNAL_RUNNER_BAR_LIMIT,
+        mutation_gate: BrokerMutationGate | None = None,
     ) -> None:
         self._submit_signal = submit_signal
         self._load_target = load_target
         self._load_module = load_module
         self._bar_limit = int(bar_limit)
+        self._mutation_gate = mutation_gate
         self._bundles: dict[str, _StrategyBundle] = {}
         # (deployment_id, SYMBOL) -> open time of the newest bar already acted on.
         self._last_bar: dict[tuple[str, str], pd.Timestamp] = {}
@@ -909,6 +934,12 @@ class InternalStrategyRunner:
         retired: the same-bar re-entry's supersede hook then still sees the
         counted pending it vanished from the working list and refuses
         (#562 pre-mortem).
+
+        The cancel is a broker mutation, so it runs inside the shutdown
+        ledger's mutation gate when the runner was given one: the drain
+        waits for a cancel already at the broker and the stop flag refuses
+        a new one (the exit itself is unaffected - it goes through the
+        submission chokepoint, which has its own gate).
         """
         deployment_id = str(deployment.id)
         try:
@@ -933,7 +964,32 @@ class InternalStrategyRunner:
         if not refs:
             return set()
         try:
-            async with account_order_placement(str(deployment.account_id)):
+            # The account lock is outermost so the gate verdict is read after
+            # the last blocking wait, immediately before the broker call: a
+            # shutdown requested while queued on the lock must still refuse
+            # the cancel, not slip through on a verdict taken before the wait.
+            async with (
+                account_order_placement(str(deployment.account_id)),
+                _mutation_gate_or_admit(self._mutation_gate) as may_mutate,
+            ):
+                if not may_mutate:
+                    # The cancel is skipped, not failed: the exit is
+                    # refused by the same stop flag; the refs keep
+                    # resting until the next start - say so, or a late
+                    # fill opens a lot nothing records.
+                    logger.warning(
+                        "Internal strategy exit skipped cancelling "
+                        "still-working entry orders: shutdown was "
+                        "requested before the mutation gate admitted",
+                        extra={
+                            "data": {
+                                "deployment_id": deployment_id,
+                                "symbol": symbol,
+                                "refs": sorted(refs, key=str),
+                            }
+                        },
+                    )
+                    return set()
                 outcome = await adapter.cancel_orders(refs, symbol=symbol)
         except Exception as exc:  # except-kind: money-decision
             logger.exception(
@@ -1068,6 +1124,72 @@ class InternalStrategyRunner:
             order for order in orders if self._pending_order_refs(order) & working
         ]
 
+    async def _sweep_pending_cancels_on_ledger(
+        self,
+        adapter: BaseLiveAdapter,
+        deployment: LiveDeploymentConfig,
+        by_symbol: Mapping[str, set[str]],
+        *,
+        what: str,
+    ) -> bool | None:
+        """``sweep_pending_entry_cancels`` registered on the shutdown ledger.
+
+        Every broker mutation from this loop must sit on the shutdown
+        ledger (#624): the account order lock is taken outermost so the
+        gate verdict is read after the last blocking wait, immediately
+        before the broker calls — the same ordering
+        ``_cancel_working_entry_orders`` uses. ``what`` names the sweep in
+        the refusal WARNING.
+
+        Returns the sweep's ``clean`` verdict, or ``None`` when the gate
+        refused because shutdown was already requested: nothing was
+        cancelled, the refs keep resting at the broker until the next
+        start, and the caller must neither report a retirement nor log a
+        retry-next-pass failure for a pass that will never come.
+        """
+        account_id = str(deployment.account_id)
+        deployment_id = str(deployment.id)
+        try:
+            async with (
+                account_order_placement(account_id),
+                _mutation_gate_or_admit(self._mutation_gate) as may_mutate,
+            ):
+                if not may_mutate:
+                    logger.warning(
+                        "Internal strategy %s skipped cancelling resting "
+                        "pending entries: shutdown was requested before "
+                        "the mutation gate admitted; the refs keep "
+                        "resting until the next start",
+                        what,
+                        extra={
+                            "data": {
+                                "deployment_id": deployment_id,
+                                "symbols": sorted(by_symbol),
+                            }
+                        },
+                    )
+                    return None
+                _attempted, clean = await sweep_pending_entry_cancels(
+                    account_id,
+                    adapter,
+                    by_symbol,
+                    deployment_id=deployment_id,
+                )
+                return clean
+        except AccountOrderLockTimeoutError as exc:
+            logger.exception(
+                "Pending-entry cancel refused: the account's "
+                "order-placement lock could not be acquired in time",
+                extra={
+                    "data": {
+                        "account_id": account_id,
+                        "deployment_id": deployment_id,
+                        "reason": str(exc),
+                    }
+                },
+            )
+            return False
+
     async def _sweep_paused_pending_entries(
         self,
         adapter: BaseLiveAdapter,
@@ -1143,7 +1265,9 @@ class InternalStrategyRunner:
             return False
         # Warn only for rows the working-list narrowing actually targets —
         # the same rule as the orphan sweep: dead ledger rows would warn
-        # every pass for orders already gone from the broker.
+        # every pass for orders already gone from the broker. "Targeting",
+        # not "cancelling": the mutation gate can still refuse the sweep, so
+        # the per-row line must not claim a cancel that never ran.
         for order in orders:
             if not (
                 self._pending_order_refs(order)
@@ -1151,8 +1275,8 @@ class InternalStrategyRunner:
             ):
                 continue
             logger.warning(
-                "Cancelling resting pending entry the runner no longer "
-                "manages",
+                "Targeting resting pending entry the runner no longer "
+                "manages for cancel",
                 extra={
                     "data": {
                         "deployment_id": deployment_id,
@@ -1163,12 +1287,16 @@ class InternalStrategyRunner:
                     }
                 },
             )
-        _attempted, clean = await sweep_pending_entry_cancels(
-            str(deployment.account_id),
+        clean = await self._sweep_pending_cancels_on_ledger(
             adapter,
+            deployment,
             by_symbol,
-            deployment_id=deployment_id,
+            what="unmanaged pending-entry sweep",
         )
+        if clean is None:
+            # The mutation gate refused the cancel: shutdown was requested,
+            # the WARNING is already logged and nothing was retired.
+            return False
         if not clean:
             logger.error(
                 "Unmanaged deployment pending-entry sweep left refs unsettled; "
@@ -1248,7 +1376,7 @@ class InternalStrategyRunner:
             return
         # Warn only for rows the working-list narrowing actually targets:
         # dead ledger rows stay "unfilled" forever, so warning per orphan row
-        # would log a misleading "Cancelling" every pass for orders already
+        # would log a misleading "Targeting" every pass for orders already
         # gone from the broker.
         for order in orphans:
             if not (
@@ -1257,8 +1385,8 @@ class InternalStrategyRunner:
             ):
                 continue
             logger.warning(
-                "Cancelling resting pending entry on a symbol the deployment "
-                "no longer configures",
+                "Targeting resting pending entry on a symbol the deployment "
+                "no longer configures for cancel",
                 extra={
                     "data": {
                         "deployment_id": deployment_id,
@@ -1269,13 +1397,18 @@ class InternalStrategyRunner:
                     }
                 },
             )
-        _attempted, clean = await sweep_pending_entry_cancels(
-            str(deployment.account_id),
+        clean = await self._sweep_pending_cancels_on_ledger(
             adapter,
+            deployment,
             by_symbol,
-            deployment_id=deployment_id,
+            what="orphaned pending-entry sweep",
         )
-        if not clean:
+        if clean is None:
+            # The mutation gate refused the cancel: shutdown was requested,
+            # the WARNING is already logged and nothing was retired - no
+            # retry-next-pass ERROR for a pass that will never come.
+            return
+        if clean is False:
             logger.error(
                 "Orphaned pending-entry sweep left refs unsettled; "
                 "retrying next pass",
@@ -1363,7 +1496,12 @@ class InternalStrategyRunner:
         "supersede"). ``order_lock_held`` is set when the caller already
         holds the account's order-placement lock — the pre-submit supersede
         hook runs inside the daemon's submission section, where re-acquiring
-        the non-reentrant lock would deadlock.
+        the non-reentrant lock would deadlock and the submission chokepoint
+        already registers the mutation on the shutdown ledger. Every other
+        caller's cancel runs inside the mutation gate instead: once a stop
+        was requested the gate refuses, nothing is cancelled, ``None`` is
+        returned and no ref is marked retired — the refs keep resting at
+        the broker until the next start.
         """
         deployment_id = str(deployment.id)
 
@@ -1373,7 +1511,33 @@ class InternalStrategyRunner:
         try:
             if order_lock_held:
                 return await _cancel()
-            async with account_order_placement(str(deployment.account_id)):
+            # The account lock is outermost so the gate verdict is read after
+            # the last blocking wait, immediately before the broker call: a
+            # shutdown requested while queued on the lock must still refuse
+            # the cancel, not slip through on a verdict taken before the wait.
+            async with (
+                account_order_placement(str(deployment.account_id)),
+                _mutation_gate_or_admit(self._mutation_gate) as may_mutate,
+            ):
+                if not may_mutate:
+                    # Refused only once a stop was requested: nothing was
+                    # cancelled and no ref is marked retired — they keep
+                    # resting at the broker until the next start.
+                    logger.warning(
+                        "Internal strategy %s skipped cancelling pending "
+                        "entry orders: shutdown was requested before the "
+                        "mutation gate admitted; the refs keep resting "
+                        "until the next start",
+                        what,
+                        extra={
+                            "data": {
+                                "deployment_id": deployment_id,
+                                "symbol": symbol,
+                                "refs": sorted(refs, key=str),
+                            }
+                        },
+                    )
+                    return None
                 return await _cancel()
         except Exception as exc:  # except-kind: money-decision
             logger.exception(
@@ -3360,9 +3524,18 @@ async def run_internal_strategy_loop(
     submit_signal: SubmitSignal,
     interval_seconds: float = INTERNAL_RUNNER_TICK_SECONDS,
     runner: InternalStrategyRunner | None = None,
+    mutation_gate: BrokerMutationGate | None = None,
 ) -> None:
-    """Drive ``runner`` forever. One failed tick never ends the loop."""
-    runner = runner or InternalStrategyRunner(submit_signal=submit_signal)
+    """Drive ``runner`` forever. One failed tick never ends the loop.
+
+    ``mutation_gate`` is the daemon's shutdown-ledger gate: the runner's
+    pre-exit cancel of still-working entry orders is a broker mutation the
+    drain must wait for (order submissions register themselves on the same
+    ledger inside the submission chokepoint).
+    """
+    runner = runner or InternalStrategyRunner(
+        submit_signal=submit_signal, mutation_gate=mutation_gate
+    )
     while True:
         try:
             await runner.run_once(
