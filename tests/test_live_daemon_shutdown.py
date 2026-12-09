@@ -2528,6 +2528,11 @@ def test_every_runner_cancel_orders_call_sits_on_the_shutdown_ledger() -> None:
     ``live_runner/internal_strategy_runner.py`` must run inside the
     shutdown ledger's mutation gate or the submission chokepoint.
 
+    ``sweep_pending_entry_cancels`` counts as a broker call too: it reaches
+    ``adapter.cancel_orders`` through ``kill_switch._cancel_pending_symbol_group``
+    without a ``cancel_orders`` node of its own in this file, so a new direct
+    call outside the gate would slip past a ``cancel_orders``-only scan.
+
     "Inside the gate" means an ``async with _mutation_gate_or_admit(...)``
     ancestor. The one exception is the ``_cancel`` closure inside
     ``_cancel_pending_refs``: its broker call cannot sit inside the ``with``
@@ -2537,6 +2542,12 @@ def test_every_runner_cancel_orders_call_sits_on_the_shutdown_ledger() -> None:
     (already on the ledger via ``_begin_submission``) takes. A new cancel
     path added without one of those wrappers fails here rather than reaching
     the broker mid-drain.
+
+    The scan is lexical, not semantic: gate depth is not reset inside a
+    nested ``def``, a call on the gate's refused branch still counts as
+    gated, and any callable named ``_cancel`` inside ``_cancel_pending_refs``
+    is exempt — it pins source shape, and a deliberately obfuscated bypass
+    is out of scope.
     """
     import ast
 
@@ -2550,6 +2561,7 @@ def test_every_runner_cancel_orders_call_sits_on_the_shutdown_ledger() -> None:
             self.gate_depth = 0
             self.lock_held_depth = 0
             self.cancel_sites: list[dict[str, Any]] = []
+            self.sweep_sites: list[dict[str, Any]] = []
             self.closure_calls: list[dict[str, Any]] = []
 
         @staticmethod
@@ -2607,6 +2619,8 @@ def test_every_runner_cancel_orders_call_sits_on_the_shutdown_ledger() -> None:
             name = self._callee_name(node.func)
             if name == "cancel_orders":
                 self.cancel_sites.append(self._context(node))
+            elif name == "sweep_pending_entry_cancels":
+                self.sweep_sites.append(self._context(node))
             elif name == "_cancel":
                 self.closure_calls.append(self._context(node))
             self.generic_visit(node)
@@ -2621,6 +2635,18 @@ def test_every_runner_cancel_orders_call_sits_on_the_shutdown_ledger() -> None:
         f"_cancel_working_entry_orders and _cancel_pending_refs' _cancel "
         f"closure; found {sorted(enclosing)}"
     )
+    # ``sweep_pending_entry_cancels`` sites must sit inside the gate too -
+    # the account lock the sweep takes itself is not the shutdown ledger.
+    sweep_enclosing = {site["funcs"][-1] for site in scan.sweep_sites}
+    assert "_sweep_pending_cancels_on_ledger" in sweep_enclosing, (
+        f"expected a sweep_pending_entry_cancels site inside "
+        f"_sweep_pending_cancels_on_ledger; found {sorted(sweep_enclosing)}"
+    )
+    for site in scan.sweep_sites:
+        assert site["gate"], (
+            f"sweep_pending_entry_cancels at line {site['line']} is outside "
+            "the mutation gate"
+        )
     for site in scan.cancel_sites:
         if site["gate"]:
             continue

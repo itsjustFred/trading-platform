@@ -2946,7 +2946,7 @@ def test_pending_entry_cancels_run_inside_the_mutation_gate(
 
     with caplog.at_level(logging.WARNING):
         if cancel_path == "expiry":
-            asyncio.run(
+            result = asyncio.run(
                 runner._expire_pending_entries(
                     adapter,
                     deployment,
@@ -2957,14 +2957,14 @@ def test_pending_entry_cancels_run_inside_the_mutation_gate(
                 )
             )
         elif cancel_path == "paused_sweep":
-            asyncio.run(
+            result = asyncio.run(
                 runner._sweep_paused_pending_entries(
                     adapter, deployment, reason="paused"
                 )
             )
         else:
             # No configured symbols: every ledger row is orphaned.
-            asyncio.run(
+            result = asyncio.run(
                 runner._sweep_orphaned_pending_entries(adapter, deployment, [])
             )
 
@@ -2982,7 +2982,13 @@ def test_pending_entry_cancels_run_inside_the_mutation_gate(
     else:
         # The cancel never reached the broker and nothing was marked
         # cancelled: the refs keep resting until the next start, and that
-        # refusal must be on the record.
+        # refusal must be on the record. Each path reports "nothing
+        # retired" its own way - an empty retired set, a not-clean sweep
+        # verdict, a silent orphan pass - and none may log a retry-next-pass
+        # ERROR for a pass shutdown will never let happen.
+        assert result == {"expiry": set(), "paused_sweep": False, "orphan_sweep": None}[
+            cancel_path
+        ]
         assert adapter.cancelled == []
         skipped = [
             r
@@ -2991,6 +2997,9 @@ def test_pending_entry_cancels_run_inside_the_mutation_gate(
         ]
         assert len(skipped) == 1
         assert skipped[0].levelno == logging.WARNING
+        assert not [
+            r for r in caplog.records if r.levelno >= logging.ERROR
+        ], "a refused cancel is not a failed sweep: no ERROR may be logged"
 
 
 class _CTraderFakeAdapter(FakeAdapter):

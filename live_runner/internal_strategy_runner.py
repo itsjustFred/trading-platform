@@ -1265,7 +1265,9 @@ class InternalStrategyRunner:
             return False
         # Warn only for rows the working-list narrowing actually targets —
         # the same rule as the orphan sweep: dead ledger rows would warn
-        # every pass for orders already gone from the broker.
+        # every pass for orders already gone from the broker. "Targeting",
+        # not "cancelling": the mutation gate can still refuse the sweep, so
+        # the per-row line must not claim a cancel that never ran.
         for order in orders:
             if not (
                 self._pending_order_refs(order)
@@ -1273,8 +1275,8 @@ class InternalStrategyRunner:
             ):
                 continue
             logger.warning(
-                "Cancelling resting pending entry the runner no longer "
-                "manages",
+                "Targeting resting pending entry the runner no longer "
+                "manages for cancel",
                 extra={
                     "data": {
                         "deployment_id": deployment_id,
@@ -1374,7 +1376,7 @@ class InternalStrategyRunner:
             return
         # Warn only for rows the working-list narrowing actually targets:
         # dead ledger rows stay "unfilled" forever, so warning per orphan row
-        # would log a misleading "Cancelling" every pass for orders already
+        # would log a misleading "Targeting" every pass for orders already
         # gone from the broker.
         for order in orphans:
             if not (
@@ -1383,8 +1385,8 @@ class InternalStrategyRunner:
             ):
                 continue
             logger.warning(
-                "Cancelling resting pending entry on a symbol the deployment "
-                "no longer configures",
+                "Targeting resting pending entry on a symbol the deployment "
+                "no longer configures for cancel",
                 extra={
                     "data": {
                         "deployment_id": deployment_id,
