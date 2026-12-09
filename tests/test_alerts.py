@@ -377,6 +377,59 @@ class TestLogHandler:
         finally:
             sink.close()
 
+    def test_a_nested_findings_digest_folds_into_the_dedup_key(self):
+        """``FINDINGS_DIGEST_KEY`` is a scope key: two alerts whose only
+        difference is the digest of their finding set are two events, and the
+        second must not be suppressed as a repeat of the first inside the dedup
+        window.
+
+        The sink's own test, not only the caller's: the contract is what makes a
+        caller whose findings are NESTED able to page a changed set at all, and
+        a caller cannot pin the sink's scope-key list. The corollary contract -
+        the digest must come from stable identity fields only - lives on the
+        constant and in the reconciler's signature helper."""
+        backend = FakeBackend()
+        sink = AlertSink(backend, dedup_seconds=60.0)
+        handler = AlertLogHandler(sink)
+        logger = self._logger("trading.test-alerts-digest")
+        logger.addHandler(handler)
+        try:
+            logger.error(
+                "reconciliation drift",
+                extra={
+                    "data": {
+                        "account_id": "acct-1",
+                        alerts.FINDINGS_DIGEST_KEY: "aaaa1111bbbb2222",
+                    }
+                },
+            )
+            logger.error(
+                "reconciliation drift",
+                extra={
+                    "data": {
+                        "account_id": "acct-1",
+                        alerts.FINDINGS_DIGEST_KEY: "cccc3333dddd4444",
+                    }
+                },
+            )
+            # The same digest twice IS the same event: the second is suppressed.
+            logger.error(
+                "reconciliation drift",
+                extra={
+                    "data": {
+                        "account_id": "acct-1",
+                        alerts.FINDINGS_DIGEST_KEY: "aaaa1111bbbb2222",
+                    }
+                },
+            )
+            stats = _wait_stats(
+                sink, lambda s: s["sent"] + s["suppressed"] == 3
+            )
+            assert stats["sent"] == 2
+            assert stats["suppressed"] == 1
+        finally:
+            sink.close()
+
 
 class TestFiltering:
     """OPS_ALERT_MIN_LEVEL / OPS_ALERT_EVENTS: routine errors can be filtered
