@@ -273,11 +273,13 @@ def first_gating_divergence(
     identically before bar ``T`` trade identically before ``T``, and the
     divergence point of consecutive passes must move strictly later each
     pass. Nothing a gate decision at ``T`` causes is observed at ``T``: an
-    entry it allows fills at ``T+1`` at the earliest, and the costs of a
-    ``flatten_on_trip`` close at ``T`` are observed just after ``T``
-    (``_post_flatten_exit_legs``). ``NativeAdapter`` uses that as its progress measure: a pass
-    whose divergence does not move later is genuine non-convergence (a
-    gate that flips itself at the same bar), not a slow run.
+    entry it allows fills at ``T+1`` at the earliest, and a
+    ``flatten_on_trip`` close runs at the END of ``T`` — after the bar's
+    own exits, so it never replaces one — with its costs observed just
+    after ``T`` (``_post_flatten_exit_legs``). ``NativeAdapter`` uses
+    that as its progress measure: a pass whose divergence does not move
+    later is genuine non-convergence (a gate that flips itself at the
+    same bar), not a slow run.
     """
     earliest: pd.Timestamp | None = None
     for symbol in sorted(set(previous) | set(current)):
@@ -295,39 +297,46 @@ def first_gating_divergence(
     return earliest
 
 
-#: How far after its bar a ``flatten_on_trip`` exit leg is observed. Any
+#: How far after its bar a post-observation exit leg is observed. Any
 #: positive offset works: it only has to sort after the bar's own mark and
 #: before the next bar (``observation_index_at`` maps the next bar to the
 #: freshest observation at or before it, which is then this one).
-_POST_FLATTEN_OFFSET = pd.Timedelta(microseconds=1)
+_POST_BAR_OFFSET = pd.Timedelta(microseconds=1)
+
+#: Exit reasons an engine books AFTER its end-of-bar breaker observation:
+#: the ``flatten_on_trip`` close an account latch fires at the end of the
+#: bar, and the forced close after the last bar.
+_POST_OBSERVATION_EXIT_REASONS = frozenset({"loss_breaker", "end_of_data"})
 
 
 def _post_flatten_exit_legs(trades: Sequence[Trade]) -> list[Trade]:
-    """Observe ``flatten_on_trip`` exits just AFTER the bar that latched.
+    """Observe exits booked after a bar's breaker check just AFTER that bar.
 
-    A latch at bar T flattens every symbol at T's close, stamping those
+    A latch at bar T flattens every symbol at the end of T, stamping those
     exit legs T. Observed at T, their exit costs would land in the very
     observation that latched — a second latch kind could appear at T in
     the next pass, the passes' divergence could stay at T, and a run with
-    a fixed point would fail as non-convergent (#634 NB1). The single-symbol
-    rule judges its latch on the pre-flatten mark and books the flatten
-    afterwards; this keeps the account scope on the same order: the mark
-    at T decides the latch, the flatten's costs are a later observation.
-    The trades themselves (and the reporting curve) are untouched.
+    a fixed point would fail as non-convergent (#634 NB1). The
+    single-symbol rule judges its latch on the pre-flatten mark and books
+    the flatten afterwards; this keeps the account scope on the same
+    order: the mark at T decides the latch, the flatten's costs are a later
+    observation. The end-of-data close is booked after the last bar's
+    observation the same way. The trades themselves (and the reporting
+    curve) are untouched.
     """
     shifted: list[Trade] = []
     for trade in trades:
-        if not any(leg.reason == "loss_breaker" for leg in trade.exits):
+        if not any(
+            leg.reason in _POST_OBSERVATION_EXIT_REASONS for leg in trade.exits
+        ):
             shifted.append(trade)
             continue
         exits = [
             replace(
                 leg,
-                time=(
-                    _utc(pd.Timestamp(leg.time)) + _POST_FLATTEN_OFFSET
-                ).isoformat(),
+                time=(_utc(pd.Timestamp(leg.time)) + _POST_BAR_OFFSET).isoformat(),
             )
-            if leg.reason == "loss_breaker"
+            if leg.reason in _POST_OBSERVATION_EXIT_REASONS
             else leg
             for leg in trade.exits
         ]

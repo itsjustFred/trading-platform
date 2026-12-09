@@ -1045,33 +1045,40 @@ def test_a_symbol_loss_the_account_offsets_never_gates_a_multi_symbol_run(tmp_pa
     )
 
 
-def test_flatten_costs_do_not_feed_back_into_the_latching_observation(tmp_path):
-    # #634 NB1: under ``flatten_on_trip`` an account latch at bar T flattens
-    # every symbol at T's close. Its exit costs must NOT land in the same
-    # account observation that latched — that would let the flatten add a
-    # second latch kind at T in the next pass, keep the pass-to-pass
-    # divergence at T and fail a run that has a fixed point. The latch is
-    # judged on the pre-flatten mark (like the single-symbol rule); the
-    # flatten's costs belong to a post-flatten observation. This seed raised
-    # "did not reach a fixed point" before.
+@pytest.mark.parametrize(
+    ("seed", "drawdown", "signal_exit_fill"),
+    [(0, 0.025, "next_open"), (1, 0.02, "close")],
+)
+def test_flatten_costs_do_not_feed_back_into_the_latching_observation(
+    tmp_path, seed, drawdown, signal_exit_fill
+):
+    # #634 NB1/NB2: under ``flatten_on_trip`` an account latch at bar T
+    # flattens every symbol. Nothing that flatten causes may be observed at
+    # T: its exit costs (NB1) and the bar's own close-fill signal exits it
+    # would otherwise pre-empt (NB2) would change the very observation that
+    # latched, keep the pass-to-pass divergence at T and fail the run as
+    # non-convergent. The flatten runs at the END of bar T, after the bar's
+    # own exits, and its legs are observed just after T. Both cases raised
+    # "did not reach a fixed point" before — the guard here is that the run
+    # completes; the assertions only prove the scenario really flattened.
     for offset, symbol in enumerate(("AAA", "BBB", "CCC")):
-        _write_symbol(tmp_path, symbol, _random_walk_frame(0, offset, 30))
+        _write_symbol(tmp_path, symbol, _random_walk_frame(seed, offset, 30))
     result = _run_adapter(
         tmp_path,
         ["AAA", "BBB", "CCC"],
         rules={
             "loss_breaker": {
                 "daily_loss_fraction": 0.01,
-                "max_drawdown_fraction": 0.025,
+                "max_drawdown_fraction": drawdown,
                 "flatten_on_trip": True,
             }
         },
         strategy_src=_STRATEGY_SEEDED_RANDOM,
         end_date="2024-01-30",
         parameters={"fee_rate": 0.0005, "slippage": "none"},
+        signal_exit_fill=signal_exit_fill,
     )
     assert result.meta.data["rules"]["loss_breaker"]["account"]["trips"] >= 1
-    # The account latches really flattened positions (the NB1 trigger).
     assert any(
         leg.reason == "loss_breaker" for trade in result.trades for leg in trade.exits
     )
@@ -1125,3 +1132,50 @@ def test_the_account_schedule_judges_a_flatten_latch_on_the_pre_flatten_mark():
     # 6.45 % drawdown limit) is a later observation's latch, not this bar's.
     assert schedule.latch_kinds_between(-1, at_bar) == ("daily",)
     assert "drawdown" in schedule.latch_kinds_between(at_bar, len(schedule._refused) - 1)
+
+
+def test_end_of_data_closes_are_observed_after_the_last_bar():
+    # The end-of-data close runs after the last bar's end-of-bar
+    # observation; like a flatten, its costs must not change the decision at
+    # that bar (a flatten there would replace the close and flip the latch
+    # back in the next pass).
+    from shared.models import Trade, TradeExit
+
+    closes = {
+        "AAA": pd.Series(
+            [100.0, 100.0, 94.0],
+            index=pd.date_range("2024-01-01", periods=3, freq="h", tz="UTC"),
+        )
+    }
+    last_bar = "2024-01-01T02:00:00+00:00"
+    trade = Trade(
+        id=1,
+        symbol="AAA",
+        direction="LONG",
+        entry_time="2024-01-01T00:00:00+00:00",
+        entry_price=100.0,
+        quantity=1000.0,
+        exits=[
+            TradeExit(
+                time=last_bar,
+                price=94.0,
+                quantity=1000.0,
+                pnl=-6000.0,
+                reason="end_of_data",
+                fees=500.0,
+            )
+        ],
+        pnl=-6000.0,
+        fees=500.0,
+        net_pnl=-6500.0,
+    )
+    schedule = build_account_loss_breaker_schedule(
+        [trade],
+        closes,
+        100_000.0,
+        "2024-01-01T00:00:00+00:00",
+        _limits(daily_loss_fraction=0.05, max_drawdown_fraction=0.0645),
+        True,
+    )
+    at_bar = schedule.observation_index_at(last_bar)
+    assert schedule.latch_kinds_between(-1, at_bar) == ("daily",)

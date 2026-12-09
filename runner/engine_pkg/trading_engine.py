@@ -4391,16 +4391,24 @@ class TradeEngine:
         bar timeline so every deployment flattens at its first bar
         at/after the account latch.
 
-        The cursor makes the side effects fire exactly once per latch no
-        matter how many bars (or the two observations per bar) map to the
-        same account observation. Account trips are NOT added to
+        The side effects run from the end-of-bar observation only, after
+        the bar's own exits, so a flatten closes only what those exits
+        left open. The cursor makes them fire exactly once per latch no
+        matter how many bars map to the same account observation. Account trips are NOT added to
         ``_loss_breaker_trips`` here: the scope is account-wide, so the
         adapter publishes the schedule's own count once — counting it per
         engine would multiply it by the symbol count. Refused ENTRIES do
         count per engine: each refusal is a distinct entry attempt.
         """
         schedule = self._account_loss_breaker
-        if schedule is None:
+        if schedule is None or not curve_point_appended:
+            # Account latches act at the END of the bar only (#634 NB2):
+            # a flatten from the pre-entry observation would pre-empt this
+            # bar's own close/level exits — exits the schedule already
+            # counted in the observation that latched — and flip that
+            # latch in the next pass. The entry gate still reads the
+            # latch at this bar (``_loss_breaker_refuses_entry``); orders
+            # it would have cancelled fill at the next bar at the earliest.
             return
         index = schedule.observation_index_at(row["timestamp"])
         if index is None or index <= self._account_loss_breaker_cursor:
@@ -4422,9 +4430,7 @@ class TradeEngine:
             # Same post-flatten curve refresh the per-symbol latch needs:
             # a flatten books exit costs into realized P&L after this
             # bar's mark was taken.
-            self._refresh_loss_breaker_curve_point(
-                row, curve_point_appended=curve_point_appended
-            )
+            self._refresh_loss_breaker_curve_point(row, curve_point_appended=True)
 
     def _refresh_loss_breaker_curve_point(
         self, row: pd.Series, *, curve_point_appended: bool

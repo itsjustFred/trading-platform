@@ -329,8 +329,10 @@ timelines reproduce themselves (a fixed point). The iteration is causal,
 so consecutive passes agree for strictly longer each pass
 (`runner/engines/account_loss_breaker.py::first_gating_divergence`) —
 nothing a gate decision at bar T causes is observed at T: an allowed
-entry fills at T+1 at the earliest, and a `flatten_on_trip` close at T
-is judged on the pre-flatten mark, its costs observed just after T
+entry fills at T+1 at the earliest, and a `flatten_on_trip` close runs
+at the END of bar T — after the bar's own signal/level exits, so it never
+replaces one — judged on the pre-flatten mark, its costs (like the
+end-of-data close's) observed just after T
 (`runner/engines/account_loss_breaker.py::_post_flatten_exit_legs`); the
 pass count grows with the number of latches that move later trades (a
 month of frequent daily latches can take six or more passes). A pass
@@ -341,8 +343,8 @@ already the fixed point and costs no second pass. On each bar an engine maps to 
 freshest account observation at or before it — live's gate reads the
 latest equity, never a future one — and a new account latch cancels that
 symbol's resting pending entries and, under `flatten_on_trip`, closes
-its positions at that symbol's first bar at/after the latch, exactly
-like a single-symbol latch.
+its positions at the end of that symbol's first bar at/after the latch
+(after the bar's own exits). The entry gate on that bar already refuses.
 
 The account scope publishes under the same rule name at
 `result.meta.data["rules"]["loss_breaker"]["account"]` (resolved limits,
