@@ -1403,6 +1403,11 @@ class InternalStrategyRunner:
             by_symbol,
             what="orphaned pending-entry sweep",
         )
+        if clean is None:
+            # The mutation gate refused the cancel: shutdown was requested,
+            # the WARNING is already logged and nothing was retired - no
+            # retry-next-pass ERROR for a pass that will never come.
+            return
         if clean is False:
             logger.error(
                 "Orphaned pending-entry sweep left refs unsettled; "

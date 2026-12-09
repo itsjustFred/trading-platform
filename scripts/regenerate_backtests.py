@@ -249,7 +249,7 @@ def _sqlite_db_path(*, require_exists: bool) -> Path:
     if require_exists and not path.exists():
         raise SystemExit(
             "Refusing unsafe database engine: SQLite database file "
-            f"{path} does not exist"
+            f"{path} does not exist (URL {url!r})"
         )
     return path
 
