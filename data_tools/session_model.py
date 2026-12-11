@@ -159,7 +159,7 @@ def parse_session_clock(value: object) -> int | None:
     Never raises. ``None`` covers absent, blank and unparseable input alike;
     callers that need the distinction use the window resolvers below.
     """
-    text = str(value or "").strip()
+    text = "" if value is None else str(value).strip()
     if not text:
         return None
     if text in {"24:00", "24:00:00"}:
@@ -171,7 +171,9 @@ def parse_session_clock(value: object) -> int | None:
 
 
 def _clock_is_blank(value: object) -> bool:
-    return not str(value or "").strip()
+    # Explicit None check, not `value or ""`: a numeric 0 (a plausible typo
+    # for "00:00") is invalid, not blank, and must report INVALID_CLOCK.
+    return value is None or not str(value).strip()
 
 
 def _explicit_clock(value: object) -> tuple[int | None, SessionWindowReason | None, object]:
@@ -537,8 +539,9 @@ def _require_day_grid_window(session_window: SessionWindow) -> None:
     if not 0 <= start_minutes < end_minutes <= 1440:
         raise SessionGridWindowError(
             f"session window {session_window!r} is not a same-day day-grid "
-            "window (0 <= start < end <= 1440); validator-side overnight "
-            "windows (end > 1440) must not reach the downloader grid math"
+            "window (0 <= start < end <= 1440); downloader grid math requires "
+            "a same-day window, so validator-side overnight windows "
+            "(end > 1440) must not be passed here"
         )
 
 

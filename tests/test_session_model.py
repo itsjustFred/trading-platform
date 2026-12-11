@@ -59,16 +59,18 @@ class TestSessionClockParsing:
         with pytest.raises(ValueError, match="session clock must not be empty"):
             auto_download._explicit_session_window(None, value, "16:00")
 
-    def test_numeric_zero_clock_stays_malformed_on_both_sides(self) -> None:
-        # `0 or ""` folds a numeric zero to blank. Pin that both sides still
-        # reject it: the pre-refactor validator parsed `str(0)` to NaT (not
-        # minute 0) and the downloader already used `value or ""`, so this is
-        # unchanged behaviour, not a falsy-value regression (PR #670 pre-mortem).
+    def test_numeric_zero_clock_is_invalid_not_blank(self) -> None:
+        # A numeric 0 is a plausible typo for "00:00". Pandas parses "0" to
+        # NaT, so it is invalid rather than blank; both tools still reject it
+        # (PR #670 code review and pre-mortem).
         assert pd.isna(pd.to_datetime("2000-01-01 0", errors="coerce"))
+        assert session_model.parse_session_clock(0) is None
+        resolution = session_model.resolve_session_window({"start": 0, "end": "24:00"})
+        assert resolution.reason is session_model.SessionWindowReason.INVALID_CLOCK
         assert validate._session_window({"start": 0, "end": "24:00"}) is (
             validate.MALFORMED_SESSION
         )
-        with pytest.raises(ValueError, match="session clock must not be empty"):
+        with pytest.raises(ValueError, match="invalid session clock"):
             auto_download._explicit_session_window(
                 {"start": 0, "end": "24:00"}, None, None
             )
