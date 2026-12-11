@@ -428,6 +428,10 @@ class TestSharedSessionModel:
 
     def test_nyse_holidays_delegate_to_market_calendar(self) -> None:
         holidays = session_model.nyse_holidays(2024)
+        # The downloader consumes these by date membership, so the element
+        # type is load-bearing: an ISO string (the old return type) would
+        # silently never match (PR #670 pre-mortem).
+        assert all(type(day) is date for day in holidays)
         assert date(2024, 7, 4) in holidays
         assert date(2024, 7, 6) not in holidays
 
@@ -508,6 +512,35 @@ class TestDownloaderDayGridInvariant:
             )
             is False
         )
+
+    def test_coverage_gate_resolves_the_downloader_alias_order(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The optimizer forwards a stored session mapping straight into the
+        # gate, so the gate must use the downloader's alias order, not the
+        # validator's (PR #670 pre-mortem). A mapping with open !=
+        # session_start and no start resolves to (570, 960) here.
+        captured: dict[str, tuple[int, int] | None] = {}
+        stamps = list(pd.date_range("2024-01-02T09:00", periods=4, freq="1h", tz="UTC"))
+
+        def _capture(start, end, step, window=None, holidays=frozenset()):  # noqa: ANN001
+            captured["window"] = window
+            return 1
+
+        monkeypatch.setattr(auto_download, "_expected_trading_bars", _capture)
+        monkeypatch.setattr(auto_download, "_expected_us_equity_holidays", lambda *a: frozenset())
+        monkeypatch.setattr(auto_download, "_segment_dataset_entries", lambda *args: [])
+        monkeypatch.setattr(auto_download, "_timestamps_in_entries", lambda *args: stamps)
+
+        auto_download.has_sufficient_segment_coverage(
+            symbol="EURUSD",
+            timeframe="1h",
+            start="2024-01-02T09:00:00Z",
+            end="2024-01-02T12:00:00Z",
+            session={"open": "10:00", "session_start": "09:30", "end": "16:00"},
+        )
+
+        assert captured["window"] == (570, 960)
 
     def test_coverage_gate_logs_a_rejected_session(
         self, caplog: pytest.LogCaptureFixture
