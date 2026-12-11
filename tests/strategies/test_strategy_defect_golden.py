@@ -9,7 +9,6 @@ reviewable — see the golden-master diff in PR for cleanup/strategies.
 
 from __future__ import annotations
 
-import ast
 import importlib.util
 from pathlib import Path
 
@@ -114,7 +113,7 @@ def test_pine_and_conversion_strategies_return_four_tuple_contract(relative, nam
         if not path.name.startswith("__")
         and not path.stem.endswith("_context")
         and path.parent.name == path.stem
-        and path.stem not in {"pynecore_orb", "pynecore_sma_crossover", "tiingo_sentiment"}
+        and path.stem != "tiingo_sentiment"
     ),
 )
 def test_every_strategy_module_returns_four_tuple_contract(relative):
@@ -124,9 +123,9 @@ def test_every_strategy_module_returns_four_tuple_contract(relative):
     repair a len-3 output silently, so a refactor that drops ``drawings``
     from one strategy passes CI and only shows up as missing chart markers /
     empty annotation exports later. Pinning every module keeps the ambiguity
-    from returning. The PyneCore scripts are excluded: they need the optional
-    ``pynecore`` package and are covered by the sibling test above plus
-    ``test_naming_integrity_meta_matches_implementation``.
+    from returning. ``tiingo_sentiment`` is excluded: it is a blocked
+    skeleton whose ``generate_signals`` raises ``NotImplementedError`` by
+    design.
     """
     module = _load_strategy_module(relative, "arity_" + Path(relative).stem)
     if not hasattr(module, "generate_signals"):
@@ -777,11 +776,9 @@ def test_naming_integrity_meta_matches_implementation():
     """Meta/tags must describe what the code does (Settlement S15).
 
     Old behaviour: ``risk_parity`` claimed multi-asset risk parity,
-    ``stat_arb_pairs`` claimed pairs trading and ``pynecore_orb`` claimed an
-    opening-range breakout while implementing an SMA crossover — none
-    implemented those semantics, and the tags routed discovery/portfolio
-    tooling into wrong strategies. ``pynecore_orb`` was fixed back to a real
-    opening-range breakout (v2.0.0), so it now claims ``breakout`` again.
+    ``stat_arb_pairs`` claimed pairs trading while implementing something
+    else — the tags routed discovery/portfolio tooling into wrong
+    strategies.
     """
     risk_parity = _load_strategy_module(
         "strategies/risk_parity/risk_parity.py", "risk_parity_naming"
@@ -789,17 +786,6 @@ def test_naming_integrity_meta_matches_implementation():
     stat_arb = _load_strategy_module(
         "strategies/stat_arb_pairs/stat_arb_pairs.py", "stat_arb_naming"
     )
-    # pynecore_orb imports the optional pynecore package; read its metadata
-    # without executing the module when pynecore is not installed.
-    orb_source = (PROJECT_ROOT / "strategies/pynecore_orb/pynecore_orb.py").read_text()
-    orb_tree = ast.parse(orb_source)
-    orb_meta = {}
-    for node in orb_tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "STRATEGY_META":
-                    orb_meta = ast.literal_eval(node.value)
-
     for meta, false_claims, implementation in (
         (
             risk_parity.STRATEGY_META,
@@ -807,9 +793,6 @@ def test_naming_integrity_meta_matches_implementation():
             "single-instrument",
         ),
         (stat_arb.STRATEGY_META, {"pairs-trading"}, "single-instrument"),
-        # Fixed (2026-09-09): pynecore_orb implements the breakout again, so
-        # the false claim under test is the leftover SMA misnomer.
-        (orb_meta, {"moving-average-crossover"}, "breakout"),
     ):
         type_tags = {str(item).lower() for item in meta["tags"]["type"]}
         for claim in false_claims:

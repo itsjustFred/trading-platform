@@ -17,7 +17,6 @@ dataset is missing locally — but the skip is never silent:
 
 from __future__ import annotations
 
-import importlib.util
 import os
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -312,10 +311,6 @@ def _relative_candidate_label(path: Path) -> str:
 @pytest.fixture(autouse=True, scope="module")
 def skip_when_required_data_or_dependency_missing(request: pytest.FixtureRequest):
     module = request.module
-    module_name = str(getattr(module, "__name__", "") or "").lower()
-
-    if "pynecore" in module_name and importlib.util.find_spec("pynecore") is None:
-        _data_gate_result("pynecore is not installed in this environment")
 
     symbol = getattr(module, "TEST_SYMBOL", None)
     timeframe = getattr(module, "TEST_TIMEFRAME", None)
