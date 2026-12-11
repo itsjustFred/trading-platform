@@ -9,6 +9,7 @@ sides of the refactor.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from datetime import date
 from enum import Enum
@@ -54,6 +55,19 @@ class TestSessionClockParsing:
         assert validate._parse_session_clock(value) is None
         with pytest.raises(ValueError, match="session clock must not be empty"):
             auto_download._parse_session_clock(value)
+
+    def test_numeric_zero_clock_stays_malformed_on_both_sides(self) -> None:
+        # `0 or ""` folds a numeric zero to blank. Pin that both sides still
+        # reject it: the pre-refactor validator parsed `str(0)` to NaT (not
+        # minute 0) and the downloader already used `value or ""`, so this is
+        # unchanged behaviour, not a falsy-value regression (PR #670 pre-mortem).
+        assert validate._session_window({"start": 0, "end": "24:00"}) is (
+            validate.MALFORMED_SESSION
+        )
+        with pytest.raises(ValueError, match="session clock must not be empty"):
+            auto_download._explicit_session_window(
+                {"start": 0, "end": "24:00"}, None, None
+            )
 
     @pytest.mark.parametrize("value,expected", [("09:30", 570), ("24:00", 1440)])
     def test_valid_clock_agrees(self, value: str, expected: int) -> None:
@@ -452,6 +466,25 @@ class TestDownloaderDayGridInvariant:
             )
             is False
         )
+
+    def test_coverage_gate_logs_a_rejected_session(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The gate collapses the resolver's reason to a bool; the warning is
+        # the only signal that a config typo, not missing data, refused the
+        # segment (PR #670 pre-mortem).
+        with caplog.at_level(logging.WARNING):
+            assert (
+                auto_download.has_sufficient_segment_coverage(
+                    symbol="EURUSD",
+                    timeframe="1h",
+                    start="2024-01-02T09:00:00Z",
+                    end="2024-01-02T12:00:00Z",
+                    session={"start": "25:00", "end": "16:00"},
+                )
+                is False
+            )
+        assert "Session config rejected" in caplog.text
 
 
 class TestUnexpectedResolutionStatusFailsClosed:

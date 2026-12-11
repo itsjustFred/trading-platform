@@ -126,6 +126,10 @@ def _trading_minutes_between(
 
 
 def _parse_session_clock(value: object) -> int:
+    # Blank gets its own message: the shared parser folds blank and
+    # unparseable into None, so this pre-check is the only place that can
+    # distinguish them for the downloader's error. It must stay in sync with
+    # session_model._clock_is_blank.
     text = str(value or "").strip()
     if not text:
         raise ValueError("session clock must not be empty")
@@ -966,7 +970,18 @@ def has_sufficient_segment_coverage(
         return False
     try:
         explicit_session = _explicit_session_window(session, session_start, session_end)
-    except ValueError:
+    except ValueError as exc:
+        # The gate's contract is a bool, but the resolver's six reasons would
+        # otherwise vanish: a session typo must not read as missing market
+        # data at the optimizer (PR #670 pre-mortem).
+        logger.warning(
+            "Session config rejected for %s %s %s -> %s: %s",
+            symbol,
+            normalized_timeframe,
+            start,
+            end,
+            exc,
+        )
         return False
     entries = _segment_dataset_entries(symbol, normalized_timeframe, data_dir)
     stamps = _timestamps_in_entries(entries, start_ts, end_ts)
