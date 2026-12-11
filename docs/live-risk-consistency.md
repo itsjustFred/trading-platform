@@ -132,10 +132,14 @@ foreign by `resolve_owned_positions` (its opener is not one of the
 deployment's dead entries), so a sibling deployment's position no longer
 blocks re-entry. Anything unproven — an unresolved position, a row without
 a position id, a failed read — keeps the symbol-level check. It only runs
-for held symbols that carry a dead entry with a broker order id. The
+for held symbols that carry a dead entry with a broker order id; symbols
+compare through `shared/alpaca_symbols.py::crypto_pair_key`, as the ledger's
+cap read does (a ledger `BTC/USD` is the broker's `BTCUSD`). Positions
+proven foreign are cached per deployment and account (position ids are only
+unique within an account). The
 whole-book attribution holds the account's order-placement lock, so the
 lock wait is bounded to a few seconds and gives way to submissions.
-Positions proven foreign are cached (an opener never changes), and an
+The cache holds because an opener never changes, and an
 attribution that leaves a symbol held is retried at most once a minute: a
 dead entry stays in the ledger's unfilled set indefinitely, so without
 this the attribution would run on every tick.

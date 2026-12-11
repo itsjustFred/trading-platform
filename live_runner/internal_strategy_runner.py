@@ -191,6 +191,7 @@ from runner.engine_pkg.trading_engine import TRADE_ENGINE_MAX_POSITIONS, TradeEn
 from runner.engines.base import resolve_strategy_parameters
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared import venue_calendar
+from shared.alpaca_symbols import crypto_pair_key
 from shared.constants import normalize_symbols, normalize_timeframe
 from shared.db.core import DATA_DIR
 from shared.logging import get_logger
@@ -482,14 +483,17 @@ def _dead_entry_candidates(
     fill must classify as owned, never as a foreign position that frees a
     candidate. Candidates: held symbols carrying a dead entry with a broker
     order id - the only entries the ledger counts through the held check
-    (``list_live_deployment_open_entry_counts_by_symbol``).
+    (``list_live_deployment_open_entry_counts_by_symbol``). Symbols compare
+    through ``crypto_pair_key`` (a ledger ``BTC/USD`` is the broker's
+    ``BTCUSD``, as in that read); candidates keep ``held``'s spelling.
     """
     dead = [order for order in unfilled if not working.intersection(order.refs)]
-    candidates = {
-        str(order.symbol or "").strip().upper()
+    dead_keys = {
+        crypto_pair_key(order.symbol)
         for order in dead
         if any(ref != order.signal_id for ref in order.refs)
-    } & held
+    }
+    candidates = {symbol for symbol in held if crypto_pair_key(symbol) in dead_keys}
     return frozenset(order.signal_id for order in dead), candidates
 
 
@@ -504,6 +508,7 @@ def _symbols_without_proven_foreign(
     ``None`` when the position read is unusable (not a list, a non-dict
     row): the caller keeps ``held``. A row whose ``position_id`` is not an
     int in ``foreign`` (missing, ``bool``, unclassified) keeps its symbol.
+    Rows and ``held`` compare through ``crypto_pair_key``.
     """
     if not isinstance(positions, list):
         return None
@@ -512,7 +517,7 @@ def _symbols_without_proven_foreign(
     for row in positions:
         if not isinstance(row, dict):
             return None
-        symbol = str(row.get("symbol") or "").strip().upper()
+        symbol = crypto_pair_key(row.get("symbol"))
         position_id = row.get("position_id")
         if (
             isinstance(position_id, int)
@@ -525,7 +530,9 @@ def _symbols_without_proven_foreign(
     return {
         symbol
         for symbol in held
-        if symbol not in candidates or symbol not in proven or symbol in unproven
+        if symbol not in candidates
+        or crypto_pair_key(symbol) not in proven
+        or crypto_pair_key(symbol) in unproven
     }
 
 
@@ -2111,6 +2118,20 @@ class InternalStrategyRunner:
                 held.add(symbol)
         return held
 
+    def _cached_proven_foreign(
+        self, deployment_id: str, account_id: str
+    ) -> tuple[frozenset[str], frozenset[int]]:
+        """The #593 cached ``(dead_ids, foreign)`` for this deployment.
+
+        Position ids are per-account sequences: a deployment re-pointed to
+        another account must not reuse the old account's proof, so an entry
+        cached for a different account reads as empty.
+        """
+        cached = self._proven_foreign_positions.get(deployment_id)
+        if cached is None or cached[0] != account_id:
+            return frozenset(), frozenset()
+        return cached[1], cached[2]
+
     async def _drop_proven_foreign_symbols(
         self,
         adapter: BaseLiveAdapter,
@@ -2177,15 +2198,9 @@ class InternalStrategyRunner:
             )
             if not dead_symbols:
                 return held
-            # Position ids are per-account sequences: a deployment re-pointed
-            # to another account must not reuse the old account's proof.
-            cached_account, cached_ids, cached_foreign = (
-                self._proven_foreign_positions.get(
-                    deployment_id, ("", frozenset(), frozenset())
-                )
+            cached_ids, cached_foreign = self._cached_proven_foreign(
+                deployment_id, account_id
             )
-            if cached_account != account_id:
-                cached_ids, cached_foreign = frozenset(), frozenset()
             # Every broker read here rewrites the adapter's position maps, so
             # all of them run inside the account lock (adapter contract).
             async with account_order_placement(

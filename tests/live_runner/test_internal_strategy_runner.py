@@ -7400,3 +7400,22 @@ def test_dead_entry_narrowing_cache_is_scoped_to_the_account(
 
     assert len(adapter.resolve_calls) == 2
     assert second == {"AAPL"}
+
+
+def test_dead_entry_narrowing_matches_crypto_pairs_across_spellings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ledger may store ``BTC/USD`` while the broker reports ``BTCUSD``
+    (the ledger cap read and the cTrader adapter compare through
+    ``crypto_pair_key``): a sibling's proven-foreign position must still free
+    the symbol, and the caller keeps the broker's spelling."""
+    adapter = _OwnedResolvingAdapter(resolution=_foreign(77))
+    adapter.positions = [{"symbol": "BTCUSD", "qty": 1.0, "position_id": 77}]
+    orders = [_dead_order("sig-dead", "BTC/USD", broker_order_id="bo-dead")]
+
+    narrowed, _ = _narrow(
+        monkeypatch, tmp_path, adapter, orders, {"BTCUSD", "ETHUSD"}
+    )
+
+    assert len(adapter.resolve_calls) == 1
+    assert narrowed == {"ETHUSD"}
