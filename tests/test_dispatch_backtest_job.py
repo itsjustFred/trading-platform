@@ -38,11 +38,24 @@ def _job_json_payload() -> str:
     return job.model_dump_json(by_alias=True)
 
 
+def _summary(*directories: str, status: str = "completed") -> str:
+    """A ``summary.json`` payload in the shape ``run_jobs`` writes."""
+    return json.dumps(
+        {
+            "run_status": status,
+            "jobs": [{"directory": name} for name in directories],
+        }
+    ) + "\n"
+
+
+_ARTIFACT_DIR = "gold_momentum__EURUSD__H1__abcdef"
+
 _ARTIFACT_FILES = {
-    "summary.json": '{"run_status": "completed"}\n',
-    "gold_momentum__EURUSD__H1__abcdef/stats.json": "{}\n",
-    "gold_momentum__EURUSD__H1__abcdef/trades.parquet": "PAR1",
-    "gold_momentum__EURUSD__H1__abcdef/job.json": _job_json_payload(),
+    "summary.json": _summary(_ARTIFACT_DIR),
+    f"{_ARTIFACT_DIR}/stats.json": "{}\n",
+    f"{_ARTIFACT_DIR}/trades.parquet": "PAR1",
+    f"{_ARTIFACT_DIR}/result.json": "{}\n",
+    f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
 }
 
 _FAILED_ARTIFACT_FILES = {
@@ -271,6 +284,21 @@ def test_failed_run_downloads_partial_results_then_returns_1(
     assert "partial results" in captured.err
 
 
+def test_summary_reporting_a_failed_run_returns_1_even_if_the_run_succeeded(
+    tmp_path, fake_gh, capsys
+) -> None:
+    # The subset exemption is keyed on the artifact's own run_status, so the
+    # exit code must follow it too: a workflow that swallows the job step's
+    # failure (continue-on-error) concludes success, and a subset result set
+    # would otherwise exit 0 as if it were complete.
+    spec, files = _subset_artifact("failed")
+    fake_gh(artifact_files=files, watch_fails=False)
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", json.dumps(spec), "--out", str(out)])
+    assert rc == 1
+    assert "partial results" in capsys.readouterr().err
+
+
 def test_failed_run_without_artifact_still_returns_1(tmp_path, fake_gh, capsys) -> None:
     # watch fails AND the artifact is gone (run died before upload): the
     # download error is reported and the exit stays non-zero.
@@ -324,8 +352,11 @@ def test_downloaded_job_json_must_match_dispatched_spec(tmp_path, fake_gh, capsy
     foreign_job_json = expand_jobs(foreign_spec)[0].model_dump_json(by_alias=True)
     fake_gh(
         artifact_files={
-            "summary.json": '{"run_status": "completed"}\n',
+            "summary.json": _summary("other_strategy__EURUSD__H1__abcdef"),
             "other_strategy__EURUSD__H1__abcdef/job.json": foreign_job_json,
+            "other_strategy__EURUSD__H1__abcdef/result.json": "{}\n",
+            "other_strategy__EURUSD__H1__abcdef/stats.json": "{}\n",
+            "other_strategy__EURUSD__H1__abcdef/trades.parquet": "PAR1",
         }
     )
     out = tmp_path / "out"
@@ -354,6 +385,9 @@ def test_failed_run_rejects_mismatched_jobs(tmp_path, fake_gh, capsys) -> None:
             )
             + "\n",
             "other_strategy__EURUSD__H1__abcdef/job.json": foreign_job_json,
+            "other_strategy__EURUSD__H1__abcdef/result.json": "{}\n",
+            "other_strategy__EURUSD__H1__abcdef/stats.json": "{}\n",
+            "other_strategy__EURUSD__H1__abcdef/trades.parquet": "PAR1",
         },
     )
     rc = dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
@@ -378,6 +412,271 @@ def test_result_dir_without_job_json_is_refused(tmp_path, fake_gh, capsys) -> No
     assert not out.exists() or not any(out.iterdir())
 
 
+def test_result_dir_with_only_trades_is_refused(tmp_path, fake_gh, capsys) -> None:
+    # #604: run_job writes trades.parquet/stats.json BEFORE result.json and
+    # job.json, so a run killed early leaves a directory carrying neither
+    # marker. Every result directory must have BOTH spec files — checking
+    # only dirs that already have one of them copies partial trees.
+    fake_gh(
+        artifact_files={
+            "summary.json": '{"run_status": "failed"}\n',
+            "gold_momentum__EURUSD__H1__abcdef/trades.parquet": "PAR1",
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "no job.json" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_result_dir_without_result_json_is_refused(tmp_path, fake_gh, capsys) -> None:
+    # The mirror case: a dir with job.json but no result.json is just as
+    # partial — both marker files are required of every result directory.
+    fake_gh(
+        artifact_files={
+            "summary.json": '{"run_status": "failed"}\n',
+            "gold_momentum__EURUSD__H1__abcdef/job.json": _job_json_payload(),
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "no result.json" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_result_dir_with_only_markers_is_refused(tmp_path, fake_gh, capsys) -> None:
+    # A directory carrying both markers but missing the data outputs is
+    # just as incomplete: run_job always writes all four files, so the
+    # full output set — not only the two markers — is required.
+    fake_gh(
+        artifact_files={
+            "summary.json": _summary(_ARTIFACT_DIR, status="failed"),
+            f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
+            f"{_ARTIFACT_DIR}/result.json": "{}",
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "no stats.json" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_missing_job_dir_is_refused(tmp_path, fake_gh, capsys) -> None:
+    # A truncated upload can drop a whole result directory: every job the
+    # spec expands to — as indexed by summary.json — must be present, not
+    # just every directory that happened to arrive.
+    spec = dict(_VALID_SPEC)
+    spec["params"] = [{"lookback": 20}, {"lookback": 50}]
+    jobs = expand_jobs(JobSpec.model_validate(spec))
+    assert len(jobs) == 2
+    dir_a, dir_b = "job__a", "job__b"
+    fake_gh(
+        artifact_files={
+            "summary.json": _summary(dir_a, dir_b),
+            f"{dir_a}/job.json": jobs[0].model_dump_json(by_alias=True),
+            f"{dir_a}/result.json": "{}",
+            f"{dir_a}/stats.json": "{}",
+            f"{dir_a}/trades.parquet": "PAR1",
+            # dir_b never arrived.
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", json.dumps(spec), "--out", str(out)])
+    assert rc == 1
+    assert "summary.json" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def _subset_artifact(status: str) -> tuple[dict, dict[str, str]]:
+    """A self-consistent artifact holding only the first of two expanded jobs."""
+    spec = dict(_VALID_SPEC)
+    spec["params"] = [{"lookback": 20}, {"lookback": 50}]
+    jobs = expand_jobs(JobSpec.model_validate(spec))
+    assert len(jobs) == 2
+    files = {
+        "summary.json": _summary("job__a", status=status),
+        "job__a/job.json": jobs[0].model_dump_json(by_alias=True),
+        "job__a/result.json": "{}",
+        "job__a/stats.json": "{}",
+        "job__a/trades.parquet": "PAR1",
+    }
+    return spec, files
+
+
+def test_completed_run_missing_an_expanded_job_is_refused(
+    tmp_path, fake_gh, capsys
+) -> None:
+    # The artifact agrees with its own summary.json, yet the run claims it
+    # completed while one job the dispatched spec expands to is missing
+    # (e.g. --ref expands or dedups the spec differently). Every expanded
+    # job must be present before a completed run exits 0. An unknown
+    # run_status is refused outright (see
+    # test_unknown_run_status_over_a_complete_tree_is_refused).
+    spec, files = _subset_artifact("completed")
+    fake_gh(artifact_files=files)
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", json.dumps(spec), "--out", str(out)])
+    assert rc == 1
+    assert "1 of 2" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_failed_run_may_hold_a_subset_of_the_expanded_jobs(
+    tmp_path, fake_gh, capsys
+) -> None:
+    # run_jobs is fail-fast: a failed run keeps the jobs that finished
+    # before the failure, so a subset is the expected partial result.
+    spec, files = _subset_artifact("failed")
+    fake_gh(artifact_files=files, watch_fails=True)
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", json.dumps(spec), "--out", str(out)])
+    assert rc == 1
+    assert (out / "job__a" / "job.json").is_file()
+    assert "partial results" in capsys.readouterr().err
+
+
+def test_unexpected_dir_not_in_summary_is_refused(tmp_path, fake_gh, capsys) -> None:
+    # The mirror case: a result directory the run never reported in
+    # summary.json is foreign to this artifact and must not be kept.
+    fake_gh(
+        artifact_files={
+            "summary.json": _summary(),
+            f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
+            f"{_ARTIFACT_DIR}/result.json": "{}",
+            f"{_ARTIFACT_DIR}/stats.json": "{}",
+            f"{_ARTIFACT_DIR}/trades.parquet": "PAR1",
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "summary.json" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_result_dir_without_trades_parquet_is_refused(
+    tmp_path, fake_gh, capsys
+) -> None:
+    # The full output set is required: a run killed after stats.json but
+    # before trades.parquet leaves a markers-plus-stats directory that
+    # must not reach --out.
+    fake_gh(
+        artifact_files={
+            "summary.json": _summary(_ARTIFACT_DIR, status="failed"),
+            f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
+            f"{_ARTIFACT_DIR}/result.json": "{}",
+            f"{_ARTIFACT_DIR}/stats.json": "{}",
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "no trades.parquet" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_summary_without_jobs_list_is_refused(tmp_path, fake_gh, capsys) -> None:
+    # A summary.json that cannot index its jobs cannot prove the artifact
+    # is complete — refuse rather than copy an unverifiable tree.
+    fake_gh(
+        artifact_files={
+            "summary.json": '{"run_status": "completed"}\n',
+            f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
+            f"{_ARTIFACT_DIR}/result.json": "{}",
+            f"{_ARTIFACT_DIR}/stats.json": "{}",
+            f"{_ARTIFACT_DIR}/trades.parquet": "PAR1",
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "no jobs list" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_summary_malformed_jobs_entry_is_refused(tmp_path, fake_gh, capsys) -> None:
+    # A jobs entry without a directory name means the index itself is
+    # malformed; silently dropping it could hide a missing result dir.
+    fake_gh(
+        artifact_files={
+            "summary.json": json.dumps(
+                {
+                    "run_status": "completed",
+                    "jobs": [{"directory": _ARTIFACT_DIR}, {"stats": {}}],
+                }
+            )
+            + "\n",
+            f"{_ARTIFACT_DIR}/job.json": _job_json_payload(),
+            f"{_ARTIFACT_DIR}/result.json": "{}",
+            f"{_ARTIFACT_DIR}/stats.json": "{}",
+            f"{_ARTIFACT_DIR}/trades.parquet": "PAR1",
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "without a directory name" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_job_json_formatting_is_accepted(tmp_path, fake_gh) -> None:
+    # job.json is compared as a canonical JobSpec payload, not raw text:
+    # the same spec re-serialized with different whitespace/key order is
+    # still one of ours.
+    payload = json.loads(_job_json_payload())
+    reformatted = json.dumps(payload, indent=4, sort_keys=True) + "\n"
+    fake_gh(
+        artifact_files={
+            "summary.json": _summary(_ARTIFACT_DIR),
+            f"{_ARTIFACT_DIR}/job.json": reformatted,
+            f"{_ARTIFACT_DIR}/result.json": "{}",
+            f"{_ARTIFACT_DIR}/stats.json": "{}",
+            f"{_ARTIFACT_DIR}/trades.parquet": "PAR1",
+        }
+    )
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 0
+    assert (out / _ARTIFACT_DIR / "job.json").is_file()
+
+
+def test_job_output_names_match_sanitize_allowlist() -> None:
+    # scripts/ci/sanitize_backtest_results.py enforces the same filename
+    # contract on the upload side; the two allowlists must never drift.
+    from scripts.ci import sanitize_backtest_results as san
+
+    assert set(dj._JOB_OUTPUT_NAMES) | {dj.SUMMARY_JSON} == san._ALLOWED_FILE_NAMES
+
+
+@pytest.mark.parametrize(
+    "stray",
+    [
+        # a run killed while writing leaves its temp file behind (#604)
+        "gold_momentum__EURUSD__H1__abcdef/trades.parquet.tmp-1-abcd1234",
+        "gold_momentum__EURUSD__H1__abcdef/notes.txt",
+        "gold_momentum__EURUSD__H1__abcdef/Trades.parquet",
+        "gold_momentum__EURUSD__H1__abcdef/sub/x.bin",
+        "other/notes.txt",
+        "notes.txt",
+    ],
+)
+def test_unexpected_file_in_artifact_is_refused(
+    tmp_path, fake_gh, capsys, stray
+) -> None:
+    # Only summary.json at the root and the four run_job output names one
+    # level down may exist: any other file is a partial or foreign tree and
+    # must not reach --out (#604).
+    fake_gh(artifact_files={**_ARTIFACT_FILES, stray: "x"})
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "unexpected file" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
 def test_missing_artifact_summary_is_an_error(tmp_path, fake_gh, capsys) -> None:
     fake_gh(artifact_files={"unrelated.txt": "x"})
     out = tmp_path / "out"
@@ -390,8 +689,11 @@ def test_missing_artifact_summary_is_an_error(tmp_path, fake_gh, capsys) -> None
 def test_artifact_with_top_level_dir_still_resolves(tmp_path, fake_gh) -> None:
     fake_gh(
         artifact_files={
-            "backtest-results/summary.json": "{}\n",
+            "backtest-results/summary.json": _summary("job"),
             "backtest-results/job/stats.json": "{}",
+            "backtest-results/job/trades.parquet": "PAR1",
+            "backtest-results/job/result.json": "{}",
+            "backtest-results/job/job.json": _job_json_payload(),
         }
     )
     out = tmp_path / "out"
@@ -444,3 +746,112 @@ def test_default_out_inline_spec() -> None:
     other = dict(_VALID_SPEC)
     other["params"] = {"lookback": 99}
     assert dj._default_out(json.dumps(other)).name != out.name
+
+
+def test_failed_watch_with_a_completed_summary_still_returns_1(
+    tmp_path, fake_gh, capsys
+) -> None:
+    # The run itself failed (runner crash after upload, a later step
+    # failing) while the artifact claims completion: the dispatcher's own
+    # observation of the run must still fail the exit code.
+    fake_gh(watch_fails=True, artifact_files=dict(_ARTIFACT_FILES))
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "failed" in capsys.readouterr().err
+
+
+def test_summary_entry_with_an_empty_directory_name_is_refused(
+    tmp_path, fake_gh, capsys
+) -> None:
+    files = dict(_ARTIFACT_FILES)
+    files["summary.json"] = json.dumps(
+        {"run_status": "completed", "jobs": [{"directory": ""}]}
+    )
+    fake_gh(artifact_files=files)
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "directory name" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_nested_directory_inside_a_result_dir_is_refused(
+    tmp_path, fake_gh, capsys
+) -> None:
+    # Only depth-1 directories are job directories; anything nested below
+    # one is foreign to run_job's output set and must not reach --out.
+    files = dict(_ARTIFACT_FILES)
+    files[f"{_ARTIFACT_DIR}/nested/stats.json"] = "{}\n"
+    fake_gh(artifact_files=files)
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "unexpected" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+@pytest.mark.parametrize("status", ["cancelled", "partial", None])
+def test_unknown_run_status_over_a_complete_tree_is_refused(
+    tmp_path, fake_gh, capsys, status
+) -> None:
+    # run_jobs writes only "completed" or "failed". Any other spelling (or
+    # none) is a vocabulary the dispatcher does not know, so it must not be
+    # read as success even when every expanded job directory is present.
+    files = dict(_ARTIFACT_FILES)
+    payload: dict = {"jobs": [{"directory": _ARTIFACT_DIR}]}
+    if status is not None:
+        payload["run_status"] = status
+    files["summary.json"] = json.dumps(payload) + "\n"
+    fake_gh(artifact_files=files)
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "run_status" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_summary_job_dirs_reads_the_directory_run_jobs_writes(tmp_path) -> None:
+    # The dispatcher's jobs[].directory reader is pinned to the producer
+    # (runner.job::_summary_payload), not to a hand-built fixture: a rename
+    # of the key there must fail here, not on a real dispatch.
+    from types import SimpleNamespace
+
+    from runner import job as job_module
+
+    job = expand_jobs(JobSpec.model_validate(_VALID_SPEC))[0]
+    result = SimpleNamespace(
+        directory=tmp_path / _ARTIFACT_DIR,
+        spec=job,
+        stats={},
+        trade_count=0,
+    )
+    payload = json.loads(json.dumps(job_module._summary_payload([result])))
+    assert dj._summary_job_dirs(payload) == {_ARTIFACT_DIR}
+    assert payload["run_status"] in dj._RUN_STATUSES
+    # Both _summary_payload spellings — a completed run and a failed one —
+    # must stay readable by the dispatcher's run_status allowlist: a new
+    # spelling or a rename on the producer side must fail here (the
+    # download refuses unknown run_status values, fail-closed).
+    completed = job_module._summary_payload([result])
+    failed = job_module._summary_payload(
+        [result], failure={"job": job, "error": "boom"}
+    )
+    assert completed["run_status"] == "completed"
+    assert failed["run_status"] == "failed"
+    assert completed["run_status"] in dj._RUN_STATUSES
+    assert failed["run_status"] in dj._RUN_STATUSES
+
+
+@pytest.mark.parametrize("body", ["not json", "[]"])
+def test_result_json_that_is_not_a_json_object_is_refused(
+    tmp_path, fake_gh, capsys, body
+) -> None:
+    files = dict(_ARTIFACT_FILES)
+    files[f"{_ARTIFACT_DIR}/result.json"] = body
+    fake_gh(artifact_files=files)
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "result.json" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())

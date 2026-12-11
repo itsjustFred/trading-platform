@@ -498,3 +498,102 @@ def test_matrix_summary_counts_reused_unpinned_cells(tmp_path, monkeypatch):
     assert summary["pin_fallback_cells"] == 0
     assert summary["spec_inexpressible_cells"] == 0
     assert summary["subprocess_unpinned_cells"] == 0
+
+
+# ─── #431: per-run rule sets ────────────────────────────────────────────────
+
+_MATRIX_RULES = {"loss_breaker": {"max_drawdown_fraction": 0.1}}
+
+
+def _empty_grid(calls):
+    def fake_run_backtest_grid(**kwargs):
+        calls.append(kwargs)
+        return {
+            "strategy": str(kwargs["strategy"]),
+            "runs": [],
+            "ok": 0,
+            "failed": 0,
+            "skipped_existing": 0,
+            "requested": 0,
+            "matrix_csv": str(kwargs["output_dir"] / "grid_matrix.csv"),
+        }
+
+    return fake_run_backtest_grid
+
+
+def test_run_backtest_matrix_hands_the_rule_set_to_every_strategy_grid(
+    monkeypatch, tmp_path
+):
+    from runner.engines.rules import BacktestRuleSet, canonical_rule_set
+
+    strategies_dir = tmp_path / "strategies"
+    for name in ("sma", "rsi"):
+        _write_strategy_with_meta(
+            strategies_dir / name, name, f"{{'name': '{name}', 'engine': 'native'}}"
+        )
+    calls: list = []
+    monkeypatch.setattr("runner.backtest_matrix.run_backtest_grid", _empty_grid(calls))
+
+    summary = run_backtest_matrix(
+        strategies_dir=strategies_dir,
+        symbols=["EURUSD"],
+        timeframes=["1h"],
+        output_dir=tmp_path / "ruled",
+        max_workers=1,
+        strategy_workers=1,
+        rules=_MATRIX_RULES,
+    )
+    assert len(calls) == 2
+    assert all(
+        call["rules"] == BacktestRuleSet.model_validate(_MATRIX_RULES) for call in calls
+    )
+    assert summary["rules"] == canonical_rule_set(_MATRIX_RULES)
+
+    calls.clear()
+    rule_free = run_backtest_matrix(
+        strategies_dir=strategies_dir,
+        symbols=["EURUSD"],
+        timeframes=["1h"],
+        output_dir=tmp_path / "free",
+        max_workers=1,
+        strategy_workers=1,
+    )
+    assert [call["rules"] for call in calls] == [None, None]
+    assert "rules" not in rule_free
+
+
+def test_matrix_refuses_rules_a_strategy_engine_cannot_apply_before_any_cell(
+    monkeypatch, tmp_path
+):
+    strategies_dir = tmp_path / "strategies"
+    _write_strategy_with_meta(
+        strategies_dir / "native_one", "native_one", "{'name': 'n', 'engine': 'native'}"
+    )
+    _write_strategy_with_meta(
+        strategies_dir / "pine_one", "pine_one", "{'name': 'p', 'engine': 'pynecore'}"
+    )
+
+    class _RuleFreeEngine:
+        name = "pynecore"
+
+    import runner.backtest_matrix as matrix_module
+
+    real_get_engine = matrix_module.get_engine
+    monkeypatch.setattr(
+        matrix_module,
+        "get_engine",
+        lambda name: _RuleFreeEngine() if name == "pynecore" else real_get_engine(name),
+    )
+    calls: list = []
+    monkeypatch.setattr("runner.backtest_matrix.run_backtest_grid", _empty_grid(calls))
+
+    with pytest.raises(ValueError, match="'pynecore' does not apply backtest rules"):
+        run_backtest_matrix(
+            strategies_dir=strategies_dir,
+            symbols=["EURUSD"],
+            timeframes=["1h"],
+            output_dir=tmp_path / "out",
+            max_workers=1,
+            rules=_MATRIX_RULES,
+        )
+    assert calls == [], "no strategy may run rule-free under a ruled matrix"

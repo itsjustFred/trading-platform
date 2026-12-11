@@ -775,3 +775,90 @@ def test_walkforward_marks_short_oos_window_insufficient(tmp_path: Path) -> None
     assert result["summary"]["avg_oos_sharpe"] is None
     assert result["summary"]["aggregate_oos_sharpe"] is None
     assert result["summary"]["n_profitable_folds"] == 0
+
+
+# ─── #431: per-run rule sets ────────────────────────────────────────────────
+
+_WF_RULES = {"loss_breaker": {"daily_loss_fraction": 0.03}}
+
+
+class _RuledFakeEngine(_FakeEngine):
+    supports_rules = True
+    supported_rule_names = frozenset({"broker_volume", "loss_breaker"})
+
+
+def _ruled_walkforward(tmp_path: Path, engine: Any, rules: Any) -> dict:
+    return wf_module.run_walkforward(
+        strategy="strategies/example.py",
+        engine=engine,
+        engine_name="native",
+        symbols=["SPY"],
+        timeframe="1d",
+        start="2020-01-01",
+        end="2021-10-01",
+        train_months=12,
+        test_months=3,
+        step_months=3,
+        output_dir=tmp_path / "walkforward_results",
+        rules=rules,
+    )
+
+
+def test_every_train_and_test_fold_applies_the_rule_set(tmp_path: Path) -> None:
+    from runner.engines.rules import canonical_rule_set
+
+    engine = _RuledFakeEngine()
+    result = _ruled_walkforward(tmp_path, engine, _WF_RULES)
+
+    assert len(engine.configs) == 6
+    for config in engine.configs:
+        assert config.rules is not None
+        assert config.rules.loss_breaker.daily_loss_fraction == 0.03
+    assert result["config"]["rules"] == canonical_rule_set(_WF_RULES)
+
+
+@pytest.mark.parametrize("rules", [None, {}])
+def test_a_rule_free_walkforward_is_unchanged(tmp_path: Path, rules: Any) -> None:
+    engine = _RuledFakeEngine()
+    result = _ruled_walkforward(tmp_path, engine, rules)
+
+    assert all(config.rules is None for config in engine.configs)
+    assert "rules" not in result["config"]
+
+
+def test_walkforward_refuses_rules_its_engine_cannot_apply(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Refused up front: not a single fold is even routed.
+
+    Spying on the router (not only on the engine) pins the up-front check
+    itself — the per-fold builder would also raise, but only after a fold
+    started, and a later change making fold failures non-fatal would turn
+    that into silent rule-free folds.
+    """
+    routed: list = []
+    monkeypatch.setattr(
+        wf_module,
+        "route_window_config",
+        lambda *args, **kwargs: routed.append(kwargs) or pytest.fail("a fold was routed"),
+    )
+    engine = _FakeEngine()  # no ``supports_rules``
+    with pytest.raises(ValueError, match="does not apply backtest rules"):
+        _ruled_walkforward(tmp_path, engine, _WF_RULES)
+    assert routed == [], "no fold may be routed under a refused rule set"
+    assert engine.configs == [], "no fold may run rule-free under a ruled request"
+
+
+def test_portfolio_walkforward_refuses_a_rule_set(tmp_path: Path, monkeypatch) -> None:
+    """It re-weights stored backtests; it has no engine run to apply rules to."""
+
+    def fail_if_called(**_kwargs):
+        raise AssertionError("portfolio optimisation must not run under refused rules")
+
+    monkeypatch.setattr(wf_module, "optimize_portfolio_allocation", fail_if_called)
+    with pytest.raises(ValueError, match="cannot apply backtest rules"):
+        wf_module.run_walkforward(
+            backtest_ids=["bt-1", "bt-2"],
+            output_dir=tmp_path / "walkforward_results",
+            rules=_WF_RULES,
+        )
