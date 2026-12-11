@@ -1,6 +1,6 @@
 ---
 name: platform-pr-verify
-description: Explains what to verify in a PR to get it to `pr-verify-pass`. Use after every push to a PR, skip on PRs with the `strategy-integration` label.
+description: Explains what to verify in a PR to get it to `pr-verify-pass`. Use after every push to a PR. On PRs with the `strategy-integration` label only SonarCloud and `code-review` findings count; mutation testing and pre-mortem are skipped.
 ---
 
 The repo has multiple PR review bots and checks running for PRs:
@@ -10,6 +10,10 @@ The repo has multiple PR review bots and checks running for PRs:
 - `pre-mortem` action: Agent writing grounded future-failure scenarios for changed code. Fix valid findings without expanding scope.
 - `code-review` action: Agent reviewing the code for errors first, then clarity, then spec and repo standards. Fix valid findings.
 - cubic: AI-powered code review bot. Fix valid findings.
+
+On a PR with the `strategy-integration` label, `mutation-testing` and `pre-mortem` do not run and their comments say "skipped: strategy-integration" — those stages give no verdict and have no findings to weigh. On these PRs `pr-verify-pass` counts only the SonarCloud and `code-review` findings; it is given once every check that did run is green, and every other rule in this skill stays.
+
+A PR that changes any `strategies/*/reference/native_golden.json` must state in the PR body, per golden, which trades/stats (or slice hash) moved and why — the `regenerated.reason` recorded in the golden must be explained, not just asserted. A golden diff without that statement is a finding.
 
 If you want a second AI-powered review bot, trigger CodeRabbit manually. Note limits: 3 reviews/h, max. 150 files/review.
 

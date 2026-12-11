@@ -89,8 +89,8 @@ Your final message is exactly this block, with no preamble and at most 900 words
 
 | # | Location | Mutation | Result | Diagnostic | Test or gap |
 |---|----------|----------|--------|------------|-------------|
-| 1 | `risk/engine.py:412` | delete NaN guard on `trailing_percent` | Survived | — | no test passes NaN |
-| 2 | `risk/engine.py:430` | `>` → `>=` on stop ratchet | Killed | Clear | `tests/test_trailing_modes.py::test_ratchet_only_tightens` |
+| 1 | `path/to/risk/engine.py:412` | delete NaN guard on `trailing_percent` | Survived | — | no test passes NaN |
+| 2 | `path/to/risk/engine.py:430` | `>` → `>=` on stop ratchet | Killed | Clear | `tests/test_risk_engine.py::TestIssueC1FallbackGuards::test_percent_trailing_mode_still_trails` |
 
 ### Survived
 - `path:line` · <money path | result integrity | other> · <the mutation>

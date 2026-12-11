@@ -7,18 +7,12 @@ These tests pin the extracted pieces so the refactor stays behavior-preserving.
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
 from unittest.mock import patch
 
 import pandas as pd
 import pytest
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
-
-from fastapi import HTTPException  # noqa: E402
-
-from viewer.main import (  # noqa: E402
+from viewer.routers.symbols import (  # noqa: E402
     _benchmark_equity_points,
     _filter_benchmark_df,
     _load_benchmark_daily_df,
@@ -65,7 +59,7 @@ def test_load_benchmark_daily_df_resamples_intraday_fallback_for_1d():
     def fake_load(symbol, timeframe):
         return intraday if timeframe == "4h" else None
 
-    with patch("viewer.main.legacy_viewer._load_ohlcv_df", side_effect=fake_load):
+    with patch("viewer.core._load_ohlcv_df", side_effect=fake_load):
         df, resolved = _load_benchmark_daily_df("SPY", "1d")
 
     assert resolved == "1d"
@@ -77,7 +71,7 @@ def test_load_benchmark_daily_df_returns_direct_hit_without_resampling():
     daily = _resample_to_daily(_intraday_frame())
 
     with patch(
-        "viewer.main.legacy_viewer._load_ohlcv_df",
+        "viewer.core._load_ohlcv_df",
         side_effect=lambda symbol, timeframe: daily if timeframe == "1d" else None,
     ):
         df, resolved = _load_benchmark_daily_df("SPY", "1d")
@@ -88,7 +82,7 @@ def test_load_benchmark_daily_df_returns_direct_hit_without_resampling():
 
 
 def test_load_benchmark_daily_df_returns_none_when_no_timeframe_has_data():
-    with patch("viewer.main.legacy_viewer._load_ohlcv_df", return_value=None):
+    with patch("viewer.core._load_ohlcv_df", return_value=None):
         df, resolved = _load_benchmark_daily_df("SPY", "1d")
 
     assert df is None
@@ -121,7 +115,7 @@ def test_benchmark_endpoint_returns_resampled_equity_for_intraday_symbol(viewer_
     intraday = _intraday_frame()
 
     with patch(
-        "viewer.main.legacy_viewer._load_ohlcv_df",
+        "viewer.core._load_ohlcv_df",
         side_effect=lambda symbol, timeframe: intraday if timeframe == "4h" else None,
     ):
         resp = viewer_client.get("/api/benchmark/SPY")
@@ -133,7 +127,7 @@ def test_benchmark_endpoint_returns_resampled_equity_for_intraday_symbol(viewer_
 
 
 def test_benchmark_endpoint_still_404s_without_any_data(viewer_client):
-    with patch("viewer.main.legacy_viewer._load_ohlcv_df", return_value=None):
+    with patch("viewer.core._load_ohlcv_df", return_value=None):
         resp = viewer_client.get("/api/benchmark/SPY")
 
     assert resp.status_code == 404
@@ -143,7 +137,7 @@ def test_benchmark_endpoint_404s_when_window_filters_out_all_rows(viewer_client)
     intraday = _intraday_frame()
 
     with patch(
-        "viewer.main.legacy_viewer._load_ohlcv_df",
+        "viewer.core._load_ohlcv_df",
         side_effect=lambda symbol, timeframe: intraday if timeframe == "1d" else None,
     ):
         resp = viewer_client.get("/api/benchmark/SPY?start=2030-01-01&end=2030-12-31")

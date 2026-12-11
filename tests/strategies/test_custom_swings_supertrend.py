@@ -4,20 +4,28 @@ Regression-Test für Strategie: Custom Swings + Supertrend
 Smoke-Test: stellt sicher, dass zukünftige Core-Updates die Strategie-Logik
 nicht unbemerkt brechen. Getestet auf einem festen, kurzen Zeitraum.
 
-Validiert am: 2026-03-11
+Validiert am: 2026-12-02
 Symbol/Timeframe: XAUUSD / 1h
+
+Historie: Erwartungen am 2026-12-02 neu kalibriert (13 Trades / -2197.47
+→ 14 Trades / -2594.03) nach dem bid/ask-Fill-Umstieg (#472); der
+Test liest jetzt den Datensatz ueber TP_TEST_OHLCV_DIR bzw. DATA_DIR
+und ist in CI an den gepinnten Dukascopy-Slice gebunden (#474).
 """
 
 import math
-import sys
 from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-
-from runner.engines.base import BacktestConfig
-from runner.engines.vectorbt_adapter import VectorbtAdapter
+from runner.engines.native_adapter import NativeAdapter
+from shared.constants import DATA_DIR
+from tests.builders import make_backtest_config
+from tests.helpers import (
+    protective_stop_price,
+    resolve_ohlcv_root,
+    resolve_store_data_root,
+)
 
 STRATEGY_PATH = str(
     Path(__file__).parent.parent.parent
@@ -33,14 +41,14 @@ TEST_SYMBOL = "XAUUSD"
 TEST_TIMEFRAME = "1h"
 
 # Erwartete Werte — aus dem validierten Backtest auf diesem Zeitraum ermittelt
-EXPECTED_TRADE_COUNT = 13
-EXPECTED_NET_PROFIT = -2197.47
+EXPECTED_TRADE_COUNT = 14
+EXPECTED_NET_PROFIT = -2594.03
 
 
 @pytest.fixture(scope="module")
 def backtest_result():
-    engine = VectorbtAdapter()
-    config = BacktestConfig(signal_exit_fill="close", parameters={"fees": "zero"},
+    engine = NativeAdapter()
+    config = make_backtest_config(signal_exit_fill="close", parameters={"fees": "zero"},
         strategy_name="custom_swings_supertrend",
         symbols=[TEST_SYMBOL],
         timeframe=TEST_TIMEFRAME,
@@ -48,6 +56,7 @@ def backtest_result():
         end_date=TEST_END,
         initial_capital=100_000.0,
         risk_per_trade_pct=0.01,
+        data_dir=str(resolve_store_data_root(resolve_ohlcv_root(DATA_DIR))),
     )
     return engine.run(config, STRATEGY_PATH)
 
@@ -119,27 +128,30 @@ class TestStrategyRegression:
             "der AST-Parser kann kein Optimierungs-UI generieren!"
         )
 
-    def test_all_trades_have_sl_in_meta(self, backtest_result):
-        """Jeder Trade muss sl_price in meta haben (Risk-Sizing-Kontrolle)."""
+    def test_all_trades_have_a_protective_stop(self, backtest_result):
+        """Jeder Trade muss einen Stop haben (Risk-Sizing-Kontrolle).
+
+        Contract post-#490: der Stop steht auf ``trade.stop_loss`` (bzw.
+        als Sizing-Fallback in ``meta["sizing_stop_loss"]``), nicht mehr in
+        ``trade.meta["sl_price"]``.
+        """
         for trade in backtest_result.trades:
-            assert "sl_price" in trade.meta, (
-                f"Trade {trade.id}: 'sl_price' fehlt in trade.meta"
+            assert protective_stop_price(trade) is not None, (
+                f"Trade {trade.id}: kein Stop recorded"
             )
 
     def test_no_trade_exceeds_risk_limit(self, backtest_result):
         """Kein Trade darf mehr als 1.5% des Eigenkapitals riskieren."""
         equity = 100_000.0
         for trade in backtest_result.trades:
-            sl = trade.meta.get("sl_price")
-            if sl is not None:
-                import math as _math
-                if not _math.isnan(float(sl)):
-                    stop_dist = abs(trade.entry_price - float(sl))
-                    risk_usd = stop_dist * trade.quantity
-                    risk_pct = risk_usd / equity
-                    assert risk_pct <= 0.015, (
-                        f"Trade {trade.id}: Risk {risk_pct * 100:.2f}% überschreitet Limit von 1.5%"
-                    )
+            sl = protective_stop_price(trade)
+            assert sl is not None, f"Trade {trade.id}: kein Stop recorded"
+            stop_dist = abs(trade.entry_price - sl)
+            risk_usd = stop_dist * trade.quantity
+            risk_pct = risk_usd / equity
+            assert risk_pct <= 0.015, (
+                f"Trade {trade.id}: Risk {risk_pct * 100:.2f}% überschreitet Limit von 1.5%"
+            )
             equity += trade.pnl
 
     def test_indicators_dict_has_required_keys(self):

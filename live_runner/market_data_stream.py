@@ -14,6 +14,7 @@ from live_runner.symbol_class import (
     canonical_crypto_symbol,
     classify_symbol,
 )
+from shared.broker_facts import find_broker_facts
 from shared.logging import get_logger
 from shared.models import LiveAccountConfig, LiveDeploymentConfig
 from shared.money import parse_money
@@ -216,7 +217,7 @@ class _StreamWorker:
         if hasattr(self.stream, "unsubscribe_bars"):
             try:
                 self.stream.unsubscribe_bars()
-            except Exception:  # except-kind: loop-survival
+            except Exception:  # except-kind: loop-survival  # noqa: S110
                 pass
         if normalized:
             self._subscribe_symbols(sorted(normalized))
@@ -227,7 +228,7 @@ class _StreamWorker:
         if stream is not None and hasattr(stream, "stop"):
             try:
                 stream.stop()
-            except Exception:  # except-kind: loop-survival
+            except Exception:  # except-kind: loop-survival  # noqa: S110
                 pass
 
 
@@ -275,7 +276,10 @@ class LiveMarketDataStreamService:
             if str(deployment.status or "").upper() != "ACTIVE":
                 continue
             account = account_lookup.get(deployment.account_id)
-            if account is None or account.broker != "alpaca":
+            if account is None:
+                continue
+            facts = find_broker_facts(account.broker)
+            if facts is None or not facts.supports_market_data_stream:
                 continue
             credentials = resolve_alpaca_credentials(
                 account_id=account.id,

@@ -25,9 +25,11 @@ import type {
   PortfolioDetail,
   PortfolioTrade,
 } from "../api/types";
+import { describeError } from "../lib/errorMessage";
 import {
   UNAVAILABLE_STAT_TEXT,
   formatRatioStat,
+  psrTone,
   sharpeTone,
   isUnavailableStatValue,
 } from "../lib/statFormat";
@@ -38,6 +40,7 @@ import {
   getPortfolioTrades,
   renamePortfolio,
 } from "../api/client";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { RenameModal } from "../components/RenameModal";
 import { StatCard } from "../components/StatCard";
 import { TradeTable, type TradeTableRow } from "../components/TradeTable";
@@ -51,6 +54,26 @@ type ContributionSort = {
   key: keyof PortfolioContribution;
   direction: "asc" | "desc";
 };
+
+// Sortable contribution columns whose values are measurements — keep in
+// sync with the numeric metric fields _portfolio_contribution_payload
+// publishes in viewer/main.py (the _FOLDABLE_CONTRIBUTION_METRICS fold plus
+// the always-measured contribution/pnl columns). An unmeasured metric
+// (null) sorts after every measured value in both directions — it is not a
+// measured 0. String columns are not listed.
+const NUMERIC_CONTRIBUTION_SORT_KEYS = new Set<keyof PortfolioContribution>([
+  "return_contribution",
+  "total_return",
+  "drawdown_contribution",
+  "sharpe_ratio",
+  "psr",
+  "p_value",
+  "max_drawdown",
+  "cagr",
+  "win_rate",
+  "trade_count",
+  "pnl_total",
+]);
 
 type EquityPoint = { time: string; equity: number };
 type PortfolioStatsView = NonNullable<PortfolioDetail["combined_stats"]>;
@@ -94,6 +117,28 @@ function tradeChartLink(trade: PortfolioTrade): string | null {
   return `/backtests/${encodeURIComponent(backtestId)}/trade/${Math.trunc(nr)}`;
 }
 
+/**
+ * Percent cell for a portfolio_contributions metric. The scale is the one the
+ * payload declares; an unmeasured (null or non-finite) value renders "—",
+ * never a fabricated 0.00% (G22).
+ */
+function formatContributionPercent(
+  value: number | null | undefined,
+  key: "psr" | "max_drawdown" | "cagr" | "win_rate",
+  digits = 2,
+  options?: { prefix?: string },
+): string {
+  const points = toPercentPointsForKey("portfolio_contributions", key, value);
+  if (points == null) return "—";
+  return `${options?.prefix ?? ""}${points.toFixed(digits)}%`;
+}
+
+/** Green/red for a measured CAGR, neutral when it was not measured. */
+function cagrTone(value: number | null | undefined): string | undefined {
+  if (value == null) return undefined;
+  return Number(value) >= 0 ? "#3fb950" : "#f85149";
+}
+
 export function PortfolioDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -106,6 +151,7 @@ export function PortfolioDetailPage() {
   const [trades, setTrades] = useState<PortfolioTrade[]>([]);
   const [loading, setLoading] = useState(true);
   const [deleting, setDeleting] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [showRenameModal, setShowRenameModal] = useState(false);
   const [savingRename, setSavingRename] = useState(false);
   const [renameError, setRenameError] = useState("");
@@ -137,7 +183,7 @@ export function PortfolioDetailPage() {
       .catch((error: unknown) => {
         if (!active) return;
         const message =
-          error instanceof Error ? error.message : "Failed to load portfolio";
+          describeError(error, "Failed to load portfolio");
         showToast(message, "error");
       })
       .finally(() => {
@@ -159,9 +205,7 @@ export function PortfolioDetailPage() {
       .catch((error: unknown) => {
         if (!active) return;
         const message =
-          error instanceof Error
-            ? error.message
-            : "Failed to load contributions";
+          describeError(error, "Failed to load contributions");
         showToast(message, "error");
       });
     return () => {
@@ -184,9 +228,7 @@ export function PortfolioDetailPage() {
       .catch((error: unknown) => {
         if (!active) return;
         const message =
-          error instanceof Error
-            ? error.message
-            : "Failed to load filtered trades";
+          describeError(error, "Failed to load filtered trades");
         showToast(message, "error");
       });
     return () => {
@@ -257,6 +299,14 @@ export function PortfolioDetailPage() {
         const right = b[contributionSort.key];
         const leftNum = toFiniteNumber(left);
         const rightNum = toFiniteNumber(right);
+        const numericColumn = NUMERIC_CONTRIBUTION_SORT_KEYS.has(
+          contributionSort.key,
+        );
+        if (numericColumn) {
+          if (leftNum == null && rightNum == null) return 0;
+          if (leftNum == null) return 1;
+          if (rightNum == null) return -1;
+        }
         if (leftNum != null && rightNum != null) {
           return contributionSort.direction === "asc"
             ? leftNum - rightNum
@@ -336,17 +386,16 @@ export function PortfolioDetailPage() {
 
   const handleDelete = async () => {
     if (!id || deleting) return;
-    if (!window.confirm("Delete this portfolio?")) return;
     setDeleting(true);
     try {
       await deletePortfolio(id);
       showToast("Portfolio deleted.", "success");
       navigate("/portfolios", { replace: true });
     } catch (error: unknown) {
-      const message =
-        error instanceof Error ? error.message : "Failed to delete portfolio";
+      const message = describeError(error, "Failed to delete portfolio");
       showToast(message, "error");
       setDeleting(false);
+      setConfirmDeleteOpen(false);
     }
   };
 
@@ -361,7 +410,7 @@ export function PortfolioDetailPage() {
       setShowRenameModal(false);
     } catch (error: unknown) {
       const message =
-        error instanceof Error ? error.message : "Failed to rename portfolio";
+        describeError(error, "Failed to rename portfolio");
       setRenameError(message);
     } finally {
       setSavingRename(false);
@@ -481,7 +530,7 @@ export function PortfolioDetailPage() {
           </div>
           <button
             type="button"
-            onClick={() => void handleDelete()}
+            onClick={() => setConfirmDeleteOpen(true)}
             disabled={deleting}
             style={{
               borderRadius: "8px",
@@ -530,15 +579,7 @@ export function PortfolioDetailPage() {
           value={stats.psr}
           format="percent"
           percentScale={requireMetricScale("portfolio_combined_stats", "psr")}
-          color={
-            stats.psr == null
-              ? undefined
-              : Number(stats.psr) > 0.95
-                ? "#3fb950"
-                : Number(stats.psr) > 0.5
-                  ? "#d29922"
-                  : "#f85149"
-          }
+          color={psrTone(stats.psr) ?? "var(--color-text-muted)"}
         />
         <StatCard
           label="p-Value (lower = better)"
@@ -802,6 +843,17 @@ export function PortfolioDetailPage() {
         }}
         onSave={handleRename}
       />
+
+      <ConfirmDialog
+        open={confirmDeleteOpen}
+        onClose={() => setConfirmDeleteOpen(false)}
+        onConfirm={() => void handleDelete()}
+        title="Delete portfolio?"
+        message="Delete this portfolio?"
+        confirmLabel="Delete Portfolio"
+        busy={deleting}
+        busyLabel="Deleting..."
+      />
     </div>
   );
 }
@@ -912,27 +964,23 @@ function ContributionTable({
                 {row.sharpe_ratio != null ? Number(row.sharpe_ratio).toFixed(3) : UNAVAILABLE_STAT_TEXT}
               </td>
               <td style={tdStyle}>
-                {row.psr != null
-                  ? `${(toPercentPointsForKey("portfolio_contributions", "psr", Number(row.psr)) ?? 0).toFixed(1)}%`
-                  : "—"}
+                {formatContributionPercent(row.psr, "psr", 1)}
               </td>
               <td style={tdStyle}>
                 {row.p_value != null ? Number(row.p_value).toFixed(4) : "—"}
               </td>
               <td style={{ ...tdStyle, color: "#f85149" }}>
-                {row.max_drawdown != null
-                  ? `-${(toPercentPointsForKey("portfolio_contributions", "max_drawdown", Number(row.max_drawdown)) ?? 0).toFixed(2)}%`
-                  : "—"}
+                {formatContributionPercent(row.max_drawdown, "max_drawdown", 2, {
+                  prefix: "-",
+                })}
               </td>
               <td
                 style={{
                   ...tdStyle,
-                  color: Number(row.cagr || 0) >= 0 ? "#3fb950" : "#f85149",
+                  color: cagrTone(row.cagr),
                 }}
               >
-                {row.cagr != null
-                  ? `${(toPercentPointsForKey("portfolio_contributions", "cagr", Number(row.cagr)) ?? 0).toFixed(2)}%`
-                  : "—"}
+                {formatContributionPercent(row.cagr, "cagr", 2)}
               </td>
               {/* This payload rescales win_rate to percent points while the
                   portfolio's combined_stats serves a fraction: the flat
@@ -941,9 +989,7 @@ function ContributionTable({
                   drawdown and CAGR cells beside it: `?? 0` would report an
                   unmeasured win rate as a measured 0.00%. */}
               <td style={tdStyle}>
-                {row.win_rate != null
-                  ? `${(toPercentPointsForKey("portfolio_contributions", "win_rate", row.win_rate) ?? 0).toFixed(2)}%`
-                  : "—"}
+                {formatContributionPercent(row.win_rate, "win_rate", 2)}
               </td>
               <td style={tdStyle}>{row.trade_count}</td>
               <td

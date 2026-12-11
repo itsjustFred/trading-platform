@@ -172,7 +172,7 @@ def test_the_platform_ships_no_point_in_time_membership_source():
 def test_provenance_round_trips_through_a_persisted_result_meta():
     from shared.models import BacktestMeta
 
-    meta = BacktestMeta(id="bt", created_at="2026-01-01T00:00:00+00:00", engine="vectorbt")
+    meta = BacktestMeta(id="bt", created_at="2026-01-01T00:00:00+00:00", engine="native")
     assert read_universe_provenance(meta) is None, "an artifact without a record says so"
 
     meta.data[UNIVERSE_PROVENANCE_KEY] = universe_provenance(symbols=["AAPL"])
@@ -197,19 +197,25 @@ def test_unknown_provenance_names_itself_as_unrecorded():
 
 
 def _write_bars(data_dir: Path, symbol: str, timestamps: list[str], *, timeframe: str = "1d") -> Path:
-    path = data_dir / "ohlcv" / "test" / symbol / f"{timeframe}.parquet"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(
-        {
-            "timestamp": timestamps,
-            "open": [100.0] * len(timestamps),
-            "high": [101.0] * len(timestamps),
-            "low": [99.0] * len(timestamps),
-            "close": [100.5] * len(timestamps),
-            "volume": [1000.0] * len(timestamps),
-        }
-    ).to_parquet(path, index=False)
-    return path
+    from shared import ohlcv_store
+
+    return ohlcv_store.write_frame(
+        data_dir,
+        "test",
+        symbol,
+        timeframe,
+        pd.DataFrame(
+            {
+                "timestamp": timestamps,
+                "open": [100.0] * len(timestamps),
+                "high": [101.0] * len(timestamps),
+                "low": [99.0] * len(timestamps),
+                "close": [100.5] * len(timestamps),
+                "volume": [1000.0] * len(timestamps),
+            }
+        ),
+        asset_class="equities",
+    )
 
 
 def test_coverage_is_read_from_the_stored_bars(tmp_path: Path):
@@ -411,7 +417,7 @@ def test_the_diagnostic_states_both_what_it_sees_and_what_it_cannot():
 
 
 class _CaptureEngine:
-    name = "vectorbt"
+    name = "native"
 
     def __init__(self) -> None:
         self.captured: dict[str, object] = {}
@@ -442,11 +448,12 @@ class _CaptureEngine:
 
 def _run_cli(monkeypatch, tmp_path: Path, *extra: str) -> dict:
     import runner.cli as runner_cli
+    import shared.backtest_store as backtest_store
 
     engine = _CaptureEngine()
     monkeypatch.setattr(runner_cli, "get_engine", lambda _: engine)
     monkeypatch.setattr(runner_cli, "ensure_backtest_data", lambda **_kwargs: [])
-    monkeypatch.setattr(runner_cli, "save_result_to_sqlite", lambda _result: None)
+    monkeypatch.setattr(backtest_store, "save_result_to_sqlite", lambda _result: None)
     monkeypatch.setattr(runner_cli, "attach_daily_equity", lambda *_a, **_k: None)
     monkeypatch.setattr(
         runner_cli, "merge_canonical_stats", lambda result: setattr(result, "stats", {})
@@ -456,7 +463,7 @@ def _run_cli(monkeypatch, tmp_path: Path, *extra: str) -> dict:
         [
             "run",
             "--engine",
-            "vectorbt",
+            "native",
             "--strategy",
             "strategies/demo.py",
             "--symbols",
@@ -556,7 +563,7 @@ def _base_result(path: Path, *, symbols: list[str], data_dir: Path, data: dict |
         "symbols": list(symbols),
         "timeframes": ["1d"],
         "execution_context": {
-            "engine": "vectorbt",
+            "engine": "native",
             "data_dir": str(data_dir),
             "data_source": "test",
             "symbols": list(symbols),
@@ -571,7 +578,7 @@ def _base_result(path: Path, *, symbols: list[str], data_dir: Path, data: dict |
         meta=BacktestMeta(
             id="base-demo",
             created_at="2026-09-27T00:00:00+00:00",
-            engine="vectorbt",
+            engine="native",
             strategies=["example_sma"],
             backtest_start="2024-01-01",
             backtest_end="2024-06-01",
@@ -737,7 +744,7 @@ def test_the_optimization_artifact_carries_provenance_survivorship_and_stability
             **kwargs, sampler=optuna.samplers.GridSampler({"window": [1, 2, 3]})
         ),
     )
-    monkeypatch.setattr(opt, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(opt, "_run_native_backtest", fake_run_backtest)
     monkeypatch.setattr(opt, "compute_stats_for_result", lambda result: {**result.stats})
 
     payload = opt.run_optimization(
@@ -804,7 +811,7 @@ def test_a_legacy_base_artifact_reports_unknown_provenance_instead_of_a_clean_bi
     _base_result(backtests_dir, symbols=["AAPL"], data_dir=tmp_path / "market-data")
     monkeypatch.setattr(
         opt,
-        "_run_vectorbt_backtest",
+        "_run_native_backtest",
         lambda config, strategy_path: _trial(
             config, metric=1.0, exits=[("2024-02-01T00:00:00+00:00", 100.0)]
         ),
@@ -899,3 +906,46 @@ def test_contradictory_universe_flags_fail_before_the_engine_runs(monkeypatch, t
         cli.cmd_run(args)
 
     assert engine.run_calls == 0, "the engine ran before the flags were rejected"
+
+
+def test_a_segment_without_readable_bounds_makes_the_symbol_unknown(tmp_path, monkeypatch):
+    """Coverage is all-or-nothing per symbol: one segment whose timestamp
+    bounds cannot be read reports the whole symbol as "unknown" instead of
+    quietly reporting the readable segments' window as full coverage."""
+    from shared import ohlcv_store
+
+    for segment, stamp in (("2024_01", "2024-01-01T00:00:00+00:00"),
+                           ("2024_02", "2024-02-01T00:00:00+00:00")):
+        ohlcv_store.write_frame(
+            tmp_path,
+            "test",
+            "AAPL",
+            "tick",
+            pd.DataFrame(
+                {
+                    "timestamp": [stamp],
+                    "open": [100.0],
+                    "high": [101.0],
+                    "low": [99.0],
+                    "close": [100.5],
+                    "volume": [1000.0],
+                }
+            ),
+            asset_class="equities",
+            segment=segment,
+        )
+
+    real_bounds = ohlcv_store.timestamp_bounds
+
+    def bounds_without_february(path):
+        if "2024_02" in str(path):
+            return None
+        return real_bounds(path)
+
+    monkeypatch.setattr(ohlcv_store, "timestamp_bounds", bounds_without_february)
+
+    observed = observe_symbol_coverage(
+        ["AAPL"], timeframe="tick", data_dir=tmp_path, data_source="test"
+    )
+
+    assert observed["AAPL"] is None

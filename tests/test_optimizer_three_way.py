@@ -16,6 +16,7 @@ import optuna
 import pytest
 
 import runner.optimizer as optimizer_module
+import viewer.routers.optimizations
 from runner.optimizer import OptimizationConfig
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
 
@@ -42,7 +43,7 @@ def _write_base_backtest(backtests_dir: Path) -> None:
         meta=BacktestMeta(
             id="base-demo",
             created_at="2026-03-11T09:00:00+00:00",
-            engine="vectorbt",
+            engine="native",
             strategies=["example_sma"],
             backtest_start=TRAIN_START,
             backtest_end=BACKTEST_END,
@@ -115,7 +116,7 @@ def _trial_result(
         meta=BacktestMeta(
             id="trial-demo",
             created_at="2026-03-11T09:00:00+00:00",
-            engine="vectorbt",
+            engine="native",
             strategies=[config.strategy_name],
             backtest_start=config.start_date,
             backtest_end=config.end_date,
@@ -224,7 +225,7 @@ def _patch_environment(
             stat_overrides=(stat_overrides or {}).get((segment, window)),
         )
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
     return {"calls": calls, "split": split}
 
 
@@ -598,7 +599,7 @@ def _fail_test_backtest_for_window(
     """Make the holdout backtest of one parameter window raise, nothing else."""
     _, periods = _three_way_periods(config)
     test_start = periods["test"]["start"]
-    inner = optimizer_module._run_vectorbt_backtest
+    inner = optimizer_module._run_native_backtest
 
     def failing_on_test(backtest_config, strategy_path):
         if backtest_config.start_date == test_start and int(
@@ -607,7 +608,7 @@ def _fail_test_backtest_for_window(
             raise RuntimeError(message)
         return inner(backtest_config, strategy_path)
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", failing_on_test)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", failing_on_test)
 
 
 def test_failed_holdout_run_of_a_non_winner_is_recorded_not_fatal(
@@ -934,7 +935,7 @@ def test_old_two_way_optimization_payload_still_loads(
         "id": "opt_old_two_way",
         "file": "opt_old_two_way.json",
         "created_at": "2026-01-01T00:00:00+00:00",
-        "engine": "vectorbt",
+        "engine": "native",
         "base_backtest_id": "base-demo",
         "strategy": {"identifier": "s", "slug": "s", "path": "s.py"},
         "symbols": ["AAPL"],
@@ -977,6 +978,9 @@ def test_old_two_way_optimization_payload_still_loads(
         json.dumps(old_payload), encoding="utf-8"
     )
     monkeypatch.setattr(viewer_core, "OPTIMIZATIONS_DIR", optimizations_dir)
+    monkeypatch.setattr(
+        viewer.routers.optimizations, "OPTIMIZATIONS_DIR", viewer_core.OPTIMIZATIONS_DIR
+    )
 
     loaded = viewer_core._load_optimization_payload("opt_old_two_way")
     assert loaded == old_payload

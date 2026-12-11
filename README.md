@@ -1,6 +1,6 @@
 # trading-platform
 
-Universal backtesting framework — run strategies across multiple engines (vectorbt, LEAN, PyneCore) and view results in a unified trade viewer with React frontend.
+Universal backtesting framework — the native engine runs every backtest (single runs, grid / walk-forward / matrix optimization, portfolio) and results are viewed in a unified trade viewer with React frontend.
 
 ## Quick Start
 
@@ -26,6 +26,7 @@ cp .env.example .env
 cd frontend && npm install && npm run build && cd ..
 python -m uvicorn viewer.main:app --host 0.0.0.0 --port 5556 --no-access-log
 # Open http://localhost:5556
+# (without a frontend build the viewer answers non-API paths with 503 "frontend not built")
 
 # Development (two terminals; Vite on :3000 proxies /api to backend on :5556)
 # Terminal 1:
@@ -43,7 +44,7 @@ environment for development and CI:
 
 ```bash
 uv lock --check
-uv sync --frozen --extra dev
+uv sync --frozen --all-extras
 python scripts/check_requirements_drift.py
 ```
 
@@ -57,13 +58,19 @@ fails on high-severity `pip-audit`/`npm audit` findings. See
 [docs/dependency-security.md](docs/dependency-security.md) for the policy
 and the accepted-risk pins.
 
+Pull requests and pushes to `main` are also scanned for committed secrets
+with gitleaks (`.github/workflows/secret-scan.yml`, config `.gitleaks.toml`);
+run the same check locally with
+`gitleaks git --log-opts="origin/main..HEAD" --redact .` (adjust base)
+
 ## Data Directory
 
 All runtime data (OHLCV, backtests, catalogs) lives in `DATA_DIR` (default: `./data` relativ zum Projekt-Root):
 
 ```
 $DATA_DIR/
-  ohlcv/{source}/{asset_class}/{region}/{symbol}/{timeframe}.parquet
+  ohlcv/{source}/manifest.json
+  ohlcv/{source}/{SYMBOL}/{SYMBOL}_{TF}[_{segment}].parquet
   backtests.db
   backtests/*.trades.json
   universes/
@@ -79,7 +86,7 @@ FastAPI nutzt primär `backtests.db` (SQLite via SQLModel). JSON-Dateien unter `
 ```bash
 # Run a backtest
 python -m runner.cli run \
-  --engine vectorbt \
+  --engine native \
   --strategy strategies/example_sma/example_sma.py \
   --symbols AAPL \
   --timeframe 1h \
@@ -126,7 +133,6 @@ runner/              — Backtest runner
   stats.py           — Stats computation (Sharpe, Sortino, Win-Rate, etc.)
   engines/           — Engine adapters
     base.py          — EngineAdapter ABC + BacktestConfig
-    vectorbt_adapter — Signal-based vectorized backtesting
     lean_adapter     — QuantConnect LEAN bridge
     pynecore_adapter — PyneCore Pine-style bridge
   converters/        — Result format converters
@@ -212,10 +218,10 @@ globals).
   from `frontend/src/main.tsx`. The SDK's default global-handlers integration
   then reports uncaught errors and unhandled rejections automatically.
 
-## Writing a Strategy (vectorbt)
+## Writing a Strategy (native)
 
 Create a strategy folder such as `strategies/my_strategy/` with a main module
-`my_strategy.py`. The preferred vectorbt contract is to return `entries`, `exits`,
+`my_strategy.py`. The strategy contract is to return `entries`, `exits`,
 and an `indicators_dict` that will be written into each trade's `meta` payload
 by the adapter:
 
@@ -237,7 +243,7 @@ older strategies, but new or converted strategies should use the tuple format ab
 
 Run with parameters:
 ```bash
-python -m runner.cli run -e vectorbt -s strategies/my_strategy/my_strategy.py --symbols AAPL -tf 1h \
+python -m runner.cli run -e native -s strategies/my_strategy/my_strategy.py --symbols AAPL -tf 1h \
   --params '{"fast": 5, "slow": 20}'
 ```
 

@@ -5,8 +5,17 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import uuid4
 
+from shared.money import is_bool_value
+
 
 def _finite_float(value: Any, field_name: str) -> float:
+    # A boolean is never a number here: ``float(True)`` is ``1.0``, so without
+    # the guard a ``stop_loss=True`` signal would size and submit a bracket
+    # whose stop sits at price 1.0 (maintainer decision 2026-11-29). This is
+    # the only bool defense on the TradeSignal path — ``parse_money`` guards
+    # the resolver, not this model.
+    if is_bool_value(value):
+        raise ValueError(f"{field_name} must be numeric")
     try:
         numeric = float(value)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -153,6 +162,12 @@ class SizedOrder:
     risk_percent: float
     risk_reward_ratio: float | None
     decision: RiskDecision | None = None
+    #: The stop price the engine sized on: the signal's own stop, or the
+    #: fallback stop the engine resolved. ``None`` when the order carried no
+    #: stop (a rejected order still reports the stop the decision recorded).
+    #: Returned explicitly so callers never have to read the input signal back
+    #: (improvement-run G03).
+    resolved_stop_loss: float | None = None
 
     def __post_init__(self) -> None:
         self.position_size = _finite_nonnegative(self.position_size, "position_size")
@@ -162,6 +177,11 @@ class SizedOrder:
             None
             if self.risk_reward_ratio is None
             else _finite_nonnegative(self.risk_reward_ratio, "risk_reward_ratio")
+        )
+        self.resolved_stop_loss = (
+            None
+            if self.resolved_stop_loss is None
+            else _finite_positive(self.resolved_stop_loss, "resolved_stop_loss")
         )
 
 

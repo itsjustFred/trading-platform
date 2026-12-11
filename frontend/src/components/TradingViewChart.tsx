@@ -24,6 +24,8 @@ import type {
   WhitespaceData,
 } from "lightweight-charts";
 
+import { formatSignedUsd } from "../lib/statFormat";
+
 type RangePreset = "50" | "150" | "300" | "all";
 
 export type TradingViewChartTime = number | string;
@@ -128,16 +130,6 @@ function formatPrice(value: number | null | undefined): string {
   })}`;
 }
 
-function formatPnl(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) {
-    return "—";
-  }
-  return `${value >= 0 ? "+" : ""}$${value.toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
-}
-
 function formatLotSize(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) {
     return "N/A";
@@ -146,6 +138,12 @@ function formatLotSize(value: number | null | undefined): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: 4,
   });
+}
+
+/** Exit-line color: an unknown P&L is neutral, never painted green (G22). */
+function exitLineColor(pnl: number | null | undefined): string {
+  if (pnl == null || !Number.isFinite(pnl)) return "#8b949e";
+  return pnl >= 0 ? "#3fb950" : "#f85149";
 }
 
 function normalizeExitReason(reason: unknown): string {
@@ -632,7 +630,7 @@ export function TradingViewChart({
             `${entryVerb} ${lotSize} @ ${Number(trade.entry_price).toFixed(2)}`,
             `Entry: ${formatPrice(trade.entry_price)}`,
             `Time: ${formatMarkerTime(trade.entry_time)}`,
-            `P&L: ${formatPnl(trade.pnl)}`,
+            `P&L: ${formatSignedUsd(trade.pnl)}`,
           ].join("\n"),
         );
       }
@@ -654,7 +652,7 @@ export function TradingViewChart({
           return;
         }
         const isFinal = exitIndex === exits.length - 1;
-        const pnlValue = exit.pnl ?? trade.pnl ?? 0;
+        const pnlValue = exit.pnl ?? trade.pnl ?? null;
         const exitColor = "#f85149";
         const exitId = `exit-${tradeKey}-${exitIndex}`;
         const reasonLabel = normalizeExitReason(
@@ -675,7 +673,7 @@ export function TradingViewChart({
             `EXIT ${lotSize} @ ${Number(exit.price).toFixed(2)} · ${reasonLabel}`,
             `Price: ${formatPrice(exit.price)}`,
             `Time: ${formatMarkerTime(exit.time)}`,
-            `P&L: ${formatPnl(pnlValue)}`,
+            `P&L: ${formatSignedUsd(pnlValue)}`,
           ].join("\n"),
         );
       });
@@ -708,7 +706,7 @@ export function TradingViewChart({
       if (exitPrice !== undefined && Number.isFinite(exitPrice)) {
         exitPriceLineRef.current = candleSeries.createPriceLine({
           price: exitPrice,
-          color: (activeTrade.pnl ?? 0) >= 0 ? "#3fb950" : "#f85149",
+          color: exitLineColor(activeTrade.pnl),
           lineWidth: 1,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,

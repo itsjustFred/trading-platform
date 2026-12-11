@@ -100,6 +100,7 @@ class TestAndToleranceGate:
         # abs diff 0.5 > 0.01 abs tol, rel diff 5e-7 < 1e-3 rel tol
         net = _delta(_compare_stats(expected, actual), "net_profit")
         assert net.passed is False
+        assert net.severity == "error"
 
     def test_gate_passes_when_all_tolerances_hold(self) -> None:
         expected = TradeStatistics(net_profit=100.0)
@@ -120,10 +121,78 @@ class TestCanonicalStats:
     def test_mt5_percentage_fields_are_normalized_to_fractions(self) -> None:
         stats = _stats_from_values(
             {"win_rate": 45.12, "max_drawdown_pct": 5.52},
+            source_framework="mt5_html",
+        )
+        assert stats.win_rate == pytest.approx(0.4512)
+        assert stats.max_drawdown_pct == pytest.approx(0.0552)
+
+    def test_legacy_mt5_xlsx_alias_still_scales_percent_stats(self) -> None:
+        """Stored ``mt5_xlsx`` references keep percent→fraction scaling."""
+        stats = _stats_from_values(
+            {"win_rate": 45.12, "max_drawdown_pct": 5.52},
             source_framework="mt5_xlsx",
         )
         assert stats.win_rate == pytest.approx(0.4512)
         assert stats.max_drawdown_pct == pytest.approx(0.0552)
+
+    def test_mt5_percent_frameworks_cover_all_mt5_frameworks(self) -> None:
+        """Every ``mt5*`` framework must opt into percent→fraction scaling.
+
+        Guards the registration contract: adding an MT5 importer framework
+        to ``ALLOWED_FRAMEWORKS`` without listing it in
+        ``PERCENT_SCALE_FRAMEWORKS`` would silently keep percent-scale stats.
+        """
+        from validation.reference import ALLOWED_FRAMEWORKS, PERCENT_SCALE_FRAMEWORKS
+
+        mt5_frameworks = {f for f in ALLOWED_FRAMEWORKS if f.startswith("mt5")}
+        assert mt5_frameworks <= PERCENT_SCALE_FRAMEWORKS
+
+    def test_every_allowed_framework_is_classified_for_stat_scaling(self) -> None:
+        """A new framework must declare its stat scale, not drift silently.
+
+        ``PERCENT_SCALE_FRAMEWORKS`` and ``FRACTION_SCALE_FRAMEWORKS`` hold
+        the two stat scales; every ``ALLOWED_FRAMEWORKS`` member must be
+        named in one of them, so adding a framework without choosing a
+        scale fails this test instead of guessing wrong in
+        ``_stats_from_values``.
+        """
+        from validation.reference import (
+            ALLOWED_FRAMEWORKS,
+            FRACTION_SCALE_FRAMEWORKS,
+            PERCENT_SCALE_FRAMEWORKS,
+        )
+
+        classified = PERCENT_SCALE_FRAMEWORKS | FRACTION_SCALE_FRAMEWORKS
+        assert ALLOWED_FRAMEWORKS <= classified
+        assert PERCENT_SCALE_FRAMEWORKS <= ALLOWED_FRAMEWORKS
+        assert not (PERCENT_SCALE_FRAMEWORKS & FRACTION_SCALE_FRAMEWORKS)
+
+    def test_stat_scale_classification_matches_expected_frameworks(self) -> None:
+        """Pin which scale each known framework uses: the partition tests
+        prove coverage and disjointness but not that a framework landed in
+        the *correct* set."""
+        from validation.reference import (
+            FRACTION_SCALE_FRAMEWORKS,
+            PERCENT_SCALE_FRAMEWORKS,
+        )
+
+        # MT5 report stats print win_rate/max_drawdown_pct on a 0-100
+        # scale; every other importer normalises to fractions.
+        assert PERCENT_SCALE_FRAMEWORKS == {"mt5_html", "mt5_xlsx"}
+        assert FRACTION_SCALE_FRAMEWORKS == {
+            "lean",
+            "stockkit",
+            "vectorbt",
+            "pynecore",
+            "unknown",
+        }
+
+    def test_unclassified_framework_fails_closed(self) -> None:
+        """A framework outside both scale sets is a registration bug."""
+        with pytest.raises(ValueError, match="not classified"):
+            _stats_from_values(
+                {"win_rate": 45.0}, source_framework="not_a_real_framework"
+            )
 
 
 class TestRiskEvidenceGate:
@@ -284,3 +353,26 @@ class TestCanonicalStatsPath:
         )
         assert net.actual == 0.0
         assert net.passed is False
+
+
+class TestMt5HtmlPercentScaleRegistration:
+    """``mt5_html`` must stay registered percent-scale end to end: a real
+    fixture import normalizes win_rate/drawdown to fractions (mutation
+    survivor: removing the framework from PERCENT_SCALE_FRAMEWORKS)."""
+
+    def test_fixture_stats_normalize_to_fractions(self) -> None:
+        from pathlib import Path
+
+        from validation.importers.mt5_html import MT5HTMLImporter
+        from validation.reporting.json_report import _stats_from_values
+
+        ref = MT5HTMLImporter().load(
+            Path("tests/fixtures/validation/mt5_html/sample_report.html")
+        )
+        raw_win_rate = ref.stats["win_rate"]
+        assert raw_win_rate > 1.0  # percent scale as printed by MT5
+        stats = _stats_from_values(ref.stats, ref.source_framework)
+        assert stats.win_rate == pytest.approx(raw_win_rate / 100.0)
+        assert stats.max_drawdown_pct == pytest.approx(
+            ref.stats["max_drawdown_pct"] / 100.0
+        )

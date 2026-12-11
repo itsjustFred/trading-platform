@@ -1,8 +1,6 @@
 """Contract tests for the 16-D2 engine_pkg/adapter split (pre-mortem hardening).
 
 These pin the seams the split introduced:
-- PM-2: every key of the `_size_trade` sizing record reaches trade meta
-  `risk_math` (viewer contract).
 - PM-3: trade/equity timestamps and indicator-point timestamps come from the
   same ISO-UTC formatter.
 - PM-4: the `runner.engine` shim exposes the engine package's public surface.
@@ -18,36 +16,6 @@ import pandas as pd
 
 import runner.engine as engine_shim
 import runner.engine_pkg as engine_pkg
-from runner.engines.vectorbt_adapter import _size_trade, _SizeRecord
-
-SIZE_RECORD_DROPPED_KEYS = {
-    # internal bookkeeping that is intentionally not serialized into risk_math
-    "qty",
-}
-SIZE_RECORD_RENAMED_KEYS = {
-    # serialized under a viewer-facing name (see frontend TradeRiskMath)
-    "leverage_notional_limit": "max_leverage_notional",
-    "cap_notional": "max_position_notional",
-}
-
-
-def test_size_trade_record_keys_reach_risk_math():
-    """Every serialized sizing-record key must appear in trade meta risk_math."""
-    record_keys = set(_SizeRecord.__annotations__) - SIZE_RECORD_DROPPED_KEYS
-
-    import runner.engines.vectorbt_adapter as vbt
-
-    source = inspect.getsource(vbt._process_symbol)
-    start = source.index('trade_meta["risk_math"]')
-    block = source[start : source.index("capped_by_max_leverage", start) + 200]
-
-    for key in record_keys:
-        expected = SIZE_RECORD_RENAMED_KEYS.get(key, key)
-        assert f'"{expected}"' in block, (
-            f"sizing record key {key!r} (risk_math name {expected!r}) is not "
-            "serialized into risk_math; the viewer contract "
-            "(frontend TradeRiskMath) will silently lose it"
-        )
 
 
 def test_engine_timestamps_share_one_formatter():
@@ -94,36 +62,3 @@ def test_engine_shim_exposes_package_public_surface():
         f"(add them to the shim's re-exports): {missing}"
     )
 
-
-def test_size_trade_returns_typed_record():
-    """_size_trade must keep returning the typed record (not a loose dict)."""
-    from runner.engines.base import BacktestConfig
-
-    config = BacktestConfig(parameters={"fees": "zero"},
-        strategy_name="t",
-        symbols=["X"],
-        timeframe="1h",
-        start_date="2024-01-01",
-        end_date="2024-02-01",
-        initial_capital=10_000.0,
-        # C1: risk-off (0.0) is a hard error — the record type is pinned
-        # on an explicitly sized config instead.
-        risk_per_trade_pct=0.01,
-    )
-    record = _size_trade(
-        config=config,
-        equity=10_000.0,
-        entry_price=100.0,
-        asset_class="forex",
-        stop_loss_series=None,
-        atr_series=None,
-        entry_idx=0,
-        symbol="X",
-        trade_counter=1,
-    )
-    assert set(record) == set(_SizeRecord.__annotations__)
-    # C1: the full-equity mode is removed — the record is pinned on the
-    # risk_pct path (budget 100 on a 2.0 fallback stop → 50, capped by the
-    # 0.2 position cap to 2000/100 = 20).
-    assert record["sizing_mode"] == "risk_pct"
-    assert record["qty"] == 20.0

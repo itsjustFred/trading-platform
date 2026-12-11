@@ -49,6 +49,7 @@ export interface RunBacktestRequest {
   end: string;
   capital: number;
   risk_per_trade_pct?: number;
+  max_position_pct?: number;
   max_leverage?: number;
   modeling_resolution?: string;
   parameters?: Record<string, number | string>;
@@ -515,23 +516,30 @@ export interface BacktestStats {
   sortino: number | null;
   max_drawdown_pct: number | null;
   max_drawdown_duration: string;
-  win_rate: number;
-  profit_factor: number;
+  // null when no trades exist or the producer recorded it unmeasured; the
+  // card renders an em dash, never a coerced 0%.
+  win_rate: number | null;
+  // null when the run has trades but no losers (or the producer recorded it
+  // unmeasured); the card renders an em dash, never a red "0.00".
+  profit_factor: number | null;
   total_trades: number;
   avg_trade_pnl: number | null;
   total_return: number | null;
   avg_win: number;
   avg_loss: number;
-  best_trade: number;
-  worst_trade: number;
+  // null on a no-trade run: there is no measured extreme or expectancy (G22).
+  best_trade: number | null;
+  worst_trade: number | null;
   avg_bars_held: number;
   calmar: number | null;
-  expectancy: number;
+  expectancy: number | null;
   psr?: number | null;
   p_value?: number | null;
   // #132: equity reached zero; return ratios above are null by definition.
   ruined?: boolean;
   ruin_time?: string | null;
+  /** Why each unmeasured figure is missing, keyed by payload field name. */
+  missing_reasons?: Record<string, string>;
   [key: string]: unknown;
 }
 
@@ -601,6 +609,8 @@ export interface Service {
    * "is it still trying?". Mirrors `shared.models.Service`.
    */
   last_attempt_at?: string | null;
+  /** discord_bot rows are retired: Discord signal ingestion was removed. */
+  retired?: boolean;
   created_at: string;
 }
 
@@ -834,12 +844,16 @@ export interface LiveAccountStats {
   price_unknown_count?: number;
   total_commission?: number | null;
   commission_unknown_count?: number;
+  commission_corrupt_count?: number;
   net_pnl?: number | null;
   net_pnl_complete?: boolean;
-  current_balance: number;
-  current_equity: number;
-  max_drawdown: number;
-  max_drawdown_pct: number;
+  /** Why each null stat is missing, keyed by payload field name (G22). */
+  missing_reasons?: Record<string, string>;
+  /** null when no balance snapshots exist yet — never a measured 0 (G22). */
+  current_balance: number | null;
+  current_equity: number | null;
+  max_drawdown: number | null;
+  max_drawdown_pct: number | null;
 }
 
 export interface LiveTradeSlippage {
@@ -849,7 +863,8 @@ export interface LiveTradeSlippage {
   account_id: string;
   symbol: string;
   action: string;
-  theoretical_price: number;
+  /** null: the signal price was not stated or is not usable (G22). */
+  theoretical_price: number | null;
   /** null: the fill's price is unknown (not stated, or not derivable); never a fill at 0. */
   actual_price: number | null;
   /** observed | derived | sent_bad | absent | derived_unavailable; null for legacy rows. */
@@ -873,7 +888,8 @@ export interface LiveTradeSlippage {
   message_received_at?: string | null;
   order_submitted_at?: string | null;
   broker_ack_at?: string | null;
-  filled_qty: number;
+  /** null: the filled size was not stated or is not usable (G22). */
+  filled_qty: number | null;
   /** null: the fee is not known yet (Alpaca posts crypto fees end of day); not a zero fee. */
   commission: number | null;
   position_size?: number | null;
@@ -900,16 +916,18 @@ export interface LiveTradesResponse {
 }
 
 export interface LiveDashboardAccount extends LiveAccount {
-  current_equity: number;
-  current_balance: number;
+  /** null when no usable balance snapshot exists — unknown, not $0 (G22). */
+  current_equity: number | null;
+  current_balance: number | null;
   /** `null` when a fill price was unusable: the figure is unknown, not zero. */
   total_trades: number | null;
   total_pnl: number | null;
 }
 
 export interface LiveDashboardStrategy extends LiveDeploymentConfig {
-  capital_allocation: number;
-  account_equity: number;
+  /** null when the account's equity (or the fleet total) is unknown (G22). */
+  capital_allocation: number | null;
+  account_equity: number | null;
 }
 
 export interface LiveDashboardResponse {
@@ -917,7 +935,8 @@ export interface LiveDashboardResponse {
   accounts: LiveDashboardAccount[];
   active_strategies: LiveDashboardStrategy[];
   capital: {
-    total_equity: number;
+    /** null when any account's equity is unknown — the sum would understate (G22). */
+    total_equity: number | null;
     active_account_count: number;
     active_strategy_count: number;
   };
@@ -945,10 +964,12 @@ export interface LiveQuoteResponse {
 
 export interface LivePosition {
   symbol: string;
-  qty: number;
-  entry_price: number;
-  current_price: number;
-  unrealized_pnl: number;
+  /** null: the broker did not state a usable size/price (G22). */
+  qty: number | null;
+  entry_price: number | null;
+  current_price: number | null;
+  /** null: the broker did not state an unrealized P&L, or it was non-finite; not a measured zero. */
+  unrealized_pnl: number | null;
 }
 
 export interface LivePositionsResponse {
@@ -1015,6 +1036,8 @@ export interface BacktestListItem {
   psr?: number | null;
   p_value?: number | null;
   win_rate?: number | null;
+  /** #132: the run's equity hit zero, so its return metrics are undefined. */
+  ruined?: boolean;
   equity_mini?: number[];
 }
 
@@ -1031,6 +1054,8 @@ export interface BacktestMetadataItem {
   max_drawdown: number | null;
   trade_count: number;
   win_rate: number | null;
+  /** #132: the run's equity hit zero, so its return metrics are undefined. */
+  ruined?: boolean;
   start_date: string;
   end_date: string;
   created_at: string;
@@ -1535,16 +1560,16 @@ export interface PortfolioSummary {
   name: string;
   account_capital: number;
   strategy_count: number;
-  sharpe: number;
-  sharpe_ratio?: number;
-  total_return?: number;
-  cagr: number;
-  max_drawdown?: number;
-  max_drawdown_pct?: number;
-  win_rate?: number;
+  sharpe: number | null;
+  sharpe_ratio?: number | null;
+  total_return?: number | null;
+  cagr: number | null;
+  max_drawdown?: number | null;
+  max_drawdown_pct?: number | null;
+  win_rate?: number | null;
   trade_count?: number;
-  net_profit: number;
-  net_profit_pct?: number;
+  net_profit: number | null;
+  net_profit_pct?: number | null;
   psr?: number | null;
   p_value?: number | null;
   equity_mini?: number[];
@@ -1658,13 +1683,14 @@ export interface PortfolioContribution {
   drawdown_contribution: number;
   drawdown_contribution_pct: number;
   trade_count: number;
-  win_rate: number;
+  win_rate: number | null;
   wins: number;
-  sharpe_ratio?: number;
-  psr?: number;
-  p_value?: number;
-  max_drawdown?: number;
-  cagr?: number;
+  sharpe_ratio?: number | null;
+  psr?: number | null;
+  p_value?: number | null;
+  max_drawdown?: number | null;
+  cagr?: number | null;
+  total_return?: number | null;
   pnl_total: number;
   pnl_contribution: number;
   pnl_contribution_pct: number;
@@ -1696,6 +1722,18 @@ export interface DukascopyGenesisResponse {
   >;
 }
 
+export interface DukascopyInstrument {
+  symbol: string;
+  name: string;
+  asset_class: string;
+  start_tick: string | null;
+}
+
+export interface DukascopyInstrumentsResponse {
+  source: string;
+  instruments: DukascopyInstrument[];
+}
+
 export interface DataCategorySummary {
   name: string;
   symbol_count: number;
@@ -1703,6 +1741,19 @@ export interface DataCategorySummary {
   total_size_mb: number;
   start?: string | null;
   end?: string | null;
+}
+
+/** Per-source breakdown of a (possibly merged) symbol+timeframe entry (#514). */
+export interface DataSourceDetail {
+  source: string;
+  path: string;
+  files?: string[];
+  file_count?: number;
+  rows?: number | null;
+  start?: string | null;
+  end?: string | null;
+  size_mb?: number;
+  asset_class?: string;
 }
 
 export interface DataSymbolEntry {
@@ -1713,6 +1764,18 @@ export interface DataSymbolEntry {
   start?: string | null;
   end?: string | null;
   source: string;
+  /** Every manifest source backing this (symbol, timeframe) group. */
+  sources?: string[];
+  /** Per-source range/rows/path breakdown for multi-source entries. */
+  source_details?: DataSourceDetail[];
+  /** Parquet column names, e.g. bid_open/ask_open for two-sided Dukascopy files. */
+  columns?: string[];
+  asset_class?: string;
+  asset_classes?: string[];
+  row_count?: number;
+  files?: string[];
+  file_count?: number;
+  segments?: Array<Record<string, unknown>>;
   repo?: boolean;
   last_updated?: string | null;
   validation?: {

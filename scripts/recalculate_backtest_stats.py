@@ -9,7 +9,7 @@ from typing import Any
 
 # --- import-origin guard ---
 # `shared` must resolve to this checkout, not the installed package. The mechanism lives in
-# scripts/_import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
+# scripts/import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
 # the repo root, which would repair `import shared` and defeat the guard - so a direct run is
 # refused (exit 2) instead of mutating another tree's schema. See
 # tests/test_script_import_origin.py; run as:
@@ -20,7 +20,7 @@ from pathlib import Path as _path
 _scripts_dir = str(_path(__file__).resolve().parent)
 if _scripts_dir not in _sys.path:
     _sys.path.insert(0, _scripts_dir)
-import _import_origin as _guard
+import import_origin as _guard
 
 _guard.ensure_own_checkout("recalculate_backtest_stats")
 # --- end import-origin guard ---
@@ -31,13 +31,9 @@ _guard.ensure_own_checkout("recalculate_backtest_stats")
 import shared  # noqa: F401
 from runner.stats import compute_stats_for_result
 from shared.atomic_io import write_text_atomically
+from shared.backtest_store import list_backtest_ids, load_backtest_result, save_result_to_sqlite
 from shared.constants import DATA_DIR
-from shared.database import (
-    init_db,
-    list_backtest_ids,
-    load_backtest_result,
-    save_result_to_sqlite,
-)
+from shared.db.core import init_db
 
 
 def _iter_json_backtests(backtests_dir: Path) -> list[Path]:

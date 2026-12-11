@@ -27,7 +27,9 @@ import pytest
 
 from live_runner.ctrader_adapter import CTraderLiveAdapter
 from risk.models import TradeSignal
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
+from tests.builders import make_live_deployment, make_live_signal
 from tests.conftest import seed_live_deployments
 
 T0 = datetime(2026, 7, 15, 10, 0, 0, tzinfo=timezone.utc)
@@ -41,12 +43,15 @@ DEP_2 = "22222222-2222-4222-8222-bbbbbbbbbbbb"
 @pytest.fixture
 def database(isolated_db):
     db = isolated_db[0]
-    seed_live_deployments(db, [DEP_1, DEP_2])
+    # The cTrader adapter under test claims account_config_id "acc-1": its
+    # signals must live on a deployment of THAT account or #429's
+    # foreign-order guard refuses the fill.
+    seed_live_deployments(db, [DEP_1, DEP_2], account_id="acc-1")
     return db
 
 
 def _persist_signal(database, *, deployment_id: str = DEP_1, broker_order_id: str = "") -> str:
-    signal = LiveSignal(
+    signal = make_live_signal(
         deployment_id=deployment_id,
         symbol="EURUSD",
         action="buy",
@@ -85,7 +90,7 @@ def _execution(
 def _rows(database) -> list[tuple[str | None, int | None, float]]:
     import sqlite3
 
-    conn = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         return list(
             conn.execute(
@@ -157,7 +162,7 @@ def test_c19a_cumulative_path_also_prefers_the_broker_fill_id(database) -> None:
 
 def test_c19b_safe_same_instant_in_any_zone_or_awareness_is_one_key() -> None:
     """SAFE: a content-derived key already collapses naive-UTC, aware-UTC and offset spellings."""
-    from shared.database import _auto_execution_dedupe_key
+    from live_runner.ledger.store import _auto_execution_dedupe_key
 
     signal_id = str(uuid4())
     instant = datetime(2026, 7, 15, 10, 0, 0, 123000, tzinfo=timezone.utc)
@@ -175,7 +180,7 @@ def test_c19b_safe_same_instant_in_any_zone_or_awareness_is_one_key() -> None:
 
 def test_c19b_distinct_instants_are_never_merged_by_normalisation() -> None:
     """Normalisation must not truncate: two fills a microsecond apart are two fills."""
-    from shared.database import _auto_execution_dedupe_key
+    from live_runner.ledger.store import _auto_execution_dedupe_key
 
     signal_id = str(uuid4())
     a = _auto_execution_dedupe_key(_execution(signal_id, timestamp=T0))
@@ -249,6 +254,9 @@ def _alpaca_capture(monkeypatch):
     # order ids they use name no persisted signal, so the stream's
     # unknown-signal guard would flag them instead of reaching the pipeline.
     monkeypatch.setattr(module, "get_live_signal_metadata", lambda _sid: {})
+    monkeypatch.setattr(
+        module, "get_live_signal_account_id", lambda _sid: adapter.account_id
+    )
 
     def _capture_cumulative(execution: LiveExecution, cumulative_qty: float) -> float:
         saved.append((execution, cumulative_qty))
@@ -326,7 +334,7 @@ def test_c19b_alpaca_timestamp_fallback_key_keeps_microsecond_precision(monkeypa
 
 def test_c19a_alpaca_fallback_key_keeps_sub_cent_cumulative_distinct() -> None:
     """Fractional cumulative quantities below a cent must stay distinct fills."""
-    from live_runner.alpaca_adapter import _alpaca_fill_dedupe_key
+    from live_runner.ledger.writer import alpaca_fill_dedupe_key as _alpaca_fill_dedupe_key
 
     keys = {
         _alpaca_fill_dedupe_key(
@@ -376,7 +384,7 @@ def test_alpaca_execution_id_is_still_the_preferred_key(monkeypatch) -> None:
 
 
 def _deployment(deployment_id: str = DEP_1) -> LiveDeploymentConfig:
-    return LiveDeploymentConfig(
+    return make_live_deployment(
         id=deployment_id,
         strategy_name="demo",
         account_id="fixture-account",
@@ -396,7 +404,7 @@ def _live_signal(
     entry: float = 1.1,
     stamp: Any = "2026-07-15T10:00:00+00:00",
 ) -> LiveSignal:
-    from live_runner.daemon import _trade_signal_to_live_signal
+    from live_runner.daemon import trade_signal_to_live_signal
 
     trade = TradeSignal(
         action=action,
@@ -407,7 +415,7 @@ def _live_signal(
         timeframe="1h",
         metadata={"signal_timestamp": stamp},
     )
-    return _trade_signal_to_live_signal(trade, _deployment(deployment_id))
+    return trade_signal_to_live_signal(trade, _deployment(deployment_id))
 
 
 def test_c18_safe_entry_exit_reentry_with_new_producer_stamps_are_three_signals(database) -> None:
@@ -433,7 +441,7 @@ def test_c18_safe_same_event_in_two_deployments_is_two_signals(database) -> None
 
 def test_c18_safe_every_keyed_field_separates_signals() -> None:
     """SAFE: price, action, SL/TP, timeframe and stamp each change the key."""
-    from live_runner.daemon import _trade_signal_to_live_signal
+    from live_runner.daemon import trade_signal_to_live_signal
 
     def _key(**override: Any) -> str:
         fields: dict[str, Any] = dict(
@@ -446,7 +454,7 @@ def test_c18_safe_every_keyed_field_separates_signals() -> None:
             metadata={"signal_timestamp": "2026-07-15T10:00:00+00:00"},
         )
         fields.update(override)
-        live = _trade_signal_to_live_signal(TradeSignal(**fields), _deployment())
+        live = trade_signal_to_live_signal(TradeSignal(**fields), _deployment())
         return str(live.metadata["idempotency_key"])
 
     keys = {
@@ -496,7 +504,7 @@ def test_c18_distinct_instants_are_not_merged_by_stamp_normalisation() -> None:
 
 def test_c18_symbol_case_variant_is_one_key() -> None:
     """A redelivery spelling the symbol in another case is the same producer event."""
-    from live_runner.daemon import _trade_signal_to_live_signal
+    from live_runner.daemon import trade_signal_to_live_signal
 
     keys = set()
     for symbol in ("EURUSD", "Eurusd", "eurusd"):
@@ -509,7 +517,7 @@ def test_c18_symbol_case_variant_is_one_key() -> None:
             timeframe="1h",
             metadata={"signal_timestamp": "2026-07-15T10:00:00+00:00"},
         )
-        keys.add(_trade_signal_to_live_signal(trade, _deployment()).metadata["idempotency_key"])
+        keys.add(trade_signal_to_live_signal(trade, _deployment()).metadata["idempotency_key"])
     assert len(keys) == 1, keys
 
 
@@ -552,7 +560,7 @@ def test_c18_identical_event_replayed_is_swallowed_loudly(database, caplog) -> N
     first = database.save_live_signal(_live_signal(action="buy"))
     database.save_live_signal(_live_signal(action="sell", stamp="2026-07-15T11:00:00+00:00"))
 
-    with caplog.at_level(logging.WARNING, logger="shared.database"):
+    with caplog.at_level(logging.WARNING, logger="trading.database"):
         replay = database.save_live_signal(_live_signal(action="buy"))
 
     assert replay == (first[0], False)
@@ -776,7 +784,7 @@ def test_c2_safe_a_capped_out_deal_is_healed_by_reconciliation_not_doubled(datab
 def _commissions(database) -> list[float | None]:
     import sqlite3
 
-    conn = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         return [
             row[0]
@@ -839,7 +847,7 @@ def test_c2_a_dedupe_key_owned_by_another_signal_is_never_amended(database, capl
         _execution(first, qty=1.0, dedupe_key=key, broker_fill_id=5150), 1.0
     ) == pytest.approx(1.0)
 
-    with caplog.at_level(logging.ERROR, logger="shared.database"):
+    with caplog.at_level(logging.ERROR, logger="trading.database"):
         grown = database.save_live_execution_up_to_cumulative(
             _execution(second, qty=3.0, dedupe_key=key, broker_fill_id=5150), 3.0
         )
@@ -860,7 +868,7 @@ def test_c2_plain_insert_with_a_key_owned_by_another_signal_is_reported(database
     key = "ctrader:deal:5151"
 
     assert database.save_live_execution(_execution(first, dedupe_key=key)) is True
-    with caplog.at_level(logging.ERROR, logger="shared.database"):
+    with caplog.at_level(logging.ERROR, logger="trading.database"):
         assert database.save_live_execution(_execution(second, dedupe_key=key)) is False
 
     assert len(_rows(database)) == 1
@@ -874,7 +882,7 @@ def test_c2_safe_same_key_same_signal_is_still_a_plain_redelivery(database, capl
     signal_id = _persist_signal(database)
     key = "ctrader:deal:5152"
     assert database.save_live_execution(_execution(signal_id, dedupe_key=key)) is True
-    with caplog.at_level(logging.ERROR, logger="shared.database"):
+    with caplog.at_level(logging.ERROR, logger="trading.database"):
         assert database.save_live_execution(_execution(signal_id, dedupe_key=key)) is False
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
@@ -925,7 +933,9 @@ def test_a_key_owned_by_another_signal_is_refused_on_the_unique_constraint_race(
     """
     from uuid import uuid4
 
-    from shared.database import LiveExecutionModel, _insert_live_execution_locked, init_db
+    from live_runner.ledger.store import _insert_live_execution_locked
+    from shared.db.core import init_db
+    from shared.db.live_models import LiveExecutionModel
 
     init_db()
     signal_id_1 = _persist_signal(database, deployment_id=DEP_1)
@@ -944,7 +954,7 @@ def test_a_key_owned_by_another_signal_is_refused_on_the_unique_constraint_race(
         dedupe_key=key,
         broker_fill_id=None,
     )
-    from shared.database import get_session
+    from shared.db.core import get_session
     with get_session() as session:
         assert _insert_live_execution_locked(session, exec1) is True
 
@@ -978,7 +988,7 @@ def test_a_key_owned_by_another_signal_is_refused_on_the_unique_constraint_race(
             return real_exec(*args, **kwargs)
 
         session.exec = _first_lookup_misses  # type: ignore[method-assign]
-        with caplog.at_level(logging.ERROR, logger="shared.database"):
+        with caplog.at_level(logging.ERROR, logger="trading.database"):
             result = _insert_live_execution_locked(session, exec2)
         assert calls["n"] == 2  # pre-check (forced miss) + the post-IntegrityError re-query
         assert result is False
@@ -1023,7 +1033,9 @@ def test_a_key_owned_by_another_signal_is_refused_before_the_insert(database, ca
     """
     from uuid import uuid4
 
-    from shared.database import LiveExecutionModel, _insert_live_execution_locked, init_db
+    from live_runner.ledger.store import _insert_live_execution_locked
+    from shared.db.core import init_db
+    from shared.db.live_models import LiveExecutionModel
 
     init_db()
     signal_id_1 = _persist_signal(database, deployment_id=DEP_1)
@@ -1042,7 +1054,7 @@ def test_a_key_owned_by_another_signal_is_refused_before_the_insert(database, ca
         dedupe_key=key,
         broker_fill_id=None,
     )
-    from shared.database import get_session
+    from shared.db.core import get_session
     with get_session() as session:
         assert _insert_live_execution_locked(session, exec1) is True
 
@@ -1075,7 +1087,7 @@ def test_a_key_owned_by_another_signal_is_refused_before_the_insert(database, ca
             return real_exec(*args, **kwargs)
 
         session.exec = _first_lookup_misses  # type: ignore[method-assign]
-        with caplog.at_level(logging.ERROR, logger="shared.database"):
+        with caplog.at_level(logging.ERROR, logger="trading.database"):
             result = _insert_live_execution_locked(session, exec2)
         assert calls["n"] == 2  # pre-check (forced miss) + the post-IntegrityError re-query
         assert result is False

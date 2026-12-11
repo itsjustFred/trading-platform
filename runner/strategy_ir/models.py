@@ -97,7 +97,7 @@ class RawExpressionLanguage(str, Enum):
 class EngineHint(str, Enum):
     """Preferred target engine for deterministic codegen."""
 
-    VECTORBT = "vectorbt"
+    NATIVE = "native"
     PYNECORE = "pynecore"
     LEAN = "lean"
     UNKNOWN = "unknown"

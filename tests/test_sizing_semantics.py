@@ -23,8 +23,9 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from runner.engines._shared import resolve_max_position_exposure_pct
 from runner.engines.base import BacktestConfig
-from runner.engines.vectorbt_adapter import _resolve_max_position_exposure_pct
+from tests.builders import make_backtest_config
 from tests.helpers import with_zero_fees
 
 # ─── BacktestConfig field semantics ─────────────────────────────────────────
@@ -41,7 +42,7 @@ class TestBacktestConfigField:
             "end_date": "2024-01-31",
         }
         payload.update(overrides)
-        return BacktestConfig(**with_zero_fees(payload))
+        return make_backtest_config(**with_zero_fees(payload))
 
     def test_new_field_is_the_canonical_name(self):
         config = self._config(max_position_exposure_pct=0.75)
@@ -87,36 +88,25 @@ class TestBacktestConfigField:
         assert "max_position_pct" not in BacktestConfig.model_fields
 
 
-# ─── Helper rename (vectorbt adapter, imported by pynecore) ─────────────────
+# ─── Shared sizing-cap helper ──────────────────────────────────────────────
 
 
 class TestResolveHelperRename:
     def test_new_helper_name_is_canonical(self):
-        assert _resolve_max_position_exposure_pct(None, "unknown") == 0.20
-        assert _resolve_max_position_exposure_pct(None, "equities") == 1.0
-        assert _resolve_max_position_exposure_pct(0.3, "equities") == 0.3
+        assert resolve_max_position_exposure_pct(None, "unknown") == 1.0
+        assert resolve_max_position_exposure_pct(None, "equities") == 1.0
+        assert resolve_max_position_exposure_pct(0.3, "equities") == 0.3
 
-    def test_deprecated_helper_alias_keeps_working_and_warns(self):
-        from runner.engines import vectorbt_adapter
+    def test_every_equity_spelling_sizes_at_full_exposure(self):
+        """The exposure cap must recognise the same spellings slippage does.
 
-        with pytest.deprecated_call():
-            resolved = vectorbt_adapter._resolve_max_position_pct(0.3, "unknown")
-        assert resolved == 0.3
-
-    def test_persisted_risk_math_key_stays_max_position_pct(self):
-        """Artifact-key stability: the emitted keys in
-        ``trade.meta["risk_math"]`` must keep the historical spelling
-        (frontend ``TradeRiskMath`` + SQLite fallback read it), even though the
-        config field was renamed in 16-E. The canonical
-        ``max_position_exposure_pct`` spelling is emitted ALONGSIDE (PM-2
-        sizing-record viewer contract) — never instead of — the legacy key."""
-        import inspect
-
-        from runner.engines import vectorbt_adapter
-
-        source = inspect.getsource(vectorbt_adapter._process_symbol)
-        assert '"max_position_pct":' in source
-        assert '"max_position_exposure_pct":' in source
+        ``"stock"`` is a canonical manifest spelling
+        (``shared.venue_calendar.US_EQUITY_ASSET_CLASSES``); missing it here
+        silently sized equity positions at the 20% non-equity cap — a 5x
+        undersize on the money path.
+        """
+        for spelling in ("equity", "equities", "stock", "stocks", "etf", "etfs"):
+            assert resolve_max_position_exposure_pct(None, spelling) == 1.0, spelling
 
 
 # ─── CLI flag alias ─────────────────────────────────────────────────────────
@@ -125,7 +115,7 @@ class TestResolveHelperRename:
 class TestCliFlagAlias:
     # Required arguments per subcommand so parse_args() reaches the sizing flags.
     _REQUIRED: dict[str, list[str]] = {
-        "run": ["--engine", "vectorbt", "--strategy", "strategies/demo.py"],
+        "run": ["--engine", "native", "--strategy", "strategies/demo.py"],
         "walkforward": [
             "--strategy",
             "demo",
@@ -193,7 +183,7 @@ class TestCliFlagAlias:
 
 
 class _CaptureEngine:
-    name = "vectorbt"
+    name = "native"
 
     def __init__(self) -> None:
         self.captured: dict[str, object] = {}
@@ -210,7 +200,7 @@ class _CaptureEngine:
             meta=BacktestMeta(
                 id="sizing-demo",
                 created_at="2026-03-09T10:00:00Z",
-                engine="vectorbt",
+                engine="native",
                 strategies=[config.strategy_name],
                 backtest_start=config.start_date,
                 backtest_end=config.end_date,
@@ -231,17 +221,18 @@ class _CaptureEngine:
 class TestCliRunWiring:
     def _run_cmd(self, monkeypatch, tmp_path: Path, flag: list[str]) -> dict[str, object]:
         import runner.cli as runner_cli
+        import shared.backtest_store as backtest_store
 
         engine = _CaptureEngine()
         monkeypatch.setattr(runner_cli, "get_engine", lambda _: engine)
         monkeypatch.setattr(runner_cli, "ensure_backtest_data", lambda **_kwargs: [])
-        monkeypatch.setattr(runner_cli, "save_result_to_sqlite", lambda _result: None)
+        monkeypatch.setattr(backtest_store, "save_result_to_sqlite", lambda _result: None)
 
         args = runner_cli.build_parser().parse_args(
             [
                 "run",
                 "--engine",
-                "vectorbt",
+                "native",
                 "--strategy",
                 "strategies/demo.py",
                 "--symbols",
@@ -296,7 +287,7 @@ class TestNativeEngineExposureWiring:
             "parameters": {},
         }
         payload.update(overrides)
-        return TradeEngine(BacktestConfig(**with_zero_fees(payload)), symbol="X")
+        return TradeEngine(make_backtest_config(**with_zero_fees(payload)), symbol="X")
 
     def test_exposure_flag_caps_per_position_notional(self):
         from risk.config import RiskConfig
@@ -346,7 +337,10 @@ class TestNativeEngineExposureWiring:
         assert sized.position_size == pytest.approx(200.0)
 
     def test_native_leverage_above_one_is_independent_of_risk_model_cap(self):
-        engine = self._engine(max_leverage=2.0)
+        # Improvement-run N01: notional above 100% of equity requires an
+        # explicit max_position_exposure_pct — the unset default is now the
+        # shared 1.0 cap, so leverage > 1x is opt-in on the backtest path too.
+        engine = self._engine(max_position_exposure_pct=2.0, max_leverage=2.0)
         shares = engine._calculate_position_size(
             entry_price=100.0,
             stop_loss_price=99.9,

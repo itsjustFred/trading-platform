@@ -25,10 +25,11 @@ import live_runner.daemon as daemon
 from live_runner.base_adapter import BaseLiveAdapter, LiveQuote
 from risk.config import RiskConfig
 from shared.models import LiveDeploymentConfig, LiveSignal
+from tests.builders import make_live_deployment, make_live_signal
 
 
 def _deployment(**settings: Any) -> LiveDeploymentConfig:
-    return LiveDeploymentConfig(
+    return make_live_deployment(
         id=str(uuid4()),
         strategy_name="demo",
         account_id="acc-1",
@@ -42,7 +43,7 @@ def _deployment(**settings: Any) -> LiveDeploymentConfig:
 
 
 def _signal(metadata: dict, *, action: str = "buy", price: float = 100.0) -> LiveSignal:
-    return LiveSignal(
+    return make_live_signal(
         deployment_id="dep-1",
         symbol="AAPL",
         action=action,
@@ -59,6 +60,9 @@ def _size(signal: LiveSignal, deployment: LiveDeploymentConfig, **kwargs: Any) -
 
 @dataclass
 class _Broker(BaseLiveAdapter):
+
+    async def disconnect(self) -> None:
+        return None
     positions: list[dict[str, Any]] = field(default_factory=list)
     submitted: list[tuple[LiveSignal, float | None]] = field(default_factory=list)
 
@@ -94,17 +98,6 @@ class _Broker(BaseLiveAdapter):
 # ── one live sizing entry point ───────────────────────────────────────────────
 
 
-def test_there_is_no_second_live_sizing_entry_point():
-    """risk.live keeps the shared resolver; sizing lives in the daemon only."""
-    import risk
-    import risk.live
-
-    assert not hasattr(risk.live, "size_live_signal")
-    assert "size_live_signal" not in risk.__all__
-    assert not hasattr(risk, "size_live_signal")
-    assert callable(risk.live.resolve_live_levels)
-
-
 # ── moved from test_live_risk_sizing.py ───────────────────────────────────────
 
 
@@ -115,26 +108,33 @@ def test_sizing_sets_qty_and_risk_figures_for_valid_risk():
 
     sized = _size(signal, deployment)
 
-    # 1 % of 10k = 100 risk / distance 2 = 50, capped by the 20 % notional
-    # bound (2000 / 100 = 20).
-    assert sized.metadata["qty"] == pytest.approx(20.0)
-    assert sized.metadata["explicit_qty"] == pytest.approx(20.0)
+    # 1 % of 10k = 100 risk / distance 2 = 50; the default 100 % notional
+    # bound (10_000 / 100 = 100) does not bind.
+    assert sized.metadata["qty"] == pytest.approx(50.0)
+    assert sized.metadata["explicit_qty"] == pytest.approx(50.0)
     # #84: realised risk at the stop, not the policy budget.
-    assert sized.metadata["risk_amount"] == pytest.approx(40.0)
-    assert sized.metadata["risk_percent"] == pytest.approx(0.004)
+    assert sized.metadata["risk_amount"] == pytest.approx(100.0)
+    assert sized.metadata["risk_percent"] == pytest.approx(0.01)
     assert sized.metadata["risk_reward_ratio"] == pytest.approx(2.0)
     assert sized.metadata["risk_timeframe"] == "1h"
     assert sized.metadata["resolved_stop_loss"] == pytest.approx(98.0)
 
 
 def test_sizing_blocks_when_max_positions_reached():
-    """Was test_size_live_signal_blocks_when_max_positions_reached."""
+    """Was test_size_live_signal_blocks_when_max_positions_reached.
+
+    #422: the account-wide cap refuses with a named PositionLimitError
+    (scope/count/limit) instead of the engine's anonymous zero-size result.
+    """
     deployment = _deployment(max_positions=1)
     signal = _signal({"stop_loss": 98.0})
 
-    sized = _size(signal, deployment, current_positions=1)
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _size(signal, deployment, current_positions=1)
 
-    assert sized.metadata["qty"] == 0.0
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count == 1
+    assert excinfo.value.limit == 1
 
 
 def test_sizing_ignores_payload_position_count_in_favour_of_broker_truth():
@@ -142,10 +142,11 @@ def test_sizing_ignores_payload_position_count_in_favour_of_broker_truth():
     deployment = _deployment(max_positions=1)
     signal = _signal({"stop_loss": 98.0, "current_positions": 0, "current_exposure": 0.0})
 
-    sized = _size(signal, deployment, current_positions=1)
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        _size(signal, deployment, current_positions=1)
 
-    assert sized.metadata["qty"] == 0.0
-    assert sized.metadata["current_positions"] == 1
+    assert excinfo.value.scope == "account"
+    assert excinfo.value.count == 1
 
 
 def test_trusted_exposure_parameter_wins_over_payload_exposure():
@@ -219,7 +220,6 @@ def test_exit_only_close_takes_broker_qty_and_ignores_payload_quantities(monkeyp
     # broker position of 7), never a payload quantity.
     for name, value in (
         ("get_account_net_filled_qty_by_deployment", lambda a, s: {str(deployment.id): 7.0}),
-        ("get_live_deployment_net_filled_qty", lambda d, s: 7.0),
         ("list_live_deployment_unfilled_exit_orders", lambda d, s: []),
         ("list_account_unfilled_exit_orders", lambda a, s, **k: []),
     ):

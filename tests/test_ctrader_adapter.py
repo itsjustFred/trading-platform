@@ -12,9 +12,12 @@ from live_runner.ctrader_adapter import (
     CTraderApiError,
     CTraderAuthTerminalError,
     CTraderLiveAdapter,
+    CTraderUnknownOutcomeError,
     _is_already_logged_in_error,
     _is_terminal_auth_error,
 )
+from live_runner.ledger import writer as ledger_writer
+from shared.db import core as _db_core
 from shared.money import MoneyParseError
 
 
@@ -142,6 +145,35 @@ def test_load_openapi_types_installs_connection_scoped_protocol(monkeypatch) -> 
     assert first._send_queue is not second._send_queue
 
 
+def test_load_openapi_types_rejects_a_classification_set_naming_a_missing_member(
+    monkeypatch,
+) -> None:
+    """The load-time check must fire when an explicit set names a member the
+    loaded enum does not have.
+
+    Without it a renamed or future member would only surface at request time -
+    every event failing closed, or worse, a refusal passing as success. The
+    reactor install is stubbed exactly like the protocol test above; the real
+    ``ctrader_open_api`` messages are what make the member check meaningful.
+    """
+    from live_runner import ctrader_adapter as module
+
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+    adapter._client_class = None
+    adapter._loop = object()
+    monkeypatch.setattr(module, "_ensure_asyncio_twisted_reactor", lambda _loop: None)
+    monkeypatch.setattr(
+        module,
+        "_REJECTION_EXECUTION_TYPES",
+        module._REJECTION_EXECUTION_TYPES | {"ORDER_AMEND_REJECTED"},
+    )
+
+    with pytest.raises(RuntimeError, match="cannot classify"):
+        adapter._load_openapi_types()
+
+
 def test_upstream_tcp_protocol_layout_is_pinned() -> None:
     """Fail loudly if a ctrader-open-api upgrade changes the send internals.
 
@@ -194,6 +226,28 @@ def _wire_payload(ProtoMessage, payload):
     return ProtoMessage(
         payload=payload.SerializeToString(), payloadType=payload.payloadType
     )
+
+
+def _varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        bits = value & 0x7F
+        value >>= 7
+        out.append(bits | 0x80 if value else bits)
+        if not value:
+            return bytes(out)
+
+
+def _disconnect_event_without_account_id(ProtoMessage, payload_type: int):
+    """Real wire bytes for ``ProtoOAAccountDisconnectEvent`` with
+    ``ctidTraderAccountId`` ABSENT.
+
+    The field is proto2-required, so ``SerializeToString`` refuses to emit a
+    message that never set it - but the broker can still send those bytes and
+    python protobuf decodes them with the field reading back as ``0``. Only
+    field 1 (``payloadType``, varint) is encoded here.
+    """
+    return ProtoMessage(payload=b"\x08" + _varint(payload_type), payloadType=payload_type)
 
 
 def test_on_message_drops_events_for_a_different_account(caplog) -> None:
@@ -323,6 +377,2006 @@ def test_on_message_accepts_error_res_without_account_id(caplog) -> None:
 
     assert any("API error response" in record.getMessage() for record in caplog.records)
     assert not any("different account" in record.getMessage() for record in caplog.records)
+
+
+class _StubRefreshTokenReq:
+    def __init__(self) -> None:
+        self.refreshToken = ""
+
+
+class _StubRefreshTokenRes:
+    accessToken = "new_access"
+    refreshToken = "new_refresh"
+    expiresIn = 2628000
+
+
+class _StubAccountAuthReq:
+    def __init__(self) -> None:
+        self.ctidTraderAccountId = 0
+        self.accessToken = ""
+
+
+class _StubAccountAuthRes:
+    pass
+
+
+def _lifecycle_event_adapter(account_id: int = 46736452):
+    """Adapter wired for the server lifecycle events with real proto classes."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountDisconnectEvent,
+        ProtoOAAccountsTokenInvalidatedEvent,
+    )
+
+    adapter, client, ProtoMessage = _real_proto_message_adapter(account_id)
+    adapter._account_disconnect_payload_type = ProtoOAAccountDisconnectEvent().payloadType
+    adapter._accounts_token_invalidated_payload_type = (
+        ProtoOAAccountsTokenInvalidatedEvent().payloadType
+    )
+    adapter._connected = True
+    adapter._authenticated = True
+    adapter._connected_event.set()
+    return adapter, client, ProtoMessage
+
+
+def _assert_session_dropped_for_reconnect(adapter) -> None:
+    """Both lifecycle events must leave nothing that can submit on the dead session."""
+    assert adapter._client is None
+    assert adapter._connected is False
+    assert adapter._authenticated is False
+    assert adapter._connected_event.is_set() is False
+    assert adapter._terminal_auth_failure_reason == ""
+    assert adapter._terminal_auth_failure_code == ""
+
+
+def test_on_message_account_disconnect_event_drops_session_for_reconnect(caplog) -> None:
+    """A server-side account disconnect is transient: the session state is
+    dropped so the next ``connect()`` re-authenticates, and no terminal auth
+    latch is set."""
+    import logging
+
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountDisconnectEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+
+    with caplog.at_level(logging.WARNING, logger="trading.live-runner"):
+        adapter._on_message(
+            client,
+            _wire_payload(
+                ProtoMessage,
+                ProtoOAAccountDisconnectEvent(ctidTraderAccountId=46736452),
+            ),
+        )
+
+    _assert_session_dropped_for_reconnect(adapter)
+    assert any(
+        "disconnect" in record.getMessage().lower() for record in caplog.records
+    )
+
+
+def test_on_message_account_disconnect_event_ignores_foreign_account(caplog) -> None:
+    """A disconnect event naming another account must not touch this session."""
+    import logging
+
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountDisconnectEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+
+    with caplog.at_level(logging.DEBUG, logger="trading.live-runner"):
+        adapter._on_message(
+            client,
+            _wire_payload(
+                ProtoMessage,
+                ProtoOAAccountDisconnectEvent(ctidTraderAccountId=11111111),
+            ),
+        )
+
+    assert adapter._client is client
+    assert adapter._connected is True
+    assert adapter._authenticated is True
+    assert any(
+        record.levelname == "DEBUG" and "different account" in record.getMessage()
+        for record in caplog.records
+    )
+    assert not any(
+        record.levelname == "WARNING" and "disconnect" in record.getMessage().lower()
+        for record in caplog.records
+    )
+
+
+def test_on_message_accounts_token_invalidated_event_drops_session(caplog) -> None:
+    """A server-side token invalidation drops the authenticated session so the
+    next connect re-auths through the existing refresh flow."""
+    import logging
+
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountsTokenInvalidatedEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+
+    with caplog.at_level(logging.WARNING, logger="trading.live-runner"):
+        adapter._on_message(
+            client,
+            _wire_payload(
+                ProtoMessage,
+                ProtoOAAccountsTokenInvalidatedEvent(
+                    ctidTraderAccountIds=[46736452],
+                    reason="token revoked",
+                ),
+            ),
+        )
+
+    _assert_session_dropped_for_reconnect(adapter)
+    assert any(
+        "token revoked" in record.getMessage() for record in caplog.records
+    )
+
+
+def test_on_message_accounts_token_invalidated_event_ignores_foreign_accounts(
+    caplog,
+) -> None:
+    """A token-invalidation event that does not name this account is ignored."""
+    import logging
+
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountsTokenInvalidatedEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+
+    with caplog.at_level(logging.DEBUG, logger="trading.live-runner"):
+        adapter._on_message(
+            client,
+            _wire_payload(
+                ProtoMessage,
+                ProtoOAAccountsTokenInvalidatedEvent(
+                    ctidTraderAccountIds=[11111111, 22222222],
+                    reason="token revoked",
+                ),
+            ),
+        )
+
+    assert adapter._client is client
+    assert adapter._connected is True
+    assert adapter._authenticated is True
+    assert any(
+        record.levelname == "DEBUG" and "different account" in record.getMessage()
+        for record in caplog.records
+    )
+    assert not any(
+        record.levelname == "WARNING" and "invalidated" in record.getMessage().lower()
+        for record in caplog.records
+    )
+
+
+def test_on_message_accounts_token_invalidated_event_without_account_ids_fails_closed(
+    caplog,
+) -> None:
+    """An invalidation event that names no account cannot be proven foreign;
+    the safe direction is to drop the session and re-auth."""
+    import logging
+
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountsTokenInvalidatedEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+
+    with caplog.at_level(logging.WARNING, logger="trading.live-runner"):
+        adapter._on_message(
+            client,
+            _wire_payload(
+                ProtoMessage,
+                ProtoOAAccountsTokenInvalidatedEvent(reason="token revoked"),
+            ),
+        )
+
+    _assert_session_dropped_for_reconnect(adapter)
+
+
+def _stub_successful_reconnect(adapter, monkeypatch) -> list[str]:
+    """Wire ``connect()`` to a fake transport that authenticates immediately."""
+    calls: list[str] = []
+
+    client = SimpleNamespace(running=False)
+
+    def start_service() -> None:
+        client.running = True
+        adapter._on_connected(client)
+
+    client.startService = start_service
+
+    async def authenticate() -> None:
+        calls.append("authenticate")
+        adapter._authenticated = True
+        adapter._symbol_name_to_id = {"EURUSD": 1}
+
+    async def reconcile(*, max_signals: int = 200) -> int:
+        calls.append("reconcile")
+        return 0
+
+    monkeypatch.setattr(adapter, "_load_openapi_types", lambda: None)
+    monkeypatch.setattr(adapter, "_create_client", lambda: client)
+    monkeypatch.setattr(adapter, "_authenticate", authenticate)
+    monkeypatch.setattr(adapter, "reconcile_executions", reconcile)
+    return calls
+
+
+def test_connect_after_disconnect_event_reauthenticates(monkeypatch) -> None:
+    """The transient disconnect must be recovered by the ordinary connect
+    path: fresh transport, ``_authenticate`` re-run, session restored."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountDisconnectEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+    calls = _stub_successful_reconnect(adapter, monkeypatch)
+
+    adapter._on_message(
+        client,
+        _wire_payload(
+            ProtoMessage,
+            ProtoOAAccountDisconnectEvent(ctidTraderAccountId=46736452),
+        ),
+    )
+    _assert_session_dropped_for_reconnect(adapter)
+
+    asyncio.run(adapter.connect())
+
+    assert calls == ["authenticate", "reconcile"]
+    assert adapter._authenticated is True
+    assert adapter._connected is True
+    assert adapter._client is not None
+
+
+def test_connect_after_token_invalidation_reauthenticates(monkeypatch) -> None:
+    """After a token-invalidation event the next connect() re-auths through
+    the same path; the refresh itself happens inside account-auth recovery."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountsTokenInvalidatedEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+    calls = _stub_successful_reconnect(adapter, monkeypatch)
+
+    adapter._on_message(
+        client,
+        _wire_payload(
+            ProtoMessage,
+            ProtoOAAccountsTokenInvalidatedEvent(
+                ctidTraderAccountIds=[46736452], reason="token revoked"
+            ),
+        ),
+    )
+    _assert_session_dropped_for_reconnect(adapter)
+
+    asyncio.run(adapter.connect())
+
+    assert calls == ["authenticate", "reconcile"]
+    assert adapter._authenticated is True
+
+
+def test_submit_order_after_token_invalidation_fails_closed_before_sending(
+    monkeypatch,
+) -> None:
+    """An order submitted after a token-invalidation event must never reach
+    the dead session: the refusal is provably pre-request, so the caller does
+    not have to treat the outcome as unknown."""
+    import uuid
+    from datetime import datetime, timezone
+
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountsTokenInvalidatedEvent,
+    )
+
+    from live_runner import ctrader_adapter as module
+    from live_runner.base_adapter import is_order_not_submitted
+    from shared.models import LiveSignal
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+    adapter._symbol_name_to_id = {"EURUSD": 1}
+
+    adapter._on_message(
+        client,
+        _wire_payload(
+            ProtoMessage,
+            ProtoOAAccountsTokenInvalidatedEvent(
+                ctidTraderAccountIds=[46736452], reason="token revoked"
+            ),
+        ),
+    )
+    assert adapter._authenticated is False
+    assert adapter._client is None
+
+    monkeypatch.setattr(module, "get_live_signal_broker_order_id", lambda _sid: "")
+
+    async def _fail_connect() -> None:
+        raise CTraderAuthTerminalError(
+            "cTrader token refresh failed", error_code="INVALID_TOKEN"
+        )
+
+    adapter.connect = _fail_connect
+
+    async def _unexpected_send(*_args, **_kwargs):
+        raise AssertionError(
+            "order request reached the broker after a token-invalidation event"
+        )
+
+    adapter._send_request_with_refresh_retry = _unexpected_send
+
+    signal = LiveSignal(
+        id=uuid.uuid4(),
+        deployment_id="dep-1",
+        symbol="EURUSD",
+        action="buy",
+        theoretical_price=1.1,
+        timestamp=datetime(2026, 11, 26, tzinfo=timezone.utc),
+        metadata={"qty": 1.0},
+    )
+
+    submit = adapter.submit_order(signal, qty=1.0)
+    with pytest.raises(CTraderAuthTerminalError) as excinfo:
+        asyncio.run(submit)
+
+    assert is_order_not_submitted(excinfo.value)
+
+
+def test_on_message_account_disconnect_event_without_account_id_drops_session() -> None:
+    """``ctidTraderAccountId`` is proto2-required, but the wire can still
+    carry the event without it; python protobuf decodes the missing value as
+    ``0`` - never a real account id - so it is treated like an own-account
+    disconnect, not foreign."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountDisconnectEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+
+    adapter._on_message(
+        client,
+        _disconnect_event_without_account_id(
+            ProtoMessage, ProtoOAAccountDisconnectEvent().payloadType
+        ),
+    )
+
+    _assert_session_dropped_for_reconnect(adapter)
+
+
+def test_on_message_account_disconnect_event_with_negative_account_id_drops_session() -> (
+    None
+):
+    """A negative ``ctidTraderAccountId`` cannot be proven foreign, so the
+    singular helper clamps it to ``0`` (unset) like the repeated-id helper:
+    the event is treated as an own-account disconnect, not ignored."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountDisconnectEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+
+    adapter._on_message(
+        client,
+        _wire_payload(
+            ProtoMessage,
+            ProtoOAAccountDisconnectEvent(ctidTraderAccountId=-5),
+        ),
+    )
+
+    _assert_session_dropped_for_reconnect(adapter)
+
+
+def test_on_message_accounts_token_invalidated_event_with_zero_id_drops_session() -> None:
+    """``ctidTraderAccountIds=[0]`` carries no real account id: like the
+    singular helper's unset-``0``, it must not be treated as foreign."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountsTokenInvalidatedEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+
+    adapter._on_message(
+        client,
+        _wire_payload(
+            ProtoMessage,
+            ProtoOAAccountsTokenInvalidatedEvent(
+                ctidTraderAccountIds=[0], reason="token revoked"
+            ),
+        ),
+    )
+
+    _assert_session_dropped_for_reconnect(adapter)
+
+
+def test_on_message_accounts_token_invalidated_event_with_negative_id_drops_session() -> (
+    None
+):
+    """``ctidTraderAccountIds=[-7]`` drops the non-positive entry like ``0``,
+    leaving no foreign id: the event must still tear the session down."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountsTokenInvalidatedEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+
+    adapter._on_message(
+        client,
+        _wire_payload(
+            ProtoMessage,
+            ProtoOAAccountsTokenInvalidatedEvent(
+                ctidTraderAccountIds=[-7], reason="token revoked"
+            ),
+        ),
+    )
+
+    _assert_session_dropped_for_reconnect(adapter)
+
+
+def test_token_invalidation_during_own_refresh_keeps_session(tmp_path) -> None:
+    """While this adapter's own token refresh is in flight, the invalidation
+    event for the OLD token must not tear the session down: the refresh path
+    re-authenticates on this same connection, and a teardown here would turn
+    a recoverable submit into an unknown outcome."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountsTokenInvalidatedEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+    adapter.accounts_env_path = tmp_path / ".accounts.env"
+    adapter.access_token = "old_access"
+    adapter.refresh_token = "old_refresh"
+    adapter._session_access_token = "old_access"
+
+    refresh_started = asyncio.Event()
+    finish_refresh = asyncio.Event()
+
+    class _RefreshReq:
+        def __init__(self) -> None:
+            self.refreshToken = ""
+
+    class _RefreshRes:
+        accessToken = "new_access"
+        refreshToken = "new_refresh"
+        expiresIn = 2628000
+
+    async def _fake_send(request, **_kwargs):
+        assert isinstance(request, _RefreshReq)
+        refresh_started.set()
+        await finish_refresh.wait()
+        return _RefreshRes()
+
+    adapter._ProtoOARefreshTokenReq = _RefreshReq
+    adapter._ProtoOARefreshTokenRes = _RefreshRes
+    adapter._send_request = _fake_send
+
+    async def _run() -> None:
+        refresh_task = asyncio.create_task(adapter._refresh_access_token())
+        await refresh_started.wait()
+        adapter._on_message(
+            client,
+            _wire_payload(
+                ProtoMessage,
+                ProtoOAAccountsTokenInvalidatedEvent(
+                    ctidTraderAccountIds=[46736452], reason="token refreshed"
+                ),
+            ),
+        )
+        assert adapter._client is client
+        assert adapter._connected is True
+        assert adapter._authenticated is True
+        finish_refresh.set()
+        assert await refresh_task is True
+        assert adapter.access_token == "new_access"
+
+    asyncio.run(_run())
+
+
+def test_token_invalidation_after_refresh_reauth_and_resend_keeps_session(
+    tmp_path,
+) -> None:
+    """Ordering: order fails auth -> refresh -> re-auth -> order resent ->
+    the OLD token's invalidation event arrives late. The session that was
+    re-authenticated after our own refresh must survive."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountsTokenInvalidatedEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+    adapter.accounts_env_path = tmp_path / ".accounts.env"
+    adapter.access_token = "old_access"
+    adapter.refresh_token = "old_refresh"
+    adapter._session_access_token = "old_access"
+
+    class _RefreshReq:
+        def __init__(self) -> None:
+            self.refreshToken = ""
+
+    class _RefreshRes:
+        accessToken = "new_access"
+        refreshToken = "new_refresh"
+        expiresIn = 2628000
+
+    class _AccountAuthReq:
+        def __init__(self) -> None:
+            self.ctidTraderAccountId = 0
+            self.accessToken = ""
+
+    class _AccountAuthRes:
+        pass
+
+    order_request = object()
+    sent: list[object] = []
+
+    async def _fake_send(request, **_kwargs):
+        sent.append(request)
+        if isinstance(request, _RefreshReq):
+            return _RefreshRes()
+        if isinstance(request, _AccountAuthReq):
+            return _AccountAuthRes()
+        if sent.count(order_request) == 1:
+            raise CTraderApiError("CH_ACCESS_TOKEN_INVALID", "expired")
+        return "order_response"
+
+    adapter._ProtoOARefreshTokenReq = _RefreshReq
+    adapter._ProtoOARefreshTokenRes = _RefreshRes
+    adapter._ProtoOAAccountAuthReq = _AccountAuthReq
+    adapter._ProtoOAAccountAuthRes = _AccountAuthRes
+    adapter._send_request = _fake_send
+
+    async def _run() -> None:
+        response = await adapter._send_request_with_refresh_retry(order_request)
+        assert response == "order_response"
+        assert adapter.access_token == "new_access"
+        assert adapter._session_access_token == "new_access"
+        adapter._on_message(
+            client,
+            _wire_payload(
+                ProtoMessage,
+                ProtoOAAccountsTokenInvalidatedEvent(
+                    ctidTraderAccountIds=[46736452], reason="token refreshed"
+                ),
+            ),
+        )
+        assert adapter._client is client
+        assert adapter._connected is True
+        assert adapter._authenticated is True
+
+    asyncio.run(_run())
+
+
+def test_token_invalidation_between_refresh_and_reauth_keeps_session(
+    tmp_path,
+) -> None:
+    """Ordering: order fails auth -> refresh completes -> the invalidation
+    event for the OLD token arrives while the re-auth ``AccountAuthReq`` is
+    still awaiting its response. The rotation+re-auth is still in flight, so
+    the session must survive; tearing down here would orphan the pending
+    re-auth and turn a recoverable submit into an unknown outcome."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountsTokenInvalidatedEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+    adapter.accounts_env_path = tmp_path / ".accounts.env"
+    adapter.access_token = "old_access"
+    adapter.refresh_token = "old_refresh"
+    adapter._session_access_token = "old_access"
+
+    order_request = object()
+    sent: list[object] = []
+    auth_gate = asyncio.Event()
+
+    async def _fake_send(request, **_kwargs):
+        sent.append(request)
+        if request is order_request:
+            if sent.count(order_request) == 1:
+                raise CTraderApiError("CH_ACCESS_TOKEN_INVALID", "expired")
+            return "order_response"
+        if isinstance(request, _StubRefreshTokenReq):
+            return _StubRefreshTokenRes()
+        if isinstance(request, _StubAccountAuthReq):
+            await auth_gate.wait()
+            return _StubAccountAuthRes()
+        raise AssertionError(f"unexpected request: {type(request).__name__}")
+
+    adapter._ProtoOARefreshTokenReq = _StubRefreshTokenReq
+    adapter._ProtoOARefreshTokenRes = _StubRefreshTokenRes
+    adapter._ProtoOAAccountAuthReq = _StubAccountAuthReq
+    adapter._ProtoOAAccountAuthRes = _StubAccountAuthRes
+    adapter._send_request = _fake_send
+
+    async def _run() -> object:
+        task = asyncio.create_task(
+            adapter._send_request_with_refresh_retry(order_request)
+        )
+        for _ in range(1000):
+            if any(isinstance(r, _StubAccountAuthReq) for r in sent):
+                break
+            await asyncio.sleep(0)
+        assert any(isinstance(r, _StubAccountAuthReq) for r in sent), (
+            "re-auth request was never sent"
+        )
+        adapter._on_message(
+            client,
+            _wire_payload(
+                ProtoMessage,
+                ProtoOAAccountsTokenInvalidatedEvent(
+                    ctidTraderAccountIds=[46736452], reason="token refreshed"
+                ),
+            ),
+        )
+        assert adapter._client is client
+        assert adapter._connected is True
+        assert adapter._authenticated is True
+        auth_gate.set()
+        return await task
+
+    assert asyncio.run(_run()) == "order_response"
+
+
+def test_token_invalidation_during_reauth_does_not_adopt_sibling_pair(
+    tmp_path,
+) -> None:
+    """Between refresh completion and the AccountAuthRes the refresh lock is
+    already released but ``_own_token_rotation_in_flight`` is still set. An
+    invalidation event landing in that window must not adopt a sibling's
+    persisted pair: mutating ``access_token`` mid-rotation would desync it
+    from the token the in-flight AccountAuthReq carries."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountsTokenInvalidatedEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+    env_path = tmp_path / ".accounts.env"
+    env_path.write_text(
+        "CTRADER_ACCESS_TOKEN=old_access\nCTRADER_REFRESH_TOKEN=old_refresh\n",
+        encoding="utf-8",
+    )
+    adapter.accounts_env_path = env_path
+    adapter.access_token = "old_access"
+    adapter.refresh_token = "old_refresh"
+    adapter._session_access_token = "old_access"
+
+    order_request = object()
+    sent: list[object] = []
+    auth_gate = asyncio.Event()
+
+    async def _fake_send(request, **_kwargs):
+        sent.append(request)
+        if request is order_request:
+            if sent.count(order_request) == 1:
+                raise CTraderApiError("CH_ACCESS_TOKEN_INVALID", "expired")
+            return "order_response"
+        if isinstance(request, _StubRefreshTokenReq):
+            return _StubRefreshTokenRes()
+        if isinstance(request, _StubAccountAuthReq):
+            # A sibling rotates and persists its pair while our re-auth is
+            # still awaiting the response.
+            env_path.write_text(
+                "CTRADER_ACCESS_TOKEN=sibling_access\n"
+                "CTRADER_REFRESH_TOKEN=sibling_refresh\n",
+                encoding="utf-8",
+            )
+            await auth_gate.wait()
+            return _StubAccountAuthRes()
+        raise AssertionError(f"unexpected request: {type(request).__name__}")
+
+    adapter._ProtoOARefreshTokenReq = _StubRefreshTokenReq
+    adapter._ProtoOARefreshTokenRes = _StubRefreshTokenRes
+    adapter._ProtoOAAccountAuthReq = _StubAccountAuthReq
+    adapter._ProtoOAAccountAuthRes = _StubAccountAuthRes
+    adapter._send_request = _fake_send
+
+    async def _run() -> object:
+        task = asyncio.create_task(
+            adapter._send_request_with_refresh_retry(order_request)
+        )
+        for _ in range(1000):
+            if any(isinstance(r, _StubAccountAuthReq) for r in sent):
+                break
+            await asyncio.sleep(0)
+        assert any(isinstance(r, _StubAccountAuthReq) for r in sent), (
+            "re-auth request was never sent"
+        )
+        adapter._on_message(
+            client,
+            _wire_payload(
+                ProtoMessage,
+                ProtoOAAccountsTokenInvalidatedEvent(
+                    ctidTraderAccountIds=[46736452], reason="token refreshed"
+                ),
+            ),
+        )
+        # The in-flight rotation keeps its own credentials: no sibling
+        # adoption, no teardown.
+        assert adapter.access_token != "sibling_access"
+        assert adapter._client is client
+        assert adapter._connected is True
+        auth_gate.set()
+        return await task
+
+    assert asyncio.run(_run()) == "order_response"
+    assert adapter.access_token != "sibling_access"
+    assert adapter._session_access_token == adapter.access_token
+    assert adapter._session_access_token == "new_access"
+
+
+def test_concurrent_rotations_keep_invalidation_skip_until_last_finishes(
+    tmp_path,
+) -> None:
+    """Two requests can hit an auth error at once and run overlapping
+    rotations. ``_own_token_rotation_in_flight`` is a depth counter: the
+    first rotation's ``finally`` must not clear the second's marker, or an
+    invalidation event during the surviving rotation would be treated as a
+    fresh invalidation and tear down the live session."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountsTokenInvalidatedEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+    env_path = tmp_path / ".accounts.env"
+    env_path.write_text(
+        "CTRADER_ACCESS_TOKEN=old_access\nCTRADER_REFRESH_TOKEN=old_refresh\n",
+        encoding="utf-8",
+    )
+    adapter.accounts_env_path = env_path
+    adapter.access_token = "old_access"
+    adapter.refresh_token = "old_refresh"
+    adapter._session_access_token = "old_access"
+
+    sent: list[object] = []
+    gate_a = asyncio.Event()
+    gate_b = asyncio.Event()
+    auth_reqs = 0
+
+    async def _fake_send(request, **_kwargs):
+        nonlocal auth_reqs
+        sent.append(request)
+        if isinstance(request, _StubRefreshTokenReq):
+            return _StubRefreshTokenRes()
+        if isinstance(request, _StubAccountAuthReq):
+            auth_reqs += 1
+            if auth_reqs == 1:
+                await gate_a.wait()
+            else:
+                await gate_b.wait()
+            return _StubAccountAuthRes()
+        raise AssertionError(f"unexpected request: {type(request).__name__}")
+
+    adapter._ProtoOARefreshTokenReq = _StubRefreshTokenReq
+    adapter._ProtoOARefreshTokenRes = _StubRefreshTokenRes
+    adapter._ProtoOAAccountAuthReq = _StubAccountAuthReq
+    adapter._ProtoOAAccountAuthRes = _StubAccountAuthRes
+    adapter._send_request = _fake_send
+
+    async def _wait_for_auth_reqs(count: int) -> None:
+        for _ in range(1000):
+            if auth_reqs >= count:
+                return
+            await asyncio.sleep(0)
+        raise AssertionError(f"expected {count} re-auth requests, got {auth_reqs}")
+
+    async def _run() -> None:
+        task_a = asyncio.create_task(
+            adapter._rotate_token_pair_and_reauthenticate()
+        )
+        await _wait_for_auth_reqs(1)
+        task_b = asyncio.create_task(
+            adapter._rotate_token_pair_and_reauthenticate()
+        )
+        await _wait_for_auth_reqs(2)
+        assert adapter._own_token_rotation_in_flight == 2
+
+        # Rotation A completes while B is still re-authenticating.
+        gate_a.set()
+        assert await task_a is True
+        assert adapter._own_token_rotation_in_flight == 1
+
+        # Neutralise the grace window so ONLY the in-flight marker can
+        # protect the session from this event.
+        adapter._token_pair_rotated_at = 0.0
+        adapter._on_message(
+            client,
+            _wire_payload(
+                ProtoMessage,
+                ProtoOAAccountsTokenInvalidatedEvent(
+                    ctidTraderAccountIds=[46736452], reason="token refreshed"
+                ),
+            ),
+        )
+        assert adapter._client is client
+        assert adapter._connected is True
+
+        gate_b.set()
+        assert await task_b is True
+        assert adapter._own_token_rotation_in_flight == 0
+
+    asyncio.run(_run())
+
+
+def test_stale_session_request_reauthenticates_without_spending_refresh(
+    tmp_path,
+) -> None:
+    """Request path: the adapter holds a persisted pair the session never
+    authenticated with (``access_token != _session_access_token``) - e.g. our
+    own rotation's refresh succeeded but its re-auth failed, leaving the
+    session up on the old token. The next request's auth error must NOT send
+    a ``RefreshTokenReq``: the shared single-use refresh token would rotate
+    the pair AGAIN and invalidate every sibling session. Re-authentication
+    with the current pair is enough."""
+    env_path = tmp_path / ".accounts.env"
+    env_path.write_text(
+        "CTRADER_ACCESS_TOKEN=cur_access\nCTRADER_REFRESH_TOKEN=cur_refresh\n",
+        encoding="utf-8",
+    )
+    adapter = CTraderLiveAdapter(
+        app_id="app",
+        app_secret="secret",
+        access_token="cur_access",
+        refresh_token="cur_refresh",
+        account_id="46736452",
+        accounts_env_path=env_path,
+    )
+    adapter._session_access_token = "old_session_token"
+    adapter._connected = True
+    adapter._authenticated = True
+    adapter._ProtoOARefreshTokenReq = _StubRefreshTokenReq
+    adapter._ProtoOARefreshTokenRes = _StubRefreshTokenRes
+    adapter._ProtoOAAccountAuthReq = _StubAccountAuthReq
+    adapter._ProtoOAAccountAuthRes = _StubAccountAuthRes
+    sent: list[object] = []
+    calls = {"n": 0}
+
+    class _Req:
+        pass
+
+    async def _send(request, **_kw):
+        sent.append(request)
+        if isinstance(request, _Req):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise CTraderApiError("ACCOUNT_NOT_AUTHORIZED", "not authorized")
+            return "ok"
+        if isinstance(request, _StubRefreshTokenReq):
+            return _StubRefreshTokenRes()
+        if isinstance(request, _StubAccountAuthReq):
+            return _StubAccountAuthRes()
+        raise AssertionError(type(request).__name__)
+
+    adapter._send_request = _send
+    assert (
+        asyncio.run(
+            adapter._send_request_with_refresh_retry(_Req(), timeout_seconds=1)
+        )
+        == "ok"
+    )
+    assert not any(isinstance(r, _StubRefreshTokenReq) for r in sent), sent
+    assert adapter._session_access_token == "cur_access"
+
+
+def test_rotation_reauth_notes_the_token_the_auth_request_carried(
+    tmp_path,
+) -> None:
+    """If a sibling adopts a newer persisted pair while our re-auth request
+    is in flight, ``_session_access_token`` must record the token the
+    ``AccountAuthReq`` actually carried - not whatever ``access_token``
+    happens to hold when the response lands. Recording the wrong token
+    would make the session look dead (or alive) to the invalidation
+    skip-reason for the wrong reason."""
+    env_path = tmp_path / ".accounts.env"
+    env_path.write_text(
+        "CTRADER_ACCESS_TOKEN=file_access\nCTRADER_REFRESH_TOKEN=file_refresh\n",
+        encoding="utf-8",
+    )
+    adapter = CTraderLiveAdapter(
+        app_id="app",
+        app_secret="secret",
+        access_token="old_access",
+        refresh_token="old_refresh",
+        account_id="46736452",
+        accounts_env_path=env_path,
+    )
+    adapter._session_access_token = "old_session_token"
+    adapter._ProtoOARefreshTokenReq = _StubRefreshTokenReq
+    adapter._ProtoOARefreshTokenRes = _StubRefreshTokenRes
+    adapter._ProtoOAAccountAuthReq = _StubAccountAuthReq
+    adapter._ProtoOAAccountAuthRes = _StubAccountAuthRes
+    auth_reqs: list[_StubAccountAuthReq] = []
+
+    async def _send(request, **_kw):
+        if isinstance(request, _StubAccountAuthReq):
+            auth_reqs.append(request)
+            # A sibling rotation lands mid-flight: the pair changes under
+            # the in-flight re-auth.
+            adapter.access_token = "sibling_access"
+            adapter.refresh_token = "sibling_refresh"
+            return _StubAccountAuthRes()
+        raise AssertionError(type(request).__name__)
+
+    adapter._send_request = _send
+    assert asyncio.run(adapter._rotate_token_pair_and_reauthenticate()) is True
+    assert len(auth_reqs) == 1
+    assert auth_reqs[0].accessToken == "file_access"
+    assert adapter._session_access_token == "file_access"
+
+
+def test_symbol_load_records_session_access_token_without_auth_res() -> None:
+    """The ALREADY_LOGGED_IN path never confirms an ``AccountAuthRes``, so
+    ``_load_symbols_into_cache`` is what records which access token the
+    session runs on. Without the note, a later sibling rotation would leave
+    ``_session_access_token`` empty and the invalidation skip-reason could
+    not tell a dead session from a live one."""
+    adapter = CTraderLiveAdapter(
+        app_id="app",
+        app_secret="secret",
+        access_token="session_access",
+        account_id="1",
+    )
+
+    class _SymbolsReq:
+        pass
+
+    class _SymbolsRes:
+        symbol: list[object] = []
+
+    adapter._ProtoOASymbolsListReq = _SymbolsReq
+    adapter._ProtoOASymbolsListRes = _SymbolsRes
+
+    async def _send(_request, **_kw):
+        return _SymbolsRes()
+
+    adapter._send_request_with_refresh_retry = _send
+
+    asyncio.run(adapter._load_symbols_into_cache())
+
+    assert adapter._authenticated is True
+    assert adapter._session_access_token == "session_access"
+
+
+def test_token_invalidation_for_current_token_without_recent_rotation_drops_session(
+    tmp_path,
+) -> None:
+    """When the session token IS the current access token and no rotation
+    just happened, the invalidation is real: the session must be dropped."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountsTokenInvalidatedEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+    adapter.accounts_env_path = tmp_path / ".accounts.env"
+    adapter.access_token = "token"
+    adapter._session_access_token = "token"
+    adapter._token_pair_rotated_at = 0.0
+
+    adapter._on_message(
+        client,
+        _wire_payload(
+            ProtoMessage,
+            ProtoOAAccountsTokenInvalidatedEvent(
+                ctidTraderAccountIds=[46736452], reason="token revoked"
+            ),
+        ),
+    )
+
+    _assert_session_dropped_for_reconnect(adapter)
+
+
+def test_token_invalidation_adopts_newer_persisted_pair_and_drops_session(
+    tmp_path, caplog
+) -> None:
+    """A sibling adapter rotated the shared token pair; this adapter's
+    invalidation event means cTrader terminated THIS account's session, so
+    the dead session must be dropped even though the persisted pair was
+    adopted. Keeping it would let the next request spend the shared
+    single-use refresh token and rotate the pair again for every sibling."""
+    import logging
+
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountsTokenInvalidatedEvent,
+    )
+
+    env_path = tmp_path / ".accounts.env"
+    env_path.write_text(
+        "CTRADER_ACCESS_TOKEN=file_access\nCTRADER_REFRESH_TOKEN=file_refresh\n",
+        encoding="utf-8",
+    )
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+    adapter.accounts_env_path = env_path
+    adapter.access_token = "old_access"
+    adapter.refresh_token = "old_refresh"
+    adapter._session_access_token = "old_access"
+
+    with caplog.at_level(logging.INFO, logger="live-runner"):
+        adapter._on_message(
+            client,
+            _wire_payload(
+                ProtoMessage,
+                ProtoOAAccountsTokenInvalidatedEvent(
+                    ctidTraderAccountIds=[46736452], reason="token refreshed"
+                ),
+            ),
+        )
+
+    # The persisted pair is adopted so the reconnect re-authenticates with
+    # the fresh credentials, but the session itself is dead and dropped.
+    assert adapter.access_token == "file_access"
+    assert adapter.refresh_token == "file_refresh"
+    _assert_session_dropped_for_reconnect(adapter)
+
+
+def test_token_invalidation_adopted_pair_reauths_without_refresh(
+    tmp_path, monkeypatch
+) -> None:
+    """Sibling rotation end-to-end: invalidation event -> adopt persisted
+    pair + teardown -> next connect re-authenticates with the ADOPTED access
+    token and never sends a ``RefreshTokenReq`` (the shared refresh token
+    may already be consumed; spending it would rotate the pair again and
+    invalidate every sibling)."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountsTokenInvalidatedEvent,
+    )
+
+    env_path = tmp_path / ".accounts.env"
+    env_path.write_text(
+        "CTRADER_ACCESS_TOKEN=file_access\nCTRADER_REFRESH_TOKEN=file_refresh\n",
+        encoding="utf-8",
+    )
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+    adapter.accounts_env_path = env_path
+    adapter.access_token = "old_access"
+    adapter.refresh_token = "old_refresh"
+    adapter._session_access_token = "old_access"
+
+    adapter._on_message(
+        client,
+        _wire_payload(
+            ProtoMessage,
+            ProtoOAAccountsTokenInvalidatedEvent(
+                ctidTraderAccountIds=[46736452], reason="token refreshed"
+            ),
+        ),
+    )
+    _assert_session_dropped_for_reconnect(adapter)
+    assert adapter.access_token == "file_access"
+
+    sent: list[object] = []
+
+    class _AppAuthReq:
+        pass
+
+    class _AppAuthRes:
+        pass
+
+    class _SymbolsReq:
+        pass
+
+    class _SymbolsRes:
+        symbol: list[object] = []
+
+    async def _fake_send(request, **_kwargs):
+        sent.append(request)
+        if isinstance(request, _AppAuthReq):
+            return _AppAuthRes()
+        if isinstance(request, _StubAccountAuthReq):
+            return _StubAccountAuthRes()
+        if isinstance(request, _SymbolsReq):
+            return _SymbolsRes()
+        raise AssertionError(
+            f"unexpected request reached the broker: {type(request).__name__}"
+        )
+
+    adapter._ProtoOAApplicationAuthReq = _AppAuthReq
+    adapter._ProtoOAApplicationAuthRes = _AppAuthRes
+    adapter._ProtoOAAccountAuthReq = _StubAccountAuthReq
+    adapter._ProtoOAAccountAuthRes = _StubAccountAuthRes
+    adapter._ProtoOARefreshTokenReq = _StubRefreshTokenReq
+    adapter._ProtoOARefreshTokenRes = _StubRefreshTokenRes
+    adapter._ProtoOASymbolsListReq = _SymbolsReq
+    adapter._ProtoOASymbolsListRes = _SymbolsRes
+    adapter._send_request = _fake_send
+
+    new_client = SimpleNamespace(running=False)
+
+    def _start_service() -> None:
+        new_client.running = True
+        adapter._on_connected(new_client)
+
+    new_client.startService = _start_service
+
+    async def _reconcile(*, max_signals: int = 200) -> int:
+        return 0
+
+    monkeypatch.setattr(adapter, "_load_openapi_types", lambda: None)
+    monkeypatch.setattr(adapter, "_create_client", lambda: new_client)
+    monkeypatch.setattr(adapter, "reconcile_executions", _reconcile)
+
+    asyncio.run(adapter.connect())
+
+    account_auth_reqs = [r for r in sent if isinstance(r, _StubAccountAuthReq)]
+    assert len(account_auth_reqs) == 1
+    assert account_auth_reqs[0].accessToken == "file_access"
+    assert not any(isinstance(r, _StubRefreshTokenReq) for r in sent)
+    assert adapter._session_access_token == "file_access"
+
+
+def test_every_session_death_path_clears_rotation_state() -> None:
+    """``_teardown_client``, ``_on_disconnected`` and ``disconnect()`` must
+    all drop ``_session_access_token`` and ``_own_token_rotation_in_flight``:
+    a stale value left behind would let the invalidation skip-reason treat a
+    genuine event as our own rotation echo and never tear the dead session
+    down."""
+
+    async def _run() -> None:
+        for death in ("teardown", "transport", "disconnect"):
+            adapter = CTraderLiveAdapter(
+                app_id="app",
+                app_secret="secret",
+                access_token="token",
+                account_id="1",
+            )
+            adapter._loop = asyncio.get_running_loop()
+            adapter._client = object()
+            adapter._connected = True
+            adapter._authenticated = True
+            adapter._session_access_token = "session_token"
+            adapter._own_token_rotation_in_flight = 1
+
+            if death == "teardown":
+                adapter._teardown_client()
+            elif death == "transport":
+                adapter._on_disconnected(adapter._client, "lost")
+            else:
+                await adapter.disconnect()
+
+            assert adapter._session_access_token == "", death
+            assert adapter._own_token_rotation_in_flight == 0, death
+
+    asyncio.run(_run())
+
+
+def test_token_invalidation_self_heals_latched_flag_on_dead_session() -> None:
+    """``_own_token_rotation_in_flight`` and ``_session_access_token`` only
+    mean something while a session is connected. If a session-death path
+    ever leaves them behind, the invalidation handler must clear both (via
+    ``_self_heal_rotation_marker_on_dead_session``) instead of letting a
+    latched counter - or a stale session token matching the grace branch -
+    suppress every later invalidation event forever. The skip-reason check
+    itself stays pure: it reports the latched counter rather than clearing
+    it."""
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+    adapter._connected = True
+    adapter._own_token_rotation_in_flight = 1
+    assert adapter._token_invalidation_skip_reason() is not None
+
+    adapter._connected = False
+    adapter._own_token_rotation_in_flight = 1
+    adapter._session_access_token = "token"
+    adapter._self_heal_rotation_marker_on_dead_session()
+    assert adapter._own_token_rotation_in_flight == 0
+    assert adapter._session_access_token == ""
+    assert adapter._token_invalidation_skip_reason() is None
+
+
+def test_negative_rotation_counter_does_not_count_as_in_flight() -> None:
+    """``_own_token_rotation_in_flight`` is a depth counter clamped at 0 by
+    the rotation ``finally``, but the predicate must not rely on that clamp
+    alone: ``bool(-1)`` is True, so a negative count would suppress every
+    later invalidation event forever. ``> 0`` keeps a corrupted counter on
+    the safe side (treated as no rotation in flight)."""
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+    adapter._connected = True
+    adapter._own_token_rotation_in_flight = -1
+    assert adapter._token_rotation_in_flight() is False
+    assert adapter._token_invalidation_skip_reason() is None
+
+
+def test_token_invalidation_self_heals_stale_session_token_on_dead_session() -> None:
+    """A death path that clears the counter but leaves ``_session_access_token``
+    would still let the grace branch skip a genuine invalidation: the stale
+    token equals ``access_token`` and a recent ``_token_pair_rotated_at``
+    makes the event look like our own rotation echo. The self-heal drops the
+    stale token too, so the dead session is torn down."""
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+    adapter._connected = False
+    adapter._session_access_token = "token"
+    adapter._token_pair_rotated_at = time.monotonic()
+    assert adapter._token_invalidation_skip_reason() is not None
+
+    adapter._self_heal_rotation_marker_on_dead_session()
+    assert adapter._session_access_token == ""
+    assert adapter._token_invalidation_skip_reason() is None
+
+
+def test_token_invalidation_self_heals_latched_flag_during_handling() -> None:
+    """End-to-end: a latched ``_own_token_rotation_in_flight`` on a dead
+    session must not let the invalidation handler skip a genuine event.
+    The handler self-heals the marker before the skip check, so the dead
+    session is still torn down."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountsTokenInvalidatedEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+    adapter._connected = False
+    adapter._own_token_rotation_in_flight = 1
+    adapter._session_access_token = adapter.access_token
+
+    adapter._on_message(
+        client,
+        _wire_payload(
+            ProtoMessage,
+            ProtoOAAccountsTokenInvalidatedEvent(
+                ctidTraderAccountIds=[46736452], reason="token revoked"
+            ),
+        ),
+    )
+
+    _assert_session_dropped_for_reconnect(adapter)
+    assert adapter._own_token_rotation_in_flight == 0
+    assert adapter._session_access_token == ""
+
+
+def test_token_invalidation_own_rotation_grace_has_a_sane_floor() -> None:
+    """The grace window must stay larger than cTrader's invalidation-event
+    delivery latency: a late echo for the OLD token arriving after our
+    re-auth must not tear down the re-authenticated session. cTrader
+    publishes no bound, so pin a conservative floor well above observed
+    delivery."""
+    from live_runner import ctrader_adapter as module
+
+    assert module._TOKEN_INVALIDATION_OWN_ROTATION_GRACE_SECONDS >= 30.0
+    # ...but bounded: an event for a genuinely revoked token must not be
+    # suppressed indefinitely by a stale ``_token_pair_rotated_at``.
+    assert module._TOKEN_INVALIDATION_OWN_ROTATION_GRACE_SECONDS <= 120.0
+
+
+def test_refresh_adopts_persisted_pair_without_spending_refresh_token(tmp_path) -> None:
+    """Before spending a refresh token, the adapter re-reads the accounts env
+    file: a pair a sibling already rotated is adopted, and no
+    ``RefreshTokenReq`` is sent (the persisted refresh token may already have
+    been consumed by the sibling's own rotation)."""
+    env_path = tmp_path / ".accounts.env"
+    env_path.write_text(
+        "CTRADER_ACCESS_TOKEN=file_access\nCTRADER_REFRESH_TOKEN=file_refresh\n",
+        encoding="utf-8",
+    )
+    adapter = CTraderLiveAdapter(
+        app_id="app",
+        app_secret="secret",
+        access_token="old_access",
+        refresh_token="old_refresh",
+        account_id="46736452",
+        accounts_env_path=env_path,
+    )
+
+    class _RefreshReq:
+        def __init__(self) -> None:
+            self.refreshToken = ""
+
+    class _RefreshRes:
+        accessToken = "unused"
+        refreshToken = "unused"
+        expiresIn = 1
+
+    async def _unexpected_send(*_args, **_kwargs):
+        raise AssertionError(
+            "refresh request sent although a newer pair was already persisted"
+        )
+
+    adapter._ProtoOARefreshTokenReq = _RefreshReq
+    adapter._ProtoOARefreshTokenRes = _RefreshRes
+    adapter._send_request = _unexpected_send
+
+    assert asyncio.run(adapter._refresh_access_token()) is True
+    assert adapter.access_token == "file_access"
+    assert adapter.refresh_token == "file_refresh"
+
+
+def test_concurrent_adapter_refreshes_share_one_refresh_request(tmp_path) -> None:
+    """Two adapters sharing one token pair must never spend the same
+    single-use refresh token concurrently: the shared per-file lock
+    serializes them, and the second adopts the pair the first persisted."""
+    env_path = tmp_path / ".accounts.env"
+    env_path.write_text(
+        "CTRADER_ACCESS_TOKEN=old_access\nCTRADER_REFRESH_TOKEN=old_refresh\n",
+        encoding="utf-8",
+    )
+
+    class _RefreshReq:
+        def __init__(self) -> None:
+            self.refreshToken = ""
+
+    class _RefreshRes:
+        accessToken = "new_access"
+        refreshToken = "new_refresh"
+        expiresIn = 2628000
+
+    refresh_sends: list[str] = []
+
+    def _make_adapter(account_id: int) -> CTraderLiveAdapter:
+        adapter = CTraderLiveAdapter(
+            app_id="app",
+            app_secret="secret",
+            access_token="old_access",
+            refresh_token="old_refresh",
+            account_id=str(account_id),
+            accounts_env_path=env_path,
+        )
+        adapter._ProtoOARefreshTokenReq = _RefreshReq
+        adapter._ProtoOARefreshTokenRes = _RefreshRes
+        return adapter
+
+    adapter_a = _make_adapter(11111111)
+    adapter_b = _make_adapter(22222222)
+
+    a_refresh_started = asyncio.Event()
+    b_refresh_started = asyncio.Event()
+
+    original_b_refresh = adapter_b._refresh_access_token
+
+    async def _b_refresh_started_wrapper(*args, **kwargs):
+        b_refresh_started.set()
+        return await original_b_refresh(*args, **kwargs)
+
+    adapter_b._refresh_access_token = _b_refresh_started_wrapper
+
+    async def _send_a(request, **_kwargs):
+        assert isinstance(request, _RefreshReq)
+        refresh_sends.append(request.refreshToken)
+        a_refresh_started.set()
+        # Hold the shared refresh lock until adapter B has entered its own
+        # ``_refresh_access_token`` and is contending for it - otherwise B
+        # could finish after A and merely adopt the persisted pair without
+        # ever exercising the lock.
+        await b_refresh_started.wait()
+        return _RefreshRes()
+
+    async def _send_b(*_args, **_kwargs):
+        raise AssertionError("second adapter must not send a refresh request")
+
+    adapter_a._send_request = _send_a
+    adapter_b._send_request = _send_b
+
+    async def _run() -> list[bool]:
+        task_a = asyncio.create_task(adapter_a._refresh_access_token())
+        await a_refresh_started.wait()
+        task_b = asyncio.create_task(adapter_b._refresh_access_token())
+        return list(await asyncio.gather(task_a, task_b))
+
+    assert asyncio.run(_run()) == [True, True]
+    assert refresh_sends == ["old_refresh"]
+    for adapter in (adapter_a, adapter_b):
+        assert adapter.access_token == "new_access"
+        assert adapter.refresh_token == "new_refresh"
+    contents = env_path.read_text(encoding="utf-8")
+    assert "CTRADER_ACCESS_TOKEN=new_access" in contents
+    assert "CTRADER_REFRESH_TOKEN=new_refresh" in contents
+
+
+def test_teardown_wakes_execution_listener() -> None:
+    """A torn-down session must wake ``listen_executions`` immediately so it
+    reconnects and reconciles, not sleep out the 30 s queue timeout."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountDisconnectEvent,
+    )
+
+    adapter, client, ProtoMessage = _lifecycle_event_adapter()
+
+    adapter._on_message(
+        client,
+        _wire_payload(
+            ProtoMessage,
+            ProtoOAAccountDisconnectEvent(ctidTraderAccountId=46736452),
+        ),
+    )
+
+    assert adapter._execution_queue.get_nowait() is _EXECUTION_RECONCILE_WAKE
+
+
+def test_teardown_errbacks_in_flight_request_deferreds() -> None:
+    """Upstream clears pending response Deferreds without errbacking them on
+    disconnect; teardown must fail them promptly with a connection-lost error
+    instead of letting each caller wait out its own response timeout."""
+    from live_runner.ctrader_adapter import CTraderConnectionLostError
+
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+
+    class _Deferred:
+        def __init__(self) -> None:
+            self.errbacks: list[BaseException] = []
+
+        def errback(self, exc: BaseException) -> None:
+            self.errbacks.append(exc)
+
+    deferred = _Deferred()
+    client = SimpleNamespace(_responseDeferreds={"msg-1": deferred})
+    adapter._client = client
+
+    adapter._teardown_client()
+
+    assert len(deferred.errbacks) == 1
+    assert isinstance(deferred.errbacks[0], CTraderConnectionLostError)
+
+
+def test_listener_reconnect_delay_after_teardown_is_bounded() -> None:
+    """``listen_executions`` reconnects immediately after a teardown-wake;
+    without a minimum interval a broker that keeps dropping the session
+    right after auth would produce an unbounded reconnect loop. The delay
+    helper caps it and expires once the interval has passed."""
+    from live_runner import ctrader_adapter as module
+
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+
+    assert adapter._listener_reconnect_delay_seconds() == 0.0
+
+    adapter._teardown_client()
+    delay = adapter._listener_reconnect_delay_seconds()
+    assert 0.0 < delay <= module._LISTENER_RECONNECT_MIN_INTERVAL_SECONDS
+
+    adapter._last_session_teardown_at = (
+        time.monotonic() - module._LISTENER_RECONNECT_MIN_INTERVAL_SECONDS - 1.0
+    )
+    assert adapter._listener_reconnect_delay_seconds() == 0.0
+
+
+def test_on_disconnected_sets_listener_reconnect_floor() -> None:
+    """A plain transport loss (``_on_disconnected``, not a session
+    teardown) must also record the teardown time, or the listener's
+    minimum reconnect interval would not apply after transport drops and
+    a broker that keeps dropping right after auth could spin
+    connect/auth/disconnect unbounded."""
+    from live_runner import ctrader_adapter as module
+
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+    client = object()
+    adapter._client = client
+    adapter._connected = True
+
+    adapter._on_disconnected(client, "connection lost")
+
+    delay = adapter._listener_reconnect_delay_seconds()
+    assert 0.0 < delay <= module._LISTENER_RECONNECT_MIN_INTERVAL_SECONDS
+
+
+def test_listener_sleeps_reconnect_floor_before_connecting(monkeypatch) -> None:
+    """``listen_executions`` must actually SLEEP the remaining reconnect
+    floor before calling ``connect()`` - the delay helper being correct is
+    not enough if the loop never awaits it. A broker that keeps dropping
+    the session right after auth would otherwise spin
+    connect/auth/disconnect with no floor."""
+    from live_runner import ctrader_adapter as module
+
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+    adapter._teardown_client()
+    expected_delay = adapter._listener_reconnect_delay_seconds()
+    assert expected_delay > 0.0
+
+    events: list[tuple[str, float]] = []
+    real_sleep = asyncio.sleep
+
+    async def _fake_sleep(delay, *args, **kwargs):
+        events.append(("sleep", delay))
+        await real_sleep(0)
+
+    async def _fake_connect():
+        events.append(("connect", 0.0))
+        # Terminal auth failure makes the listener return cleanly after
+        # the first reconnect attempt.
+        raise CTraderAuthTerminalError("terminal for test")
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(adapter, "connect", _fake_connect)
+
+    asyncio.run(adapter.listen_executions())
+
+    assert [name for name, _ in events] == ["sleep", "connect"]
+    slept = events[0][1]
+    assert slept == pytest.approx(expected_delay, abs=0.5)
+    assert 0.0 < slept <= module._LISTENER_RECONNECT_MIN_INTERVAL_SECONDS
+
+
+def test_on_disconnected_errbacks_in_flight_request_deferreds() -> None:
+    """A plain transport loss (``_on_disconnected``, not a session teardown)
+    must fail in-flight requests promptly with a connection-lost error.
+    Upstream ``Client._disconnected`` clears ``_responseDeferreds`` BEFORE
+    invoking our callback, so the adapter tracks pending deferreds itself -
+    otherwise each caller would wait out its own response timeout."""
+    from live_runner.ctrader_adapter import CTraderConnectionLostError
+
+    async def _run() -> BaseException:
+        adapter = CTraderLiveAdapter(
+            app_id="app", app_secret="secret", access_token="token", account_id="1"
+        )
+        adapter._loop = asyncio.get_running_loop()
+
+        class _Deferred:
+            def __init__(self, loop) -> None:
+                self._future = loop.create_future()
+                self.errbacks: list[BaseException] = []
+
+            def asFuture(self, _loop):
+                return self._future
+
+            def errback(self, exc: BaseException) -> None:
+                self.errbacks.append(exc)
+                if not self._future.done():
+                    self._future.set_exception(exc)
+
+        deferred = _Deferred(adapter._loop)
+
+        class _Client:
+            _responseDeferreds: dict = {}
+
+            def send(self, _request, **_kwargs):
+                return deferred
+
+        client = _Client()
+        adapter._client = client
+        adapter._connected = True
+
+        send_task = asyncio.create_task(
+            adapter._send_request(object(), timeout_seconds=15)
+        )
+        for _ in range(1000):
+            if adapter._in_flight_request_deferreds:
+                break
+            await asyncio.sleep(0)
+        assert deferred in adapter._in_flight_request_deferreds
+
+        adapter._on_disconnected(client, "connection lost")
+
+        assert len(deferred.errbacks) == 1
+        assert isinstance(deferred.errbacks[0], CTraderConnectionLostError)
+        with pytest.raises(CTraderConnectionLostError):
+            await send_task
+        return deferred.errbacks[0]
+
+    asyncio.run(_run())
+
+
+def test_fail_in_flight_requests_tolerates_errback_failures(caplog) -> None:
+    """A deferred whose ``errback`` raises must not stop the remaining
+    in-flight requests from being failed; the failure is counted and
+    warned so the awaiters' own timeout is not a silent surprise."""
+    import logging
+
+    from live_runner.ctrader_adapter import CTraderConnectionLostError
+
+    async def _run() -> None:
+        adapter = CTraderLiveAdapter(
+            app_id="app", app_secret="secret", access_token="token", account_id="1"
+        )
+        adapter._loop = asyncio.get_running_loop()
+
+        class _Deferred:
+            called = False
+
+            def __init__(self, *, fail: bool = False) -> None:
+                self._fail = fail
+                self.errbacks: list[BaseException] = []
+
+            def errback(self, exc: BaseException) -> None:
+                if self._fail:
+                    raise RuntimeError("errback boom")
+                self.errbacks.append(exc)
+
+        bad = _Deferred(fail=True)
+        good = _Deferred()
+        adapter._in_flight_request_deferreds.update({bad, good})
+
+        with caplog.at_level(logging.WARNING, logger="trading.live-runner"):
+            adapter._fail_in_flight_requests()
+
+        assert len(good.errbacks) == 1
+        assert isinstance(good.errbacks[0], CTraderConnectionLostError)
+        assert adapter._in_flight_request_deferreds == set()
+        assert any(
+            "Could not errback 1 in-flight" in record.getMessage()
+            for record in caplog.records
+        )
+
+    asyncio.run(_run())
+
+
+def test_fail_in_flight_requests_tolerates_unexpected_response_deferreds(
+    caplog,
+) -> None:
+    """A ctrader-open-api bump that reshapes ``_responseDeferreds`` (here a
+    non-iterable) must not abort teardown: adapter-tracked deferreds are
+    still errbacked and the enumeration miss is warned, not silent."""
+    import logging
+
+    from live_runner.ctrader_adapter import CTraderConnectionLostError
+
+    async def _run() -> None:
+        adapter = CTraderLiveAdapter(
+            app_id="app", app_secret="secret", access_token="token", account_id="1"
+        )
+        adapter._loop = asyncio.get_running_loop()
+
+        class _Deferred:
+            called = False
+            errbacks: list[BaseException] = []
+
+            def errback(self, exc: BaseException) -> None:
+                self.errbacks.append(exc)
+
+        deferred = _Deferred()
+        adapter._in_flight_request_deferreds.add(deferred)
+
+        class _Client:
+            # Not a mapping and not iterable: enumerating it raises.
+            _responseDeferreds = 42
+
+        with caplog.at_level(logging.WARNING, logger="trading.live-runner"):
+            adapter._fail_in_flight_requests(client=_Client())
+
+        assert len(deferred.errbacks) == 1
+        assert isinstance(deferred.errbacks[0], CTraderConnectionLostError)
+        assert any(
+            "Could not enumerate in-flight" in record.getMessage()
+            for record in caplog.records
+        )
+
+    asyncio.run(_run())
+
+
+def test_send_request_fails_fast_when_teardown_lands_during_send() -> None:
+    """If ``_fail_in_flight_requests`` runs inside ``client.send`` (a teardown
+    or transport loss landing in the send→track window), the new deferred is
+    invisible to that pass; ``_send_request`` must fail it promptly rather
+    than let the caller wait out its response timeout."""
+    from live_runner.ctrader_adapter import CTraderConnectionLostError
+
+    async def _run() -> None:
+        adapter = CTraderLiveAdapter(
+            app_id="app", app_secret="secret", access_token="token", account_id="1"
+        )
+        adapter._loop = asyncio.get_running_loop()
+
+        class _Deferred:
+            called = False
+
+            def __init__(self) -> None:
+                self.errbacks: list[BaseException] = []
+
+            def asFuture(self, _loop):
+                raise AssertionError("deferred must be failed before await")
+
+            def errback(self, exc: BaseException) -> None:
+                self.called = True
+                self.errbacks.append(exc)
+
+        deferred = _Deferred()
+
+        class _Client:
+            _responseDeferreds: dict = {}
+
+            def send(self, _request, **_kwargs):
+                # Simulate teardown failing the previous batch while this
+                # send is in flight.
+                adapter._fail_in_flight_requests()
+                return deferred
+
+        adapter._client = _Client()
+
+        with pytest.raises(CTraderConnectionLostError):
+            await adapter._send_request(object(), timeout_seconds=15)
+
+        assert deferred.called
+        assert isinstance(deferred.errbacks[0], CTraderConnectionLostError)
+        assert adapter._in_flight_request_deferreds == set()
+
+    asyncio.run(_run())
+
+
+def test_fail_in_flight_requests_warns_when_client_lacks_response_deferreds(
+    caplog,
+) -> None:
+    """A ctrader-open-api bump that removes ``_responseDeferreds`` entirely
+    must still errback adapter-tracked deferreds AND log a warning - the
+    missed client-side enumeration cannot be silent."""
+    import logging
+
+    from live_runner.ctrader_adapter import CTraderConnectionLostError
+
+    async def _run() -> None:
+        adapter = CTraderLiveAdapter(
+            app_id="app", app_secret="secret", access_token="token", account_id="1"
+        )
+        adapter._loop = asyncio.get_running_loop()
+
+        class _Deferred:
+            called = False
+            errbacks: list[BaseException] = []
+
+            def errback(self, exc: BaseException) -> None:
+                self.called = True
+                self.errbacks.append(exc)
+
+        deferred = _Deferred()
+        adapter._in_flight_request_deferreds.add(deferred)
+
+        class _Client:
+            pass  # no _responseDeferreds attribute at all
+
+        with caplog.at_level(logging.WARNING, logger="trading.live-runner"):
+            adapter._fail_in_flight_requests(client=_Client())
+
+        assert deferred.called
+        assert isinstance(deferred.errbacks[0], CTraderConnectionLostError)
+        assert any(
+            "exposes no _responseDeferreds" in record.getMessage()
+            for record in caplog.records
+        )
+
+    asyncio.run(_run())
+
+
+def test_on_disconnected_flags_reconciliation_and_wakes_listener() -> None:
+    """A plain transport loss can hide missed executions exactly like a
+    session teardown: the listener must be woken and broker reconciliation
+    flagged now, not after its 30 s queue timeout."""
+    from live_runner.ctrader_adapter import _EXECUTION_RECONCILE_WAKE
+
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+    adapter._connected = True
+    adapter._authenticated = True
+    client = object()
+    adapter._client = client
+    adapter._reconciliation_required = False
+
+    adapter._on_disconnected(client, "connection lost")
+
+    assert adapter._reconciliation_required is True
+    assert adapter._execution_queue.get_nowait() is _EXECUTION_RECONCILE_WAKE
+
+
+def test_disconnect_with_pending_execution_work_flags_reconciliation() -> None:
+    """``disconnect()`` swaps in a fresh execution queue and clears the
+    unresolved-event store; any work that was pending must not be lost
+    silently - broker reconciliation is flagged for the next listener run."""
+
+    async def _run() -> None:
+        adapter = CTraderLiveAdapter(
+            app_id="app", app_secret="secret", access_token="token", account_id="1"
+        )
+        adapter._execution_queue.put_nowait(object())
+        adapter._reconciliation_required = False
+
+        await adapter.disconnect()
+
+        assert adapter._reconciliation_required is True
+        assert adapter._reconciliation_retry_at == 0.0
+
+        idle = CTraderLiveAdapter(
+            app_id="app", app_secret="secret", access_token="token", account_id="1"
+        )
+        idle._reconciliation_required = False
+        await idle.disconnect()
+        assert idle._reconciliation_required is False
+
+    asyncio.run(_run())
+
+
+def test_disconnect_errbacks_in_flight_request_deferreds() -> None:
+    """``disconnect()`` must fail pending request deferreds with
+    ``CTraderConnectionLostError``: ``_on_disconnected`` cannot cover this
+    path because ``self._client`` is already None when it would run, so
+    without the explicit errback each caller would wait out its own
+    response timeout."""
+    from live_runner.ctrader_adapter import CTraderConnectionLostError
+
+    async def _run() -> None:
+        adapter = CTraderLiveAdapter(
+            app_id="app", app_secret="secret", access_token="token", account_id="1"
+        )
+
+        class _Deferred:
+            def __init__(self) -> None:
+                self.errbacks: list[BaseException] = []
+                self.called = False
+
+            def errback(self, exc: BaseException) -> None:
+                self.called = True
+                self.errbacks.append(exc)
+
+        deferred = _Deferred()
+        client = SimpleNamespace(
+            _responseDeferreds={"msg-1": deferred}, running=False
+        )
+        adapter._client = client
+
+        await adapter.disconnect()
+
+        assert len(deferred.errbacks) == 1
+        assert isinstance(deferred.errbacks[0], CTraderConnectionLostError)
+
+    asyncio.run(_run())
+
+
+def test_fail_in_flight_requests_skips_already_called_deferreds() -> None:
+    """A deferred that already resolved must not be errbacked: Twisted's
+    ``errback`` on a called Deferred raises ``AlreadyCalledError``. The
+    ``called`` check is what keeps teardown from churning through
+    resolved requests."""
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+
+    class _Deferred:
+        def __init__(self, called: bool) -> None:
+            self.called = called
+            self.errbacks: list[BaseException] = []
+
+        def errback(self, exc: BaseException) -> None:
+            self.errbacks.append(exc)
+
+    resolved = _Deferred(called=True)
+    pending = _Deferred(called=False)
+    client = SimpleNamespace(
+        _responseDeferreds={"msg-1": resolved, "msg-2": pending}
+    )
+
+    adapter._fail_in_flight_requests(client)
+
+    assert resolved.errbacks == []
+    assert len(pending.errbacks) == 1
+
+
+def test_send_request_untracks_deferred_after_await_settles() -> None:
+    """``_in_flight_request_deferreds`` must not retain a deferred after its
+    await settles: a slow leak of resolved deferreds would grow the set
+    until the next teardown and make ``_fail_in_flight_requests`` errback
+    requests that already completed."""
+    async def _run():
+        adapter = CTraderLiveAdapter(
+            app_id="app",
+            app_secret="secret",
+            access_token="token",
+            account_id="1",
+        )
+        adapter._loop = asyncio.get_running_loop()
+        deferreds: list[object] = []
+
+        class _Deferred:
+            def asFuture(self, loop):
+                future = loop.create_future()
+                future.set_exception(RuntimeError("send failed"))
+                return future
+
+        class _Client:
+            def send(self, _request, **_kwargs):
+                deferred = _Deferred()
+                deferreds.append(deferred)
+                return deferred
+
+        adapter._client = _Client()
+        with pytest.raises(RuntimeError, match="send failed"):
+            await adapter._send_request(object(), timeout_seconds=15)
+        assert deferreds
+        assert adapter._in_flight_request_deferreds == set()
+
+    asyncio.run(_run())
+
+
+def test_submit_awaiting_when_disconnect_event_arrives_ends_unknown(
+    tmp_path, monkeypatch
+) -> None:
+    """A submit whose order request is awaiting a broker response when the
+    account session is torn down must end UNKNOWN: the request may already
+    have reached the broker, so the failure is neither provably
+    not-submitted nor a broker refusal."""
+    import uuid
+    from datetime import datetime, timezone
+
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountDisconnectEvent,
+        ProtoOANewOrderReq,
+    )
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+        ProtoOAOrderType,
+        ProtoOATimeInForce,
+        ProtoOATradeSide,
+    )
+
+    from live_runner import ctrader_adapter as module
+    from live_runner.base_adapter import BrokerOrderRejectedError, is_order_not_submitted
+    from live_runner.ctrader_adapter import CTraderConnectionLostError
+    from shared.models import LiveSignal
+
+    adapter, _object_client, ProtoMessage = _lifecycle_event_adapter()
+    adapter.accounts_env_path = tmp_path / ".accounts.env"
+    adapter._symbol_name_to_id = {"EURUSD": 1}
+    adapter._ProtoOANewOrderReq = ProtoOANewOrderReq
+    adapter._ProtoOAOrderType = ProtoOAOrderType
+    adapter._ProtoOATradeSide = ProtoOATradeSide
+    adapter._ProtoOATimeInForce = ProtoOATimeInForce
+
+    class _Deferred:
+        def __init__(self, loop) -> None:
+            self._future = loop.create_future()
+
+        def asFuture(self, _loop):
+            return self._future
+
+        def errback(self, exc: BaseException) -> None:
+            if not self._future.done():
+                self._future.set_exception(exc)
+
+    class _Client:
+        def __init__(self, loop) -> None:
+            self._loop = loop
+            self._responseDeferreds: dict[str, _Deferred] = {}
+            self.sent: list[object] = []
+
+        def send(self, request, **kwargs):
+            deferred = _Deferred(self._loop)
+            self._responseDeferreds[kwargs.get("clientMsgId")] = deferred
+            self.sent.append(request)
+            return deferred
+
+    monkeypatch.setattr(module, "get_live_signal_broker_order_id", lambda _sid: "")
+    monkeypatch.setattr(module, "get_live_signal_timestamp", lambda _sid: None)
+    monkeypatch.setattr(
+        module, "save_live_signal", lambda signal: (str(signal.id), True)
+    )
+
+    signal = LiveSignal(
+        id=uuid.uuid4(),
+        deployment_id="dep-1",
+        symbol="EURUSD",
+        action="buy",
+        theoretical_price=1.1,
+        timestamp=datetime(2026, 11, 26, tzinfo=timezone.utc),
+        metadata={"stop_loss": 1.05, "take_profit": 1.2},
+    )
+
+    async def _run() -> BaseException:
+        adapter._loop = asyncio.get_running_loop()
+        client = _Client(adapter._loop)
+        adapter._client = client
+        submit_task = asyncio.create_task(adapter.submit_order(signal, qty=1.0))
+        for _ in range(1000):
+            if client.sent:
+                break
+            await asyncio.sleep(0.01)
+        assert client.sent, "order request was never sent"
+        adapter._on_message(
+            client,
+            _wire_payload(
+                ProtoMessage,
+                ProtoOAAccountDisconnectEvent(ctidTraderAccountId=46736452),
+            ),
+        )
+        with pytest.raises(Exception) as excinfo:
+            await submit_task
+        return excinfo.value
+
+    exc = asyncio.run(_run())
+
+    assert isinstance(exc, CTraderConnectionLostError)
+    assert not is_order_not_submitted(exc)
+    assert not isinstance(exc, BrokerOrderRejectedError)
 
 
 def test_send_request_stamps_client_msg_id_and_failed_await() -> None:
@@ -1485,7 +3539,7 @@ def test_get_balance_marks_terminal_auth_failure_for_not_authorized() -> None:
 def _seed_signal(database, signal_id: str, *, broker_order_id: str = "45678") -> None:
     from datetime import datetime, timezone
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(database.LiveAccountModel(id="acc-1", broker="ctrader", name="acc-1"))
         session.add(
             database.LiveDeploymentModel(
@@ -1564,7 +3618,7 @@ def _order_fill_event(*, signal_id: str, executed_volume: int, timestamp: int = 
 def _rows(database) -> list[tuple[str | None, int | None, float]]:
     import sqlite3
 
-    conn = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         return list(
             conn.execute(
@@ -1669,7 +3723,7 @@ def test_a_fill_with_no_identity_at_all_is_refused_not_collided() -> None:
     """
     deal = SimpleNamespace(dealId=0)
     with pytest.raises(ValueError, match="no deal id, no cumulative order volume and no timestamp"):
-        CTraderLiveAdapter._build_dedupe_key(
+        ledger_writer.ctrader_fill_dedupe_key(
             deal,
             order_id=123,
             timestamp_ms=0,
@@ -1680,7 +3734,7 @@ def test_a_fill_with_no_identity_at_all_is_refused_not_collided() -> None:
 
 def test_the_fallback_key_separates_every_component_it_carries() -> None:
     """A timestamp-only fallback still has to separate two fills that differ in any component."""
-    base = CTraderLiveAdapter._build_dedupe_key(
+    base = ledger_writer.ctrader_fill_dedupe_key(
         SimpleNamespace(dealId=0),
         order_id=123,
         timestamp_ms=1000,
@@ -1688,13 +3742,13 @@ def test_the_fallback_key_separates_every_component_it_carries() -> None:
     )
     assert base == "ctrader:order:123:1000:500"
     for changed in (
-        CTraderLiveAdapter._build_dedupe_key(
+        ledger_writer.ctrader_fill_dedupe_key(
             SimpleNamespace(dealId=0), order_id=124, timestamp_ms=1000, filled_volume=500.0
         ),
-        CTraderLiveAdapter._build_dedupe_key(
+        ledger_writer.ctrader_fill_dedupe_key(
             SimpleNamespace(dealId=0), order_id=123, timestamp_ms=2000, filled_volume=500.0
         ),
-        CTraderLiveAdapter._build_dedupe_key(
+        ledger_writer.ctrader_fill_dedupe_key(
             SimpleNamespace(dealId=0), order_id=123, timestamp_ms=1000, filled_volume=501.0
         ),
     ):
@@ -1850,7 +3904,7 @@ def test_the_verdict_is_persisted_beside_the_price(isolated_db) -> None:
 
     import sqlite3
 
-    conn = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         rows = list(
             conn.execute(
@@ -1870,8 +3924,7 @@ def test_the_column_is_additive_nullable_and_has_no_default(isolated_db) -> None
     """No verdict is not a verdict of `observed`, so the column must be nullable and defaultless."""
     import sqlite3
 
-    database = isolated_db[0]
-    conn = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         columns = {row[1]: row for row in conn.execute("PRAGMA table_info(live_executions)")}
     finally:
@@ -1892,8 +3945,7 @@ def test_the_migration_adds_the_column_and_is_idempotent(isolated_db) -> None:
     """Staged by dropping the column, so this exercises the ALTER rather than `create_all`."""
     import sqlite3
 
-    database = isolated_db[0]
-    db_path = database.DB_PATH
+    db_path = _db_core.DB_PATH
     conn = sqlite3.connect(db_path)
     try:
         conn.execute("ALTER TABLE live_executions DROP COLUMN actual_price_observed")
@@ -1905,8 +3957,8 @@ def test_the_migration_adds_the_column_and_is_idempotent(isolated_db) -> None:
         conn.close()
     assert missing, "could not stage a table without the column, so this proves nothing"
 
-    with database.get_engine().connect() as writable:
-        database._add_live_executions_actual_price_observed(writable)
+    with _db_core.get_engine().connect() as writable:
+        _db_core._add_live_executions_actual_price_observed(writable)
         writable.commit()
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
@@ -1915,8 +3967,8 @@ def test_the_migration_adds_the_column_and_is_idempotent(isolated_db) -> None:
         conn.close()
     assert "actual_price_observed" in after, "the migration did not add the column"
 
-    with database.get_engine().connect() as writable:
-        database._add_live_executions_actual_price_observed(writable)
+    with _db_core.get_engine().connect() as writable:
+        _db_core._add_live_executions_actual_price_observed(writable)
         writable.commit()
 
 
@@ -2174,7 +4226,7 @@ def test_reconciliation_heals_an_out_of_order_stream(isolated_db) -> None:
 def _commission_rows(database) -> list[float]:
     import sqlite3
 
-    conn = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         return [row[0] for row in conn.execute("SELECT commission FROM live_executions")]
     finally:
@@ -3120,6 +5172,11 @@ def _resolver_adapter() -> CTraderLiveAdapter:
         account_id="46736452",
     )
     adapter._position_ids_by_symbol = {"EURUSD": (10, 11)}
+    # These tests exercise the order-list opener check, which is the
+    # not-proven-hedged path: pin the account type so ``account_type`` never
+    # reaches for the broker (an unstubbed ``_fetch_trader`` would try to
+    # connect). Tests that need hedged/unreadable override this.
+    adapter._account_type = "netted"
     return adapter
 
 
@@ -3152,7 +5209,7 @@ def _stub_resolver(
 
     fetched: list[int] = []
 
-    async def _fetch(position_id: int):
+    async def _fetch(position_id: int, **_kwargs):
         fetched.append(int(position_id))
         return orders_by_position.get(int(position_id))
 
@@ -3412,6 +5469,7 @@ def test_position_orders_cache_expired_ttl_refetches(monkeypatch) -> None:
         time.monotonic() - adapter._POSITION_ORDERS_CACHE_TTL_SECONDS - 1.0,
         orders,
         500,
+        None,
     )
 
     assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", wanted)) == 10
@@ -3425,7 +5483,7 @@ def test_position_orders_cache_does_not_pin_unreadable_reads(monkeypatch) -> Non
     adapter._position_ids_by_symbol = {"EURUSD": (10,)}
     calls = {"n": 0}
 
-    async def _fetch(position_id: int):
+    async def _fetch(position_id: int, **_kwargs):
         calls["n"] += 1
         return None
 
@@ -3437,6 +5495,123 @@ def test_position_orders_cache_does_not_pin_unreadable_reads(monkeypatch) -> Non
         asyncio.run(adapter.resolve_exit_position_target("EURUSD", "wanted"))
     assert calls["n"] == 2
     assert 10 not in adapter._position_orders_cache
+
+
+def test_resolve_exit_position_target_reads_orders_in_the_open_window(
+    monkeypatch,
+) -> None:
+    """The resolver's order-list read is anchored at the position's own
+    ``tradeData.openTimestamp`` (the ``_position_open_ms`` book map), the same
+    window ``resolve_owned_positions`` computes: the broker-default "recent"
+    list can miss a months-old opener, which reads as no-opening-order - a
+    false ``position_lot_missing`` on the reconciliation pass for exactly the
+    oldest legacy lots."""
+    import uuid as _uuid
+
+    from live_runner.reconciliation.ctrader_scan import (
+        BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
+    )
+
+    wanted = str(_uuid.uuid4())
+    open_ms = 1_700_000_000_000
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (10,)}
+    adapter._position_open_ms[10] = open_ms
+    calls: list[tuple[int, object]] = []
+
+    async def _orders(position_id: int, *, order_window=None):
+        calls.append((int(position_id), order_window))
+        return object()
+
+    async def _openers(orders):
+        return {wanted}
+
+    monkeypatch.setattr(adapter, "_position_orders_for_exit_target", _orders)
+    monkeypatch.setattr(adapter, "_position_opener_identities", _openers)
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", wanted)) == 10
+    assert len(calls) == 1
+    position_id, window = calls[0]
+    assert position_id == 10
+    assert window is not None
+    assert window[0] == open_ms - BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS
+    assert window[1] >= window[0]
+
+
+def test_resolve_exit_position_target_without_open_ms_keeps_default_window(
+    monkeypatch,
+) -> None:
+    """A position whose open timestamp the book map never recorded falls
+    back to the broker-default window (``None``), exactly as before."""
+    import uuid as _uuid
+
+    wanted = str(_uuid.uuid4())
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (10,)}
+    calls: list[object] = []
+
+    async def _orders(position_id: int, *, order_window=None):
+        calls.append(order_window)
+        return object()
+
+    async def _openers(orders):
+        return {wanted}
+
+    monkeypatch.setattr(adapter, "_position_orders_for_exit_target", _orders)
+    monkeypatch.setattr(adapter, "_position_opener_identities", _openers)
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", wanted)) == 10
+    assert calls == [None]
+
+
+def test_an_unreadable_open_timestamp_warns_once_per_position(caplog) -> None:
+    """A position whose ``tradeData.openTimestamp`` the book map never recorded
+    can never heal, so its warning fires ONCE per position per process: the
+    resolver runs once per reconciliation pass, and warning every pass would
+    bury the one line an operator needs among repeats."""
+    import logging
+
+    adapter = _resolver_adapter()
+    marker = "has no readable tradeData.openTimestamp"
+
+    with caplog.at_level(logging.WARNING, logger="live-runner"):
+        for _ in range(3):
+            assert adapter._order_window_for_open_ms(10, None) is None
+        # A DIFFERENT position is a different warning: the set is per position.
+        assert adapter._order_window_for_open_ms(11, None) is None
+        warnings = [
+            record
+            for record in caplog.records
+            if marker in record.getMessage()
+        ]
+
+    assert len(warnings) == 2
+    assert adapter._unreadable_open_ts_warned == {10, 11}
+
+
+def test_get_positions_records_open_timestamps_for_the_resolver_window() -> None:
+    """``get_positions`` carries each position's ``tradeData.openTimestamp``
+    into ``_position_open_ms`` so the exit-target resolver can anchor its
+    order window; an unreadable timestamp is simply absent."""
+    adapter = _positions_adapter(
+        [
+            _open_position(position_id=7, volume=5000),
+            _open_position(position_id=8, volume=5000),
+        ]
+    )
+    positions = adapter._fetch_open_positions
+
+    async def _fetch():
+        book = await positions()
+        book[0].tradeData.openTimestamp = 1_700_000_000_000
+        book[1].tradeData.openTimestamp = "junk"
+        return book
+
+    adapter._fetch_open_positions = _fetch
+
+    asyncio.run(adapter.get_positions())
+
+    assert adapter._position_open_ms == {7: 1_700_000_000_000}
 
 
 def test_account_type_maps_proto_values_and_caches(monkeypatch) -> None:
@@ -3550,7 +5725,7 @@ def test_account_type_unknown_value_is_none() -> None:
 # would let a strategy exit cancel a live position's stop.
 
 
-def _cancel_test_adapter(orders: list[SimpleNamespace]):
+def _cancel_test_adapter(monkeypatch, orders: list[SimpleNamespace]):
     adapter = CTraderLiveAdapter(
         app_id="app",
         app_secret="secret",
@@ -3579,6 +5754,13 @@ def _cancel_test_adapter(orders: list[SimpleNamespace]):
         cancelled.append(int(order_id))
 
     adapter._cancel_order_id = _cancel
+    # The grouped cancel verifies an id-only match by resolving the order id
+    # back to a signal on this account; echoing the id itself keeps it inside
+    # the deployment's ref set, which is what a persisted own-order looks like.
+    monkeypatch.setattr(
+        "live_runner.ctrader_adapter.find_live_signal_id_by_broker_order_id",
+        lambda _account_id, broker_order_id: str(broker_order_id),
+    )
     return adapter, cancelled
 
 
@@ -3601,8 +5783,9 @@ def _book_order(
     )
 
 
-def test_cancel_orders_cancels_matching_limit_and_stop_on_symbol() -> None:
+def test_cancel_orders_cancels_matching_limit_and_stop_on_symbol(monkeypatch) -> None:
     adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
         [
             _book_order(1, order_type=1),
             _book_order(2, order_type=2, client_order_id="sig-2"),
@@ -3617,10 +5800,12 @@ def test_cancel_orders_cancels_matching_limit_and_stop_on_symbol() -> None:
     assert outcome.failed == ()
 
 
-def test_cancel_orders_never_touches_position_protections() -> None:
-    """A ref colliding with an attached SL/TP protection must not cancel it:
-    protections are not in the cancellable order-type set at all."""
+def test_cancel_orders_never_touches_position_protections(monkeypatch) -> None:
+    """A ref colliding with an attached SL/TP protection must not cancel it
+    and must not report it either: protections are position risk controls,
+    never a ref target - the orphaned-protection sweep owns them."""
     adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
         [
             _book_order(7, order_type=5, client_order_id="entry-sig"),
             _book_order(8, order_type=1),
@@ -3631,10 +5816,32 @@ def test_cancel_orders_never_touches_position_protections() -> None:
 
     assert cancelled == []
     assert outcome.completed == 0
+    assert outcome.unknown == ()
+    assert outcome.complete is True
 
 
-def test_cancel_orders_leaves_other_symbols_working_and_dead_orders() -> None:
+def test_cancel_orders_reports_a_matched_working_market_order(monkeypatch) -> None:
+    """A MARKET entry can rest with a partial fill; a ref naming it must not
+    read complete just because MARKET orders are not cancellable."""
     adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
+        [
+            _book_order(4, order_type=4, client_order_id="mkt-sig"),
+            _book_order(5, order_type=4, status=2, client_order_id="dead-sig"),
+        ]
+    )
+
+    outcome = asyncio.run(adapter.cancel_orders({"mkt-sig", "dead-sig"}, symbol="EURUSD"))
+
+    assert cancelled == []
+    # The filled MARKET order is dead and skipped; the working one is reported.
+    assert outcome.unknown == ("order:4",)
+    assert outcome.complete is False
+
+
+def test_cancel_orders_leaves_other_symbols_working_and_dead_orders(monkeypatch) -> None:
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
         [
             _book_order(1, symbol_id=200),  # GBPUSD: ref names it, wrong symbol
             _book_order(2, status=2),  # filled: not working
@@ -3646,10 +5853,69 @@ def test_cancel_orders_leaves_other_symbols_working_and_dead_orders() -> None:
 
     assert cancelled == []
     assert outcome.completed == 0
+    # The GBPUSD order is named by a ref but is not provably this symbol's to
+    # cancel: it is reported, never silently skipped (#422).
+    assert outcome.unidentified == ("order:1",)
+    # No ref named a listed WORKING order on EURUSD (#562 B2).
+    assert outcome.unmatched == ("1", "2", "9")
 
 
-def test_cancel_orders_unresolvable_symbol_is_unidentified() -> None:
-    adapter, cancelled = _cancel_test_adapter([_book_order(9, symbol_id=999)])
+def test_cancel_orders_reports_only_refs_that_named_nothing_as_unmatched(
+    monkeypatch,
+) -> None:
+    """The cancelled order's refs are not ``unmatched``; a ref naming no
+    listed working order is - it may have filled before the cancel, so it
+    proves no retirement (#562, Opus bundle 129 B2)."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch, [_book_order(2, order_type=2, client_order_id="sig-2")]
+    )
+
+    outcome = asyncio.run(
+        adapter.cancel_orders({"2", "sig-2", "sig-gone"}, symbol="EURUSD")
+    )
+
+    assert cancelled == [2]
+    assert outcome.completed == 1
+    assert outcome.unmatched == ("sig-gone",)
+    assert outcome.outstanding is False
+
+
+def test_a_filled_pendings_protection_echo_is_not_a_named_match(monkeypatch) -> None:
+    """The pending FILLED before the cancel; its position's
+    ``STOP_LOSS_TAKE_PROFIT`` order echoes the entry's clientOrderId (#519).
+    The cancel acts on nothing, so every ref of the row is ``unmatched`` -
+    otherwise the runner counts the filled pending as retired (#562, Opus
+    bundle 130 C1)."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch, [_book_order(7, order_type=5, client_order_id="sig-1")]
+    )
+
+    outcome = asyncio.run(adapter.cancel_orders({"sig-1", "55"}, symbol="EURUSD"))
+
+    assert cancelled == []
+    assert not outcome.outstanding
+    assert set(outcome.unmatched) == {"sig-1", "55"}, outcome
+
+
+def test_cancel_orders_reports_a_partially_executed_pending_as_executed(
+    monkeypatch,
+) -> None:
+    """A pending with executed volume is cancelled (its remainder) but it is
+    not a fill-less retirement: its refs come back ``executed`` (#562, Opus
+    bundle 131 D1)."""
+    order = _book_order(3, order_type=2, client_order_id="sig-3")
+    order.executedVolume = 1000
+    adapter, cancelled = _cancel_test_adapter(monkeypatch, [order])
+
+    outcome = asyncio.run(adapter.cancel_orders({"sig-3", "3"}, symbol="EURUSD"))
+
+    assert cancelled == [3]
+    assert set(outcome.executed) == {"sig-3", "3"}
+    assert not outcome.outstanding
+
+
+def test_cancel_orders_unresolvable_symbol_is_unidentified(monkeypatch) -> None:
+    adapter, cancelled = _cancel_test_adapter(monkeypatch, [_book_order(9, symbol_id=999)])
 
     outcome = asyncio.run(adapter.cancel_orders({"9"}, symbol="EURUSD"))
 
@@ -3657,8 +5923,9 @@ def test_cancel_orders_unresolvable_symbol_is_unidentified() -> None:
     assert outcome.unidentified == ("order:9",)
 
 
-def test_cancel_orders_refused_cancel_is_failed_not_dropped() -> None:
+def test_cancel_orders_refused_cancel_is_failed_not_dropped(monkeypatch) -> None:
     adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
         [_book_order(1), _book_order(2)]
     )
 
@@ -3674,3 +5941,2308 @@ def test_cancel_orders_refused_cancel_is_failed_not_dropped() -> None:
     assert cancelled == [2]
     assert outcome.completed == 1
     assert outcome.failed == ("1",)
+
+
+def test_cancel_orders_unknown_outcome_is_recorded_and_the_rest_continue(monkeypatch) -> None:
+    """An unclassifiable answer is ``unknown`` per item - not done, not
+    refused - and the remaining named orders are still cancelled."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
+        [_book_order(1), _book_order(2), _book_order(3)]
+    )
+
+    async def _cancel(order_id: int) -> None:
+        if order_id == 1:
+            raise CTraderUnknownOutcomeError("outcome cannot be classified")
+        cancelled.append(order_id)
+
+    adapter._cancel_order_id = _cancel
+
+    outcome = asyncio.run(adapter.cancel_orders({"1", "2", "3"}, symbol="EURUSD"))
+
+    assert sorted(cancelled) == [2, 3]
+    assert outcome.completed == 2
+    assert outcome.unknown == ("1",)
+    assert outcome.failed == ()
+    assert outcome.complete is False
+
+
+# ─── Submit refusal classification (INVALID_REQUEST soak, 2026-11-25) ─────────
+#
+# cTrader answers a refused NewOrderReq/ClosePositionReq with a
+# ProtoOAOrderErrorEvent as the correlated response payload (matched by
+# clientMsgId). That is a definitive refusal - nothing was opened or closed -
+# only when the event carries no orderId (and, for a new-order request, no
+# positionId): an order or position id means the broker may have created
+# state, so the outcome stays unknown. A definitive refusal must surface as
+# BrokerOrderRejectedError, which the daemon treats like a pre-request
+# refusal (lease released, signal rejected) instead of an unknown outcome
+# held for reconciliation. A timeout or transport failure is NOT a refusal:
+# the request may have landed, so it stays an ordinary exception.
+
+
+def _order_error_response_adapter(error_event):
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAClosePositionReq,
+        ProtoOANewOrderReq,
+        ProtoOAOrderErrorEvent,
+    )
+
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+    adapter._ProtoOAOrderErrorEvent = ProtoOAOrderErrorEvent
+    adapter._ProtoOANewOrderReq = ProtoOANewOrderReq
+    adapter._ProtoOAClosePositionReq = ProtoOAClosePositionReq
+
+    async def send(_request, *, timeout_seconds: int = 20):
+        return error_event
+
+    adapter._send_request_with_refresh_retry = send
+    return adapter
+
+
+def test_order_error_event_response_is_a_definitive_broker_rejection() -> None:
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOANewOrderReq,
+        ProtoOAOrderErrorEvent,
+    )
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = _order_error_response_adapter(
+        ProtoOAOrderErrorEvent(
+            ctidTraderAccountId=1,
+            errorCode="INVALID_REQUEST",
+            orderId=0,
+            description="SL/TP have to be positive",
+        )
+    )
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(BrokerOrderRejectedError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert excinfo.value.error_code == "INVALID_REQUEST"
+
+
+def test_order_error_event_with_order_id_stays_an_unknown_outcome() -> None:
+    """A broker order id means an order record may exist: never release the lease."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOANewOrderReq,
+        ProtoOAOrderErrorEvent,
+    )
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = _order_error_response_adapter(
+        ProtoOAOrderErrorEvent(
+            ctidTraderAccountId=1,
+            errorCode="INVALID_REQUEST",
+            orderId=123,
+            description="rejected after order creation",
+        )
+    )
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_new_order_error_with_position_id_stays_an_unknown_outcome() -> None:
+    """A non-zero positionId on a new-order error is not a clean refusal."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOANewOrderReq,
+        ProtoOAOrderErrorEvent,
+    )
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = _order_error_response_adapter(
+        ProtoOAOrderErrorEvent(
+            ctidTraderAccountId=1,
+            errorCode="INVALID_REQUEST",
+            orderId=0,
+            positionId=123,
+            description="rejected with a position attached",
+        )
+    )
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_close_position_error_with_echoed_position_id_is_definitive() -> None:
+    """ClosePositionReq echoes positionId; only a non-zero orderId stays unknown."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAClosePositionReq,
+        ProtoOAOrderErrorEvent,
+    )
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = _order_error_response_adapter(
+        ProtoOAOrderErrorEvent(
+            ctidTraderAccountId=1,
+            errorCode="INVALID_REQUEST",
+            orderId=0,
+            positionId=123,
+            description="SL/TP have to be positive",
+        )
+    )
+    request = ProtoOAClosePositionReq(
+        ctidTraderAccountId=1, positionId=123, volume=1000
+    )
+    submission = adapter._submit_new_order_request(request)
+
+    with pytest.raises(BrokerOrderRejectedError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert excinfo.value.error_code == "INVALID_REQUEST"
+
+
+def test_close_position_error_with_order_id_stays_an_unknown_outcome() -> None:
+    """A close error carrying a broker orderId may have a close order working."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAClosePositionReq,
+        ProtoOAOrderErrorEvent,
+    )
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = _order_error_response_adapter(
+        ProtoOAOrderErrorEvent(
+            ctidTraderAccountId=1,
+            errorCode="INVALID_REQUEST",
+            orderId=456,
+            positionId=123,
+            description="rejected after order creation",
+        )
+    )
+    request = ProtoOAClosePositionReq(
+        ctidTraderAccountId=1, positionId=123, volume=1000
+    )
+    submission = adapter._submit_new_order_request(request)
+
+    with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_order_error_event_with_unanswerable_field_presence_stays_unknown() -> None:
+    """A HasField failure must read as present/unknown, never as absent."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import ProtoOANewOrderReq
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    class _ErrorEventWithBrokenHasField:
+        errorCode = "INVALID_REQUEST"
+        description = "field presence cannot be determined"
+
+        def HasField(self, _name: str) -> bool:
+            raise ValueError("not a proto2 optional field")
+
+    adapter = _order_error_response_adapter(_ErrorEventWithBrokenHasField())
+    adapter._ProtoOAOrderErrorEvent = _ErrorEventWithBrokenHasField
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_submit_timeout_stays_an_ordinary_unknown_outcome() -> None:
+    """A lost response may still have opened the order: never a rejection."""
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+
+    async def timeout_send(_request, *, timeout_seconds: int = 20):
+        raise TimeoutError("no response within 20s")
+
+    adapter._send_request_with_refresh_retry = timeout_send
+    submission = adapter._submit_new_order_request(object())
+
+    with pytest.raises(TimeoutError) as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_submit_transport_error_stays_an_ordinary_unknown_outcome() -> None:
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+
+    async def broken_send(_request, *, timeout_seconds: int = 20):
+        raise ConnectionResetError("socket closed mid-request")
+
+    adapter._send_request_with_refresh_retry = broken_send
+    submission = adapter._submit_new_order_request(object())
+
+    with pytest.raises(ConnectionResetError) as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+# ─── ORDER_REJECTED execution-event refusal classification (#428) ─────────────
+#
+# cTrader answers a NewOrderReq/ClosePositionReq with a ProtoOAExecutionEvent
+# whose executionType is ORDER_REJECTED when validation refuses the order; the
+# event is the correlated response (matched by clientMsgId) and typically still
+# carries an `order` object with a broker-assigned orderId and
+# orderStatus=ORDER_STATUS_REJECTED. That is a definitive refusal - nothing was
+# opened or closed and a rejected order cannot execute later - only when the
+# event proves no state was created: the order's status is REJECTED, no deal is
+# attached (a deal is an execution record), and for a new-order request no
+# position is attached. Anything else stays an ordinary exception (unknown
+# outcome) held for reconciliation.
+
+
+def _execution_event_response_adapter(event, order_status=None):
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAClosePositionReq,
+        ProtoOAExecutionEvent,
+        ProtoOANewOrderReq,
+        ProtoOAOrderErrorEvent,
+    )
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+        ProtoOAExecutionType,
+        ProtoOAOrderStatus,
+    )
+
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+    adapter._ProtoOAExecutionEvent = ProtoOAExecutionEvent
+    adapter._ProtoOAOrderErrorEvent = ProtoOAOrderErrorEvent
+    adapter._ProtoOANewOrderReq = ProtoOANewOrderReq
+    adapter._ProtoOAClosePositionReq = ProtoOAClosePositionReq
+    adapter._ProtoOAExecutionType = ProtoOAExecutionType
+    adapter._ProtoOAOrderStatus = order_status or ProtoOAOrderStatus
+
+    async def send(_request, *, timeout_seconds: int = 20):
+        return event
+
+    adapter._send_request_with_refresh_retry = send
+    return adapter
+
+
+def _rejected_order(order_id: int = 123, status: int = 3):
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import ProtoOAOrder
+
+    return ProtoOAOrder(orderId=order_id, orderStatus=status)
+
+
+def test_order_rejected_execution_event_is_a_definitive_broker_rejection() -> None:
+    """A rejected order still carries an orderId; status REJECTED makes it final."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAExecutionEvent,
+        ProtoOANewOrderReq,
+    )
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+        ProtoOAExecutionType,
+        ProtoOAOrderStatus,
+    )
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = _execution_event_response_adapter(
+        ProtoOAExecutionEvent(
+            ctidTraderAccountId=1,
+            executionType=ProtoOAExecutionType.ORDER_REJECTED,
+            order=_rejected_order(
+                order_id=123, status=ProtoOAOrderStatus.ORDER_STATUS_REJECTED
+            ),
+            errorCode="TRADING_BAD_VOLUME",
+        )
+    )
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(BrokerOrderRejectedError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert excinfo.value.error_code == "TRADING_BAD_VOLUME"
+
+
+def test_order_rejected_execution_with_position_stays_an_unknown_outcome() -> None:
+    """A position attached to a new-order rejection may be newly created state."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAExecutionEvent,
+        ProtoOANewOrderReq,
+    )
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+        ProtoOAExecutionType,
+        ProtoOAOrderStatus,
+        ProtoOAPosition,
+    )
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = _execution_event_response_adapter(
+        ProtoOAExecutionEvent(
+            ctidTraderAccountId=1,
+            executionType=ProtoOAExecutionType.ORDER_REJECTED,
+            order=_rejected_order(status=ProtoOAOrderStatus.ORDER_STATUS_REJECTED),
+            position=ProtoOAPosition(positionId=55),
+            errorCode="TRADING_BAD_VOLUME",
+        )
+    )
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_order_rejected_execution_close_request_is_definitive() -> None:
+    """A close echoes the still-open position; order status REJECTED decides."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAClosePositionReq,
+        ProtoOAExecutionEvent,
+    )
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+        ProtoOAExecutionType,
+        ProtoOAOrderStatus,
+        ProtoOAPosition,
+    )
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = _execution_event_response_adapter(
+        ProtoOAExecutionEvent(
+            ctidTraderAccountId=1,
+            executionType=ProtoOAExecutionType.ORDER_REJECTED,
+            order=_rejected_order(status=ProtoOAOrderStatus.ORDER_STATUS_REJECTED),
+            position=ProtoOAPosition(positionId=123),
+            errorCode="TRADING_BAD_VOLUME",
+        )
+    )
+    request = ProtoOAClosePositionReq(
+        ctidTraderAccountId=1, positionId=123, volume=1000
+    )
+    submission = adapter._submit_new_order_request(request)
+
+    with pytest.raises(BrokerOrderRejectedError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert excinfo.value.error_code == "TRADING_BAD_VOLUME"
+
+
+def test_order_rejected_execution_with_working_order_status_stays_unknown() -> None:
+    """An order still ACCEPTED in the event is not proof nothing will execute."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAExecutionEvent,
+        ProtoOANewOrderReq,
+    )
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+        ProtoOAExecutionType,
+        ProtoOAOrderStatus,
+    )
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = _execution_event_response_adapter(
+        ProtoOAExecutionEvent(
+            ctidTraderAccountId=1,
+            executionType=ProtoOAExecutionType.ORDER_REJECTED,
+            order=_rejected_order(status=ProtoOAOrderStatus.ORDER_STATUS_ACCEPTED),
+            errorCode="TRADING_BAD_VOLUME",
+        )
+    )
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_order_rejected_execution_without_order_stays_unknown() -> None:
+    """No order object means the terminal status cannot be proven: fail closed."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAExecutionEvent,
+        ProtoOANewOrderReq,
+    )
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import ProtoOAExecutionType
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = _execution_event_response_adapter(
+        ProtoOAExecutionEvent(
+            ctidTraderAccountId=1,
+            executionType=ProtoOAExecutionType.ORDER_REJECTED,
+            errorCode="TRADING_BAD_VOLUME",
+        )
+    )
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_order_rejected_execution_with_deal_stays_an_unknown_outcome() -> None:
+    """A deal is an execution record; a rejected order carrying one is not clean."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAExecutionEvent,
+        ProtoOANewOrderReq,
+    )
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+        ProtoOADeal,
+        ProtoOAExecutionType,
+        ProtoOAOrderStatus,
+    )
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = _execution_event_response_adapter(
+        ProtoOAExecutionEvent(
+            ctidTraderAccountId=1,
+            executionType=ProtoOAExecutionType.ORDER_REJECTED,
+            order=_rejected_order(status=ProtoOAOrderStatus.ORDER_STATUS_REJECTED),
+            deal=ProtoOADeal(dealId=7, orderId=123, filledVolume=1000),
+            errorCode="TRADING_BAD_VOLUME",
+        )
+    )
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_order_rejected_execution_unanswerable_presence_stays_unknown() -> None:
+    """A HasField failure must read as present/unknown, never as absent."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import ProtoOANewOrderReq
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import ProtoOAExecutionType
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    class _BrokenHasFieldEvent:
+        executionType = ProtoOAExecutionType.ORDER_REJECTED
+        errorCode = "TRADING_BAD_VOLUME"
+
+        def HasField(self, name: str) -> bool:
+            # executionType is set on this double, so its presence is answered;
+            # every other field's presence is the unanswerable one under test.
+            if name == "executionType":
+                return True
+            raise ValueError("not a proto2 optional field")
+
+    adapter = _execution_event_response_adapter(_BrokenHasFieldEvent())
+
+    adapter._ProtoOAExecutionEvent = _BrokenHasFieldEvent
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_non_rejected_execution_event_response_passes_through() -> None:
+    """Only ORDER_REJECTED is a refusal; other execution events keep flowing."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAExecutionEvent,
+        ProtoOANewOrderReq,
+    )
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+        ProtoOAExecutionType,
+        ProtoOAOrderStatus,
+    )
+
+    event = ProtoOAExecutionEvent(
+        ctidTraderAccountId=1,
+        executionType=ProtoOAExecutionType.ORDER_FILLED,
+        order=_rejected_order(status=ProtoOAOrderStatus.ORDER_STATUS_FILLED),
+    )
+    adapter = _execution_event_response_adapter(event)
+    response = asyncio.run(
+        adapter._submit_new_order_request(ProtoOANewOrderReq())
+    )
+    assert response is event
+
+
+def test_order_rejected_execution_with_empty_position_stays_unknown() -> None:
+    """Any attached position submessage - even an id-less one - is not clean."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAExecutionEvent,
+        ProtoOANewOrderReq,
+    )
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+        ProtoOAExecutionType,
+        ProtoOAOrderStatus,
+        ProtoOAPosition,
+    )
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = _execution_event_response_adapter(
+        ProtoOAExecutionEvent(
+            ctidTraderAccountId=1,
+            executionType=ProtoOAExecutionType.ORDER_REJECTED,
+            order=_rejected_order(status=ProtoOAOrderStatus.ORDER_STATUS_REJECTED),
+            position=ProtoOAPosition(),
+            errorCode="TRADING_BAD_VOLUME",
+        )
+    )
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_unclassifiable_execution_event_response_stays_unknown() -> None:
+    """An execution event whose type cannot be read is never 'submitted'."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAExecutionEvent,
+        ProtoOANewOrderReq,
+    )
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+        ProtoOAExecutionType,
+        ProtoOAOrderStatus,
+    )
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = _execution_event_response_adapter(
+        ProtoOAExecutionEvent(
+            ctidTraderAccountId=1,
+            executionType=ProtoOAExecutionType.ORDER_REJECTED,
+            order=_rejected_order(status=ProtoOAOrderStatus.ORDER_STATUS_REJECTED),
+        )
+    )
+    adapter._ProtoOAExecutionType = None
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(RuntimeError, match="could not be classified") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_order_rejected_execution_with_empty_deal_stays_unknown() -> None:
+    """An attached-but-empty deal is still an execution record: not clean."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAExecutionEvent,
+        ProtoOANewOrderReq,
+    )
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+        ProtoOADeal,
+        ProtoOAExecutionType,
+        ProtoOAOrderStatus,
+    )
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = _execution_event_response_adapter(
+        ProtoOAExecutionEvent(
+            ctidTraderAccountId=1,
+            executionType=ProtoOAExecutionType.ORDER_REJECTED,
+            order=_rejected_order(status=ProtoOAOrderStatus.ORDER_STATUS_REJECTED),
+            deal=ProtoOADeal(),
+            errorCode="TRADING_BAD_VOLUME",
+        )
+    )
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_order_rejected_execution_without_loaded_event_class_is_classified() -> None:
+    """executionType is unique to ExecutionEvent: sniff it when class is None."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAExecutionEvent,
+        ProtoOANewOrderReq,
+    )
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+        ProtoOAExecutionType,
+        ProtoOAOrderStatus,
+    )
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = _execution_event_response_adapter(
+        ProtoOAExecutionEvent(
+            ctidTraderAccountId=1,
+            executionType=ProtoOAExecutionType.ORDER_REJECTED,
+            order=_rejected_order(status=ProtoOAOrderStatus.ORDER_STATUS_REJECTED),
+            errorCode="TRADING_BAD_VOLUME",
+        )
+    )
+    adapter._ProtoOAExecutionEvent = None
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(BrokerOrderRejectedError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert excinfo.value.error_code == "TRADING_BAD_VOLUME"
+
+
+def test_order_rejected_execution_unanswerable_order_presence_stays_unknown() -> None:
+    """HasField failing only on ``order`` must read as present-but-unknown."""
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+        ProtoOAExecutionType,
+        ProtoOAOrderStatus,
+    )
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    class _OrderPresenceUnknownEvent:
+        executionType = ProtoOAExecutionType.ORDER_REJECTED
+        errorCode = "TRADING_BAD_VOLUME"
+        # A valid-looking rejected order is readable via getattr; only its
+        # presence is unanswerable. Without fail_closed this would classify
+        # as definitive and release the lease.
+        order = SimpleNamespace(orderStatus=ProtoOAOrderStatus.ORDER_STATUS_REJECTED)
+
+        def HasField(self, name: str) -> bool:
+            if name == "order":
+                raise ValueError("order presence unavailable")
+            if name == "executionType":
+                return True
+            return False
+
+    adapter = _execution_event_response_adapter(_OrderPresenceUnknownEvent())
+    adapter._ProtoOAExecutionEvent = _OrderPresenceUnknownEvent
+    submission = adapter._submit_new_order_request(object())
+
+    with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_order_error_event_unanswerable_order_id_presence_stays_unknown() -> None:
+    """HasField raising AttributeError on orderId alone must fail closed."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import ProtoOANewOrderReq
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    class _OrderIdPresenceUnknownEvent:
+        errorCode = "INVALID_REQUEST"
+        description = "orderId presence unavailable"
+
+        def HasField(self, name: str) -> bool:
+            if name == "orderId":
+                raise AttributeError("orderId presence unavailable")
+            if name == "positionId":
+                return False
+            raise ValueError(f"unexpected HasField({name})")
+
+    adapter = _order_error_response_adapter(_OrderIdPresenceUnknownEvent())
+    adapter._ProtoOAOrderErrorEvent = _OrderIdPresenceUnknownEvent
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_order_error_event_unanswerable_position_id_presence_stays_unknown() -> None:
+    """HasField raising AttributeError on positionId alone must fail closed."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import ProtoOANewOrderReq
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    class _PositionIdPresenceUnknownEvent:
+        errorCode = "INVALID_REQUEST"
+        description = "positionId presence unavailable"
+
+        def HasField(self, name: str) -> bool:
+            if name == "positionId":
+                raise AttributeError("positionId presence unavailable")
+            if name == "orderId":
+                return False
+            raise ValueError(f"unexpected HasField({name})")
+
+    adapter = _order_error_response_adapter(_PositionIdPresenceUnknownEvent())
+    adapter._ProtoOAOrderErrorEvent = _PositionIdPresenceUnknownEvent
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_execution_event_with_unreadable_execution_type_stays_unknown() -> None:
+    """A loaded enum plus an unreadable executionType is unclassifiable."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import ProtoOANewOrderReq
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    class _UnreadableTypeEvent:
+        errorCode = "TRADING_BAD_VOLUME"
+
+        @property
+        def executionType(self):
+            raise ValueError("executionType unreadable")
+
+        def HasField(self, _name: str) -> bool:
+            return False
+
+    adapter = _execution_event_response_adapter(_UnreadableTypeEvent())
+    adapter._ProtoOAExecutionEvent = _UnreadableTypeEvent
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(RuntimeError, match="could not be classified") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_order_rejected_execution_without_rejected_status_constant_stays_unknown() -> None:
+    """A status enum lacking ORDER_STATUS_REJECTED cannot prove rejection."""
+    from types import SimpleNamespace as _SN
+
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAExecutionEvent,
+        ProtoOANewOrderReq,
+    )
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+        ProtoOAExecutionType,
+        ProtoOAOrderStatus,
+    )
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = _execution_event_response_adapter(
+        ProtoOAExecutionEvent(
+            ctidTraderAccountId=1,
+            executionType=ProtoOAExecutionType.ORDER_REJECTED,
+            order=_rejected_order(status=ProtoOAOrderStatus.ORDER_STATUS_REJECTED),
+            errorCode="TRADING_BAD_VOLUME",
+        ),
+        order_status=_SN(ORDER_STATUS_ACCEPTED=1),
+    )
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def _unanswerable_field_event(unanswerable: str):
+    """An execution-event double whose HasField fails only for one field."""
+    from types import SimpleNamespace
+
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+        ProtoOAExecutionType,
+        ProtoOAOrderStatus,
+    )
+
+    class _Event:
+        executionType = ProtoOAExecutionType.ORDER_REJECTED
+        errorCode = "TRADING_BAD_VOLUME"
+        order = SimpleNamespace(orderStatus=ProtoOAOrderStatus.ORDER_STATUS_REJECTED)
+
+        def HasField(self, name: str) -> bool:
+            if name == unanswerable:
+                raise ValueError(f"{name} presence unavailable")
+            if name in ("order", "executionType"):
+                return True
+            return False
+
+    return _Event
+
+
+def test_order_rejected_execution_unanswerable_deal_presence_stays_unknown() -> None:
+    """HasField failing only on ``deal`` must read as present-but-unknown."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import ProtoOANewOrderReq
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    event_cls = _unanswerable_field_event("deal")
+    adapter = _execution_event_response_adapter(event_cls())
+    adapter._ProtoOAExecutionEvent = event_cls
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_order_rejected_execution_unanswerable_position_presence_stays_unknown() -> None:
+    """HasField failing only on ``position`` must read as present-but-unknown."""
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import ProtoOANewOrderReq
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    event_cls = _unanswerable_field_event("position")
+    adapter = _execution_event_response_adapter(event_cls())
+    adapter._ProtoOAExecutionEvent = event_cls
+    submission = adapter._submit_new_order_request(ProtoOANewOrderReq())
+
+    with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+def test_order_cancel_rejected_close_submit_stays_an_unknown_outcome() -> None:
+    """#439: ORDER_CANCEL_REJECTED on a ClosePositionReq is a refusal, but not
+    a *definitive* one - the state checks prove nothing for a refused cancel,
+    so the outcome stays unknown (RuntimeError) for reconciliation rather
+    than a BrokerOrderRejectedError that would clear the pending-close mark.
+    """
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAClosePositionReq,
+        ProtoOAExecutionEvent,
+    )
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+        ProtoOAExecutionType,
+        ProtoOAOrderStatus,
+    )
+
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter = _execution_event_response_adapter(
+        ProtoOAExecutionEvent(
+            ctidTraderAccountId=1,
+            executionType=ProtoOAExecutionType.ORDER_CANCEL_REJECTED,
+            order=_rejected_order(status=ProtoOAOrderStatus.ORDER_STATUS_REJECTED),
+            errorCode="ORDER_NOT_FOUND",
+        )
+    )
+    request = ProtoOAClosePositionReq(
+        ctidTraderAccountId=1, positionId=123, volume=1000
+    )
+    submission = adapter._submit_new_order_request(request)
+
+    with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
+        asyncio.run(submission)
+    assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+# ── #527 review: pending-entry trigger rounding ──────────────────────────────
+
+
+@pytest.mark.parametrize("level", [float("nan"), float("inf"), float("-inf")])
+def test_round_pending_entry_level_refuses_a_non_finite_level(level: float) -> None:
+    """#562 code-review: a resting trigger that is not a real price can never
+    fire honestly. ``Decimal`` would raise ``InvalidOperation`` on NaN/inf -
+    an unhandled decimal error instead of a named refusal - so the rounding
+    hook fails closed here, the same direction the gate's finiteness guard
+    already refuses."""
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+    adapter._scale_for = lambda symbol: SimpleNamespace(price_digits=5)  # type: ignore[method-assign]
+
+    with pytest.raises(ValueError, match="must be finite"):
+        adapter.round_pending_entry_level(
+            symbol="EURUSD", order_type="limit", action="buy", level=level
+        )
+
+
+@pytest.mark.parametrize(
+    ("order_type", "action", "level", "expected"),
+    [
+        # EURUSD resolves to the fx fallback scale: price_digits=5.
+        # Buy limit rounds DOWN, sell limit UP, buy stop UP, sell stop DOWN.
+        ("limit", "buy", 1.123456, 1.12345),
+        ("limit", "sell", 1.123451, 1.12346),
+        ("stop", "buy", 1.123451, 1.12346),
+        ("stop", "sell", 1.123456, 1.12345),
+        # Already on the grid: unchanged.
+        ("limit", "buy", 1.12345, 1.12345),
+    ],
+)
+def test_round_pending_entry_level_uses_symbol_price_digits(
+    order_type: str, action: str, level: float, expected: float
+) -> None:
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+
+    rounded = adapter.round_pending_entry_level(
+        symbol="EURUSD", order_type=order_type, action=action, level=level
+    )
+
+    assert rounded == pytest.approx(expected)
+
+
+# ── Foreign fills (#429) ──────────────────────────────────────────────────────────────
+#
+# A second process trading the same cTrader account produces fills whose
+# clientOrderId is a UUID this daemon's database does not know - or knows only
+# under another account's deployment. The clientOrderId is only a claim; the
+# fill is booked solely when the signal it names lives on THIS account.
+
+
+def _foreign_fill_errors(caplog) -> list:
+    return [
+        record
+        for record in caplog.records
+        if record.levelname == "ERROR"
+        and "fill for a signal not owned by this account" in record.getMessage()
+    ]
+
+
+def test_a_fill_for_a_uuid_unknown_to_the_db_is_not_booked(
+    isolated_db, caplog, monkeypatch
+) -> None:
+    """#429: a well-formed UUID clientOrderId naming no signal is foreign or
+    unattributed - alerted with an alert key at ERROR severity, never
+    inserted."""
+    import logging
+
+    import live_runner.ctrader_adapter as ctrader_module
+
+    database = isolated_db[0]
+    adapter = _execution_adapter()
+    signal_id = "66666666-6666-4666-8666-666666666666"
+    event = _order_fill_event(signal_id=signal_id, executed_volume=500_000)
+    flagged: list[dict] = []
+    monkeypatch.setattr(
+        ctrader_module,
+        "flag_live_ledger_reconciliation",
+        lambda **kwargs: flagged.append(kwargs) or {},
+    )
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _rows(database) == []
+    assert [flag["cause"] for flag in flagged] == ["ctrader_foreign_order_fill"]
+    errors = _foreign_fill_errors(caplog)
+    assert len(errors) == 1
+    data = errors[0].data
+    assert data["client_order_id"] == signal_id
+    assert data["alert"] == "foreign_order_fill_not_booked"
+    assert data["alert_key"]
+
+
+def test_a_fill_for_another_accounts_signal_is_not_booked(
+    isolated_db, caplog
+) -> None:
+    """#429: the signal exists, but its deployment lives on another account -
+    booking it would corrupt that account's ledger."""
+    import logging
+    from datetime import datetime, timezone
+
+    database = isolated_db[0]
+    with _db_core.get_session() as session:
+        session.add(database.LiveAccountModel(id="acc-2", broker="ctrader", name="acc-2"))
+        session.add(
+            database.LiveDeploymentModel(
+                id="dep-2",
+                strategy_name="other",
+                account_id="acc-2",
+                symbols_json=["EURUSD"],
+                timeframe="1m",
+            )
+        )
+        session.add(
+            database.LiveSignalModel(
+                id="77777777-7777-4777-8777-777777777777",
+                deployment_id="dep-2",
+                symbol="EURUSD",
+                action="BUY",
+                theoretical_price=1.2,
+                source="internal",
+                broker_order_id="",
+                timestamp=datetime.now(timezone.utc),
+            )
+        )
+        session.commit()
+    adapter = _execution_adapter()
+    event = _order_fill_event(
+        signal_id="77777777-7777-4777-8777-777777777777",
+        executed_volume=500_000,
+    )
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _rows(database) == []
+    assert len(_foreign_fill_errors(caplog)) == 1
+
+
+def _foreign_deal_fill_event(*, signal_id: str, deal_id: int):
+    """A deal-level foreign fill: the dedupe key is the broker deal id."""
+    return SimpleNamespace(
+        executionType=1,
+        order=SimpleNamespace(
+            orderId=45678,
+            clientOrderId=signal_id,
+            executedVolume=500_000,
+            utcLastUpdateTimestamp=1_700_000_000_000,
+        ),
+        deal=SimpleNamespace(
+            dealId=deal_id,
+            orderId=45678,
+            symbolId=1,
+            filledVolume=500_000,
+            executionPrice=1.2345,
+            executionTimestamp=1_700_000_000_000,
+            commission=0.0,
+        ),
+        HasField=lambda field: field in {"order", "deal"},
+    )
+
+
+def test_a_foreign_deal_fill_redelivery_alerts_once_per_deal(
+    isolated_db, caplog
+) -> None:
+    """#429: cTrader dedupes foreign fills per deal, not per order - a
+    redelivered deal alerts once and the log carries the deal id."""
+    import logging
+
+    database = isolated_db[0]
+    adapter = _execution_adapter()
+    signal_id = "88888888-8888-4888-8888-888888888888"
+    event = _foreign_deal_fill_event(signal_id=signal_id, deal_id=9001)
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(adapter._persist_execution_event(event))
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _rows(database) == []
+    errors = _foreign_fill_errors(caplog)
+    assert len(errors) == 1
+    data = errors[0].data
+    assert data["deal_id"] == 9001
+    assert data["alert_key"] == "foreign-fill:acc-1:deal:9001"
+
+
+def test_a_pending_entry_fill_for_another_accounts_signal_is_not_booked(
+    isolated_db, caplog
+) -> None:
+    """#521 + #527: the ownership refusal is order-type-agnostic. A resting
+    stop/limit entry's fill names its signal by clientOrderId exactly like a
+    market entry's, so a pending-entry signal persisted under another
+    account's deployment is refused and alerted, never booked."""
+    import logging
+    from datetime import datetime, timezone
+
+    database = isolated_db[0]
+    with database.get_session() as session:
+        session.add(database.LiveAccountModel(id="acc-2", broker="ctrader", name="acc-2"))
+        session.add(
+            database.LiveDeploymentModel(
+                id="dep-2",
+                strategy_name="other",
+                account_id="acc-2",
+                symbols_json=["EURUSD"],
+                timeframe="1m",
+            )
+        )
+        session.add(
+            database.LiveSignalModel(
+                id="99999999-9999-4999-8999-999999999999",
+                deployment_id="dep-2",
+                symbol="EURUSD",
+                action="BUY",
+                theoretical_price=1.2,
+                source="internal",
+                broker_order_id="",
+                timestamp=datetime.now(timezone.utc),
+                metadata_json={
+                    "pending_entry_order_type": "stop",
+                    "pending_entry_level": 1.25,
+                },
+            )
+        )
+        session.commit()
+    adapter = _execution_adapter()
+    event = _order_fill_event(
+        signal_id="99999999-9999-4999-8999-999999999999",
+        executed_volume=500_000,
+    )
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _rows(database) == []
+    assert len(_foreign_fill_errors(caplog)) == 1
+
+
+# ── #422 step 3: persisted positionId + order label ──────────────────────────
+#
+# The entry fill's ``deal.positionId`` is persisted on ``live_executions``; the
+# exit resolver prefers it over the order-list opener read, requires it to
+# still be open, and fails closed when the persisted evidence and the open
+# book disagree. ``request.label`` carries a short deployment tag for broker-
+# side visibility: an 8-char deployment-id prefix that stays unique among the
+# account's deployments (longer on collision) plus the strategy name,
+# sanitised to ``[A-Za-z0-9._-]`` within the broker's 100-byte label limit.
+
+
+def _seed_positioned_entry(
+    database, dep: str, *, position_id: int | None, symbol: str = "EURUSD"
+):
+    """A persisted entry signal with one fill that recorded ``position_id``."""
+    import uuid as _uuid
+    from datetime import datetime, timezone
+
+    from shared.models import LiveExecution
+    from tests.builders import make_live_signal
+
+    signal = make_live_signal(
+        deployment_id=dep,
+        symbol=symbol,
+        action="buy",
+        theoretical_price=1.1,
+        timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        metadata={"broker_order_id": "45678"},
+    )
+    signal_id, created = database.save_live_signal(signal)
+    assert created
+    assert database.save_live_execution(
+        LiveExecution(
+            signal_id=_uuid.UUID(signal_id),
+            actual_price=1.1,
+            filled_qty=1.0,
+            commission=0.0,
+            timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            broker_order_id="45678",
+            dedupe_key=f"ctrader:test:{signal_id}",
+            broker_position_id=position_id,
+        )
+    )
+    return signal_id
+
+
+def test_resolve_exit_position_target_prefers_the_persisted_position_id(
+    isolated_db, monkeypatch
+) -> None:
+    """A fill that recorded ``deal.positionId`` resolves without an
+    order-list read at all - that cheap path is what step 5 reconciliation
+    needs."""
+    database = isolated_db[0]
+    from tests.conftest import seed_live_deployments
+
+    seed_live_deployments(database, ["dep-persist"], account_id="acc-persist")
+    signal_id = _seed_positioned_entry(database, "dep-persist", position_id=42)
+
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (42, 43)}
+    adapter._account_type = "hedged"
+    fetched = _stub_resolver(monkeypatch, adapter, {})
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id)) == 42
+    assert fetched == [], "the persisted id must resolve without a broker order-list read"
+
+
+def test_resolve_exit_position_target_persisted_id_must_still_be_open(
+    isolated_db, monkeypatch
+) -> None:
+    """A persisted id that is no longer an open position pins NOTHING: the
+    step-2 refusal path takes over rather than closing a sibling's position
+    or falling back to a guess."""
+    database = isolated_db[0]
+    from tests.conftest import seed_live_deployments
+
+    seed_live_deployments(database, ["dep-stale"], account_id="acc-stale")
+    signal_id = _seed_positioned_entry(database, "dep-stale", position_id=42)
+
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (43,)}
+    adapter._account_type = "hedged"
+    fetched = _stub_resolver(monkeypatch, adapter, {})
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id)) is None
+    assert fetched == []
+
+
+def test_resolve_exit_position_target_several_persisted_ids_fail_closed(
+    isolated_db, monkeypatch
+) -> None:
+    """Two distinct position ids on one entry's fills is a ledger/broker
+    disagreement: refuse to pin rather than pick one."""
+    import uuid as _uuid
+    from datetime import datetime, timezone
+
+    from shared.models import LiveExecution
+    from tests.conftest import seed_live_deployments
+
+    database = isolated_db[0]
+    seed_live_deployments(database, ["dep-ambig"], account_id="acc-ambig")
+    signal_id = _seed_positioned_entry(database, "dep-ambig", position_id=42)
+    assert database.save_live_execution(
+        LiveExecution(
+            signal_id=_uuid.UUID(signal_id),
+            actual_price=1.1,
+            filled_qty=0.5,
+            commission=0.0,
+            timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            broker_order_id="45678",
+            dedupe_key="ctrader:test:second",
+            broker_position_id=43,
+        )
+    )
+
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (42, 43)}
+    adapter._account_type = "hedged"
+
+    async def _fetch(position_id: int):
+        raise AssertionError("an ambiguous persisted id must not reach the broker")
+
+    monkeypatch.setattr(adapter, "_fetch_position_orders", _fetch)
+
+    with pytest.raises(ValueError, match="several"):
+        asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id))
+
+
+def _shared_book_resolver(monkeypatch, adapter, signal_id: str):
+    """A two-position book where position 42 is SHARED: its opening orders
+    belong to ``signal_id`` and a sibling, so the exclusivity check resolves
+    it for neither. Returns the fetched-position list."""
+    import uuid as _uuid
+
+    other = str(_uuid.uuid4())
+    return _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            42: _position_orders(
+                _position_order(100, signal_id), _position_order(101, other)
+            ),
+            10: _position_orders(_position_order(102, str(_uuid.uuid4()))),
+        },
+    )
+
+
+def test_resolve_exit_position_target_ignores_persisted_id_on_a_netted_book(
+    isolated_db, monkeypatch
+) -> None:
+    """The persisted-id path is hedging-only. On a netted book several entries
+    merge into one ``positionId``, so a recorded id cannot prove which entry a
+    close belongs to - returning it here would pin a lot to a position its
+    siblings share, the #382 hazard the opener check exists to stop."""
+    database = isolated_db[0]
+    from tests.conftest import seed_live_deployments
+
+    seed_live_deployments(database, ["dep-netted"], account_id="acc-netted")
+    signal_id = _seed_positioned_entry(database, "dep-netted", position_id=42)
+
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (42, 10)}
+    adapter._account_type = "netted"
+    fetched = _shared_book_resolver(monkeypatch, adapter, signal_id)
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id)) is None
+    assert fetched == [42, 10], (
+        "a netted account must run the order-list opener check, not the "
+        "persisted-id shortcut"
+    )
+
+
+def test_resolve_exit_position_target_ignores_persisted_id_when_type_unreadable(
+    isolated_db, monkeypatch
+) -> None:
+    """An unreadable account type counts as not-hedged: the persisted path
+    stays off and the opener check decides, exactly like a proven netted
+    book."""
+    database = isolated_db[0]
+    from tests.conftest import seed_live_deployments
+
+    seed_live_deployments(database, ["dep-unknown"], account_id="acc-unknown")
+    signal_id = _seed_positioned_entry(database, "dep-unknown", position_id=42)
+
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (42, 10)}
+    adapter._account_type = None
+    adapter._account_type_unreadable_at = time.monotonic()
+    fetched = _shared_book_resolver(monkeypatch, adapter, signal_id)
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id)) is None
+    assert fetched == [42, 10]
+
+
+def test_resolve_exit_position_target_null_rows_fall_back_to_the_opener_read(
+    isolated_db, monkeypatch
+) -> None:
+    """Hedged account but every fill predates the column (NULL
+    ``broker_position_id``): the persisted lookup finds nothing and the
+    order-list opener check still resolves the exit."""
+    database = isolated_db[0]
+    from tests.conftest import seed_live_deployments
+
+    seed_live_deployments(database, ["dep-null"], account_id="acc-null")
+    signal_id = _seed_positioned_entry(database, "dep-null", position_id=None)
+
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (10,)}
+    adapter._account_type = "hedged"
+    fetched = _stub_resolver(
+        monkeypatch,
+        adapter,
+        {10: _position_orders(_position_order(100, signal_id))},
+    )
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id)) == 10
+    assert fetched == [10]
+
+
+def _seed_label_deployments(database, rows: list[tuple[str, str]]) -> None:
+    """``(deployment_id, strategy_name)`` rows on account ``acc-label``."""
+    with _db_core.get_session() as session:
+        if session.get(database.LiveAccountModel, "acc-label") is None:
+            session.add(
+                database.LiveAccountModel(id="acc-label", broker="ctrader", name="acc-label")
+            )
+        for dep_id, strategy_name in rows:
+            if session.get(database.LiveDeploymentModel, dep_id) is None:
+                session.add(
+                    database.LiveDeploymentModel(
+                        id=dep_id,
+                        strategy_name=strategy_name,
+                        account_id="acc-label",
+                        symbols_json=["EURUSD"],
+                        timeframe="1h",
+                    )
+                )
+        session.commit()
+
+
+def _label_adapter() -> CTraderLiveAdapter:
+    return CTraderLiveAdapter(
+        app_id="app",
+        app_secret="secret",
+        access_token="token",
+        account_id="12345",
+        account_config_id="acc-label",
+    )
+
+
+def test_order_label_uses_deployment_prefix_and_strategy_name(isolated_db) -> None:
+    """The maintainer's format: an 8-char deployment-id prefix plus the
+    strategy name."""
+    from tests.builders import make_live_signal
+
+    database = isolated_db[0]
+    dep = "cccccccc-0000-4000-8000-000000000003"
+    _seed_label_deployments(database, [(dep, "grid-scalper")])
+    signal = make_live_signal(deployment_id=dep, symbol="EURUSD")
+
+    label = _label_adapter()._build_order_label(signal)
+
+    assert label == "cccccccc-grid-scalper"
+
+
+def test_order_label_lengthens_the_prefix_on_a_collision(isolated_db) -> None:
+    """Two deployments sharing the first 8 characters must not share a label
+    prefix: the colliding one gets a longer prefix."""
+    from tests.builders import make_live_signal
+
+    database = isolated_db[0]
+    dep_a = "aaaaaaaa-1111-4000-8000-000000000001"
+    dep_b = "aaaaaaaa-2222-4000-8000-000000000002"
+    _seed_label_deployments(
+        database, [(dep_a, "alpha"), (dep_b, "beta")]
+    )
+    adapter = _label_adapter()
+
+    label_a = adapter._build_order_label(make_live_signal(deployment_id=dep_a))
+    label_b = adapter._build_order_label(make_live_signal(deployment_id=dep_b))
+
+    assert label_a.startswith("aaaaaaaa-1"), label_a
+    assert label_b.startswith("aaaaaaaa-2"), label_b
+    assert label_a != label_b
+
+
+def test_order_label_is_truncated_to_the_broker_limit(isolated_db) -> None:
+    """cTrader's ``ProtoOANewOrderReq.label`` MaxLength is 100."""
+    from tests.builders import make_live_signal
+
+    database = isolated_db[0]
+    dep = "dddddddd-0000-4000-8000-000000000004"
+    _seed_label_deployments(database, [(dep, "x" * 200)])
+    signal = make_live_signal(deployment_id=dep, symbol="EURUSD")
+
+    label = _label_adapter()._build_order_label(signal)
+
+    assert len(label) <= 100
+    assert label.startswith("dddddddd-")
+
+
+def test_unique_order_label_prefix_boundary_needs_one_more_character() -> None:
+    """``common >= length`` is the collision boundary: two ids sharing exactly
+    the 8-char minimum differ at the 9th, so each keeps its full id as prefix.
+    UUID deployment ids always differ earlier (the 9th char is ``-``), but a
+    non-UUID id can land exactly here."""
+    from live_runner.ctrader_adapter import _unique_order_label_prefix
+
+    assert _unique_order_label_prefix("abcdefgh1", ["abcdefgh2"]) == "abcdefgh1"
+    assert _unique_order_label_prefix("abcdefgh2", ["abcdefgh1"]) == "abcdefgh2"
+    # One character of disagreement inside the minimum is already unique.
+    assert _unique_order_label_prefix("abcdefg1x", ["abcdefg2y"]) == "abcdefg1"
+
+
+def test_order_label_lookup_failure_degrades_to_the_bare_prefix(
+    isolated_db, monkeypatch
+) -> None:
+    """The label is advisory: a DB-read failure must degrade to the deployment
+    id prefix - the exact call ``submit_order`` awaits - never raise and block
+    the entry."""
+    import live_runner.ctrader_adapter as ctrader_adapter
+    from tests.builders import make_live_signal
+
+    database = isolated_db[0]
+    dep = "eeeeeeee-0000-4000-8000-000000000005"
+    _seed_label_deployments(database, [(dep, "grid-scalper")])
+    signal = make_live_signal(deployment_id=dep, symbol="EURUSD")
+
+    def _boom(_deployment_id):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(ctrader_adapter, "get_live_deployment", _boom)
+
+    label = _label_adapter()._build_order_label(signal)
+
+    assert label == "eeeeeeee"
+
+
+def test_order_label_is_restricted_to_safe_ascii(isolated_db) -> None:
+    """The strategy name is user-chosen free text; anything outside
+    ``[A-Za-z0-9._-]`` is replaced so a broker reject can never block the
+    entry the label decorates."""
+    from tests.builders import make_live_signal
+
+    database = isolated_db[0]
+    dep = "ffffffff-0000-4000-8000-000000000006"
+    _seed_label_deployments(database, [(dep, "my strat!")])
+    signal = make_live_signal(deployment_id=dep, symbol="EURUSD")
+
+    label = _label_adapter()._build_order_label(signal)
+
+    assert label == "ffffffff-my_strat_"
+
+
+def test_order_label_byte_cap_counts_bytes_not_characters(isolated_db) -> None:
+    """A multibyte strategy name sanitises to ``_`` per character; the cap is
+    the broker's 100 *bytes*, so the result is pure ASCII and <= 100 bytes."""
+    from tests.builders import make_live_signal
+
+    database = isolated_db[0]
+    dep = "99999999-0000-4000-8000-000000000007"
+    _seed_label_deployments(database, [(dep, "é" * 200)])
+    signal = make_live_signal(deployment_id=dep, symbol="EURUSD")
+
+    label = _label_adapter()._build_order_label(signal)
+
+    assert len(label.encode("utf-8")) <= 100
+    safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+    assert all(char in safe for char in label)
+
+
+# ── #422: scoped STOPPED enforcement on a shared hedged account ──────────────
+#
+# ``resolve_owned_positions`` classifies the whole open book with the same
+# exclusive-opener rule ``resolve_exit_position_target`` applies (#382/#550):
+# a position is this deployment's only when EVERY opening order resolves into
+# its entry-signal set. ``close_positions`` then closes exactly those ids -
+# never "by symbol", never the sibling's.
+
+
+def test_resolve_owned_positions_marks_only_exclusive_openers_owned(
+    monkeypatch,
+) -> None:
+    import uuid as _uuid
+
+    a, b = str(_uuid.uuid4()), str(_uuid.uuid4())
+    adapter = _positions_adapter(
+        [
+            _open_position(position_id=10, volume=500),
+            _open_position(position_id=11, volume=600),
+        ]
+    )
+    _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            10: _position_orders(_position_order(100, a)),
+            11: _position_orders(_position_order(101, b)),
+        },
+    )
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({a}))
+
+    assert resolution.owned_position_ids == (10,)
+    assert resolution.unresolved == ()
+
+
+def test_resolve_owned_positions_unproven_positions_are_outstanding(
+    monkeypatch,
+) -> None:
+    """Mixed, unreadable, opener-less and unattributed positions block the
+    stamp; only a position whose openers ALL resolve to foreign signals is
+    skipped."""
+    import uuid as _uuid
+
+    a, b = str(_uuid.uuid4()), str(_uuid.uuid4())
+    adapter = _positions_adapter(
+        [
+            _open_position(position_id=10, volume=500),   # openers {a, b}
+            _open_position(position_id=11, volume=500),   # openers {a, manual}
+            _open_position(position_id=12, volume=500),   # opener {b} - foreign
+            _open_position(position_id=13, volume=500),   # opener manual only
+            _open_position(position_id=14, volume=500),   # order list unreadable
+            _open_position(position_id=15, volume=500),   # no orders at all
+            _open_position(position_id=16, volume=500),   # openers {b, manual}
+        ]
+    )
+    _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            10: _position_orders(_position_order(100, a), _position_order(101, b)),
+            11: _position_orders(_position_order(100, a), _position_order(101, "manual")),
+            12: _position_orders(_position_order(100, b)),
+            13: _position_orders(_position_order(100, "manual")),
+            14: None,
+            15: _position_orders(),
+            16: _position_orders(_position_order(100, b), _position_order(101, "manual")),
+        },
+    )
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({a}))
+
+    assert resolution.owned_position_ids == ()
+    assert set(resolution.unresolved) == {
+        "position-id:10:openers-not-exclusive",
+        "position-id:11:openers-not-exclusive",
+        "position-id:13:unattributed-opener",
+        "position-id:14:order-list-unreadable",
+        # The fixture carries no openTimestamp, so the broker-default window
+        # may have missed the opener: the label names that root cause.
+        "position-id:15:no-opening-order:open-timestamp-unreadable",
+        "position-id:16:unattributed-opener",
+    }
+    # The one provably-foreign position is named, not silently skipped, and
+    # does not itself block the stamp - the unresolved ones do.
+    assert resolution.foreign_position_ids == (12,)
+    assert resolution.blocks_stamp
+
+
+def test_resolve_owned_positions_unbuildable_row_is_unresolved_not_fatal(
+    monkeypatch,
+) -> None:
+    """A position whose row cannot be built (unmapped symbol id) marks only
+    itself unresolved - it must not abort attribution for the whole book."""
+    import uuid as _uuid
+
+    a, b = str(_uuid.uuid4()), str(_uuid.uuid4())
+    unmapped = _open_position(position_id=20, volume=500)
+    unmapped.tradeData.symbolId = 999
+    adapter = _positions_adapter(
+        [
+            _open_position(position_id=10, volume=500),
+            unmapped,
+            _open_position(position_id=12, volume=500),
+        ]
+    )
+    _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            10: _position_orders(_position_order(100, a)),
+            12: _position_orders(_position_order(100, b)),
+        },
+    )
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({a}))
+
+    assert resolution.owned_position_ids == (10,)
+    assert resolution.unresolved == ("position-id:20:row-unreadable:symbol-id:999",)
+    assert resolution.foreign_position_ids == (12,)
+    assert resolution.blocks_stamp
+
+
+def test_resolve_owned_positions_scale_in_same_signal_is_owned(
+    monkeypatch,
+) -> None:
+    """Two opening orders of the SAME entry signal are one lot's scale-in,
+    not a shared position - the exclusivity set stays ``{a}``."""
+    import uuid as _uuid
+
+    a = str(_uuid.uuid4())
+    adapter = _positions_adapter([_open_position(position_id=10, volume=500)])
+    _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            10: _position_orders(
+                _position_order(100, a), _position_order(101, a)
+            )
+        },
+    )
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({a}))
+
+    assert resolution.owned_position_ids == (10,)
+    assert resolution.unresolved == ()
+
+
+def test_resolve_owned_positions_unreadable_book_raises() -> None:
+    """An unreadable position book closes nothing: the error propagates."""
+    adapter = _positions_adapter([])
+
+    async def _explode():
+        raise RuntimeError("reconcile failed")
+
+    adapter._fetch_open_positions = _explode
+
+    with pytest.raises(RuntimeError, match="reconcile failed"):
+        asyncio.run(adapter.resolve_owned_positions({"a-signal"}))
+
+
+def _close_positions_adapter(positions):
+    adapter = _positions_adapter(positions)
+    adapter._ProtoOAClosePositionReq = SimpleNamespace
+    sent: list = []
+
+    async def _send(request, **kwargs):
+        sent.append(request)
+        return SimpleNamespace()
+
+    adapter._send_request_with_refresh_retry = _send
+    return adapter, sent
+
+
+def test_close_positions_closes_only_the_named_positions() -> None:
+    """Only the requested ids get a ClosePositionReq; the rest are untouched."""
+    adapter, sent = _close_positions_adapter(
+        [
+            _open_position(position_id=10, volume=5000),
+            _open_position(position_id=11, volume=6000),
+            _open_position(position_id=12, volume=7000),
+        ]
+    )
+
+    outcome = asyncio.run(adapter.close_positions([10, 12]))
+
+    assert outcome.complete
+    assert outcome.completed == 2
+    assert [(req.positionId, req.volume) for req in sent] == [(10, 5000), (12, 7000)]
+
+
+def test_close_positions_reports_a_missing_id_as_unknown() -> None:
+    """A requested id absent from the post-resolve refetch is ``unknown``.
+
+    The caller resolved it as owned moments ago; "not seen" may be a position
+    that hit its broker SL/TP inside the window, or a truncated read. One
+    extra unstamped tick is cheap; stamping ``stopped_enforced_at`` over live
+    exposure is not.
+    """
+    adapter, sent = _close_positions_adapter([_open_position(position_id=10)])
+
+    outcome = asyncio.run(adapter.close_positions([10, 99]))
+
+    assert outcome.completed == 1
+    assert outcome.unknown == ("position:99:not-open",)
+    assert outcome.complete is False
+    assert [req.positionId for req in sent] == [10]
+
+
+def test_close_positions_rebuilds_the_book_maps_from_the_snapshot() -> None:
+    """After a scoped close the book maps are rebuilt from the fresh position
+    fetch minus the closes: the closed ids drop out, and so does any id a
+    sibling flattened between resolution and this sweep - the pre-close maps
+    are not subtracted from, they are replaced."""
+    adapter, _ = _close_positions_adapter(
+        [
+            _open_position(position_id=10, volume=5000),
+            _open_position(position_id=11, volume=6000),
+        ]
+    )
+    # Id 12 is stale: the maps still advertise it but the fresh fetch does
+    # not - a sibling's exit closed it in between.
+    adapter._position_ids_by_symbol = {"EURUSD": (10, 11, 12)}
+    adapter._position_volumes = {10: 5000, 11: 6000, 12: 7000}
+    adapter._position_orders_cache[10] = (0.0, object(), 5000, None)
+    adapter._position_orders_cache[11] = (0.0, object(), 6000, None)
+    adapter._position_orders_cache[12] = (0.0, object(), 7000, None)
+
+    outcome = asyncio.run(adapter.close_positions([10]))
+
+    assert outcome.complete
+    assert adapter._position_ids_by_symbol == {"EURUSD": (11,)}
+    assert adapter._position_volumes == {11: 6000}
+    # Only this sweep's own close is evicted from the orders cache: id 12 is
+    # absent from the fresh snapshot but may still be open (a truncated read
+    # cannot be told from a sibling's close), and the cache's own staleness
+    # guard handles a genuinely dead entry.
+    assert set(adapter._position_orders_cache) == {11, 12}
+
+
+def test_close_positions_reports_unusable_ids_as_unidentified() -> None:
+    adapter, sent = _close_positions_adapter([_open_position(position_id=10)])
+
+    outcome = asyncio.run(adapter.close_positions([0, -3, "junk", True]))
+
+    assert outcome.complete is False
+    assert outcome.unidentified == (
+        "position-id:0",
+        "position-id:-3",
+        "position-id:'junk'",
+        "position-id:True",
+    )
+    assert sent == []
+
+
+def test_close_position_proto_reports_an_unreadable_position_id() -> None:
+    """A position row whose id cannot be parsed is ``unidentified`` - never
+    a ``ClosePositionReq`` built on ``positionId=0`` (#422 S6/#14)."""
+    adapter = _positions_adapter([])
+    adapter._ProtoOAClosePositionReq = SimpleNamespace
+    sent: list = []
+
+    async def _send(request, **kwargs):
+        sent.append(request)
+        return SimpleNamespace()
+
+    adapter._send_request_with_refresh_retry = _send
+
+    for bad_id in (None, "junk", 0, -4, True):
+        bucket, _label = asyncio.run(
+            adapter._close_position_proto(
+                SimpleNamespace(
+                    positionId=bad_id,
+                    tradeData=SimpleNamespace(volume=5000),
+                )
+            )
+        )
+        assert bucket == "unidentified", bad_id
+
+    assert sent == []
+
+
+# ── #422 round 2: mutation-survivor pins ─────────────────────────────────────
+
+
+def test_cancel_orders_by_symbol_reports_a_cross_symbol_ref_collision(monkeypatch) -> None:
+    """A ref under EURUSD naming an order that lives on GBPUSD cannot be
+    proven this sweep's to cancel: unidentified, never silently skipped."""
+    adapter, cancelled = _cancel_test_adapter(monkeypatch, [_book_order(7, symbol_id=200)])
+
+    outcome = asyncio.run(adapter.cancel_orders_by_symbol({"EURUSD": {"7"}}))
+
+    assert cancelled == []
+    assert outcome.unidentified == ("order:7",)
+
+
+def test_cancel_orders_by_symbol_ignores_a_terminal_cross_symbol_collision(
+    monkeypatch,
+) -> None:
+    """A filled/cancelled order whose stale id collides with another
+    symbol's ref cannot still fill, so it must not block the stamp."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
+        [_book_order(7, symbol_id=200, status=2)],
+    )
+
+    outcome = asyncio.run(adapter.cancel_orders_by_symbol({"EURUSD": {"7"}}))
+
+    assert cancelled == []
+    assert outcome.unidentified == ()
+    assert outcome.complete is True
+
+
+def test_cancel_orders_by_symbol_never_cancels_a_foreign_client_order_id(monkeypatch) -> None:
+    """A broker-order-id ref must not cancel an order whose clientOrderId
+    names a signal the stopped deployment does not own - the account may
+    have been repointed to a sibling deployment since the ref was stored."""
+    foreign, cancelled_foreign = _cancel_test_adapter(
+        monkeypatch,
+        [_book_order(7, client_order_id="sibling-signal")]
+    )
+    outcome = asyncio.run(
+        foreign.cancel_orders_by_symbol({"EURUSD": {"7"}})
+    )
+    assert cancelled_foreign == []
+    assert outcome.complete is True
+
+    # An empty clientOrderId (broker-assigned id) stays matchable.
+    anon, cancelled_anon = _cancel_test_adapter(monkeypatch, [_book_order(7)])
+    outcome = asyncio.run(anon.cancel_orders_by_symbol({"EURUSD": {"7"}}))
+    assert cancelled_anon == [7]
+    assert outcome.completed == 1
+
+    # A clientOrderId equal to the ref itself still matches.
+    own, cancelled_own = _cancel_test_adapter(
+        monkeypatch,
+        [_book_order(7, client_order_id="7")]
+    )
+    outcome = asyncio.run(own.cancel_orders_by_symbol({"EURUSD": {"7"}}))
+    assert cancelled_own == [7]
+    assert outcome.completed == 1
+
+
+def test_cancel_orders_by_symbol_verifies_id_only_matches_on_this_account(
+    monkeypatch,
+) -> None:
+    """A broker-order-id ref with a blank clientOrderId is only cancelled
+    when the order id resolves, on THIS account, to this deployment's own
+    signal - after a repoint a stale persisted id can collide with a foreign
+    working order the clientOrderId guard cannot catch (#422 review)."""
+    adapter, cancelled = _cancel_test_adapter(monkeypatch, [_book_order(7)])
+    # The id resolves to a signal that is NOT in this deployment's refs
+    # (a sibling's, or nothing at all): unidentified, never cancelled.
+    monkeypatch.setattr(
+        "live_runner.ctrader_adapter.find_live_signal_id_by_broker_order_id",
+        lambda _account_id, _broker_order_id: "sibling-signal-id",
+    )
+    outcome = asyncio.run(adapter.cancel_orders_by_symbol({"EURUSD": {"7"}}))
+    assert cancelled == []
+    assert outcome.unidentified == ("order:7",)
+
+    monkeypatch.setattr(
+        "live_runner.ctrader_adapter.find_live_signal_id_by_broker_order_id",
+        lambda _account_id, _broker_order_id: None,
+    )
+    outcome = asyncio.run(adapter.cancel_orders_by_symbol({"EURUSD": {"7"}}))
+    assert cancelled == []
+    assert outcome.unidentified == ("order:7",)
+
+
+def test_cancel_orders_by_symbol_skips_position_protections(monkeypatch) -> None:
+    """An SL/TP protection named by a ref is never cancelled and never
+    reported: protections belong to the orphaned-protection sweep."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
+        [
+            _book_order(7, order_type=5, client_order_id="prot"),
+            _book_order(8),
+        ]
+    )
+
+    outcome = asyncio.run(
+        adapter.cancel_orders_by_symbol({"EURUSD": {"prot", "8"}})
+    )
+
+    assert cancelled == [8]
+    assert outcome.unidentified == ()
+    assert outcome.unknown == ()
+    assert outcome.failed == ()
+
+
+def test_cancel_orders_by_symbol_refused_cancel_is_failed_not_dropped(
+    monkeypatch,
+) -> None:
+    """A broker refusal inside the grouped sweep lands in ``failed`` and the
+    remaining refs are still attempted - same contract as the per-symbol path."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
+        [_book_order(1), _book_order(2)],
+    )
+
+    async def _cancel(order_id: int) -> None:
+        if order_id == 1:
+            raise CTraderApiError("TRADING_BAD_VOLUME", "refused")
+        cancelled.append(order_id)
+
+    adapter._cancel_order_id = _cancel
+
+    outcome = asyncio.run(adapter.cancel_orders_by_symbol({"EURUSD": {"1", "2"}}))
+
+    assert cancelled == [2]
+    assert outcome.completed == 1
+    assert outcome.failed == ("1",)
+    assert outcome.complete is False
+
+
+def test_cancel_orders_still_cancels_through_the_grouped_sweep(monkeypatch) -> None:
+    """The per-symbol entry point delegates to the grouped pass."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
+        [_book_order(1, client_order_id="sig-1")]
+    )
+
+    outcome = asyncio.run(adapter.cancel_orders({"sig-1"}, symbol="EURUSD"))
+
+    assert cancelled == [1]
+    assert outcome.completed == 1
+
+
+def test_close_positions_reports_a_refused_close_as_failed() -> None:
+    adapter, _ = _close_positions_adapter(
+        [_open_position(position_id=10, volume=5000)]
+    )
+
+    async def _proto(position):
+        return "failed", "position:10"
+
+    adapter._close_position_proto = _proto
+
+    outcome = asyncio.run(adapter.close_positions([10]))
+
+    assert outcome.completed == 0
+    assert outcome.failed == ("position:10",)
+    assert outcome.complete is False
+
+
+def test_close_positions_clears_book_maps_when_the_post_close_refetch_fails() -> None:
+    """A failed post-close refetch must not reuse the known-stale pre-close
+    snapshot: a sibling may have flattened a position during the close
+    round-trips, and a lingering id could pin an exit to a dead - or
+    volume-coincidentally-live - position. The book maps fail closed
+    empty, the open-timestamp map included."""
+    positions = [
+        _open_position(position_id=10, volume=5000),
+        _open_position(position_id=11, volume=6000),
+    ]
+    adapter, _ = _close_positions_adapter(positions)
+    # The open-timestamp map is a position-book map too - #590's
+    # flatten_symbols shares this helper - so the failure branch must clear
+    # it as well: a surviving id may not keep serving an exit window.
+    adapter._position_open_ms = {10: 1_700_000_000_000, 11: 1_700_000_000_000}
+    calls = {"n": 0}
+    real_fetch = adapter._fetch_open_positions
+
+    async def _fetch():
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise RuntimeError("reconnect")
+        return await real_fetch()
+
+    adapter._fetch_open_positions = _fetch
+
+    outcome = asyncio.run(adapter.close_positions([10]))
+
+    assert outcome.complete
+    assert adapter._position_ids_by_symbol == {}
+    assert adapter._position_volumes == {}
+    assert adapter._position_open_ms == {}
+
+
+def test_position_order_window_anchors_at_the_open_timestamp() -> None:
+    from live_runner.reconciliation.ctrader_scan import (
+        BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
+    )
+
+    adapter = _positions_adapter([])
+    position = _open_position(position_id=10)
+    position.tradeData.openTimestamp = 1_700_000_000_000
+
+    window = adapter._position_order_window(position)
+
+    assert window is not None
+    assert window[0] == (
+        1_700_000_000_000 - BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS
+    )
+    assert window[1] >= window[0]
+
+    unreadable = _open_position(position_id=11)
+    unreadable.tradeData.openTimestamp = "junk"
+    assert adapter._position_order_window(unreadable) is None
+
+
+def test_position_orders_cache_revalidates_when_the_window_changes() -> None:
+    """A cached order list taken under a different ``from`` bound is never
+    reused: a narrower window can miss the oldest opener row."""
+    import time as _time
+
+    adapter = _positions_adapter([])
+    adapter._position_volumes[10] = 500
+    fetched: list[object] = []
+
+    async def _fetch(position_id, **kwargs):
+        fetched.append(kwargs.get("from_timestamp_ms"))
+        return object()
+
+    adapter._fetch_position_orders = _fetch
+    adapter._position_orders_cache[10] = (
+        _time.monotonic(), "cached-orders", 500, 1000
+    )
+
+    first = asyncio.run(
+        adapter._position_orders_for_exit_target(
+            10, order_window=(1000, 2000)
+        )
+    )
+    assert first == "cached-orders"
+    assert fetched == []
+
+    second = asyncio.run(
+        adapter._position_orders_for_exit_target(
+            10, order_window=(2000, 3000)
+        )
+    )
+    assert fetched == [2000]
+    assert second != "cached-orders"
+
+    third = asyncio.run(
+        adapter._position_orders_for_exit_target(
+            10, order_window=(2000, 3000)
+        )
+    )
+    assert fetched == [2000]
+    assert third is second
+
+
+def test_resolve_owned_positions_unreadable_order_list_is_unresolved_only_for_that_position(
+    monkeypatch,
+) -> None:
+    """One position's order-list failure marks that position unresolved;
+    the rest are still attributed."""
+    import uuid as _uuid
+
+    owned = str(_uuid.uuid4())
+    foreign = str(_uuid.uuid4())
+    adapter = _positions_adapter(
+        [
+            _open_position(position_id=10, volume=500),
+            _open_position(position_id=11, volume=500),
+        ]
+    )
+    _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            10: _position_orders(_position_order(100, owned)),
+            11: _position_orders(_position_order(101, foreign)),
+        },
+    )
+    real_fetch = adapter._fetch_position_orders
+
+    async def _fetch(position_id, **kwargs):
+        if int(position_id) == 11:
+            raise RuntimeError("order list unreadable")
+        return await real_fetch(position_id, **kwargs)
+
+    adapter._fetch_position_orders = _fetch
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({owned}))
+
+    assert resolution.owned_position_ids == (10,)
+    assert resolution.unresolved == ("position-id:11:order-list-error",)
+    assert resolution.foreign_position_ids == ()
+
+
+def test_resolve_owned_positions_foreign_only_openers_are_foreign_not_owned(
+    monkeypatch,
+) -> None:
+    import uuid as _uuid
+
+    owned = str(_uuid.uuid4())
+    foreign = str(_uuid.uuid4())
+    adapter = _positions_adapter([_open_position(position_id=12, volume=500)])
+    _stub_resolver(
+        monkeypatch,
+        adapter,
+        {12: _position_orders(_position_order(100, foreign))},
+    )
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({owned}))
+
+    assert resolution.owned_position_ids == ()
+    assert resolution.unresolved == ()
+    assert resolution.foreign_position_ids == (12,)
+    assert not resolution.blocks_stamp
+
+
+def test_resolve_owned_positions_owned_plus_unattributed_opener_is_unresolved(
+    monkeypatch,
+) -> None:
+    """An owned opener mixed with an opener no signal claims is not proof
+    of exclusive ownership: unresolved, never owned."""
+    import uuid as _uuid
+
+    owned = str(_uuid.uuid4())
+    adapter = _positions_adapter([_open_position(position_id=11, volume=500)])
+    _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            11: _position_orders(
+                _position_order(100, owned),
+                _position_order(101, "manual-opener"),
+            )
+        },
+    )
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({owned}))
+
+    assert resolution.owned_position_ids == ()
+    assert resolution.unresolved == ("position-id:11:openers-not-exclusive",)
+
+
+def test_close_positions_rejects_boolean_ids() -> None:
+    """``bool`` is an ``int`` subclass, not a position id: True/False are
+    unidentified and no ClosePositionReq is sent."""
+    adapter, sent = _close_positions_adapter([_open_position(position_id=1)])
+
+    outcome = asyncio.run(adapter.close_positions([True, False]))
+
+    assert outcome.unidentified == ("position-id:True", "position-id:False")
+    assert outcome.completed == 0
+    assert sent == []
+
+
+def test_resolve_owned_positions_requests_the_window_anchored_at_open(
+    monkeypatch,
+) -> None:
+    """B2: a long-held position's opener is older than the broker's default
+    "recent" order list, so ``resolve_owned_positions`` must fetch the order
+    list with the explicit ``(from, to)`` window built from the position's
+    own ``tradeData.openTimestamp``. The stub honours ``from_timestamp_ms``
+    the way the broker does: the opener is only returned when the bound is
+    at or below ``open_ms - margin`` - so dropping the ``order_window``
+    kwarg reads the position as ``no-opening-order`` and this fails."""
+    import uuid as _uuid
+
+    from live_runner.reconciliation.ctrader_scan import (
+        BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
+    )
+
+    owned = str(_uuid.uuid4())
+    open_ms = 1_700_000_000_000
+    threshold = open_ms - BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS
+    position = _open_position(position_id=10, volume=500)
+    position.tradeData.openTimestamp = open_ms
+    adapter = _positions_adapter([position])
+
+    seen_from: list[object] = []
+
+    async def _fetch(position_id, **kwargs):
+        from_ms = kwargs.get("from_timestamp_ms")
+        seen_from.append(from_ms)
+        if from_ms is None or int(from_ms) > threshold:
+            # The broker's default "recent" window: the opener is absent.
+            return _position_orders()
+        return _position_orders(_position_order(100, owned))
+
+    async def _signal_id(order):
+        candidate = str(getattr(order, "clientOrderId", "") or "")
+        try:
+            _uuid.UUID(candidate)
+        except (ValueError, AttributeError, TypeError):
+            return None
+        return candidate
+
+    monkeypatch.setattr(adapter, "_fetch_position_orders", _fetch)
+    monkeypatch.setattr(adapter, "_signal_id_for_position_order", _signal_id)
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({owned}))
+
+    assert resolution.owned_position_ids == (10,)
+    assert resolution.unresolved == ()
+    assert seen_from == [threshold]
+
+
+def test_close_positions_survives_an_unbuildable_surviving_row() -> None:
+    """S-a: a surviving position whose row cannot be built (unmapped symbol
+    id) drops out of the rebuilt book maps with a warning - the closed
+    outcome still stands, this sweep's own cache entries are still evicted,
+    and only the bad row is lost."""
+    bad = _open_position(position_id=20, volume=7000)
+    bad.tradeData.symbolId = 999
+    adapter, sent = _close_positions_adapter(
+        [
+            _open_position(position_id=10, volume=5000),
+            _open_position(position_id=11, volume=6000),
+            bad,
+        ]
+    )
+    adapter._position_orders_cache[10] = (0.0, object(), 5000, None)
+    adapter._position_orders_cache[11] = (0.0, object(), 6000, None)
+    adapter._position_orders_cache[20] = (0.0, object(), 7000, None)
+
+    outcome = asyncio.run(adapter.close_positions([10]))
+
+    assert outcome.complete
+    assert outcome.completed == 1
+    assert [req.positionId for req in sent] == [10]
+    # The bad row is dropped; the good survivor stays mapped.
+    assert adapter._position_ids_by_symbol == {"EURUSD": (11,)}
+    assert adapter._position_volumes == {11: 6000}
+    # Only this sweep's own close is evicted from the orders cache.
+    assert set(adapter._position_orders_cache) == {11, 20}
+
+
+def test_signal_id_for_position_order_never_repoints_a_named_client_order_id(
+    monkeypatch,
+) -> None:
+    """S-b: a NON-empty ``clientOrderId`` that fails to resolve - unparseable,
+    or naming a signal on another account - must NOT fall back to the
+    broker-order-id lookup: the order-side cancel rule treats a foreign
+    ``clientOrderId`` as proof the order is not ours, and the position side
+    must agree. Only an EMPTY ``clientOrderId`` may resolve via ``orderId``."""
+    import uuid as _uuid
+
+    from live_runner import ctrader_adapter as adapter_module
+    from live_runner.reconciliation import ctrader_scan as scan_module
+
+    adapter = _positions_adapter([])
+    broker_lookups: list[tuple[str, str]] = []
+
+    def _broker_lookup(account_id, broker_order_id):
+        broker_lookups.append((str(account_id), str(broker_order_id)))
+        return "resolved-signal"
+
+    monkeypatch.setattr(
+        adapter_module, "find_live_signal_id_by_broker_order_id", _broker_lookup
+    )
+    monkeypatch.setattr(
+        adapter_module, "get_live_signal_metadata", lambda _sid: {}
+    )
+    # Every clientOrderId that parses as a UUID belongs to ANOTHER account.
+    monkeypatch.setattr(
+        scan_module, "get_live_signal_account_id", lambda _sid: "other-account"
+    )
+
+    # Unparseable clientOrderId + a resolvable orderId: no fallback.
+    assert (
+        asyncio.run(
+            adapter._signal_id_for_position_order(
+                _position_order(555, "not-a-uuid")
+            )
+        )
+        is None
+    )
+    # UUID clientOrderId owned by another account + resolvable orderId: no
+    # fallback either.
+    assert (
+        asyncio.run(
+            adapter._signal_id_for_position_order(
+                _position_order(557, str(_uuid.uuid4()))
+            )
+        )
+        is None
+    )
+    assert broker_lookups == []
+
+    # An EMPTY clientOrderId still resolves through the broker order id.
+    assert (
+        asyncio.run(
+            adapter._signal_id_for_position_order(_position_order(556, ""))
+        )
+        == "resolved-signal"
+    )
+    assert broker_lookups == [("46736452", "556")]
+
+
+def test_resolve_owned_positions_reraises_terminal_auth_and_lost_connection(
+    monkeypatch,
+) -> None:
+    """A terminal auth failure or a lost session on one position's order
+    list must propagate out of ``resolve_owned_positions``: folding it into
+    a per-position ``unresolved`` would mask the outage behind WARNINGs
+    while the whole account is unreadable."""
+    import uuid as _uuid
+
+    from live_runner.ctrader_adapter import (
+        CTraderAuthTerminalError,
+        CTraderConnectionLostError,
+    )
+
+    for exc in (
+        CTraderAuthTerminalError("token revoked", error_code="AUTH"),
+        CTraderConnectionLostError("socket closed"),
+    ):
+        adapter = _positions_adapter(
+            [_open_position(position_id=10, volume=500)]
+        )
+
+        async def _fetch(position_id, _exc=exc, **kwargs):
+            raise _exc
+
+        monkeypatch.setattr(adapter, "_fetch_position_orders", _fetch)
+
+        with pytest.raises(type(exc)):
+            asyncio.run(
+                adapter.resolve_owned_positions({str(_uuid.uuid4())})
+            )

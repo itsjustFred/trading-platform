@@ -23,36 +23,28 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
+from risk.config import RiskConfig, coerce_setting_int
+from risk.signal_levels import (
+    SL_METADATA_KEYS,
+    TP_METADATA_KEYS,
+    resolve_signal_level,
+)
+from shared.logging import get_logger
 from shared.models import LiveSignal
-from shared.money import parse_money, parse_optional
+from shared.money import is_bool_value, parse_money, parse_optional
 
-#: Single source precedence for live trade levels (C1: mixed sources sized
-#: wrong distances). Entry falls back to theoretical_price; SL/TP accept the
-#: same alias keys the daemon resolves (stop_loss/sl_price/stop_price/
-#: resolved_stop_loss, take_profit/tp_price) — never bare theoretical math.
-_LIVE_SL_KEYS = ("stop_loss", "sl_price", "stop_price", "resolved_stop_loss")
-_LIVE_TP_KEYS = ("take_profit", "tp_price")
-
-
-def _first_metadata_float(metadata: dict[str, Any], keys: tuple[str, ...]) -> float | None:
-    for key in keys:
-        try:
-            value = parse_optional(metadata.get(key))
-        except ValueError as exc:
-            raise ValueError(f"{key}: {exc}") from exc
-        if value is not None:
-            return value
-    return None
+logger = get_logger("risk")
 
 
 def resolve_live_levels(signal: LiveSignal) -> tuple[float, float | None, float | None]:
     """Resolve (entry, stop, take) for a live signal under one precedence.
 
     Entry: metadata entry_price, else theoretical_price. SL/TP: metadata
-    aliases only, first present non-None alias wins. One function so every
-    sizing path geometry-matches (#125 maintainer decision).
+    aliases only, first present alias wins. The alias allowlist itself lives in
+    :mod:`risk.signal_levels`; one function so every sizing path
+    geometry-matches (#125 maintainer decision).
 
     A missing stop or take profit resolves to ``None``; what a caller does with
     that is its policy (the risk engine may resolve a fallback stop, the daemon
@@ -70,8 +62,14 @@ def resolve_live_levels(signal: LiveSignal) -> tuple[float, float | None, float 
         raise ValueError(f"entry_price: {exc}") from exc
     if entry <= 0:
         raise ValueError("entry_price must be > 0")
-    stop = _first_metadata_float(metadata, _LIVE_SL_KEYS)
-    take = _first_metadata_float(metadata, _LIVE_TP_KEYS)
+    # Money parsing is LOAD-BEARING here and must stay strict: the risk
+    # engine divides the risk budget by |entry - stop|, so a boolean, a
+    # non-finite or a non-numeric stop must be a refusal, never a level the
+    # sizing arithmetic walks past. The alias allowlist and its strictness
+    # live in risk.signal_levels (G19; the lenient mode was removed by the
+    # maintainer decision of 2026-11-29 — a boolean is never a price).
+    stop = resolve_signal_level(metadata, SL_METADATA_KEYS).price
+    take = resolve_signal_level(metadata, TP_METADATA_KEYS).price
     if stop is not None and stop <= 0:
         raise ValueError("stop_loss must be > 0")
     if take is not None and take <= 0:
@@ -96,7 +94,7 @@ def _gate_setting(settings: Mapping[str, Any], key: str, default: float) -> floa
     if key not in settings:
         return default
     raw = settings[key]
-    if raw is None or isinstance(raw, bool):
+    if raw is None or is_bool_value(raw):
         raise ValueError(f"{key} must be a number, got {raw!r}")
     try:
         value = float(raw)
@@ -175,3 +173,105 @@ def entry_deviation_sl_fraction(
     # a buy both terms are positive when the quote fell toward the stop, for a
     # sell both are negative when the quote rose toward it.
     return (entry - quote) / distance
+
+
+class DeploymentPositionLimits(NamedTuple):
+    """The two open-position caps a live entry is checked against (#422).
+
+    ``account`` is the account-wide cap (``max_positions``): it counts every
+    open broker position on the account, whoever opened it - manual trades
+    and sibling deployments included. ``deployment`` is the per-deployment
+    cap (``max_deployment_positions``): it counts this deployment's positions -
+    on a shared hedged book the attributed count plus every position
+    attribution cannot classify (fail closed, #422), everywhere else the
+    account count. An unset deployment cap resolves to the account cap,
+    so a deployment that never sets it keeps the pre-#422 behaviour
+    bit-for-bit: the deployment cap can never bind before the account cap.
+    """
+
+    account: int
+    deployment: int
+
+
+def deployment_position_limits(
+    settings: Mapping[str, Any] | None,
+) -> DeploymentPositionLimits:
+    """Resolve the account and deployment open-position caps (#422).
+
+    ``settings`` is the deployment's ``settings`` mapping (trusted config),
+    never signal metadata. ``max_positions`` keeps its long-standing meaning
+    - the ACCOUNT-wide cap - and stays in the deployment risk settings
+    because that is the only place live risk settings resolve
+    (``RiskConfig.from_settings``); there is no per-account settings store.
+    The account cap a deployment enforces is therefore the one its own
+    settings declare, exactly as before. It is read through
+    ``RiskConfig.from_settings`` rather than by re-reading the key here, so an
+    alias, clamp or env override added there cannot leave this check and the
+    engine backstop on different values.
+
+    ``max_deployment_positions`` is optional: unset (or ``None``) resolves
+    to the account cap. Both values are positive integers; a malformed one
+    raises ``ValueError`` naming the key, at deployment validation and again
+    at dispatch.
+    """
+    values = settings or {}
+    # The single settings -> RiskConfig mapping: the engine backstop enforces
+    # this same value, so a divergence between the two is impossible by
+    # construction rather than by convention.
+    account = RiskConfig.from_settings(values).max_positions
+    raw_deployment = values.get("max_deployment_positions")
+    deployment = (
+        account
+        if raw_deployment is None
+        else coerce_setting_int(
+            raw_deployment,
+            field_name="max_deployment_positions",
+            minimum=1,
+        )
+    )
+    # A deployment cap at or above the account cap resolves to the account
+    # cap, which is what the docstring promises and what every existing
+    # deployment (which never sets the key) gets. Clamping here rather than
+    # leaving the raw value in place makes the "can never bind first"
+    # invariant true by construction for every reader, instead of resting on
+    # the caller checking the account cap first.
+    return DeploymentPositionLimits(account=account, deployment=min(deployment, account))
+
+
+def warn_when_deployment_cap_resolves_to_the_account_cap(
+    settings: Mapping[str, Any] | None,
+) -> None:
+    """Name the resolution when a configured deployment cap cannot bind (#422).
+
+    ``max_deployment_positions`` at or above ``max_positions`` resolves to the
+    account cap, which is what every existing deployment gets by never setting
+    the key. An operator who sets ``max_deployment_positions: 10`` beside
+    ``max_positions: 5`` has written a cap that cannot bind, and the resolver
+    cannot say so - it runs per entry, where a warning would be noise. The
+    deployment-write validators call this instead, so the operator learns at
+    configuration time that they have one cap, not two.
+    """
+    limits = deployment_position_limits(settings)
+    # The COERCED value, not the raw setting: ``coerce_setting_int`` accepts the
+    # string "3", and comparing a str against the account cap here would raise a
+    # TypeError that the daemon load path reports as an internal validation
+    # error - pointing an operator at a code bug instead of their own setting.
+    # A malformed value never reaches this comparison; the resolver's ValueError
+    # naming the key fires first.
+    configured = (settings or {}).get("max_deployment_positions")
+    if configured is not None and limits.deployment >= limits.account:
+        logger.warning(
+            "max_deployment_positions=%s is at or above max_positions=%d, so "
+            "the per-deployment position cap resolves to the account cap %d "
+            "and cannot bind before it",
+            configured,
+            limits.account,
+            limits.deployment,
+            extra={
+                "data": {
+                    "max_positions": limits.account,
+                    "max_deployment_positions": limits.deployment,
+                    "configured_max_deployment_positions": str(configured),
+                }
+            },
+        )

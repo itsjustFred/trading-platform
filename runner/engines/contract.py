@@ -25,24 +25,29 @@ with different semantics. It does not unify the three execution-timing models
 from __future__ import annotations
 
 import math
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any, Mapping
 
 import pandas as pd
 
+from shared.constants import normalize_timeframe
 from shared.models import VALID_TIMEFRAMES
+from shared.money import is_bool_value
+from shared.ohlcv_store import (
+    apply_date_filter,
+    normalize_ohlcv_frame,
+    parse_date_bound,
+)
 
 __all__ = [
     "apply_date_filter",
     "flag_missing_intrabar",
+    "normalize_ohlcv_frame",
     "parse_date_bound",
     "resolve_protective_exit",
     "resolve_same_bar_exit",
-    "select_ohlcv_path",
-    "ohlcv_path_metadata",
     "normalize_intrabar_resolution",
     "resolve_intrabar_timeframe",
+    "is_plain_bar_modeling_resolution",
     "normalize_exit_order_type",
     "exit_order_type_is_present",
     "usable_exit_price",
@@ -55,6 +60,8 @@ __all__ = [
     "EngineStatsKeys",
     "TIMEFRAME_ORDER",
     "ONE_LOWER_SPELLINGS",
+    "LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE",
+    "LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE",
 ]
 
 
@@ -138,6 +145,27 @@ def resolve_intrabar_timeframe(base_timeframe: str, intrabar_resolution: str | N
     return normalized
 
 
+def is_plain_bar_modeling_resolution(resolution: Any, timeframe: str) -> bool:
+    """True only for modeling resolutions that cannot request a different data frame.
+
+    ``open_close``/``main_timeframe`` and an explicit resolution equal to the
+    run's own timeframe all leave the engine on the main bar frame. Every
+    other spelling — ``1-lower`` or any explicit finer/coarser timeframe —
+    leaves it. This is the predicate callers that must pin the bar frame
+    (the viewer's job-spec gate, #556) share with the engine contract, so a
+    future change to the resolution vocabulary updates one place. Unknown
+    spellings normalize to ``open_close`` but are NOT plain-bar here: they
+    decline rather than silently inheriting the conservative default.
+    """
+    text = str(resolution or "open_close").strip()
+    if text in {"", "open_close", "main_timeframe"}:
+        return True
+    normalized = normalize_intrabar_resolution(text)
+    if normalized == "open_close":
+        return False
+    return normalized == normalize_timeframe(timeframe)
+
+
 # ─── Explicit exit order type ───────────────────────────────────────────────
 
 #: ``exit_order_type`` spellings for signal exits. ``"market"`` fills at the
@@ -181,9 +209,18 @@ def exit_order_type_is_present(value: Any) -> bool:
 
 
 def usable_exit_price(value: Any) -> float | None:
-    """A positive finite ``exit_price``, or ``None`` when unusable."""
+    """A positive finite ``exit_price``, or ``None`` when unusable.
+
+    A boolean is the one unusable reading that refuses instead of degrading
+    to the market fill: ``float(True)`` is ``1.0``, a level the row never
+    asked for — the same refusal ``risk.signal_levels`` applies to SL/TP
+    levels (#601). Every other unusable reading keeps the documented
+    market-fill fallback.
+    """
     if value is None:
         return None
+    if is_bool_value(value):
+        raise ValueError(f"exit_price must be a price, got boolean {value!r}")
     try:
         if bool(pd.isna(value)):
             return None
@@ -271,183 +308,6 @@ def exit_level_disposition(
     return EXIT_LEVEL_GAPPED if marketable else EXIT_LEVEL_UNREACHABLE
 
 
-# ─── Date filter convention (F9) ────────────────────────────────────────────
-
-
-def parse_date_bound(value: str, *, is_end: bool) -> pd.Timestamp:
-    """Parse a ``start_date``/``end_date`` value into an inclusive filter bound.
-
-    Decision Record (Cleanup 16-A, 2026-08-31): a date-only end boundary is
-    inclusive of the full day. Concretely:
-
-    - ``"2024-01-15"`` as a start bound → ``2024-01-15T00:00:00Z``;
-    - ``"2024-01-15"`` as an end bound → ``2024-01-15T23:59:59.999999Z``;
-    - a value carrying a time component (``"2024-01-15T14:30:00Z"``) is used
-      as-is; naive timestamps are interpreted as UTC.
-
-    Raises:
-        ValueError: If ``value`` is empty or not parseable as a timestamp.
-    """
-    raw = str(value or "").strip()
-    if not raw:
-        raise ValueError("Date filter value cannot be empty")
-
-    normalized = raw.replace("Z", "+00:00")
-    try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError as exc:
-        raise ValueError(f"Invalid date filter value: {value!r}") from exc
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    if is_end and "T" not in raw and ":" not in raw:
-        parsed = parsed + timedelta(days=1) - timedelta(microseconds=1)
-    return pd.Timestamp(parsed)
-
-
-def apply_date_filter(
-    frame: pd.DataFrame,
-    *,
-    start: str | None,
-    end: str | None,
-    timestamp_column: str = "timestamp",
-) -> pd.DataFrame:
-    """Filter ``frame`` to the inclusive [start, end] window (see F9 above).
-
-    Empty/None bounds are treated as unbounded on that side. The frame must
-    carry a UTC-convertible ``timestamp`` column.
-
-    This must be the ONLY date filter applied to the frame. A caller that
-    pre-filters with a bare-date string comparison (``df[df["timestamp"] <=
-    end_date]``) truncates at midnight and reintroduces the F9 end-day
-    truncation bug before this helper ever sees the data.
-    """
-    if start:
-        frame = frame[
-            frame[timestamp_column] >= parse_date_bound(start, is_end=False)
-        ]
-    if end:
-        frame = frame[
-            frame[timestamp_column] <= parse_date_bound(end, is_end=True)
-        ]
-    return frame
-
-
-def ohlcv_path_metadata(path: str | Path) -> dict[str, str]:
-    """Split the documented OHLCV layout into source / asset class / region.
-
-    The layout is ``ohlcv/{source}/{asset_class}/[{region}/]{symbol}/
-    {timeframe}.parquet`` (docs/DATA_SOURCES.md), so the region is the
-    *optional* third element and only exists in the five-element form. The
-    four-element form has the symbol in that slot, so requiring five elements
-    is what keeps a symbol from being reported as a region -- which mattered
-    because :func:`select_ohlcv_path` matches a requested ``data_source``
-    against every value here, so a mislabelled region let a symbol string
-    select data.
-    """
-    resolved = Path(path)
-    parts = list(resolved.parts)
-    try:
-        root_index = next(
-            index for index, part in enumerate(parts) if part.lower() == "ohlcv"
-        )
-    except StopIteration:
-        return {"source": "", "asset_class": "", "region": ""}
-    tail = parts[root_index + 1 :]
-    source = tail[0].lower() if len(tail) >= 1 else ""
-    asset_class = tail[1].lower() if len(tail) >= 2 else ""
-    # 5 = source/asset_class/region/symbol/timeframe.parquet. Anything shorter
-    # has no region, and tail[2] is the symbol or the timeframe file itself.
-    region = tail[2].lower() if len(tail) >= 5 else ""
-    return {"source": source, "asset_class": asset_class, "region": region}
-
-
-def select_ohlcv_path(
-    data_root: str | Path,
-    symbol: str,
-    timeframe: str,
-    *,
-    data_source: str = "",
-) -> tuple[Path | None, list[Path]]:
-    normalized_symbol = str(symbol or "").strip().upper()
-    normalized_timeframe = str(timeframe or "").strip().lower()
-    root = Path(data_root) / "ohlcv"
-    candidates = sorted(
-        root.rglob(f"**/{normalized_symbol}/{normalized_timeframe}.parquet")
-    )
-    if not candidates:
-        return None, []
-    requested_source = str(data_source or "").strip().lower()
-    if requested_source:
-        candidates = [
-            path
-            for path in candidates
-            if requested_source
-            in {
-                value
-                for value in ohlcv_path_metadata(path).values()
-                if value
-            }
-        ]
-        if not candidates:
-            raise ValueError(
-                f"No OHLCV candidate for {normalized_symbol}/{normalized_timeframe} "
-                f"matches data_source={data_source!r}"
-            )
-
-    metal_symbols = {"XAUUSD", "XAGUSD", "XAUEUR", "XAGEUR", "XAUGBP", "XAGGBP"}
-
-    def rank(path: Path) -> tuple[int, int, str]:
-        metadata = ohlcv_path_metadata(path)
-        asset_class = metadata["asset_class"]
-        if normalized_symbol in metal_symbols:
-            asset_rank = 0 if asset_class == "metals" else 1
-        elif len(normalized_symbol) == 6 and normalized_symbol.isalpha():
-            asset_rank = 0 if asset_class == "forex" else 1
-        else:
-            asset_rank = 0 if asset_class in {"equity", "equities", "stocks"} else 1
-        source_rank = {
-            "huggingface": 0,
-            "dukascopy": 1,
-            "yfinance": 2,
-            "alpaca": 3,
-        }.get(metadata["source"], 4)
-        return asset_rank, source_rank, str(path)
-
-    return min(candidates, key=rank), candidates
-
-
-# ─── OHLCV column normalization (bid_/ask_-prefixed feeds) ─────────────────
-
-
-def normalize_ohlcv_frame(frame: pd.DataFrame) -> pd.DataFrame:
-    """Fill canonical ``open/high/low/close/volume`` from ``bid_*`` columns.
-
-    In-memory counterpart of
-    ``data_tools.download_grid_market_data.normalize_ohlcv_columns``
-    (which rewrites parquet files and drops non-OHLCV columns -- unsuitable
-    here because ``ask_*``/spread columns must survive for ask-side stop
-    monitoring). Dukascopy index/energy feeds store ``bid_open/bid_high/...``
-    (plus ``ask_*``) instead of, or alongside all-NaN, plain OHLC. Missing
-    values are filled per-value from the ``bid_`` counterpart (the bid side
-    is the conservative, MT5-chart equivalent series); existing non-null
-    canonical values always win. All other columns pass through untouched.
-
-    C-1: this helper is NON-MUTATING — it works on a copy and returns it.
-    Callers must use the return value; the input frame is never modified
-    in place.
-    """
-    frame = frame.copy()
-    for canonical in ("open", "high", "low", "close", "volume"):
-        bid_col = f"bid_{canonical}"
-        if bid_col not in frame.columns:
-            continue
-        if canonical not in frame.columns:
-            frame[canonical] = frame[bid_col].to_numpy()
-        else:
-            frame[canonical] = frame[canonical].fillna(frame[bid_col])
-    return frame
-
-
 # ─── Same-bar stop / take-profit priority (F8) ──────────────────────────────
 
 
@@ -518,7 +378,7 @@ REMOVED_SIGNAL_EXIT_FILL_OPEN = "open"
 def normalize_signal_exit_fill(value: Any) -> str:
     """Return the canonical ``signal_exit_fill`` or raise ``ValueError`` loudly.
 
-    The single gate for every engine (native, vectorbt, pynecore) and for
+    The single gate for every engine (native, pynecore) and for
     ``BacktestConfig``: unknown spellings and the removed ``open`` mode fail the
     run instead of silently falling through to another fill convention.
     """
@@ -546,7 +406,7 @@ def normalize_signal_exit_fill(value: Any) -> str:
 #: its fills come from LEAN itself, and the imported result records
 #: ``signal_exit_fill`` as unset ("not modelled by this platform") — see
 #: ``runner.converters.lean_converter``.
-FROZEN_SIGNAL_EXIT_ENGINES = frozenset({"vectorbt", "pynecore", "lean"})
+FROZEN_SIGNAL_EXIT_ENGINES = frozenset({"pynecore", "lean"})
 
 
 def default_signal_exit_fill_for_engine(engine_name: str) -> str:
@@ -697,6 +557,89 @@ def flag_missing_intrabar(
         "intrabar_available": intrabar_coverage,
         "reason": reason,
     }
+
+
+# ─── Pending-entry stats keys (#525/#528) ───────────────────────────────────
+#
+# ``TradeEngine`` produces these on ``result.stats`` and ``NativeAdapter``
+# re-publishes them summed across symbols; the names live here once so a
+# rename on either side cannot silently zero the counts.
+PENDING_ENTRY_ORDERS_KEY = "pending_entry_orders"
+PENDING_ENTRY_FILL_BAR_FALLBACK_KEY = "pending_entry_fill_bar_fallback"
+PENDING_ENTRY_STAT_KEYS = ("filled", "expired", "cancelled", "skipped")
+
+#: ``TradeEngine`` publishes the number of entries the ``broker_volume``
+#: rule refused (#431, ``rules.broker_volume.mode == "refuse"``) on
+#: ``result.stats``; ``NativeAdapter`` sums it across symbols like the
+#: pending-entry counters. Present only when a ``broker_volume`` rule is
+#: configured, so rule-free runs keep byte-identical stats.
+BROKER_VOLUME_REFUSALS_KEY = "broker_volume_refusals"
+
+#: ``replay_shared_equity`` drops a proportional ruled trade whose
+#: re-scaled volume lands below the broker minimum (``refuse`` mode) or
+#: is non-positive; ``NativeAdapter`` publishes the count on
+#: ``result.stats`` for multi-symbol ruled runs so a truncated run is
+#: visible in ``stats.json``, not only in ``meta.data["shared_equity"]``.
+#: Single-symbol ruled runs do NOT publish it (the replay only runs for
+#: ``len(symbols) > 1``) — consumers must ``.get()`` it.
+BROKER_VOLUME_DROPPED_KEY = "broker_volume_dropped"
+
+#: ``TradeEngine`` publishes the number of NEW breaker latches and the
+#: number of entry signals the ``rules.loss_breaker`` breaker refused
+#: (#431) on ``result.stats``; ``NativeAdapter`` sums both across symbols
+#: like the broker-volume counters. Present only when a ``loss_breaker``
+#: rule is configured, so rule-free runs keep byte-identical stats.
+#:
+#: ``LOSS_BREAKER_TRIPS_KEY`` counts LATCH KINDS, not episodes: one
+#: observation that breaches both the daily and the drawdown limit raises
+#: it by 2 (``test_both_breakers_can_trip_on_one_observation`` pins the
+#: arithmetic), so a sweep comparing it across runs reads latch events.
+LOSS_BREAKER_TRIPS_KEY = "loss_breaker_trips"
+LOSS_BREAKER_REFUSED_ENTRIES_KEY = "loss_breaker_refused_entries"
+
+#: The refusal a BARE multi-symbol ``TradeEngine`` raises when handed
+#: ``rules.loss_breaker`` (#431, account scope #603). One ``TradeEngine``
+#: measures the breaker on its own equity curve against the full
+#: ``initial_capital`` — correct only when the engine IS the account
+#: (``NativeAdapter`` hands it one symbol per engine and evaluates the
+#: account scope itself on the shared-equity replay). The message lives
+#: here so the engine's wording cannot drift from the docs that quote it.
+LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE = (
+    "rules.loss_breaker requires a single-symbol TradeEngine: the engine "
+    "measures the breaker on its own equity curve against the full "
+    "initial_capital, which under-trips on a portfolio — run through "
+    "NativeAdapter, which evaluates the account scope on the "
+    "shared-equity replay (#603)"
+)
+
+
+#: ``rules.loss_breaker`` on an expand-mode (``symbols_mode`` unset or
+#: ``expand``) ``JobSpec`` with more than one symbol. Expansion splits the
+#: spec into one-symbol jobs, each measuring the breaker on its standalone
+#: curve against the full ``initial_capital``; a portfolio built from those
+#: jobs (``runner/portfolio_optimizer.py::optimize_portfolio_job_specs``)
+#: then never sees an account-level trip — the #603 under-trip. A
+#: ``together`` job is one multi-symbol run whose account scope
+#: ``NativeAdapter`` evaluates on the shared-equity replay.
+LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE = (
+    "rules.loss_breaker on a multi-symbol spec needs symbols_mode: "
+    "together: expand mode splits the spec into one-symbol jobs whose "
+    "per-symbol breakers each measure against the full initial_capital, "
+    "which under-trips once the jobs are combined into a portfolio — a "
+    "together job runs the account scope on the shared-equity replay "
+    "(#603)"
+)
+
+
+#: Stats keys each configured rule MUST publish (``NativeAdapter`` refuses
+#: a run whose engine result lacks them, so a rule that publishes nothing
+#: cannot pass the declared-support gate silently). A rule added to
+#: ``supported_rule_names`` must be listed here — the check is
+#: table-driven, not per-rule ``if`` blocks.
+RULE_STAT_KEYS: dict[str, tuple[str, ...]] = {
+    "broker_volume": (BROKER_VOLUME_REFUSALS_KEY,),
+    "loss_breaker": (LOSS_BREAKER_TRIPS_KEY, LOSS_BREAKER_REFUSED_ENTRIES_KEY),
+}
 
 
 # ─── Stats key set (F5) ─────────────────────────────────────────────────────

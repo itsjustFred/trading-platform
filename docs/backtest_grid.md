@@ -22,7 +22,7 @@ Der Grid-Runner führt automatisierte Backtest-Matrizen für Strategien aus.
 python -m runner.backtest_grid --strategy strategies/example_sma/example_sma.py --symbols EURUSD,GBPUSD,USDJPY --timeframes 1h,4h,1d --start 2023-01-01 --end 2024-12-31
 
 # Mit anderem Engine-Backend
-python -m runner.backtest_grid --strategy strategies/my_strategy/my_strategy.py --symbols BTCUSDT,ETHUSDT --timeframes 1h,1d --start 2023-01-01 --end 2024-12-31 --engine vectorbt
+python -m runner.backtest_grid --strategy strategies/my_strategy/my_strategy.py --symbols BTCUSDT,ETHUSDT --timeframes 1h,1d --start 2023-01-01 --end 2024-12-31 --engine native
 
 # Alle Strategien über das Grid (Matrix-Runner)
 python -m runner.backtest_matrix --symbols EURUSD,GBPUSD --timeframes 1h,4h

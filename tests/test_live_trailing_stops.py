@@ -21,26 +21,24 @@ import pandas as pd
 import pytest
 
 from live_runner import daemon, trailing_stops
+from live_runner import daemon_supervisor as supervisor
 from live_runner.alpaca_adapter import (
     _ALPACA_HELD_LEG_LOOKUP_LIMIT,
     AlpacaLiveAdapter,
 )
 from live_runner.base_adapter import BaseLiveAdapter, ProtectiveStop
 from live_runner.ctrader_adapter import CTraderLiveAdapter
+from live_runner.runtime import current_runtime
 from live_runner.shutdown import EXIT_OK, ShutdownCoordinator
 from live_runner.trailing_stops import (
     TRAILING_RETRY_INITIAL_SECONDS,
     LiveTrailingStopManager,
     adapter_live_trailing_modes,
 )
-from risk import TradeSignal
 from risk.config import RiskConfig
 from runner.engines.signal_replay_adapter import ReplaySignal, SignalReplayAdapter
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
-from shared.trailing import (
-    LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER,
-    live_supported_trailing_modes,
-)
+from shared.trailing import LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER
 from tests.test_alpaca_adapter import (
     _adapter,
     _FakeOrder,
@@ -51,6 +49,17 @@ from tests.test_alpaca_adapter import (
 T0 = datetime(2026, 1, 5, 15, 0, tzinfo=timezone.utc)
 MINUTE = timedelta(minutes=1)
 ACCOUNT = "acc-alpaca"
+#: The report the loop raises on every transition into the stop-quantity
+#: mismatch (#258): an ERROR (which Sentry captures), because only an operator can
+#: end that pause.
+_OVERSIZED_STOP_REPORT = (
+    "Protective stop quantity exceeds the open position; the stop is left "
+    "untrailed until it is resized to the quantity held"
+)
+_RETRY_REPORT = (
+    "Live trailing stop could not be updated; the previous broker-side stop stays in "
+    "force and the update is retried"
+)
 
 
 class _ReplacingClient(_FakeTradingClient):
@@ -217,20 +226,46 @@ def live(isolated_db) -> _Live:
 
 @pytest.fixture
 def surfaced(monkeypatch) -> list[tuple[str, dict]]:
-    """Every failure the trailing loop surfaces: (log message, Sentry context)."""
+    """Everything the trailing loop surfaces: (log message, Sentry context)."""
     events: list[tuple[str, dict]] = []
     logged: list[str] = []
 
     def _capture(exc, *, service_name=None, context=None):
         events.append((logged[-1] if logged else "", {**(context or {}), "error": repr(exc)}))
 
+    def _capture_message(message, *, service_name=None, context=None, level="error"):
+        events.append((logged[-1] if logged else "", {**(context or {}), "message": message}))
+
     def _error(message, *args, **kwargs):
         logged.append(str(message))
 
     monkeypatch.setattr(trailing_stops, "capture_exception", _capture)
+    monkeypatch.setattr(trailing_stops, "capture_message", _capture_message)
     monkeypatch.setattr(trailing_stops.logger, "error", _error)
     monkeypatch.setattr(trailing_stops.logger, "critical", _error)
     return events
+
+
+def _infos(monkeypatch) -> list[str]:
+    """Every INFO message the trailing loop logs."""
+    logged: list[str] = []
+    monkeypatch.setattr(
+        trailing_stops.logger,
+        "info",
+        lambda message, *a, **kw: logged.append(str(message)),
+    )
+    return logged
+
+
+def _warnings(monkeypatch) -> list[dict]:
+    """Every WARNING the trailing loop logs, as its structured data."""
+    logged: list[dict] = []
+    monkeypatch.setattr(
+        trailing_stops.logger,
+        "warning",
+        lambda message, *a, **kw: logged.append(kw["extra"]["data"]),
+    )
+    return logged
 
 
 # ── the trail itself ─────────────────────────────────────────────────────────
@@ -454,6 +489,124 @@ def test_market_data_failure_is_surfaced_and_leaves_the_stop(live: _Live, surfac
     assert "no 1m market data" in surfaced[0][1]["error"]
 
 
+def test_all_unusable_bar_closes_count_as_a_trailing_failure(
+    live: _Live, surfaced
+) -> None:
+    """Every candidate closed bar unusable is a data failure, not "no new
+    bars": the pass must surface through the outage path instead of
+    reporting healthy and letting the stop drift from the market
+    (pre-mortem on #601)."""
+
+    async def _bad_bars(symbol, *, timeframe, limit=200):
+        return _bars([True, True, True])
+
+    live.adapter.get_market_data = _bad_bars  # type: ignore[method-assign]
+
+    live.tick(LiveTrailingStopManager(), T0 + 5 * MINUTE)
+
+    assert live.client.replace_calls == []
+    assert surfaced and "unusable closes" in surfaced[0][1]["error"]
+
+
+def test_newest_unusable_bar_close_fails_the_trailing_pass(
+    live: _Live, surfaced
+) -> None:
+    """Older usable bars do not rescue a pass whose NEWEST closed bar is
+    unusable: trailing on the stale close would gate the "never amend at or
+    beyond the last close" check with a price the market has already left
+    (pre-mortem on #601). The pass must fail so the outage path counts it —
+    a mid-window unusable bar is only skipped, never the newest."""
+    manager = LiveTrailingStopManager()
+    live.feed(manager, [100.0, 103.0])
+    assert live.client.stop_prices() == [101.97]
+
+    # One pass sees a usable bar (104.0 -> would trail to 102.96) AND a
+    # newer unusable one: the failure must win over the usable bar.
+    live.closes.extend([104.0, True])
+    live.tick(manager, T0 + 4 * MINUTE + timedelta(seconds=2))
+
+    assert live.client.stop_prices() == [101.97]
+    assert surfaced and "unusable closes" in surfaced[-1][1]["error"]
+
+
+def test_trail_placeholder_ignores_a_boolean_entry_price(live: _Live) -> None:
+    """(#601) ``float(True)`` is ``1.0`` — a boolean broker entry price must
+    take the documented first-bar-close fallback, not become the model's
+    placeholder. The percent arithmetic never reads it, so this pins WHICH
+    positive placeholder the engine sees: the guard cannot silently degrade
+    to ``1.0``."""
+    captured: list[float] = []
+
+    class _CaptureEngine:
+        def apply_trailing_stop(self, signal, *, market_price):
+            captured.append(signal.entry_price)
+            return signal.stop_loss
+
+    manager = LiveTrailingStopManager(risk_engine=_CaptureEngine())  # type: ignore[arg-type]
+    current = ProtectiveStop(
+        order_id="stop-1", symbol="AAPL", side="sell", stop_price=98.0
+    )
+    manager._trail_levels(
+        adapter=live.adapter,
+        action="buy",
+        symbol="AAPL",
+        timeframe="1m",
+        trailing_cfg={"mode": "percent", "percent": 0.01},
+        position={"entry_price": True},
+        current=current,
+        bars=[(T0 + MINUTE, 100.0)],
+    )
+
+    assert captured == [100.0]
+
+
+@pytest.mark.parametrize("bad_timeframe", ["2h", "mn1"])
+def test_unrecognised_signal_config_timeframe_is_surfaced_not_silent(
+    live: _Live, surfaced, bad_timeframe: str
+) -> None:
+    """``signal_config.timeframe`` is operator input the ``<n><unit>``
+    grammar used to size a fabricated bar from (``2h`` -> 7200s) while the
+    entry path refused the same label.
+
+    This pins behaviour that already existed on main: the position pass
+    surfaced the refusal (``2h`` as "cannot serve market data", ``mn1`` as
+    "no bar length") and no stop was amended. What this PR changed is only
+    the schedule's polling pace, covered by
+    ``test_unrecognised_signal_config_timeframe_does_not_size_the_schedule``
+    (#488)."""
+    live.deployment.signal_config = {"timeframe": bad_timeframe}
+
+    live.tick(LiveTrailingStopManager(), T0 + MINUTE)
+
+    assert live.client.replace_calls == []
+    assert surfaced
+    assert "timeframe" in surfaced[0][1]["error"]
+
+
+@pytest.mark.parametrize("bad_timeframe", ["2h", "999999w"])
+def test_unrecognised_signal_config_timeframe_does_not_size_the_schedule(
+    live: _Live, surfaced, bad_timeframe: str
+) -> None:
+    """A grammar-parseable but unlisted label must not size the account's
+    polling slot: on main ``timeframe_seconds("2h")`` returned 7200, so a
+    deployment signalling on ``2h`` was only visited once per two-hour slot
+    even though the position pass refused it every time. The schedule now
+    falls back to the minute pace, so the next minute slot is due
+    (#488). Fails on main: the second tick lands in the same 7200s slot and
+    the account is not visited at all."""
+    live.deployment.signal_config = {"timeframe": bad_timeframe}
+    manager = LiveTrailingStopManager()
+
+    live.tick(manager, T0 + MINUTE)
+    reads_after_first = live.client.position_reads
+
+    # Same two-hour slot, next minute slot: due only if the fabricated bar
+    # length stopped sizing the schedule.
+    live.tick(manager, T0 + 2 * MINUTE)
+
+    assert live.client.position_reads == reads_after_first + 1
+
+
 # ── restart safety ───────────────────────────────────────────────────────────
 
 
@@ -488,7 +641,209 @@ def test_restart_catches_up_on_closes_missed_while_down(live: _Live) -> None:
 
     live.feed(LiveTrailingStopManager(), [101.0])
 
+    # The missed new high would trail the stop to 104 * 0.99 = 102.96, which is
+    # above the last close of 101: a stop on the wrong side of the market is an
+    # immediate fill, not a stop. The amendment goes to the last level still
+    # below it (100 * 0.99 = 99.00) and the closes it stops at stay unprocessed
+    # for the next pass, so no close is applied to a stop that would cross.
+    assert live.client.stop_prices() == [99.0]
+
+
+def test_a_restart_catch_up_still_applies_a_peak_the_market_has_not_fallen_through(
+    live: _Live,
+) -> None:
+    live.feed(LiveTrailingStopManager(), [100.0])
+    # Daemon down while two bars close, the second of them a new high.
+    live.closes += [102.0, 104.0]
+
+    live.feed(LiveTrailingStopManager(), [103.0])
+
+    # 104 * 0.99 = 102.96, still below the last close: the catch-up applies it.
     assert live.client.stop_prices() == [102.96]
+
+
+# ── a stop must never be sent at or beyond the latest close ───────────────────
+
+
+def test_a_catch_up_never_amends_a_long_stop_above_the_last_close(live: _Live) -> None:
+    """A stop above the market is an immediate fill, not a stop.
+
+    The catch-up replays every close it skipped, so a peak the market has since
+    fallen through would trail the stop onto the wrong side of the last close:
+    the broker refuses it (and the retry loop would end in give-up) or it fills
+    at the market on the spot. The amendment goes to the last level that is
+    still below the last close instead, and nothing is loosened: the broker's
+    own stop stays in force until a better one is confirmed.
+    """
+    live.feed(LiveTrailingStopManager(), [100.0])
+    # Daemon down while the price peaks at 110 and falls back to 104.
+    live.closes += [110.0, 104.0]
+    manager = LiveTrailingStopManager()
+
+    live.feed(manager, [104.0])
+
+    # 110 * 0.99 = 108.90 is above 104; 100 * 0.99 = 99.00 is not.
+    assert live.client.replace_calls == [("stop-1", 99.0)]
+    assert live.client.stop_prices() == [99.0]
+
+    # Still below the peak's trailed level: the skipped closes stay unprocessed
+    # and nothing is amended, because a stop of 105 * 0.99 = 103.95 would be a
+    # level the peak has already overtaken.
+    live.feed(manager, [105.0])
+    assert live.client.replace_calls == [("stop-1", 99.0)]
+    assert live.client.stop_prices() == [99.0]
+
+    # The peak is not lost, only deferred: back at it, the same pass applies it
+    # together with the closes since and the stop moves to 108.90.
+    live.feed(manager, [110.0])
+
+    assert live.client.replace_calls[-1] == ("stop-1+", 108.9)
+    assert live.client.stop_prices() == [108.9]
+
+
+def test_a_catch_up_never_amends_a_short_stop_below_the_last_close(isolated_db) -> None:
+    database, _engine, _data_dir = isolated_db
+    live = _Live(database, side="sell")
+    live.feed(LiveTrailingStopManager(), [100.0])
+    # Daemon down while the price bottoms at 90 and recovers to 96.
+    live.closes += [90.0, 96.0]
+    manager = LiveTrailingStopManager()
+
+    live.feed(manager, [96.0])
+
+    # 90 * 1.01 = 90.90 is below 96; 100 * 1.01 = 101.00 is not.
+    assert live.client.replace_calls == [("stop-1", 101.0)]
+    assert live.client.stop_prices() == [101.0]
+
+    live.feed(manager, [90.0])
+
+    assert live.client.replace_calls[-1] == ("stop-1+", 90.9)
+    assert live.client.stop_prices() == [90.9]
+
+
+def test_the_catch_up_after_the_pause_never_crosses_the_last_close(
+    live: _Live, surfaced
+) -> None:
+    """The pause's catch-up is the case the review found: the peak is skipped,
+    the market falls back, and the resumed trail would put the stop above it."""
+    live.client.positions = [_FakePosition("AAPL", 6)]
+    manager = LiveTrailingStopManager()
+
+    live.feed(manager, [100.0, 110.0])
+    assert live.client.replace_calls == []
+    assert [message for message, _ in surfaced] == [_OVERSIZED_STOP_REPORT]
+
+    # Resized by hand while the market is back at 104.
+    live.client.orders = [
+        _FakeOrder("stop-1+", "AAPL", "sell", order_type="stop", qty=6, stop_price=98.0),
+        _FakeOrder("tp-1", "AAPL", "sell", qty=10),
+    ]
+    live.feed(manager, [104.0])
+
+    assert live.client.replace_calls == [("stop-1+", 99.0)]
+    assert live.client.stop_prices() == [99.0]
+
+    # Back at the peak: it is applied now, together with the closes since.
+    live.feed(manager, [110.0])
+
+    assert live.client.replace_calls[-1] == ("stop-1++", 108.9)
+    assert live.client.stop_prices() == [108.9]
+
+
+def test_a_stop_the_market_has_already_fallen_through_is_not_amended(
+    live: _Live, surfaced, monkeypatch
+) -> None:
+    """A broker stop already above the market cannot be trailed at all.
+
+    Amending to a level at or beyond the last close would be refused by the
+    broker, so the pass skips the amendment, leaves the bars unprocessed and
+    logs a line. It is not a failure: the old stop keeps protecting the
+    position and no retry loop runs.
+    """
+    warnings = _warnings(monkeypatch)
+    live.client.orders = [
+        _FakeOrder("stop-1", "AAPL", "sell", order_type="stop", qty=10, stop_price=104.0),
+        _FakeOrder("tp-1", "AAPL", "sell", qty=10),
+    ]
+    manager = LiveTrailingStopManager()
+    live.closes = [100.0, 101.0]
+
+    live.tick(manager, T0 + 2 * MINUTE + timedelta(seconds=2))
+
+    assert len(warnings) == 1
+    assert warnings[0]["symbol"] == "AAPL"
+    assert warnings[0]["current_stop"] == 104.0
+    assert warnings[0]["last_close"] == 101.0
+    assert warnings[0]["unprocessed_bars"] == 2
+    assert live.client.replace_calls == []
+    assert live.client.stop_prices() == [104.0]
+    assert surfaced == []
+    trail = manager._trails[(ACCOUNT, "AAPL")]
+    assert trail.outage.failures == 0
+    assert trail.outage.given_up is False
+    assert trail.last_bar_time is None
+
+
+def test_a_stop_exactly_at_the_last_close_is_not_sent(live: _Live) -> None:
+    """At the last close is as bad as beyond it: the order fills immediately.
+
+    The rule is strict (a long's stop below the last close, a short's above),
+    and the broker's own stop sitting exactly on the market is the case that
+    pins it: no trailed level can be on the right side of it, so the pass
+    amends nothing rather than replace one immediate fill with another.
+    """
+    live.client.orders = [
+        _FakeOrder("stop-1", "AAPL", "sell", order_type="stop", qty=10, stop_price=101.0),
+        _FakeOrder("tp-1", "AAPL", "sell", qty=10),
+    ]
+    manager = LiveTrailingStopManager()
+    live.closes = [101.0]
+
+    live.tick(manager, T0 + MINUTE + timedelta(seconds=2))
+
+    assert live.client.replace_calls == []
+    assert live.client.stop_prices() == [101.0]
+
+
+def test_a_short_stop_exactly_at_the_last_close_is_not_sent(isolated_db) -> None:
+    database, _engine, _data_dir = isolated_db
+    live = _Live(database, side="sell")
+    live.client.orders = [
+        _FakeOrder("stop-1", "AAPL", "buy", order_type="stop", qty=10, stop_price=99.0),
+        _FakeOrder("tp-1", "AAPL", "buy", qty=10),
+    ]
+    manager = LiveTrailingStopManager()
+    live.closes = [99.0]
+
+    live.tick(manager, T0 + MINUTE + timedelta(seconds=2))
+
+    assert live.client.replace_calls == []
+    assert live.client.stop_prices() == [99.0]
+
+
+def test_a_short_stop_the_market_has_recovered_above_is_not_amended(
+    isolated_db, monkeypatch
+) -> None:
+    """The rounded price is what reaches the broker, so that is what is checked.
+
+    A short's stop rounds up, away from the market: the level the engine holds
+    after a 95.05 close is 96.0005 and the price that would be sent for it is
+    96.01. With the market back at 96.01 that level is not a stop - it sits
+    exactly on the market and fills on the spot - so the amendment is skipped
+    and the stops stay unprocessed.
+    """
+    database, _engine, _data_dir = isolated_db
+    live = _Live(database, side="sell")
+    live.closes = [95.05, 96.01]
+    warnings = _warnings(monkeypatch)
+
+    live.tick(LiveTrailingStopManager(), T0 + 2 * MINUTE + timedelta(seconds=2))
+
+    assert len(warnings) == 1
+    assert warnings[0]["last_close"] == 96.01
+    assert warnings[0]["unprocessed_bars"] == 2
+    assert live.client.replace_calls == []
+    assert live.client.stop_prices() == [102.0]
 
 
 # ── cleanup and attribution ──────────────────────────────────────────────────
@@ -510,11 +865,15 @@ def test_position_close_cleans_up_trailing_state(live: _Live, surfaced) -> None:
     assert surfaced == []
 
 
-def test_partial_exit_keeps_trailing_the_remaining_position(live: _Live) -> None:
+def test_a_partial_exit_pauses_the_trail_until_the_stop_matches_the_position(
+    live: _Live, surfaced
+) -> None:
     manager = LiveTrailingStopManager()
     live.feed(manager, [103.0])
+    assert live.client.stop_prices() == [101.97]
 
-    # Half the position is closed by an exit-only signal; the stop leg stays.
+    # Half the position is closed by an exit-only signal; the stop leg keeps the
+    # entry's quantity (the broker shape #258 is about).
     live.client.positions = [_FakePosition("AAPL", 5)]
     live.add_signal(
         "sell",
@@ -524,8 +883,22 @@ def test_partial_exit_keeps_trailing_the_remaining_position(live: _Live) -> None
     )
     live.feed(manager, [106.0])
 
-    assert live.client.stop_prices() == [104.94]
+    assert [message for message, _ in surfaced] == [_OVERSIZED_STOP_REPORT]
+    assert surfaced[0][1]["stop_qty"] == 10.0
+    assert surfaced[0][1]["position_qty"] == 5.0
+    assert live.client.stop_prices() == [101.97]
     assert manager.tracked_positions() == {(ACCOUNT, "AAPL")}
+
+    # The stop is resized to what is held: the trail picks the close it skipped
+    # up (106 * 0.99 = 104.94) and the next one after it.
+    live.client.orders = [
+        _FakeOrder("stop-1+", "AAPL", "sell", order_type="stop", qty=5, stop_price=101.97),
+        _FakeOrder("tp-1", "AAPL", "sell", qty=10),
+    ]
+    live.feed(manager, [107.0])
+
+    assert [message for message, _ in surfaced] == [_OVERSIZED_STOP_REPORT]
+    assert live.client.stop_prices() == [105.93]
 
 
 def test_an_unfilled_later_signal_does_not_displace_the_open_entry(live: _Live) -> None:
@@ -599,6 +972,9 @@ def test_deactivating_a_deployment_drops_its_trailing_state(live: _Live) -> None
 class _NoAmendAdapter(BaseLiveAdapter):
     """A broker adapter that does not declare stop amendment."""
 
+    async def disconnect(self) -> None:
+        return None
+
     broker_name = "alpaca"
 
     def __init__(self) -> None:
@@ -654,23 +1030,15 @@ def test_capability_and_central_broker_table_agree() -> None:
     assert adapter_live_trailing_modes(alpaca) == {"none", "percent"}
 
     assert CTraderLiveAdapter.broker_name == "ctrader"
-    # #168: cTrader's flip-workflow stop primitives deliberately do NOT declare
-    # ``supports_stop_amendment``, so the adapter-level mode set stays {"none"}
-    # for every cTrader account - the flip mode is added only by the daemon's
-    # deployment-aware gate for opted-in demo/paper deployments.
+    # cTrader declares no ``supports_stop_amendment`` and its broker table
+    # entry is {"none"} now that supertrend_flip is removed: no trailing mode
+    # is executable on cTrader at all.
     assert CTraderLiveAdapter.supports_stop_amendment is BaseLiveAdapter.supports_stop_amendment
-    # An amend-capable cTrader adapter sees the broker table's flip entry;
-    # the REAL CTraderLiveAdapter declares no stop-amendment capability, so it
-    # resolves to {"none"} - and the daemon's deployment gate strips the flip
-    # mode unless the deployment opted in on a demo/paper account.
     ctrader = SimpleNamespace(broker_name="ctrader", supports_stop_amendment=True)
-    assert adapter_live_trailing_modes(ctrader) == {"none", "supertrend_flip"}
+    assert adapter_live_trailing_modes(ctrader) == {"none"}
 
     assert "percent" in LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER[AlpacaLiveAdapter.broker_name]
-    assert LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER["ctrader"] == {
-        "none",
-        "supertrend_flip",
-    }
+    assert LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER["ctrader"] == {"none"}
     assert adapter_live_trailing_modes(None) == {"none"}
     assert adapter_live_trailing_modes(SimpleNamespace(supports_stop_amendment=True)) == {"none"}
     # A truthy-but-not-True flag is not a declared capability.
@@ -963,7 +1331,7 @@ def test_a_running_stop_amendment_is_drained_not_cancelled(
     cancelled.
     """
     coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     manager = LiveTrailingStopManager(mutation_gate=daemon._broker_mutation)
 
     started = threading.Event()
@@ -995,12 +1363,9 @@ def test_a_running_stop_amendment_is_drained_not_cancelled(
         assert coordinator.inflight == 1, "the amendment must be on the drain's ledger"
         coordinator.request("SIGTERM")
         cleanup = asyncio.create_task(
-            daemon._shutdown_cleanup(
+            supervisor.shutdown_cleanup(
                 loop_tasks=(loop_task,),
                 active_listener_tasks={},
-                active_discord_tasks={},
-                active_discord_bot_tasks={},
-                active_discord_bots={},
                 active_adapters={},
                 scheduler=_RecordingScheduler(),  # type: ignore[arg-type]
                 shutdown=coordinator,
@@ -1092,7 +1457,7 @@ def test_a_stop_amendment_is_refused_once_shutdown_was_requested(
     (the broker-side stop was left where it was), not silently dropped.
     """
     coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     coordinator.request("SIGTERM")
     manager = LiveTrailingStopManager(mutation_gate=daemon._broker_mutation)
 
@@ -1124,7 +1489,7 @@ def test_a_refused_amendment_asks_to_come_back_early(
     broker-side stop stale through a pass that already knows the better one.
     """
     coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     coordinator.request("SIGTERM")
     manager = LiveTrailingStopManager(mutation_gate=daemon._broker_mutation)
     live.closes.append(103.0)
@@ -1144,7 +1509,12 @@ def test_prepared_order_keeps_the_trailing_config_that_gets_persisted() -> None:
 
     class _SizingAdapter(_NoAmendAdapter):
         supports_stop_amendment = True  # type: ignore[assignment]
-        demo = True  # promotion gate (#165): provably demo, so the gate passes through
+        # promotion gate (#165): provably demo through the broker's declared
+        # flag (``broker_name`` is "alpaca", whose preflight field is ``paper``).
+        paper = True
+
+        def supports_market_data_timeframe(self, timeframe: str) -> bool:
+            return True
 
         async def get_balance(self) -> tuple[float, float]:
             return (100_000.0, 100_000.0)
@@ -1417,10 +1787,7 @@ def test_a_short_data_outage_does_not_stop_a_1m_trail(live: _Live, surfaced) -> 
 def test_a_long_outage_gives_up_once_then_resumes_when_data_recovers(
     live: _Live, surfaced, monkeypatch
 ) -> None:
-    infos: list[str] = []
-    monkeypatch.setattr(
-        trailing_stops.logger, "info", lambda message, *a, **k: infos.append(str(message))
-    )
+    infos = _infos(monkeypatch)
     outage = _Outage(live)
     manager = LiveTrailingStopManager()
     outage.run(manager, minutes=1)
@@ -1560,32 +1927,359 @@ def test_a_missing_bar_is_retried_only_while_it_can_still_be_feed_delay(live: _L
     assert manager._schedules[ACCOUNT].retry_at is None
 
 
-def test_a_stop_larger_than_the_position_is_warned_about_once(live: _Live, monkeypatch) -> None:
-    warnings: list[dict] = []
-    monkeypatch.setattr(
-        trailing_stops.logger,
-        "warning",
-        lambda message, *a, **kw: warnings.append(kw["extra"]["data"]),
-    )
+# ── a stop that covers more than the position holds (#258) ──────────────────
+
+
+def test_a_stop_larger_than_the_position_is_left_untrailed(
+    live: _Live, surfaced
+) -> None:
     live.client.positions = [_FakePosition("AAPL", 6)]
     manager = LiveTrailingStopManager()
 
-    live.feed(manager, [100.0, 103.0])
+    live.feed(manager, [100.0, 103.0, 104.0])
 
-    assert len(warnings) == 1
-    assert warnings[0]["stop_qty"] == 10.0
-    assert warnings[0]["position_qty"] == 6.0
-    # The price is still trailed; the quantity is deliberately not touched.
+    # Reported once, and nothing is amended: the stop's quantity is not resized,
+    # so the trail touches nothing it has not verified it can move safely.
+    assert [message for message, _ in surfaced] == [_OVERSIZED_STOP_REPORT]
+    sentry = surfaced[0][1]
+    assert sentry["component"] == "live_trailing_stops"
+    assert sentry["symbol"] == "AAPL"
+    assert sentry["stop_order_id"] == "stop-1"
+    assert sentry["stop_qty"] == 10.0
+    assert sentry["position_qty"] == 6.0
+    assert live.client.replace_calls == []
+    assert live.client.stop_prices() == [98.0]
+    # Not even market data is read: there is no stop level to compute.
+    assert live.market_data_calls == 0
+
+
+def test_an_oversized_stop_on_a_short_position_is_left_untrailed(
+    isolated_db, surfaced
+) -> None:
+    database, _engine, _data_dir = isolated_db
+    live = _Live(database, side="sell")
+    live.client.positions = [_FakePosition("AAPL", -6)]
+
+    live.feed(LiveTrailingStopManager(), [100.0, 96.0])
+
+    assert [message for message, _ in surfaced] == [_OVERSIZED_STOP_REPORT]
+    assert surfaced[0][1]["stop_qty"] == 10.0
+    assert surfaced[0][1]["position_qty"] == 6.0
+    assert live.client.replace_calls == []
+    assert live.client.stop_prices() == [102.0]
+
+
+def test_a_stop_quantity_within_qty_tolerance_is_still_trailed(live: _Live, surfaced) -> None:
+    live.client.positions = [_FakePosition("AAPL", 10.0000000001)]
+
+    live.feed(LiveTrailingStopManager(), [103.0])
+
+    # Broker float dust on the position qty is not an oversized stop.
+    assert surfaced == []
     assert live.client.stop_prices() == [101.97]
 
 
-def test_a_stop_matching_the_position_does_not_warn(live: _Live, monkeypatch) -> None:
-    warnings: list[object] = []
-    monkeypatch.setattr(trailing_stops.logger, "warning", lambda *a, **kw: warnings.append(a))
+@pytest.mark.parametrize(
+    ("stop_qty", "trailed"),
+    [
+        # Inside the tolerance: a stop that covers more than the position only
+        # by the broker's own float noise is the position's stop. Exactly one
+        # tolerance over still counts as matching (the slack is inclusive).
+        (10.0000000005, True),
+        (10.000000001, True),
+        # Outside it: one more than a ten-thousandth of a unit over is a real
+        # over-coverage, and the stop is left alone.
+        (10.00001, False),
+    ],
+)
+def test_the_qty_tolerance_boundary_is_what_decides(
+    live: _Live, surfaced, stop_qty: float, trailed: bool
+) -> None:
+    live.client.positions = [_FakePosition("AAPL", 10)]
+    live.client.orders = [
+        _FakeOrder("stop-1", "AAPL", "sell", order_type="stop", qty=stop_qty, stop_price=98.0),
+        _FakeOrder("tp-1", "AAPL", "sell", qty=10),
+    ]
 
+    live.feed(LiveTrailingStopManager(), [103.0])
+
+    assert (len(surfaced) == 1) is not trailed
+    assert live.client.stop_prices() == ([98.0] if not trailed else [101.97])
+
+
+def test_a_stop_whose_quantity_the_broker_does_not_report_is_still_trailed(
+    isolated_db, surfaced
+) -> None:
+    database, _engine, _data_dir = isolated_db
+    live = _Live(database)
+    live.client.orders = [
+        _FakeOrder("stop-1", "AAPL", "sell", order_type="stop", qty=0.0, stop_price=98.0),
+        _FakeOrder("tp-1", "AAPL", "sell", qty=10),
+    ]
+
+    live.feed(LiveTrailingStopManager(), [103.0])
+
+    assert surfaced == []
+    assert live.client.stop_prices() == [101.97]
+
+
+def test_an_oversized_stop_is_not_a_failure_and_does_not_block_the_next_pass(
+    live: _Live, surfaced
+) -> None:
+    live.client.positions = [_FakePosition("AAPL", 6)]
+    manager = LiveTrailingStopManager()
+
+    live.tick(manager, T0 + MINUTE + timedelta(seconds=2))
+
+    # The one report is the mismatch itself, not a failure of the pass.
+    assert [message for message, _ in surfaced] == [_OVERSIZED_STOP_REPORT]
+    trail = manager._trails[(ACCOUNT, "AAPL")]
+    assert trail.outage.failures == 0
+    assert trail.outage.given_up is False
+    assert manager._schedules[ACCOUNT].retry_at is None
+
+
+def test_a_failure_run_does_not_outlive_the_pause_it_was_recorded_before(
+    live: _Live, surfaced, monkeypatch
+) -> None:
+    """The pause must not import a stale failure run into the resumed trail.
+
+    The skip is not a failure, so it ends the failure run like any other
+    successful pass. Leaving the run alive would make the first failure after
+    the resize look like the fortieth minute of an outage: one transient
+    refusal would give the position up on the spot, with a CRITICAL alert,
+    long after the failure that started the run.
+    """
+    live.client.replace_error = RuntimeError("422 the amendment was refused")
+    manager = LiveTrailingStopManager()
+
+    # One transient amendment failure before the partial exit.
+    live.feed(manager, [103.0])
+    trail = manager._trails[(ACCOUNT, "AAPL")]
+    first_failure_at = trail.outage.first_failure_at
+    assert trail.outage.failures == 1
+    assert [message for message, _ in surfaced] == [_RETRY_REPORT]
+
+    # The stop is left at the entry quantity, so the trail is paused for longer
+    # than the give-up window measured from that first failure.
+    live.client.positions = [_FakePosition("AAPL", 6)]
+    live.tick(manager, T0 + timedelta(minutes=30))
+    live.tick(manager, T0 + timedelta(minutes=42, seconds=2))
+    assert live.client.stop_prices() == [98.0]
+    assert trail.outage.failures == 0
+    assert trail.outage.first_failure_at is None
+
+    # The stop is resized to the quantity held and the first pass after the
+    # pause fails once: that failure starts a run of its own.
+    live.client.orders = [
+        _FakeOrder("stop-1+", "AAPL", "sell", order_type="stop", qty=6, stop_price=98.0),
+        _FakeOrder("tp-1", "AAPL", "sell", qty=10),
+    ]
+    live.closes.append(104.0)
+    live.tick(manager, T0 + timedelta(minutes=43, seconds=2))
+
+    assert trail.outage.failures == 1
+    assert trail.outage.first_failure_at == T0 + timedelta(minutes=43, seconds=2)
+    assert trail.outage.first_failure_at != first_failure_at
+    assert trail.outage.given_up is False
+    assert [message for message, _ in surfaced] == [
+        _RETRY_REPORT,
+        _OVERSIZED_STOP_REPORT,
+        _RETRY_REPORT,
+    ]
+
+
+def test_a_failure_run_does_not_outlive_the_crossing_clamp_pause(
+    live: _Live, surfaced
+) -> None:
+    """The "would sit at or beyond the latest close" pause must end a failure run.
+
+    That state can last many bars: the market has to recover above a deferred
+    peak. Without ``_resume`` on that path a failure run recorded before the
+    pause would survive into the resumed trail, and the first failure after
+    the market recovers would be measured against a first failure from before
+    the pause — giving the position up on the spot, the same bug class as the
+    oversized-stop pause above.
+    """
+    live.client.replace_error = RuntimeError("422 the amendment was refused")
+    manager = LiveTrailingStopManager()
+
+    # One transient amendment failure before the crossing clamp engages.
+    live.feed(manager, [103.0])
+    trail = manager._trails[(ACCOUNT, "AAPL")]
+    assert trail.outage.failures == 1
+    assert [message for message, _ in surfaced] == [_RETRY_REPORT]
+
+    # The broker's stop now sits above the market (a peak the market fell
+    # through and has not recovered above): every pass is the crossing-clamp
+    # pause, which reached the broker and found a state it correctly refuses
+    # to amend — a successful pass, not a failure. Keep it paused for longer
+    # than the give-up window measured from that first failure.
+    live.client.orders = [
+        _FakeOrder("stop-1+", "AAPL", "sell", order_type="stop", qty=10, stop_price=104.0),
+        _FakeOrder("tp-1", "AAPL", "sell", qty=10),
+    ]
+    live.feed(manager, [103.5] * 45)
+    assert live.client.replace_calls == [("stop-1", 101.97)]
+    assert trail.outage.failures == 0
+    assert trail.outage.first_failure_at is None
+    assert trail.outage.given_up is False
+
+    # The market recovers above the deferred peak: the catch-up now produces
+    # an amendment, and its refusal starts a failure run of its own.
+    live.feed(manager, [106.0])
+
+    assert trail.outage.failures == 1
+    assert trail.outage.given_up is False
+    assert trail.outage.first_failure_at == T0 + 47 * MINUTE + timedelta(seconds=2)
+    assert [message for message, _ in surfaced] == [
+        _RETRY_REPORT,
+        _RETRY_REPORT,
+    ]
+
+
+def test_the_pause_resumes_a_trail_that_was_already_given_up_on(
+    live: _Live, surfaced, monkeypatch
+) -> None:
+    """A given-up outage is cleared by the pause, not probed through it.
+
+    The skip is a pass that reached the broker and found a state an operator
+    can fix, so it counts as a success: without that, a position given up on
+    before a partial exit stays given up while the stop is oversized, and the
+    trail only comes back when the 15-minute probe finally lands after the
+    stop has already been resized by hand.
+    """
+    infos = _infos(monkeypatch)
+    live.client.replace_error = RuntimeError("422 the amendment was refused")
+    manager = LiveTrailingStopManager()
+
+    # Forty-one minutes of refusals: the outage is given up on (CRITICAL).
+    live.closes = [103.0] * 41
+    live.tick(manager, T0 + timedelta(minutes=41, seconds=2))
+    live.closes.append(104.0)
+    live.tick(manager, T0 + timedelta(minutes=82, seconds=2))
+    trail = manager._trails[(ACCOUNT, "AAPL")]
+    assert trail.outage.given_up is True
+    assert surfaced[0][0] == _RETRY_REPORT
+    assert surfaced[1][0].startswith("Live trailing stop given up on for this position")
+
+    # The partial exit leaves the stop oversized; the next pass (the probe that
+    # is now due) ends the outage instead of failing through it.
+    live.client.positions = [_FakePosition("AAPL", 6)]
+    live.tick(manager, T0 + timedelta(minutes=97, seconds=2))
+    assert trail.outage.given_up is False
+    assert trail.outage.failures == 0
+    assert trail.outage.next_probe_at is None
+    assert list(infos) == ["Live trailing stop resumed after a given-up failure recovered"]
+    # The mismatch report that this pass raised is the last thing surfaced, and
+    # it is not a failure: nothing was retried and nothing was given up on.
+    assert len(surfaced) == 3
+    assert surfaced[2][0] == _OVERSIZED_STOP_REPORT
+
+    # Resized by hand: the trail resumes without any further probe delay.
+    live.client.replace_error = None
+    live.client.orders = [
+        _FakeOrder("stop-1+", "AAPL", "sell", order_type="stop", qty=6, stop_price=98.0),
+        _FakeOrder("tp-1", "AAPL", "sell", qty=10),
+    ]
+    live.tick(manager, T0 + timedelta(minutes=98, seconds=2))
+
+    assert live.client.replace_calls[-1] == ("stop-1+", 102.96)
+    assert live.client.stop_prices() == [102.96]
+    assert trail.outage.given_up is False
+
+
+def test_the_trail_resumes_and_catches_up_once_the_stop_matches_the_position(
+    live: _Live, surfaced
+) -> None:
+    live.client.positions = [_FakePosition("AAPL", 6)]
+    manager = LiveTrailingStopManager()
+
+    live.feed(manager, [100.0, 110.0])
+    assert live.client.replace_calls == []
+    assert [message for message, _ in surfaced] == [_OVERSIZED_STOP_REPORT]
+
+    # The stop is resized down to what is held: the closes the skip left
+    # unprocessed are all applied, so the pause never loses a trailed peak.
+    live.client.orders = [
+        _FakeOrder("stop-1+", "AAPL", "sell", order_type="stop", qty=6, stop_price=98.0),
+        _FakeOrder("tp-1", "AAPL", "sell", qty=10),
+    ]
+    live.feed(manager, [109.9])
+
+    # One amendment per pass. The target is the *skipped* peak (110 * 0.99 =
+    # 108.90), not the newest close (109.9 * 0.99 = 108.80, one tick lower), so
+    # the assertion distinguishes replaying every skipped close from reading
+    # only the last one.
+    assert live.client.replace_calls == [("stop-1+", 108.9)]
+    assert live.client.stop_prices() == [108.9]
+
+
+def test_a_second_oversized_stop_is_reported_again(live: _Live, surfaced) -> None:
+    live.client.positions = [_FakePosition("AAPL", 6)]
+    manager = LiveTrailingStopManager()
+
+    live.feed(manager, [100.0])
+    assert [message for message, _ in surfaced] == [_OVERSIZED_STOP_REPORT]
+
+    # Resized once, then halved again by a second partial exit: the second
+    # mismatch is reported too, not swallowed by the first one's latch.
+    live.client.orders = [
+        _FakeOrder("stop-1+", "AAPL", "sell", order_type="stop", qty=6, stop_price=99.0),
+        _FakeOrder("tp-1", "AAPL", "sell", qty=10),
+    ]
+    live.feed(manager, [103.0])
+    assert [message for message, _ in surfaced] == [_OVERSIZED_STOP_REPORT]
+    assert live.client.stop_prices() == [101.97]
+
+    live.client.positions = [_FakePosition("AAPL", 3)]
+    live.feed(manager, [104.0])
+    assert [message for message, _ in surfaced] == [_OVERSIZED_STOP_REPORT] * 2
+    assert surfaced[1][1]["stop_qty"] == 6.0
+    assert surfaced[1][1]["position_qty"] == 3.0
+    assert live.client.stop_prices() == [101.97]
+
+
+def test_a_stop_matching_the_position_is_not_reported(live: _Live, surfaced) -> None:
     live.feed(LiveTrailingStopManager(), [100.0])
 
-    assert warnings == []
+    assert surfaced == []
+
+
+def test_the_pause_is_an_error_once_per_transition(
+    live: _Live, surfaced, monkeypatch
+) -> None:
+    """Only a manual resize ends the pause, so it must not be a WARNING.
+
+    The skip leaves a live position untrailed for as long as the operator takes
+    to notice, which is exactly the case a WARNING is lost in: the transition
+    into the mismatch is an ERROR (which Sentry captures), a repeat while the
+    mismatch lasts is silent, and the transition back (the resize) is silent too.
+    """
+    infos = _infos(monkeypatch)
+    live.client.positions = [_FakePosition("AAPL", 6)]
+    manager = LiveTrailingStopManager()
+
+    live.feed(manager, [100.0, 103.0, 104.0])
+    assert [message for message, _ in surfaced] == [_OVERSIZED_STOP_REPORT]
+    assert surfaced[0][1]["message"] == _OVERSIZED_STOP_REPORT
+    assert surfaced[0][1]["component"] == "live_trailing_stops"
+    assert surfaced[0][1]["account_id"] == ACCOUNT
+    assert surfaced[0][1]["signal_id"] == str(live.entry.id)
+    assert list(infos) == []
+
+    # Resized: the pause ends, the trail resumes on the closes it skipped, and
+    # the transition back raises nothing of its own.
+    live.client.orders = [
+        _FakeOrder("stop-1+", "AAPL", "sell", order_type="stop", qty=6, stop_price=98.0),
+        _FakeOrder("tp-1", "AAPL", "sell", qty=10),
+    ]
+    live.feed(manager, [111.0])
+
+    assert [message for message, _ in surfaced] == [_OVERSIZED_STOP_REPORT]
+    assert live.client.replace_calls == [("stop-1+", 109.89)]
+    assert live.client.stop_prices() == [109.89]
+    assert "Trailed live stop" in list(infos)
 
 
 def test_alpaca_reports_the_stop_quantity_and_keeps_it_through_an_amend() -> None:
@@ -1650,7 +2344,7 @@ def test_sync_loop_publishes_the_shared_deployment_snapshot(monkeypatch) -> None
         )
     ]
 
-    async def _load_state():
+    async def _load_state(*_args, **_kwargs):
         return [], deployments
 
     async def _stop_after_iteration(_seconds: float) -> None:
@@ -1665,7 +2359,6 @@ def test_sync_loop_publishes_the_shared_deployment_snapshot(monkeypatch) -> None
             daemon.sync_deployments_loop(
                 {},
                 {},
-                {},
                 accounts_env=Path("/nonexistent/accounts.env"),
                 interval_seconds=0,
                 deployment_snapshot=snapshot,
@@ -1675,50 +2368,13 @@ def test_sync_loop_publishes_the_shared_deployment_snapshot(monkeypatch) -> None
     assert snapshot == deployments
 
 
-def test_discord_dispatch_threads_the_adapter_into_the_processor_gate(monkeypatch) -> None:
-    seen: list[object] = []
-
-    def _processor(signal, deployment, *, adapter=None, decision=None):
-        seen.append(adapter)
-        return signal
-
-    monkeypatch.setattr(daemon, "_apply_signal_processor", _processor)
-    monkeypatch.setattr(daemon, "_validate_signal_age_before_wait", lambda *a, **k: None)
-    monkeypatch.setattr(daemon, "signal_is_fresh", lambda *a, **k: True)
-    monkeypatch.setattr(daemon, "_deployment_can_dispatch", lambda _deployment, **_k: True)
-    adapter = _adapter(_ReplacingClient())
-    signal = TradeSignal(
-        action="buy",
-        symbol="AAPL",
-        entry_price=100.0,
-        stop_loss=98.0,
-        take_profit=None,
-        timeframe="1m",
-        metadata={"source": "discord"},
-    )
-
-    prepared = asyncio.run(
-        daemon._prepare_discord_signal_for_submission(
-            ACCOUNT,
-            live_deployment(),
-            signal,
-            signal_timeframe="1m",
-            wait_enabled=False,
-            adapter=adapter,
-        )
-    )
-
-    assert prepared is not None
-    assert seen == [adapter]
-
-
 def live_deployment() -> LiveDeploymentConfig:
     return LiveDeploymentConfig(
         strategy_name="discord-probe",
         account_id=ACCOUNT,
         symbols=["AAPL"],
         timeframe="1m",
-        signal_source="discord",
+        signal_source="internal",
     )
 
 
@@ -1743,9 +2399,9 @@ def test_entry_signal_lookup_ignores_zero_fill_executions(isolated_db) -> None:
     assert found["AAPL"]["signal_id"] == str(probe.entry.id)
 
 
-# ── supertrend_flip stays refused live (#168) ────────────────────────────────
+# ── a persisted removed-mode entry has nothing to trail ─────────────────────
 
-_FULL_FLIP_CONFIG = {
+_REMOVED_FLIP_CONFIG = {
     "mode": "supertrend_flip",
     "breakeven_after_tp1": True,
     "activation_phase": "wait_for_first_green_after_tp1",
@@ -1755,34 +2411,18 @@ _FULL_FLIP_CONFIG = {
 }
 
 
-def test_supertrend_flip_is_ctrader_only_and_adapter_gated() -> None:
-    """#168: the broker table lists ``supertrend_flip`` for cTrader only. The
-    real CTraderLiveAdapter declares no stop-amendment capability so its
-    adapter-level modes stay {"none"}; reachability additionally requires the
-    daemon's deployment opt-in + demo/paper gate on top."""
-    assert "supertrend_flip" in live_supported_trailing_modes("ctrader")
-    for broker in ("alpaca", "unknown", None):
-        assert "supertrend_flip" not in live_supported_trailing_modes(broker)
-    # No real adapter resolves the flip mode today: cTrader's adapter has
-    # supports_stop_amendment=False (baseline {"none"}) and no other broker
-    # lists the mode.
-    for adapter in (
-        SimpleNamespace(broker_name="ctrader", supports_stop_amendment=False),
-        SimpleNamespace(broker_name="alpaca", supports_stop_amendment=True),
-        SimpleNamespace(broker_name="unknown", supports_stop_amendment=True),
-    ):
-        assert "supertrend_flip" not in adapter_live_trailing_modes(adapter)
-
-
-def test_persisted_supertrend_flip_entry_is_never_amended_by_percent_trail(
+def test_persisted_removed_mode_entry_is_not_trailed(
     live: _Live, surfaced
 ) -> None:
-    """#168: ``supertrend_flip`` belongs to LiveSupertrendFlipManager; the
-    percent trail ignores it entirely - no amend, no cancel, no surface."""
+    """A stored entry still naming the removed ``supertrend_flip`` mode can
+    never be trailed: the order is already at the broker, so the trail
+    treats the position as having no trailing config — the same skip the
+    percent trail gave flip positions on main — instead of recording a
+    failure on every pass for the life of the position."""
     manager = LiveTrailingStopManager()
     live.add_signal(
         "buy",
-        _FULL_FLIP_CONFIG,
+        _REMOVED_FLIP_CONFIG,
         at=T0 + timedelta(seconds=1),
         extra={"tp1_price": 110.0, "tp1_exit_percent": 0.5},
     )
@@ -1792,5 +2432,63 @@ def test_persisted_supertrend_flip_entry_is_never_amended_by_percent_trail(
     assert live.client.replace_calls == []
     assert live.client.cancelled == []
     assert live.client.stop_prices() == [98.0]
-    assert surfaced == []
+    assert not surfaced, "a persisted removed-mode row must not fail every pass"
 
+
+
+# ── G01: capability defaults on the trailing path ───────────────────────────
+
+
+def test_trailing_timeframes_respect_the_adapters_serve_flag() -> None:
+    """``adapter_live_trailing_timeframes`` intersects the broker table with
+    ``supports_market_data_timeframe``: an adapter that cannot serve a
+    timeframe never schedules it."""
+    adapter = SimpleNamespace(
+        broker_name="alpaca",
+        supports_market_data_timeframe=lambda timeframe: timeframe == "1m",
+    )
+
+    assert trailing_stops.adapter_live_trailing_timeframes(adapter) == {"1m"}
+
+
+def test_adapter_live_trailing_timeframes_fail_closed_on_adapter_error() -> None:
+    """An adapter whose capability read raises resolves to no timeframes,
+    never propagates the error into the trailing scheduler."""
+    from tests.helpers.adapter import FakeLiveAdapter
+
+    class _RaisingAdapter(FakeLiveAdapter):
+        broker_name = "alpaca"
+
+        def supports_market_data_timeframe(self, timeframe: str) -> bool:
+            raise RuntimeError("feed metadata unreadable")
+
+    assert trailing_stops.adapter_live_trailing_timeframes(_RaisingAdapter()) == frozenset()
+
+
+def test_read_positions_fails_closed_on_the_base_default() -> None:
+    """``get_positions`` on the ``BaseLiveAdapter`` default cannot prove the
+    book, so the trailing pass fails rather than reading the account flat."""
+    from tests.helpers.adapter import FakeLiveAdapter
+
+    with pytest.raises(
+        trailing_stops._TrailingFailure, match="cannot report positions"
+    ):
+        asyncio.run(LiveTrailingStopManager._read_positions(FakeLiveAdapter()))
+
+
+def test_market_data_source_refuses_an_adapter_without_the_override() -> None:
+    """An adapter that claims every timeframe but inherits the base
+    ``get_market_data`` fails permanently up front instead of calling a
+    method that can only raise ``NotImplementedError``."""
+    from tests.helpers.adapter import FakeLiveAdapter
+
+    class _ClaimsFeedNoOverride(FakeLiveAdapter):
+        broker_name = "alpaca"
+
+        def supports_market_data_timeframe(self, timeframe: str) -> bool:
+            return True
+
+    with pytest.raises(
+        trailing_stops._TrailingFailure, match="provides no market data"
+    ):
+        LiveTrailingStopManager._market_data_source(_ClaimsFeedNoOverride(), "1m")

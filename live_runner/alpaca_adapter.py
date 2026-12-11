@@ -6,17 +6,33 @@ import math
 import os
 import re
 import time
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any, NamedTuple
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pandas as pd
 from alpaca.trading.enums import OrderClass
 from alpaca.trading.requests import ReplaceOrderRequest, StopLossRequest, TakeProfitRequest
 
-from live_runner.account_order_lock import AccountOrderLockTimeoutError
+from live_runner.account_order_lock import (
+    AccountOrderLockTimeoutError,
+    account_order_placement,
+)
+from live_runner.accounts_env import parse_bool_env, resolve_env_value
+from live_runner.accounts_store import (
+    get_live_adapter_state,
+    set_live_adapter_state,
+)
 from live_runner.alpaca_fees import (
     ACTIVITY_WINDOW_OVERLAP,
     CFEE_LOOKBACK_MARGIN,
@@ -39,25 +55,35 @@ from live_runner.base_adapter import (
     BaseLiveAdapter,
     BrokerOrderView,
     ControlOutcome,
+    InstrumentSpec,
     LivePipValue,
     LiveQuote,
     ProtectiveStop,
     coerce_positive_live_qty,
     is_unbounded_tp,
+    live_quote_time_rule,
     order_not_submitted,
+    validate_live_quote_prices,
 )
-from live_runner.credential_env import parse_bool_env, resolve_env_value
+from live_runner.brokers.alpaca import (
+    ACCOUNT_BLOCK_RE,
+    ACCOUNT_ID_ENV,
+    ACCOUNT_NUMBER_ENV,
+    API_KEY_ENV,
+    BROKER_LOGIN_ENV,
+    ENDPOINT_ENV,
+    PAPER_ENV,
+    SECRET_KEY_ENV,
+)
+from live_runner.control_state import (
+    list_live_control_audit,
+    record_live_control_audit,
+)
 from live_runner.exit_signals import ExitBelowStepError
-from live_runner.symbol_class import (
-    UnclassifiableSymbolError,
-    canonical_crypto_symbol,
-    classify_symbol,
-)
-from shared import venue_calendar
-from shared.alpaca_symbols import classify_alpaca_symbol, crypto_pair_key
-from shared.constants import DATA_DIR
-from shared.database import (
+from live_runner.ledger import writer as ledger_writer
+from live_runner.ledger.store import (
     BROKER_CLOSE_REASON_ALPACA_LEG,
+    BROKER_CLOSE_REASON_ALPACA_REPROTECT_CLOSE,
     BROKER_CLOSE_REASON_ALPACA_STOP_LEG,
     BROKER_CLOSE_REASON_ALPACA_TARGET_LEG,
     apply_live_execution_commissions,
@@ -68,12 +94,14 @@ from shared.database import (
     earliest_live_signal_timestamp,
     find_latest_filled_live_entry_signals,
     flag_live_ledger_reconciliation,
-    get_live_adapter_state,
+    get_account_net_filled_qty_by_deployment,
+    get_live_signal_account_id,
     get_live_signal_broker_order_id,
     get_live_signal_filled_qty,
     get_live_signal_filled_qty_for_broker_order,
     get_live_signal_metadata,
     get_live_signal_reconciliation_cursor,
+    list_live_account_open_position_lots,
     list_live_executions_for_broker_orders,
     list_live_executions_missing_commission,
     list_live_signal_ids_for_reconciliation,
@@ -82,9 +110,27 @@ from shared.database import (
     save_live_execution,
     save_live_execution_up_to_cumulative,
     save_live_signal,
-    set_live_adapter_state,
     set_live_signal_broker_order_id,
 )
+from live_runner.ledger.writer import LedgerReconciliationCause
+from live_runner.pending_entries import pending_entry_spec
+from live_runner.symbol_class import (
+    UnclassifiableSymbolError,
+    canonical_crypto_symbol,
+    classify_symbol,
+)
+from risk.signal_levels import (
+    SL_METADATA_KEYS,
+    TP_METADATA_KEYS,
+    resolve_signal_level,
+)
+from shared import venue_calendar
+from shared.alpaca_symbols import (
+    classify_alpaca_symbol,
+    crypto_pair_key,
+    split_crypto_pair,
+)
+from shared.constants import DATA_DIR
 from shared.fill_keys import canonical_utc_timestamp
 from shared.logging import get_logger
 from shared.lot_grid import floor_qty_to_step
@@ -100,10 +146,6 @@ from shared.money import MoneyParseError, parse_money, parse_optional
 
 logger = get_logger("live-runner")
 
-_ALPACA_ACC_RE = re.compile(r"^ALPACA_API_KEY_ACC(?P<index>\d+)$")
-
-_SL_METADATA_KEYS = ("stop_loss", "sl_price", "stop_price", "resolved_stop_loss")
-_TP_METADATA_KEYS = ("take_profit", "tp_price")
 #: Overnight Reg T ceiling for marginable stocks: Alpaca's ``multiplier`` = 4
 #: is intraday buying power only, so positions that may be held overnight are
 #: capped at 2x equity. No platform order is marked intraday-only.
@@ -139,11 +181,50 @@ _RECOVERY_LOCK_RETRY_SECONDS = 30.0
 #: holds the account order lock, so the wait stays well under ~1.5 s.
 _EXIT_MARKER_REREAD_ATTEMPTS = 3
 _EXIT_MARKER_REREAD_INTERVAL_SECONDS = 0.5
-
-#: States in which a bracket leg still rests at the broker: ``held`` is the OCO-inactive
-#: leg of a filled parent, ``pending_cancel`` one whose cancel has not settled yet and may
-#: still fill (#198). A leg whose cancel has settled says so in the listing.
-_RESTING_LEG_STATUSES = frozenset({"held", "pending_cancel"})
+#: Minimum seconds between protective-stop maintenance scans on the periodic
+#: path; the connect-time recovery always scans. The scan is a paged
+#: ``status=all`` history read, so it is throttled rather than run on every
+#: daemon tick.
+_EXPIRED_STOP_HEAL_INTERVAL_SECONDS = 300.0
+#: Bound on the account order-placement lock wait for the periodic heal: a
+#: busy account skips the pass (the next one retries) rather than stalling
+#: the maintenance loop.
+_EXPIRED_STOP_HEAL_LOCK_TIMEOUT_SECONDS = 30.0
+#: Audit action for the protective-stop self-heal.
+_EXPIRED_STOP_HEAL_AUDIT_ACTION = "alpaca_expired_entry_stop_heal"
+#: Audit action written when the heal cancels a working stop ahead of its
+#: aged-order expiry. The row is the durable proof - surviving a restart -
+#: that a later ``canceled`` order was canceled BY US for replacement, so the
+#: next process heals it instead of reading an unproven operator cancel.
+_EXPIRED_STOP_REPLACE_CANCEL_ACTION = "alpaca_expired_stop_replace_cancel"
+#: How long a replace-cancel intent stays heal-eligible proof. The cancel
+#: and the replacement are seconds apart, but the intent must outlive any
+#: plausible restart gap - a week covers outages and long weekends. It
+#: cannot bless a different order: broker order ids are unique, and the
+#: order it names is already terminal, so it cannot be canceled twice.
+_EXPIRED_STOP_REPLACE_CANCEL_INTENT_TTL = timedelta(days=7)
+#: Alpaca's aged-order policy cancels a GTC order ~90 days after creation;
+#: ``expires_at`` is the broker's own schedule when it reports one.
+_PROTECTIVE_ORDER_AGED_TTL = timedelta(days=90)
+#: Re-place a working protective order this far before its aged cancel. Five
+#: calendar days covers any three-session gap, holiday weekends included -
+#: the safe lead window the maintainer asked for.
+_PROTECTIVE_ORDER_REPLACE_LEAD = timedelta(days=5)
+#: A ``canceled`` protective order counts as the aged-policy cancel only when
+#: ``canceled_at`` lands this close to the scheduled expiry (the policy
+#: submits its cancel at ~16:15 ET on the expiry day). An operator or our own
+#: cancel at any other time is NOT proven: alert, never heal.
+_AGED_CANCEL_PROOF_BEFORE = timedelta(hours=12)
+_AGED_CANCEL_PROOF_AFTER = timedelta(hours=36)
+#: Quote freshness bound for the through-market close decision: the quote
+#: must be this recent or the heal refuses to guess and stays fail-closed.
+_HEAL_QUOTE_MAX_AGE_SECONDS = 60.0
+#: Attempts to resolve a lost close submit by ``client_order_id`` before
+#: alerting: a just-accepted order can read absent for a moment while the
+#: broker's index catches up, and a false ``heal_close_place_failed`` on a
+#: live market close is a misleading ERROR.
+_HEAL_CLOSE_LOOKUP_ATTEMPTS = 3
+_HEAL_CLOSE_LOOKUP_RETRY_SECONDS = 0.5
 
 #: Terminal states in which an order left the book without executing. Only these let a
 #: refuse-cancel be excused: a ``filled``/``partially_filled`` order executed (a stop that
@@ -259,11 +340,15 @@ def _round_bracket_levels_in_place(
             f"(signal_id={signal.id})."
         )
     buy = signal.action == "buy"
+    # Resolve, validate and round BOTH levels before touching metadata: this
+    # function rewrites the dict the signal row is persisted from, so a
+    # refusal on the second level must not leave the first already rounded.
+    rounded_levels: list[tuple[str, tuple[str, ...], float]] = []
     for canonical_key, keys in (
-        ("stop_loss", _SL_METADATA_KEYS),
-        ("take_profit", _TP_METADATA_KEYS),
+        ("stop_loss", SL_METADATA_KEYS),
+        ("take_profit", TP_METADATA_KEYS),
     ):
-        level = _resolve_optional_float(metadata, keys)
+        level = resolve_signal_level(metadata, keys).price
         if level is None or not math.isfinite(level) or level <= 0:
             # Missing/invalid levels are refused by _resolve_broker_sl_tp.
             continue
@@ -284,6 +369,8 @@ def _round_bracket_levels_in_place(
                 f"of the entry {entry_price!r}; refusing to submit "
                 f"(signal_id={signal.id})."
             )
+        rounded_levels.append((canonical_key, keys, rounded))
+    for canonical_key, keys, rounded in rounded_levels:
         for key in keys:
             if key in metadata:
                 metadata[key] = rounded
@@ -364,6 +451,34 @@ def _order_side(order: Any) -> str:
     return _enum_text(_order_attr(order, "side", ""))
 
 
+def _order_lookup_symbols(symbol: str) -> set[str]:
+    """Every spelling *symbol* can carry in an order listing or held-leg scan.
+
+    ``GetOrdersRequest(symbols=...)`` filters on the spelling the broker
+    uses, and the held-leg scan's signal bound reads the spelling the store
+    uses - crypto orders say ``BTC/USD`` while a position or a pair key says
+    ``BTCUSD`` - so the lookup asks for every form rather than whichever one
+    the caller happens to hold.
+    """
+    spellings = {str(symbol or "").strip().upper()}
+    pair = split_crypto_pair(symbol)
+    if pair is not None:
+        spellings.update({f"{pair[0]}/{pair[1]}", pair[0] + pair[1]})
+    spellings.discard("")
+    return spellings
+
+
+def _book_symbol_matches(order_symbol: str, wanted_key: str) -> bool:
+    """Whether an order's symbol is the wanted pair-key symbol.
+
+    The comparison runs on ``crypto_pair_key``: Alpaca spells crypto orders
+    ``BTC/USD`` while positions and the flatten's symbol set say ``BTCUSD``.
+    An empty symbol is a held leg placed through its parent - the readers
+    that call this treat it as the wanted symbol's order, never another's.
+    """
+    return not order_symbol or crypto_pair_key(order_symbol) == wanted_key
+
+
 def _order_type(order: Any) -> str:
     """The order's type (``stop``, ``limit``, ...), from an enum or a string."""
     raw = _order_attr(order, "order_type", None)
@@ -432,12 +547,39 @@ def _order_class_text(order: Any) -> str:
     return _enum_text(_order_attr(order, "order_class", ""))
 
 
-#: Statuses that mean the order can no longer work or reserve quantity. Anything
-#: else - ``new``, ``accepted``, ``partially_filled``, ``held``, ``pending_*`` -
-#: still counts as live for protection purposes (a ``pending_cancel`` order can
-#: still fill in a cancel/fill race).
+#: Order statuses that order-state readers treat as ended for the current
+#: session. ``done_for_day`` belongs here for those readers - it is out for the
+#: session - but it resumes with the next one, and ``stopped``/``suspended``
+#: are accounted for rather than working yet can reappear, so they stay out.
+#: The rest - ``new``, ``accepted``, ``partially_filled``, ``held``,
+#: ``pending_*`` - still counts as live for protection purposes (a
+#: ``pending_cancel`` order can still fill in a cancel/fill race). This set
+#: drives the ancestor walk, exit markers, the heal and reprotect reconcile,
+#: ``_iter_working_items``, the exit plan's protection filter
+#: (``_add_exit_protection_candidate``), the trailing path's amendable-stop
+#: boundary (``_protective_stop_of``); it is NOT the sweeps' resting-leg
+#: boundary (``_SWEEP_GONE_LEG_STATUSES`` below), which the exit's post-cancel
+#: re-read (``_working_ids_for_symbol``) also uses, and every one of those
+#: readers is pinned against its set in ``tests/test_alpaca_adapter.py``.
 _TERMINAL_ORDER_STATUSES = frozenset(
     {"filled", "canceled", "expired", "rejected", "done_for_day", "replaced"}
+)
+
+#: Statuses the flatten verify and orphan sweep may treat as gone. This is a
+#: separate denylist, not a reuse of ``_TERMINAL_ORDER_STATUSES``:
+#: ``done_for_day`` resumes with the next session, so a leg in that state can
+#: still fill and must keep resting here (#606 review). Anything else -
+#: ``new``, ``accepted``, ``partially_filled``, ``held``, ``pending_*``, an
+#: unreadable ``""`` - still counts as live, so a status nobody has seen yet
+#: rests: paper lists an accepted cancel's leg as ``new`` until the cancel
+#: settles (#322), and the cost of the conservative reading is a sweep that
+#: waits out a window, not a position closed over a leg that can still fill.
+#: ``_parents_with_resting_legs`` and ``_list_resting_legs`` keep every leg
+#: whose status is *not* here, the exit's post-cancel re-read
+#: (``_working_ids_for_symbol``) counts such an item as still working, and
+#: ``tests/test_alpaca_adapter.py`` pins the boundary status by status.
+_SWEEP_GONE_LEG_STATUSES = frozenset(
+    {"filled", "canceled", "expired", "rejected", "replaced"}
 )
 
 #: Order classes whose parent is an *entry*, not protection: their legs belong
@@ -463,6 +605,28 @@ def _single_level(levels: list[float | None]) -> float | None:
     """The one level shared by ``levels``, or ``None`` when absent or ambiguous."""
     distinct = _distinct_levels(levels)
     return distinct[0] if len(distinct) == 1 else None
+
+
+def _terminal_parent_has_fills(order: Any) -> bool:
+    """A canceled/expired entry parent that filled in part protects a real position."""
+    if _order_status(order) not in {"canceled", "expired"}:
+        return False
+    try:
+        filled = parse_optional(_order_attr(order, "filled_qty", None))
+    except MoneyParseError:
+        return True
+    return filled is not None and filled > 0
+
+
+def _nested_order_by_id_filter() -> Any:
+    """``GetOrderByIdRequest(nested=True)`` when alpaca-py has it, else ``None``."""
+    try:
+        from alpaca.trading.requests import GetOrderByIdRequest
+    except ImportError:
+        # ``ImportError``, not ``ModuleNotFoundError``: a missing NAME inside
+        # an importable module raises the former, and the fallback must fire.
+        return None
+    return GetOrderByIdRequest(nested=True)
 
 
 def _exit_protection_kind(candidate: Mapping[str, Any]) -> str | None:
@@ -627,6 +791,95 @@ async def _clear_exit_reprotection_marker(
         )
 
 
+async def _reread_exit_order_until_terminal(
+    get_order: Any, order_id: str, *, sleep: Any
+) -> tuple[Any, bool]:
+    """Re-read ``order_id`` until it reads terminal, bounded.
+
+    Up to ``_EXIT_MARKER_REREAD_ATTEMPTS`` reads
+    ``_EXIT_MARKER_REREAD_INTERVAL_SECONDS`` apart, only while the status is
+    non-terminal; a terminal status or a failed read ends the loop early.
+    Returns ``(fresh, terminal)`` - ``terminal`` is True only when the last
+    read proved a terminal status, so a still-working order, an exhausted
+    retry budget and an unknown outcome are all indistinguishable to the
+    caller: the marker stays.
+    """
+    fresh: Any = None
+    for attempt in range(_EXIT_MARKER_REREAD_ATTEMPTS):
+        try:
+            fresh = await asyncio.to_thread(get_order, order_id)
+        except Exception as exc:  # except-kind: money-decision
+            logger.info(
+                "Alpaca exit order %s could not be re-read after "
+                "re-protect; the marker stays pending: %r",
+                order_id,
+                exc,
+            )
+            return fresh, False
+        if _order_status(fresh) in _TERMINAL_ORDER_STATUSES:
+            return fresh, True
+        if attempt + 1 < _EXIT_MARKER_REREAD_ATTEMPTS:
+            await sleep(_EXIT_MARKER_REREAD_INTERVAL_SECONDS)
+    return fresh, False
+
+
+async def _reread_book_until_clear(
+    read: Any,
+    still_listed: Any,
+    *,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> tuple[list[Any], bool]:
+    """Re-read a broker listing until ``still_listed`` clears or the bound ends.
+
+    ``read`` returns one listing - the working book or the positions,
+    however the caller scopes it - and raises on an unreadable book; the
+    exception propagates so the caller keeps its fail-closed verify failure.
+    Up to ``_CANCEL_VERIFY_ATTEMPTS`` reads ``_CANCEL_VERIFY_INTERVAL_SECONDS``
+    apart: Alpaca paper keeps an accepted cancel listed for ~0.5-1.0 s
+    (#569) and an accepted close's fill unlisted for ~3 s (#591), so the
+    first re-read alone still shows what the sweep just acted on. Returns
+    ``(orders, cleared)`` - the last listing either way, and whether
+    ``still_listed`` came back empty inside the window. ``sleep`` is
+    injected so a test can record the waits without patching
+    ``asyncio.sleep`` process-wide - ``_maybe_clear_exit_marker_on_full_fill``
+    also takes its own ``sleep`` parameter. Its default is
+    resolved at import, so a patch applied to ``asyncio.sleep`` later does
+    not reach this window - the recorder is the supported way to observe
+    it. In tests that means WRONG ``with patch("asyncio.sleep", rec)``, which
+    measures nothing here and leaves the real window in place, and RIGHT
+    ``await _reread_book_until_clear(read, predicate, sleep=rec)``, which
+    records every interval. The import-time binding is deliberate for that
+    same reason: a test able to patch the shared module would be able to
+    change how long a live flatten holds the account order lock.
+    """
+    orders: list[Any] = []
+    for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
+        orders = await read()
+        if not still_listed(orders):
+            return orders, True
+        if attempt + 1 < _CANCEL_VERIFY_ATTEMPTS:
+            await sleep(_CANCEL_VERIFY_INTERVAL_SECONDS)
+    return orders, False
+
+
+def _order_has_executed_qty(order: Any) -> bool:
+    """Whether ``order`` states executed quantity, failing closed.
+
+    A positive ``filled_qty`` - or one that cannot be read - means the order
+    executed at least partly, so a cancel of it is not a fill-less
+    retirement (#562, Opus bundle 131 D1/D2). An absent value reads as
+    nothing executed, the same as an explicit zero.
+    """
+    raw_filled = _order_attr(order, "filled_qty", None)
+    try:
+        filled = parse_optional(raw_filled)
+    except MoneyParseError:
+        return True
+    if filled is None:
+        return False
+    return not math.isfinite(filled) or filled > 0
+
+
 def _is_definite_broker_rejection(exc: BaseException) -> bool:
     """Whether ``exc`` proves the broker answered and refused the order.
 
@@ -725,6 +978,18 @@ _LEG_FILL_EVENT_LABEL = "leg"
 #: entry id - verified against the signal row, never trusted blindly.
 _REPROTECT_CLIENT_ORDER_MARKER = "-reprotect"
 
+#: Log labels for ``_working_stop_protection_kind``'s answers, in the words
+#: ``_verify_heal_context`` has always used for each clause.
+_WORKING_STOP_PROTECTION_LABELS = {
+    "reprotect": "already protected by re-protect order",
+    "entry_attributed": "already protected by entry-attributed stop",
+    "position_covering": "already protected by position-covering stop",
+}
+
+
+#: Alpaca's documented ``client_order_id`` length cap.
+_ALPACA_CLIENT_ORDER_ID_MAX = 128
+
 
 def _reprotect_entry_candidate(client_order_id: str) -> str | None:
     """The UUID a ``-reprotect`` client order id leads with, or ``None``.
@@ -741,15 +1006,109 @@ def _reprotect_entry_candidate(client_order_id: str) -> str | None:
     return candidate
 
 
+def _heal_close_client_order_id(entry_signal_id: str, tag: str) -> str:
+    """``{entry}-reprotect-close-{nonce}-{tag}`` within Alpaca's id cap.
+
+    Only the trailing ``tag`` is ever truncated: the entry prefix, the
+    ``-reprotect`` marker and the per-attempt nonce always survive intact,
+    so two close attempts can never share a client order id and a
+    ``[:128]`` slice can never cut the nonce the way truncating the whole
+    string could for an over-long entry id. An entry id so long the prefix
+    alone cannot fit is refused outright - silently re-keying a money-path
+    order id is never the right failure mode.
+    """
+    prefix = (
+        f"{entry_signal_id}{_REPROTECT_CLIENT_ORDER_MARKER}"
+        f"-close-{uuid4().hex[:12]}-"
+    )
+    if len(prefix) >= _ALPACA_CLIENT_ORDER_ID_MAX:
+        raise ValueError(
+            "heal close client order id prefix exceeds "
+            f"{_ALPACA_CLIENT_ORDER_ID_MAX} characters"
+        )
+    return prefix + tag[: _ALPACA_CLIENT_ORDER_ID_MAX - len(prefix)]
+
+
 
 def _bracket_leg_close_reason(leg: Any) -> str:
     """Which kind of bracket leg this is, for the close signal's audit metadata."""
     order_type = _order_type(leg)
-    if order_type == "stop":
+    if order_type in ("stop", "stop_limit"):
         return BROKER_CLOSE_REASON_ALPACA_STOP_LEG
     if order_type == "limit":
         return BROKER_CLOSE_REASON_ALPACA_TARGET_LEG
+    coid = str(_order_attr(leg, "client_order_id", "") or "")
+    if _REPROTECT_CLIENT_ORDER_MARKER in coid:
+        # A ``-reprotect`` order that is not a stop/limit leg is the heal's
+        # market close: label it as the heal's, not as a bracket leg it
+        # never was.
+        return BROKER_CLOSE_REASON_ALPACA_REPROTECT_CLOSE
     return BROKER_CLOSE_REASON_ALPACA_LEG
+
+
+def _order_datetime_attr(order: Any, name: str) -> datetime | None:
+    """A broker order timestamp (``created_at``/``expires_at``/``canceled_at``).
+
+    Aware UTC, or ``None`` when the field is absent or unreadable - an
+    unreadable timestamp proves nothing about the aged-order policy.
+    """
+    raw = _order_attr(order, name, None)
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    if isinstance(raw, str):
+        try:
+            parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    return None
+
+
+def _protective_order_expiry(order: Any) -> datetime | None:
+    """When Alpaca's aged-order policy will cancel this GTC protective order.
+
+    ``expires_at`` is the broker's own schedule when present; otherwise the
+    policy's 90-days-after-creation rule applied to ``created_at`` (with
+    ``submitted_at`` as the closest readable stand-in). ``None`` when no
+    timestamp is readable: the order cannot be proven inside the lead window
+    and is left alone.
+    """
+    expires = _order_datetime_attr(order, "expires_at")
+    if expires is not None:
+        return expires
+    created = _order_datetime_attr(order, "created_at")
+    if created is None:
+        created = _order_submitted_at_utc(order)
+    if created is None:
+        return None
+    return created + _PROTECTIVE_ORDER_AGED_TTL
+
+
+def _is_aged_policy_cancel(order: Any) -> bool:
+    """Whether ``canceled`` provably means Alpaca's aged-order policy fired.
+
+    The policy submits its cancel at ~16:15 ET on the order's expiry, so the
+    proof is ``canceled_at`` landing within a bounded window around the
+    effective expiry. An operator cancel, one of our own cancels, and any row
+    with unreadable timestamps are all NOT proven - the caller alerts and
+    does not heal.
+    """
+    if _order_status(order) != "canceled":
+        return False
+    expiry = _protective_order_expiry(order)
+    canceled_at = _order_datetime_attr(order, "canceled_at")
+    if expiry is None or canceled_at is None:
+        return False
+    delta = canceled_at - expiry
+    return -_AGED_CANCEL_PROOF_BEFORE <= delta <= _AGED_CANCEL_PROOF_AFTER
+
+
+def _protective_order_needs_replace(order: Any, now: datetime) -> bool:
+    """A still-working protective order inside the lead window before its aged cancel."""
+    expiry = _protective_order_expiry(order)
+    return expiry is not None and now >= expiry - _PROTECTIVE_ORDER_REPLACE_LEAD
 
 
 def _stop_candidates(order: Any) -> Iterator[Any]:
@@ -781,6 +1140,8 @@ def _protective_stop_of(
     reducing_sides: Mapping[str, str],
     unreadable_symbols: set[str] | None = None,
 ) -> ProtectiveStop | None:
+    if _order_status(candidate) in _TERMINAL_ORDER_STATUSES:
+        return None
     symbol = _order_symbol(candidate) or _order_symbol(parent)
     if not symbol or reducing_sides.get(symbol) != _order_side(candidate):
         return None
@@ -830,6 +1191,9 @@ def _protective_stop_of(
         side=_order_side(candidate),
         stop_price=stop_price,
         qty=qty if qty is not None and qty > 0 else None,
+        client_order_id=str(
+            _order_attr(candidate, "client_order_id", "") or ""
+        ),
     )
 
 
@@ -906,14 +1270,6 @@ def _alpaca_market_data_start(
     return datetime.now(timezone.utc) - timedelta(
         days=bars * _DAILY_CALENDAR_TO_TRADING_SLACK
     )
-
-
-def _parse_bool_env(name: str, value: str | None, *, default: bool = True) -> bool:
-    """Strict boolean parsing shared with live_runner.credential_env.
-
-    A typo'd value raises instead of silently selecting live/paper mode.
-    """
-    return parse_bool_env(name, value, default=default)
 
 
 def _display_float(value: Any) -> float:
@@ -1023,9 +1379,10 @@ def _resolve_fill_price(
 def _known_commission(order: Any) -> float | None:
     """``0.0`` for an equity order (commission-free on Alpaca), ``None`` (unknown) otherwise.
 
-    Alpaca reports no commission on the order or the trade update. Crypto fees are posted end of day
-    as ``CFEE`` activities and priced later by `AlpacaLiveAdapter.backfill_commissions`; options and
-    an unreadable asset class are unknown too. Maintainer decision on #124: ``0.0`` only for a known
+    Alpaca reports no commission on the order or the trade update. Crypto fees appear only as
+    ``CFEE`` account activities, posted in batches well after the fill (a ~51 h posting delay was
+    observed), and are priced later by `AlpacaLiveAdapter.backfill_commissions`; options and an
+    unreadable asset class are unknown too. Maintainer decision on #124: ``0.0`` only for a known
     zero, NULL for everything else.
     """
     raw = _order_attr(order, "asset_class", None)
@@ -1139,21 +1496,6 @@ def _is_flat(qty: float) -> bool:
     return math.isclose(qty, 0.0, rel_tol=0.0, abs_tol=1e-12)
 
 
-def _resolve_optional_float(metadata: Mapping[str, Any], keys: tuple[str, ...]) -> float | None:
-    for key in keys:
-        if key not in metadata:
-            continue
-        value = metadata.get(key)
-        if value is None:
-            continue
-        try:
-            parsed = float(value)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(f"Invalid {key}: {value!r}") from exc
-        return parsed
-    return None
-
-
 _DATE_TIME_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}")
 
 
@@ -1176,47 +1518,13 @@ def _broker_fill_timestamp(*candidates: Any) -> datetime | None:
     return None
 
 
-def _alpaca_fill_dedupe_key(
-    *,
-    execution_id: str,
-    broker_order_id: str,
-    event: str,
-    cumulative_filled_qty: float,
-    raw_timestamp: Any,
-    filled_qty: float,
-) -> str | None:
-    """The dedupe key for one Alpaca trade-update fill, or ``None`` when none can be derived.
-
-    In order of preference:
-
-    1. ``alpaca:exec:{execution_id}`` - the broker's own per-fill id.
-    2. ``alpaca:order:{id}:{event}:cum:{cumulative}`` - the order's cumulative filled quantity
-       strictly increases per fill, so two equal-sized partial fills in the same instant still
-       get different keys, and a redelivery (same cumulative) gets the same one.
-    3. ``alpaca:order:{id}:{event}:{canonical timestamp}:{qty}`` - only when the update really
-       carries a timestamp. Spellings of one instant (naive, aware, offset, ``Z``) collapse; the
-       precision is not rounded.
-
-    ``None`` when none of the three exists. The old code substituted ``now()`` for a missing
-    timestamp, which made every redelivery a brand-new key and stored it again.
-    """
-    if execution_id:
-        return f"alpaca:exec:{execution_id}"
-    if cumulative_filled_qty > 0.0:
-        return f"alpaca:order:{broker_order_id}:{event}:cum:{cumulative_filled_qty:.8f}"
-    stamp = canonical_utc_timestamp(raw_timestamp)
-    if stamp is None:
-        return None
-    return f"alpaca:order:{broker_order_id}:{event}:{stamp}:{filled_qty}"
-
-
-def _default_alpaca_credentials(values: Mapping[str, str]) -> tuple[str, str, bool] | None:
-    api_key = str(values.get("ALPACA_API_KEY", "")).strip()
-    secret_key = str(values.get("ALPACA_SECRET_KEY", "")).strip()
+def default_alpaca_credentials(values: Mapping[str, str]) -> tuple[str, str, bool] | None:
+    api_key = str(values.get(API_KEY_ENV, "")).strip()
+    secret_key = str(values.get(SECRET_KEY_ENV, "")).strip()
     if api_key and secret_key:
-        raw_paper = values.get("ALPACA_PAPER")
-        paper = _parse_bool_env(
-            "ALPACA_PAPER",
+        raw_paper = values.get(PAPER_ENV)
+        paper = parse_bool_env(
+            PAPER_ENV,
             str(raw_paper).strip() if raw_paper is not None else None,
             default=True,
         )
@@ -1224,17 +1532,17 @@ def _default_alpaca_credentials(values: Mapping[str, str]) -> tuple[str, str, bo
     return None
 
 
-def _alpaca_acc_indexes(values: Mapping[str, str]) -> list[int]:
+def alpaca_acc_indexes(values: Mapping[str, str]) -> list[int]:
     return sorted(
         {
             int(match.group("index"))
             for key in values
-            if (match := _ALPACA_ACC_RE.match(str(key)))
+            if (match := ACCOUNT_BLOCK_RE.match(str(key)))
         }
     )
 
 
-def _alpaca_credential_block(
+def alpaca_credential_block(
     values: Mapping[str, str],
     idx: int,
 ) -> dict[str, str | bool] | None:
@@ -1243,18 +1551,18 @@ def _alpaca_credential_block(
     Returns None when the block has no complete key/secret pair; raises
     ValueError when its paper flag fails the strict parse.
     """
-    api_key = str(values.get(f"ALPACA_API_KEY_ACC{idx}", "")).strip()
-    secret_key = str(values.get(f"ALPACA_SECRET_KEY_ACC{idx}", "")).strip()
+    api_key = str(values.get(f"{API_KEY_ENV}_ACC{idx}", "")).strip()
+    secret_key = str(values.get(f"{SECRET_KEY_ENV}_ACC{idx}", "")).strip()
     if not api_key or not secret_key:
         return None
 
-    endpoint = str(values.get(f"ALPACA_ENDPOINT_ACC{idx}", "")).strip().lower()
+    endpoint = str(values.get(f"{ENDPOINT_ENV}_ACC{idx}", "")).strip().lower()
     if endpoint:
         paper = "paper" in endpoint
     else:
-        raw_paper = values.get(f"ALPACA_PAPER_ACC{idx}")
-        paper = _parse_bool_env(
-            f"ALPACA_PAPER_ACC{idx}",
+        raw_paper = values.get(f"{PAPER_ENV}_ACC{idx}")
+        paper = parse_bool_env(
+            f"{PAPER_ENV}_ACC{idx}",
             str(raw_paper).strip() if raw_paper is not None else None,
             default=True,
         )
@@ -1263,21 +1571,21 @@ def _alpaca_credential_block(
         "api_key": api_key,
         "secret_key": secret_key,
         "paper": paper,
-        "account_id_hint": str(values.get(f"ALPACA_ACCOUNT_ID_ACC{idx}", "")).strip(),
+        "account_id_hint": str(values.get(f"{ACCOUNT_ID_ENV}_ACC{idx}", "")).strip(),
         "login_hint": (
-            str(values.get(f"ALPACA_BROKER_LOGIN_ACC{idx}", "")).strip()
-            or str(values.get(f"ALPACA_ACCOUNT_NUMBER_ACC{idx}", "")).strip()
+            str(values.get(f"{BROKER_LOGIN_ENV}_ACC{idx}", "")).strip()
+            or str(values.get(f"{ACCOUNT_NUMBER_ENV}_ACC{idx}", "")).strip()
         ),
     }
 
 
-def _alpaca_credential_blocks(
+def alpaca_credential_blocks(
     values: Mapping[str, str],
     indexes: list[int],
 ) -> list[dict[str, str | bool]]:
     blocks: list[dict[str, str | bool]] = []
     for idx in indexes:
-        block = _alpaca_credential_block(values, idx)
+        block = alpaca_credential_block(values, idx)
         if block is not None:
             blocks.append(block)
     return blocks
@@ -1322,10 +1630,10 @@ def resolve_alpaca_credentials(
     """Resolve Alpaca credentials from env (default or ACC{N} blocks)."""
     values = dict(env) if env is not None else dict(os.environ)
 
-    indexes = _alpaca_acc_indexes(values)
+    indexes = alpaca_acc_indexes(values)
     blocks: list[dict[str, str | bool]] = []
     if indexes:
-        blocks = _alpaca_credential_blocks(values, indexes)
+        blocks = alpaca_credential_blocks(values, indexes)
 
     normalized_account_id = str(account_id or "").strip().lower()
     normalized_login = str(broker_login or "").strip().lower()
@@ -1366,7 +1674,7 @@ def resolve_alpaca_credentials(
         )
         return None
 
-    default_credentials = _default_alpaca_credentials(values)
+    default_credentials = default_alpaca_credentials(values)
     if default_credentials is not None:
         return default_credentials
 
@@ -1407,9 +1715,24 @@ def _alpaca_quote_asset(symbol: str) -> str:
 _CANCEL_CONFIRM_ATTEMPTS = 20
 _CANCEL_CONFIRM_INTERVAL_SECONDS = 0.5
 
+#: Bounded re-reads of the working book after a flatten's or orphan sweep's
+#: cancels, to outlast Alpaca paper's window in which an accepted cancel
+#: stays listed as ``new`` - ~0.5-1.0 s on the 2026-12-03 paper run (#569,
+#: #322). Seven reads half a second apart cover ~3 s: past the observed
+#: window, and short enough that ``_order_book_lock`` is not held anywhere
+#: near the exit path's 10 s confirm budget.
+_CANCEL_VERIFY_ATTEMPTS = 7
+_CANCEL_VERIFY_INTERVAL_SECONDS = 0.5
+
 
 class AlpacaLiveAdapter(BaseLiveAdapter):
-    """Live adapter for Alpaca trading + trade update streaming."""
+    """Live adapter for Alpaca trading + trade update streaming.
+
+    ``account_id`` is mandatory for fill attribution (#429): it must be the
+    ``live_accounts.id`` this adapter trades for. The ``""`` default exists for
+    broker-mechanics tests that never stream fills; an empty value fails closed
+    (every fill is foreign and unbooked) rather than guessing an account.
+    """
 
     broker_name = "alpaca"
 
@@ -1423,19 +1746,19 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         env_values: Mapping[str, str] | None = None,
     ):
         # C1: file-first credential precedence — explicit args win, then
-        # .accounts.env via credential_env, then os.environ for ABSENT keys.
+        # .accounts.env via accounts_env, then os.environ for ABSENT keys.
         # A present-but-empty file value stays empty (never shadowed).
-        self.api_key = api_key or resolve_env_value(env_values, "ALPACA_API_KEY")
-        self.secret_key = secret_key or resolve_env_value(env_values, "ALPACA_SECRET_KEY")
+        self.api_key = api_key or resolve_env_value(env_values, API_KEY_ENV)
+        self.secret_key = secret_key or resolve_env_value(env_values, SECRET_KEY_ENV)
         if not api_key or not secret_key:
             logger.warning(
                 "Alpaca adapter falling back to resolved-env credentials",
                 extra={"data": {"account_id": account_id}},
             )
         self.paper = (
-            _parse_bool_env(
-                "ALPACA_PAPER",
-                resolve_env_value(env_values, "ALPACA_PAPER") or None,
+            parse_bool_env(
+                PAPER_ENV,
+                resolve_env_value(env_values, PAPER_ENV) or None,
                 default=True,
             )
             if paper is None
@@ -1470,9 +1793,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # exit - its OCO legs, or the lone stop/take-profit order id itself - keyed to
         # the ENTRY signal id embedded in its ``-reprotect`` client order id.
         self._bracket_leg_order_id_to_signal_id: dict[str, str] = {}
-        # Broker order ids of re-protect fills already flagged
-        # ``ledger_reconciliation_required`` this process (dedupe, like cTrader's).
-        self._flagged_reprotect_order_ids: set[str] = set()
+        # Fill flag keys already written to ``ledger_reconciliation_required``
+        # this process (dedupe across flatten/reprotect/foreign causes, like
+        # cTrader's). One flag per key: a redelivery must not re-flag the same
+        # order under a different cause.
+        self._reconciliation_flagged_ids: set[str] = set()
         # Exit re-protection watchdog driven by the trade stream (#350 review,
         # maintainer decision 2026-11-22): a terminal update on an exit order
         # whose marker is pending raises an ERROR alert - the stream never
@@ -1497,9 +1822,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # consults this marker first (#350 review). Written/read across
         # threads; dict ops are atomic under the GIL.
         self._flatten_in_flight: dict[str, tuple[float, str | None]] = {}
-        # Broker order ids of flatten fills already flagged
-        # ``ledger_reconciliation_required`` this process (dedupe).
-        self._flatten_fills_flagged: set[str] = set()
         # The earliest crypto fill is fixed history once found: the FILL-history scan behind
         # ``backfill_commissions`` runs once and later passes answer from this cache
         # instead of re-paging up to ``MAX_ACTIVITY_PAGES`` requests every pass. Only a found
@@ -1507,10 +1829,43 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # ``None`` ("no crypto fill up to the scan's ``until``") is not, because fills posted
         # after the scan can still predate ``fill_start`` on a later pass.
         self._earliest_crypto_fill_at: Any = _CRYPTO_FILL_SCAN_PENDING
+        # Protective-stop maintenance (2026-11-25 paper soak: a DAY
+        # bracket/OTO stop leg expires at the close and leaves the filled
+        # position naked; Alpaca's aged-order policy still cancels GTC
+        # orders ~90 days on). ``_expired_stop_heal_last_run`` throttles the
+        # periodic scan driven by ``maintain_protective_stops``;
+        # ``_expired_stop_heal_alerted`` dedupes its alerts per process, and
+        # ``_heal_replaced_order_ids`` remembers stops this pass canceled
+        # for aged-order replacement so their terminal ``canceled`` state
+        # reads as heal-eligible, never as an operator cancel.
+        # ``-inf``, not ``0.0``: ``time.monotonic()`` counts from an arbitrary
+        # boot-relative origin, so on a machine up less than the interval a
+        # literal ``0.0`` would read as "just ran" and throttle the first
+        # periodic pass forever.
+        self._expired_stop_heal_last_run = float("-inf")
+        # A persistent scan failure (for example an order history that
+        # outgrows the page budget) would otherwise log an ERROR every tick;
+        # the ERROR is throttled to one per heal interval, repeats log at
+        # WARNING so the condition stays visible without flooding.
+        self._expired_stop_heal_scan_error_last_log = float("-inf")
+        self._expired_stop_heal_alerted: set[str] = set()
+        self._heal_replaced_order_ids: set[str] = set()
+        # Orders whose proactive-replace deferral was already logged at
+        # WARNING for a STRUCTURAL quote gap (crypto: ``get_quote`` is
+        # stock-only): the condition repeats every pass until the aged
+        # cancel, so it warns once per order and stays INFO after.
+        self._heal_replace_quote_warned: set[str] = set()
+        # One maintenance pass at a time per adapter: the connect-time
+        # recovery and the daemon loop can overlap, and the dedupe/replaced
+        # sets are not safe to mutate from two interleaved passes. A forced
+        # call that lands mid-pass queues one follow-up pass rather than
+        # silently dropping the connect-time guarantee.
+        self._protective_maintenance_running = False
+        self._protective_maintenance_rerun = False
 
         if not self.api_key or not self.secret_key:
             raise ValueError(
-                "Missing Alpaca credentials. Set ALPACA_API_KEY and ALPACA_SECRET_KEY."
+                f"Missing Alpaca credentials. Set {API_KEY_ENV} and {SECRET_KEY_ENV}."
             )
 
     async def connect(self) -> None:
@@ -1602,7 +1957,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             try:
                 async with self.order_placement_lock(), self._order_book_lock():
                     await self._recover_exit_reprotections()
-                return
+                break
             except asyncio.CancelledError:
                 raise
             except AccountOrderLockTimeoutError as exc:
@@ -1621,7 +1976,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                             }
                         },
                     )
-                    return
+                    break
                 logger.warning(
                     "Alpaca exit re-protection recovery waited out the "
                     "account order-placement lock; retrying in %.0fs "
@@ -1643,7 +1998,29 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     "replaying markers; markers stay pending for the next connect",
                     extra={"data": {"account_id": self.account_id, "error": repr(exc)}},
                 )
-                return
+                break
+        # Protective-stop maintenance runs after the unbounded recovery
+        # lock is released, and regardless of the replay outcome: it takes
+        # the account order-placement lock per symbol with a bounded wait,
+        # so a busy submit section skips the write rather than stalling
+        # connect, and a marker-replay failure must not also skip the heal.
+        # Positions whose protective order was lost - an expired DAY leg,
+        # an aged-policy cancel - are re-protected here at connect, not
+        # only on the periodic loop.
+        try:
+            await self.maintain_protective_stops(force=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # except-kind: money-decision
+            logger.exception(
+                "Alpaca protective-stop maintenance failed at connect",
+                extra={
+                    "data": {
+                        "account_id": self.account_id,
+                        "error": repr(exc),
+                    }
+                },
+            )
 
     async def _cancel_exit_reprotection_recovery(self) -> None:
         """Cancel a queued/running marker replay on disconnect."""
@@ -1792,7 +2169,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         client_order_id: Any,
         broker_order_id: str,
         *,
-        cause: str = "alpaca_reprotect_fill_unattributed",
+        cause: LedgerReconciliationCause = (
+            LedgerReconciliationCause.ALPACA_REPROTECT_FILL_UNATTRIBUTED
+        ),
     ) -> None:
         """Flag a fill that names no entry signal (#350 on #277).
 
@@ -1800,13 +2179,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         ``ledger_reconciliation_required`` audit row plus an ERROR alert; the
         fill is never guessed into a ledger. Once per broker order id per
         process - redeliveries and the reconcile scan see the same order again.
-        The id is marked only AFTER the audit write lands: a failed write must
-        not suppress the flag for the rest of the process.
+        ``flag_live_ledger_reconciliation`` never raises, so a failed audit
+        write is indistinguishable from a successful one and does not re-arm
+        the alert within the process.
         """
-        if broker_order_id in self._flagged_reprotect_order_ids:
+        if broker_order_id in self._reconciliation_flagged_ids:
             return
         symbol = _order_symbol(order)
-        flag_live_ledger_reconciliation(
+        cause_stored = ledger_writer.cause_value(cause)
+        ledger_writer.flag_reconciliation(
             account_id=self.account_id,
             symbol=symbol,
             cause=cause,
@@ -1815,8 +2196,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 "broker_order_id": broker_order_id,
                 "order_type": _order_type(order),
             },
+            flag_live_ledger_reconciliation=flag_live_ledger_reconciliation,
         )
-        self._flagged_reprotect_order_ids.add(broker_order_id)
+        self._reconciliation_flagged_ids.add(broker_order_id)
         logger.error(
             "ALERT: Alpaca fill could not be attributed to an entry signal; "
             "the account ledger needs reconciliation",
@@ -1825,9 +2207,58 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     "alert": "ledger_reconciliation_required",
                     "account_id": self.account_id,
                     "symbol": symbol,
-                    "cause": cause,
+                    "cause": cause_stored,
                     "client_order_id": str(client_order_id or ""),
                     "broker_order_id": broker_order_id,
+                }
+            },
+        )
+
+    def _alert_foreign_order_fill(
+        self,
+        order: Any,
+        *,
+        client_order_id: Any,
+        broker_order_id: str,
+    ) -> None:
+        """#429: a fill whose client order id names no signal on THIS account.
+
+        A second process trading the same broker account - or a client order
+        id persisted under another account's deployment - produces fills this
+        daemon must never book: the ``live_executions`` foreign key used to be
+        the only thing stopping the unknown case, and nothing stopped the
+        other-account one. The stream cannot tell that apart from an own fill
+        whose registration was lost, so this keeps the unattributed ERROR
+        severity (#350 S1): the fill is not inserted, the account is flagged
+        for reconciliation (the broker position no ledger explains), and one
+        ERROR per broker order id per process carries a stable alert key.
+        """
+        if broker_order_id in self._reconciliation_flagged_ids:
+            return
+        symbol = _order_symbol(order)
+        ledger_writer.flag_reconciliation(
+            account_id=self.account_id,
+            symbol=symbol,
+            cause=LedgerReconciliationCause.ALPACA_FOREIGN_ORDER_FILL,
+            detail={
+                "client_order_id": str(client_order_id or ""),
+                "broker_order_id": broker_order_id,
+                "order_type": _order_type(order),
+            },
+            flag_live_ledger_reconciliation=flag_live_ledger_reconciliation,
+        )
+        self._reconciliation_flagged_ids.add(broker_order_id)
+        logger.error(
+            "fill for a signal not owned by this account (foreign or "
+            "unattributed order), not booked",
+            extra={
+                "data": {
+                    "account_id": self.account_id,
+                    "symbol": symbol,
+                    "broker_order_id": broker_order_id,
+                    "client_order_id": str(client_order_id or ""),
+                    "alert": "foreign_order_fill_not_booked",
+                    "alert_key": f"foreign-fill:{self.account_id}:{broker_order_id}",
                 }
             },
         )
@@ -1981,8 +2412,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             event_qty=missing_qty,
             cumulative_qty=leg_cumulative_qty,
         )
-        persisted_qty = await asyncio.to_thread(
-            record_live_broker_side_close_fill,
+        persisted_qty = await ledger_writer.record_broker_close(
+            record_live_broker_side_close_fill=record_live_broker_side_close_fill,
             parent_signal_id=parent_signal_id,
             close_reason=_bracket_leg_close_reason(leg),
             filled_qty=missing_qty,
@@ -1998,7 +2429,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             cumulative_avg_price=_positive_finite(
                 _order_attr(leg, "filled_avg_price", None)
             ),
-            dedupe_key=_alpaca_fill_dedupe_key(
+            dedupe_key=ledger_writer.alpaca_fill_dedupe_key(
                 execution_id="",
                 broker_order_id=leg_order_id,
                 event=_LEG_FILL_EVENT_LABEL,
@@ -2132,12 +2563,22 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     order_type=_order_type(order) or None,
                     requested_qty=_requested_order_qty(order),
                 )
-                persisted_qty = await asyncio.to_thread(
-                    save_live_execution_up_to_cumulative,
-                    execution,
-                    broker_filled_qty,
-                    cumulative_avg_price=cumulative_avg_price,
-                )
+                persisted_qty = (
+                    await ledger_writer.record_fill(
+                        execution,
+                        cumulative_filled_qty=broker_filled_qty,
+                        save_live_execution=save_live_execution,
+                        save_live_execution_up_to_cumulative=(
+                            save_live_execution_up_to_cumulative
+                        ),
+                        cumulative_avg_price=cumulative_avg_price,
+                        # This site always used the cumulative save: a missing
+                        # or non-finite broker cumulative must fail closed,
+                        # never fall through to a plain insert.
+                        require_cumulative=True,
+                        account_id=self.account_id,
+                    )
+                ).persisted_qty
                 if persisted_qty > 0.0:
                     logger.info(
                         "Reconciled missed Alpaca fill",
@@ -2714,20 +3155,33 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         opening orders only.
         """
         metadata = signal.metadata or {}
-        stop_loss = _resolve_optional_float(metadata, _SL_METADATA_KEYS)
-        take_profit = _resolve_optional_float(metadata, _TP_METADATA_KEYS)
         exit_only = (
             str(metadata.get("risk_sizing_mode") or "") == EXIT_ONLY_RISK_SIZING_MODE
         )
+        if exit_only:
+            # Exit-only orders are SIMPLE market closes: ``_build_order_request``
+            # passes ``stop_loss=None``/``take_profit=None``, so the resolved
+            # prices are never used and level parsing must not refuse the exit.
+            # The daemon strips every SL/TP alias before an exit reaches the
+            # adapter today; returning early keeps that true even if a stray
+            # or boolean level survives into the payload.
+            return float("nan"), float("nan")
+        # One allowlist and one resolver for both levels (G19). Money parsing
+        # is the only mode (maintainer decision 2026-11-29): a boolean level
+        # refuses here instead of reaching the broker as the price 1.0, and a
+        # non-finite or non-positive level is still refused below, after the
+        # missing-level guard.
+        stop_loss = resolve_signal_level(metadata, SL_METADATA_KEYS).price
+        take_profit = resolve_signal_level(metadata, TP_METADATA_KEYS).price
         # C1: explicit unbounded-take-profit policy (processor-declared) —
         # stop-only order, never an invented bracket.
-        unbounded_tp = not exit_only and take_profit is None and is_unbounded_tp(metadata)
+        unbounded_tp = take_profit is None and is_unbounded_tp(metadata)
         missing = [
             name
             for name, value in (("stop_loss", stop_loss), ("take_profit", take_profit))
             if value is None
         ]
-        if missing and not exit_only and not (unbounded_tp and missing == ["take_profit"]):
+        if missing and not (unbounded_tp and missing == ["take_profit"]):
             raise ValueError(
                 "Refusing to submit Alpaca order without "
                 f"{' and '.join(missing)} (signal_id={signal.id}, "
@@ -2757,6 +3211,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 f"(signal_id={signal.id}, symbol={signal.symbol}); "
                 "opening an unbounded position is not allowed."
             )
+        # parse_money enforces readability and finiteness, not positivity:
+        # a zero or negative level still resolves as a "price" and must be
+        # refused here before it reaches the bracket request.
         for name, value in (("stop_loss", stop_loss), ("take_profit", take_profit)):
             if math.isnan(value) or math.isinf(value) or value <= 0:
                 raise ValueError(
@@ -2818,7 +3275,20 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
         metadata["qty"] = whole_qty
         metadata["explicit_qty"] = whole_qty
-        entry_price = float(signal.theoretical_price)
+        # The legs are rounded toward the price the ORDER rests or fills at:
+        # for a resting pending entry that is its ROUNDED trigger
+        # (``pending_entry_level``), not the strategy's resolved level the
+        # gate deliberately keeps in ``theoretical_price`` as the sizing
+        # reference. A sub-tick trigger (100.004 on a cent grid, resting at
+        # 100.00) whose stop is rounded against the unrounded level can land
+        # the stop exactly on the resting trigger, so the fill stops out at
+        # once - and the gate's own SL/TP guard cannot see it, because it
+        # compares the pre-rounding stop against the rounded level.
+        pending = pending_entry_spec(signal.metadata)
+        if pending is not None and math.isfinite(pending.level) and pending.level > 0:
+            entry_price = float(pending.level)
+        else:
+            entry_price = float(signal.theoretical_price)
         if not math.isfinite(entry_price) or entry_price <= 0:
             raise ValueError(
                 f"Invalid reference price for {signal.symbol}: "
@@ -2883,8 +3353,78 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             take_profit_leg = (
                 None if exit_only else TakeProfitRequest(limit_price=take_profit_price)
             )
+        # Entries ride GTC so the SL/TP legs survive the session close: a DAY
+        # bracket/OTO's stop leg expires at 4pm ET and leaves the filled
+        # position naked overnight (paper soak 2026-11-25). Alpaca accepts
+        # ``gtc`` on bracket/OTO parents, market parent included (its order
+        # docs restrict advanced-order TIF to day/gtc and allow gtc on market
+        # orders); ``extended_hours`` stays False. A bare exit-only market
+        # order keeps DAY: it carries no resting leg to protect, it is meant
+        # to fill in the session it was submitted, and a DAY expiry surfaces
+        # an unfilled exit through the terminal-order reconciliation rather
+        # than silently carrying a stale exit into a later session.
+        entry_time_in_force = (
+            time_in_force.DAY if exit_only else time_in_force.GTC
+        )
+        # #527: a pending entry rests at its level instead of filling now.
+        # Alpaca's bracket/OTO classes accept only market or limit parents,
+        # so a "stop" pending is refused loudly rather than submitted
+        # unprotected; a "limit" parent keeps the same BRACKET/OTO legs. The
+        # us-equity check repeats _normalize_bracket_entry's #241 boundary so
+        # a direct builder call cannot slip a crypto parent through.
+        pending = pending_entry_spec(signal.metadata)
+        if pending is not None:
+            if exit_only:
+                raise ValueError(
+                    "Alpaca pending-entry metadata on an exit-only order "
+                    f"(signal_id={signal.id}, symbol={signal.symbol}); "
+                    "refusing to submit."
+                )
+            if pending.order_type != "limit":
+                raise ValueError(
+                    f"Alpaca cannot carry protective SL/TP on a "
+                    f"{pending.order_type} pending entry "
+                    f"(signal_id={signal.id}, symbol={signal.symbol}); "
+                    "only 'limit' parents are accepted by the bracket/OTO "
+                    "order classes. Refusing to submit."
+                )
+            if classify_alpaca_symbol(signal.symbol) != "us_equity":
+                raise ValueError(
+                    f"Alpaca pending entries require a US-equity symbol "
+                    f"({signal.symbol}); refusing to submit "
+                    f"(signal_id={signal.id})."
+                )
+            # #562 pre-mortem: a bracket/OTO parent rides GTC and carries no
+            # broker-side wall-clock expiry (unlike cTrader's GOOD_TILL_DATE,
+            # which the request builder refuses already-expired), so an
+            # absolute expiry the runner's clock already passed would rest
+            # here until the next pass's sweep and could fill on a level
+            # nobody re-validated. Refuse at the wire, same as cTrader.
+            if pending.expiry_time is not None and pending.expiry_time <= (
+                datetime.now(timezone.utc)
+            ):
+                raise ValueError(
+                    f"Alpaca pending entry for {signal.symbol} expired at "
+                    f"{pending.expiry_time.isoformat()} - at or before the "
+                    "order was built; refusing instead of resting an "
+                    "already-expired order."
+                )
+            from alpaca.trading.requests import LimitOrderRequest
+
+            return LimitOrderRequest(
+                time_in_force=entry_time_in_force,
+                extended_hours=False,
+                order_class=order_class,
+                take_profit=take_profit_leg,
+                stop_loss=StopLossRequest(stop_price=stop_loss_price),
+                symbol=signal.symbol,
+                qty=qty,
+                side=side,
+                limit_price=pending.level,
+                client_order_id=client_order_id,
+            )
         return market_request_cls(
-            time_in_force=time_in_force.DAY,
+            time_in_force=entry_time_in_force,
             extended_hours=False,
             order_class=order_class,
             take_profit=take_profit_leg,
@@ -3157,10 +3697,20 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         (#174). Both are needed: missing one leaves quantity reserved and the
         exit rejected, or protection uncancelled and later orphaned.
         """
-        orders = await self._list_open_orders(client, nested=True)
-        orders.extend(
-            await self._list_filled_parents_with_held_legs(client, {symbol})
+        orders = await self._listed_working_orders(client, {symbol})
+        return self._exit_protection_candidates_from_orders(
+            orders, symbol=symbol, side=side
         )
+
+    def _exit_protection_candidates_from_orders(
+        self, orders: list[Any], *, symbol: str, side: str
+    ) -> list[dict[str, Any]]:
+        """``_exit_protection_candidates`` over an already-fetched listing.
+
+        Lets a caller reconcile candidates and the working book against one
+        snapshot of the order book instead of two listings taken at
+        different moments (#367 review).
+        """
         found: dict[str, dict[str, Any]] = {}
         for order in orders:
             self._collect_exit_protection(
@@ -3341,20 +3891,70 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         entry = found.get(symbol)
         return str(entry.get("signal_id")) if entry else None
 
+    async def _listed_working_orders(
+        self, client: Any, symbols: set[str]
+    ) -> list[Any]:
+        """Both working-order listings as one snapshot, for ``symbols``.
+
+        The ``status=open`` page sees top-level orders and OCO legs; the
+        ``status=all`` page of filled parents sees a held bracket stop leg
+        that no open listing returns (#174). Callers that reconcile the
+        position against the book share this one listing pair so the two
+        views cannot come from different moments (#367 review).
+        """
+        orders = await self._list_open_orders(client, nested=True)
+        orders.extend(
+            await self._list_filled_parents_with_held_legs(client, symbols)
+        )
+        return orders
+
+    @staticmethod
+    def _iter_working_items(
+        orders: list[Any], symbol: str
+    ) -> Iterator[tuple[Any, Any]]:
+        """``(parent, item)`` for every working order and leg on ``symbol``.
+
+        Terminal orders and items naming another symbol are excluded; a leg
+        with no symbol of its own counts under its parent's. The parent is
+        yielded alongside so callers can weigh its class and client order id.
+        """
+        for order in orders:
+            for item in (order, *_order_legs(order)):
+                item_symbol = _order_symbol(item) or _order_symbol(order)
+                if item_symbol != symbol:
+                    continue
+                if _order_status(item) in _TERMINAL_ORDER_STATUSES:
+                    continue
+                yield order, item
+
     async def _working_ids_for_symbol(self, client: Any, symbol: str) -> set[str]:
         """Ids of every working order and leg on ``symbol`` (post-cancel re-read).
 
         Both listings are needed: the ``status=open`` page sees top-level orders
         and OCO legs, the ``status=all`` page of filled parents sees a held
         bracket stop leg that no open listing returns (#174).
+
+        "Working" here is the sweeps' boundary, ``_SWEEP_GONE_LEG_STATUSES``:
+        a settled ``canceled``/``filled``/``expired``/``rejected``/``replaced``
+        sibling drops out, but a ``done_for_day`` item stays working, because it
+        resumes with the next session. The result is intersected with the ids
+        the exit plan cancelled, so an *unplanned* ``done_for_day`` leg can
+        never hold the exit open; a *planned* leg whose refused cancel left it
+        ``done_for_day`` must, or the exit sells part of the position and
+        leaves a full-size leg to resume over the remainder (#606 review). The
+        orphan sweeps do not run after a routine strategy exit, so nothing
+        else would catch that leg.
+
+        The listing itself is account-wide (``_list_open_orders`` carries no
+        symbol); the caller's intersection with the plan is what keeps another
+        symbol's orders from holding this exit open.
         """
-        orders = await self._list_open_orders(client, nested=True)
-        orders.extend(
-            await self._list_filled_parents_with_held_legs(client, {symbol})
-        )
+        orders = await self._listed_working_orders(client, {symbol})
         ids: set[str] = set()
         for order in orders:
             for item in (order, *_order_legs(order)):
+                if _order_status(item) in _SWEEP_GONE_LEG_STATUSES:
+                    continue
                 order_id = _control_order_id(_order_attr(item, "id"))
                 if order_id is not None:
                     ids.add(order_id)
@@ -3407,11 +4007,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # the key unique across repeated partial exits of one position.
         entry_signal_id = plan.get("entry_signal_id")
         if signal_id and entry_signal_id:
-            client_order_id = f"{entry_signal_id}-reprotect-{signal_id}"
+            client_order_id = f"{entry_signal_id}{_REPROTECT_CLIENT_ORDER_MARKER}-{signal_id}"
         elif signal_id:
-            client_order_id = f"{signal_id}-reprotect"
+            client_order_id = f"{signal_id}{_REPROTECT_CLIENT_ORDER_MARKER}"
         elif entry_signal_id:
-            client_order_id = f"{entry_signal_id}-reprotect"
+            client_order_id = f"{entry_signal_id}{_REPROTECT_CLIENT_ORDER_MARKER}"
         else:
             client_order_id = None
         if stop_price is not None and take_profit_price is not None:
@@ -3518,6 +4118,44 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                             "symbol": plan["symbol"],
                             "qty": qty,
                             "error": repr(exc),
+                        }
+                    },
+                )
+            return False
+        # The broker can accept the HTTP call and still answer with a terminal
+        # order (rejected/canceled on arrival): that is a failed placement,
+        # not protection - verify the submitted order is actually working.
+        status = _order_status(order)
+        if status in {"rejected", "canceled", "expired", "done_for_day", "replaced"}:
+            if plan.get("stop_price") is not None:
+                logger.critical(
+                    "Alpaca exit re-protection for %s was %s on submission; "
+                    "the remaining position is UNPROTECTED (%s)",
+                    plan["symbol"],
+                    status,
+                    reason,
+                    extra={
+                        "data": {
+                            "symbol": plan["symbol"],
+                            "qty": qty,
+                            "stop_price": plan.get("stop_price"),
+                            "take_profit_price": plan.get("take_profit_price"),
+                            "order_status": status,
+                        }
+                    },
+                )
+            else:
+                logger.error(
+                    "Alpaca exit re-protection for %s was %s on submission; "
+                    "the remaining position keeps no take-profit leg (%s)",
+                    plan["symbol"],
+                    status,
+                    reason,
+                    extra={
+                        "data": {
+                            "symbol": plan["symbol"],
+                            "qty": qty,
+                            "order_status": status,
                         }
                     },
                 )
@@ -3832,6 +4470,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         exit is then refused, never half-done); a failure to re-place after a
         successful submit alerts CRITICAL and leaves the persisted marker for
         the next ``connect``.
+
+        The in-lock position re-read and ``submit_order`` are still two
+        separate broker calls: a fill landing between them (a working entry
+        filling, a leg racing a cancel) is the residual #362 race and cannot
+        be serialized away without broker-side atomicity. It is bounded on
+        purpose - refusals happen before any broker write, the persisted
+        marker replays on the next connect or terminal stream update, and
+        ``_maybe_clear_exit_marker_on_full_fill`` re-verifies the position
+        against the working book before spending that marker.
         """
         symbol = plan["symbol"]
         async with self._order_book_lock():
@@ -4005,6 +4652,104 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 )
             return order
 
+    async def _exit_marker_clear_is_safe(
+        self, client: Any, plan: Mapping[str, Any]
+    ) -> bool:
+        """Whether the ``exit_reprotection`` marker may be spent right now (#362).
+
+        A terminal+full exit order proves the exit finished, but the position
+        and the book it was planned against are stale the moment they were
+        read: a fill landing between the exit's fill and the marker clear -
+        a working entry adding shares, another exit still working - can
+        leave a position the spent marker was the only record for. The
+        marker is cleared only when every working order on the symbol is
+        reducing-side protection the plan accounts for AND the broker
+        position - re-read after the book listings - still matches the
+        planned remainder with that protection actually covering it.
+        Anything unreadable or unexpected keeps the marker: the connect
+        replay and the stream watchdog re-verify later, which is the safe
+        direction.
+        """
+        symbol = str(plan.get("symbol") or "")
+        side = str(plan.get("side") or "")
+        if side not in {"buy", "sell"}:
+            return False
+        expected = plan.get("reprotect_qty")
+        expected_qty = (
+            float(expected)
+            if isinstance(expected, (int, float))
+            and math.isfinite(float(expected))
+            else None
+        )
+        if expected_qty is None or expected_qty < 0:
+            return False
+        tolerance = self.position_qty_tolerance(symbol)
+        # The book is reconciled FIRST and the position re-read LAST (#367
+        # review): reading the position before the listings left a window in
+        # which a working entry could fill, leave the book, and still match
+        # the stale plan. With the listings ahead of the position read, a
+        # fill landing anywhere in the check is reflected in ``current``;
+        # only a fill after that last read remains, which no client-side
+        # ordering can close without broker-side atomicity.
+        orders = await self._listed_working_orders(client, {symbol})
+        candidates = self._exit_protection_candidates_from_orders(
+            orders, symbol=symbol, side=side
+        )
+        protected_ids = {
+            str(order_id)
+            for candidate in candidates
+            for order_id in (candidate.get("cancel_ids") or ())
+            if str(order_id or "")
+        }
+        for _parent, item in self._iter_working_items(orders, symbol):
+            item_id = _control_order_id(_order_attr(item, "id"))
+            if item_id is None or item_id not in protected_ids:
+                return False
+        current = await self._symbol_position_qty(symbol)
+        if _is_flat(expected_qty):
+            # A full exit leaves nothing: any position still open - or one
+            # that reopened since - means the marker is not spent yet. And a
+            # flat plan accounts for NO protection, so any working order on
+            # the symbol at all keeps the marker: a reducing-side order left
+            # working on the flat book can still fire and open the opposite
+            # position with its only record already spent (#367 review).
+            if current is not None:
+                return False
+            if next(self._iter_working_items(orders, symbol), None) is not None:
+                return False
+        else:
+            if current is None:
+                return False
+            if (current > 0) != (side == "sell"):
+                return False
+            if abs(abs(current) - expected_qty) > tolerance:
+                return False
+            # The remainder must actually be protected before the marker is
+            # spent (#367 review): ``_place_exit_protection`` returns True on
+            # submit without re-reading the book, so an OCO the broker
+            # accepted and then dropped would leave the remainder naked with
+            # its only record already spent. Candidates cover the remainder
+            # when the largest reservation reaches it - OCO parents and
+            # their legs reserve the same shares, so quantities are never
+            # summed; a split protection under-covers and keeps the marker,
+            # which the next replay re-verifies. This deliberately uses the
+            # stricter single-candidate max rather than
+            # ``_covered_exit_protection_qty``'s per-unit sum: for spending a
+            # marker, under-counting coverage only ever keeps a marker that
+            # recovery then resolves.
+            covered = max(
+                (
+                    qty
+                    for candidate in candidates
+                    if isinstance((qty := candidate.get("qty")), (int, float))
+                    and math.isfinite(float(qty))
+                ),
+                default=0.0,
+            )
+            if covered + tolerance < expected_qty:
+                return False
+        return True
+
     async def _maybe_clear_exit_marker_on_full_fill(
         self,
         client: Any,
@@ -4020,37 +4765,30 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         terminal and its ``filled_qty`` must cover the requested exit
         quantity. The re-read is a short bounded retry - a market exit is
         usually still ``new`` on the first read right after the re-place, so
-        a single read would strand the marker until the next connect. Up to
-        ``_EXIT_MARKER_REREAD_ATTEMPTS`` reads ``_EXIT_MARKER_REREAD_INTERVAL_SECONDS``
-        apart, only while the status is non-terminal; a terminal status or a
-        failed read ends the loop. The caller holds the account order lock,
-        so the sleeps total well under the ~1.5 s budget. A still-working
-        order, a short fill, an unknown status or a failed re-read all keep
-        the marker - the connect replay is the backstop; the stream only
-        alerts (#350 review).
+        a single read would strand the marker until the next connect. The
+        retry loop lives in ``_reread_exit_order_until_terminal``: up to
+        ``_EXIT_MARKER_REREAD_ATTEMPTS`` reads
+        ``_EXIT_MARKER_REREAD_INTERVAL_SECONDS`` apart, only while the
+        status is non-terminal; a terminal status or a failed read ends it.
+        The caller holds the account order lock AND ``_order_book_lock``
+        (inside ``_submit_exit_releasing_protection``), so the ~1 s of
+        sleeps also blocks flatten sweeps and trailing replaces on this
+        adapter. The clear check adds broker reads under the same locks - a
+        ``status=open`` listing, a ``status=all`` filled-parents listing
+        (bounded pages per ``_list_filled_parents_with_held_legs``) and a
+        position read, all scoped to the one symbol - so the budget is the
+        ~1.5 s of sleeps plus a handful of per-symbol round-trips, not the
+        sleeps alone. A still-working order, a short fill, an unknown status
+        or a failed re-read all keep the marker - the connect replay is the
+        backstop; the stream only alerts (#350 review).
         """
         order_id = _control_order_id(_order_attr(order, "id"))
         get_order = getattr(client, "get_order_by_id", None)
         if order_id is None or not callable(get_order):
             return
-        fresh: Any = None
-        terminal = False
-        for attempt in range(_EXIT_MARKER_REREAD_ATTEMPTS):
-            try:
-                fresh = await asyncio.to_thread(get_order, order_id)
-            except Exception as exc:  # except-kind: money-decision
-                logger.debug(
-                    "Alpaca exit order %s could not be re-read after "
-                    "re-protect; the marker stays pending: %r",
-                    order_id,
-                    exc,
-                )
-                return
-            if _order_status(fresh) in _TERMINAL_ORDER_STATUSES:
-                terminal = True
-                break
-            if attempt + 1 < _EXIT_MARKER_REREAD_ATTEMPTS:
-                await sleep(_EXIT_MARKER_REREAD_INTERVAL_SECONDS)
+        fresh, terminal = await _reread_exit_order_until_terminal(
+            get_order, order_id, sleep=sleep
+        )
         if not terminal or fresh is None:
             return
         exit_qty = plan.get("exit_qty")
@@ -4064,10 +4802,86 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             exit_qty
         ):
             return
+        # #362: terminal+full is proven, but a fill can still land between
+        # the exit's fill and this clear. Spend the marker only when the
+        # position still matches the planned remainder and no working order
+        # outside the just-placed protection can move it; anything else
+        # keeps the marker for the connect replay / stream watchdog.
+        try:
+            settled = await self._exit_marker_clear_is_safe(client, plan)
+        except Exception as exc:  # except-kind: money-decision
+            logger.warning(
+                "Alpaca exit marker clear check failed for %s; the marker "
+                "stays pending: %r",
+                plan.get("symbol"),
+                exc,
+            )
+            return
+        if not settled:
+            logger.info(
+                "Alpaca exit marker for %s stays pending: the position or "
+                "the working book changed since the exit filled",
+                plan.get("symbol"),
+            )
+            return
         await _clear_exit_reprotection_marker(
             signal_id,
             str(plan.get("symbol") or "?"),
             "exit order terminal and fully filled",
+        )
+
+    async def _working_item_is_markers_own(
+        self,
+        parent: Any,
+        item: Any,
+        *,
+        row: Mapping[str, Any],
+        marker: Mapping[str, Any],
+    ) -> bool:
+        """Whether a working ``(parent, item)`` pair belongs to this marker.
+
+        Marker-owned means: the exit order behind the marker (``broker_order_id``)
+        or one of its legs, an order id the marker recorded as protection, or
+        an order attributed to the marker's ``entry_signal_id`` - directly by
+        client order id, through the verified ``-reprotect`` attribution, or
+        through the learned bracket-leg map. Anything else is another signal's
+        order and must not keep this marker pending (#367 review).
+        """
+        item_id = _control_order_id(_order_attr(item, "id"))
+        parent_id = _control_order_id(_order_attr(parent, "id"))
+        exit_id = str(row.get("broker_order_id") or "").strip()
+        if exit_id and exit_id in {item_id, parent_id}:
+            return True
+        recorded_ids: set[str] = set()
+        for recorded in marker.get("protection") or []:
+            if not isinstance(recorded, Mapping):
+                continue
+            recorded_ids.add(str(recorded.get("order_id") or ""))
+            recorded_ids.update(
+                str(order_id) for order_id in (recorded.get("cancel_ids") or ())
+            )
+        recorded_ids.discard("")
+        if item_id in recorded_ids or parent_id in recorded_ids:
+            return True
+        entry_id = str(marker.get("entry_signal_id") or "").strip()
+        if not entry_id:
+            return False
+        for order_obj in (item, parent):
+            client_order_id = str(
+                _order_attr(order_obj, "client_order_id") or ""
+            ).strip()
+            if client_order_id == entry_id:
+                return True
+            candidate = _reprotect_entry_candidate(client_order_id)
+            if (
+                candidate is not None
+                and await self._verified_reprotect_entry(candidate) == entry_id
+            ):
+                return True
+        return any(
+            self._bracket_leg_order_id_to_signal_id.get(order_key) == entry_id
+            for order_key in (item_id, parent_id)
+            if order_key is not None
         )
 
     async def _recover_exit_reprotection(self, row: Mapping[str, Any]) -> str:
@@ -4095,9 +4909,58 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 signal_id, symbol or "?", "unusable marker"
             )
             return "unverified"
+        client = self._trading_client
+        # The book is listed BEFORE the position is read (#367 review): a
+        # fill landing between a position-first read and the listing would
+        # leave the book quiet and the position stale-flat, spending the
+        # marker over a position that just reopened. Reading the position
+        # last reflects every fill up to that moment; only a fill after it
+        # remains, which no client-side ordering can close.
+        orders: list[Any] = []
+        if client is not None:
+            orders = await self._listed_working_orders(client, {symbol})
         position_qty = await self._symbol_position_qty(symbol)
         if position_qty is None:
-            # Flat: the exit completed and nothing is left to protect.
+            # Flat: the exit completed and nothing is left to protect - but
+            # the position read and the marker clear are not atomic (#362):
+            # a fill landing in between can reopen the position with its
+            # marker already spent. Only orders that belong to THIS marker
+            # keep it pending (#367 review): its exit order and legs, the
+            # protection it recorded, and orders attributed to its entry
+            # signal (including re-placed ``-reprotect`` protection). An
+            # unrelated order working on the symbol - a new signal's entry -
+            # must not keep a stale marker alive: when it fills, the new
+            # position belongs to its own signal, and this marker replaying
+            # later could otherwise re-place the OLD stop/TP on it. With a
+            # flat book of marker-owned orders every one counts, protection
+            # included - a reduce-side order that fires on a flat book opens
+            # the opposite position.
+            if client is None:
+                raise RuntimeError("Alpaca trading client is unavailable")
+            moving = [
+                (parent, item)
+                for parent, item in self._iter_working_items(orders, symbol)
+                if await self._working_item_is_markers_own(
+                    parent, item, row=row, marker=marker
+                )
+            ]
+            if moving:
+                logger.info(
+                    "Alpaca exit re-protection marker for %s reads flat but "
+                    "%d of its own order(s) still work; keeping the "
+                    "marker - a fill landing before the clear could reopen "
+                    "the position",
+                    symbol,
+                    len(moving),
+                    extra={
+                        "data": {
+                            "signal_id": signal_id,
+                            "symbol": symbol,
+                            "working_orders": len(moving),
+                        }
+                    },
+                )
+                return "pending"
             await _clear_exit_reprotection_marker(
                 signal_id, symbol, "position flat"
             )
@@ -4116,7 +4979,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 signal_id, symbol, "side mismatch"
             )
             return "unverified"
-        client = self._trading_client
         if client is None:
             raise RuntimeError("Alpaca trading client is unavailable")
         exit_terminal = await self._reprotect_exit_terminal(row, client)
@@ -4128,6 +4990,26 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             # otherwise leave the uncovered shares naked forever (#350 review).
             return "pending"
         candidates = await self._exit_protection_candidates(client, symbol, side)
+        if any(candidate.get("qty") is None for candidate in candidates):
+            # An unreadable quantity can be neither counted as covered nor
+            # safely excluded from the top-up: treating it as 0 inflates
+            # ``uncovered`` and over-protects shares already covered. Fail
+            # closed - alert and keep the marker pending (#350 review).
+            logger.error(
+                "ALERT: Alpaca exit re-protection for %s found working "
+                "protection whose quantity is unreadable; coverage can be "
+                "neither verified nor safely topped up - the marker stays "
+                "pending. Reconcile manually",
+                symbol,
+                extra={
+                    "data": {
+                        "signal_id": signal_id,
+                        "symbol": symbol,
+                        "marker": dict(marker),
+                    }
+                },
+            )
+            return "pending"
         kinds = {_exit_protection_kind(c) for c in candidates}
         uncovered = abs(position_qty) - _covered_exit_protection_qty(candidates)
         if candidates and uncovered > self.position_qty_tolerance(symbol):
@@ -5130,6 +6012,49 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
     def supports_flatten(self) -> bool:
         return True
 
+    @property
+    def pending_entry_order_types(self) -> frozenset[str]:
+        # Alpaca's bracket/OTO classes reject stop parents, so only a LIMIT
+        # parent can carry the protective SL/TP legs a pending entry needs —
+        # and only for US equities (crypto stays on the #241 refusal).
+        return frozenset({"limit"})
+
+    def round_pending_entry_level(
+        self,
+        *,
+        symbol: str,
+        order_type: str,
+        action: str,
+        level: float,
+    ) -> float:
+        """Round a pending level onto Alpaca's tick, non-aggressively (#527).
+
+        Same tick grid the bracket legs use: $0.01 at or above $1, $0.0001
+        below. A buy limit rounds DOWN and a sell limit UP (the only pending
+        type this adapter accepts); the stop directions are included for
+        completeness — buy stop UP, sell stop DOWN.
+
+        A non-finite level fails closed with a ``ValueError``: ``Decimal``
+        would raise ``InvalidOperation`` on NaN/inf, an unhandled decimal
+        error rather than a named refusal, and a resting trigger that is not
+        a real price can never fire honestly (#562 code-review).
+        """
+        if not math.isfinite(level):
+            raise ValueError(
+                f"pending entry level must be finite to round onto the tick, "
+                f"got {level!r}"
+            )
+        value = Decimal(repr(float(level)))
+        tick = _ALPACA_TICK_AT_OR_ABOVE_ONE if value >= 1 else _ALPACA_TICK_BELOW_ONE
+        buy = str(action).strip().lower() == "buy"
+        is_stop = str(order_type).strip().lower() == "stop"
+        # Non-aggressive: limits never pay/receive better than asked, stops
+        # never trigger earlier than asked.
+        rounding = (
+            ROUND_CEILING if buy == is_stop else ROUND_FLOOR
+        )
+        return float(value.quantize(tick, rounding=rounding))
+
     async def _require_trading_client(self) -> Any:
         if not self._connected or self._trading_client is None:
             await self.connect()
@@ -5146,6 +6071,23 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         replaced id and miss the new one, which could survive a flatten as an orphaned stop
         (an orphaned sell stop opens a short). Holding one lock for the replace and for every
         sweep makes each sweep see either the old stop or the new one, never a half-state.
+
+        Hold time is bounded but not trivial: a flatten or orphan sweep holds it
+        through the cancel-verify re-reads (``_CANCEL_VERIFY_ATTEMPTS`` x
+        ``_CANCEL_VERIFY_INTERVAL_SECONDS``, ~3 s worst case, #569) while it
+        waits for Alpaca to settle accepted cancels, on top of its order
+        reads and cancels. Replaces and trailing amendments queued behind a
+        sweep wait that long out.
+
+        The worst case scales with the number of symbols: a kill-switch
+        FLATTEN or STOPPED enforcement holds the *account* order-placement
+        lock - which every one of those per-symbol sweeps runs inside - for
+        the whole pass, so N stuck symbols means N verify windows back to
+        back - ~3 s of sleeps each, plus the reads and cancels that also run
+        under the lock - so at least 24 stuck symbols already reaches
+        the bound other waiters face. They time out at
+        ``ACCOUNT_ORDER_LOCK_TIMEOUT_SECONDS`` (120 s), refuse rather than
+        size or submit on a stale read, and are retried next tick (#574).
         """
         loop = asyncio.get_running_loop()
         state = getattr(self, "_order_book_lock_state", None)
@@ -5309,6 +6251,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         if status in _ALPACA_WORKING_ORDER_STATUSES:
             return ORDER_STATE_WORKING
         return None
+
+    def instrument_spec(self, symbol: str) -> InstrumentSpec:
+        """Alpaca's grid: 9-decimal fractional shares; no known price tick
+        or minimum quantity, so those fields stay ``None``."""
+        return InstrumentSpec(
+            qty_step=self.exit_qty_step(symbol),
+            qty_tolerance=self.position_qty_tolerance(symbol),
+        )
 
     def exit_qty_step(self, symbol: str) -> float:
         """Alpaca's smallest quantity step (9 decimals): what an exit is floored to."""
@@ -5534,6 +6484,12 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             completed = 0
             unidentified: list[str] = []
             failed: list[str] = []
+            named: set[str] = set()
+            cancel_accepted: set[str] = set()
+            refs_by_order: dict[str, set[str]] = {}
+            listed_by_id: dict[str, Any] = {}
+            planned: set[str] = set()
+            executed: set[str] = set()
             for order in orders:
                 if _order_symbol(order) != wanted_symbol:
                     continue
@@ -5546,11 +6502,24 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 )
                 if not matched:
                     continue
+                order_refs = {
+                    ref for ref in (order_id, client_order_id) if ref in refs
+                }
+                named |= order_refs
                 if order_id is None:
                     unidentified.append(
                         f"order:{client_order_id or _order_attr(order, 'id', None)!r}"
                     )
                     continue
+                refs_by_order[order_id] = order_refs
+                listed_by_id[order_id] = order
+                if _order_has_executed_qty(order):
+                    # Partially filled before the cancel: acted on, but not a
+                    # fill-less retirement (Opus bundle 131 D1).
+                    executed |= order_refs
+                reprotect_plan = await self._pending_partial_fill_plan(
+                    client, order, wanted_symbol
+                )
                 try:
                     await self._cancel_one(client, order_id)
                 except Exception as exc:  # except-kind: money-decision
@@ -5562,10 +6531,552 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     )
                     continue
                 completed += 1
+                cancel_accepted.add(order_id)
+                if reprotect_plan is not None:
+                    planned.add(order_id)
+                    settled_plan = await self._settled_pending_fill_plan(
+                        client, order, reprotect_plan, wanted_symbol
+                    )
+                    if settled_plan is not None:
+                        await self._place_pending_fill_protection(
+                            client, settled_plan
+                        )
+            pending_cancel: list[str] = []
+            if cancel_accepted:
+                # Alpaca keeps an accepted cancel listed until it settles -
+                # ``new`` on paper for ~0.5-1.0 s (#569), ``pending_cancel``
+                # elsewhere - and such an order can still fill. Callers read a
+                # ref that is neither outstanding nor ``unmatched`` as a
+                # proven retirement, so the cancels are re-read inside the
+                # shared settle bound (``_reread_book_until_clear``), and one
+                # still listed afterwards is reported: ``pending_cancel`` when
+                # it says so, otherwise ``failed`` (#562, Opus bundle 130 C3).
+                def _still_listed(listing: list[Any]) -> list[Any]:
+                    return [
+                        item
+                        for item in listing
+                        if _control_order_id(_order_attr(item, "id"))
+                        in cancel_accepted
+                    ]
+
+                async def _read() -> list[Any]:
+                    return list(await self._list_open_orders(client))
+
+                try:
+                    remaining, _cleared = await _reread_book_until_clear(
+                        _read, _still_listed
+                    )
+                except Exception as exc:  # except-kind: money-decision
+                    failed.append(f"verify:{exc}")
+                else:
+                    listed: set[str] = set()
+                    for item in _still_listed(remaining):
+                        item_id = str(_control_order_id(_order_attr(item, "id")))
+                        listed.add(item_id)
+                        if _order_status(item) == "pending_cancel":
+                            pending_cancel.append(item_id)
+                        else:
+                            failed.append(item_id)
+                    # An order that left the listing either settled cancelled
+                    # or FILLED instead - an accepted cancel can lose that
+                    # race, and both vanish alike. Each is read by id (Opus
+                    # bundle 131 D2, bundle 132 E2/E3):
+                    #   * any executed quantity (``filled``, or a cancel that
+                    #     settled after a partial fill) -> ``executed``;
+                    #   * ``canceled``/``expired`` with nothing filled -> a
+                    #     fill-less retirement;
+                    #   * anything else with nothing filled may still be live
+                    #     or was replaced -> ``pending_cancel`` when it says
+                    #     so, otherwise ``failed``; an unreadable read too.
+                    # Orders still listed are already reported above, so only
+                    # the ones that left the listing are read by id.
+                    for cleared_id in sorted(cancel_accepted - listed):
+                        try:
+                            settled = await asyncio.to_thread(
+                                client.get_order_by_id, cleared_id
+                            )
+                        except Exception as exc:  # except-kind: money-decision
+                            failed.append(f"verify:{cleared_id}:{exc}")
+                            continue
+                        settled_status = _order_status(settled)
+                        if _order_has_executed_qty(settled) or (
+                            settled_status == "filled"
+                        ):
+                            executed |= refs_by_order.get(cleared_id, set())
+                            if (
+                                settled_status in {"canceled", "expired"}
+                                and cleared_id not in planned
+                            ):
+                                # It filled partly while the cancel was in
+                                # flight and the cascade cancelled its legs:
+                                # no pre-cancel plan covered it (Opus bundle
+                                # 132 E2).
+                                await self._reprotect_fill_during_cancel(
+                                    client,
+                                    listed_by_id.get(cleared_id, settled),
+                                    wanted_symbol,
+                                )
+                            continue
+                        if settled_status in {"canceled", "expired"}:
+                            continue
+                        if settled_status == "pending_cancel":
+                            pending_cancel.append(cleared_id)
+                        else:
+                            failed.append(f"verify:{cleared_id}:{settled_status}")
         return ControlOutcome(
             completed=completed,
             unidentified=tuple(unidentified),
             failed=tuple(failed),
+            pending_cancel=tuple(sorted(pending_cancel)),
+            unmatched=tuple(sorted(refs - named)),
+            executed=tuple(sorted(executed)),
+        )
+
+    @staticmethod
+    def _partial_entry_filled_qty(order: Any, symbol: str) -> float | None:
+        """The whole-share quantity a partial entry fill protects, or ``None``.
+
+        ``None`` covers every "nothing to re-protect" case: not a readable
+        positive ``filled_qty``, or a fill below one whole share (OCO/GTC
+        legs reject fractional quantities). An unreadable ``filled_qty`` only
+        warns - the protective-stop scan still alerts on the canceled leg.
+        """
+        raw_filled = _order_attr(order, "filled_qty", None)
+        try:
+            filled = parse_optional(raw_filled)
+        except MoneyParseError:
+            logger.warning(
+                "Alpaca named-order cancel: filled_qty of order %s is "
+                "unreadable; re-protection for its partial fill cannot be "
+                "sized",
+                _control_order_id(_order_attr(order, "id")),
+                extra={"data": {"symbol": symbol, "filled_qty": raw_filled}},
+            )
+            return None
+        if filled is None or filled <= 0:
+            return None
+        qty = _floor_to_whole_shares(filled)
+        if qty < 1.0:
+            logger.critical(
+                "ALERT: Alpaca pending entry on %s filled %s shares - below "
+                "one whole share, so the cancel's re-protection cannot be "
+                "sized; the position may be unprotected",
+                symbol,
+                filled,
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "order_id": _control_order_id(_order_attr(order, "id")),
+                        "filled_qty": filled,
+                    }
+                },
+            )
+            return None
+        return qty
+
+    @staticmethod
+    def _entry_signal_id_from_client_order_id(client_order_id: str | None) -> str | None:
+        """The client order id when it is a signal UUID, else ``None``."""
+        if client_order_id is None:
+            return None
+        try:
+            UUID(client_order_id)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return client_order_id
+
+    async def _pending_partial_fill_plan(
+        self, client: Any, order: Any, symbol: str
+    ) -> dict[str, Any] | None:
+        """The re-protection plan for a partially filled entry parent, or ``None``.
+
+        Alpaca cascades a bracket/OTO parent cancel onto its legs, so a
+        pending LIMIT entry cancelled after a partial fill leaves the filled
+        shares with no stop or take-profit (#562). The plan carries exactly
+        the filled quantity and the leg levels recorded on the parent, and is
+        built BEFORE the cancel so the nested leg fetch still sees the order.
+        ``None`` for every order that is not a partially filled entry parent:
+        an unfilled pending protects no shares and must place nothing.
+        """
+        if _order_class_text(order) not in _ENTRY_ORDER_CLASSES:
+            return None
+        qty = self._partial_entry_filled_qty(order, symbol)
+        if qty is None:
+            return None
+        parent_side = _order_side(order)
+        if parent_side not in {"buy", "sell"}:
+            return None
+        detail = await self._order_with_nested_legs(client, order)
+        stop_levels: list[float | None] = []
+        stop_limit_levels: list[float | None] = []
+        take_profit_levels: list[float | None] = []
+        for leg in _order_legs(detail):
+            leg_type = _order_type(leg)
+            if "stop" in leg_type:
+                stop_levels.append(
+                    _positive_finite(_order_attr(leg, "stop_price", None))
+                )
+                if "limit" in leg_type:
+                    stop_limit_levels.append(
+                        _positive_finite(_order_attr(leg, "limit_price", None))
+                    )
+            elif leg_type == "limit":
+                take_profit_levels.append(
+                    _positive_finite(_order_attr(leg, "limit_price", None))
+                )
+        plan: dict[str, Any] = {
+            "symbol": symbol,
+            "side": "sell" if parent_side == "buy" else "buy",
+            "qty": qty,
+            "stop_price": _single_level(stop_levels),
+            "stop_limit_price": _single_level(stop_limit_levels),
+            "take_profit_price": _single_level(take_profit_levels),
+            "entry_signal_id": self._entry_signal_id_from_client_order_id(
+                _control_order_id(_order_attr(order, "client_order_id"))
+            ),
+        }
+        if plan["stop_price"] is None:
+            logger.critical(
+                "ALERT: Alpaca pending entry on %s cannot be re-protected - "
+                "no readable stop level on its bracket legs; the filled "
+                "shares may be left without a stop",
+                symbol,
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "order_id": _control_order_id(_order_attr(order, "id")),
+                        "filled_qty": _order_attr(order, "filled_qty", None),
+                    }
+                },
+            )
+        return plan
+
+    async def _reprotect_fill_during_cancel(
+        self, client: Any, order: Any, symbol: str
+    ) -> None:
+        """Re-protect a parent that filled partly WHILE its cancel was in flight.
+
+        The pre-cancel listing showed it fill-less, so ``cancel_orders`` built
+        no plan; the cancel then cascaded onto its bracket legs and the shares
+        filled in the race are unprotected (Opus bundle 132 E2). The plan is
+        built from the settled parent read by id - the legs stay readable on a
+        terminal order - and placed through the same settle-and-size path as a
+        pre-cancel plan. A plan that cannot be built is a CRITICAL alert.
+        """
+        settled_source = await self._settled_parent_order(
+            client, _control_order_id(_order_attr(order, "id"))
+        )
+        plan = (
+            await self._pending_partial_fill_plan(client, settled_source, symbol)
+            if settled_source is not None
+            else None
+        )
+        if plan is None:
+            if _order_class_text(order) not in _ENTRY_ORDER_CLASSES:
+                return
+            logger.critical(
+                "ALERT: Alpaca pending entry on %s filled partly while its "
+                "cancel was in flight and cannot be re-protected; the filled "
+                "shares may be unprotected",
+                symbol,
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "order_id": _control_order_id(_order_attr(order, "id")),
+                    }
+                },
+            )
+            return
+        settled_plan = await self._settled_pending_fill_plan(
+            client, order, plan, symbol
+        )
+        if settled_plan is not None:
+            await self._place_pending_fill_protection(client, settled_plan)
+
+    async def _settled_parent_order(self, client: Any, order_id: Any) -> Any | None:
+        """The cancelled parent re-read by id once it reads terminal.
+
+        Up to ``_CANCEL_VERIFY_ATTEMPTS`` reads
+        ``_CANCEL_VERIFY_INTERVAL_SECONDS`` apart - the same settle budget
+        the working-book re-read uses (#569). ``None`` when the id or the
+        client read is unavailable, every read fails, or no read ever
+        reaches a terminal status.
+        """
+        get_by_id = getattr(client, "get_order_by_id", None)
+        if order_id is None or not callable(get_by_id):
+            return None
+        for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
+            try:
+                fresh = await asyncio.to_thread(get_by_id, order_id)
+            except Exception as exc:  # except-kind: money-decision
+                logger.info(
+                    "Alpaca pending-entry re-protection: order %s re-read "
+                    "failed while waiting for its cancel to settle: %r",
+                    order_id,
+                    exc,
+                )
+            else:
+                if _order_status(fresh) in _TERMINAL_ORDER_STATUSES:
+                    return fresh
+            if attempt + 1 < _CANCEL_VERIFY_ATTEMPTS:
+                await asyncio.sleep(_CANCEL_VERIFY_INTERVAL_SECONDS)
+        return None
+
+    async def _settled_pending_fill_plan(
+        self,
+        client: Any,
+        order: Any,
+        plan: dict[str, Any],
+        symbol: str,
+    ) -> dict[str, Any] | None:
+        """``plan`` resized to the cancelled parent's FINAL filled quantity.
+
+        The plan's quantity was read from the ``status=open`` listing BEFORE
+        the cancel, and Alpaca's cancel is asynchronous: a resting LIMIT that
+        is already partially filling can fill further while ``pending_cancel``
+        is in flight. The parent is re-read by id until it reads terminal -
+        up to ``_CANCEL_VERIFY_ATTEMPTS`` reads
+        ``_CANCEL_VERIFY_INTERVAL_SECONDS`` apart, the same settle budget the
+        working-book re-read uses (#569) - and the OCO is sized from the final
+        ``filled_qty``. A parent that never reads terminal, or whose final
+        fill cannot be read, is a CRITICAL alert and NO order is placed:
+        guessing a size would leave the difference silently naked (#562
+        review). ``None`` also covers a settled parent that reports no fills.
+        """
+        order_id = _control_order_id(_order_attr(order, "id"))
+        fresh = await self._settled_parent_order(client, order_id)
+        if fresh is None:
+            logger.critical(
+                "ALERT: Alpaca pending entry on %s was cancelled but its "
+                "final fill could not be confirmed - the cancel never "
+                "settled to a terminal status; the filled shares may be "
+                "unprotected",
+                symbol,
+                extra={"data": {"symbol": symbol, "order_id": order_id}},
+            )
+            return None
+        settled_status = _order_status(fresh)
+        if settled_status == "filled":
+            # The cancel lost the race to a full fill: a parent that settles
+            # ``filled`` keeps its bracket legs, which activate and protect the
+            # whole position. Re-protecting on top would place a second
+            # full-size reducing OCO (#562 review).
+            logger.info(
+                "Alpaca pending-entry re-protection skipped for %s: the parent "
+                "settled filled, so its bracket legs stay in force",
+                symbol,
+                extra={"data": {"symbol": symbol, "order_id": order_id}},
+            )
+            return None
+        if settled_status not in {"canceled", "expired"}:
+            # Any other terminal status after our cancel is unexpected; the
+            # legs' state is unknown, so neither guess a re-protection nor
+            # stay quiet.
+            logger.critical(
+                "ALERT: Alpaca pending entry on %s settled %s after its cancel; "
+                "the bracket legs' state is unknown and the filled shares may "
+                "be unprotected",
+                symbol,
+                settled_status,
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "order_id": order_id,
+                        "status": settled_status,
+                    }
+                },
+            )
+            return None
+        try:
+            filled = parse_optional(_order_attr(fresh, "filled_qty", None))
+        except MoneyParseError:
+            filled = None
+        if filled is None:
+            logger.critical(
+                "ALERT: Alpaca pending entry on %s was cancelled but its "
+                "final filled_qty could not be read; the filled shares may "
+                "be unprotected",
+                symbol,
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "order_id": order_id,
+                        "filled_qty": _order_attr(fresh, "filled_qty", None),
+                    }
+                },
+            )
+            return None
+        if filled <= 0:
+            logger.info(
+                "Alpaca pending-entry re-protection skipped for %s: the "
+                "settled parent reports no fills",
+                symbol,
+                extra={"data": {"symbol": symbol, "order_id": order_id}},
+            )
+            return None
+        qty = _floor_to_whole_shares(filled)
+        if qty < 1.0:
+            logger.critical(
+                "ALERT: Alpaca pending entry on %s settled with a final fill "
+                "of %s shares - below one whole share, so no re-protection "
+                "can be sized; the position may be unprotected",
+                symbol,
+                filled,
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "order_id": order_id,
+                        "filled_qty": filled,
+                    }
+                },
+            )
+            return None
+        if not await self._settled_pending_legs(client, fresh, order_id, symbol):
+            return None
+        return {**plan, "qty": qty}
+
+    async def _settled_pending_legs(
+        self, client: Any, parent: Any, order_id: Any, symbol: str
+    ) -> bool:
+        """Whether every bracket leg of the settled parent reads gone.
+
+        The parent's cancel cascades onto its legs asynchronously, so a
+        parent that already reads ``canceled`` can still list ``held`` or
+        ``pending_cancel`` legs - and a leg that can still work can still
+        fill, which would overlap the re-protection OCO. The parent is
+        re-read nested, up to the same ``_CANCEL_VERIFY_ATTEMPTS`` /
+        ``_CANCEL_VERIFY_INTERVAL_SECONDS`` settle budget
+        ``_settled_parent_order`` uses. ``False`` - after a CRITICAL alert -
+        when the legs never all read terminal or cannot be read at all: the
+        caller then places nothing rather than guess at protection that may
+        still be live (#562 review).
+
+        "Gone" is the sweeps' boundary, ``_SWEEP_GONE_LEG_STATUSES``, not
+        ``_TERMINAL_ORDER_STATUSES``: a ``done_for_day`` leg resumes with the
+        next session and would sit beside the re-protection OCO as a second
+        reducing stop over the same shares (#606, Opus bundle 129 B3).
+        """
+        for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
+            detail = await self._order_with_nested_legs(client, parent)
+            legs = _order_legs(detail)
+            if legs and all(
+                _order_status(leg) in _SWEEP_GONE_LEG_STATUSES for leg in legs
+            ):
+                return True
+            if attempt + 1 < _CANCEL_VERIFY_ATTEMPTS:
+                await asyncio.sleep(_CANCEL_VERIFY_INTERVAL_SECONDS)
+        logger.critical(
+            "ALERT: Alpaca pending entry on %s was cancelled but its bracket "
+            "legs never read terminal; the filled shares may be unprotected",
+            symbol,
+            extra={"data": {"symbol": symbol, "order_id": order_id}},
+        )
+        return False
+
+    async def _order_with_nested_legs(self, client: Any, order: Any) -> Any:
+        """``order`` re-read with its legs nested, or ``order`` itself.
+
+        The open-orders listing ``cancel_orders`` matches against does not
+        carry a working parent's legs, so the SL/TP levels are re-read by id
+        with ``GetOrderByIdRequest(nested=True)`` - the same fetch shape
+        ``_fetch_parent_order_with_legs`` uses. Any failure degrades to the
+        listed order: its own attributes still carry what the listing saw.
+        """
+        order_id = _control_order_id(_order_attr(order, "id"))
+        get_by_id = getattr(client, "get_order_by_id", None)
+        if order_id is None or not callable(get_by_id):
+            return order
+        nested_filter = _nested_order_by_id_filter()
+        if nested_filter is not None:
+            try:
+                return await asyncio.to_thread(
+                    client.get_order_by_id,
+                    order_id,
+                    nested_filter,
+                )
+            except TypeError:
+                # A client double (or older alpaca-py) without the filter:
+                # the flat fetch below still answers.
+                pass
+            except Exception as exc:  # except-kind: money-decision
+                logger.warning(
+                    "Alpaca nested order re-read failed for %s; re-protection "
+                    "levels fall back to the listed order: %r",
+                    order_id,
+                    exc,
+                )
+                return order
+        try:
+            return await asyncio.to_thread(client.get_order_by_id, order_id)
+        except Exception as exc:  # except-kind: money-decision
+            logger.warning(
+                "Alpaca order re-read failed for %s; re-protection levels "
+                "fall back to the listed order: %r",
+                order_id,
+                exc,
+            )
+            return order
+
+    async def _place_pending_fill_protection(
+        self, client: Any, plan: Mapping[str, Any]
+    ) -> None:
+        """Place the recorded SL/TP for a cancelled pending entry's fills.
+
+        Runs after the parent cancel has been accepted: the filled quantity
+        becomes one ``oco`` order at the bracket's own levels through the
+        same ``_place_exit_protection`` path a partial exit uses, so the
+        ``-reprotect`` client order id attributes its fills to the entry
+        signal exactly like the bracket legs did. The broker position is
+        re-read first - a fill already closed out protects nothing. A
+        failure is a CRITICAL alert inside ``_place_exit_protection``; the
+        position is left for the flatten/kill-switch path, never silently
+        unprotected.
+        """
+        symbol = str(plan["symbol"])
+        side = str(plan["side"])
+        try:
+            position_qty = await self._symbol_position_qty(symbol)
+        except Exception as exc:  # except-kind: money-decision
+            logger.critical(
+                "ALERT: Alpaca pending-entry re-protection for %s could not "
+                "re-read the position; the filled shares may be unprotected",
+                symbol,
+                extra={"data": {"symbol": symbol, "error": repr(exc)}},
+            )
+            return
+        if position_qty is None or (position_qty > 0) != (side == "sell"):
+            logger.info(
+                "Alpaca pending-entry re-protection skipped for %s: the "
+                "broker reports no matching open position",
+                symbol,
+                extra={"data": {"symbol": symbol, "position_qty": position_qty}},
+            )
+            return
+        # The settled fill can exceed the position the broker reports now
+        # (a partial close landed while the cancel settled): never size the
+        # OCO past what is actually open, or it would sell into a short.
+        qty = _floor_to_whole_shares(min(float(plan["qty"]), abs(position_qty)))
+        if qty < 1.0:
+            logger.critical(
+                "ALERT: Alpaca pending-entry re-protection for %s cannot be "
+                "sized - the open position is below one whole share; the "
+                "filled shares may be unprotected",
+                symbol,
+                extra={
+                    "data": {
+                        "symbol": symbol,
+                        "position_qty": position_qty,
+                        "filled_qty": plan["qty"],
+                    }
+                },
+            )
+            return
+        await self._place_exit_protection(
+            client,
+            plan,
+            qty=qty,
+            signal_id=None,
+            reason="pending entry partial-fill cancel",
         )
 
     @staticmethod
@@ -5578,14 +7089,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         is sometimes only visible there. The book is already scoped to *symbol*
         by the caller, and a held leg placed on it through its parent carries no
         symbol of its own - so an empty top-level symbol is this symbol's order,
-        not another symbol's.
+        not another symbol's. The comparison runs on ``crypto_pair_key``: the
+        book spells a crypto order ``BTC/USD`` while *symbol* is the pair key
+        ``BTCUSD``, and a raw-name compare would skip the very stop this reads.
         """
+        wanted_key = crypto_pair_key(symbol)
         for order in orders:
-            if _order_symbol(order) not in {"", symbol}:
+            if not _book_symbol_matches(_order_symbol(order), wanted_key):
                 continue
             for candidate in (order, *_order_legs(order)):
                 candidate_symbol = _order_symbol(candidate)
-                if candidate_symbol not in {"", symbol}:
+                if not _book_symbol_matches(candidate_symbol, wanted_key):
                     continue
                 price = _usable_stop_price(candidate)
                 if price is not None and price > 0:
@@ -5617,15 +7131,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         itself is on the reducing side. The book is already scoped to *symbol*
         by the caller, and a held leg placed on it through its parent carries no
         symbol of its own - so an empty top-level symbol is this symbol's order,
-        not another symbol's.
+        not another symbol's. The comparison runs on ``crypto_pair_key``, the
+        same spelling reconciliation ``_working_book_on_symbol`` applies.
         """
         wanted = "buy" if str(side).strip().lower() == "buy" else "sell"
+        wanted_key = crypto_pair_key(symbol)
         for order in orders:
-            if _order_symbol(order) not in {"", symbol}:
+            if not _book_symbol_matches(_order_symbol(order), wanted_key):
                 continue
             for candidate in (order, *_order_legs(order)):
                 candidate_symbol = _order_symbol(candidate)
-                if candidate_symbol not in {"", symbol}:
+                if not _book_symbol_matches(candidate_symbol, wanted_key):
                     continue
                 order_type = str(_order_attr(candidate, "order_type", "") or "").lower()
                 if "stop" not in order_type:
@@ -5751,7 +7267,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 side=order_side.SELL
                 if live.stop_side == "sell"
                 else order_side.BUY,
-                time_in_force=time_in_force.DAY,
+                # GTC: a DAY stop expires at the close and the refused close
+                # would leave the position naked overnight (2026-11-25 soak).
+                time_in_force=time_in_force.GTC,
                 stop_price=stop_price,
             )
             await asyncio.to_thread(client.submit_order, order_data=request)
@@ -5802,28 +7320,38 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         return reason
 
     async def _flatten_symbol(
-        self, client: Any, symbol: str, *, position_qty: float | None = None
+        self,
+        client: Any,
+        symbol: str,
+        *,
+        position_qty: float | None = None,
+        skip_close: bool = False,
     ) -> str | None:
         """Flatten one symbol; see :meth:`_flatten_symbol_locked`."""
         async with self._order_book_lock():
             return await self._flatten_symbol_locked(
-                client, symbol, position_qty=position_qty
+                client, symbol, position_qty=position_qty, skip_close=skip_close
             )
 
-    async def _flatten_symbol_locked(
-        self, client: Any, symbol: str, *, position_qty: float | None = None
-    ) -> str | None:
-        """Cancel this symbol's working orders, then close its position.
+    async def _disarm_symbol_orders(
+        self, client: Any, symbol: str
+    ) -> tuple[str | None, float | None, bool]:
+        """Cancel this symbol's working orders, confirm the book is clear.
 
-        Returns ``None`` on success, or a short reason for the failure.
+        Returns ``(problem, stop_price, cancelled_any)``. ``problem`` is
+        ``None`` when nothing rests on the symbol afterwards and a short
+        reason when it does; ``stop_price`` is the best stop the cancelled
+        book had, so the caller can restore it if its close fails; and
+        ``cancelled_any`` says a protection was cancelled, which is what
+        makes restoring it the caller's job - an unprotected position must
+        never be left behind by a sweep that failed next.
 
         The cancel is not optional. Alpaca reserves the quantity of every
         reducing-side order - a bracket's stop leg included, even though only the
         filled parent lists it - so `close_position` is refused with "insufficient
         qty available" while the SL/TP legs are still working. That is the one
         place where "keep the protections until the flatten succeeds" cannot
-        hold - the protections are exactly what blocks the flatten - so the stop
-        is re-placed on every failure after a protection was removed.
+        hold - the protections are exactly what blocks the flatten.
 
         Nothing here is sized from the position the flatten was handed: every
         decision - which orders still rest, and the quantity and side a restored
@@ -5837,12 +7365,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         for order in on_symbol:
             order_id = _control_order_id(_order_attr(order, "id"))
             if order_id is None:
-                return await self._abandon_flatten(
-                    client,
-                    symbol,
-                    stop_price,
+                return (
                     f"unreadable-order:{_order_attr(order, 'id', None)!r}",
-                    removed_protection=cancelled_any,
+                    stop_price,
+                    cancelled_any,
                 )
             try:
                 await self._cancel_one(client, order_id)
@@ -5854,12 +7380,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 if await self._cancel_already_gone(client, order_id):
                     cancelled_any = True
                     continue
-                return await self._abandon_flatten(
-                    client,
-                    symbol,
-                    stop_price,
+                return (
                     f"cancel:{order_id}:{exc}",
-                    removed_protection=cancelled_any,
+                    stop_price,
+                    cancelled_any,
                 )
             cancelled_any = True
 
@@ -5867,29 +7391,67 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # quantity, and the close would then be refused. Confirm by re-read,
         # held legs included: a stop leg the broker kept listing is exactly what
         # must stop this flatten from closing a position it did not dis-arm.
+        # Alpaca paper keeps an accepted cancel listed for ~0.5-1.0 s (#569),
+        # so the book is re-read within a bounded window before the flatten
+        # gives up; only what still rests after it abandons the flatten.
         try:
-            remaining_orders = await self._working_book_on_symbol(client, symbol)
-        except Exception as exc:  # except-kind: money-decision
-            return await self._abandon_flatten(
-                client,
-                symbol,
-                stop_price,
-                f"verify:{exc}",
-                removed_protection=cancelled_any,
+            remaining_orders, _cleared = await _reread_book_until_clear(
+                lambda: self._working_book_on_symbol(client, symbol),
+                lambda orders: bool(orders),
             )
+        except Exception as exc:  # except-kind: money-decision
+            return f"verify:{exc}", stop_price, cancelled_any
         still_working = [
             _control_order_id(_order_attr(order, "id"))
             for order in remaining_orders
         ]
         if still_working:
+            return (
+                "orders-still-working:"
+                + ",".join(str(order_id) for order_id in still_working),
+                stop_price,
+                cancelled_any,
+            )
+        return None, stop_price, cancelled_any
+
+    async def _flatten_symbol_locked(
+        self,
+        client: Any,
+        symbol: str,
+        *,
+        position_qty: float | None = None,
+        skip_close: bool = False,
+    ) -> str | None:
+        """Close this symbol's position once :meth:`_disarm_symbol_orders` cleared it.
+
+        Returns ``None`` on success, or the reason the flatten was abandoned -
+        which is also the reason a stopped stop is restored: the disarm disarms
+        the flatten's blocking legs and nothing else, and the position it was
+        protecting is about to be closed. ``skip_close`` stops before the close
+        for a symbol the caller verified has no position: the sweep's job was
+        the order cancel alone, and ``close_position`` on a flat symbol would
+        only report a failure that can never resolve.
+        """
+        problem, stop_price, cancelled_any = await self._disarm_symbol_orders(
+            client, symbol
+        )
+        if problem is not None:
             return await self._abandon_flatten(
                 client,
                 symbol,
                 stop_price,
-                "orders-still-working:"
-                + ",".join(str(order_id) for order_id in still_working),
+                problem,
                 removed_protection=cancelled_any,
             )
+
+        # ``skip_close`` is the flat-symbol half of ``flatten_symbols``: the
+        # caller verified no position is open, so the sweep's job was the
+        # order cancel alone - ``close_position`` on a flat symbol would
+        # only report a failure that can never resolve. A position that
+        # opens in the read-to-cancel window is still caught by
+        # ``flatten_symbols``' closing re-read.
+        if skip_close:
+            return None
 
         # Mark the flatten in flight BEFORE the submit: the stream runs on
         # its own loop and can deliver this order's fill before the HTTP
@@ -5951,8 +7513,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         not cancel the reducing-side legs, Alpaca reserves their quantity, and
         the close is refused - so a stopped deployment with a working SL/TP
         would never actually flatten. Each symbol is therefore handled on its
-        own: cancel its working orders, confirm by re-read, close, and restore a
-        stop if the close is refused.
+        own: cancel its working orders, confirm by bounded re-read (Alpaca
+        paper lists an accepted cancel for ~0.5-1.0 s, #569), close, and
+        restore a stop if the close is refused. The account is then verified
+        flat by the same bounded re-read: an accepted close's market order has
+        not filled yet on the first position read (#591).
         """
         client = await self._require_trading_client()
         positions = [
@@ -5973,11 +7538,27 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             if problem is not None:
                 failed.append(f"{symbol}:{problem}")
 
-        # The broker's acknowledgement is not proof the account is flat. A
-        # position that is still open must keep the deployment unenforced.
+        # The broker's acknowledgement is not proof the account is flat - and
+        # neither is one immediate re-read: the market close Alpaca accepts
+        # has not filled yet when it runs, so the just-closed symbol is still
+        # listed for ~3 s (#591, same window as the cancel verifies, #569).
+        # Re-read within that bounded window before reporting a symbol as
+        # remaining; a position still open after it keeps the deployment
+        # unenforced.
+        async def _read_positions() -> list[Any]:
+            return await self.get_positions()
+
+        def _position_still_open(positions: list[Any]) -> bool:
+            return any(
+                not _is_flat(_position_qty(position)) for position in positions
+            )
+
+        remaining_positions, _cleared = await _reread_book_until_clear(
+            _read_positions, _position_still_open
+        )
         remaining = [
             position
-            for position in await self.get_positions()
+            for position in remaining_positions
             if not _is_flat(_position_qty(position))
         ]
         for position in remaining:
@@ -5988,6 +7569,146 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             completed=len(positions) - len(remaining),
             failed=tuple(failed),
         )
+
+    async def flatten_symbols(self, symbols: Collection[str]) -> ControlOutcome:
+        """Flatten only the named symbols; see :meth:`BaseLiveAdapter.flatten_symbols`.
+
+        Each wanted symbol gets the same cancel-then-close treatment
+        :meth:`close_all_positions` gives every symbol, scoped by name: a
+        symbol with an open position runs :meth:`_flatten_symbol` (whose
+        cancel-then-close-then-restore dance the bracket legs require), and
+        a verified-flat symbol runs it with ``skip_close`` so its resting
+        orders - including orphaned protections - are still cancelled
+        without a ``close_position`` call that could only fail. The broker's
+        acknowledgement is not proof: a wanted symbol still holding a
+        position or a working order after the pass is reported ``failed``.
+        """
+        client = await self._require_trading_client()
+        # ``crypto_pair_key`` form throughout: a caller naming the stored
+        # signal spelling ``BTC/USD`` must reach the broker spelling
+        # ``BTCUSD`` the book and the working orders are read by, or the
+        # disarm reads an empty book and cancels nothing while the sweep
+        # still reports complete.
+        wanted = {
+            crypto_pair_key(symbol)
+            for symbol in symbols
+            if str(symbol or "").strip()
+        }
+        if not wanted:
+            return ControlOutcome()
+
+        qty_by_key = await self._position_qty_on_symbols(wanted)
+
+        failed: list[str] = []
+        flattened_symbols = 0
+        for symbol in sorted(wanted):
+            problem = await self._flatten_symbol(
+                client,
+                symbol,
+                position_qty=qty_by_key.get(symbol),
+                skip_close=symbol not in qty_by_key,
+            )
+            if problem is not None:
+                failed.append(f"{symbol}:{problem}")
+            else:
+                flattened_symbols += 1
+
+        # The broker's acknowledgement is not proof the symbols are flat or
+        # clear: the re-read reports a wanted symbol still holding a position
+        # or a working order, which keeps the deployment unenforced.
+        failed.extend(await self._still_holding_symbols(client, wanted, failed))
+        return ControlOutcome(
+            completed=flattened_symbols,
+            failed=tuple(failed),
+        )
+
+    async def _position_qty_on_symbols(
+        self, wanted: Collection[str]
+    ) -> dict[str, float]:
+        """The non-flat position quantity per wanted symbol, or no entry.
+
+        Read once before any cancel: the per-symbol flatten sizes its close
+        from the quantity it is handed, so a read taken mid-sweep is a
+        quantity that no longer exists. A symbol with no open position is
+        absent from the result, which is how ``flatten_symbols`` knows to skip
+        the close on it. ``_is_flat`` and not the presence of the row decides:
+        a broker that reports a zero-quantity position is flat, and closing
+        it would only report a failure that can never resolve.
+        """
+        # ``crypto_pair_key`` on both sides: a stored signal spells a crypto
+        # pair ``BTC/USD`` while the broker reports ``BTCUSD``, so comparing
+        # the raw names would miss the very position the sweep must close -
+        # and a missed position is one whose close is skipped.
+        wanted_keys = {crypto_pair_key(symbol) for symbol in wanted}
+        qty_by_key: dict[str, float] = {}
+        for position in await self.get_positions():
+            symbol = str(position.get("symbol") or "").strip().upper()
+            key = crypto_pair_key(symbol)
+            qty = _position_qty(position)
+            if key in wanted_keys and not _is_flat(qty):
+                qty_by_key[key] = qty
+        return qty_by_key
+
+    async def _still_holding_symbols(
+        self, client: Any, wanted: Collection[str], failed: Collection[str]
+    ) -> list[str]:
+        """Wanted symbols still holding a position or a working order.
+
+        The broker's acknowledgement of a cancel or a close is not proof
+        either landed, so re-read the positions and each wanted symbol's
+        working book (held legs included, exactly as the per-symbol flatten
+        resolves them) and name every symbol still holding either. Alpaca
+        paper keeps an accepted cancel listed for ~0.5-1.0 s (#569), which is
+        why an order that can still trigger is caught here rather than
+        stamped over. A symbol this pass already reported a problem for is
+        skipped, so one symbol is never reported twice.
+
+        The position read is the same bounded re-read the order verifies
+        use: an accepted close's market order has not filled when the first
+        position read runs, so a just-closed symbol is still listed for ~3 s
+        on paper (#591) - one immediate read reports ``still-open`` on every
+        pass and the stamp waits a whole extra tick.
+        """
+        still_holding: list[str] = []
+        # Same ``crypto_pair_key`` comparison ``_position_qty_on_symbols``
+        # reads positions with: a held position the sweep did not close must
+        # be reported even when the broker spells its symbol differently from
+        # the signal that opened it.
+        wanted_keys = {crypto_pair_key(symbol) for symbol in wanted}
+
+        async def _read_positions() -> list[Any]:
+            return await self.get_positions()
+
+        def _wanted_position_still_open(positions: list[Any]) -> bool:
+            return any(
+                crypto_pair_key(str(position.get("symbol") or "")) in wanted_keys
+                and not _is_flat(_position_qty(position))
+                for position in positions
+            )
+
+        position_rows, _cleared = await _reread_book_until_clear(
+            _read_positions, _wanted_position_still_open
+        )
+        remaining_keys = {
+            crypto_pair_key(str(position.get("symbol") or ""))
+            for position in position_rows
+            if crypto_pair_key(str(position.get("symbol") or "")) in wanted_keys
+            and not _is_flat(_position_qty(position))
+        }
+        for symbol in sorted(wanted):
+            if any(item.startswith(f"{symbol}:") for item in failed):
+                continue
+            if crypto_pair_key(symbol) in remaining_keys:
+                still_holding.append(symbol)
+                continue
+            try:
+                still_working = await self._working_book_on_symbol(client, symbol)
+            except Exception as exc:  # except-kind: money-decision
+                still_holding.append(f"{symbol}:verify-orders:{exc}")
+                continue
+            if still_working:
+                still_holding.append(f"{symbol}:orders-still-working")
+        return still_holding
 
     async def cancel_orphaned_protections(self) -> ControlOutcome:
         """Cancel orders on flat symbols; see :meth:`_cancel_orphaned_protections_locked`."""
@@ -6016,7 +7737,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         helpers have no default scope, so no caller can reach one by omission.
 
         The cancels are then verified by re-reading the book, as the flatten verifies
-        its own: the broker's acknowledgement is not proof the leg is gone, and Alpaca
+        its own - within the same bounded window, because Alpaca paper keeps an
+        accepted cancel listed for ~0.5-1.0 s (#569). The broker's acknowledgement
+        is not proof the leg is gone either way: Alpaca
         keeps a cancel it accepted listed as ``pending_cancel`` until it settles - a leg
         that can still fill. Everything this sweep cancelled that is still resting is
         reported as a failure, so the sweep is incomplete and the daemon keeps the
@@ -6025,8 +7748,12 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         """
         client = await self._require_trading_client()
         open_orders = await self._list_open_orders(client)
-        open_symbols = {
-            str(position.get("symbol") or "").strip().upper()
+        # Both sides are read on ``crypto_pair_key``: the broker spells a
+        # crypto order ``BTC/USD`` while the position is ``BTCUSD``, so a
+        # raw-name compare would read the order as orphaned and cancel the
+        # stop protecting a live position.
+        open_symbol_keys = {
+            crypto_pair_key(str(position.get("symbol") or "").strip().upper())
             for position in await self.get_positions()
             if not _is_flat(_position_qty(position))
         }
@@ -6053,7 +7780,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 unidentified.append(f"order:{_order_attr(order, 'id', None)!r}")
                 continue
             symbol = _order_symbol(order) or leg_symbols.get(order_id, "")
-            if symbol in open_symbols:
+            if crypto_pair_key(symbol) in open_symbol_keys:
                 continue
             try:
                 await self._cancel_one(client, order_id)
@@ -6094,22 +7821,37 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             }
             if any(not symbol for symbol in cancelled_symbols.values()):
                 verify_symbols = None
+            cancelled_ids = set(cancelled)
+
+            def _cancelled_still_resting(orders: list[Any]) -> bool:
+                resting_ids = {
+                    _control_order_id(_order_attr(order, "id")) for order in orders
+                }
+                resting_ids.discard(None)
+                return bool(resting_ids & cancelled_ids)
+
+            # Same bounded re-read as the flatten's verify: an accepted cancel
+            # stays listed on Alpaca paper for ~0.5-1.0 s (#569), so one
+            # immediate re-read reports legs that are already on their way out.
             try:
-                remaining = await self._list_working_book(
-                    client, symbols=verify_symbols
+                remaining, cleared = await _reread_book_until_clear(
+                    lambda: self._list_working_book(client, symbols=verify_symbols),
+                    _cancelled_still_resting,
                 )
             except Exception as exc:  # except-kind: money-decision
                 failed.append(f"verify:{exc}")
             else:
-                still_resting = {
-                    _control_order_id(_order_attr(order, "id")) for order in remaining
-                }
-                still_resting.discard(None)
-                failed.extend(
-                    f"{order_id}:still-working"
-                    for order_id in cancelled
-                    if order_id in still_resting
-                )
+                if not cleared:
+                    still_resting = {
+                        _control_order_id(_order_attr(order, "id"))
+                        for order in remaining
+                    }
+                    still_resting.discard(None)
+                    failed.extend(
+                        f"{order_id}:still-working"
+                        for order_id in cancelled
+                        if order_id in still_resting
+                    )
         return ControlOutcome(
             completed=completed,
             unidentified=tuple(unidentified),
@@ -6136,6 +7878,2084 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             return False
         return True
 
+    # ── Protective-stop maintenance ─────────────────────────────────────────
+    #
+    # A DAY bracket/OTO entry's stop leg expired at the session close and left
+    # the filled position naked overnight (paper soak 2026-11-25). Entries now
+    # submit GTC, but Alpaca's aged-order policy still cancels any GTC order
+    # ~90 days after creation, and positions opened before the fix still carry
+    # expired legs. ``maintain_protective_stops`` is the single pass that
+    # re-protects: the paged ``status=all`` history scan runs BEFORE any lock,
+    # and the account order-placement lock plus ``_order_book_lock`` are taken
+    # per symbol only for the re-verify and the broker writes, so a busy
+    # account skips the write, never the read. It runs once at connect (from
+    # the exit re-protection recovery) and on the daemon's protective-stop
+    # maintenance loop - never inside ``list_protective_stops``, a read path
+    # the reconciler and the trailing loop call on every tick.
+    #
+    # Three loss shapes share the pass: an ``expired`` leg or top-level stop,
+    # a ``canceled`` order provably killed by the aged-order policy (or one
+    # this pass itself canceled for replacement), and a still-working stop
+    # inside the lead window before its aged cancel. Every heal event alerts
+    # once per process and writes an audit row; every ambiguity fails closed
+    # to an alert and places nothing.
+
+    async def _expired_stop_heal_alert(
+        self, symbol: str, reason: str, detail: Mapping[str, Any]
+    ) -> None:
+        """One deduped ERROR alert plus an audit row for a heal decision.
+
+        The expired leg stays in the broker's history forever, so without
+        dedupe every periodic pass would re-alert the same finding. The key
+        carries the reason and the leg ids: a NEW expired leg on the same
+        symbol alerts again. The audit write is a synchronous database call,
+        so it runs in a thread rather than on the event loop.
+        """
+        leg_ids = detail.get("leg_order_ids") or ()
+        key = f"{symbol}:{reason}:{','.join(str(item) for item in leg_ids)}"
+        if key in self._expired_stop_heal_alerted:
+            return
+        # Cap the dedupe set: clearing only risks a re-alert for a still-bad
+        # symbol, never a missed one, and the key shape (symbol:reason:leg
+        # ids) is what lets a NEW leg on the same symbol alert again.
+        if len(self._expired_stop_heal_alerted) > 500:
+            self._expired_stop_heal_alerted.clear()
+        self._expired_stop_heal_alerted.add(key)
+        await asyncio.to_thread(
+            record_live_control_audit,
+            action=_EXPIRED_STOP_HEAL_AUDIT_ACTION,
+            target_type="account_symbol",
+            target_id=f"{self.account_id}:{symbol}",
+            actor="live-runner",
+            succeeded=False,
+            detail={
+                "account_id": self.account_id,
+                "symbol": symbol,
+                "reason": reason,
+                **dict(detail),
+            },
+        )
+        logger.error(
+            "ALERT: Alpaca protective-stop maintenance on %s needs attention "
+            "(%s); no protective order was placed by the heal",
+            symbol,
+            reason,
+            extra={
+                "data": {
+                    "alert": "expired_entry_stop_heal",
+                    "account_id": self.account_id,
+                    "symbol": symbol,
+                    "reason": reason,
+                    **dict(detail),
+                }
+            },
+        )
+
+    @staticmethod
+    def _classify_protective_item(
+        item: Any,
+        *,
+        parent: Any | None,
+        parent_filled: bool,
+        book: Mapping[str, tuple[float, str]],
+        now: datetime,
+        replaced_ids: frozenset[str],
+        scan: dict[str, dict[str, list]],
+    ) -> None:
+        """Bucket one order or leg for the maintenance scan, or ignore it.
+
+        ``book`` maps each open symbol to ``(signed qty, reducing side)``. A
+        stop-type order counts only on the position's reducing side, and a
+        leg counts only under a ``filled`` parent - a leg of a pending entry
+        protects nothing yet and is surfaced as ``skipped`` rather than
+        collected. ``lost`` holds expired orders, proven aged-policy cancels
+        and stops this pass itself canceled for replacement; ``expiring``
+        still-working stops inside the replace lead window; ``canceled``
+        every other canceled stop (alert-only, never healed); ``skipped``
+        expired stops that failed a readability proof, so a silent skip can
+        never hide a naked position again.
+        """
+        if "stop" not in _order_type(item):
+            return
+        symbol = (
+            _order_symbol(item)
+            or (_order_symbol(parent) if parent is not None else "")
+            or ""
+        ).strip().upper()
+        position = book.get(symbol)
+        if position is None:
+            return
+        side = _order_side(item) or (
+            _order_side(parent) if parent is not None else ""
+        )
+        if side != position[1]:
+            return
+        status = _order_status(item)
+        buckets = scan.setdefault(
+            symbol, {"lost": [], "expiring": [], "canceled": [], "skipped": []}
+        )
+        if parent is not None and not parent_filled:
+            if status == "expired":
+                buckets["skipped"].append((parent, item, "parent_unfilled"))
+            return
+        lost = status == "expired" or _is_aged_policy_cancel(item)
+        if not lost and status == "canceled":
+            order_id = _control_order_id(_order_attr(item, "id"))
+            lost = order_id is not None and order_id in replaced_ids
+        if lost:
+            # Strict readability: a quantity or price nobody can read cannot
+            # prove the order never fired, so it is surfaced, never healed.
+            try:
+                filled = parse_optional(_order_attr(item, "filled_qty", None))
+            except MoneyParseError:
+                buckets["skipped"].append((parent, item, "unreadable_filled_qty"))
+                return
+            if filled is not None and filled > 0:
+                buckets["skipped"].append((parent, item, "partially_filled"))
+                return
+            if _usable_stop_price(item) is None:
+                buckets["skipped"].append((parent, item, "unusable_stop_price"))
+                return
+            buckets["lost"].append((parent, item))
+        elif status == "canceled":
+            buckets["canceled"].append((parent, item))
+        elif status not in _TERMINAL_ORDER_STATUSES and _protective_order_needs_replace(
+            item, now
+        ):
+            buckets["expiring"].append((parent, item))
+
+    async def _scan_protective_maintenance(self, client: Any) -> dict[str, dict[str, list]]:
+        """Read-only history scan: every protective-order loss on open symbols.
+
+        Runs before any lock so the periodic loop never holds the account
+        order-placement lock across a paged ``status=all`` listing. A failure
+        to list the history propagates - an incomplete book must never read
+        as clean.
+        """
+        positions = await self.get_positions()
+        book: dict[str, tuple[float, str]] = {}
+        for position in positions:
+            symbol = str(position.get("symbol") or "").strip().upper()
+            if not symbol:
+                continue
+            if position.get("qty_unparseable"):
+                await self._expired_stop_heal_alert(
+                    symbol, "position_qty_unreadable", {}
+                )
+                continue
+            try:
+                qty = _position_qty(position)
+            except ValueError:
+                await self._expired_stop_heal_alert(
+                    symbol, "position_qty_unreadable", {}
+                )
+                continue
+            if _is_flat(qty):
+                continue
+            book[symbol] = (qty, "sell" if qty > 0 else "buy")
+        scan: dict[str, dict[str, list]] = {}
+        if not book:
+            return scan
+        symbols = set(book)
+        orders = await self._list_orders_status_all(
+            client,
+            symbols=symbols,
+            after=await self._held_leg_scan_after(symbols),
+        )
+        now = datetime.now(timezone.utc)
+        replaced_ids = frozenset(self._heal_replaced_order_ids) | (
+            await self._persisted_replace_cancel_ids()
+        )
+        # A leg reachable both nested under its parent and as its own
+        # top-level row must classify once, under the parent - the parent
+        # linkage is what proves it is an entry's protection.
+        leg_ids = {
+            order_id
+            for order in orders
+            for leg in _order_legs(order)
+            if (order_id := _control_order_id(_order_attr(leg, "id"))) is not None
+        }
+        for order in orders:
+            # A leg protects a live position under a FILLED entry parent - or
+            # under a working ``oco`` parent, which is not an entry at all but
+            # the re-placed protection pair itself (#350): its stop leg is
+            # live protection from the moment it rests, whatever the parent's
+            # own status says.
+            parent_filled = (
+                _order_status(order) == "filled"
+                or _order_class_text(order) == "oco"
+                or _terminal_parent_has_fills(order)
+            )
+            for leg in _order_legs(order):
+                self._classify_protective_item(
+                    leg,
+                    parent=order,
+                    parent_filled=parent_filled,
+                    book=book,
+                    now=now,
+                    replaced_ids=replaced_ids,
+                    scan=scan,
+                )
+            order_id = _control_order_id(_order_attr(order, "id"))
+            if order_id is not None and order_id in leg_ids:
+                continue
+            self._classify_protective_item(
+                order,
+                parent=None,
+                parent_filled=True,
+                book=book,
+                now=now,
+                replaced_ids=replaced_ids,
+                scan=scan,
+            )
+        return scan
+
+    async def _persisted_replace_cancel_ids(self) -> set[str]:
+        """Order ids this adapter canceled for aged replacement in a past process.
+
+        ``_heal_replaced_order_ids`` is in-memory only: a crash between the
+        cancel and the replacement placement would leave the ``canceled``
+        order's ``canceled_at`` far from the expiry proof window, so it would
+        read as an unproven operator cancel - alerted, never healed. The
+        cancel writes a ``_EXPIRED_STOP_REPLACE_CANCEL_ACTION`` audit row
+        first, so the intent survives the restart. The read pages through
+        the intent TTL window: ``list_live_control_audit`` caps each page at
+        1000 rows, and paging keeps that cap from silently dropping
+        in-window intents under audit-table growth. A read failure returns
+        an empty set: unproven cancels still alert rather than heal.
+        """
+        cutoff = (
+            datetime.now(timezone.utc)
+            - _EXPIRED_STOP_REPLACE_CANCEL_INTENT_TTL
+        )
+        rows: list[dict[str, Any]] = []
+        try:
+            offset = 0
+            while True:
+                page = await asyncio.to_thread(
+                    list_live_control_audit,
+                    action=_EXPIRED_STOP_REPLACE_CANCEL_ACTION,
+                    created_after=cutoff,
+                    limit=1000,
+                    offset=offset,
+                )
+                rows.extend(page)
+                if len(page) < 1000:
+                    break
+                offset += 1000
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # except-kind: money-decision
+            logger.warning(
+                "Alpaca protective-stop maintenance could not read replace "
+                "cancel intents",
+                extra={
+                    "data": {
+                        "account_id": self.account_id,
+                        "error": repr(exc),
+                    }
+                },
+            )
+            return set()
+        ids: set[str] = set()
+        for row in rows:
+            if not row.get("succeeded"):
+                continue
+            created_raw = row.get("created_at")
+            try:
+                created = datetime.fromisoformat(str(created_raw))
+            except (TypeError, ValueError):
+                continue
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            if created < cutoff:
+                continue
+            # The audit read is account-agnostic; only THIS account's
+            # intents may mark its orders as our own cancels. The write
+            # site always records ``detail.account_id``, so anything else
+            # - missing or foreign - is not ours.
+            detail = row.get("detail") or {}
+            if detail.get("account_id") != self.account_id:
+                continue
+            target_id = str(row.get("target_id") or "").strip()
+            if target_id:
+                ids.add(target_id)
+        return ids
+
+    async def maintain_protective_stops(self, *, force: bool = False) -> None:
+        """One throttled protective-stop maintenance pass.
+
+        The connect-time recovery and the daemon's maintenance loop both
+        land here. The history scan runs unlocked; per symbol the account
+        order-placement lock (bounded wait) and ``_order_book_lock`` guard
+        only the re-verify and the broker writes. The throttle timestamp is
+        taken only AFTER the lock is held, so a lock-timeout skip never
+        consumes the interval and the next tick retries. A second call while
+        a pass is in flight returns immediately; a forced call also queues
+        one follow-up pass so the connect-time guarantee is not dropped.
+        """
+        if self._protective_maintenance_running:
+            if force:
+                self._protective_maintenance_rerun = True
+            return
+        self._protective_maintenance_running = True
+        try:
+            await self._maintain_protective_stops_pass(force=force)
+        finally:
+            self._protective_maintenance_running = False
+            if self._protective_maintenance_rerun:
+                self._protective_maintenance_rerun = False
+                await self.maintain_protective_stops(force=True)
+
+    async def _maintain_protective_stops_pass(self, *, force: bool) -> None:
+        now = time.monotonic()
+        if (
+            not force
+            and now - self._expired_stop_heal_last_run
+            < _EXPIRED_STOP_HEAL_INTERVAL_SECONDS
+        ):
+            return
+        try:
+            client = await self._require_trading_client()
+            scan = await self._scan_protective_maintenance(client)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # except-kind: money-decision
+            if (
+                now - self._expired_stop_heal_scan_error_last_log
+                >= _EXPIRED_STOP_HEAL_INTERVAL_SECONDS
+            ):
+                self._expired_stop_heal_scan_error_last_log = now
+                logger.error(
+                    "ALERT: Alpaca protective-stop maintenance scan failed",
+                    extra={
+                        "data": {
+                            "alert": "expired_entry_stop_heal_failed",
+                            "account_id": self.account_id,
+                            "error": repr(exc),
+                        }
+                    },
+                )
+            else:
+                logger.warning(
+                    "Alpaca protective-stop maintenance scan failed again "
+                    "within the alert interval",
+                    extra={
+                        "data": {
+                            "account_id": self.account_id,
+                            "error": repr(exc),
+                        }
+                    },
+                )
+            return
+        work = {
+            symbol: parts
+            for symbol, parts in scan.items()
+            if any(parts.get(bucket) for bucket in ("lost", "expiring", "canceled", "skipped"))
+        }
+        if not work:
+            self._expired_stop_heal_last_run = time.monotonic()
+            return
+        lock_timed_out = False
+        heal_failed = False
+        for symbol in sorted(work):
+            parts = work[symbol]
+            try:
+                async with account_order_placement(
+                    self.order_placement_account_id,
+                    timeout=_EXPIRED_STOP_HEAL_LOCK_TIMEOUT_SECONDS,
+                ), self._order_book_lock():
+                    qty = await self._symbol_position_qty(symbol)
+                    if qty is None or _is_flat(qty):
+                        continue
+                    position = (qty, "sell" if qty > 0 else "buy")
+                    await self._act_on_maintenance_symbol(
+                        client, symbol, position, parts
+                    )
+            except AccountOrderLockTimeoutError as exc:
+                lock_timed_out = True
+                logger.warning(
+                    "Alpaca protective-stop maintenance skipped %s: the "
+                    "account order-placement lock stayed busy",
+                    symbol,
+                    extra={
+                        "data": {
+                            "account_id": self.account_id,
+                            "symbol": symbol,
+                            "error": repr(exc),
+                        }
+                    },
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # except-kind: money-decision
+                heal_failed = True
+                await self._expired_stop_heal_alert(
+                    symbol, "heal_error", {"error": repr(exc)}
+                )
+        # Stamp once per pass, after every symbol was attempted - and not at
+        # all when a symbol was skipped on a busy lock or raised, so that
+        # symbol's retry is not held back by the interval.
+        if not lock_timed_out and not heal_failed:
+            self._expired_stop_heal_last_run = time.monotonic()
+
+    async def _act_on_maintenance_symbol(
+        self,
+        client: Any,
+        symbol: str,
+        position: tuple[float, str],
+        parts: Mapping[str, list],
+    ) -> None:
+        """Act on one symbol's scan buckets; locks are already held."""
+        for _parent, item, cause in parts.get("skipped", []):
+            await self._expired_stop_heal_alert(
+                symbol,
+                "expired_leg_skipped",
+                {
+                    "leg_order_ids": [
+                        str(
+                            _control_order_id(_order_attr(item, "id"))
+                            or _control_order_id(_order_attr(item, "client_order_id"))
+                            or "?"
+                        )
+                    ],
+                    "cause": cause,
+                },
+            )
+        lost = parts.get("lost", [])
+        if lost:
+            await self._heal_lost_stop(client, symbol, position, lost)
+        expiring = parts.get("expiring", [])
+        if expiring:
+            await self._replace_expiring_stop(client, symbol, position, expiring)
+        canceled = parts.get("canceled", [])
+        if canceled:
+            await self._alert_unproven_canceled_stop(
+                client, symbol, position, canceled
+            )
+
+    @staticmethod
+    def _find_working_stop_order(
+        orders: list[Any],
+        symbol: str,
+        side: str,
+        *,
+        ignore_ids: frozenset[str] = frozenset(),
+    ) -> Any | None:
+        """The working stop on the position's reducing side, or ``None``.
+
+        Same matching rule as ``_has_working_stop`` - a held leg placed by
+        its parent carries no symbol of its own, so an empty top-level symbol
+        is this symbol's order - but returns the order so the caller can
+        inspect its client order id. ``ignore_ids`` excludes orders the
+        caller is itself about to replace.
+        """
+        wanted = "buy" if str(side).strip().lower() == "buy" else "sell"
+        for order in orders:
+            if _order_symbol(order) not in {"", symbol}:
+                continue
+            for candidate in (order, *_order_legs(order)):
+                candidate_symbol = _order_symbol(candidate)
+                if candidate_symbol not in {"", symbol}:
+                    continue
+                order_id = _control_order_id(_order_attr(candidate, "id"))
+                if order_id is not None and order_id in ignore_ids:
+                    continue
+                order_type = str(
+                    _order_attr(candidate, "order_type", "") or ""
+                ).lower()
+                if "stop" not in order_type:
+                    continue
+                if _order_side(candidate) == wanted:
+                    return candidate
+        return None
+
+    @staticmethod
+    def _find_exit_in_flight_order(
+        orders: list[Any], symbol: str, side: str
+    ) -> Any | None:
+        """A working order that would reduce the position outside protection.
+
+        Bracket/OCO machinery is protection, not an exit: a take-profit leg
+        or an OCO parent carries one of these order classes and never
+        counts. Everything else non-stop on the reducing side - an exit
+        market order queued for the open, a simple limit exit - means an
+        exit is already in flight and the heal must not race it.
+        """
+        wanted = "buy" if str(side).strip().lower() == "buy" else "sell"
+        protection_classes = {"bracket", "oto", "mleg", "oco"}
+        for order in orders:
+            if _order_symbol(order) not in {"", symbol}:
+                continue
+            for candidate in (order, *_order_legs(order)):
+                candidate_symbol = _order_symbol(candidate)
+                if candidate_symbol not in {"", symbol}:
+                    continue
+                order_type = str(
+                    _order_attr(candidate, "order_type", "") or ""
+                ).lower()
+                if "stop" in order_type:
+                    continue
+                if _order_side(candidate) != wanted:
+                    continue
+                if _order_class_text(candidate) in protection_classes:
+                    continue
+                return candidate
+        return None
+
+    async def _heal_ledger_context(
+        self,
+        symbol: str,
+        qty: float,
+        *,
+        leg_order_ids: Sequence[str] = (),
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Prove the broker position is one deployment's open ledger lot.
+
+        SF4: heal only when exactly one deployment holds a non-zero ledger
+        for the symbol, it is the deployment the entry belongs to, the open
+        lots name the entry, and the ledger net matches the broker quantity.
+        Every failure alerts and returns ``blocked``. ``leg_order_ids`` names
+        the lost leg the check ran for so the alert dedupes per incident.
+        """
+        tolerance = self.position_qty_tolerance(symbol)
+        leg_ids = list(leg_order_ids)
+        try:
+            lots = await asyncio.to_thread(
+                list_live_account_open_position_lots, self.account_id
+            )
+        except Exception as exc:  # except-kind: money-decision
+            await self._expired_stop_heal_alert(
+                symbol,
+                "open_lots_unreadable",
+                {"error": repr(exc), "leg_order_ids": leg_ids},
+            )
+            return "blocked", None
+        symbol_lots = [
+            lot
+            for lot in lots
+            if str(lot.get("symbol") or "").strip().upper() == symbol
+            and abs(float(lot.get("qty") or 0.0)) > tolerance
+        ]
+        deployments = {
+            str(lot.get("deployment_id") or "") for lot in symbol_lots
+        }
+        try:
+            ledgers = await asyncio.to_thread(
+                get_account_net_filled_qty_by_deployment, self.account_id, symbol
+            )
+        except Exception as exc:  # except-kind: money-decision
+            await self._expired_stop_heal_alert(
+                symbol,
+                "ledger_unreadable",
+                {"error": repr(exc), "leg_order_ids": leg_ids},
+            )
+            return "blocked", None
+        nonzero = {
+            str(deployment): float(net)
+            for deployment, net in ledgers.items()
+            if abs(float(net)) > tolerance
+        }
+        if len(nonzero) != 1:
+            await self._expired_stop_heal_alert(
+                symbol,
+                "ledger_multi_deployment",
+                {
+                    "broker_qty": qty,
+                    "leg_order_ids": leg_ids,
+                    "ledger_by_deployment": {
+                        str(deployment): float(net)
+                        for deployment, net in ledgers.items()
+                    },
+                },
+            )
+            return "blocked", None
+        deployment_id = next(iter(nonzero))
+        ledger_net = nonzero[deployment_id]
+        if abs(ledger_net - qty) > tolerance:
+            await self._expired_stop_heal_alert(
+                symbol,
+                "ledger_mismatch",
+                {
+                    "broker_qty": qty,
+                    "ledger_qty": ledger_net,
+                    "leg_order_ids": leg_ids,
+                },
+            )
+            return "blocked", None
+        if deployment_id not in deployments:
+            await self._expired_stop_heal_alert(
+                symbol,
+                "ledger_deployment_unmatched",
+                {
+                    "deployment_id": deployment_id,
+                    "broker_qty": qty,
+                    "leg_order_ids": leg_ids,
+                },
+            )
+            return "blocked", None
+        entry_candidates = {
+            str(lot.get("signal_id"))
+            for lot in symbol_lots
+            if str(lot.get("deployment_id")) == deployment_id
+            and lot.get("signal_id")
+        }
+        if not entry_candidates:
+            await self._expired_stop_heal_alert(
+                symbol,
+                "entry_not_open_lot",
+                {
+                    "deployment_id": deployment_id,
+                    "broker_qty": qty,
+                    "leg_order_ids": leg_ids,
+                },
+            )
+            return "blocked", None
+        return "ok", {
+            "deployment_id": deployment_id,
+            "entry_candidates": entry_candidates,
+            "ledger_net": ledger_net,
+        }
+
+    async def _pending_exit_reprotection(
+        self, symbol: str, *, leg_order_ids: Sequence[str] = ()
+    ) -> bool | None:
+        """Whether an exit re-protection marker is pending for ``symbol``.
+
+        ``None`` when the marker store could not be read - the caller fails
+        closed either way, but an unreadable store is not proof of a marker.
+        ``leg_order_ids`` names the lost leg so the alert dedupes per
+        incident rather than per symbol for the process lifetime.
+        """
+        try:
+            pending = await asyncio.to_thread(
+                list_pending_exit_reprotections, self.account_id
+            )
+        except Exception as exc:  # except-kind: money-decision
+            await self._expired_stop_heal_alert(
+                symbol,
+                "exit_markers_unreadable",
+                {"error": repr(exc), "leg_order_ids": list(leg_order_ids)},
+            )
+            return None
+        return any(
+            str(marker.get("symbol") or "").strip().upper() == symbol
+            for marker in pending
+        )
+
+    async def _verify_heal_context(
+        self,
+        client: Any,
+        symbol: str,
+        position: tuple[float, str],
+        *,
+        parent: Any | None,
+        item: Any,
+        ignore_working_ids: frozenset[str] = frozenset(),
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Every check a heal must pass before it may write, under the locks.
+
+        Returns ``("ok", ctx)``, ``("protected", None)`` when the position is
+        already covered by our own re-protect order (informational - no
+        ERROR, no audit row), or ``("blocked", None)`` after alerting.
+        """
+        qty, side = position
+        leg_ids = [
+            str(
+                _control_order_id(_order_attr(item, "id"))
+                or _control_order_id(_order_attr(item, "client_order_id"))
+                or "?"
+            )
+        ]
+        try:
+            working = await self._working_book_on_symbol(client, symbol)
+        except Exception as exc:  # except-kind: money-decision
+            await self._expired_stop_heal_alert(
+                symbol,
+                "working_book_unreadable",
+                {"leg_order_ids": leg_ids, "error": repr(exc)},
+            )
+            return "blocked", None
+        working_stop = self._find_working_stop_order(
+            working, symbol, side, ignore_ids=ignore_working_ids
+        )
+        if working_stop is not None:
+            protection = self._working_stop_protection_kind(
+                working_stop, symbol, qty
+            )
+            if protection is not None:
+                # Our own earlier heal already covers the position, a stop
+                # the trailing loop amended off a healed order keeps it
+                # covered through the leg-order-id map, and a stop covering
+                # the whole position is protection whatever placed it:
+                # nothing to do and nothing wrong - informational only. An
+                # ERROR here would re-alert on every pass for as long as the
+                # position lives.
+                logger.info(
+                    "Alpaca protective-stop maintenance: %s is %s %s",
+                    symbol,
+                    _WORKING_STOP_PROTECTION_LABELS[protection],
+                    _control_order_id(_order_attr(working_stop, "id")),
+                )
+                return "protected", None
+            await self._expired_stop_heal_alert(
+                symbol,
+                "stop_already_working",
+                {"leg_order_ids": leg_ids},
+            )
+            return "blocked", None
+        exit_order = self._find_exit_in_flight_order(working, symbol, side)
+        if exit_order is not None:
+            await self._expired_stop_heal_alert(
+                symbol,
+                "exit_in_flight",
+                {
+                    "leg_order_ids": leg_ids,
+                    "exit_order_id": _control_order_id(
+                        _order_attr(exit_order, "id")
+                    ),
+                },
+            )
+            return "blocked", None
+        pending_marker = await self._pending_exit_reprotection(
+            symbol, leg_order_ids=leg_ids
+        )
+        if pending_marker is not False:
+            if pending_marker is None:
+                return "blocked", None
+            await self._expired_stop_heal_alert(
+                symbol,
+                "exit_reprotection_pending",
+                {"leg_order_ids": leg_ids},
+            )
+            return "blocked", None
+        status, ctx = await self._heal_ledger_context(
+            symbol, qty, leg_order_ids=leg_ids
+        )
+        if status != "ok" or ctx is None:
+            # ``_heal_ledger_context`` already alerted the specific reason.
+            return "blocked", None
+        raw_coid = str(
+            _order_attr(
+                parent if parent is not None else item, "client_order_id", ""
+            )
+            or ""
+        )
+        verified = await self._verified_reprotect_entry(
+            _reprotect_entry_candidate(raw_coid)
+        )
+        entry_candidates = ctx["entry_candidates"]
+        if verified is not None:
+            if verified not in entry_candidates:
+                await self._expired_stop_heal_alert(
+                    symbol,
+                    "entry_not_open_lot",
+                    {
+                        "leg_order_ids": leg_ids,
+                        "entry_signal_id": verified,
+                    },
+                )
+                return "blocked", None
+            entry_signal_id = verified
+        elif len(entry_candidates) == 1:
+            entry_signal_id = next(iter(entry_candidates))
+        else:
+            await self._expired_stop_heal_alert(
+                symbol,
+                "entry_ambiguous",
+                {
+                    "leg_order_ids": leg_ids,
+                    "entry_candidates": sorted(entry_candidates),
+                },
+            )
+            return "blocked", None
+        ctx["entry_signal_id"] = entry_signal_id
+        ctx["working"] = working
+        return "ok", ctx
+
+    async def _build_reprotect_request(
+        self,
+        symbol: str,
+        qty: float,
+        side: str,
+        leg: Any,
+        *,
+        leg_key: str,
+        entry_signal_id: str,
+    ) -> Any | None:
+        """The GTC order reproducing ``leg``'s recorded level, or ``None``.
+
+        ``{entry}-reprotect-{leg}`` keeps the leading UUID attributable to
+        the verified entry (``_reprotect_entry_candidate`` stops at the
+        first marker) and the leg id unique across repeated heals. A
+        stop-limit keeps its recorded limit price; any type or price the
+        heal cannot reproduce alerts and returns ``None``.
+        """
+        order_type = _order_type(leg)
+        stop_price = _usable_stop_price(leg)
+        (
+            order_side,
+            time_in_force,
+            _limit_request_cls,
+            stop_request_cls,
+            stop_limit_request_cls,
+        ) = self._load_exit_order_types()
+        request_side = order_side.SELL if side == "sell" else order_side.BUY
+        request_qty = abs(qty)
+        client_order_id = f"{entry_signal_id}{_REPROTECT_CLIENT_ORDER_MARKER}-{leg_key}"[:128]
+        if order_type == "stop_limit":
+            try:
+                limit_price = parse_optional(_order_attr(leg, "limit_price", None))
+            except MoneyParseError:
+                limit_price = None
+            if stop_price is None or limit_price is None:
+                await self._expired_stop_heal_alert(
+                    symbol,
+                    "unusable_stop_level",
+                    {"order_type": order_type},
+                )
+                return None
+            return stop_limit_request_cls(
+                symbol=symbol,
+                qty=request_qty,
+                side=request_side,
+                time_in_force=time_in_force.GTC,
+                stop_price=stop_price,
+                limit_price=limit_price,
+                client_order_id=client_order_id,
+            )
+        if order_type == "stop":
+            if stop_price is None:
+                await self._expired_stop_heal_alert(
+                    symbol,
+                    "unusable_stop_level",
+                    {"order_type": order_type},
+                )
+                return None
+            return stop_request_cls(
+                symbol=symbol,
+                qty=request_qty,
+                side=request_side,
+                time_in_force=time_in_force.GTC,
+                stop_price=stop_price,
+                client_order_id=client_order_id,
+            )
+        await self._expired_stop_heal_alert(
+            symbol,
+            "unhandled_leg_type",
+            {"order_type": order_type},
+        )
+        return None
+
+    async def _submit_reprotect_stop(
+        self,
+        client: Any,
+        symbol: str,
+        position: tuple[float, str],
+        entry_signal_id: str,
+        leg_ids: list[str],
+        request: Any,
+        stop_price: float | None,
+        *,
+        outcome: str,
+        take_profit_price: float | None = None,
+        nested_lookup: bool = False,
+    ) -> bool:
+        """Submit the re-protect order, attribute it, audit and alert once."""
+        _qty, side = position
+        try:
+            order = await asyncio.to_thread(client.submit_order, order_data=request)
+        except Exception as exc:  # except-kind: money-decision
+            await self._expired_stop_heal_alert(
+                symbol,
+                "place_failed",
+                {
+                    "leg_order_ids": leg_ids,
+                    "entry_signal_id": entry_signal_id,
+                    "stop_price": stop_price,
+                    "take_profit_price": take_profit_price,
+                    "error": repr(exc),
+                },
+            )
+            return False
+        await self._register_reprotect_attribution(
+            client,
+            {"entry_signal_id": entry_signal_id, "symbol": symbol, "side": side},
+            order,
+            nested_lookup=nested_lookup,
+        )
+        await asyncio.to_thread(
+            record_live_control_audit,
+            action=_EXPIRED_STOP_HEAL_AUDIT_ACTION,
+            target_type="account_symbol",
+            target_id=f"{self.account_id}:{symbol}",
+            actor="live-runner",
+            succeeded=True,
+            detail={
+                "account_id": self.account_id,
+                "symbol": symbol,
+                "outcome": outcome,
+                "entry_signal_id": entry_signal_id,
+                "expired_leg_order_ids": leg_ids,
+                "broker_order_id": _control_order_id(_order_attr(order, "id")),
+                "qty": abs(_qty),
+                "side": side,
+                "stop_price": stop_price,
+                "take_profit_price": take_profit_price,
+            },
+        )
+        logger.error(
+            "ALERT: Alpaca position %s protective order %s was lost or "
+            "expiring; replacement outcome: %s",
+            symbol,
+            leg_ids,
+            outcome,
+            extra={
+                "data": {
+                    "alert": "expired_entry_stop_reprotect",
+                    "account_id": self.account_id,
+                    "symbol": symbol,
+                    "entry_signal_id": entry_signal_id,
+                    "expired_leg_order_ids": leg_ids,
+                    "broker_order_id": _control_order_id(_order_attr(order, "id")),
+                    "qty": abs(_qty),
+                    "side": side,
+                    "stop_price": stop_price,
+                    "take_profit_price": take_profit_price,
+                }
+            },
+        )
+        return True
+
+    def _heal_market_state(self, symbol: str) -> str:
+        """``open``/``closed``/``unknown`` for the symbol's venue calendar."""
+        try:
+            asset = "crypto" if classify_symbol(symbol) == "crypto" else "equity"
+        except Exception:  # except-kind: money-decision
+            asset = None
+        try:
+            calendar = venue_calendar.resolve_venue_calendar(
+                symbol=symbol,
+                asset_class=asset,
+                source="alpaca",
+                data_dir=str(DATA_DIR),
+            )
+        except Exception:  # except-kind: money-decision
+            return "unknown"
+        if calendar is None:
+            return "unknown"
+        return calendar.session_state(pd.Timestamp.now(tz="UTC"))
+
+    async def _heal_usable_quote(
+        self, symbol: str
+    ) -> tuple[float, float, str | None]:
+        """``(bid, ask, unusable_reason)`` for the heal's quote checks.
+
+        The reason is ``None`` when the quote is fresh and valid; otherwise
+        it names why it cannot be trusted (the exception text or the failing
+        time rule) so each caller logs it at the severity its decision
+        deserves. ``get_quote`` is stock-only (IEX): a crypto symbol raises
+        inside it, so a crypto heal always lands on the unusable-quote path.
+        """
+        try:
+            quote = await self.get_quote(symbol)
+            bid, ask = validate_live_quote_prices(
+                quote, symbol=symbol, label="Protective-stop heal quote"
+            )
+        except Exception as exc:  # except-kind: money-decision
+            return 0.0, 0.0, repr(exc)
+        rule, _age = live_quote_time_rule(
+            getattr(quote, "timestamp", None),
+            now=datetime.now(timezone.utc),
+            max_age_seconds=_HEAL_QUOTE_MAX_AGE_SECONDS,
+        )
+        if rule is not None:
+            return bid, ask, f"quote_time_rule:{rule}"
+        return bid, ask, None
+
+    @staticmethod
+    def _heal_quote_gap_is_structural(symbol: str) -> bool:
+        """Whether NO quote can ever feed this symbol's heal checks.
+
+        ``get_quote`` is stock-only (IEX): a crypto symbol raises inside it
+        on every call, so its unusable-quote deferral is structural - a
+        later pass cannot fix it - not a feed outage. Anything
+        unclassifiable reads as transient: the WARNING is for the known
+        permanent gap only.
+        """
+        try:
+            return classify_symbol(symbol) == "crypto"
+        except Exception:  # except-kind: money-decision
+            return False
+
+    async def _heal_price_decision(
+        self,
+        symbol: str,
+        side: str,
+        stop_price: float,
+        *,
+        leg_order_ids: Sequence[str] = (),
+    ) -> str | None:
+        """``place`` a stop, ``close`` at market, or ``None`` after alerting.
+
+        A recorded stop already through the market cannot be re-placed - the
+        broker would fill it instantly anyway - so the position closes at
+        market through the same attributed ``-reprotect`` order id. The
+        through-market CLOSE decision needs a fresh, valid quote and an open
+        venue session; any unreadable input there fails closed to an alert
+        and no close. ``leg_order_ids`` names the lost leg so the alert
+        dedupes per incident.
+
+        An unusable quote does NOT block the protective placement itself
+        (maintainer decision): the (re-)placed stop goes in at its recorded
+        price even outside RTH or on a stale feed - a stop that turns out to
+        be through the market is rejected by the broker (alerted, retried
+        next pass) or triggers like the resting order would have. Only the
+        close decision is quote-gated, so a naked position is never left
+        unprotected because a quote feed is down.
+        """
+        bid, ask, quote_unusable = await self._heal_usable_quote(symbol)
+        if quote_unusable is not None:
+            logger.warning(
+                "Alpaca protective-stop heal for %s has no usable quote "
+                "(%s); placing the recorded stop without the through-market "
+                "check - only the market-close decision is quote-gated",
+                symbol,
+                quote_unusable,
+                extra={
+                    "data": {
+                        "account_id": self.account_id,
+                        "symbol": symbol,
+                        "stop_price": stop_price,
+                        "quote_error": quote_unusable,
+                    }
+                },
+            )
+            return "place"
+        through = (side == "sell" and stop_price >= bid) or (
+            side == "buy" and stop_price <= ask
+        )
+        if not through:
+            return "place"
+        state = self._heal_market_state(symbol)
+        if state != "open":
+            await self._expired_stop_heal_alert(
+                symbol,
+                "heal_market_closed",
+                {
+                    "session_state": state,
+                    "stop_price": stop_price,
+                    "leg_order_ids": list(leg_order_ids),
+                },
+            )
+            return None
+        return "close"
+
+    async def _heal_close_at_market(
+        self,
+        client: Any,
+        symbol: str,
+        position: tuple[float, str],
+        entry_signal_id: str,
+        stop_price: float | None,
+        tag: str,
+        *,
+        leg_order_ids: Sequence[str] = (),
+    ) -> None:
+        """Close the position at market, attributed to the entry signal.
+
+        Every working order on the symbol is canceled first - they reserve
+        the quantity the close needs - then a DAY market order on the
+        reducing side carries ``{entry}-reprotect-close-{nonce}-{tag}`` so
+        its fill books against the entry exactly like a re-placed stop's
+        would. The nonce makes every attempt's client order id unique: a
+        reused id can answer the post-failure lookup with an earlier,
+        already-dead order instead of this close.
+
+        This is deliberately NOT ``_flatten_symbol``/``close_position``:
+        that path accepts no client order id, so its fill can only book as
+        an unattributed flatten reconciliation - never against the entry's
+        deployment ledger, which is the attribution decision 2 requires.
+        ``_submit_exit_releasing_protection`` is the signal-exit path: it
+        needs a persisted exit signal and re-protects a remainder, neither
+        of which a heal close has. The bespoke market order below is the
+        same cancel-all-then-close shape with the coid the ledger needs.
+
+        Failure paths never re-place a stop at ``stop_price``: that level
+        was just proven through the market, so a restored stop there is
+        rejected by the broker or triggers at once - either way it is not
+        protection. Every failure alerts and returns; the next pass
+        re-decides (a working close reads as ``exit_in_flight``, a naked
+        position re-enters this same decision). A close submit whose
+        response was lost is resolved by ``client_order_id`` lookup before
+        anything else - the order may be working at the broker - and the
+        answer is adopted only when it IS this close (live market order,
+        reducing side, the position's quantity); anything else is
+        ``heal_close_outcome_unknown``.
+        """
+        qty, side = position
+        leg_ids = list(leg_order_ids)
+        # The client order id is built BEFORE anything else: its refusal
+        # (an entry id too long for the 128-char cap) must not fire after
+        # the cancel-all below already dropped the symbol's working orders.
+        try:
+            client_order_id = _heal_close_client_order_id(entry_signal_id, tag)
+        except ValueError as exc:
+            await self._expired_stop_heal_alert(
+                symbol,
+                "heal_close_place_failed",
+                {
+                    "leg_order_ids": leg_ids,
+                    "entry_signal_id": entry_signal_id,
+                    "error": repr(exc),
+                },
+            )
+            return
+        try:
+            working = await self._working_book_on_symbol(client, symbol)
+        except Exception as exc:  # except-kind: money-decision
+            await self._expired_stop_heal_alert(
+                symbol,
+                "heal_close_book_unreadable",
+                {"error": repr(exc), "leg_order_ids": leg_ids},
+            )
+            return
+        seen: set[str] = set()
+        cancelled_orders: list[dict[str, Any]] = []
+        for order in working:
+            order_id = _control_order_id(_order_attr(order, "id"))
+            if order_id is None or order_id in seen:
+                continue
+            seen.add(order_id)
+            try:
+                await self._cancel_one(client, order_id)
+            except Exception as exc:  # except-kind: money-decision
+                if await self._cancel_already_gone(client, order_id):
+                    continue
+                await self._expired_stop_heal_alert(
+                    symbol,
+                    "heal_close_cancel_failed",
+                    {
+                        "order_id": order_id,
+                        "error": repr(exc),
+                        "leg_order_ids": leg_ids,
+                        "cancelled_orders": cancelled_orders,
+                    },
+                )
+                return
+            cancelled_orders.append(
+                {
+                    "order_id": order_id,
+                    "side": _order_side(order),
+                    "client_order_id": str(
+                        _order_attr(order, "client_order_id", "") or ""
+                    ),
+                }
+            )
+        try:
+            remaining = await self._working_book_on_symbol(client, symbol)
+        except Exception as exc:  # except-kind: money-decision
+            await self._expired_stop_heal_alert(
+                symbol,
+                "heal_close_book_unreadable",
+                {"error": repr(exc), "leg_order_ids": leg_ids},
+            )
+            return
+        if remaining:
+            await self._expired_stop_heal_alert(
+                symbol,
+                "heal_close_cancel_pending",
+                {
+                    "remaining_order_ids": sorted(
+                        {
+                            str(_control_order_id(_order_attr(order, "id")) or "?")
+                            for order in remaining
+                        }
+                    ),
+                    "leg_order_ids": leg_ids,
+                    "cancelled_orders": cancelled_orders,
+                },
+            )
+            return
+        order_side, time_in_force, market_request_cls = (
+            self._load_alpaca_order_types()
+        )
+        request = market_request_cls(
+            symbol=symbol,
+            qty=abs(qty),
+            side=order_side.SELL if side == "sell" else order_side.BUY,
+            time_in_force=time_in_force.DAY,
+            extended_hours=False,
+            client_order_id=client_order_id,
+        )
+        submit_error: Exception | None = None
+        try:
+            order = await asyncio.to_thread(client.submit_order, order_data=request)
+        except Exception as exc:  # except-kind: money-decision
+            submit_error = exc
+            order = None
+        recovered_submit = False
+        if order is None:
+            # A submit that raised may still have been accepted (lost
+            # response): resolve the outcome by client order id BEFORE any
+            # other action - re-submitting or restoring beside a live close
+            # would double-sell the position.
+            found = None
+            lookup_state = "unknown"
+            for attempt in range(_HEAL_CLOSE_LOOKUP_ATTEMPTS):
+                found, lookup_state = await self._find_order_by_client_id(
+                    client, client_order_id
+                )
+                if lookup_state == "found":
+                    break
+                if attempt + 1 < _HEAL_CLOSE_LOOKUP_ATTEMPTS:
+                    await asyncio.sleep(_HEAL_CLOSE_LOOKUP_RETRY_SECONDS)
+            if (
+                lookup_state == "found"
+                and found is not None
+                and self._heal_close_order_matches(
+                    found, symbol=symbol, side=side, qty=qty
+                )
+            ):
+                order = found
+                recovered_submit = True
+            elif lookup_state == "found":
+                # The id answered, but with an order that is NOT this
+                # close - a dead earlier attempt the broker canceled, or
+                # a foreign order under a reused id. That is no proof the
+                # close landed: outcome unknown, and the next pass retries
+                # under a fresh client order id.
+                await self._expired_stop_heal_alert(
+                    symbol,
+                    "heal_close_outcome_unknown",
+                    {
+                        "leg_order_ids": leg_ids,
+                        "entry_signal_id": entry_signal_id,
+                        "client_order_id": client_order_id,
+                        "submit_error": repr(submit_error),
+                        "lookup_state": lookup_state,
+                        "looked_up_order_id": _control_order_id(
+                            _order_attr(found, "id")
+                        ),
+                    },
+                )
+                return
+            else:
+                await self._expired_stop_heal_alert(
+                    symbol,
+                    "heal_close_place_failed"
+                    if lookup_state == "absent"
+                    else "heal_close_outcome_unknown",
+                    {
+                        "leg_order_ids": leg_ids,
+                        "entry_signal_id": entry_signal_id,
+                        "client_order_id": client_order_id,
+                        "submit_error": repr(submit_error),
+                        "lookup_state": lookup_state,
+                    },
+                )
+                return
+        await self._register_reprotect_attribution(
+            client,
+            {"entry_signal_id": entry_signal_id, "symbol": symbol, "side": side},
+            order,
+            nested_lookup=False,
+        )
+        await asyncio.to_thread(
+            record_live_control_audit,
+            action=_EXPIRED_STOP_HEAL_AUDIT_ACTION,
+            target_type="account_symbol",
+            target_id=f"{self.account_id}:{symbol}",
+            actor="live-runner",
+            succeeded=True,
+            detail={
+                "account_id": self.account_id,
+                "symbol": symbol,
+                "outcome": "closed_at_market",
+                "entry_signal_id": entry_signal_id,
+                "leg_order_ids": leg_ids,
+                "broker_order_id": _control_order_id(_order_attr(order, "id")),
+                "qty": abs(qty),
+                "side": side,
+                "stop_price": stop_price,
+                "submit_recovered": recovered_submit,
+                "cancelled_orders": cancelled_orders,
+            },
+        )
+        logger.error(
+            "ALERT: Alpaca position %s was unprotected and its recorded stop "
+            "%s was already through the market; closed at market",
+            symbol,
+            stop_price,
+            extra={
+                "data": {
+                    "alert": "expired_entry_stop_reprotect",
+                    "account_id": self.account_id,
+                    "symbol": symbol,
+                    "entry_signal_id": entry_signal_id,
+                    "leg_order_ids": leg_ids,
+                    "broker_order_id": _control_order_id(_order_attr(order, "id")),
+                    "qty": abs(qty),
+                    "side": side,
+                    "stop_price": stop_price,
+                    "cancelled_orders": cancelled_orders,
+                }
+            },
+        )
+
+    def _heal_close_order_matches(
+        self,
+        order: Any,
+        *,
+        symbol: str,
+        side: str,
+        qty: float,
+    ) -> bool:
+        """Whether a ``client_order_id`` lookup answer IS this market close.
+
+        A broker that reuses or mis-keys a client order id can answer the
+        post-failure lookup with an order that is not the close at all -
+        the earlier attempt it already canceled, a re-placed stop that used
+        to share the id. Only a live market order on the reducing side for
+        the position's quantity counts as the close; ``canceled``,
+        ``expired`` and ``rejected`` answers never do, and anything else
+        ambiguous is ``heal_close_outcome_unknown``, never an adoption.
+        """
+        if _order_status(order) in {"canceled", "expired", "rejected"}:
+            return False
+        if "market" not in _order_type(order):
+            return False
+        if _order_symbol(order) not in {"", symbol}:
+            return False
+        wanted = "sell" if side == "sell" else "buy"
+        if _order_side(order) != wanted:
+            return False
+        try:
+            order_qty = parse_optional(_order_attr(order, "qty", None))
+        except MoneyParseError:
+            return False
+        if order_qty is None:
+            return False
+        return math.isclose(
+            abs(order_qty),
+            abs(qty),
+            abs_tol=self.position_qty_tolerance(symbol),
+        )
+
+    async def _find_order_by_client_id(
+        self, client: Any, client_order_id: str
+    ) -> tuple[Any | None, str]:
+        """Resolve a possibly-lost submit by its client order id.
+
+        Returns ``(order, "found")`` when the broker knows the id,
+        ``(None, "absent")`` when it provably does not (a 404 or an empty
+        answer), and ``(None, "unknown")`` when the lookup itself failed -
+        the caller alerts either way and never guesses.
+        """
+        get_by_client = getattr(client, "get_order_by_client_id", None)
+        if not callable(get_by_client):
+            return None, "unknown"
+        try:
+            found = await asyncio.to_thread(get_by_client, client_order_id)
+        except Exception as exc:  # except-kind: money-decision
+            try:
+                from alpaca.common.exceptions import APIError
+
+                is_404 = isinstance(exc, APIError) and getattr(
+                    exc, "status_code", None
+                ) == 404
+            except ImportError:
+                is_404 = False
+            if is_404:
+                return None, "absent"
+            return None, "unknown"
+        if found is None:
+            return None, "absent"
+        return found, "found"
+
+    @staticmethod
+    def _heal_candidate_order_id(item: Any) -> str:
+        """The broker id a lost candidate is known by, for supersede checks."""
+        return str(
+            _control_order_id(_order_attr(item, "id"))
+            or _control_order_id(_order_attr(item, "client_order_id"))
+            or ""
+        )
+
+    @staticmethod
+    def _heal_candidate_coid(parent: Any, item: Any) -> str:
+        """The client order id of the order that carried ``item``.
+
+        A heal re-place is always a top-level submit, so a leg's carrier is
+        its parent order; a top-level candidate carries its own id.
+        """
+        carrier = parent if parent is not None else item
+        return str(_order_attr(carrier, "client_order_id", "") or "")
+
+    @staticmethod
+    def _heal_reprotect_leg_tag(client_order_id: str) -> str | None:
+        """The ``{leg}`` a ``{entry}-reprotect-{leg}`` id was placed to replace.
+
+        ``None`` for ids without the marker or without a parseable entry
+        UUID - the same proof ``_reprotect_entry_candidate`` demands, so a
+        foreign coid that merely contains ``-reprotect`` cannot supersede.
+        """
+        if _reprotect_entry_candidate(client_order_id) is None:
+            return None
+        _head, _sep, tail = client_order_id.partition(
+            _REPROTECT_CLIENT_ORDER_MARKER
+        )
+        tag = tail.lstrip("-").strip()
+        return tag or None
+
+    def _collapse_superseded_heal_candidates(
+        self, found: list[tuple[Any, Any]]
+    ) -> list[tuple[Any, Any]]:
+        """Drop lost candidates a newer re-protect order already replaced.
+
+        Every heal re-place carries ``{entry}-reprotect-{leg}`` naming the
+        order it replaced. When THAT order is itself lost later - an aged
+        cancel, a failed replace - the history listing still holds the
+        whole chain: the original leg, the first re-place, and so on. The
+        newest link is the only one worth healing; keeping the stale ones
+        would either re-place a stop the chain already moved past or
+        refuse the heal as ``ambiguous`` forever on a chain this pass
+        itself created.
+        """
+        if len(found) < 2:
+            return found
+        carried: dict[str, set[int]] = {}
+        for index, (parent, item) in enumerate(found):
+            tag = self._heal_reprotect_leg_tag(
+                self._heal_candidate_coid(parent, item)
+            )
+            if tag is not None:
+                carried.setdefault(tag, set()).add(index)
+        if not carried:
+            return found
+        kept = [
+            candidate
+            for index, candidate in enumerate(found)
+            if not any(
+                other != index
+                for other in carried.get(
+                    self._heal_candidate_order_id(candidate[1]), ()
+                )
+            )
+        ]
+        # A supersede cycle cannot arise from real client order ids (each
+        # re-place names an older order), but if one ever did, refusing as
+        # ambiguous is the fail-closed answer - never collapse to nothing.
+        return kept or found
+
+    def _working_stop_protection_kind(
+        self, working_stop: Any, symbol: str, qty: float
+    ) -> str | None:
+        """Why ``working_stop`` already protects a ``qty`` position, or ``None``.
+
+        The three clauses shared by ``_verify_heal_context``'s informational
+        "protected" answers and ``_heal_working_stop_covers``' ambiguous-
+        candidate pre-check: our own ``-reprotect`` client order id (the
+        leading-UUID proof keeps a foreign order that merely contains
+        ``-reprotect`` from reading as ours), an entry-attributed leg id (a
+        stop the trailing loop amended off a healed order loses the
+        ``-reprotect`` id but stays attributed through the leg-order-id
+        map), or a stop covering the whole position - protection whatever
+        placed it. One owner for the clauses so the two callers cannot
+        drift apart.
+        """
+        coid = str(_order_attr(working_stop, "client_order_id", "") or "")
+        if (
+            _REPROTECT_CLIENT_ORDER_MARKER in coid
+            and _reprotect_entry_candidate(coid) is not None
+        ):
+            return "reprotect"
+        stop_id = _control_order_id(_order_attr(working_stop, "id"))
+        leg_key = _bracket_leg_key(stop_id)
+        if leg_key is not None and (
+            leg_key in self._bracket_leg_order_id_to_signal_id
+        ):
+            return "entry_attributed"
+        try:
+            stop_qty = parse_optional(_order_attr(working_stop, "qty", None))
+        except MoneyParseError:
+            stop_qty = None
+        if (
+            stop_qty is not None
+            and stop_qty > 0
+            and stop_qty >= abs(qty) - self.position_qty_tolerance(symbol)
+        ):
+            return "position_covering"
+        return None
+
+    async def _heal_working_stop_covers(
+        self,
+        client: Any,
+        symbol: str,
+        position: tuple[float, str],
+    ) -> bool:
+        """Whether a working stop already protects ``position``.
+
+        The read-only half of ``_verify_heal_context``'s protected check,
+        for callers that must answer it BEFORE picking a single candidate:
+        our own re-protect client order id, an entry-attributed leg id, or
+        a stop covering the whole position all count.
+        """
+        qty, side = position
+        try:
+            working = await self._working_book_on_symbol(client, symbol)
+        except Exception:  # except-kind: money-decision
+            return False
+        working_stop = self._find_working_stop_order(working, symbol, side)
+        if working_stop is None:
+            return False
+        return (
+            self._working_stop_protection_kind(working_stop, symbol, qty)
+            is not None
+        )
+
+    async def _heal_lost_stop(
+        self,
+        client: Any,
+        symbol: str,
+        position: tuple[float, str],
+        found: list[tuple[Any, Any]],
+    ) -> None:
+        """Re-place one symbol's lost protective stop, or close at market.
+
+        Every ambiguity fails closed to an alert: more than one candidate
+        that no newer re-protect order supersedes, a working stop that is
+        not ours, an exit already in flight, a pending re-protection
+        marker, or a ledger that does not prove a single open deployment
+        lot. Only a single, provably ours, unprotected, ledger-matching
+        lost stop gets a GTC replacement at its recorded level - or a
+        market close when that level is already through the market.
+        """
+        qty, side = position
+        found = self._collapse_superseded_heal_candidates(found)
+        leg_ids = sorted(
+            {
+                str(
+                    _control_order_id(_order_attr(leg, "id"))
+                    or _control_order_id(_order_attr(leg, "client_order_id"))
+                    or "?"
+                )
+                for _parent, leg in found
+            }
+        )
+        if len(found) != 1:
+            if await self._heal_working_stop_covers(client, symbol, position):
+                logger.info(
+                    "Alpaca protective-stop maintenance: %s is already "
+                    "protected; %d lost candidates need no heal",
+                    symbol,
+                    len(found),
+                    extra={
+                        "data": {
+                            "account_id": self.account_id,
+                            "symbol": symbol,
+                            "leg_order_ids": leg_ids,
+                        }
+                    },
+                )
+                return
+            await self._expired_stop_heal_alert(
+                symbol,
+                "ambiguous_lost_stop_orders",
+                {"leg_order_ids": leg_ids, "candidate_count": len(found)},
+            )
+            return
+        parent, leg = found[0]
+        status, ctx = await self._verify_heal_context(
+            client, symbol, position, parent=parent, item=leg
+        )
+        if status != "ok" or ctx is None:
+            return
+        entry_signal_id = ctx["entry_signal_id"]
+        leg_key = (
+            _control_order_id(_order_attr(leg, "id"))
+            or _control_order_id(_order_attr(leg, "client_order_id"))
+            or "unknown"
+        )
+        stop_price = _usable_stop_price(leg)
+        if stop_price is not None:
+            decision = await self._heal_price_decision(
+                symbol, side, stop_price, leg_order_ids=leg_ids
+            )
+            if decision == "close":
+                await self._heal_close_at_market(
+                    client,
+                    symbol,
+                    position,
+                    entry_signal_id,
+                    stop_price,
+                    leg_key,
+                    leg_order_ids=leg_ids,
+                )
+                return
+            if decision is None:
+                return
+        request = await self._build_reprotect_request(
+            symbol,
+            qty,
+            side,
+            leg,
+            leg_key=leg_key,
+            entry_signal_id=entry_signal_id,
+        )
+        if request is None:
+            return
+        await self._submit_reprotect_stop(
+            client,
+            symbol,
+            position,
+            entry_signal_id,
+            leg_ids,
+            request,
+            stop_price,
+            outcome="stop_replaced",
+        )
+
+    @staticmethod
+    def _protection_group_members(parent: Any, order: Any) -> list[Any]:
+        """Every order the broker cancels together with ``order``.
+
+        Alpaca cancels the remaining open orders in an OCO group when any
+        one of them is canceled, so a bracket/OCO stop leg never leaves
+        alone: its siblings - and an ``oco`` parent, which IS the
+        take-profit order - go with it. ``parent`` is ``None`` for a
+        standalone protective order, whose group is itself.
+        """
+        members = [order]
+        if parent is None:
+            return members
+        members.extend(_order_legs(parent))
+        if _order_class_text(parent) == "oco":
+            members.append(parent)
+        return members
+
+    @staticmethod
+    def _group_take_profit_prices(
+        members: list[Any],
+        order: Any,
+        side: str,
+        working_ids: set[str],
+    ) -> list[float]:
+        """Recorded take-profit prices of the group's still-resting siblings.
+
+        A sibling counts only when it is a non-stop order on the position's
+        reducing side, still working in the fresh book (a sibling that
+        already left needs no re-place), and carries a readable limit
+        price. More than one candidate is ambiguous - the caller alerts
+        rather than guess which exit target to restore.
+        """
+        prices: set[float] = set()
+        for member in members:
+            if member is order or "stop" in _order_type(member):
+                continue
+            if _order_side(member) != side:
+                continue
+            member_id = _control_order_id(_order_attr(member, "id"))
+            if member_id is None or member_id not in working_ids:
+                continue
+            if _order_status(member) in _TERMINAL_ORDER_STATUSES:
+                continue
+            try:
+                price = parse_optional(_order_attr(member, "limit_price", None))
+            except MoneyParseError:
+                continue
+            if price is not None:
+                prices.add(price)
+        return sorted(prices)
+
+    async def _replace_expiring_stop(
+        self,
+        client: Any,
+        symbol: str,
+        position: tuple[float, str],
+        found: list[tuple[Any, Any]],
+    ) -> None:
+        """Cancel-then-replace a working stop inside the aged-cancel window.
+
+        The replacement is placed only after the old order provably left the
+        book: two same-quantity stops would each reserve the position and the
+        second becomes an orphan the moment the first fills. The canceled id
+        is remembered so a failed replacement is itself heal-eligible on the
+        next pass rather than reading as an operator cancel. Any failure
+        alerts; once the cancel has landed, a failed replacement restores a
+        stop at the recorded level - and if THAT restore fails too, the
+        position really is naked, which is why every step alerts.
+        """
+        leg_ids = sorted(
+            {
+                str(
+                    _control_order_id(_order_attr(item, "id"))
+                    or _control_order_id(_order_attr(item, "client_order_id"))
+                    or "?"
+                )
+                for _parent, item in found
+            }
+        )
+        if len(found) != 1:
+            await self._expired_stop_heal_alert(
+                symbol,
+                "ambiguous_expiring_stop_orders",
+                {"leg_order_ids": leg_ids, "candidate_count": len(found)},
+            )
+            return
+        parent, order = found[0]
+        order_id = _control_order_id(_order_attr(order, "id"))
+        if order_id is None:
+            await self._expired_stop_heal_alert(
+                symbol,
+                "unreadable_order_id",
+                {"leg_order_ids": leg_ids},
+            )
+            return
+        status, ctx = await self._verify_heal_context(
+            client,
+            symbol,
+            position,
+            parent=parent,
+            item=order,
+            ignore_working_ids=frozenset({order_id}),
+        )
+        if status != "ok" or ctx is None:
+            return
+        # The candidate itself must still be resting in the fresh book.
+        still_working = any(
+            _control_order_id(_order_attr(candidate, "id")) == order_id
+            for book_order in ctx["working"]
+            for candidate in (book_order, *_order_legs(book_order))
+        )
+        if not still_working:
+            return
+        # B1: the stop may be one leg of a bracket/OCO protection group.
+        # Canceling it cancels EVERY remaining order in the group at the
+        # broker - including the take-profit - so the replacement must
+        # re-place the whole pair as one ``oco`` order, and the departure
+        # wait below must cover every group member, not just the stop: a
+        # still-``pending_cancel`` sibling keeps reserving the quantity and
+        # would get the replacement (and the restore) rejected.
+        members = self._protection_group_members(parent, order)
+        group_ids = {
+            member_id
+            for member in members
+            if (member_id := _control_order_id(_order_attr(member, "id")))
+            is not None
+        }
+        working_ids = {
+            book_id
+            for book_order in ctx["working"]
+            for candidate in (book_order, *_order_legs(book_order))
+            if (book_id := _control_order_id(_order_attr(candidate, "id")))
+            is not None
+        }
+        tp_candidates = self._group_take_profit_prices(
+            members, order, position[1], working_ids
+        )
+        if len(tp_candidates) > 1:
+            await self._expired_stop_heal_alert(
+                symbol,
+                "ambiguous_protection_group",
+                {"leg_order_ids": leg_ids},
+            )
+            return
+        take_profit_price = tp_candidates[0] if tp_candidates else None
+        # B2: never cancel a working stop into a through-market print, a
+        # closed session, or on a quote we cannot trust. The replacement at
+        # the same level would be rejected - or fill at once - where the
+        # resting order would simply have triggered at the open. Unlike the
+        # lost-stop path there is no naked position to protect here, so an
+        # unusable quote defers too - INFO, or WARNING once per order when
+        # the gap is structural (crypto): the place-anyway rule in
+        # ``_heal_price_decision`` is for naked positions only, and there are
+        # days of lead left before the aged cancel - a later pass re-decides.
+        stop_price = _usable_stop_price(order)
+        if stop_price is None:
+            return
+        defer_reason: str | None = None
+        bid, ask, quote_unusable = await self._heal_usable_quote(symbol)
+        if quote_unusable is not None:
+            defer_reason = f"no usable quote ({quote_unusable})"
+        elif (position[1] == "sell" and stop_price >= bid) or (
+            position[1] == "buy" and stop_price <= ask
+        ):
+            defer_reason = "recorded stop is through the market"
+        elif self._heal_market_state(symbol) != "open":
+            defer_reason = "venue session is not open"
+        if defer_reason is not None:
+            extra_data = {
+                "account_id": self.account_id,
+                "symbol": symbol,
+                "order_id": order_id,
+                "defer_reason": defer_reason,
+            }
+            # A quote that is STRUCTURALLY unavailable - crypto, where
+            # ``get_quote`` is stock-only - can never feed this symbol's
+            # checks, so the deferral repeats every pass until Alpaca's
+            # aged cancel, after which the lost-stop heal re-places at the
+            # recorded level: up to one maintenance interval with no
+            # working stop. That gap is designed, but it must not stay
+            # silent: WARNING once per order, INFO after.
+            warn_structural = (
+                quote_unusable is not None
+                and self._heal_quote_gap_is_structural(symbol)
+                and order_id not in self._heal_replace_quote_warned
+            )
+            if warn_structural:
+                self._heal_replace_quote_warned.add(order_id)
+                logger.warning(
+                    "Alpaca protective-stop maintenance: deferring "
+                    "replacement of working stop %s on %s (%s); the quote "
+                    "feed is structurally unavailable for this asset "
+                    "class, so the replace can never run - the stop is "
+                    "re-placed only after Alpaca's aged cancel through "
+                    "the lost-stop heal, a gap of up to one maintenance "
+                    "interval",
+                    order_id,
+                    symbol,
+                    defer_reason,
+                    extra={"data": extra_data},
+                )
+            else:
+                logger.info(
+                    "Alpaca protective-stop maintenance: deferring "
+                    "replacement of working stop %s on %s (%s); the "
+                    "aged-cancel lead leaves days",
+                    order_id,
+                    symbol,
+                    defer_reason,
+                    extra={"data": extra_data},
+                )
+            return
+        # Durable intent BEFORE the cancel: ``_heal_replaced_order_ids`` is
+        # in-memory, so a crash while the cancel call is in flight (cancel
+        # applied, response never processed) would otherwise leave the
+        # canceled order reading as an unproven operator cancel on the next
+        # process - alerted forever, never healed. An intent for a cancel
+        # that never happened is harmless: the order still works, and the
+        # intent only matters once that order id reads ``canceled``.
+        await asyncio.to_thread(
+            record_live_control_audit,
+            action=_EXPIRED_STOP_REPLACE_CANCEL_ACTION,
+            target_type="alpaca_order",
+            target_id=order_id,
+            actor="live-runner",
+            succeeded=True,
+            detail={
+                "account_id": self.account_id,
+                "symbol": symbol,
+                "leg_order_ids": leg_ids,
+            },
+        )
+        try:
+            await self._cancel_one(client, order_id)
+        except Exception as exc:  # except-kind: money-decision
+            if await self._cancel_already_gone(client, order_id):
+                return
+            await self._expired_stop_heal_alert(
+                symbol,
+                "replace_cancel_failed",
+                {"leg_order_ids": leg_ids, "error": repr(exc)},
+            )
+            return
+        # Every id the broker canceled with the group is ours: a canceled
+        # sibling stop leg must read as our replace cancel on the next scan,
+        # never as an unproven operator cancel.
+        self._heal_replaced_order_ids.update(group_ids)
+        for _attempt in range(3):
+            try:
+                remaining = await self._working_book_on_symbol(client, symbol)
+            except Exception as exc:  # except-kind: money-decision
+                await self._expired_stop_heal_alert(
+                    symbol,
+                    "replace_cancel_pending",
+                    {"leg_order_ids": leg_ids, "error": repr(exc)},
+                )
+                return
+            still_grouped = {
+                book_id
+                for book_order in remaining
+                for candidate in (book_order, *_order_legs(book_order))
+                if (
+                    book_id := _control_order_id(
+                        _order_attr(candidate, "id")
+                    )
+                )
+                is not None
+            } & group_ids
+            if not still_grouped:
+                break
+            await asyncio.sleep(0.5)
+        else:
+            await self._expired_stop_heal_alert(
+                symbol,
+                "replace_cancel_pending",
+                {"leg_order_ids": leg_ids},
+            )
+            return
+        # The position may have moved while the cancel settled; re-read it.
+        # The old stop is already gone, so an unreadable quantity is a
+        # possibly-naked position - alert, never return silently.
+        try:
+            qty = await self._symbol_position_qty(symbol)
+        except Exception as exc:  # except-kind: money-decision
+            await self._expired_stop_heal_alert(
+                symbol,
+                "replace_position_unreadable",
+                {"leg_order_ids": leg_ids, "error": repr(exc)},
+            )
+            return
+        if qty is None or _is_flat(qty):
+            return
+        position = (qty, "sell" if qty > 0 else "buy")
+        nested_lookup = False
+        if take_profit_price is not None:
+            # Stop AND take-profit go back as ONE ``oco`` order through the
+            # #350 builder: two standalone orders would each reserve the
+            # position and the second would be refused - and a lone stop
+            # would silently drop the exit target the bracket carried.
+            stop_limit_price = None
+            if _order_type(order) == "stop_limit":
+                try:
+                    stop_limit_price = parse_optional(
+                        _order_attr(order, "limit_price", None)
+                    )
+                except MoneyParseError:
+                    stop_limit_price = None
+            request = self._exit_protection_request(
+                {
+                    "symbol": symbol,
+                    "side": position[1],
+                    "stop_price": stop_price,
+                    "stop_limit_price": stop_limit_price,
+                    "take_profit_price": take_profit_price,
+                    "entry_signal_id": ctx["entry_signal_id"],
+                },
+                abs(qty),
+                signal_id=order_id,
+            )
+            outcome = "oco_replaced_before_aged_cancel"
+            nested_lookup = True
+        else:
+            request = await self._build_reprotect_request(
+                symbol,
+                qty,
+                position[1],
+                order,
+                leg_key=order_id,
+                entry_signal_id=ctx["entry_signal_id"],
+            )
+            outcome = "stop_replaced_before_aged_cancel"
+        if request is None:
+            return
+        placed = await self._submit_reprotect_stop(
+            client,
+            symbol,
+            position,
+            ctx["entry_signal_id"],
+            leg_ids,
+            request,
+            stop_price,
+            outcome=outcome,
+            take_profit_price=take_profit_price,
+            nested_lookup=nested_lookup,
+        )
+        if not placed:
+            if take_profit_price is not None:
+                # ``_restore_stop`` puts only the stop back: the bracket's
+                # exit target is gone for good and gets its own reason.
+                await self._expired_stop_heal_alert(
+                    symbol,
+                    "take_profit_dropped",
+                    {
+                        "leg_order_ids": leg_ids,
+                        "entry_signal_id": ctx["entry_signal_id"],
+                        "take_profit_price": take_profit_price,
+                    },
+                )
+            if stop_price is not None:
+                # The old order is already canceled; put *some* stop back at
+                # the recorded level rather than leaving the position naked.
+                await self._restore_stop(client, symbol, stop_price)
+
+    async def _alert_unproven_canceled_stop(
+        self,
+        client: Any,
+        symbol: str,
+        position: tuple[float, str],
+        found: list[tuple[Any, Any]],
+    ) -> None:
+        """Alert on a canceled protective order that is not provably aged-out.
+
+        Never heals: an operator cancel and one of our own cancels look
+        identical in the listing, so the only safe action is one deduped
+        alert - and only when the position is otherwise bare (no working
+        stop, no exit in flight, no pending re-protection marker) and the
+        ledger still proves the position is an open deployment lot. A cancel
+        the exit flow or a sibling fill explains stays silent.
+        """
+        _qty, side = position
+        leg_ids = sorted(
+            {
+                str(
+                    _control_order_id(_order_attr(item, "id"))
+                    or _control_order_id(_order_attr(item, "client_order_id"))
+                    or "?"
+                )
+                for _parent, item in found
+            }
+        )
+        try:
+            working = await self._working_book_on_symbol(client, symbol)
+        except Exception:  # except-kind: money-decision
+            return
+        if self._find_working_stop_order(working, symbol, side) is not None:
+            return
+        if self._find_exit_in_flight_order(working, symbol, side) is not None:
+            return
+        pending_marker = await self._pending_exit_reprotection(
+            symbol, leg_order_ids=leg_ids
+        )
+        if pending_marker is not False:
+            return
+        status, ctx = await self._heal_ledger_context(
+            symbol, position[0], leg_order_ids=leg_ids
+        )
+        if status != "ok" or ctx is None:
+            return
+        raw_coid = ""
+        for parent, item in found:
+            raw_coid = str(
+                _order_attr(
+                    parent if parent is not None else item,
+                    "client_order_id",
+                    "",
+                )
+                or ""
+            )
+            if raw_coid:
+                break
+        verified = await self._verified_reprotect_entry(
+            _reprotect_entry_candidate(raw_coid)
+        )
+        entry_candidates = ctx["entry_candidates"]
+        if verified is not None and verified in entry_candidates:
+            entry_signal_id = verified
+        elif len(entry_candidates) == 1:
+            entry_signal_id = next(iter(entry_candidates))
+        else:
+            return
+        await self._expired_stop_heal_alert(
+            symbol,
+            "canceled_stop_unproven",
+            {
+                "leg_order_ids": leg_ids,
+                "entry_signal_id": entry_signal_id,
+            },
+        )
+
     async def list_protective_stops(self) -> list[ProtectiveStop]:
         """Working plain stop orders on the reducing side of each open position.
 
@@ -6161,9 +9981,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # A symbol with an unreadable stop candidate is ambiguous: listing its
         # readable stops would let trailing amend one while the malformed one
         # stays put. Zero listed stops is the fail-closed answer.
-        return [
+        result = [
             stop for stop in stops.values() if stop.symbol not in unreadable_symbols
         ]
+        return result
 
     async def _list_filled_parents_with_held_legs(
         self, client: Any, symbols: set[str] | None
@@ -6252,12 +10073,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
     @staticmethod
     def _parents_with_resting_legs(orders: Any) -> list[Any]:
-        """Filled bracket parents that still have a bracket leg resting at the broker."""
+        """Filled bracket parents that still have a leg the sweeps cannot call gone."""
         return [
             order
             for order in orders
             if _order_status(order) == "filled"
-            and any(_order_status(leg) in _RESTING_LEG_STATUSES for leg in _order_legs(order))
+            and any(
+                _order_status(leg) not in _SWEEP_GONE_LEG_STATUSES
+                for leg in _order_legs(order)
+            )
         ]
 
     async def _list_orders_status_all(
@@ -6348,16 +10172,21 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
         A leg in ``pending_cancel`` still rests: its cancel has not settled and it can
         still fill, so a sweep that dropped it would report a clean book while the leg
-        was still reserving quantity (#198). A leg whose cancel did settle says so in
-        the listing and is not resting. Each leg comes back with the parent it rests
-        under, so a caller can resolve a symbol the leg itself does not carry.
+        was still reserving quantity (#198). Paper keeps an accepted cancel's leg
+        listed as ``new`` until it settles (#322), and a leg can read ``new`` in the
+        nested listing after reading ``held`` in the open one - a single poll is not
+        atomic (#574) - so every status outside ``_SWEEP_GONE_LEG_STATUSES``
+        counts as resting, ``done_for_day`` and an unreadable ``""`` included,
+        and only a sweep-gone leg is dropped. Each leg comes back with the
+        parent it rests under, so a caller can resolve a symbol the leg itself
+        does not carry.
         """
         parents = await self._list_filled_parents_with_held_legs(client, symbols)
         return [
             _RestingLeg(leg=leg, parent=parent)
             for parent in parents
             for leg in _order_legs(parent)
-            if _order_status(leg) in _RESTING_LEG_STATUSES
+            if _order_status(leg) not in _SWEEP_GONE_LEG_STATUSES
         ]
 
     async def _list_working_book(
@@ -6391,9 +10220,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         by id: the lookup above was scoped to this symbol's parents, so a leg it
         returns belongs here even when its id cannot be read - and dropping it
         would let the flatten close over a protection nobody verified.
+
+        Both comparisons run on ``crypto_pair_key``: the book spells a crypto
+        order ``BTC/USD`` while *symbol* is the pair key ``BTCUSD``, so a
+        raw-name compare reads an empty book - the protective stop is never
+        cancelled and the close is refused for the quantity it still reserves.
         """
+        wanted_key = crypto_pair_key(symbol)
         open_orders = await self._list_open_orders(client)
-        legs = await self._list_resting_legs(client, symbols={symbol})
+        legs = await self._list_resting_legs(
+            client, symbols=_order_lookup_symbols(symbol)
+        )
         orders = self._merge_held_legs(open_orders, legs)
         leg_symbols = {
             leg_id: _order_symbol(resting.leg) or _order_symbol(resting.parent)
@@ -6412,7 +10249,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 or leg_symbols_by_object.get(id(order))
                 or leg_symbols.get(order_id or "", "")
             )
-            if resolved == symbol:
+            if crypto_pair_key(resolved) == wanted_key:
                 on_symbol.append(order)
         return on_symbol
 
@@ -6469,9 +10306,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         get_order = getattr(client, "get_order_by_id", None)
         if not callable(get_order):
             return False
+        # Fail closed: a read that raises proves nothing.
         try:
             order = await asyncio.to_thread(get_order, order_id)
-        except Exception:  # fail closed: a read that raises proves nothing  # except-kind: money-decision
+        except Exception:  # except-kind: money-decision
             return False
         if _order_status(order) not in _GONE_WITHOUT_EXECUTING:
             return False
@@ -6507,7 +10345,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             raise RuntimeError("Alpaca client cannot replace an order by id")
         async with self._order_book_lock():
             replaced = await asyncio.to_thread(
-                replace, stop.order_id, order_data=ReplaceOrderRequest(stop_price=price)
+                replace,
+                stop.order_id,
+                # Carry the original client order id through the replace: a
+                # fresh one would drop the ``-reprotect`` attribution marker
+                # and every later pass would read our own stop as foreign.
+                order_data=ReplaceOrderRequest(
+                    stop_price=price,
+                    client_order_id=stop.client_order_id or None,
+                ),
             )
         new_order_id = _control_order_id(_order_attr(replaced, "id"))
         confirmed_price = parse_optional(_order_attr(replaced, "stop_price", None))
@@ -6554,6 +10400,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             side=stop.side,
             stop_price=confirmed_price,
             qty=stop.qty,
+            client_order_id=str(
+                _order_attr(replaced, "client_order_id", "")
+                or stop.client_order_id
+                or ""
+            ),
         )
 
     async def get_positions(self) -> list[dict[str, Any]]:
@@ -6662,7 +10513,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             raw_fill_ts, getattr(order, "filled_at", None), getattr(order, "updated_at", None)
         )
         execution_id = str(getattr(data, "execution_id", "") or "")
-        dedupe_key = _alpaca_fill_dedupe_key(
+        dedupe_key = ledger_writer.alpaca_fill_dedupe_key(
             # Empty on purpose: see the docstring - the leg's id and cumulative quantity are the
             # identity a reconciliation pass can reproduce without an execution id.
             execution_id="",
@@ -6705,8 +10556,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 },
             )
             return
-        persisted_qty = await asyncio.to_thread(
-            record_live_broker_side_close_fill,
+        persisted_qty = await ledger_writer.record_broker_close(
+            record_live_broker_side_close_fill=record_live_broker_side_close_fill,
             parent_signal_id=parent_signal_id,
             close_reason=_bracket_leg_close_reason(order),
             filled_qty=filled_qty,
@@ -6783,16 +10634,48 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
     async def _persist_execution_fill(
         self,
         execution: LiveExecution,
-        broker_cumulative_filled_qty: float,
+        cumulative_filled_qty: float | None,
     ) -> float:
-        if broker_cumulative_filled_qty > 0.0:
-            return await asyncio.to_thread(
-                save_live_execution_up_to_cumulative,
+        # ``cumulative_filled_qty`` is the broker's stated order cumulative,
+        # ``None`` when the order carried none: only absence takes the plain
+        # insert; a stated non-finite or non-positive cumulative is refused
+        # inside ``record_fill`` (fail closed, logged at ERROR).
+        return (
+            await ledger_writer.record_fill(
                 execution,
-                broker_cumulative_filled_qty,
+                cumulative_filled_qty=cumulative_filled_qty,
+                save_live_execution=save_live_execution,
+                save_live_execution_up_to_cumulative=(
+                    save_live_execution_up_to_cumulative
+                ),
+                account_id=self.account_id,
             )
-        persisted = await asyncio.to_thread(save_live_execution, execution)
-        return execution.filled_qty if persisted else 0.0
+        ).persisted_qty
+
+    async def _watchdog_signal_owned_by_this_account(self, signal_uuid: UUID) -> bool:
+        """Whether ``signal_uuid`` belongs to a deployment on this account (#524).
+
+        The stream watchdog's marker alert is account-scoped: a terminal
+        update can name a UUID that belongs to another account's deployment
+        (the same cross-account gap #429 closed for fills). An unresolvable
+        account fails closed - no alert - matching the metadata read's own
+        failure handling below.
+        """
+        try:
+            signal_account_id = await asyncio.to_thread(
+                get_live_signal_account_id, str(signal_uuid)
+            )
+        except Exception as exc:  # except-kind: money-decision
+            logger.debug(
+                "Alpaca exit re-protection watchdog could not resolve the "
+                "account of signal %s: %r",
+                signal_uuid,
+                exc,
+            )
+            return False
+        return signal_account_id is not None and str(signal_account_id) == str(
+            self.account_id
+        )
 
     async def _maybe_watchdog_exit_reprotection(self, data: Any) -> None:
         """Alert on a terminal update of an exit order whose marker pends.
@@ -6820,6 +10703,12 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         try:
             signal_uuid = UUID(str(client_order_id))
         except (TypeError, ValueError, AttributeError):
+            return
+        # #524: the marker alert is account-scoped. A terminal update can name
+        # a UUID that belongs to another account's deployment (the same
+        # cross-account gap #429 closed for fills); resolve the signal's
+        # account before reading its re-protection metadata or alerting.
+        if not await self._watchdog_signal_owned_by_this_account(signal_uuid):
             return
         try:
             metadata = await asyncio.to_thread(
@@ -6939,30 +10828,25 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         alert. In-memory only: a flatten fill delivered after a restart
         still alerts (fail-closed).
         """
-        # Once per broker order id across BOTH flag sets: an order already
-        # flagged unattributed must not be re-flagged as a flatten (and vice
-        # versa) on a redelivery.
-        if (
-            broker_order_id in self._flatten_fills_flagged
-            or broker_order_id in self._flagged_reprotect_order_ids
-        ):
+        # Once per flag key across every reconciliation cause: an order already
+        # flagged foreign/unattributed/flatten must not be re-flagged under a
+        # different cause on a redelivery.
+        if broker_order_id in self._reconciliation_flagged_ids:
             return
         symbol = _order_symbol(order)
-        flag_live_ledger_reconciliation(
+        ledger_writer.flag_reconciliation(
             account_id=self.account_id,
             symbol=symbol,
-            cause="alpaca_flatten_fill",
+            cause=LedgerReconciliationCause.ALPACA_FLATTEN_FILL,
             detail={
                 "client_order_id": str(client_order_id or ""),
                 "broker_order_id": broker_order_id,
                 "order_type": _order_type(order),
                 "event": event,
             },
+            flag_live_ledger_reconciliation=flag_live_ledger_reconciliation,
         )
-        self._flatten_fills_flagged.add(broker_order_id)
-        # Also mark the shared unattributed-flag set: a redelivery that can
-        # no longer match the flatten id must not escalate to the ERROR.
-        self._flagged_reprotect_order_ids.add(broker_order_id)
+        self._reconciliation_flagged_ids.add(broker_order_id)
         logger.warning(
             "Alpaca flatten fill for %s (order %s) classified for ledger "
             "reconciliation; the broker position is flat",
@@ -7045,22 +10929,23 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 )
                 return
 
-            # A UUID client order id that names no persisted signal is not a
-            # signal fill we may book: Alpaca gives each OCO leg its own
-            # UUID-shaped client order id, so a re-placed stop leg whose id
-            # registration was lost arrives here looking exactly like a signal
-            # fill. Persisting it would write an execution against a signal
-            # that does not exist; flag the account for reconciliation instead
-            # (#277's never-guess rule).
-            signal_metadata = await asyncio.to_thread(
-                get_live_signal_metadata, str(signal_uuid)
+            # #429: a fill is booked only against a signal that exists AND
+            # belongs to a deployment on this account. Alpaca gives each OCO
+            # leg its own UUID-shaped client order id, so a re-placed stop leg
+            # whose id registration was lost - or a foreign process's order on
+            # the same account - arrives here naming a signal that is unknown
+            # or another account's. Persisting it would write an execution
+            # against a signal this account does not own; flag the account for
+            # reconciliation instead (#277's never-guess rule).
+            signal_account_id = await asyncio.to_thread(
+                get_live_signal_account_id, str(signal_uuid)
             )
-            if not isinstance(signal_metadata, dict):
-                # A flatten fill can reach here before its broker order id
-                # was remembered (the stream runs on its own loop): the
-                # in-flight marker classifies it instead of the unattributed
-                # ERROR (#350 review - the decision is "never ERROR").
-                if self._flatten_in_flight_match(order):
+            if signal_account_id is None or str(signal_account_id) != str(self.account_id):
+                # Only a fill whose client order id names NO signal can be the
+                # flatten fill that outran its remembered broker order id; a
+                # signal that exists on another account is foreign and keeps
+                # the ERROR even when the marker's symbol/side match (#429).
+                if signal_account_id is None and self._flatten_in_flight_match(order):
                     self._record_flatten_fill(
                         order,
                         broker_order_id=broker_order_id,
@@ -7068,11 +10953,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                         event=event,
                     )
                     return
-                self._flag_reprotect_fill_unattributed(
+                self._alert_foreign_order_fill(
                     order,
-                    client_order_id,
-                    broker_order_id,
-                    cause="alpaca_unattributed_order_fill",
+                    client_order_id=client_order_id,
+                    broker_order_id=broker_order_id,
                 )
                 return
 
@@ -7102,8 +10986,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
             event_filled_qty = parse_optional(filled_qty_value)
             filled_qty = 0.0 if event_filled_qty is None else event_filled_qty
-            # alpaca-py has no commission field on TradeUpdate or Order; a crypto fee is posted end
-            # of day and backfilled, so here it is unknown unless it is a known zero (#124).
+            # alpaca-py has no commission field on TradeUpdate or Order; a crypto fee is only
+            # known once its ``CFEE`` activity posts (in delayed batches) and is backfilled,
+            # so here it is unknown unless it is a known zero (#124).
             commission = _known_commission(order)
             raw_fill_ts = getattr(data, "timestamp", None)
             fill_ts = _broker_fill_timestamp(
@@ -7111,7 +10996,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
 
             execution_id = str(getattr(data, "execution_id", "") or "")
-            dedupe_key = _alpaca_fill_dedupe_key(
+            dedupe_key = ledger_writer.alpaca_fill_dedupe_key(
                 execution_id=execution_id,
                 broker_order_id=broker_order_id,
                 event=event,
@@ -7168,7 +11053,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 requested_qty=_requested_order_qty(order),
             )
             persisted_qty = await self._persist_execution_fill(
-                execution, broker_cumulative_filled_qty
+                execution, cumulative_filled_qty
             )
             logger.info(
                 (

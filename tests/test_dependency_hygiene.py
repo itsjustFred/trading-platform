@@ -31,7 +31,7 @@ def test_requires_python_is_capped_below_313() -> None:
     assert "<3.13" in spec, (
         "requires-python must stay capped below 3.13: 3.13 is not a tested "
         "interpreter (CI matrix, mypy python_version and ruff target are all "
-        "3.12) and viewer/main.py's ThreadPoolExecutor mirror validates "
+        "3.12) and viewer/state.py's ThreadPoolExecutor mirror validates "
         "sys.version_info == (3, 12) exactly"
     )
 

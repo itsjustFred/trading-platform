@@ -14,7 +14,7 @@ def step_one_developer_prompt(*, requested_engine: str | None) -> str:
     engine_line = (
         f"Wenn ein Framework explizit vorgegeben wurde, dokumentiere es in '## Framework-Empfehlung' als {requested_engine}."
         if requested_engine
-        else "Füge einen Abschnitt '## Framework-Empfehlung' mit genau einem Framework aus vectorbt, pynecore oder lean hinzu."
+        else "Füge einen Abschnitt '## Framework-Empfehlung' mit genau einem Framework aus native, pynecore oder lean hinzu."
     )
     return (
         "Du bist The Analyst. Antworte ausschliesslich mit Markdown, ohne Erklaerungen ausserhalb der Dokumentation. "
@@ -71,13 +71,13 @@ def step_two_user_prompt(
 
 def step_three_developer_prompt(*, system_prompt: str, engine: str) -> str:
     engine_guidance = (
-        "Fuer vectorbt muss generate_signals(df, params) IMMER exakt das 4-Tupel "
+        "Fuer native muss generate_signals(df, params) IMMER exakt das 4-Tupel "
         "(entries, exits, indicators_dict, drawings) zurueckgeben - auch wenn keine "
         "Drawings erzeugt werden, ist drawings dann eine leere Liste. Ein 3-Tupel "
         "verletzt den Platform-Contract. drawings ist eine Liste von Dicts mit "
         "type ('marker' oder 'line'), time und optional position/shape/color/text. "
         "Alle logikrelevanten Entry-/Exit-/Stop-/Trailing-Indikatoren muessen in indicators_dict landen."
-        if engine == "vectorbt"
+        if engine == "native"
         else (
             "Halte dich strikt an den Contract des gewaehlten Frameworks. Wenn pynecore genutzt wird, liefere bei Bedarf "
             "zusaetzlich build_trade_context(df, params) und optional build_drawings(df, params, trades, symbol), "
@@ -112,7 +112,7 @@ def step_three_user_prompt(
         )
     return (
         "Schreibe nun den vollstaendigen Python Code (mit imports). Die Hauptfunktion MUSS `entries, exits, indicators_dict, drawings` "
-        "liefern, wenn das Framework vectorbt ist: exakt vier Rueckgabe-Werte, wobei `drawings` (Liste von Marker-/Line-Dicts) "
+        "liefern, wenn das Framework native ist: exakt vier Rueckgabe-Werte, wobei `drawings` (Liste von Marker-/Line-Dicts) "
         "leer sein darf, aber nie weggelassen werden darf. "
         "Halte dich strikt an die Logik im Markdown.\n"
         f"Framework: {engine}\n\n"

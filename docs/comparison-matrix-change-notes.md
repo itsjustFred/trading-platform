@@ -9,15 +9,14 @@ committed comparison cases, plus the remaining limitations.
 ## #228 — MT5 importers store fees as a positive cost
 
 - Changed behavior, protected files:
-  - `validation/importers/mt5_xlsx.py`, `validation/importers/mt5_html.py`:
+  - `validation/importers/mt5_xlsx.py` and the then-current HTML importer:
     `fees = -(Kommission + Swap)` (MT5 signs costs negative), so `fees` is a
     positive cost, a net swap credit a negative fee, and `net_pnl = pnl - fees`
     no longer adds costs to the net. `meta.commission` / `meta.swap` keep the raw
     signed MT5 values. An unparsable fee cell counts as 0 like an empty cell
     (pre-existing behaviour, maintainer decision: no fee-cell guard).
-  - Tests: `tests/validation/test_mt5_xlsx_importer.py`,
-    `tests/validation/test_mt5_html_importer.py`,
-    `tests/validation/test_golden_reconciliation.py` (now also pins the goldens'
+  - Tests: `tests/validation/test_mt5_xlsx_importer.py`, the then-current HTML
+    importer tests, and `tests/validation/test_golden_reconciliation.py` (now also pins the goldens'
     money fields to a fresh import of the tracked reports).
 - Why: before, every MT5 cost was added to the trade net instead of subtracted.
 - Before/after: Σ trade `net_pnl` of the three committed goldens now equals MT5
@@ -45,7 +44,7 @@ committed comparison cases, plus the remaining limitations.
   - `tests/strategies/test_risk_parity.py`: new parametrized test
     `test_trade_gate_ignores_the_rebalance_day_close` — a same-day SPY jump
     does not trade, the previous-session jump does.
-  - `strategy-comparisons/risk_parity/risk_parity_reference.json`:
+  - `strategies/risk_parity/reference/risk_parity_reference.json`:
     regenerated on yfinance data (see below); the platform artifact in
     `data/backtests/` is not committed.
 - Why: maintainer decision on #259 (2026-11-18): the rebalance day's close is
@@ -94,7 +93,7 @@ committed comparison cases, plus the remaining limitations.
     `tests/validation/test_cross_platform_metrics.py`, `tests/test_analyze_mt5_parity.py`.
 - Why: MT5 prints `TimeCurrent()`, the broker's server wall clock. That clock has
   three offset epochs; `Europe/Athens` matches only one of them. Evidence and
-  examples: `strategy-comparisons/intraday_volatility_breakout/audit/README.md`.
+  examples: `scripts/intraday_volatility_breakout_audit/README.md`.
   Example: SP500 server 2024-04-01 17:15 is 15:15Z on the broker clock, 14:15Z
   under Athens.
 - Before/after matrix: **not produced in this change**, for the same reason as
@@ -157,7 +156,7 @@ committed comparison cases, plus the remaining limitations.
     script's case selection, EUR-account conversion gate and clock plumbing.
 - Why: the MT5 tester history builds D1 bars and the weekend/holiday rows on the
   broker's server clock; the UTC-day bars put the day boundaries in other places.
-  Evidence: `strategy-comparisons/intraday_volatility_breakout/audit/README.md`.
+  Evidence: `scripts/intraday_volatility_breakout_audit/README.md`.
 - Before/after matrix: **not produced in this change.** The platform artifacts in
   `data/backtests/` are generated locally (multi-GB data run) and are not
   committed, so the `build_comparison_matrix()` deltas cannot be recomputed from
@@ -190,7 +189,7 @@ committed comparison cases, plus the remaining limitations.
 ### Before/after matrix
 
 Method: `build_comparison_matrix()` over the committed references in
-`strategy-comparisons/` and the locally generated platform artifacts in `data/backtests/` (not committed), run
+`strategies/` and the locally generated platform artifacts in `data/backtests/` (not committed), run
 once on the pre-change `cross_platform.py` and once on the change. Every key of
 the payload except `generated_at` and the values below is identical between the
 two runs: reference/platform stats, `absolute_delta`, paths, notes, missing
@@ -236,3 +235,48 @@ shape is covered by unit tests instead of by this matrix.
 - The denominator guard test matches the literal `max(abs(a), abs(b))` spelling
   (single- or multi-line). A rewritten symmetric denominator, such as the
   matcher's, is a review question, not something the regex can detect.
+
+## #497 — MT5 HTML as the single report format (XLSX importer removed)
+
+- Changed behavior, protected files:
+  - `validation/importers/mt5_html.py` is now the only MT5 importer; the XLSX
+    importer is removed and the three committed reference reports plus two
+    test fixtures were converted `.xlsx` -> `.htm` (derived via
+    `scripts/mt5_xlsx_report_to_html.py`; originals archived unparsed in
+    `reference/original_xlsx/`).
+  - Importer semantics on the same reports: entry price is now the
+    volume-weighted average across entry fills (was the first fill's price);
+    `fees` is `0.0` instead of `None` when fee columns exist but net to zero,
+    and `meta.commission`/`meta.swap` now mirror that (real sums or `None`,
+    never mixed); drawdown compound cells are split by the '%' marker —
+    the maximal row's money lands in
+    `max_drawdown_max_abs`/`max_drawdown_equity_max_abs` and the relative
+    row's money in the new `max_drawdown_rel_abs`/
+    `max_drawdown_equity_rel_abs` keys, none of which clobber the
+    separate "absolut" row's `max_drawdown_abs`/`max_drawdown_equity_abs`;
+    `source_path` stores the resolved
+    absolute path at import, and the golden generator rewrites it relative
+    to the golden file's directory for portability.
+  - Number locale: detected once per document from grouped numeric cells
+    only; no evidence defaults to ASCII and UI labels never select a
+    convention; ambiguous bare dot-grouped values are rejected rather than
+    guessed.
+  - `validation/statistics/cross_platform.py`: `_extract_mt5_period` removed;
+    the report period comes solely from the importer's parsed
+    `report_period` metadata.
+- Why: MT5 cannot write XLSX headless (N06 experiment, CI run 46284525972),
+  so HTML is the only format both GUI and CI can produce.
+- Before/after: matrix inputs verified identical — the same three reports
+  parsed through the old XLSX importer and the new HTML importer produce
+  identical trade lists (492/597/512 trades; every timestamp, price,
+  quantity, exit, PnL, SL/TP, direction and tag matches, including the
+  broker-clock conversion) and identical
+  `cagr`/`net_profit`/`sharpe_ratio`/`trade_count`/`win_rate` matrix
+  metrics. `deltas[]` values are unchanged.
+- Remaining limitations:
+  - The committed `.htm` baselines are derived, not real MT5 exports; a
+    maintainer may re-export them from the MT5 GUI. The real German-UI
+    number format is not yet pinned by a genuine export.
+  - `max_drawdown_max_abs`/`max_drawdown_equity_max_abs` and the new
+    `max_drawdown_rel_abs`/`max_drawdown_equity_rel_abs` are stats keys no
+    matrix row consumes today.

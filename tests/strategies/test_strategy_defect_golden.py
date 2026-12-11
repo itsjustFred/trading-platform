@@ -86,8 +86,7 @@ def _call(module, df: pd.DataFrame, params: dict | None = None):
 def test_pine_and_conversion_strategies_return_four_tuple_contract(relative, name):
     """Pre-fix these strategies returned a 3-tuple (no drawings element).
 
-    The platform contract (vectorbt adapter ``_normalize_signal_output`` and
-    native engine ``_normalize_strategy_output``) documents
+    The platform contract (native engine ``_normalize_strategy_output``) documents
     ``(entries, exits, indicators_dict, drawings)``; every sibling strategy
     returns four elements. Old behaviour: ``len(output) == 3``.
     """
@@ -105,25 +104,6 @@ def test_pine_and_conversion_strategies_return_four_tuple_contract(relative, nam
     assert isinstance(drawings, list)
 
 
-def test_pine_strategies_4_tuple_output_flows_through_vectorbt_normalization():
-    """The 4-tuple must survive the adapter's normalization unchanged.
-
-    Old behaviour: the 3-tuple was silently patched up by the adapter's
-    len-3 branch, so the contract violation was invisible to the engines.
-    """
-    from runner.engines.vectorbt_adapter import _normalize_signal_output
-
-    module = _load_strategy_module(
-        "strategies/pine_supertrend_dema/pine_supertrend_dema.py", "pine_supertrend_dema_norm"
-    )
-    df = _trend_frame()
-    output = _call(module, df)
-    signals, indicators, _drawings = _normalize_signal_output(
-        output, df.index, symbol="TEST"
-    )
-    assert list(signals.columns[:2]) == ["entries", "exits"]
-    assert len(signals) == len(df)
-    assert set(indicators) == set(output[2])
 
 
 @pytest.mark.parametrize(
@@ -140,7 +120,7 @@ def test_pine_strategies_4_tuple_output_flows_through_vectorbt_normalization():
 def test_every_strategy_module_returns_four_tuple_contract(relative):
     """Repo-wide arity contract (Pre-mortem strategies #2, PR #61).
 
-    ``vectorbt_adapter._normalize_signal_output`` and the native engine both
+    the native engine
     repair a len-3 output silently, so a refactor that drops ``drawings``
     from one strategy passes CI and only shows up as missing chart markers /
     empty annotation exports later. Pinning every module keeps the ambiguity

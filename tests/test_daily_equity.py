@@ -2169,3 +2169,50 @@ class TestEngineCurvePublishedContract:
         timestamps = [point.time for point in engine_points]
         assert len(set(timestamps)) == len(timestamps)
         assert timestamps == sorted(timestamps)
+
+
+# ─── Date / datetime end bounds share one definition (#556) ──────────────────
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        # A whole date covers its whole day (end-of-day inclusive).
+        ("2024-01-31", datetime(2024, 1, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)),
+        # Any bound carrying a time is exact, whatever its zone spelling.
+        ("2024-01-31T13:30:00Z", datetime(2024, 1, 31, 13, 30, tzinfo=timezone.utc)),
+        ("2024-01-31T13:30:00+00:00", datetime(2024, 1, 31, 13, 30, tzinfo=timezone.utc)),
+        ("2024-01-31 13:30:00", datetime(2024, 1, 31, 13, 30, tzinfo=timezone.utc)),
+        (
+            "2024-01-31T00:00:00+00:00",
+            datetime(2024, 1, 31, 0, 0, tzinfo=timezone.utc),
+        ),
+    ],
+)
+def test_parse_day_bound_end_bound_extends_only_whole_dates(
+    raw: str, expected: datetime
+) -> None:
+    assert daily_equity_module._parse_day_bound(raw, is_end=True) == expected
+
+
+def test_parse_day_bound_decides_date_vs_datetime_through_the_shared_predicate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The end-of-day rule must come from ``ohlcv_store.bound_has_time``.
+
+    Two inline copies of "does this bound carry a time" is how the date and
+    datetime meanings of a bound drifted apart; the daily-equity filter asks
+    the one definition the store, the engines and the job spec use.
+    """
+    seen: list[str] = []
+
+    def fake(value: str) -> bool:
+        seen.append(value)
+        return True  # "has a time" -> the bound is exact, even for a bare date
+
+    monkeypatch.setattr(daily_equity_module.ohlcv_store, "bound_has_time", fake)
+
+    parsed = daily_equity_module._parse_day_bound("2024-01-31", is_end=True)
+
+    assert seen == ["2024-01-31"]
+    assert parsed == datetime(2024, 1, 31, 0, 0, tzinfo=timezone.utc)

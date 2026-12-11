@@ -55,7 +55,8 @@ Mit `extra={"data": {...}}` wird ein `data`-Feld hinzugefügt:
 - Jeder Service schreibt in `./logs/<service>.log` (oder in den per `LOG_DIR` gesetzten Pfad)
 - Rotation bei **10 MB**
 - Maximal **5 Backup-Dateien** (`service.log.1` bis `service.log.5`)
-- Das Verzeichnis wird automatisch angelegt
+- Die Log-Datei wird erst beim ersten ausgegebenen Record angelegt (lazy), nicht beim `get_logger()`-Aufruf oder Modul-Import — ein Import hat dadurch keine Disk-Seiteneffekte
+- Der Verzeichnis-Fehlerfall ist absichtlich tolerant: zeigt `LOG_DIR` auf eine Datei oder ist nicht beschreibbar, warnt der Handler einmal pro Minute auf stderr, verwirft File-Records für maximal 60 s und versucht dann erneut; Console- und Alert-Handler sind davon nicht betroffen. Der Fail-fast für eine Fehlkonfiguration bleibt bei den Entry-Points: `initialize_runtime()` — die explizite Runtime-Grenze, die `main()`/`run_daemon()` des Daemons aufrufen und die `ensure_log_dir()` bündelt — bzw. `ensure_log_dir()` (Viewer, Runner, Scheduler, Skripte) legt `LOG_DIR` beim Start an und wirft dort
 
 ## Einbindung in stockkit_ai_bot
 
@@ -79,8 +80,9 @@ from shared.logging import get_logger
 logger = get_logger("stockkit")
 ```
 
-Das erzeugt `~/logs/stockkit.log` mit dem gleichen JSON-Format.
-Das erzeugt `./logs/stockkit.log` (oder `LOG_DIR/stockkit.log`) mit dem gleichen JSON-Format.
+Das erzeugt `~/logs/stockkit.log` (bzw. `LOG_DIR/stockkit.log`) mit dem gleichen JSON-Format —
+die Datei wird erst beim ersten ausgegebenen Log-Record angelegt (lazy), nicht schon beim
+`get_logger()`-Aufruf.
 
 ### 3. Bestehende print()-Aufrufe ersetzen
 

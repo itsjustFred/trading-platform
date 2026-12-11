@@ -9,6 +9,7 @@ from typing import Any, Literal, NamedTuple
 
 import pandas as pd
 
+from shared import ohlcv_store
 from shared.logging import get_logger
 from shared.models import BacktestResult, EquityPoint, Trade
 
@@ -24,10 +25,10 @@ MIN_PRESERVED_DAY_COVERAGE = 0.5
 #: would publish a 2-point "daily" curve that hides every intermediate day.
 MIN_RECONCILING_ENGINE_CURVE_POINTS = 3
 
-#: Half of the last representable place of the persisted equity series. Every
-#: engine rounds an equity observation to cents (``round(running, 2)`` — see
-#: ``runner/engines/vectorbt_adapter.py`` and ``runner/engines/_shared.py``),
-#: so a persisted value can sit up to half a cent away from the exact one.
+#: Half of the last representable place of the persisted equity series. The
+#: engines round an equity observation to cents (``round(running, 2)`` — see
+#: ``runner/engines/_shared.py``), so a persisted value can sit up to half a
+#: cent away from the exact one.
 EQUITY_HALF_CENT = 0.005
 #: One whole cent: the tolerance's absolute floor and its per-trade term. Two
 #: half-cent roundings (see :func:`_reconciliation_tolerance`) reach it.
@@ -98,7 +99,7 @@ def _parse_day_bound(value: str | None, *, is_end: bool) -> datetime | None:
     if parsed is None:
         return None
     raw = str(value or "").strip()
-    if is_end and "T" not in raw and ":" not in raw:
+    if is_end and not ohlcv_store.bound_has_time(raw):
         parsed = parsed.replace(hour=23, minute=59, second=59, microsecond=999999)
     return parsed
 
@@ -184,8 +185,8 @@ def _reconciliation_tolerance(*, expected_final: float, trade_count: int) -> flo
     the bound is derived from the arithmetic both sides actually perform instead
     of from a round-number dollar amount:
 
-    1. **Per-trade cent drift.** ``runner/engines/vectorbt_adapter.py`` stores
-       each trade as ``pnl=round(pnl, 2)``, ``fees=round(fees, 2)`` and
+    1. **Per-trade cent drift.** The adapters store each trade as
+       ``pnl=round(pnl, 2)``, ``fees=round(fees, 2)`` and
        ``net_pnl=round(pnl - fees, 2)``, and the curve as
        ``equity=round(running, 2)``. For one trade the final observation is up
        to half a cent from the exact running total and the trade's own

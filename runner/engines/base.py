@@ -1,7 +1,7 @@
 """
 Engine Adapter Interface — abstract base for all backtest engines.
 
-Every engine (vectorbt, LEAN, PyneCore, etc.) implements this interface
+Every engine (native, LEAN, PyneCore, etc.) implements this interface
 so the Runner CLI can invoke any of them uniformly.
 """
 
@@ -17,8 +17,12 @@ from typing import Any, Callable
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from runner.engines import contract
+from runner.engines.rules import BacktestRuleSet
+from shared.logging import get_logger
 from shared.models import VALID_TIMEFRAMES, BacktestResult
-from shared.strategy_registry import load_strategy_meta, read_strategy_source
+from shared.strategy_registry import load_strategy_meta_strict, read_strategy_source
+
+logger = get_logger("runner.engines.base")
 
 #: Deprecated alias of :attr:`BacktestConfig.max_position_exposure_pct`.
 #: Kept so old invocations keep working during the Cleanup 16-E migration.
@@ -70,15 +74,11 @@ VALID_RESOLUTIONS = (
 ProgressCallback = Callable[[float, str], None]
 
 #: Engines frozen by the engine-consolidation decision (#318,
-#: ``docs/adr/0001-native-single-strategy-engine.md``): bug fixes only, no new
+#: ``docs/adr/0002-native-single-strategy-engine.md``): bug fixes only, no new
 #: features, while phase M ports the still-needed behaviour into ``native``.
 #: ``lean`` covers the LEAN *run* path only — ``LeanAdapter.import_result``
 #: and the QC/LEAN importers stay supported as oracles.
 FROZEN_ENGINES: dict[str, str] = {
-    "vectorbt": (
-        "scheduled for removal in phase L once native covers its remaining "
-        "features; 'native' is the strategic engine going forward"
-    ),
     "pynecore": "scheduled for deletion in phase L of the #318 consolidation",
     "lean": (
         "the LEAN run path is frozen; LEAN becomes import-only "
@@ -97,7 +97,7 @@ def warn_if_engine_frozen(name: str, *, stacklevel: int = 2) -> None:
         return
     warnings.warn(
         f"Backtest engine {name!r} is frozen: {reason}. Bug fixes only, no "
-        "new features (issue #318; docs/adr/0001-native-single-strategy-engine.md).",
+        "new features (issue #318; docs/adr/0002-native-single-strategy-engine.md).",
         DeprecationWarning,
         stacklevel=stacklevel,
     )
@@ -232,6 +232,11 @@ class BacktestConfig(BaseModel):
     # (``max_leverage``, 1x when unset) bounds the notional at sizing time —
     # the native engine's MT5-style free-margin clamp (#347) — so the config
     # itself carries no upper bound.
+    # Unset means "bounded by ``max_leverage``" on the native engine — the
+    # maintainer-decided semantics (improvement-run N01 follow-up): every
+    # strategy may take as much as it needs, even above 100% with leverage.
+    # The frozen vectorbt/pynecore adapters resolve unset to
+    # ``risk.config.DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0) instead.
     max_position_exposure_pct: float | None = Field(None, gt=0.0)
     max_leverage: float | None = Field(None, gt=0.0)
     # Fixed-risk (``fixed_risk_amount``) sizing policy (#279). The fixed-risk
@@ -267,6 +272,11 @@ class BacktestConfig(BaseModel):
     data_dir: str = ""
     data_source: str = ""
     parameters: dict[str, Any] = Field(default_factory=dict)
+    # #431: configurable per-run rule set (``rules.broker_volume`` today —
+    # live-parity minimum volume / lot step, or the legacy round-up). None
+    # is the default and reproduces legacy behaviour exactly; only the
+    # native engine applies rules so far.
+    rules: BacktestRuleSet | None = None
 
     def __init__(self, **data: Any) -> None:
         # Fold the deprecated max_position_pct spelling through the same shared
@@ -373,11 +383,20 @@ def resolve_strategy_parameters(
     resolved = Path(strategy_path).resolve()
     try:
         # The run already trusts this explicit path (it is about to be imported
-        # by load_strategy_module); allow metadata reads outside the default
-        # strategy tree by containing to the file's own directory.
-        meta = load_strategy_meta(resolved, resolved.parent)
-    except Exception:
-        meta = {}
+        # by load_strategy_module), so the strict loader's containment check is
+        # satisfied vacuously by pinning it to the file's own directory — the
+        # same convention read_strategy_source documents. Metadata that cannot
+        # be loaded is a hard failure: running on overrides alone would
+        # silently drop every STRATEGY_META.parameters default.
+        meta = load_strategy_meta_strict(resolved, resolved.parent)
+    except ValueError:
+        # Already names the strategy path and the cause; wrapping it again
+        # would only duplicate both ("cannot resolve ...: cannot load ...").
+        raise
+    except Exception as exc:  # except-kind: propagate - re-raised as a named strategy error
+        raise ValueError(
+            f"cannot resolve strategy parameters for {resolved}: {exc}"
+        ) from exc
 
     defaults = meta.get("parameters", {}) if isinstance(meta, dict) else {}
     if not isinstance(defaults, dict):
@@ -410,10 +429,22 @@ def native_strategy_parameter_errors(
 class EngineAdapter(ABC):
     """Abstract base class for backtest engine adapters."""
 
+    #: Whether the adapter applies ``BacktestConfig.rules`` (#431).
+    #: Only the native engine does today; ``build_backtest_config`` refuses
+    #: a ruled request on an engine that cannot honour it, so a declared
+    #: broker rule can never be silently ignored into wrong results.
+    supports_rules: bool = False
+    #: The ``BacktestRuleSet`` field names this adapter actually implements
+    #: (#431). ``build_backtest_config`` refuses a rule set carrying a
+    #: configured rule outside this set — a sibling rule (``loss_breaker``
+    #: today, others later) must fail loudly on engines that do not apply it
+    #: rather than pass the coarse ``supports_rules`` gate untouched.
+    supported_rule_names: frozenset[str] = frozenset()
+
     @property
     @abstractmethod
     def name(self) -> str:
-        """Short engine identifier, e.g. 'vectorbt', 'lean'."""
+        """Short engine identifier, e.g. 'native', 'lean'."""
         ...
 
     @abstractmethod

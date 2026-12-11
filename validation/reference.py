@@ -7,6 +7,7 @@ BacktestResult objects.
 
 from __future__ import annotations
 
+import logging
 import math
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -15,10 +16,16 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade
 
+logger = logging.getLogger(__name__)
+
 ALLOWED_FRAMEWORKS = frozenset(
     {
-        "mt5_xlsx",
         "mt5_html",
+        # Legacy alias: stored ValidationReference JSONs written before the
+        # XLSX importer was removed still carry this value and must
+        # deserialize. No importer produces it anymore; remove once stored
+        # references are migrated.
+        "mt5_xlsx",
         "stockkit",
         "lean",
         "vectorbt",
@@ -28,6 +35,33 @@ ALLOWED_FRAMEWORKS = frozenset(
 )
 
 ALLOWED_STATUSES = frozenset({"pending", "validated", "failed", "skipped"})
+
+# Frameworks whose imported ``stats`` carry win_rate/max_drawdown_pct as
+# percentages (0-100) instead of fractions; report generation converts them
+# to the canonical fraction scale. This is the single registration point:
+# ``source_framework`` values are validated against ``ALLOWED_FRAMEWORKS``
+# above, so every framework that can reach report generation is classified
+# in one of the two sets below. Add a framework only when its importer
+# really reports percent-scale values; ``mt5_xlsx`` is a legacy alias kept
+# for stored references whose stats were percent-scale.
+PERCENT_SCALE_FRAMEWORKS = frozenset({"mt5_html", "mt5_xlsx"})
+
+# Every other allowed framework reports fraction-scale (0-1) statistics.
+# Kept next to ``PERCENT_SCALE_FRAMEWORKS`` so the stat-scale classification
+# of ``ALLOWED_FRAMEWORKS`` is single-sourced; the contract test asserts the
+# two sets partition ``ALLOWED_FRAMEWORKS``.
+FRACTION_SCALE_FRAMEWORKS = frozenset(
+    {
+        # QuantConnect/lean normalises % statistics to fractions on import;
+        # the rest are legacy deserialization-only aliases whose stored
+        # stats predate percent normalization concerns.
+        "lean",
+        "stockkit",
+        "vectorbt",
+        "pynecore",
+        "unknown",
+    }
+)
 
 
 class ValidationReference(BaseModel):
@@ -136,4 +170,9 @@ def resolve_initial_capital(reference: ValidationReference) -> float:
             continue
         if math.isfinite(value) and value > 0:
             return value
+    logger.warning(
+        "No usable initial_capital in reference %r settings/meta; "
+        "falling back to the 100000.0 default",
+        reference.strategy_name,
+    )
     return 100_000.0

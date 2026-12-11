@@ -32,7 +32,7 @@ from sqlalchemy import bindparam, text
 
 # --- import-origin guard ---
 # `shared` must resolve to this checkout, not the installed package. The mechanism lives in
-# scripts/_import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
+# scripts/import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
 # the repo root, which would repair `import shared` and defeat the guard - so a direct run is
 # refused (exit 2) instead of mutating another tree's schema. See
 # tests/test_script_import_origin.py; run as:
@@ -43,7 +43,7 @@ from pathlib import Path as _path
 _scripts_dir = str(_path(__file__).resolve().parent)
 if _scripts_dir not in _sys.path:
     _sys.path.insert(0, _scripts_dir)
-import _import_origin as _guard
+import import_origin as _guard
 
 _guard.ensure_own_checkout("dedupe_executions")
 # --- end import-origin guard ---
@@ -52,8 +52,8 @@ _guard.ensure_own_checkout("dedupe_executions")
 # scripts that must carry the guard. Kept deliberately, and silenced rather than removed:
 # dropping it would take this script off the roster and out of the gate that keeps it alive.
 import shared  # noqa: F401
-from shared.database import get_session, init_db
-from shared.logging import get_logger
+from shared.db.core import get_session, init_db
+from shared.logging import ensure_log_dir, get_logger
 
 logger = get_logger("scripts.dedupe-executions")
 
@@ -180,6 +180,7 @@ def main() -> int:
         help="Actually delete the reported duplicate rows.",
     )
     args = parser.parse_args()
+    ensure_log_dir()
     if args.dry_run and args.confirm:
         parser.error("--dry-run and --confirm are mutually exclusive")
     dedupe_executions(dry_run=args.dry_run, confirm=args.confirm)

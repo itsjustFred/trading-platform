@@ -109,6 +109,50 @@ def test_initialize_sentry_passes_validated_options(monkeypatch: pytest.MonkeyPa
     assert callable(calls["before_send"])
 
 
+def test_initialize_sentry_initializes_the_sdk_only_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``initialize_runtime`` is called by both ``main`` and ``run_daemon`` in
+    one process, so a second call must return early without touching
+    ``sentry_sdk.init`` again."""
+    init_calls: list[dict[str, object]] = []
+
+    monkeypatch.setattr(
+        sentry_module.sentry_sdk, "init", lambda **kwargs: init_calls.append(kwargs)
+    )
+    monkeypatch.setattr(sentry_module.sentry_sdk, "set_tag", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sentry_module.sentry_sdk, "set_context", lambda *args, **kwargs: None)
+    sentry_module._reset_for_tests()  # noqa: SLF001
+
+    config = SentryConfig.from_env({"SENTRY_DSN": "https://public@example.com/1"})
+
+    assert sentry_module.initialize_sentry("tests", config=config) is True
+    assert sentry_module.initialize_sentry("tests", config=config) is True
+    assert len(init_calls) == 1
+
+
+def test_initialize_sentry_returns_false_when_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The disabled path must report ``False`` so a caller can tell Sentry is
+    not active; a ``True`` here would claim coverage that does not exist."""
+    monkeypatch.setattr(sentry_module.sentry_sdk, "init", lambda **kwargs: None)
+    monkeypatch.setattr(sentry_module.sentry_sdk, "set_tag", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sentry_module.sentry_sdk, "set_context", lambda *args, **kwargs: None)
+    sentry_module._reset_for_tests()  # noqa: SLF001
+
+    config = SentryConfig.from_env({})
+    assert config.enabled is False
+    assert sentry_module.initialize_sentry("tests", config=config) is False
+
+    # Later tests in this file rely on _INITIALIZED staying True (the flush
+    # tests never initialize themselves), so restore the state this reset
+    # cleared.
+    sentry_module._reset_for_tests()  # noqa: SLF001
+    enabled = SentryConfig.from_env({"SENTRY_DSN": "https://public@example.com/1"})
+    assert sentry_module.initialize_sentry("tests", config=enabled) is True
+
+
 def test_capture_exception_uses_scoped_context(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: dict[str, object] = {}
 
@@ -143,6 +187,51 @@ def test_capture_exception_uses_scoped_context(monkeypatch: pytest.MonkeyPatch) 
     assert calls["context:error_context"] == {"task_id": "abc"}
 
 
+def test_capture_message_uses_scoped_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: dict[str, object] = {}
+
+    class Scope:
+        def set_tag(self, key: str, value: object) -> None:
+            calls[f"tag:{key}"] = value
+
+        def set_context(self, key: str, value: object) -> None:
+            calls[f"context:{key}"] = value
+
+    class ScopeManager:
+        def __enter__(self) -> Scope:
+            calls["entered"] = True
+            return Scope()
+
+        def __exit__(self, *args: object) -> None:
+            calls["exited"] = True
+
+    seen: dict[str, object] = {}
+
+    def _capture_message(message, level="error"):
+        seen["message"] = message
+        seen["level"] = level
+        return "event-id"
+
+    monkeypatch.setattr(sentry_module.sentry_sdk, "push_scope", lambda: ScopeManager())
+    monkeypatch.setattr(sentry_module.sentry_sdk, "capture_message", _capture_message)
+
+    event_id = sentry_module.capture_message(
+        "a state an operator has to act on",
+        service_name="live-runner",
+        context={"component": "live_trailing_stops"},
+    )
+
+    assert event_id == "event-id"
+    assert seen == {
+        "message": "a state an operator has to act on",
+        "level": "error",
+    }
+    assert calls["entered"] is True
+    assert calls["exited"] is True
+    assert calls["tag:service"] == "live-runner"
+    assert calls["context:error_context"] == {"component": "live_trailing_stops"}
+
+
 def test_flush_sentry_flushes_the_initialized_sdk_within_its_bound(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -170,13 +259,16 @@ def test_flush_sentry_is_a_noop_when_the_sdk_was_never_initialized(
 ) -> None:
     """Nothing to flush, and nothing to wait for, without an initialized SDK."""
 
-    def _unexpected(timeout: float) -> None:  # pragma: no cover - must not run
-        raise AssertionError(f"flush must not be called without a client ({timeout})")
-
-    monkeypatch.setattr(sentry_module.sentry_sdk, "flush", _unexpected)
+    calls: list[float] = []
+    monkeypatch.setattr(
+        sentry_module.sentry_sdk, "flush", lambda *, timeout: calls.append(timeout)
+    )
     sentry_module._reset_for_tests()  # noqa: SLF001
 
     assert sentry_module.flush_sentry(2.0) is False
+    # A removed early-return would still return False (the flush error is
+    # caught), so the call itself must be asserted absent.
+    assert calls == []
 
 
 def test_flush_sentry_reports_a_failing_flush_instead_of_raising(
@@ -196,3 +288,55 @@ def test_flush_sentry_reports_a_failing_flush_instead_of_raising(
     monkeypatch.setattr(sentry_module, "_INITIALIZED", True)
 
     assert sentry_module.flush_sentry(2.0) is False
+
+
+# ─── its own strict boolean parser, deliberately not the live env parser ───
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("1", True),
+        ("true", True),
+        ("TRUE", True),
+        (" yes ", True),
+        ("on", True),
+        ("0", False),
+        ("false", False),
+        ("no", False),
+        (" off ", False),
+    ],
+)
+def test_sentry_reads_the_boolean_tokens_it_accepts(value, expected) -> None:
+    config = SentryConfig.from_env(
+        {"SENTRY_DSN": "https://public@example.com/1", "SENTRY_DEBUG": value}
+    )
+
+    assert config.debug is expected
+
+
+@pytest.mark.parametrize("value", ["", "ture", "maybe", "2"])
+def test_sentry_rejects_an_unrecognized_boolean_value(value) -> None:
+    with pytest.raises(SentryConfigError, match="SENTRY_DEBUG must be a boolean value"):
+        SentryConfig.from_env(
+            {"SENTRY_DSN": "https://public@example.com/1", "SENTRY_DEBUG": value}
+        )
+
+
+@pytest.mark.parametrize("value", ["y", "n"])
+def test_sentry_rejects_the_short_tokens_the_live_env_parsers_accept(value) -> None:
+    """``shared.sentry._parse_bool`` is NOT ``accounts_env.parse_bool_env`` (G08).
+
+    Its token set is narrower, it answers ``SentryConfigError`` rather than a
+    bare ``ValueError``, and a missing value with no default is a configuration
+    error rather than a caller default. Pinned here so a later merge attempt
+    starts from the current behaviour.
+    """
+
+    with pytest.raises(SentryConfigError, match="SENTRY_DEBUG must be a boolean value"):
+        sentry_module._parse_bool(value, name="SENTRY_DEBUG", default=False)  # noqa: SLF001
+
+
+def test_sentry_requires_a_boolean_value_when_no_default_is_given() -> None:
+    with pytest.raises(SentryConfigError, match="SENTRY_ENABLED is required"):
+        sentry_module._parse_bool(None, name="SENTRY_ENABLED")  # noqa: SLF001

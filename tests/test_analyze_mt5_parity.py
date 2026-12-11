@@ -21,7 +21,7 @@ from scripts.analyze_mt5_parity import (
 )
 from shared.broker_clock import BROKER_CLOCKS, DUKASCOPY_MT5_FOREX, DUKASCOPY_MT5_INDEX
 from shared.models import Trade, TradeExit
-from validation.importers.mt5_xlsx import MT5XLSXImporter
+from validation.importers.mt5_html import MT5HTMLImporter
 
 
 def _trade(
@@ -215,10 +215,10 @@ def test_load_reference_reads_the_report_on_the_case_broker_clock(monkeypatch):
         calls.append((path, kwargs))
         return "reference"
 
-    monkeypatch.setattr(MT5XLSXImporter, "load", fake_load)
+    monkeypatch.setattr(MT5HTMLImporter, "load", fake_load)
 
-    assert _load_reference("NAS100_M15", Path("NAS100_M15.xlsx")) == "reference"
-    assert calls == [(Path("NAS100_M15.xlsx"), {"broker_clock": DUKASCOPY_MT5_INDEX})]
+    assert _load_reference("NAS100_M15", Path("NAS100_M15.htm")) == "reference"
+    assert calls == [(Path("NAS100_M15.htm"), {"broker_clock": DUKASCOPY_MT5_INDEX})]
 
 
 def test_exit_reason_helpers_classify_stop_and_platform_signal():

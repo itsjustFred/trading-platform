@@ -181,9 +181,9 @@ def extract_engine(markdown_doc: str, *, requested_engine: str | None) -> str:
         flags=re.IGNORECASE | re.DOTALL,
     )
     haystack = section_match.group(1) if section_match else markdown_doc
-    engine_match = re.search(r"\b(vectorbt|pynecore|lean)\b", haystack, flags=re.IGNORECASE)
+    engine_match = re.search(r"\b(native|pynecore|lean)\b", haystack, flags=re.IGNORECASE)
     if not engine_match:
-        return "vectorbt"
+        return "native"
     return engine_match.group(1).lower()
 
 

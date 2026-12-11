@@ -8,13 +8,18 @@ Two breakers, measured on an equity series per scope:
 * **Deployment scope** (``deployment:<deployment_id>``) - the deployment's
   OWN trading P&L, not the whole account's. Broker positions on a netted
   account cannot be attributed to a deployment, so the scope observes a
-  synthetic equity ``V = account_equity - sum(other deployments' P&L)``:
-  account equity minus every other deployment's realized+unrealized P&L
-  (reconstructed from the persisted fill ledger and marked to market, see
-  :func:`account_deployment_trading_pnls`). ``V`` moves only when THIS
-  deployment's P&L moves, on the same account-equity scale, so the same
-  fractions apply: a deployment that loses 6 % of account equity while the
-  rest of the account gains 3 % still trips its own 5 % daily breaker.
+  synthetic equity anchored at first observation: ``V = equity_anchor +
+  own P&L``, where ``own P&L`` is realized+unrealized P&L reconstructed from
+  the persisted fill ledger and marked to market (see
+  :func:`account_deployment_trading_pnls`) and ``equity_anchor`` is the
+  residual ``account_equity - sum(all deployments' P&L)`` persisted on the
+  breaker row. Everything else that moves account equity - P&L no
+  deployment owns (a broker-side close of a foreign position, a manual
+  trade, swap/fees), deposits and withdrawals - moves the residual but NOT
+  the anchor, so it cannot move a deployment scope; only that deployment's
+  own trading P&L does. ``V`` stays on the account-equity scale, so the
+  same fractions apply: a deployment that loses 6 % of account equity while
+  the rest of the account gains 3 % still trips its own 5 % daily breaker.
 
 * **Daily loss** — equity is down ``daily_loss_fraction`` (default 5 %) of the
   start-of-day equity. "Start of day" is the last equity observed before the
@@ -58,29 +63,48 @@ from __future__ import annotations
 import asyncio
 import math
 import re
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV as _ACCOUNTS_ENV
+from live_runner.accounts_env import load as load_accounts_env_values
 from live_runner.base_adapter import validate_live_quote_prices
-from live_runner.credential_env import load_accounts_env_values
-from shared.database import (
-    get_account_deployment_trading_flows,
+from live_runner.control_state import (
+    get_live_loss_breaker_state,
     latch_live_loss_breaker_breach,
-    list_unresolved_ledger_reconciliation_flags,
-    list_untrusted_fill_references,
+    list_live_loss_breaker_states,
     observe_live_loss_breaker,
+    observe_live_loss_breaker_series,
+    reanchor_live_loss_breaker_deployment,
+    record_live_control_audit,
     reset_live_loss_breaker_drawdown,
 )
+from live_runner.deployments_store import get_live_deployment
+from live_runner.ledger.store import (
+    get_account_deployment_trading_flows,
+    list_unresolved_ledger_reconciliation_flags,
+    list_untrusted_fill_references,
+)
 from shared.logging import get_logger
+from shared.loss_breaker import (
+    DEFAULT_DAILY_LOSS_FRACTION,
+    DEFAULT_MAX_DRAWDOWN_FRACTION,
+    LossBreakerLimits,
+    LossBreakerSeries,
+    loss_breaker_breached_kinds,
+    strict_bool,
+    strict_fraction,
+)
 from shared.models import LiveDeploymentConfig, LiveLossBreakerRecord
 
 logger = get_logger("live-runner")
 
-DEFAULT_DAILY_LOSS_FRACTION = 0.05
-DEFAULT_MAX_DRAWDOWN_FRACTION = 0.20
+#: A breaker equity observation older than this is too stale to anchor or
+#: re-base on (the ``re-anchor`` CLI's freshness bound; also the bound on
+#: each deployment row's last observation when re-anchoring).
+STALE_SNAPSHOT_SECONDS = 600.0
 
 _ENV_PREFIX = "LOSS_BREAKER_"
 _ENV_ENABLED = f"{_ENV_PREFIX}ENABLED"
@@ -90,8 +114,6 @@ _ENV_DRAWDOWN = f"{_ENV_PREFIX}MAX_DRAWDOWN_FRACTION"
 _SETTINGS_ENABLED = "loss_breaker_enabled"
 _SETTINGS_DAILY = "loss_breaker_daily_loss_fraction"
 _SETTINGS_DRAWDOWN = "loss_breaker_max_drawdown_fraction"
-
-_ACCOUNTS_ENV = Path(__file__).resolve().parent.parent / ".accounts.env"
 
 #: Optional override for ``_ACCOUNTS_ENV``: ``run_daemon`` points it at the
 #: ``--accounts-env`` file it was started with, so per-account
@@ -155,36 +177,10 @@ class LossBreakerBreachError(RuntimeError):
 # ─── Configuration ────────────────────────────────────────────────────────────
 
 
-@dataclass(frozen=True)
-class LossBreakerLimits:
-    """Validated breaker thresholds of one scope; fractions of equity in (0, 1]."""
-
-    enabled: bool
-    daily_loss_fraction: float
-    max_drawdown_fraction: float
-
-
-def _strict_bool(value: object, *, field_name: str) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int) and value in {0, 1}:
-        return bool(value)
-    if isinstance(value, str) and value.strip().lower() in {"true", "false"}:
-        return value.strip().lower() == "true"
-    raise ValueError(f"{field_name} must be boolean, got {value!r}")
-
-
-def _strict_fraction(value: object, *, field_name: str) -> float:
-    if value is None or isinstance(value, bool):
-        raise ValueError(f"{field_name} must be a number in (0, 1], got {value!r}")
-    try:
-        # `value` is untyped config input: a TypeError/ValueError here is the refusal below.
-        parsed = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"{field_name} must be a number in (0, 1], got {value!r}") from exc
-    if not math.isfinite(parsed) or not 0.0 < parsed <= 1.0:
-        raise ValueError(f"{field_name} must be in (0, 1], got {value!r}")
-    return parsed
+# ``LossBreakerLimits``, ``DEFAULT_*`` and the ``strict_bool`` /
+# ``strict_fraction`` parsers are imported from ``shared.loss_breaker`` —
+# the one source of truth the backtest ``rules.loss_breaker`` rule shares
+# (#431).
 
 
 def _env_lookup(env_values: Mapping[str, str], key: str) -> str | None:
@@ -252,7 +248,7 @@ def _env_fraction(
         raw = _env_lookup(env_values, key)
         if raw is None:
             continue
-        return _strict_fraction(raw, field_name=key)
+        return strict_fraction(raw, field_name=key)
     return default
 
 
@@ -278,26 +274,33 @@ def deployment_loss_breaker_limits(
     deployment: LiveDeploymentConfig,
     *,
     env_values: Mapping[str, str] | None = None,
+    account_id: str | None = None,
 ) -> LossBreakerLimits:
     """The deployment scope's limits: its ``settings`` override the account's.
 
     Only keys actually present in ``settings`` override; an absent key inherits
     the account-level value, so a deployment can tighten one breaker without
     restating the other.
+
+    ``account_id`` overrides which account's env limits apply. Validation of a
+    re-point passes the *target* account: the deployment still carries its old
+    ``account_id`` until the write lands, but the limits that will govern it
+    afterwards are the target's.
     """
     account_limits = account_loss_breaker_limits(
-        deployment.account_id, env_values=env_values
+        account_id if account_id is not None else deployment.account_id,
+        env_values=env_values,
     )
     settings = deployment.settings or {}
     enabled = account_limits.enabled
     if _SETTINGS_ENABLED in settings:
-        enabled = _strict_bool(settings[_SETTINGS_ENABLED], field_name=_SETTINGS_ENABLED)
+        enabled = strict_bool(settings[_SETTINGS_ENABLED], field_name=_SETTINGS_ENABLED)
     daily = account_limits.daily_loss_fraction
     if _SETTINGS_DAILY in settings:
-        daily = _strict_fraction(settings[_SETTINGS_DAILY], field_name=_SETTINGS_DAILY)
+        daily = strict_fraction(settings[_SETTINGS_DAILY], field_name=_SETTINGS_DAILY)
     drawdown = account_limits.max_drawdown_fraction
     if _SETTINGS_DRAWDOWN in settings:
-        drawdown = _strict_fraction(
+        drawdown = strict_fraction(
             settings[_SETTINGS_DRAWDOWN], field_name=_SETTINGS_DRAWDOWN
         )
     return LossBreakerLimits(
@@ -403,12 +406,119 @@ def _latch_and_alert(
         )
 
 
+def _deployment_scope_series(
+    record: LiveLossBreakerRecord | None,
+    *,
+    account_equity: float,
+    own_pnl: float,
+    deployment_pnls: Mapping[str, float],
+) -> tuple[float, float | None]:
+    """``(scope_equity, anchor_to_persist)`` from ONE breaker ``record``.
+
+    The pure half of :func:`_deployment_scope_equity`: ``record`` is the
+    scope's stored state (``None`` when it has no row yet). Callers that
+    observe pass the row read INSIDE the write transaction
+    (:func:`observe_live_loss_breaker_series`), so the anchor they compute
+    from is the anchor that is actually stored.
+    """
+    if not math.isfinite(account_equity):
+        raise ValueError(
+            f"account equity must be finite, got {account_equity!r}"
+        )
+    if not math.isfinite(own_pnl):
+        raise ValueError(f"deployment own P&L must be finite, got {own_pnl!r}")
+    for dep_id, pnl in deployment_pnls.items():
+        if not math.isfinite(float(pnl)):
+            raise ValueError(
+                f"deployment P&L for {dep_id!r} must be finite, got {pnl!r}"
+            )
+    total_pnl = sum(float(pnl) for pnl in deployment_pnls.values())
+    residual = account_equity - total_pnl
+    if record is not None and record.equity_anchor is not None:
+        return float(record.equity_anchor) + own_pnl, None
+    if record is not None and record.last_equity is not None:
+        last_equity = float(record.last_equity)
+        if math.isfinite(last_equity):
+            return last_equity, last_equity - own_pnl
+    return residual + own_pnl, residual
+
+
+def _deployment_scope_equity(
+    *,
+    scope: str,
+    account_equity: float,
+    own_pnl: float,
+    deployment_pnls: Mapping[str, float],
+) -> tuple[float, float | None]:
+    """The deployment scope's equity and the anchor to persist, ONE formula.
+
+    Both the balance poll and the entry gate measure a deployment scope the
+    same way: ``equity = equity_anchor + own_pnl``. ``equity_anchor`` is the
+    residual ``account_equity - sum(all deployments' P&L)`` captured when the
+    scope anchored; while the row carries one, the residual's later drift -
+    unattributed broker-side P&L, manual trades, swap/fees, deposits and
+    withdrawals - cannot move the scope. Only ``own_pnl`` (this deployment's
+    cumulative trading P&L) does.
+
+    Returns ``(scope_equity, anchor_to_persist)``:
+
+    * anchored row -> the stored anchor, ``None`` to persist (it is fixed);
+    * row without an anchor (legacy/pre-migration) -> the scope continues
+      from its ``last_equity`` so the anchoring observation itself cannot
+      trip the breaker, and that continuity base ``last_equity - own_pnl``
+      is persisted;
+    * no row -> the residual anchors the scope's first observation.
+
+    This reads the stored row in its own session; observations must go
+    through :func:`_observe_deployment_scope`, which computes the same
+    formula inside the write transaction.
+    """
+    record = get_live_loss_breaker_state(scope)
+    return _deployment_scope_series(
+        record,
+        account_equity=account_equity,
+        own_pnl=own_pnl,
+        deployment_pnls=deployment_pnls,
+    )
+
+
+def _observe_deployment_scope(
+    *,
+    scope: str,
+    account_id: str,
+    account_equity: float,
+    own_pnl: float,
+    deployment_pnls: Mapping[str, float],
+    now: datetime,
+) -> LiveLossBreakerRecord:
+    """One deployment-scope observation, anchor read and write atomic.
+
+    The scope's equity is ``equity_anchor + own_pnl`` (or the residual on
+    first/legacy anchoring); computing it from a separately-read anchor
+    would let a concurrent ``re-anchor`` commit between the read and the
+    write and leave the series on the stale anchor. The resolver runs
+    inside the observe transaction instead.
+    """
+    return observe_live_loss_breaker_series(
+        scope,
+        account_id,
+        now,
+        lambda record: _deployment_scope_series(
+            record,
+            account_equity=account_equity,
+            own_pnl=own_pnl,
+            deployment_pnls=deployment_pnls,
+        ),
+    )
+
+
 def _observe_scope(
     *,
     scope: str,
     account_id: str,
     equity: float,
     now: datetime,
+    equity_anchor: float | None = None,
 ) -> LiveLossBreakerRecord:
     """One equity observation for ``scope``.
 
@@ -418,7 +528,9 @@ def _observe_scope(
     account-seeded baseline would trip a brand-new deployment instantly (or
     hide its first-day losses when other deployments run at a loss).
     """
-    return observe_live_loss_breaker(scope, account_id, equity, now)
+    return observe_live_loss_breaker(
+        scope, account_id, equity, now, equity_anchor=equity_anchor
+    )
 
 
 def _evaluate_kinds(
@@ -451,14 +563,17 @@ def _evaluate_kinds(
             deployment_id=deployment_id,
             state_unreadable=True,
         )
-    current_equity = float(record.last_equity or 0.0)
-    daily_loss = (record.day_start_equity - current_equity) / record.day_start_equity
-    drawdown = (record.peak_equity - current_equity) / record.peak_equity
-    kinds: list[str] = []
-    if record.daily_breached or daily_loss >= limits.daily_loss_fraction:
-        kinds.append("daily")
-    if record.drawdown_breached or drawdown >= limits.max_drawdown_fraction:
-        kinds.append("drawdown")
+    # The breach test itself lives in ``shared.loss_breaker`` — the same
+    # state machine the backtest ``rules.loss_breaker`` rule runs (#431).
+    series = LossBreakerSeries(
+        utc_day=record.utc_day,
+        day_start_equity=record.day_start_equity,
+        peak_equity=record.peak_equity,
+        daily_breached=record.daily_breached,
+        drawdown_breached=record.drawdown_breached,
+        last_equity=record.last_equity,
+    )
+    kinds = loss_breaker_breached_kinds(series, limits)
     for kind in kinds:
         _latch_and_alert(
             scope=scope,
@@ -476,11 +591,16 @@ def _gate_scope(
     *,
     scope: str,
     account_id: str,
-    equity: float,
+    equity: float | None,
     now: datetime,
     limits: LossBreakerLimits,
     deployment_id: str | None = None,
     symbol: str | None = None,
+    equity_anchor: float | None = None,
+    resolve_series: Callable[
+        [LiveLossBreakerRecord | None], tuple[float, float | None]
+    ]
+    | None = None,
 ) -> LiveLossBreakerRecord:
     """Observe ``scope`` and refuse the entry when its breaker is breached.
 
@@ -488,14 +608,29 @@ def _gate_scope(
     later re-enable would start blind); evaluates only when ``limits`` enables
     the breaker. The caller decides which scopes reach this function - both
     disabled scopes return before any observation. Returns the observed record.
+
+    ``resolve_series`` observes through
+    :func:`observe_live_loss_breaker_series` - the equity is computed from
+    the stored row INSIDE the write transaction (deployment scopes), so a
+    concurrent ``re-anchor`` cannot land a stale anchor between the read and
+    the write. Without it the static ``equity``/``equity_anchor`` are
+    observed as given (account scopes).
     """
     try:
-        record = _observe_scope(
-            scope=scope,
-            account_id=account_id,
-            equity=equity,
-            now=now,
-        )
+        if resolve_series is not None:
+            record = observe_live_loss_breaker_series(
+                scope, account_id, now, resolve_series
+            )
+        else:
+            if equity is None:
+                raise ValueError("equity is required without resolve_series")
+            record = _observe_scope(
+                scope=scope,
+                account_id=account_id,
+                equity=equity,
+                now=now,
+                equity_anchor=equity_anchor,
+            )
         kinds = (
             _evaluate_kinds(
                 scope=scope,
@@ -535,7 +670,11 @@ def _gate_scope(
             state_unreadable=True,
         ) from exc
     if kinds:
-        current_equity = float(record.last_equity or equity)
+        current_equity = (
+            float(record.last_equity)
+            if record.last_equity is not None
+            else float(equity or 0.0)
+        )
         raise LossBreakerBreachError(
             f"Refusing a live entry: the {'+'.join(kinds)} loss breaker tripped on "
             f"{scope} "
@@ -664,7 +803,7 @@ async def account_deployment_trading_pnls(
     """Trading P&L per deployment on ``account_id``, in account currency.
 
     Realized plus unrealized P&L reconstructed from the persisted fill ledger
-    (:func:`shared.database.get_account_deployment_trading_flows`) and marked
+    (:func:`live_runner.ledger.store.get_account_deployment_trading_flows`) and marked
     to market with the adapter's current quotes and pip values. For each
     deployment and symbol::
 
@@ -796,7 +935,7 @@ def refuse_entry_if_loss_breaker_tripped(
     deployment: LiveDeploymentConfig,
     *,
     equity: float,
-    deployment_equity: float | None = None,
+    deployment_pnls: Mapping[str, float] | None = None,
     now: datetime | None = None,
     env_values: Mapping[str, str] | None = None,
     symbol: str | None = None,
@@ -806,11 +945,13 @@ def refuse_entry_if_loss_breaker_tripped(
     Called from ``prepare_order_with_risk`` after the exit branch, so exits are
     never blocked. ``equity`` is the BROKER account equity the caller resolved
     for the breaker - never a caller-supplied sizing balance, which would
-    poison the persisted equity series. ``deployment_equity`` is the
-    deployment scope's synthetic equity (account equity minus the other
-    deployments' P&L, see :func:`account_deployment_trading_pnls`); ``None``
-    means it could not be measured, which fails closed when the deployment
-    breaker is enabled and skips the scope when it is disabled.
+    poison the persisted equity series. ``deployment_pnls`` maps deployment id
+    to its trading P&L on the account
+    (:func:`account_deployment_trading_pnls`); the deployment scope's equity
+    is computed from it by :func:`_deployment_scope_equity` - the same anchored
+    formula the balance poll uses. ``None`` means the P&L could not be
+    measured, which fails closed when the deployment breaker is enabled and
+    skips the scope when it is disabled.
     """
     observed_at = now or datetime.now(timezone.utc)
     equity_value = float(equity)
@@ -868,7 +1009,7 @@ def refuse_entry_if_loss_breaker_tripped(
         deployment_id=str(deployment.id),
         symbol=symbol,
     )
-    if deployment_equity is None:
+    if deployment_pnls is None:
         if deployment_limits.enabled:
             # The deployment scope measures the deployment's own P&L; without
             # it there is nothing to measure against, and "cannot measure" is
@@ -884,14 +1025,21 @@ def refuse_entry_if_loss_breaker_tripped(
                 state_unreadable=True,
             )
         return
+    own_pnl = float(deployment_pnls.get(str(deployment.id), 0.0))
     _gate_scope(
         scope=deployment_scope,
         account_id=account_id,
-        equity=float(deployment_equity),
+        equity=None,
         now=observed_at,
         limits=deployment_limits,
         deployment_id=str(deployment.id),
         symbol=symbol,
+        resolve_series=lambda record: _deployment_scope_series(
+            record,
+            account_equity=equity_value,
+            own_pnl=own_pnl,
+            deployment_pnls=deployment_pnls,
+        ),
     )
 
 
@@ -914,11 +1062,13 @@ def observe_account_loss_breaker_equity(
 
     ``deployment_pnls`` maps deployment id to its trading P&L
     (:func:`account_deployment_trading_pnls`); each deployment scope observes
-    ``equity - sum(all deployment P&L) + own P&L`` - the account equity with
-    every OTHER deployment's P&L subtracted out, so the scope moves only with
-    its own deployment's P&L. ``None`` means the P&L could not be measured:
-    deployment scopes are skipped this round (the entry gate still refuses
-    entries it cannot measure) while the account scope is always observed.
+    the anchored equity :func:`_deployment_scope_equity` computes - the
+    persisted ``equity_anchor`` plus its own P&L - so the scope moves only
+    with its own deployment's P&L and is immune to unattributed equity
+    changes, deposits and other deployments' P&L. ``None`` means the P&L
+    could not be measured: deployment scopes are skipped this round (the
+    entry gate still refuses entries it cannot measure) while the account
+    scope is always observed.
     """
     observed_at = now or datetime.now(timezone.utc)
     deployment_list = list(deployments)
@@ -979,12 +1129,14 @@ def observe_account_loss_breaker_equity(
                 # The entry gate refuses entries it cannot measure.
                 continue
             own_pnl = float(deployment_pnls.get(str(deployment.id), 0.0))  # type: ignore[union-attr]
-            scope_equity = equity_value - total_pnl + own_pnl
+            dep_scope = deployment_loss_breaker_scope(str(deployment.id))
             limits = deployment_loss_breaker_limits(deployment, env_values=env_values)
-            dep_record = _observe_scope(
-                scope=deployment_loss_breaker_scope(str(deployment.id)),
+            dep_record = _observe_deployment_scope(
+                scope=dep_scope,
                 account_id=account_id,
-                equity=scope_equity,
+                account_equity=equity_value,
+                own_pnl=own_pnl,
+                deployment_pnls=deployment_pnls,  # type: ignore[arg-type]
                 now=observed_at,
             )
             scopes.append(
@@ -1035,10 +1187,209 @@ def reset_drawdown_breaker(
 ) -> LiveLossBreakerRecord | None:
     """Operator reset of the drawdown breaker for ``scope`` (CLI-facing).
 
-    Thin wrapper over ``shared.database.reset_live_loss_breaker_drawdown`` so
+    Thin wrapper over ``live_runner.control_state.reset_live_loss_breaker_drawdown`` so
     the CLI and tests share one entry point. Returns the new state, or None
     when the scope has no row yet.
     """
     return reset_live_loss_breaker_drawdown(
         scope, equity, now or datetime.now(timezone.utc)
     )
+
+
+def _breaker_row_age_seconds(
+    row: LiveLossBreakerRecord, reference: datetime
+) -> float | None:
+    """``reference - row.last_observed_at`` in seconds, or None if unrecorded."""
+    observed = row.last_observed_at
+    if observed is None:
+        return None
+    if observed.tzinfo is None:
+        observed = observed.replace(tzinfo=timezone.utc)
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=timezone.utc)
+    return (reference - observed).total_seconds()
+
+
+def reanchor_deployment_loss_breaker_scope(
+    scope: str,
+    *,
+    account_equity: float,
+    actor: str = "operator",
+    now: datetime | None = None,
+    equity_observed_at: datetime | None = None,
+) -> LiveLossBreakerRecord:
+    """Operator re-anchor of one deployment scope (``re-anchor`` CLI).
+
+    Re-bases ``equity_anchor`` to the CURRENT residual - ``account_equity``
+    minus the sum of all deployment P&L on the account - and shifts the
+    scope's whole equity series (``last_equity``, ``day_start_equity``,
+    ``peak_equity``) by the same delta, so no breaker fraction jumps.
+    Existing latches are kept: re-anchoring fixes the measurement basis
+    after e.g. a large deposit/withdrawal or an account repoint; it does
+    not clear a trip.
+
+    The account is the deployment's CURRENT ``account_id`` resolved from
+    the live deployment row - never the breaker row's stored ``account_id``,
+    which a re-point leaves stale until the next observation. The re-anchor
+    refuses when the deployment row is missing, when the account carries an
+    unresolved ``ledger_reconciliation_required`` flag or an untrusted fill
+    (the same conditions that make the live P&L unmeasurable), or when a
+    deployment row that has fills was last observed more than
+    ``STALE_SNAPSHOT_SECONDS`` before ``equity_observed_at`` (default: the
+    re-anchor time) - a stale row P&L would silently skew the residual.
+
+    Deployment P&L is reconstructed from the persisted breaker rows
+    (``last_equity - equity_anchor`` per anchored deployment scope) - the
+    same measure the scopes themselves observe, as of each row's last
+    observation. The command refuses when the total cannot be known: a
+    deployment scope that has not anchored yet while the fill ledger shows
+    it has fills, or a deployment with fills but no anchored scope row at
+    all. Deployments without fills contribute exactly 0.
+    """
+    normalized_scope = str(scope or "").strip()
+    kind, _, deployment_id = normalized_scope.partition(":")
+    if kind != "deployment" or not deployment_id:
+        raise ValueError(
+            "re-anchor applies to deployment scopes only "
+            f"(deployment:<id>), got {scope!r}"
+        )
+    equity_value = float(account_equity)
+    if not math.isfinite(equity_value) or equity_value <= 0:
+        raise ValueError(
+            f"account equity must be a positive finite number, got {account_equity!r}"
+        )
+    record = get_live_loss_breaker_state(normalized_scope)
+    if record is None:
+        raise ValueError(f"no loss breaker state for scope {normalized_scope!r}")
+    deployment = get_live_deployment(deployment_id)
+    if deployment is None:
+        raise ValueError(
+            f"no live deployment {deployment_id!r}; the re-anchor resolves "
+            "the deployment's CURRENT account from the deployment row"
+        )
+    account_id = str(deployment.account_id)
+    observed_at = now or datetime.now(timezone.utc)
+    equity_time = equity_observed_at or observed_at
+
+    unresolved_flags = list_unresolved_ledger_reconciliation_flags(account_id)
+    if unresolved_flags:
+        raise ValueError(
+            "deployment P&L cannot be fully measured: unresolved "
+            f"ledger_reconciliation_required flags on {account_id!r} "
+            f"({', '.join(unresolved_flags)}); resolve them with "
+            "`python -m scripts.live_loss_breaker resolve-ledger-flag` first"
+        )
+    untrusted_fills = list_untrusted_fill_references(account_id)
+    if untrusted_fills:
+        raise ValueError(
+            "deployment P&L cannot be fully measured: "
+            f"{len(untrusted_fills)} fill(s) on {account_id!r} have no "
+            "trusted price; repair the fill ledger before re-anchoring"
+        )
+
+    states = list_live_loss_breaker_states(account_id)
+    dep_rows = [
+        row for row in states if row.scope.startswith("deployment:")
+    ]
+    flows = get_account_deployment_trading_flows(account_id)
+
+    anchored_pnls: dict[str, float] = {}
+    unanchored: list[str] = []
+    for row in dep_rows:
+        dep = row.scope.split(":", 1)[1]
+        if row.equity_anchor is not None and row.last_equity is not None:
+            anchored_pnls[dep] = float(row.last_equity) - float(row.equity_anchor)
+        else:
+            unanchored.append(dep)
+
+    problems: list[str] = [
+        f"deployment {dep} has fills but its breaker scope has not "
+        "anchored yet; wait for the next breaker observation"
+        for dep in unanchored
+        if dep in flows
+    ]
+    problems.extend(
+        f"deployment {dep} has fills but no anchored breaker scope "
+        "row on this account"
+        for dep in flows
+        if dep not in anchored_pnls and dep not in unanchored
+    )
+    for row in dep_rows:
+        dep = row.scope.split(":", 1)[1]
+        if dep not in flows:
+            continue
+        age = _breaker_row_age_seconds(row, equity_time)
+        if age is None:
+            problems.append(
+                f"deployment {dep} has fills but its breaker row has no "
+                "recorded observation time"
+            )
+        elif age > STALE_SNAPSHOT_SECONDS:
+            problems.append(
+                f"deployment {dep} was last observed {age:.0f}s before the "
+                f"equity observation (limit {STALE_SNAPSHOT_SECONDS:.0f}s); "
+                "wait for a fresh breaker observation"
+            )
+        elif age < -60:
+            problems.append(
+                f"deployment {dep} was last observed {-age:.0f}s AFTER the "
+                "equity observation; check the observation timestamps"
+            )
+    if problems:
+        raise ValueError(
+            "deployment P&L cannot be fully measured, so the residual is "
+            "unknown: " + "; ".join(sorted(problems))
+        )
+
+    own_pnl = anchored_pnls.get(deployment_id, 0.0)
+    total_pnl = sum(anchored_pnls.values())
+    residual = equity_value - total_pnl
+
+    updated = reanchor_live_loss_breaker_deployment(
+        normalized_scope,
+        equity_anchor=residual,
+        reanchored_at=observed_at,
+        account_id=account_id,
+    )
+    if updated is None:
+        raise ValueError(
+            f"loss breaker state for scope {normalized_scope!r} disappeared "
+            "mid-re-anchor"
+        )
+    record_live_control_audit(
+        action="loss_breaker.reanchor",
+        target_type="live_loss_breaker_state",
+        target_id=normalized_scope,
+        actor=actor,
+        succeeded=True,
+        detail={
+            "account_id": account_id,
+            "account_equity": equity_value,
+            "total_deployment_pnl": total_pnl,
+            "own_pnl": own_pnl,
+            "equity_anchor_before": record.equity_anchor,
+            "equity_anchor_after": residual,
+            "last_equity_before": record.last_equity,
+            "last_equity_after": updated.last_equity,
+            "day_start_equity_before": record.day_start_equity,
+            "day_start_equity_after": updated.day_start_equity,
+            "peak_equity_before": record.peak_equity,
+            "peak_equity_after": updated.peak_equity,
+            "daily_breached": updated.daily_breached,
+            "drawdown_breached": updated.drawdown_breached,
+        },
+    )
+    logger.warning(
+        "Loss breaker deployment scope re-anchored by the operator",
+        extra={
+            "data": {
+                "scope": normalized_scope,
+                "account_id": account_id,
+                "actor": actor,
+                "account_equity": equity_value,
+                "equity_anchor_before": record.equity_anchor,
+                "equity_anchor_after": residual,
+            }
+        },
+    )
+    return updated

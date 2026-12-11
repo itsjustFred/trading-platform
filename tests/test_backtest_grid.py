@@ -25,7 +25,7 @@ def test_build_cli_command_keeps_strategy_risk_and_symbol_cell(tmp_path):
         timeframe="1h",
         start="2025-01-01",
         end="2025-12-31",
-        engine="vectorbt",
+        engine="native",
         capital=25000.0,
         risk_pct=0.0075,
         max_position_exposure_pct=None,
@@ -86,10 +86,63 @@ def test_run_backtest_grid_runs_all_cells_with_same_risk(monkeypatch, tmp_path):
     assert summary["requested"] == 4
     assert summary["ok"] == 4
     assert summary["failed"] == 0
+    # Mocked rows carry no routing markers — all unpinned-cell counts
+    # are present and zero.
+    assert summary["pin_fallback_cells"] == 0
+    assert summary["spec_inexpressible_cells"] == 0
+    assert summary["subprocess_unpinned_cells"] == 0
     assert [call["risk_pct"] for call in calls] == [0.01, 0.01, 0.01, 0.01]
     assert (output_dir / "grid_matrix.csv").exists()
     assert (output_dir / "grid_summary.json").exists()
     assert json.loads((output_dir / "grid_summary.json").read_text(encoding="utf-8"))["requested"] == 4
+
+
+def test_grid_summary_counts_unpinned_cell_markers(monkeypatch, tmp_path):
+    """``run_backtest_grid`` folds each routing marker on a cell row into
+    its summary count — a grid that ran partly unpinned (mid-run pin
+    fallback, spec-inexpressible cells) is countable in the summary file,
+    not only visible in per-cell logs (mutation survivors: zeroing either
+    count survived because every existing assertion checked ``== 0``
+    against mocked marker-free rows)."""
+    strategy = tmp_path / "trend_following.py"
+    strategy.write_text("STRATEGY_META = {'name': 'trend_following'}\n", encoding="utf-8")
+
+    markers = iter([{"pin_fallback": True}, {"spec_inexpressible": True}])
+
+    def fake_run_one(**kwargs):
+        row = {
+            "symbol": kwargs["symbol"],
+            "timeframe": kwargs["timeframe"],
+            "status": "ok",
+            "total_trades": 0,
+            "total_pnl": 0.0,
+            "net_profit_pct": 0.0,
+            "sharpe_ratio": 0.0,
+            "cagr": 0.0,
+            "max_drawdown_pct": 0.0,
+            "win_rate": 0.0,
+            "output": str(kwargs["output_dir"] / "fake.trades.json"),
+        }
+        row.update(next(markers))
+        return row
+
+    monkeypatch.setattr("runner.backtest_grid.run_one_backtest", fake_run_one)
+
+    summary = run_backtest_grid(
+        strategy=str(strategy),
+        symbols=["XAUUSD", "SP500"],
+        timeframes=["1h"],
+        start="2025-01-01",
+        end="2025-01-31",
+        capital=10000.0,
+        risk_pct=0.01,
+        output_dir=tmp_path / "grid_out",
+        max_workers=1,
+    )
+
+    assert summary["pin_fallback_cells"] == 1
+    assert summary["spec_inexpressible_cells"] == 1
+    assert summary["subprocess_unpinned_cells"] == 0
 
 
 def test_subprocess_timeout_is_isolated_to_cell(monkeypatch, tmp_path):
@@ -109,7 +162,7 @@ def test_subprocess_timeout_is_isolated_to_cell(monkeypatch, tmp_path):
         timeframe="1h",
         start="2025-01-01",
         end="2025-12-31",
-        engine="vectorbt",
+        engine="native",
         capital=10000.0,
         risk_pct=0.01,
         max_position_exposure_pct=None,
@@ -148,7 +201,7 @@ def test_subprocess_child_uses_filtered_environment(monkeypatch, tmp_path):
         timeframe="1h",
         start="2025-01-01",
         end="2025-12-31",
-        engine="vectorbt",
+        engine="native",
         capital=10000.0,
         risk_pct=0.01,
         max_position_exposure_pct=None,
@@ -185,7 +238,7 @@ def test_subprocess_launch_failure_is_isolated_to_cell(monkeypatch, tmp_path):
         timeframe="1h",
         start="2025-01-01",
         end="2025-12-31",
-        engine="vectorbt",
+        engine="native",
         capital=10000.0,
         risk_pct=0.01,
         max_position_exposure_pct=None,
@@ -202,6 +255,86 @@ def test_subprocess_launch_failure_is_isolated_to_cell(monkeypatch, tmp_path):
     assert result["status"] == "failed"
     assert result["error_class"] == "subprocess_error"
     assert "python executable missing" in result["error"]
+
+
+def test_in_process_reports_missing_sqlite_row_without_failing(monkeypatch, tmp_path):
+    """A locked SQLite must not fail a grid cell whose artifact landed.
+
+    ``backtest_store.save`` writes the artifact first, so a failing row
+    write raises ``BacktestSqlitePersistError`` with the JSON already on
+    disk. The cell keeps its ``ok`` status (the pre-S04 best-effort rule)
+    but reports ``sqlite_persisted=False``, so the grid summary can surface
+    a row that is missing without the cell looking like a failure.
+    """
+    from shared.models import BacktestMeta, BacktestResult
+
+    strategy = tmp_path / "trend_following.py"
+    strategy.write_text("STRATEGY_META = {'name': 'trend_following'}\n", encoding="utf-8")
+
+    monkeypatch.setattr(bg, "detect_strategy_type", lambda p: bg.StrategyType.MARKET_DATA)
+    monkeypatch.setattr(bg, "resolve_strategy_parameters", lambda s, p: dict(p or {}))
+    monkeypatch.setattr(bg, "_detect_date_range", lambda *a, **k: ("2024-01-01", "2024-02-01"))
+    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **k: [])
+    monkeypatch.setattr(bg, "attach_daily_equity", lambda r, **k: r)
+    monkeypatch.setattr(bg, "merge_canonical_stats", lambda r: None)
+
+    class FakeEngine:
+        def validate_config(self, config):
+            return []
+
+        def run(self, config, strategy):
+            return BacktestResult(
+                meta=BacktestMeta(
+                    id="grid-cell-demo",
+                    created_at="2024-01-01T00:00:00+00:00",
+                    engine="native",
+                    strategies=["trend_following"],
+                    backtest_start="2024-01-01",
+                    backtest_end="2024-02-01",
+                    data={"symbols": ["SP500"], "timeframes": ["1h"]},
+                ),
+                trades=[],
+                equity_curve=[],
+                stats={},
+            )
+
+    monkeypatch.setattr(bg, "get_engine", lambda e: FakeEngine())
+    monkeypatch.setattr(bg, "read_backtest_stats", lambda _path: {})
+
+    real_save = bg.backtest_store.save
+
+    def save_without_sqlite(result, **kwargs):
+        kwargs["sqlite"] = False
+        written = real_save(result, **kwargs)
+        raise bg.backtest_store.BacktestSqlitePersistError("database is locked")
+
+    monkeypatch.setattr(bg.backtest_store, "save", save_without_sqlite)
+
+    result = bg.run_one_backtest_in_process(
+        bg.CellRequest(
+            strategy=str(strategy),
+            symbol="SP500",
+            timeframe="1h",
+            start="",
+            end="",
+            engine="native",
+            capital=10000.0,
+            risk_pct=0.01,
+            max_position_pct=None,
+            max_leverage=None,
+            intrabar_resolution="open_close",
+            params=None,
+            output_dir=tmp_path / "out",
+            data_dir="/tmp/data",
+            skip_existing=False,
+            save_sqlite=True,
+        )
+    )
+
+    assert result["status"] == "ok"
+    assert result["sqlite_persisted"] is False
+    expected_run_id = bg.build_run_id(str(strategy), "SP500", "1h")
+    assert (tmp_path / "out" / f"{expected_run_id}.trades.json").is_file()
 
 
 def test_in_process_uses_resolved_dates_for_daily_equity(monkeypatch, tmp_path):
@@ -353,7 +486,7 @@ def test_subprocess_command_does_not_pass_grid_only_flags(tmp_path):
         timeframe="1h",
         start="2025-01-01",
         end="2025-12-31",
-        engine="vectorbt",
+        engine="native",
         capital=10000.0,
         risk_pct=0.01,
         max_position_pct=None,
@@ -379,7 +512,7 @@ def test_subprocess_command_forwards_keep_indicators(tmp_path):
         timeframe="1h",
         start="2025-01-01",
         end="2025-12-31",
-        engine="vectorbt",
+        engine="native",
         capital=10000.0,
         risk_pct=0.01,
         max_position_pct=None,
@@ -437,6 +570,42 @@ def test_read_backtest_stats_exposes_canonical_keys(tmp_path):
     assert poisoned_stats["net_profit_pct"] is None
 
 
+def test_read_backtest_stats_units_match_the_matrix_grid_contract(tmp_path):
+    """Pin the units the frontend's ``matrix_grid`` payload declares (G22).
+
+    ``frontend/src/api/metricScale.ts`` declares ``net_profit_pct`` "points"
+    and ``win_rate``/``cagr``/``max_drawdown_pct``/``psr`` "fraction" for the
+    matrix-grid artifact, and ``scripts/generate_matrix_grid_overview.py``
+    passes these values through unscaled. If the producer's units drift, the
+    strategy-selection grid prints 100x-off percents as measured values with
+    no error — this is the producer half of that pin.
+    """
+    path = tmp_path / "run.trades.json"
+    path.write_text(
+        json.dumps(
+            {
+                "meta": {"id": "run-units"},
+                "trades": [{}],
+                "stats": {
+                    "total_return": 0.05,
+                    "win_rate": 0.6,
+                    "cagr": 0.1,
+                    "max_drawdown_pct": 0.2,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    stats = bg.read_backtest_stats(path)
+    # total_return stays a fraction; net_profit_pct is derived as points.
+    assert stats["total_return"] == pytest.approx(0.05)
+    assert stats["net_profit_pct"] == pytest.approx(5.0)
+    # The rest pass through as the canonical fractions the frontend declares.
+    assert stats["win_rate"] == pytest.approx(0.6)
+    assert stats["cagr"] == pytest.approx(0.1)
+    assert stats["max_drawdown_pct"] == pytest.approx(0.2)
+
+
 def test_missing_data_fails_only_that_cell(monkeypatch, tmp_path):
     """CodeRabbit (cycle 2, critical): a cell whose data cannot be resolved must
     produce a failed cell record — not raise out of run_one_backtest and abort
@@ -447,7 +616,7 @@ def test_missing_data_fails_only_that_cell(monkeypatch, tmp_path):
         timeframe="1h",
         start="",
         end="",
-        engine="vectorbt",
+        engine="native",
         capital=10000.0,
         risk_pct=0.01,
         max_position_exposure_pct=None,
@@ -469,26 +638,73 @@ def test_missing_data_fails_only_that_cell(monkeypatch, tmp_path):
 
 def test_detect_date_range_handles_case_insensitive_timestamp_column(tmp_path):
     """CodeRabbit (cycle 2, minor): a parquet whose timestamp column is cased
-    differently must still contribute its range (same contract as
-    runner.cli._detect_date_range); a file without any timestamp column fails
-    loudly instead of being projected into a KeyError."""
+    differently must still contribute its range; a manifest-declared file
+    without readable timestamp bounds fails loudly instead of being projected
+    into a KeyError."""
     import pandas as pd
 
+    from shared import ohlcv_store
+
     data_dir = tmp_path / "data"
-    cased = data_dir / "ohlcv" / "test" / "AAA" / "1d.parquet"
-    cased.parent.mkdir(parents=True, exist_ok=True)
     stamps = pd.date_range("2024-01-01", periods=5, freq="D", tz="UTC")
-    pd.DataFrame({"Timestamp": stamps, "close": [1.0] * 5}).to_parquet(cased, index=False)
+    closes = [1.0] * 5
+    ohlcv_store.write_frame(
+        data_dir,
+        "test",
+        "AAA",
+        "1d",
+        pd.DataFrame(
+            {
+                "Timestamp": stamps,
+                "open": closes,
+                "high": closes,
+                "low": closes,
+                "close": closes,
+            }
+        ),
+        asset_class="equities",
+    )
 
     start, end = bg._detect_date_range("AAA", "1d", str(data_dir))
     assert (start, end) == ("2024-01-01", "2024-01-05")
 
-    nots = data_dir / "ohlcv" / "test" / "BBB" / "1d.parquet"
-    nots.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame({"px": [1.0, 2.0]}).to_parquet(nots, index=False)
+    # A manifest-declared file whose timestamps cannot be bounded at all:
+    # detection must refuse loudly, not crash or fabricate a range.
+    bbb_path = (
+        ohlcv_store.source_dir(data_dir, "test") / "BBB" / "BBB_D1.parquet"
+    )
+    bbb_path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"px": [1.0, 2.0]}).to_parquet(bbb_path, index=False)
+    manifest = ohlcv_store.read_manifest(data_dir, "test")
+    manifest.setdefault("BBB", {"files": {}})["files"]["BBB_D1.parquet"] = {
+        "rows": 2
+    }
+    ohlcv_store.write_manifest(data_dir, "test", manifest)
 
-    with pytest.raises(ValueError, match="timestamp column"):
+    with pytest.raises(ValueError, match="valid timestamps"):
         bg._detect_date_range("BBB", "1d", str(data_dir))
+
+
+def test_detect_date_range_uses_the_dataset_the_engines_would_load(tmp_path):
+    """Grid date detection must resolve the same dataset ``find_dataset``
+    picks, not the alphabetically-first source (see
+    ``tests.test_runner_cli.test_detect_date_range_uses_the_dataset_the_engines_would_load``).
+    This test fails on the pre-fix code (``min(entries, key=path)``)."""
+    from shared import ohlcv_store
+    from tests.helpers import write_two_source_dataset
+
+    data_dir = tmp_path / "data"
+    write_two_source_dataset(
+        data_dir, "SPY", {"alpaca": ("2020-01-01", 250), "dukascopy": ("2022-01-01", 250)}
+    )
+
+    entry = ohlcv_store.find_dataset(data_dir, "SPY", "1d")
+    assert entry is not None
+    assert entry.source == "dukascopy"
+    assert bg._detect_date_range("SPY", "1d", str(data_dir)) == (
+        "2022-01-01",
+        "2022-09-07",
+    )
 
 
 def test_grid_tasks_carry_keep_indicators(tmp_path, monkeypatch):
@@ -518,30 +734,45 @@ def test_grid_tasks_carry_keep_indicators(tmp_path, monkeypatch):
 # ─── grid cell identity: a stale artifact is refused, never reused ───────────
 
 
-def _write_frame(path, *, periods: int = 5) -> None:
+def _write_frame(data_dir, source: str = "yfinance", *, periods: int = 5):
+    """One AAPL/1d dataset under ``data_dir`` via the manifest store."""
     import pandas as pd
+    from shared import ohlcv_store
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(
-        {
-            "timestamp": pd.date_range("2024-01-01", periods=periods, freq="D", tz="UTC"),
-            "close": [float(index + 1) for index in range(periods)],
-        }
-    ).to_parquet(path, index=False)
+    closes = [float(index + 1) for index in range(periods)]
+    return ohlcv_store.write_frame(
+        data_dir,
+        source,
+        "AAPL",
+        "1d",
+        pd.DataFrame(
+            {
+                "timestamp": pd.date_range(
+                    "2024-01-01", periods=periods, freq="D", tz="UTC"
+                ),
+                "open": closes,
+                "high": closes,
+                "low": closes,
+                "close": closes,
+                "volume": [1.0] * periods,
+            }
+        ),
+        asset_class="equity",
+        region="US",
+    )
 
 
 def _identity_fixture(tmp_path, *, periods: int = 5, stamp: bool = True):
     """A data dir, a strategy file and a persisted cell artifact for one cell.
 
-    Returns ``(request, artifact, parquet)``. When ``stamp`` is set the artifact
+    Returns ``(request, artifact, data_dir)``. When ``stamp`` is set the artifact
     carries the identity a real run would have written, so the reuse decision
     has something legitimate to accept.
     """
     from shared.models import BacktestMeta, BacktestResult
 
     data_dir = tmp_path / "data"
-    parquet = data_dir / "ohlcv" / "yfinance" / "equity" / "US" / "AAPL" / "1d.parquet"
-    _write_frame(parquet, periods=periods)
+    _write_frame(data_dir, periods=periods)
     output_dir = tmp_path / "out"
     output_dir.mkdir(parents=True, exist_ok=True)
     strategy = tmp_path / "demo.py"
@@ -582,7 +813,7 @@ def _identity_fixture(tmp_path, *, periods: int = 5, stamp: bool = True):
         result.meta.data = {**result.meta.data, "grid_identity": identity}
     artifact = output_dir / f"{bg.build_run_id(str(strategy), 'AAPL', '1d')}.trades.json"
     result.save(artifact)
-    return request, artifact, parquet
+    return request, artifact, data_dir
 
 
 def _cell_record(request) -> dict:
@@ -598,9 +829,9 @@ def test_resume_recomputes_when_the_underlying_frame_changed(tmp_path):
     the data fingerprint is the only thing that can catch it. Reusing here
     reports numbers from five bars as the answer for nine.
     """
-    request, _artifact, parquet = _identity_fixture(tmp_path)
+    request, _artifact, data_dir = _identity_fixture(tmp_path)
     # A different length, so this is not a mere mtime touch.
-    _write_frame(parquet, periods=9)
+    _write_frame(data_dir, periods=9)
 
     record = _cell_record(request)
 
@@ -655,6 +886,143 @@ def test_resume_reuses_an_artifact_whose_identity_still_holds(tmp_path):
     assert record["grid_identity"], "a reused cell must report the identity it matched"
 
 
+def test_resume_row_carries_unpinned_markers_from_the_artifact(tmp_path):
+    """``--resume`` must not launder an unpinned run into a pinned one.
+
+    The artifact's ``pin_fallback``/``spec_inexpressible`` stamps are the
+    only surviving record that the cell ran without a manifest pin; the
+    reused row has to carry them or the summary reports zero unpinned
+    cells for a grid that ran entirely unpinned.
+    """
+    from shared.models import BacktestResult
+
+    request, artifact, _parquet = _identity_fixture(tmp_path)
+    result = BacktestResult.load(artifact)
+    result.meta.data = {
+        **result.meta.data,
+        "pin_fallback": True,
+        "spec_inexpressible": True,
+        "subprocess_unpinned": True,
+    }
+    result.save(artifact)
+
+    record = _cell_record(request)
+
+    assert record["status"] == "skipped_existing"
+    assert record["pin_fallback"] is True
+    assert record["spec_inexpressible"] is True
+    assert record["subprocess_unpinned"] is True
+
+
+def test_resume_counts_a_markerless_legacy_artifact_as_unpinned(tmp_path):
+    """A pre-routing artifact carries NO routing marker and NO ``job_spec``
+    provenance — ``--resume`` must not launder it into a pinned cell: the
+    reused row has to carry ``reused_unpinned`` and the artifact keeps the
+    stamp so the NEXT resume still counts it."""
+    from shared.models import BacktestResult
+
+    request, artifact, _parquet = _identity_fixture(tmp_path)
+
+    record = _cell_record(request)
+
+    assert record["status"] == "skipped_existing"
+    assert record["reused_unpinned"] is True
+    persisted = BacktestResult.load(artifact)
+    assert persisted.meta.data["reused_unpinned"] is True
+
+
+def test_grid_summary_counts_reused_unpinned_cells(tmp_path, monkeypatch):
+    """The row marker must reach ``grid_summary.json``: a resumed grid
+    whose only cell is a pre-routing artifact reports
+    ``reused_unpinned_cells=1``, not zero unpinned cells."""
+    request, _artifact, _parquet = _identity_fixture(tmp_path)
+    monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda s: None)
+
+    summary = run_backtest_grid(
+        strategy=request.strategy,
+        symbols=["AAPL"],
+        timeframes=["1d"],
+        start="2024-01-01",
+        end="2024-01-05",
+        engine="native",
+        capital=10_000.0,
+        risk_pct=0.01,
+        output_dir=bg.Path(request.output_dir),
+        data_dir=request.data_dir,
+        skip_existing=True,
+        save_sqlite=False,
+    )
+
+    assert summary["reused_unpinned_cells"] == 1
+    assert summary["runs"][0]["reused_unpinned"] is True
+    # A marker-carrying or routed artifact must NOT be double-counted.
+    assert summary["pin_fallback_cells"] == 0
+    assert summary["spec_inexpressible_cells"] == 0
+    assert summary["subprocess_unpinned_cells"] == 0
+
+
+def test_subprocess_cell_is_marked_unpinned(monkeypatch, tmp_path):
+    """The subprocess path never attempts ``cell_job_spec`` — every such
+    cell ran without a manifest pin BY REQUESTED MODE, so its row AND its
+    artifact carry ``subprocess_unpinned`` (kept distinct from
+    ``spec_inexpressible`` so --subprocess grids cannot mask genuinely
+    inexpressible cells)."""
+    from shared.models import BacktestMeta, BacktestResult
+
+    request, artifact, _parquet = _identity_fixture(tmp_path, stamp=False)
+    artifact.unlink()
+    output_dir = bg.Path(request.output_dir)
+
+    def fake_run(cmd, **kwargs):
+        BacktestResult(
+            meta=BacktestMeta(
+                id=bg.build_run_id(request.strategy, "AAPL", "1d"),
+                created_at="2024-01-06T00:00:00+00:00",
+                engine="native",
+                strategies=["demo"],
+                backtest_start="2024-01-01",
+                backtest_end="2024-01-05",
+                initial_capital=10_000.0,
+                data={"symbols": ["AAPL"], "timeframes": ["1d"]},
+            ),
+            trades=[],
+            equity_curve=[],
+            stats={},
+        ).save(artifact)
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="ok")
+
+    monkeypatch.setattr("runner.backtest_grid.subprocess.run", fake_run)
+    monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda s: None)
+
+    result = bg.run_one_backtest(
+        strategy=request.strategy,
+        symbol=request.symbol,
+        timeframe=request.timeframe,
+        start=request.start,
+        end=request.end,
+        engine=request.engine,
+        capital=request.capital,
+        risk_pct=request.risk_pct,
+        max_position_exposure_pct=request.max_position_exposure_pct,
+        max_leverage=request.max_leverage,
+        intrabar_resolution=request.intrabar_resolution,
+        params=request.params,
+        output_dir=output_dir,
+        data_dir=request.data_dir,
+        timeout_seconds=30,
+        skip_existing=False,
+        use_subprocess=True,
+        save_sqlite=False,
+    )
+
+    assert result["status"] == "ok", result.get("error")
+    assert result["subprocess_unpinned"] is True
+    assert "spec_inexpressible" not in result
+    persisted = BacktestResult.load(artifact)
+    assert persisted.meta.data["subprocess_unpinned"] is True
+    assert persisted.meta.data["grid_identity"]
+
+
 def test_in_process_cell_stamps_its_identity(monkeypatch, tmp_path):
     """A finished cell must be resumable: no stamp, no reuse next time."""
     from shared.models import BacktestMeta, BacktestResult
@@ -706,7 +1074,7 @@ def test_in_process_cell_stamps_its_identity(monkeypatch, tmp_path):
 def test_in_process_out_of_scope_engine_stamps_not_modeled_slippage(
     monkeypatch, tmp_path
 ):
-    """#130: an in-process vectorbt cell must record the explicit 'not
+    """#130: an in-process out-of-scope-engine cell must record the explicit 'not
     modeled' slippage note on its artifact — never silence. Guards the
     ``meta.data['slippage']`` setdefault in ``_run_backtest_in_process_body``."""
     from dataclasses import replace
@@ -714,7 +1082,7 @@ def test_in_process_out_of_scope_engine_stamps_not_modeled_slippage(
     from shared.models import BacktestMeta, BacktestResult
 
     request, artifact, _parquet = _identity_fixture(tmp_path, stamp=False)
-    request = replace(request, engine="vectorbt")
+    request = replace(request, engine="pynecore")
     artifact.unlink()
     monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda strategy: None)
     monkeypatch.setattr(bg, "detect_strategy_type", lambda path: bg.StrategyType.MARKET_DATA)
@@ -734,7 +1102,7 @@ def test_in_process_out_of_scope_engine_stamps_not_modeled_slippage(
                 meta=BacktestMeta(
                     id=bg.build_run_id(strategy, "AAPL", "1d"),
                     created_at="2024-01-06T00:00:00+00:00",
-                    engine="vectorbt",
+                    engine="pynecore",
                     strategies=["demo"],
                     backtest_start="2024-01-01",
                     backtest_end="2024-01-05",
@@ -858,3 +1226,61 @@ def test_subprocess_cell_that_cannot_be_stamped_is_a_failed_cell(monkeypatch, tm
         "resume is obliged to throw away"
     )
     assert "identity" in result["error"]
+
+
+def test_compute_stats_publishes_the_fractional_units_the_grid_declares():
+    """Pin the ENGINE's units, not a passthrough fixture's (G22).
+
+    ``metricScale.ts`` declares ``matrix_grid`` cells ``max_drawdown_pct``,
+    ``cagr`` and ``win_rate`` as fractions because ``runner/stats.py`` emits
+    fractions (``runner/stats.py`` docstring: "positive fraction (0.05 =
+    5%)"). A unit change in the engine must fail here — the artifact-side
+    pin feeds a hand-written fixture and cannot see it.
+    """
+    from runner.stats import compute_stats
+    from shared.models import EquityPoint, Trade, TradeExit
+
+    def trade(trade_id: int, day: str, pnl: float) -> Trade:
+        return Trade(
+            id=trade_id,
+            symbol="EURUSD",
+            direction="LONG",
+            entry_time=f"{day}T08:00:00Z",
+            entry_price=1.1,
+            quantity=1.0,
+            exits=[
+                TradeExit(
+                    time=f"{day}T16:00:00Z",
+                    price=1.1,
+                    quantity=1.0,
+                    pnl=pnl,
+                )
+            ],
+            pnl=pnl,
+            net_pnl=pnl,
+        )
+
+    trades = [
+        trade(1, "2024-01-02", 100.0),
+        trade(2, "2024-01-03", -50.0),
+        trade(3, "2024-01-04", 25.0),
+    ]
+    equity_curve = [
+        EquityPoint(time="2024-01-02T00:00:00Z", equity=100_000.0),
+        EquityPoint(time="2024-01-03T00:00:00Z", equity=100_100.0),
+        EquityPoint(time="2024-01-04T00:00:00Z", equity=100_050.0),
+        EquityPoint(time="2024-01-05T00:00:00Z", equity=100_075.0),
+    ]
+
+    stats = compute_stats(
+        trades, initial_capital=100_000.0, equity_curve=equity_curve
+    )
+
+    # Fractions, not percent points: a points convention would publish 50.0,
+    # ~0.075 and a CAGR near 4 for this curve.
+    assert stats["win_rate"] == pytest.approx(2 / 3, abs=1e-3)
+    # max_drawdown_pct is a signed fraction (peak 100100 -> trough 100050).
+    assert stats["max_drawdown_pct"] == pytest.approx(-0.0005, abs=1e-3)
+    assert stats["total_return"] == pytest.approx(0.00075, abs=1e-6)
+    assert stats["cagr"] is not None
+    assert abs(stats["cagr"]) < 1

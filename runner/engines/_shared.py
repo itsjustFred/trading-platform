@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import pandas as pd
 
+from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE
+from shared.lot_grid import floor_qty_to_step
 from shared.models import EquityPoint, Trade
+from shared.money import MoneyParseError, is_bool_value, parse_money
 
 
 def serialize_meta_value(value: Any) -> Any | None:
@@ -49,12 +53,22 @@ def serialize_meta_value(value: Any) -> Any | None:
 
 
 def resolve_max_position_exposure_pct(explicit: float | None, asset_class: str) -> float:
-    """Cap on notional as a fraction of equity; asset-class default 20% (100% equities)."""
+    """Cap on notional as a fraction of equity; default 100% on every asset class.
+
+    Frozen-engine rule (vectorbt/pynecore, removed by #490): unset defaults
+    to ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0) regardless of asset class —
+    the old equities-100%/other-20% differentiation is gone. The native
+    engine and signal replay resolve unset to the ``max_leverage`` bound
+    instead, and live deployments resolve it to 1.0 via
+    ``effective_max_notional_per_trade``. An explicit positive value passes
+    through unchanged. Values above 1 are leverage: the frozen adapters
+    still reject per-position caps above 1 (pre-existing).
+    ``asset_class`` is retained for call-site compatibility; the default no
+    longer differentiates by class.
+    """
     if explicit is not None and explicit > 0:
         return float(explicit)
-    if asset_class in {"equity", "equities", "etf", "etfs", "stocks"}:
-        return 1.0
-    return 0.20
+    return DEFAULT_MAX_NOTIONAL_PER_TRADE
 
 
 def resolve_max_leverage(explicit: float | None) -> float:
@@ -72,7 +86,13 @@ def resolve_bar_spread(row: pd.Series, raw_col: Any) -> float:
     parameter naming a data column with the spread in PRICE units. Default
     off (0.0). The configured name is normalized (strip + lowercase) the
     same way data columns are lowercased on load, so an uppercase config
-    cannot silently price 0.0 (A-L6).
+    cannot silently price 0.0 (A-L6). A present-but-corrupt cell —
+    boolean, non-finite or unparseable — refuses loudly like
+    :func:`bar_price` instead of degrading to a zero spread (#615). An
+    ABSENT or NaN cell of a configured spread column is not corruption:
+    it is "no spread observation for this bar" and prices 0.0 — the same
+    missing-data convention the OHLC cells follow, so a gap in the spread
+    series degrades that bar's surcharge instead of aborting the run.
     """
     if not raw_col:
         return 0.0
@@ -85,10 +105,260 @@ def resolve_bar_spread(row: pd.Series, raw_col: Any) -> float:
         return 0.0
     if raw is None or pd.isna(raw):
         return 0.0
+    if is_bool_value(raw):
+        raise ValueError(
+            f"spread column {col!r} at {_row_timestamp(row)!r} must be "
+            f"numeric, got boolean {raw!r}"
+        )
     try:
-        return max(0.0, float(raw))
+        spread = float(raw)
+    except (TypeError, ValueError) as exc:
+        # An unparseable cell is corrupt data, not "no spread": a silent
+        # 0.0 would price fills with no slippage and no warning (#615).
+        raise ValueError(
+            f"spread column {col!r} at {_row_timestamp(row)!r} must be "
+            f"numeric, got {raw!r}"
+        ) from exc
+    if not math.isfinite(spread):
+        raise ValueError(
+            f"spread column {col!r} at {_row_timestamp(row)!r} must be "
+            f"finite, got {raw!r}"
+        )
+    return max(0.0, spread)
+
+
+#: The four quote columns a two-sided (Dukascopy-style) feed carries. Their
+#: canonical ``open/high/low/close`` counterparts are the BID series.
+ASK_COLUMNS = ("ask_open", "ask_high", "ask_low", "ask_close")
+
+
+def _row_cell(row: Any, column: str) -> Any:
+    """``row[column]`` for mappings/Series, ``None`` when the cell is absent."""
+    try:
+        return row[column]
+    except (KeyError, TypeError):
+        try:
+            return row.get(column)
+        except (AttributeError, TypeError):
+            return None
+
+
+def _row_timestamp(row: Any) -> Any:
+    try:
+        timestamp = row.get("timestamp")
+    except (AttributeError, TypeError):
+        timestamp = None
+    if timestamp is not None:
+        return timestamp
+    return getattr(row, "name", None)
+
+
+def _bar_price_error(column: str, row: Any, raw: Any) -> ValueError:
+    try:
+        numeric = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        detail = "is not a valid price"
+    else:
+        detail = (
+            "is not finite"
+            if not math.isfinite(numeric)
+            else "is not a valid price"
+        )
+    return ValueError(
+        f"{column} at {_row_timestamp(row)!r} {detail}, got {raw!r}"
+    )
+
+
+def bar_price(row: Any, column: str) -> float:
+    """Required OHLC price cell as a finite float, refusing bad coercions.
+
+    ``float(True)`` is ``1.0`` and ``float("inf")``/``float("abc")`` pass
+    every downstream ``> 0``/``isfinite`` comparison trap on the exit and
+    mark-to-market paths, so a present-but-unusable bar price raises a
+    ``ValueError`` naming the field and bar timestamp instead of filling,
+    sizing or marking on a fabricated number (#615). NaN is the one
+    exception: ``shared/ohlcv_store.py::_validate_ohlc_values`` documents
+    NaN as the missing-bar convention, allowed in every position, so a NaN
+    cell is "unpriced", not corrupt — it propagates NaN exactly like the
+    earlier ``float()`` read, comparisons stay False and the fill-bar
+    fail-closed check still refuses a non-finite fill.
+    """
+    raw = _row_cell(row, column)
+    if is_bool_value(raw):
+        raise _bar_price_error(column, row, raw)
+    if raw is not None:
+        try:
+            is_na = bool(pd.isna(raw))
+        except (TypeError, ValueError):
+            is_na = False
+        if is_na:
+            # NaN is the missing-bar convention, not corruption: the cell
+            # is unpriced and degrades to NaN like the float() read did.
+            return float("nan")
+    try:
+        return parse_money(raw)
+    except MoneyParseError as exc:
+        raise _bar_price_error(column, row, raw) from exc
+
+
+def intrabar_price(row: Any, column: str) -> float | None:
+    """OHLC cell on an intrabar sub-bar: ``None`` when unpriced, else finite.
+
+    The intrabar walks document an unpriced sub-bar as "no chronology" — the
+    caller falls back or skips rather than trading a fabricated price — so
+    a NaN cell returns ``None``; an absent column stays loud (it was a
+    KeyError/TypeError under the earlier ``float()`` reads, not "unpriced").
+    Booleans, ``+/-inf`` and unreadable cells are corrupt data, not
+    absence, and raise like :func:`bar_price` (#615). Coupling: this
+    parser and :func:`bar_price`'s ``parse_money`` must keep accepting and
+    refusing the SAME set of spellings (they reach the verdict through
+    different code today) — tighten them together or the engines diverge
+    on one cell (pre-mortem coincidental-correctness).
+    """
+    raw = _row_cell(row, column)
+    if raw is None:
+        # An absent column/cell was a loud KeyError/TypeError under the
+        # earlier float() reads — keep it loud rather than reading it as
+        # "unpriced".
+        raise _bar_price_error(column, row, raw)
+    if is_bool_value(raw):
+        raise _bar_price_error(column, row, raw)
+    try:
+        if bool(pd.isna(raw)):
+            return None
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise _bar_price_error(column, row, raw) from exc
+    if math.isnan(value):
+        return None
+    if not math.isfinite(value):
+        raise _bar_price_error(column, row, raw)
+    return value
+
+
+def _row_value(row: Any, column: str) -> float | None:
+    """Usable finite float for ``column`` on ``row``, or ``None`` when absent.
+
+    ``None``/NaN mean "no ask-side value" (sparse two-sided frames are
+    legitimate); a present-but-unusable value raises like :func:`bar_price`
+    so a boolean or corrupt ask quote cannot become ``1.0`` or silently
+    degrade to the bid side (#615).
+    """
+    raw = _row_cell(row, column)
+    if raw is None:
+        return None
+    if is_bool_value(raw):
+        raise _bar_price_error(column, row, raw)
+    try:
+        if bool(pd.isna(raw)):
+            return None
     except (TypeError, ValueError):
-        return 0.0
+        pass
+    try:
+        return parse_money(raw)
+    except MoneyParseError as exc:
+        raise _bar_price_error(column, row, raw) from exc
+
+
+def has_ask_side(row: Any) -> bool:
+    """True when ``row`` carries usable ``ask_*`` quote columns (#472).
+
+    A two-sided feed's canonical OHLC is the BID book and the ``ask_*``
+    columns are the other side of the quote; their presence is what makes the
+    engine fill and trigger on the side a real order would hit. A row without
+    them (yfinance, Alpaca, dolthub, ...) has ask == bid. A present-but-corrupt
+    ``ask_*`` cell (boolean, unparseable) raises here via :func:`_row_value`
+    rather than counting as absent; :func:`frame_has_ask_side` is the
+    frame-level presence probe and documents why it stays coarser.
+    """
+    return any(_row_value(row, column) is not None for column in ASK_COLUMNS)
+
+
+def frame_has_ask_side(data: pd.DataFrame) -> bool:
+    """True when ``data`` carries usable ``ask_*`` quote columns (#472).
+
+    Frame-level counterpart of :func:`has_ask_side`: at least one of the
+    four quote columns must be present AND hold a non-NaN value — an
+    all-NaN ask column or an ``ask_volume``-only frame prices exactly like
+    a one-sided feed. This is the single predicate the native engine's
+    slippage re-resolution, the native adapter's ``price_basis`` and
+    signal replay share, so the three can never disagree about whether a
+    frame is two-sided.
+
+    Presence probe only: a boolean ``ask_*`` cell still counts as present
+    here, so the frame stays "two-sided" and the per-row :func:`_row_value`
+    read refuses the corrupt cell loudly. Returning False instead would
+    silently reprice the frame as one-sided (ask == bid) — the exact
+    silent degradation #615 removes.
+    """
+    column_by_lower = {str(col).lower(): col for col in data.columns}
+    ask_columns = [
+        column_by_lower[name] for name in ASK_COLUMNS if name in column_by_lower
+    ]
+    return bool(ask_columns) and bool(
+        data[ask_columns].notna().to_numpy().any()
+    )
+
+
+def _row_numeric_values(row: Any) -> dict[str, float]:
+    """Lowercased column name -> float for each usable numeric value on ``row``."""
+    values: dict[str, float] = {}
+    try:
+        items = row.items() if hasattr(row, "items") else []
+    except (AttributeError, TypeError):
+        return values
+    for key, raw in items:
+        if raw is None or is_bool_value(raw):
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(value):
+            continue
+        values[str(key).lower()] = value
+    return values
+
+
+def _ask_bid_spreads(values: dict[str, float]) -> list[float]:
+    """Positive ask-minus-bid differences across the four quote fields."""
+    diffs: list[float] = []
+    for field in ("open", "high", "low", "close"):
+        ask = values.get(f"ask_{field}")
+        bid = values.get(field)
+        if ask is None or bid is None:
+            continue
+        diff = ask - bid
+        if diff > 0 and pd.notna(diff):
+            diffs.append(diff)
+    return diffs
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def bar_spread_units(row: Any) -> float | None:
+    """Per-bar ask-minus-bid spread in price units, or ``None``.
+
+    Canonical OHLC is the bid-side series (``normalize_ohlcv_frame`` fills
+    it from ``bid_*`` and the MT5-chart convention treats bid as the
+    reference). For each canonical field with an ``ask_*`` counterpart the
+    positive difference is a quoted spread observation; the median of the
+    available observations is used so one stale column cannot dominate.
+    Non-positive differences (ask-side canonical data where ``ask_*``
+    merely repeats the canonical series) are ignored — they carry no
+    spread information and must not produce a negative adjustment.
+    """
+    values = _row_numeric_values(row)
+    if not values:
+        return None
+    diffs = _ask_bid_spreads(values)
+    if not diffs:
+        return None
+    return _median(diffs)
 
 
 def resolve_ask_high_low(row: pd.Series, spread: float) -> tuple[float | None, float | None]:
@@ -97,38 +367,51 @@ def resolve_ask_high_low(row: pd.Series, spread: float) -> tuple[float | None, f
     Byte-identical consolidation of ``TradeEngine._ask_bar`` and
     ``_vbt_ask_bar``: reads explicit ``ask_high``/``ask_low`` data columns
     when present, otherwise falls back to bid high/low plus ``spread``.
-    Returns (None, None) when unavailable. Callers gate on the ``ask_ohlc``
-    strategy parameter and supply the spread themselves (native
-    ``_bar_spread`` / ``_vbt_bar_spread``), so this helper stays free of
-    engine-specific config plumbing.
+    ``(None, None)`` means the row carries no ask information at all (no
+    ask columns and no configured spread) — NOT that a present bid cell
+    was unreadable: the fallback goes through :func:`bar_price`, which
+    refuses a corrupt or absent bid cell instead of degrading to
+    "unavailable" (#615). Callers supply the spread they price with
+    (native ``_bar_spread`` / ``_vbt_bar_spread``), so this helper stays
+    free of engine-specific config plumbing.
     """
-    ask_high = ask_low = None
-    try:
-        raw_high = row.get("ask_high")
-        raw_low = row.get("ask_low")
-    except (AttributeError, KeyError):
-        raw_high = raw_low = None
-    if raw_high is not None and pd.notna(raw_high):
-        try:
-            ask_high = float(raw_high)
-        except (TypeError, ValueError):
-            ask_high = None
-    if raw_low is not None and pd.notna(raw_low):
-        try:
-            ask_low = float(raw_low)
-        except (TypeError, ValueError):
-            ask_low = None
-    if ask_high is None or ask_low is None:
-        try:
-            base_high = float(row["high"])
-            base_low = float(row["low"])
-        except (KeyError, TypeError, ValueError):
-            return None, None
-        if ask_high is None:
-            ask_high = base_high + spread
-        if ask_low is None:
-            ask_low = base_low + spread
+    ask_high = _row_value(row, "ask_high")
+    ask_low = _row_value(row, "ask_low")
+    if ask_high is None:
+        ask_high = bar_price(row, "high") + spread
+    if ask_low is None:
+        ask_low = bar_price(row, "low") + spread
     return ask_high, ask_low
+
+
+def resolve_ask_price(row: Any, field: str, spread: float) -> float | None:
+    """Ask-side open/close of a bar in price units, or ``None``.
+
+    Explicit ``ask_open``/``ask_close`` wins (a two-sided feed states the
+    quote exactly). On a row carrying other usable ``ask_*`` values the
+    quoted spread derived from the row itself prices the missing side —
+    real ask data beats a configured assumption. Otherwise the ask is the
+    bid plus the caller's ``spread`` (``spread_price_col``); when that is
+    zero the bar carries no ask information at all — on a single-sided row
+    ``None`` means "ask is the bid". ``None`` is never returned for a
+    corrupt or absent bid cell: the base read goes through
+    :func:`bar_price` and refuses instead (#615).
+    """
+    if field not in ("open", "close"):
+        raise ValueError(f"field must be 'open' or 'close', got {field!r}")
+    explicit = _row_value(row, f"ask_{field}")
+    if explicit is not None:
+        return explicit
+    base = bar_price(row, field)
+    if has_ask_side(row):
+        # The row's own quoted spread beats a caller-supplied fallback:
+        # real ask data is more faithful than a configured assumption.
+        derived = bar_spread_units(row)
+        if derived is not None:
+            return base + derived
+    if spread > 0:
+        return base + spread
+    return None
 
 
 def _trade_equity_basis(trade: Trade, initial_capital: float) -> float:
@@ -161,6 +444,56 @@ def _trade_stop_distance(trade: Trade) -> float | None:
     return None
 
 
+def _volume_grid_from_meta(trade: Trade) -> tuple[str, float, float] | None:
+    """The ``broker_volume`` grid stamped on ``trade.meta`` (#431), validated.
+
+    Returns ``(mode, min_volume, volume_step)`` or ``None`` when the trade
+    carries no stamp. A stamp that exists but is malformed — a renamed key,
+    a missing ``volume_step``, a non-positive step — raises instead of
+    silently disabling the re-floor: a ``refuse`` run that cannot name its
+    grid must fail loudly, not publish off-grid volumes.
+    """
+    meta = trade.meta or {}
+    stamp = meta.get("broker_volume")
+    if stamp is None:
+        return None
+    if not isinstance(stamp, dict):
+        raise ValueError(
+            f"trade {trade.id}: meta['broker_volume'] must be a mapping, "
+            f"got {type(stamp).__name__}"
+        )
+    mode = stamp.get("mode")
+    try:
+        min_volume = float(stamp.get("min_volume"))
+        volume_step = float(stamp.get("volume_step"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"trade {trade.id}: meta['broker_volume'] needs numeric "
+            f"min_volume/volume_step, got {stamp!r}"
+        ) from exc
+    if (
+        mode not in ("refuse", "round_up")
+        or not math.isfinite(min_volume)
+        or not math.isfinite(volume_step)
+        or volume_step <= 0
+    ):
+        raise ValueError(
+            f"trade {trade.id}: malformed meta['broker_volume'] stamp "
+            f"{stamp!r} — expected mode in {{'refuse','round_up'}} and "
+            "volume_step > 0"
+        )
+    return str(mode), min_volume, volume_step
+
+
+#: Exit reasons an engine books AFTER its end-of-bar breaker observation:
+#: the ``flatten_on_trip`` close an account loss-breaker latch fires at the
+#: end of the bar, and the forced close after the last bar. The shared-equity
+#: replay releases them after same-stamp entries, and the account schedule
+#: observes them just after their bar
+#: (``runner/engines/account_loss_breaker.py::_post_flatten_exit_legs``).
+POST_OBSERVATION_EXIT_REASONS = frozenset({"loss_breaker", "end_of_data"})
+
+
 def replay_shared_equity(
     trades: list[Trade],
     initial_capital: float,
@@ -187,6 +520,12 @@ def replay_shared_equity(
     Trades flagged ``equity_proportional_sizing=False`` (native
     fixed-amount sizing is absolute-$) keep their quantity — exposure is
     still summed and PnL still credited, only the re-scale is skipped.
+    Proportional trades carrying ``meta["broker_volume"]`` (#431) are
+    re-floored onto that grid after the re-scale; a ``refuse``-mode trade
+    that lands below the minimum is dropped and counted on
+    ``summary["broker_volume_dropped"]`` — a key published only when at
+    least one trade carried the stamp, so rule-free replays keep the
+    pre-rule key set.
     Single-symbol runs must NOT call this (identity modulo rounding — the
     adapters skip the replay when ``len(symbols) == 1``).
     """
@@ -201,21 +540,47 @@ def replay_shared_equity(
 
     # Exit events ordered by exit time release exposure AND credit realized
     # PnL back. Processed lazily: before each entry, release every trade
-    # whose last exit time is at or before this entry time. PnL is credited
+    # whose last exit time is before this entry time, or equal to it unless
+    # that exit is booked after the bar's observation (see below). PnL is credited
     # exactly at exit time (not when the entry is processed), so simultaneous
     # entries all size from the same pre-exit equity.
-    by_exit = sorted(
-        ordered, key=lambda t: (str(t.last_exit_time or t.entry_time), t.id or 0)
-    )
+    # Exits an engine books AFTER its end-of-bar observation — the
+    # ``flatten_on_trip`` close an account loss-breaker latch fires at the
+    # end of the bar, and the forced close after the last bar — release
+    # AFTER every entry with the same stamp: that entry filled at the bar's
+    # open, before the close existed. Releasing it first would re-size the
+    # entry from equity the close produced later, move the bar's mark the
+    # latch was judged on, and flip the latch in the next pass (#634 NB4).
+    def _release_key(t: Trade) -> tuple[str, int, int]:
+        last_reason = t.exits[-1].reason if t.exits else None
+        late = 1 if last_reason in POST_OBSERVATION_EXIT_REASONS else 0
+        return (str(t.last_exit_time or t.entry_time), late, t.id or 0)
+
+    by_exit = sorted(ordered, key=_release_key)
     released_idx = 0
     pending_pnl: dict[int, float] = {}
+    # #431: proportional trades sized under ``rules.broker_volume`` carry
+    # the resolved grid in ``meta["broker_volume"]``; the re-scale below
+    # must land back on it or the replay publishes a volume the broker
+    # rejects. ``refuse``-mode trades that re-scale below the minimum are
+    # dropped (the broker never would have booked them); ``round_up``
+    # lifts them to the minimum like the sizing path does pre-cap.
+    broker_volume_dropped = 0
+    # ``broker_volume_dropped`` is published only when at least one input
+    # trade carried the ``meta["broker_volume"]`` stamp — i.e. the run was
+    # ruled — so a rule-free multi-symbol ``shared_equity`` summary keeps
+    # the pre-#431 key set.
+    ruled = any(
+        (trade.meta or {}).get("broker_volume") is not None for trade in trades
+    )
+    kept: list[Trade] = []
 
     def _release_through(cutoff: str) -> None:
         nonlocal released_idx, open_notional, open_risk, shared
         while released_idx < len(by_exit):
             candidate = by_exit[released_idx]
-            exit_key = str(candidate.last_exit_time or candidate.entry_time)
-            if exit_key > cutoff:
+            exit_key, late, _ = _release_key(candidate)
+            if exit_key > cutoff or (late and exit_key == cutoff):
                 break
             booked = open_ledger.pop(candidate.id, None)
             if booked is not None:
@@ -230,11 +595,40 @@ def replay_shared_equity(
         basis = _trade_equity_basis(trade, initial_capital)
         orig_qty = float(trade.quantity or 0.0)
         proportional = bool((trade.meta or {}).get("equity_proportional_sizing", True))
+        # #431: a ruled trade's re-scaled volume must stay on the broker
+        # grid the sizing path enforced — the replay's equity re-scale is
+        # a raw ratio, exactly like the leverage/exposure cap the sizing
+        # path re-floors. ``refuse`` drops a trade that lands below the
+        # minimum (live never books it); ``round_up`` lifts it, mirroring
+        # the pre-cap raise. A non-positive re-scale (shared equity went
+        # negative) is a drop too — no broker accepts a negative volume,
+        # and ``floor_qty_to_step`` refuses one outright.
+        volume_grid = (
+            _volume_grid_from_meta(trade)
+            if proportional and basis > 0 and orig_qty > 0
+            else None
+        )
         if proportional and basis > 0:
             unit_coeff = orig_qty / basis
             new_qty = unit_coeff * shared
+            if volume_grid is not None:
+                grid_mode, grid_min, grid_step = volume_grid
+                if not math.isfinite(new_qty) or new_qty <= 0:
+                    # A NaN shared equity propagates a NaN re-scale —
+                    # drop like a non-positive volume instead of crashing
+                    # ``floor_qty_to_step``.
+                    broker_volume_dropped += 1
+                    continue
+                new_qty = floor_qty_to_step(new_qty, grid_step)
+                if grid_min > 0 and new_qty < grid_min:
+                    if grid_mode == "round_up":
+                        new_qty = grid_min
+                    else:
+                        broker_volume_dropped += 1
+                        continue
         else:
             new_qty = orig_qty
+        kept.append(trade)
         scale = (new_qty / orig_qty) if orig_qty > 0 else 0.0
 
         direction = str(trade.direction or "LONG").upper()
@@ -242,11 +636,22 @@ def replay_shared_equity(
         new_pnl = 0.0
         for leg in trade.exits or []:
             leg_qty = float(leg.quantity or 0.0) * scale
+            # Exit legs are bookkeeping, not entry orders: they scale by
+            # the same equity ratio as the position and must sum back to
+            # it. Flooring each leg onto the broker step independently
+            # can zero a sub-step partial leg — erasing its PnL — and
+            # break ``sum(legs) == quantity``, so legs keep the legacy
+            # 4-decimal round like every non-ruled trade.
             leg.quantity = round(leg_qty, 4)
             leg_pnl = sign * (float(leg.price or 0.0) - float(trade.entry_price or 0.0)) * leg_qty
             leg.pnl = round(leg_pnl, 2)
             new_pnl += leg_pnl
-        trade.quantity = round(new_qty, 4)
+        # A grid-stamped quantity is already decimal-exact on the broker
+        # step — ``round(..., 4)`` would push a step finer than 1e-4 back
+        # off the grid the replay just enforced.
+        trade.quantity = (
+            new_qty if volume_grid is not None else round(new_qty, 4)
+        )
         trade.pnl = round(new_pnl, 2)
         if trade.fees is not None:
             trade.fees = round(float(trade.fees) * scale, 2)
@@ -288,22 +693,27 @@ def replay_shared_equity(
             peak_exposure_pct = max(peak_exposure_pct, open_notional / shared)
 
     # Credit exits that fall after the last entry (no later entry releases
-    # them) so the returned shared state is exact.
+    # them) so the returned shared state is exact. ``by_exit`` still lists
+    # dropped trades, but their ledger/pnl pops miss — a refused trade
+    # never opened exposure and never realized PnL.
     _release_through("~")
 
-    if not ordered:
-        return ordered, [], {
+    if not kept:
+        summary = {
             "shared_equity": True,
             "symbols_traded": [],
             "peak_open_notional_usd": 0.0,
             "peak_exposure_pct": 0.0,
         }
-    first_time = start_time or str(ordered[0].entry_time)
+        if ruled:
+            summary["broker_volume_dropped"] = broker_volume_dropped
+        return [], [], summary
+    first_time = start_time or str(kept[0].entry_time)
     equity_curve: list[EquityPoint] = [
         EquityPoint(time=first_time, equity=round(float(initial_capital), 2))
     ]
     running = float(initial_capital)
-    for trade in sorted(ordered, key=lambda t: str(t.last_exit_time or t.entry_time)):
+    for trade in sorted(kept, key=lambda t: str(t.last_exit_time or t.entry_time)):
         net = (
             float(trade.net_pnl)
             if trade.net_pnl is not None
@@ -321,8 +731,14 @@ def replay_shared_equity(
 
     summary = {
         "shared_equity": True,
-        "symbols_traded": sorted({t.symbol for t in ordered}),
+        "symbols_traded": sorted({t.symbol for t in kept}),
         "peak_open_notional_usd": round(peak_notional, 2),
         "peak_exposure_pct": round(peak_exposure_pct, 6),
     }
-    return ordered, equity_curve, summary
+    if ruled:
+        # #431: proportional ruled trades the replay dropped because the
+        # re-scaled volume fell below the broker minimum (refuse mode) —
+        # reported here since ``broker_volume_refusals`` only counts
+        # sizing-time refusals.
+        summary["broker_volume_dropped"] = broker_volume_dropped
+    return kept, equity_curve, summary

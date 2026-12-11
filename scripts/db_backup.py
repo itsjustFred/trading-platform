@@ -2,7 +2,9 @@
 
 The database is ``DATA_DIR/backtests.db`` unless ``DATABASE_URL`` names a SQLite file; path
 resolution is delegated to ``live_runner.preflight_db.resolve_db_path`` so this script can never
-disagree with the preflight check or the daemon about which file is the live one.
+disagree with the preflight check or the daemon about which file is the live one. A ``DATABASE_URL``
+that names no SQLite file is refused by that resolver (the daemon refuses it too), so the script
+exits 1 rather than backing up a guessed default.
 
 Backups use the SQLite online backup API (``sqlite3.Connection.backup``), which produces a
 consistent snapshot while the daemon keeps writing - no stop is needed for a backup. Backups are
@@ -59,7 +61,7 @@ from typing import IO
 
 # --- import-origin guard ---
 # `shared` must resolve to this checkout, not the installed package. The mechanism lives in
-# scripts/_import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
+# scripts/import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
 # the repo root, which would repair `import shared` and defeat the guard - so a direct run is
 # refused (exit 2) instead of mutating another tree's schema. See
 # tests/test_script_import_origin.py; run as:
@@ -70,7 +72,7 @@ from pathlib import Path as _path
 _scripts_dir = str(_path(__file__).resolve().parent)
 if _scripts_dir not in _sys.path:
     _sys.path.insert(0, _scripts_dir)
-import _import_origin as _guard
+import import_origin as _guard
 
 _guard.ensure_own_checkout("db_backup")
 # --- end import-origin guard ---
@@ -307,13 +309,14 @@ def backup_db(
 
 
 def daemon_lock_path(db_path: Path) -> Path:
-    """``<db>.lock`` - the path ``live_runner.daemon.daemon_lock_path`` uses (#313).
+    """``<db>.lock`` - the path ``live_runner.daemon_supervisor.daemon_lock_path`` uses (#313).
 
-    Resolved through the real database file so a symlinked data directory and its target select
-    one lock file, matching the daemon's own resolution.
+    Delegates to ``shared.db.core.database_lock_path``, the one spelling of the lock's
+    name and place, so a rename cannot leave the backup probing a file no daemon holds.
     """
-    resolved = Path(db_path).resolve()
-    return resolved.with_name(f"{resolved.name}.lock")
+    from shared.db.core import database_lock_path
+
+    return database_lock_path(db_path)
 
 
 def _lock_exclusive_nonblocking(handle: IO[bytes]) -> None:

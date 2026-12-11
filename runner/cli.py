@@ -2,7 +2,7 @@
 Backtest Runner CLI — unified interface to run backtests on any engine.
 
 Usage:
-    python -m runner.cli run --engine vectorbt --strategy strategies/example_sma/example_sma.py \\
+    python -m runner.cli run --strategy strategies/example_sma/example_sma.py \\
         --symbols AAPL MSFT --timeframe 1h --start 2023-01-01 --end 2025-01-01
 
     python -m runner.converters.cli lean path/to/lean_result.json \\
@@ -29,14 +29,13 @@ from runner.backtest_grid import DEFAULT_OUTPUT_DIR, parse_csv_list, parse_param
 from runner.backtest_matrix import MATRIX_OUTPUT_DIR, run_backtest_matrix
 from runner.daily_equity import attach_daily_equity
 from runner.engines.base import (
-    BacktestConfig,
-    EngineAdapter,
     native_strategy_parameter_errors,
     resolve_strategy_parameters,
-    warn_if_engine_frozen,
 )
-from runner.engines.contract import default_signal_exit_fill_for_engine
+from runner.engines.registry import get_engine
+from runner.job import emit_progress_stdout
 from runner.promotion_cli import add_promote_parser
+from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
 from runner.stats import merge_canonical_stats
 from runner.universe_provenance import (
@@ -48,17 +47,15 @@ from runner.universe_provenance import (
     universe_provenance,
 )
 from runner.walkforward import run_walkforward
+from shared import backtest_store, ohlcv_store
+from shared.backtest_store import BACKTESTS_DIR
 from shared.constants import DATA_DIR, normalize_timeframe
-from shared.database import save_result_to_sqlite
-from shared.logging import get_logger
+from shared.logging import ensure_log_dir, get_logger
 from shared.models import StrategyType
 from shared.sentry import initialize_sentry
 from shared.strategy_registry import detect_strategy_type
 
-initialize_sentry("runner")
 logger = get_logger("runner")
-
-BACKTESTS_DIR = DATA_DIR / "backtests"
 
 HELP_INITIAL_CAPITAL = "Initial capital"
 HELP_OVERRIDE_DATA_DIR = "Override data directory"
@@ -75,29 +72,6 @@ def _emit_progress(
         return
     bounded = max(0.0, min(100.0, float(percent)))
     callback(round(bounded, 2), str(message))
-
-
-def get_engine(name: str) -> EngineAdapter:
-    """Get an engine adapter by name."""
-    warn_if_engine_frozen(name, stacklevel=2)
-    if name == "native":
-        from runner.engines.native_adapter import NativeAdapter
-
-        return NativeAdapter()
-    elif name == "vectorbt":
-        from runner.engines.vectorbt_adapter import VectorbtAdapter
-
-        return VectorbtAdapter()
-    elif name == "lean":
-        from runner.engines.lean_adapter import LeanAdapter
-
-        return LeanAdapter()
-    elif name == "pynecore":
-        from runner.engines.pynecore_adapter import PyneCoreAdapter
-
-        return PyneCoreAdapter()
-    else:
-        raise ValueError(f"Unknown engine: {name}. Available: native, vectorbt, lean, pynecore")
 
 
 def _resolve_strategy_type(strategy_path: str) -> StrategyType:
@@ -120,8 +94,15 @@ def _detect_date_range(symbols: list[str], timeframe: str, data_dir: str = "") -
     Single-symbol callers with a plain ``data_dir`` may use the cheaper
     per-symbol facet in ``runner.backtest_grid._detect_date_range``; both share
     the same loud-failure contract (F19) over the same parquet layout.
+
+    Detection ranks datasets like ``find_dataset`` does, so with no
+    ``--data-source`` the detected window describes the dataset the engines
+    load. A ``--data-source`` filter is NOT applied here (it was not applied
+    before either), so the two can still disagree when the flag selects a
+    different source than the ranking.
     """
-    ohlcv_root = Path(data_dir) / "ohlcv" if data_dir else DATA_DIR / "ohlcv"
+    data_root = Path(data_dir) if data_dir else DATA_DIR
+    ohlcv_root = ohlcv_store.store_root(data_root)
     normalized_timeframe = normalize_timeframe(timeframe)
     starts, ends = [], []
 
@@ -131,37 +112,27 @@ def _detect_date_range(symbols: list[str], timeframe: str, data_dir: str = "") -
         )
 
     for symbol in symbols:
-        matches = sorted(
-            ohlcv_root.rglob(f"**/{symbol}/{normalized_timeframe}.parquet"),
-            key=lambda path: path.as_posix(),
-        )
-        if not matches:
-            # Try without exact timeframe match — find any parquet for symbol
-            matches = sorted(
-                ohlcv_root.rglob(f"**/{symbol}/*.parquet"),
-                key=lambda path: path.as_posix(),
-            )
-        if not matches:
+        entry = ohlcv_store.find_dataset(data_root, symbol, normalized_timeframe)
+        if entry is None:
+            # Same fallback as the old scan: the best-ranked dataset at any
+            # timeframe still contributes a covered period.
+            candidates = ohlcv_store.find_datasets(data_root, symbol)
+            entry = candidates[0] if candidates else None
+        if entry is None:
             raise ValueError(
                 f"No OHLCV data found for {symbol}/{normalized_timeframe} under "
                 f"{ohlcv_root}; refusing to fabricate a backtest date range"
             )
-        try:
-            import pandas as pd
-
-            df = pd.read_parquet(matches[0])
-            df.columns = [c.lower() for c in df.columns]
-            if "timestamp" in df.columns:
-                ts = pd.to_datetime(df["timestamp"])
-                starts.append(ts.min().strftime("%Y-%m-%d"))
-                ends.append(ts.max().strftime("%Y-%m-%d"))
-            else:
-                logger.warning(
-                    "No timestamp column in %s; symbol %s cannot contribute a date range",
-                    matches[0], symbol,
-                )
-        except Exception as e:
-            logger.warning("Could not read date range from %s: %s", matches[0], e)
+        bounds = ohlcv_store.dataset_bounds(entry)
+        if bounds is None:
+            logger.warning(
+                "No timestamp bounds in %s; symbol %s cannot contribute a "
+                "date range",
+                entry.path, symbol,
+            )
+            continue
+        starts.append(bounds[0].strftime("%Y-%m-%d"))
+        ends.append(bounds[1].strftime("%Y-%m-%d"))
 
     # A symbol whose file could not be read must not silently shrink the
     # intersection — every requested symbol has to contribute a range.
@@ -213,7 +184,7 @@ def cmd_run(args):
     progress_callback: Callable[[float, str], None] | None = None
     if bool(getattr(args, "progress_stdout", False)):
         def _stdout_progress(percent: float, message: str) -> None:
-            print(f"PROGRESS:{percent:.2f}:{message}", flush=True)
+            emit_progress_stdout(percent, message)
 
         progress_callback = _stdout_progress
 
@@ -265,27 +236,40 @@ def cmd_run(args):
         logger.info("Auto-downloaded %d missing OHLCV dataset(s)", len(downloaded))
 
     try:
-        config = BacktestConfig(
-            strategy_name=args.name or Path(args.strategy).stem,
-            symbols=args.symbols,
-            timeframe=normalized_timeframe,
-            start_date=start,
-            end_date=end,
-            initial_capital=args.capital,
-            risk_per_trade_pct=getattr(args, "risk_pct", None),
-            max_position_exposure_pct=getattr(args, "max_position_exposure_pct", None),
-            max_leverage=getattr(args, "max_leverage", None),
-            modeling_resolution=getattr(args, "intrabar_resolution", "open_close") or "open_close",
-            # Frozen engines refuse next_open; when the operator did not pick
-            # a fill, declare the legacy close fill they actually simulate so
-            # the persisted meta stays truthful. An explicit --signal-exit-fill
-            # is passed through (next_open on a frozen engine then fails loud).
-            signal_exit_fill=(
-                str(getattr(args, "signal_exit_fill", "") or "").strip().lower()
-                or default_signal_exit_fill_for_engine(engine.name)
+        # One shared request->config builder (#556): the same mapping
+        # run_job uses, so the CLI and the job-spec path cannot drift.
+        # ``signal_exit_fill`` stays None when the operator did not pick one
+        # and the builder declares the engine's default — next_open on
+        # native, the legacy close fill on the frozen engines (an explicit
+        # --signal-exit-fill still passes through and next_open on a frozen
+        # engine fails loud, same as before).
+        config = build_backtest_config(
+            EngineRunRequest(
+                engine_name=args.engine,
+                strategy_name=args.name or Path(args.strategy).stem,
+                symbols=tuple(args.symbols),
+                timeframe=normalized_timeframe,
+                start_date=start,
+                end_date=end,
+                initial_capital=args.capital,
+                risk_per_trade_pct=getattr(args, "risk_pct", None),
+                max_position_exposure_pct=getattr(
+                    args, "max_position_exposure_pct", None
+                ),
+                max_leverage=getattr(args, "max_leverage", None),
+                modeling_resolution=getattr(
+                    args, "intrabar_resolution", "open_close"
+                )
+                or "open_close",
+                # argparse uses "" for "flag not given"; the builder treats
+                # only None as unset and fails loudly on a blank string.
+                signal_exit_fill=(
+                    getattr(args, "signal_exit_fill", None) or None
+                ),
+                data_dir=args.data_dir or "",
+                parameters=resolved_parameters,
             ),
-            data_dir=args.data_dir or "",
-            parameters=resolved_parameters,
+            engine=engine,
         )
     except ValidationError as exc:
         for err in exc.errors():
@@ -354,7 +338,7 @@ def cmd_run(args):
     }
     # #130: every run records the slippage model used. The native and
     # signal-replay adapters record their per-symbol models themselves;
-    # engines outside the #130 scope (vectorbt/pynecore, LEAN import-only
+    # engines outside the #130 scope (pynecore, LEAN import-only
     # per #318) get an explicit "not modeled" record, never silence.
     result.meta.data.setdefault(
         "slippage",
@@ -373,11 +357,11 @@ def cmd_run(args):
         "modeling_resolution": config.modeling_resolution,
         "signal_exit_fill": config.signal_exit_fill,
         "warmup_start": config.warmup_start,
-        "max_position_exposure_semantics": (
-            "aggregate_open_risk"
-            if engine.name == "native"
-            else "per_position_notional"
-        ),
+        # Per-position notional ceiling on every engine — see
+        # docs/sizing-semantics.md. (The native engine's earlier
+        # "aggregate_open_risk" label was stale from before the #355/#387
+        # leverage rework; corrected in #541.)
+        "max_position_exposure_semantics": "per_position_notional",
     }
     result.meta.data["execution_context"] = {
         "engine": engine.name,
@@ -396,7 +380,6 @@ def cmd_run(args):
 
     # Save result
     _emit_progress(progress_callback, 95.0, "Saving results...")
-    BACKTESTS_DIR.mkdir(parents=True, exist_ok=True)
     if args.output:
         output_path = args.output
     else:
@@ -408,12 +391,26 @@ def cmd_run(args):
         # serialized JSON omits indicators. The flag exists only on the
         # grid/matrix commands, which opt in explicitly.
         result.indicators = []
-    result.save(output_path)
-    if not getattr(args, "skip_sqlite", False):
-        try:
-            save_result_to_sqlite(result)
-        except Exception as exc:
-            logger.warning("Could not persist backtest to SQLite: %s", exc)
+    try:
+        backtest_store.save(
+            result,
+            path=output_path,
+            sqlite=not getattr(args, "skip_sqlite", False),
+        )
+    except backtest_store.BacktestSqlitePersistError as exc:
+        logger.warning("Could not persist backtest to SQLite: %s", exc, exc_info=True)
+        # The artifact is on disk; the row is not, so a standalone CLI user
+        # must not read the success line as a fully persisted run (the corpus
+        # scripts treat this same error as a failure). The caveat goes on its
+        # own line, deliberately NOT prefixed with ``Saved to:``: that prefix
+        # is a machine-read contract — the viewer's run task parses it for
+        # the artifact path — and a decorated path parses as prose, losing
+        # the run's result link, which is exactly the harm this branch fixes.
+        logger.warning(
+            "The JSON artifact only: %s — the SQLite row is missing. "
+            "Run `migrate_json_to_sqlite` to back-fill it.",
+            output_path,
+        )
     logger.info(
         "Result: %d trades, total PnL: $%.2f", len(result.trades), sum(t.pnl for t in result.trades)
     )
@@ -425,11 +422,6 @@ def cmd_engines(args):
     """List available engines."""
     engines = [
         ("native", "Event-based bar-by-bar simulation engine (default)"),
-        (
-            "vectorbt",
-            "FROZEN (bug fixes only, #318): Python bar-loop adapter "
-            "(simple signal-based strategies)",
-        ),
         (
             "lean",
             "FROZEN, import-only going forward (#318): QuantConnect LEAN "
@@ -712,6 +704,10 @@ class _SizingAliasAction(argparse.Action):
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    # Runtime init after parse_args so ``--help`` stays side-effect free;
+    # same order as the daemon's ``initialize_runtime``.
+    ensure_log_dir()
+    initialize_sentry("runner")
     if not args.command:
         parser.print_help()
         sys.exit(1)
@@ -727,8 +723,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument(
         "--engine",
         "-e",
-        required=True,
-        help="Engine: native, vectorbt, lean, pynecore",
+        default="native",
+        help="Engine: native (default), lean, pynecore",
     )
     run_p.add_argument("--strategy", "-s", required=True, help="Path to strategy file")
     run_p.add_argument("--symbols", nargs="+", default=[], help="Symbols to trade")
@@ -751,7 +747,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["", "next_open", "close"],
         help=(
             "Signal-exit fill convention. Default: 'next_open' on native; the "
-            "frozen engines (vectorbt, pynecore, lean) only implement the legacy "
+            "frozen engines (pynecore, lean) only implement the legacy "
             "signal-bar fills and default to 'close' — they refuse 'next_open'"
         ),
     )
@@ -820,7 +816,7 @@ def build_parser() -> argparse.ArgumentParser:
     # Walk-forward validation command
     wf_p = subparsers.add_parser("walkforward", help="Run walk-forward validation")
     wf_p.add_argument("--strategy", "-s", required=True, help="Strategy name or path")
-    wf_p.add_argument("--engine", default="vectorbt", help="Backtest engine")
+    wf_p.add_argument("--engine", default="native", help="Backtest engine")
     wf_p.add_argument("--symbols", required=True, help=HELP_COMMA_SEPARATED_SYMBOLS)
     wf_p.add_argument("--timeframe", "-tf", default="1d", help="Data timeframe")
     wf_p.add_argument("--start", required=True, help="Walk-forward start date")
@@ -866,7 +862,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     grid_p.add_argument("--start", default="2020-01-01", help="Start date")
     grid_p.add_argument("--end", default="", help="End date, empty = auto-detect")
-    grid_p.add_argument("--engine", default="vectorbt", help="Backtest engine")
+    grid_p.add_argument("--engine", default="native", help="Backtest engine")
     grid_p.add_argument("--capital", type=float, default=100000, help="Initial capital")
     _add_sizing_flags(grid_p, risk_default=0.01)
     _add_fee_flags(grid_p)

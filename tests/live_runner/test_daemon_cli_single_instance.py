@@ -27,13 +27,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlmodel import SQLModel
 
 from live_runner import daemon_cli
+from shared.db import core as _db_core
 from shared.single_instance import (
     SingleInstanceError,
     SingleInstanceLock,
     process_lifetime_locks,
 )
+from tests.conftest import sandboxed_env
 from tests.helpers.lock_holder import await_held, read_holder_line, spawn_holder
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -54,7 +57,6 @@ def tmp_data_dir(tmp_path: Path) -> Any:
 
 def _spy_on_migrations(monkeypatch: Any) -> list[str]:
     """Fail any test whose path reaches the database migrations, and record the attempt."""
-    import shared.database as database
 
     calls: list[str] = []
 
@@ -65,9 +67,23 @@ def _spy_on_migrations(monkeypatch: Any) -> list[str]:
 
         return _record
 
-    monkeypatch.setattr(database, "init_db", _spy("init_db"))
-    monkeypatch.setattr(database, "_migrate_schema", _spy("_migrate_schema"))
-    monkeypatch.setattr(database.SQLModel.metadata, "create_all", _spy("metadata.create_all"))
+    monkeypatch.setattr(_db_core, "init_db", _spy("init_db"))
+    import live_runner.accounts_store as _accounts_store
+    import live_runner.control_state as _control_state
+    import live_runner.deployments_store as _deployments_store
+    import live_runner.ledger.store as _ledger_store
+    import shared.services_store as _services_store
+
+    for _store in (
+        _accounts_store,
+        _control_state,
+        _deployments_store,
+        _ledger_store,
+        _services_store,
+    ):
+        monkeypatch.setattr(_store, "init_db", _spy("init_db"))
+    monkeypatch.setattr(_db_core, "_migrate_schema", _spy("_migrate_schema"))
+    monkeypatch.setattr(SQLModel.metadata, "create_all", _spy("metadata.create_all"))
     return calls
 
 
@@ -129,6 +145,65 @@ class TestArgumentParsing:
         assert started == ["run_daemon"]
         assert exits == [0]
 
+    def test_an_unresolvable_database_url_gets_its_own_exit_code(
+        self, monkeypatch: Any, tmp_data_dir: Path, capsys: Any
+    ) -> None:
+        """A ``DATABASE_URL`` naming no SQLite file refuses with exit 5, not
+        the crash ``1``: a misconfiguration must not read as a cleanup
+        timeout, and the printed error must not echo URL credentials."""
+        migration_calls = _spy_on_migrations(monkeypatch)
+        monkeypatch.setenv("DATABASE_URL", "postgresql://user:secret@localhost/trading")
+
+        assert daemon_cli.main([]) == daemon_cli.EXIT_START_REFUSED
+
+        captured = capsys.readouterr()
+        assert "not a SQLite URL" in captured.err
+        assert "user:secret" not in captured.err
+        assert migration_calls == []
+        _assert_nothing_was_written(tmp_data_dir)
+
+    def test_an_unverifiable_worker_join_gets_the_start_refused_exit_code(
+        self, monkeypatch: Any, capsys: Any
+    ) -> None:
+        """A loop that cannot expose a verifiable default executor is a
+        permanent start refusal, not a crash: it maps to ``EXIT_START_REFUSED``
+        (exit 5) so ``RestartPreventExitStatus=5`` stops systemd retrying a
+        condition that cannot succeed - the same contract as an
+        unresolvable ``DATABASE_URL``."""
+        from live_runner import daemon, daemon_supervisor
+
+        async def _refusing_run_daemon(**_kwargs: Any) -> None:
+            raise daemon_supervisor.WorkerJoinUnsupportedError(
+                "the event loop does not expose a default executor"
+            )
+
+        monkeypatch.setattr(daemon, "run_daemon", _refusing_run_daemon)
+        monkeypatch.setattr(daemon, "_leave_the_process", lambda code: None)
+
+        assert daemon_cli.main([]) == daemon_cli.EXIT_START_REFUSED
+        assert "default executor" in capsys.readouterr().err
+
+    def test_an_unhonourable_shutdown_budget_gets_the_start_refused_exit_code(
+        self, monkeypatch: Any, capsys: Any
+    ) -> None:
+        """A ``ShutdownBudgetError`` (a ``ValueError`` subclass, so it stays
+        compatible with existing ``pytest.raises(ValueError)`` pins) is a
+        permanent start refusal: retrying the same unit changes nothing, so
+        it maps to ``EXIT_START_REFUSED`` rather than restart-looping as a
+        crash."""
+        from live_runner import daemon, daemon_supervisor
+
+        async def _refusing_run_daemon(**_kwargs: Any) -> None:
+            raise daemon_supervisor.ShutdownBudgetError(
+                "shutdown phase budgets sum to 999s, over the documented worst case"
+            )
+
+        monkeypatch.setattr(daemon, "run_daemon", _refusing_run_daemon)
+        monkeypatch.setattr(daemon, "_leave_the_process", lambda code: None)
+
+        assert daemon_cli.main([]) == daemon_cli.EXIT_START_REFUSED
+        assert "shutdown phase budgets" in capsys.readouterr().err
+
 
 class TestSingleInstanceGuard:
     """The guard sits in ``run_daemon``: before the first database touch and every connect."""
@@ -145,7 +220,7 @@ class TestSingleInstanceGuard:
         reached: list[str] = []
         monkeypatch.setattr(
             daemon,
-            "_discover_and_register_discord_services",
+            "_recover_failed_services",
             lambda **_kwargs: reached.append("discovery"),
         )
         with SingleInstanceLock(daemon.daemon_lock_path()):
@@ -168,7 +243,7 @@ class TestSingleInstanceGuard:
         def _stop_at_discovery(*_args: Any, **_kwargs: Any) -> list[Any]:
             raise _DiscoveryReached("discovery reached")
 
-        monkeypatch.setattr(daemon, "_discover_and_register_discord_services", _stop_at_discovery)
+        monkeypatch.setattr(daemon, "_recover_failed_services", _stop_at_discovery)
 
         with pytest.raises(_DiscoveryReached):
             asyncio.run(daemon.run_daemon())
@@ -212,7 +287,7 @@ class TestSingleInstanceGuard:
         def _stop_at_discovery(*_args: Any, **_kwargs: Any) -> list[Any]:
             raise RuntimeError("discovery reached")
 
-        monkeypatch.setattr(daemon, "_discover_and_register_discord_services", _stop_at_discovery)
+        monkeypatch.setattr(daemon, "_recover_failed_services", _stop_at_discovery)
         loop = asyncio.new_event_loop()
         monkeypatch.setattr(loop, "_default_executor", _InterruptedJoin(), raising=False)
         try:
@@ -262,7 +337,7 @@ class TestSingleInstanceGuard:
             assert unblock.wait(10), "the test never unblocked the startup discovery"
             return []
 
-        monkeypatch.setattr(daemon, "_discover_and_register_discord_services", _blocking_discovery)
+        monkeypatch.setattr(daemon, "_recover_failed_services", _blocking_discovery)
 
         def _run_daemon() -> None:
             loop = asyncio.new_event_loop()
@@ -387,11 +462,11 @@ def _stub_the_daemons_loops(monkeypatch: Any, adapter: _StreamAdapterStub) -> No
     runs. Everything else is idle, so the ``gather`` ends on the first task - the one that matters.
     """
     from live_runner import daemon
+    from live_runner import daemon_supervisor
 
     async def _sync_loop(
         active_adapters: dict[str, Any],
         active_listener_tasks: dict[str, Any],
-        active_discord_tasks: dict[str, Any],
         **_kwargs: Any,
     ) -> None:
         active_adapters["account-1"] = adapter
@@ -403,11 +478,10 @@ def _stub_the_daemons_loops(monkeypatch: Any, adapter: _StreamAdapterStub) -> No
         await asyncio.sleep(0)
         raise _LoopsStopped("the daemon's loops stopped")
 
-    monkeypatch.setattr(daemon, "_discover_and_register_discord_services", _no_thread_call)
     monkeypatch.setattr(daemon, "_recover_failed_services", _no_thread_call)
     monkeypatch.setattr(daemon, "ServiceScheduler", _FakeScheduler)
     monkeypatch.setattr(daemon, "sync_deployments_loop", _sync_loop)
-    monkeypatch.setattr(daemon, "sync_services_loop", _idle_loop)
+    monkeypatch.setattr(daemon_supervisor, "sync_services_loop", _idle_loop)
     monkeypatch.setattr(daemon, "_poll_balances", _idle_loop)
     monkeypatch.setattr(daemon, "run_trailing_stops_loop", _idle_loop)
     monkeypatch.setattr(daemon, "_backfill_commissions_loop", _idle_loop)
@@ -447,6 +521,41 @@ class TestShutdownJoin:
         # The join finished because the thread did: the lock is handed on, and a second daemon can
         # take it in this very process.
         SingleInstanceLock(daemon.daemon_lock_path()).acquire().release()
+
+    @pytest.mark.timeout(60)
+    def test_shutdown_cleanup_runs_on_the_named_phase_budgets(
+        self, monkeypatch: Any, tmp_data_dir: Path
+    ) -> None:
+        """``run_daemon`` must pass ``cleanup_timeout=None`` so
+        ``SHUTDOWN_PHASE_BUDGETS`` - the budget the runbook documents - is the
+        one the daemon counts, not a uniform override."""
+        from live_runner import daemon
+
+        adapter = _StreamAdapterStub(releases=True)
+        _stub_the_daemons_loops(monkeypatch, adapter)
+        recorded: dict[str, Any] = {}
+
+        from live_runner import daemon_supervisor
+
+        async def _spy_cleanup(**kwargs: Any) -> bool:
+            recorded.update(kwargs)
+            # Delegate so the disconnect that releases the stream thread still
+            # runs - a bare stub would leave the worker join waiting 30s.
+            return await daemon_supervisor.shutdown_cleanup(**kwargs)
+
+        monkeypatch.setattr(daemon, "shutdown_cleanup", _spy_cleanup)
+
+        try:
+            with pytest.raises(_LoopsStopped):
+                asyncio.run(daemon.run_daemon())
+        finally:
+            adapter.release()
+
+        assert recorded["cleanup_timeout"] is None, (
+            "run_daemon must leave cleanup_timeout unset so the named per-phase "
+            "budgets apply; got "
+            f"{recorded.get('cleanup_timeout')!r}"
+        )
 
     @pytest.mark.timeout(60)
     def test_a_worker_thread_that_never_returns_costs_the_daemon_its_join_budget(
@@ -637,15 +746,18 @@ class TestLockPath:
 
         assert daemon.daemon_lock_path() == other_db.with_name("live.db.lock")
 
-    def test_the_lock_falls_back_to_the_data_dir_when_the_url_names_no_file(
+    def test_the_lock_refuses_a_url_that_names_no_sqlite_file(
         self, monkeypatch: Any, tmp_data_dir: Path
     ) -> None:
-        """An in-memory or non-SQLite URL has no adjacent file; DATA_DIR is the fallback."""
+        """A non-SQLite URL has no file the lock can sit beside; guessing DATA_DIR
+        would exclude a daemon trading that other database (G21: fail closed)."""
         from live_runner import daemon
+        from shared.db.core import DatabaseFileUnresolvableError
 
         monkeypatch.setenv("DATABASE_URL", "postgresql://user:pw@localhost/trading")
 
-        assert daemon.daemon_lock_path() == tmp_data_dir / "backtests.db.lock"
+        with pytest.raises(DatabaseFileUnresolvableError):
+            daemon.daemon_lock_path()
 
     @pytest.mark.skipif(
         os.name == "nt", reason="creating a symlink needs elevated privileges on Windows"
@@ -732,46 +844,50 @@ class TestLockPath:
         expected = Path("file:live.db").resolve().with_name("file:live.db.lock")
         assert daemon.daemon_lock_path() == expected
 
-    def test_the_lock_falls_back_to_the_data_dir_for_a_named_memory_uri(
-        self, monkeypatch: Any, tmp_data_dir: Path
+    def test_the_lock_refuses_a_named_memory_uri(
+        self, monkeypatch: Any
     ) -> None:
-        """``file:memdb1?mode=memory&cache=shared&uri=true`` is an in-memory database: it has no
-        file to sit beside, so the lock falls back to ``DATA_DIR`` like ``:memory:`` does."""
+        """``file:memdb1?mode=memory&cache=shared&uri=true`` is an in-memory database: it has
+        no file to sit beside, so the daemon refuses to start rather than lock a guess (G21)."""
         from live_runner import daemon
+        from shared.db.core import DatabaseFileUnresolvableError
 
         monkeypatch.setenv(
             "DATABASE_URL", "sqlite:///file:memdb1?mode=memory&cache=shared&uri=true"
         )
 
-        assert daemon.daemon_lock_path() == tmp_data_dir / "backtests.db.lock"
+        with pytest.raises(DatabaseFileUnresolvableError):
+            daemon.daemon_lock_path()
 
-    def test_the_lock_falls_back_to_the_data_dir_for_an_in_memory_url(
-        self, monkeypatch: Any, tmp_data_dir: Path
+    def test_the_lock_refuses_an_in_memory_url(
+        self, monkeypatch: Any
     ) -> None:
         """An in-memory database has no file to sit beside.
 
         Treating ``:memory:`` as a path would create ``:memory:.lock`` in the process's working
         directory - the repo root for the daemon - which is both the wrong directory and a file
-        the caller never asked for.
+        the caller never asked for; falling back to DATA_DIR would lock a database the daemon
+        is not trading. The daemon refuses to start instead (G21).
         """
         from live_runner import daemon
+        from shared.db.core import DatabaseFileUnresolvableError
 
         monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
 
-        assert daemon.daemon_lock_path() == tmp_data_dir / "backtests.db.lock"
+        with pytest.raises(DatabaseFileUnresolvableError):
+            daemon.daemon_lock_path()
 
 
 def _daemon_child_env(data_dir: Path) -> dict[str, str]:
-    env = {key: value for key, value in os.environ.items() if key != "DATABASE_URL"}
-    env["DATA_DIR"] = str(data_dir)
-    # Pointed at the child's scratch dir so the test can tell whether the heavy daemon module was
-    # imported at all: it creates the log directory from the logger factory on the way through.
-    env["LOG_DIR"] = str(data_dir / "logs")
-    existing = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = (
-        str(REPO_ROOT) if not existing else os.pathsep.join([str(REPO_ROOT), existing])
-    )
-    return env
+    """The sandboxed environment for a daemon child, pointed at ``data_dir``.
+
+    ``DATABASE_URL`` is not merely dropped: ``sandboxed_env()`` clears the
+    environment down to the allowlist the suite itself runs under, and the child
+    then resolves its data roots here. Pointed at the child's scratch dir so the
+    test can tell whether the heavy daemon module was imported at all: it creates
+    the log directory from the logger factory on the way through.
+    """
+    return sandboxed_env(DATA_DIR=str(data_dir), LOG_DIR=str(data_dir / "logs"))
 
 
 def _run_daemon_process(args: list[str], data_dir: Path, timeout: float = 120.0) -> Any:
@@ -838,7 +954,7 @@ class TestRealEntryPoint:
 
         The guard acquires inside ``run_daemon``, so anything that opened or migrated the database
         at import time would put a refused daemon ahead of the guard. The engine in
-        ``shared.database`` is created lazily, and this pins that rather than assuming it: the
+        the database stores are created lazily, and this pins that rather than assuming it: the
         refusal test proves the same thing through the real entry point, and this proves it for
         every other way the module gets imported (a debugger, a script, an agent).
         """
@@ -853,9 +969,12 @@ class TestRealEntryPoint:
         )
 
         assert result.returncode == 0, result.stderr
-        written = sorted(p.name for p in data_dir.iterdir())
-        assert written == ["logs"], (
-            f"importing the daemon wrote more than its log directory: {written}"
+        # Importing must not initialize the database *or* perform any I/O: the log directory is
+        # created lazily (first emitted record, or ``ensure_log_dir`` at runtime init), so a clean
+        # import writes nothing at all.
+        written = sorted(p.name for p in data_dir.iterdir()) if data_dir.exists() else []
+        assert written == [], (
+            f"importing the daemon wrote into the data directory: {written}"
         )
 
     def test_an_unknown_argument_exits_two(self, tmp_path: Path) -> None:
@@ -887,7 +1006,8 @@ class TestRealEntryPoint:
         # would let an edit to it move this assertion with it - the test would pass either way.
         assert result.returncode == 3, f"stdout={result.stdout}\nstderr={result.stderr}"
         # Only the lock file and the log directory (the child's LOG_DIR points inside the data dir,
-        # and the logger factory creates it while importing the heavy module): no database file, no
+        # and ``ensure_log_dir`` in ``initialize_runtime`` creates it during startup, before the
+        # single-instance refusal): no database file, no
         # WAL/SHM sidecars, no migration. Importing the daemon must not initialize the database
         # either, so the refusal is the first thing that touches it.
         written = sorted(p.name for p in data_dir.iterdir())

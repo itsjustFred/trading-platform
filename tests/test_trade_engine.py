@@ -12,8 +12,9 @@ from runner.engine import TradeEngine
 from runner.engines.base import BacktestConfig
 from runner.engines.contract import parse_date_bound
 from runner.engines.native_adapter import NativeAdapter
-from runner.engines.vectorbt_adapter import VectorbtAdapter
+from shared import ohlcv_store
 from shared.constants import DATA_DIR
+from tests.builders import make_backtest_config
 from tests.helpers import TEST_OHLCV_DIR_ENV, resolve_ohlcv_root
 
 
@@ -33,7 +34,7 @@ def _to_utc_datetime(value: object) -> datetime | None:
 @pytest.mark.parametrize("exposure", [0.0, -0.01])
 def test_backtest_config_rejects_position_exposure_outside_fraction_range(exposure: float):
     with pytest.raises(ValueError):
-        BacktestConfig(
+        make_backtest_config(
             strategy_name="bounds",
             symbols=["TEST"],
             timeframe="1h",
@@ -47,7 +48,7 @@ def test_backtest_config_rejects_position_exposure_outside_fraction_range(exposu
 def test_backtest_config_accepts_position_exposure_above_one(exposure: float):
     """#240: a per-position notional cap above 1x is leverage; the broker
     maximum (``max_leverage``) bounds it at sizing time, not at config time."""
-    cfg = BacktestConfig(
+    cfg = make_backtest_config(
         strategy_name="bounds",
         symbols=["TEST"],
         timeframe="1h",
@@ -119,7 +120,7 @@ def test_trade_engine_market_entry_and_signal_exit_price_model():
         exits.iloc[20] = True
         return entries, exits, {}, []
 
-    cfg = BacktestConfig(risk_per_trade_pct=0.01,
+    cfg = make_backtest_config(risk_per_trade_pct=0.01,
         strategy_name="unit-test",
         symbols=["TEST"],
         timeframe="1h",
@@ -173,7 +174,7 @@ def test_sizing_only_stop_survives_fill_and_is_used_for_risk_metadata():
         signals.loc[0, "stop_distance"] = 0.5
         return signals
 
-    cfg = BacktestConfig(
+    cfg = make_backtest_config(
         strategy_name="sizing-only-stop",
         symbols=["TEST"],
         timeframe="1h",
@@ -206,7 +207,7 @@ def test_sizing_only_stop_equal_to_fill_is_skipped():
         signals.loc[0, "sizing_sl_price"] = 101.0
         return signals
 
-    cfg = BacktestConfig(
+    cfg = make_backtest_config(
         strategy_name="invalid-sizing-stop",
         symbols=["TEST"],
         timeframe="1h",
@@ -238,7 +239,7 @@ def test_trade_engine_stop_uses_bar_low_and_risk_sizing_1pct():
         signals.loc[10, "stop_loss"] = 109.0
         return signals
 
-    cfg = BacktestConfig(
+    cfg = make_backtest_config(
         strategy_name="risk-test",
         symbols=["TEST"],
         timeframe="1h",
@@ -283,7 +284,7 @@ def test_trade_engine_accepts_sl_price_alias_for_native_stops_and_risk_sizing():
         indicators["sl_price"].iloc[10] = 109.0
         return entries, exits, indicators, []
 
-    cfg = BacktestConfig(
+    cfg = make_backtest_config(
         strategy_name="risk-test",
         symbols=["TEST"],
         timeframe="1h",
@@ -332,7 +333,7 @@ def test_trade_engine_can_anchor_market_stop_to_fill_price_with_stop_distance():
         indicators["stop_distance"].iloc[10] = 2.0
         return entries, exits, indicators, []
 
-    cfg = BacktestConfig(
+    cfg = make_backtest_config(
         strategy_name="risk-test",
         symbols=["TEST"],
         timeframe="1h",
@@ -371,7 +372,7 @@ def _tight_stop_strategy(df: pd.DataFrame, params: dict):
 
 
 def _run_tight_stop(**overrides) -> float:
-    cfg = BacktestConfig(
+    cfg = make_backtest_config(
         strategy_name="leverage-test",
         symbols=["TEST"],
         timeframe="1h",
@@ -422,7 +423,7 @@ def test_stop_distance_only_order_gets_fill_anchored_live_stop():
         indicators["stop_distance"].iloc[10] = 2.0
         return entries, exits, indicators, []
 
-    cfg = BacktestConfig(
+    cfg = make_backtest_config(
         strategy_name="stop-distance-only",
         symbols=["TEST"],
         timeframe="1h",
@@ -472,7 +473,7 @@ def test_trade_engine_configured_same_bar_take_profit_priority_falls_back_to_sto
         indicators["take_profit"].iloc[10] = 113.0
         return entries, exits, indicators, []
 
-    cfg = BacktestConfig(
+    cfg = make_backtest_config(
         strategy_name="execution-test",
         symbols=["TEST"],
         timeframe="1h",
@@ -496,18 +497,12 @@ def test_trade_engine_configured_same_bar_take_profit_priority_falls_back_to_sto
     assert trade.pnl < 0
 
 
-def test_example_sma_native_vs_vectorbt_smoke_on_local_data():
+def test_example_sma_native_smoke_on_local_data():
     """Smoke test on whatever local 1h dataset exists (Decision Record 2026-08-31).
 
-    Named explicitly as a SMOKE test: on real/local data the engines use
-    different signal-exit fill conventions (ox-alpha F10), so exact parity
-    is not promised here. The deterministic-fixture parity test with exact
-    trade-count equality lives in tests/test_engine_parity.py.
-
-    Guards that were previously vacuous:
-    - an empty store no longer passes the test (both engines returning zero
-      trades is a failure, not "assert True");
-    - divergence is capped at one trade, not 30%.
+    Named explicitly as a SMOKE test: it guards that the native engine runs
+    the shipped example strategy end-to-end on real/local data and produces
+    trades (an empty store or a zero-trade run is a failure, not a pass).
 
     The dataset comes from the documented local opt-in (``TP_TEST_OHLCV_DIR``),
     resolved by the same shared helper the strategy data gate uses. It always
@@ -520,8 +515,10 @@ def test_example_sma_native_vs_vectorbt_smoke_on_local_data():
         pytest.skip("example_sma strategy not found")
 
     ohlcv_root = resolve_ohlcv_root(DATA_DIR)
-    parquet_files = list(ohlcv_root.rglob("**/1h.parquet"))
-    if not parquet_files:
+    datasets = list(
+        ohlcv_store.list_datasets(ohlcv_root.parent, timeframe="1h")
+    )
+    if not datasets:
         pytest.skip(
             f"No local 1h OHLCV parquet data under {ohlcv_root}: set "
             f"{TEST_OHLCV_DIR_ENV}=/path/to/ohlcv to run this real-data smoke "
@@ -530,9 +527,9 @@ def test_example_sma_native_vs_vectorbt_smoke_on_local_data():
 
     selected = next(
         (
-            path
-            for path in parquet_files
-            if _has_coverage(path, start="2024-01-01", end="2025-12-31")
+            entry
+            for entry in datasets
+            if _has_coverage(entry.path, start="2024-01-01", end="2025-12-31")
         ),
         None,
     )
@@ -542,8 +539,8 @@ def test_example_sma_native_vs_vectorbt_smoke_on_local_data():
             f"2024-01-01..2025-12-31 (set {TEST_OHLCV_DIR_ENV}=/path/to/ohlcv)"
         )
 
-    symbol = selected.parent.name
-    cfg = BacktestConfig(risk_per_trade_pct=0.01,
+    symbol = selected.symbol
+    cfg = make_backtest_config(risk_per_trade_pct=0.01,
         strategy_name="example_sma",
         symbols=[symbol],
         timeframe="1h",
@@ -559,18 +556,12 @@ def test_example_sma_native_vs_vectorbt_smoke_on_local_data():
     )
 
     native_result = NativeAdapter().run(cfg, str(strategy_path))
-    vectorbt_result = VectorbtAdapter().run(cfg, str(strategy_path))
 
     native_count = len(native_result.trades)
-    vectorbt_count = len(vectorbt_result.trades)
 
-    assert (native_count, vectorbt_count) != (0, 0), (
-        f"Both engines produced zero trades on {symbol}/1h — the smoke test "
-        "must exercise at least one engine, not pass vacuously"
-    )
-    assert abs(native_count - vectorbt_count) <= 1, (
-        f"Trade-count divergence on real data must be at most one trade: "
-        f"native={native_count}, vectorbt={vectorbt_count} on {symbol}/1h"
+    assert native_count != 0, (
+        f"Native engine produced zero trades on {symbol}/1h — the smoke test "
+        "must exercise the engine, not pass vacuously"
     )
 
 
@@ -581,7 +572,7 @@ class TestIssueC2ExposureMath:
         from runner.engine import TradeEngine
 
         return TradeEngine(
-            BacktestConfig(
+            make_backtest_config(
                 strategy_name="t",
                 symbols=["X"],
                 timeframe="1h",
@@ -743,7 +734,7 @@ def _wide_bar_run(strategy_name: str, *, stop=None, take_profit=None, exit_index
             signals.loc[exit_index, "exits"] = True
         return signals
 
-    cfg = BacktestConfig(
+    cfg = make_backtest_config(
         strategy_name=strategy_name,
         symbols=["TEST"],
         timeframe="1h",
@@ -849,7 +840,7 @@ def _excursion_run(take_profit=None, stop=None, direction="LONG", tps=None, hi=1
             signals.loc[20, "exits"] = True
         return signals
 
-    cfg = BacktestConfig(
+    cfg = make_backtest_config(
         strategy_name="excursion-side",
         symbols=["TEST"],
         timeframe="1h",
@@ -1042,7 +1033,7 @@ def _ladder_strategy(
 
 
 def _ladder_config() -> BacktestConfig:
-    return BacktestConfig(
+    return make_backtest_config(
         strategy_name="tp-ladder",
         symbols=["TEST"],
         timeframe="1h",
@@ -1138,7 +1129,7 @@ def test_a_partial_take_profit_fill_is_followed_by_a_stop_on_the_remainder():
         }
     )
 
-    cfg = BacktestConfig(
+    cfg = make_backtest_config(
         strategy_name="tp-ladder-then-stop",
         symbols=["TEST"],
         timeframe="1h",

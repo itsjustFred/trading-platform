@@ -1,7 +1,7 @@
 """The live daemon's command line, deliberately free of heavy imports (#310).
 
 ``python -m live_runner.daemon`` *executes* ``live_runner/daemon.py``, so every module-level
-import in that module runs before any statement in it: pandas, the broker SDKs, ``shared.database``
+import in that module runs before any statement in it: pandas, the broker SDKs, the database stores
 and the logger factory. Parsing the arguments down there would make a template
 ``python -m live_runner.daemon --help`` open the live database, run the schema and data
 migrations, and connect brokers - which is what an agent got on 2026-11-21 when it inspected the
@@ -14,9 +14,10 @@ only once the arguments say "start".
 
 Exit codes: 0 (clean exit, or ``--help``), 1 (anything the daemon itself raised), 2 (argparse usage
 error), 3 (the single-instance lock is held by another daemon), 4 (the daemon's worker threads are
-still running and may still be writing, so its outcome is unknown), 130 (the conventional SIGINT
-code, when a Ctrl-C reaches the CLI - the process leaves through the same immediate exit so the
-interpreter's unbounded thread-join stays out of the path).
+still running and may still be writing, so its outcome is unknown), 5 (the daemon refused to start:
+``DATABASE_URL`` names no unambiguous SQLite file), 130 (the conventional SIGINT code, when a
+Ctrl-C reaches the CLI - the process leaves through the same immediate exit so the interpreter's
+unbounded thread-join stays out of the path).
 """
 
 from __future__ import annotations
@@ -40,6 +41,12 @@ EXIT_ALREADY_RUNNING = 3
 #: process (the OS releases it on death), so a unit with ``Restart=always`` picks the daemon up on
 #: the next pass instead of sitting on a process that no longer trades anything.
 EXIT_WORKER_JOIN_TIMEOUT = 4
+
+#: ``DATABASE_URL`` names no unambiguous SQLite file (in-memory, bare ``sqlite://``, another
+#: dialect), so the daemon refused before taking its lock. Its own code, not the crash ``1``:
+#: an operator reading the journal must not mistake a misconfiguration for a cleanup timeout or
+#: a crashed run - and a ``Restart=always`` unit retries a fixed config, not a broken one.
+EXIT_START_REFUSED = 5
 
 DAEMON_PROG = "python -m live_runner.daemon"
 
@@ -110,10 +117,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     except daemon.WorkerJoinTimeout as exc:
         print(f"error: {exc}", file=sys.stderr)
         _leave_now(EXIT_WORKER_JOIN_TIMEOUT)
+    except daemon.DatabaseFileUnresolvableError as exc:
+        # Nothing was started and no worker thread was abandoned, so a plain
+        # return is safe - the same shape as the single-instance refusal.
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_START_REFUSED
+    except daemon.WorkerJoinUnsupportedError as exc:
+        # Also a permanent start refusal: the loop policy cannot change on a
+        # retry, so it shares exit 5 and ``RestartPreventExitStatus=5`` keeps
+        # systemd from looping on it. Nothing was started and no worker
+        # thread was abandoned, so a plain return is safe here too.
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_START_REFUSED
+    except daemon.ShutdownBudgetError as exc:
+        # A budget override or table that cannot honour the documented worst
+        # case is a permanent refusal too: retrying the same unit changes
+        # nothing, so it shares exit 5 rather than restart-looping as a
+        # crash. Nothing was started, so a plain return is safe.
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_START_REFUSED
     except KeyboardInterrupt:
-        # A second Ctrl-C can land while the join is still waiting on the abandoned worker
-        # threads: by the time it reaches here the daemon's own cleanup has run (or given up,
-        # with the executor detached), so leaving through ``os._exit`` is what keeps the
-        # interpreter's unbounded thread-join out of the exit path. 130 is the SIGINT code.
+        # ``daemon.main`` handles SIGINT itself and leaves the process on
+        # every real path, so a Ctrl-C normally never reaches this frame;
+        # this catches one that still does (an interrupt before its handlers
+        # install, or a stubbed exit in tests). Leaving through ``os._exit``
+        # keeps the interpreter's unbounded thread-join out of the exit
+        # path. 130 is the SIGINT code.
         _leave_now(130)
     return 0

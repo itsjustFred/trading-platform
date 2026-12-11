@@ -20,21 +20,46 @@ maintainer decision on #277.
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
 import pytest
+from sqlmodel import select
 
+from live_runner.accounts_store import (
+    get_live_adapter_state,
+    set_live_adapter_state,
+)
 from live_runner.ctrader_adapter import (
+    CTraderApiError,
+    CTraderLiveAdapter,
+    SymbolScale,
+)
+from live_runner.ledger.store import (
+    BROKER_CLOSE_SIGNAL_SOURCE,
+    LEDGER_RECONCILIATION_AUDIT_ACTION,
+    LEDGER_RECONCILIATION_RESOLVED_AUDIT_ACTION,
+    broker_close_signal_id,
+    flag_live_ledger_reconciliation,
+    list_unresolved_ledger_reconciliation_flags,
+    resolve_ledger_reconciliation_flag,
+    save_live_execution,
+    save_live_signal,
+)
+from live_runner.reconciliation.ctrader_scan import (
     BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS,
     BROKER_CLOSE_RECONCILE_MAX_LOOKBACK_MS,
     BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
     BROKER_CLOSE_RECONCILE_WINDOW_MS,
-    CTraderApiError,
-    CTraderLiveAdapter,
-    SymbolScale,
+)
+from shared.db import core as _db_core
+from shared.db.live_models import (
+    LiveControlAuditModel,
+    LiveExecutionModel,
+    LiveSignalModel,
 )
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.conftest import seed_live_deployments
@@ -47,9 +72,13 @@ POSITION_ID = 4242
 ENTRY_ORDER_ID = 555
 CLOSE_ORDER_ID = 777
 PROTECTION_ORDER_ID = 888
-T0 = datetime(2026, 7, 15, 10, 0, 0, tzinfo=timezone.utc)
+# Fixture times stay inside every broker-read window the adapter computes
+# (open-exposure minus margin, or the flat 7-day fallback): the shared fake
+# honours ``fromTimestamp``/``toTimestamp`` like the real broker, so a fixed
+# calendar date would silently age out of the windows as time passes.
+T0 = datetime.now(timezone.utc) - timedelta(days=2)
 T0_MS = int(T0.timestamp() * 1000)
-T1 = datetime(2026, 7, 15, 14, 30, 0, tzinfo=timezone.utc)
+T1 = T0 + timedelta(hours=4, minutes=30)
 T1_MS = int(T1.timestamp() * 1000)
 
 
@@ -70,16 +99,27 @@ def _persist_entry(
     symbol: str = "AAPL",
     action: str = "buy",
     qty: float = 10.0,
-    order_id: int = ENTRY_ORDER_ID,
+    order_id: int | None = ENTRY_ORDER_ID,
+    at: datetime | None = None,
 ) -> str:
-    """One entry signal of one deployment, filled at the broker and recorded."""
+    """One entry signal of one deployment, filled at the broker and recorded.
+
+    ``order_id=None`` leaves ``broker_order_id`` unset - the state between
+    the submit ack and ``set_live_signal_broker_order_id`` (or after a crash
+    inside that window). ``at`` backdates the signal/execution timestamps;
+    reconcile scan floors derive from the oldest open lot, so tests needing
+    a deep scan window age the entry rather than the fake's clock.
+    """
+    entry_at = at or T0
     signal = LiveSignal(
         deployment_id=deployment_id,
         symbol=symbol,
         action=action,
         theoretical_price=100.0,
-        timestamp=T0,
-        metadata={"broker_order_id": str(order_id)},
+        timestamp=entry_at,
+        metadata=(
+            {"broker_order_id": str(order_id)} if order_id is not None else {}
+        ),
     )
     signal_id, created = database.save_live_signal(signal)
     assert created
@@ -90,61 +130,81 @@ def _persist_entry(
             actual_price_observed="observed",
             filled_qty=qty,
             commission=0.0,
-            timestamp=T0,
-            broker_order_id=str(order_id),
+            timestamp=entry_at,
+            broker_order_id=str(order_id or ""),
             dedupe_key=f"ctrader:test:entry:{signal_id}",
         )
     )
     return signal_id
 
 
-def _entry_order(signal_id: str, *, order_id: int = ENTRY_ORDER_ID) -> SimpleNamespace:
+def _ctrader_messages() -> tuple[Any, Any]:
+    """``(OpenApiMessages_pb2, OpenApiModelMessages_pb2)`` after type loading."""
+    from tests.fakes import ctrader as fakes_mod
+
+    fakes_mod._ensure_types()
+    return fakes_mod._m, fakes_mod._mm
+
+
+def _entry_order(signal_id: str, *, order_id: int = ENTRY_ORDER_ID) -> Any:
     """The position's opening order as OrderListByPositionId reports it."""
-    return SimpleNamespace(
-        orderId=order_id,
-        clientOrderId=str(signal_id),
-        positionId=POSITION_ID,
-        closingOrder=False,
-        tradeSide=1,  # BUY
-        orderType=1,
-        orderStatus=2,
-        symbolId=SYMBOL_ID,
-        executedVolume=10.0,
-        executionPrice=100.0,
-        utcLastUpdateTimestamp=T0_MS,
-    )
+    _m, mm = _ctrader_messages()
+    order = mm.ProtoOAOrder()
+    order.orderId = order_id
+    order.clientOrderId = str(signal_id)
+    order.positionId = POSITION_ID
+    order.closingOrder = False
+    order.orderType = mm.ProtoOAOrderType.MARKET
+    order.orderStatus = mm.ProtoOAOrderStatus.ORDER_STATUS_FILLED
+    order.executionPrice = 100.0
+    order.executedVolume = 10
+    order.utcLastUpdateTimestamp = T0_MS
+    trade_data = order.tradeData
+    trade_data.symbolId = SYMBOL_ID
+    trade_data.volume = 10
+    trade_data.tradeSide = mm.ProtoOATradeSide.BUY
+    trade_data.openTimestamp = T0_MS
+    return order
 
 
-def _protection_order() -> SimpleNamespace:
+def _protection_order() -> Any:
     """The attached SL/TP order: on the position, but it names no signal."""
-    return SimpleNamespace(
-        orderId=PROTECTION_ORDER_ID,
-        clientOrderId="",
-        positionId=POSITION_ID,
-        closingOrder=False,
-        tradeSide=2,
-        orderType=4,  # STOP_LOSS_TAKE_PROFIT
-        orderStatus=1,
-        symbolId=SYMBOL_ID,
-        executedVolume=0.0,
-        utcLastUpdateTimestamp=T0_MS,
-    )
+    _m, mm = _ctrader_messages()
+    order = mm.ProtoOAOrder()
+    order.orderId = PROTECTION_ORDER_ID
+    order.clientOrderId = ""
+    order.positionId = POSITION_ID
+    order.closingOrder = False
+    order.orderType = mm.ProtoOAOrderType.STOP_LOSS_TAKE_PROFIT
+    order.orderStatus = mm.ProtoOAOrderStatus.ORDER_STATUS_ACCEPTED
+    order.executedVolume = 0
+    order.utcLastUpdateTimestamp = T0_MS
+    trade_data = order.tradeData
+    trade_data.symbolId = SYMBOL_ID
+    trade_data.volume = 10
+    trade_data.tradeSide = mm.ProtoOATradeSide.SELL
+    trade_data.openTimestamp = T0_MS
+    return order
 
 
-def _closing_order(*, order_id: int = CLOSE_ORDER_ID, volume: float = 10.0) -> SimpleNamespace:
-    return SimpleNamespace(
-        orderId=order_id,
-        clientOrderId="",
-        positionId=POSITION_ID,
-        closingOrder=True,
-        tradeSide=2,  # SELL closes the long
-        orderType=1,
-        orderStatus=2,
-        symbolId=SYMBOL_ID,
-        executedVolume=volume,
-        executionPrice=95.0,
-        utcLastUpdateTimestamp=T1_MS,
-    )
+def _closing_order(*, order_id: int = CLOSE_ORDER_ID, volume: float = 10.0) -> Any:
+    _m, mm = _ctrader_messages()
+    order = mm.ProtoOAOrder()
+    order.orderId = order_id
+    order.clientOrderId = ""
+    order.positionId = POSITION_ID
+    order.closingOrder = True
+    order.orderType = mm.ProtoOAOrderType.MARKET
+    order.orderStatus = mm.ProtoOAOrderStatus.ORDER_STATUS_FILLED
+    order.executedVolume = int(volume)
+    order.executionPrice = 95.0
+    order.utcLastUpdateTimestamp = T1_MS
+    trade_data = order.tradeData
+    trade_data.symbolId = SYMBOL_ID
+    trade_data.volume = int(volume)
+    trade_data.tradeSide = mm.ProtoOATradeSide.SELL  # SELL closes the long
+    trade_data.openTimestamp = T1_MS
+    return order
 
 
 def _close_deal(
@@ -153,55 +213,66 @@ def _close_deal(
     order_id: int = CLOSE_ORDER_ID,
     volume: float = 10.0,
     timestamp_ms: int = T1_MS,
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        dealId=deal_id,
-        orderId=order_id,
-        positionId=POSITION_ID,
-        symbolId=SYMBOL_ID,
-        volume=volume,
-        filledVolume=volume,
-        dealStatus=2,  # FILLED
-        tradeSide=2,  # SELL
-        executionPrice=95.0,
-        executionTimestamp=timestamp_ms,
-        utcLastUpdateTimestamp=0,
-        commission=0,
-        closePositionDetail=SimpleNamespace(),
+) -> Any:
+    _m, mm = _ctrader_messages()
+    deal = mm.ProtoOADeal()
+    deal.dealId = deal_id
+    deal.orderId = order_id
+    deal.positionId = POSITION_ID
+    deal.symbolId = SYMBOL_ID
+    deal.volume = int(volume)
+    deal.filledVolume = int(volume)
+    deal.dealStatus = mm.ProtoOADealStatus.FILLED
+    deal.tradeSide = mm.ProtoOATradeSide.SELL
+    deal.executionPrice = 95.0
+    deal.executionTimestamp = timestamp_ms
+    deal.utcLastUpdateTimestamp = 0
+    deal.commission = 0
+    deal.moneyDigits = 2
+    # A deal that closed position volume: setting any subfield marks the
+    # message present, which is what ``HasField("closePositionDetail")`` reads.
+    deal.closePositionDetail.closedVolume = int(volume)
+    return deal
+
+
+def _event(order: Any, deal: Any, *, execution_type: int | None = None) -> Any:
+    """A ProtoOAExecutionEvent carrying ``order`` and ``deal``."""
+    m, mm = _ctrader_messages()
+    if execution_type is None:
+        execution_type = int(mm.ProtoOAExecutionType.ORDER_FILLED)
+    event = m.ProtoOAExecutionEvent()
+    event.executionType = execution_type
+    if order is not None:
+        event.order.CopyFrom(order)
+    if deal is not None:
+        event.deal.CopyFrom(deal)
+    return event
+
+
+_ADAPTER_LOOP: Any = None
+
+
+def _shared_adapter_loop() -> Any:
+    """One throwaway loop for ``_load_openapi_types``' ``_loop`` assert.
+
+    The reactor pin is stubbed by the autouse fixture and the wire is faked
+    at ``_send_request_with_refresh_retry``, so the loop never runs.
+    """
+    global _ADAPTER_LOOP
+    if _ADAPTER_LOOP is None:
+        _ADAPTER_LOOP = asyncio.new_event_loop()
+    return _ADAPTER_LOOP
+
+
+@pytest.fixture(autouse=True)
+def _ctrader_adapter_without_reactor_pin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``_load_openapi_types`` pins the asyncio reactor to ``adapter._loop``;
+    these tests never touch the wire, so the pin is stubbed out."""
+    from live_runner import ctrader_adapter as ctrader_module
+
+    monkeypatch.setattr(
+        ctrader_module, "_ensure_asyncio_twisted_reactor", lambda _loop: None
     )
-
-
-def _event(order: Any, deal: Any, *, execution_type: int = 1) -> SimpleNamespace:
-    return SimpleNamespace(executionType=execution_type, order=order, deal=deal)
-
-
-class _OrderListReq:
-    pass
-
-
-class _OrderListRes:
-    def __init__(self, orders: list[Any]) -> None:
-        self.order = list(orders)
-
-
-class _DealListReq:
-    pass
-
-
-class _DealListRes:
-    def __init__(self, deals: list[Any]) -> None:
-        self.deal = list(deals)
-        self.hasMore = False
-
-
-class _OrderDetailsReq:
-    pass
-
-
-class _OrderDetailsRes:
-    def __init__(self, order: Any = None, deals: list[Any] | None = None) -> None:
-        self.order = order
-        self.deal = list(deals or [])
 
 
 def _adapter(
@@ -212,8 +283,92 @@ def _adapter(
     deal_list_has_more: Any = False,
     deal_list_fail_predicate: Any = None,
     order_details: dict[int, Any] | None = None,
+    order_details_deals: dict[int, list[Any]] | None = None,
 ) -> CTraderLiveAdapter:
-    """A cTrader adapter whose broker reads are faked, on the isolated DB."""
+    """A cTrader adapter whose broker is ``tests.fakes.ctrader.FakeCTraderBroker``.
+
+    ``position_orders``/``order_details`` seed the broker's order book (the
+    same rows ``OrderListByPositionId``/``OrderDetails`` report); ``deal_list``
+    and ``order_details_deals`` seed its deal tape. ``deal_list_has_more`` and
+    ``deal_list_fail_predicate`` reproduce window-dependent DealList
+    truncation/failures the fake clock cannot express, applied in the
+    transport shim below.
+    """
+    from tests.fakes import ctrader as fakes_mod
+    from tests.fakes.ctrader import FakeCTraderBroker, FakeCTraderSymbol
+
+    _m, _mm = _ctrader_messages()
+    broker = FakeCTraderBroker(
+        account_id=12345,
+        symbols=[
+            FakeCTraderSymbol.fx(
+                "AAPL",
+                SYMBOL_ID,
+                digits=2,
+                lot_size=100.0,  # volume_per_qty = lotSize / 100 = 1.0
+                min_volume=1,
+                step_volume=1,
+            )
+        ],
+        mark_prices={"AAPL": 100.0},
+    )
+
+    def _seed_order(order: Any) -> None:
+        order_id = int(getattr(order, "orderId", 0) or 0)
+        assert order_id, "seeded order has no orderId"
+        broker.orders[order_id] = fakes_mod._FakeOrder(
+            proto=order,
+            symbol_name="AAPL",
+            symbol_id=SYMBOL_ID,
+            accepted_ms=int(getattr(order, "utcLastUpdateTimestamp", 0) or 0),
+        )
+
+    for orders in (position_orders or {}).values():
+        for order in orders:
+            _seed_order(order)
+    for order in (order_details or {}).values():
+        _seed_order(order)
+
+    seen_deal_ids: set[int] = set()
+    for deal in list(deal_list or []) + [
+        deal
+        for deals in (order_details_deals or {}).values()
+        for deal in deals
+    ]:
+        deal_id = int(getattr(deal, "dealId", 0) or 0)
+        if deal_id and deal_id in seen_deal_ids:
+            continue
+        if deal_id:
+            seen_deal_ids.add(deal_id)
+        broker.deals.append(deal)
+
+    real_handle = broker.handle
+
+    def handle(request: Any) -> Any:
+        if isinstance(request, _m.ProtoOADealListReq):
+            from_ms = int(getattr(request, "fromTimestamp", 0) or 0)
+            to_ms = int(getattr(request, "toTimestamp", 0) or 0)
+            failure = (
+                deal_list_fail_predicate(from_ms, to_ms)
+                if callable(deal_list_fail_predicate)
+                else None
+            )
+            if failure:
+                if isinstance(failure, BaseException):
+                    raise failure
+                raise CTraderApiError("TOO_MANY_REQUESTS", "deal list window failed")
+            response = real_handle(request)
+            has_more = (
+                deal_list_has_more(from_ms, to_ms)
+                if callable(deal_list_has_more)
+                else deal_list_has_more
+            )
+            response.hasMore = bool(has_more)
+            return response
+        return real_handle(request)
+
+    broker.handle = handle  # type: ignore[assignment]
+
     adapter = CTraderLiveAdapter(
         app_id="app",
         app_secret="secret",
@@ -228,69 +383,19 @@ def _adapter(
     adapter._symbol_props["AAPL"] = SymbolScale(
         volume_per_qty=1.0, price_digits=2, min_volume=1, lot_size=100.0, source="test"
     )
-    adapter._ProtoOAExecutionType = SimpleNamespace(ORDER_FILLED=1, ORDER_PARTIAL_FILL=2)
-    adapter._ProtoOADealStatus = SimpleNamespace(FILLED=2, PARTIALLY_FILLED=3)
-    adapter._ProtoOATradeSide = SimpleNamespace(BUY=1, SELL=2)
-    adapter._ProtoOAOrderListByPositionIdReq = _OrderListReq
-    adapter._ProtoOAOrderListByPositionIdRes = _OrderListRes
-    adapter._ProtoOADealListReq = _DealListReq
-    adapter._ProtoOADealListRes = _DealListRes
-    adapter._ProtoOAOrderDetailsReq = _OrderDetailsReq
-    adapter._ProtoOAOrderDetailsRes = _OrderDetailsRes
+    adapter._loop = _shared_adapter_loop()
+    adapter._load_openapi_types()
 
-    orders_by_position = dict(position_orders or {})
-    details_by_order = dict(order_details or {})
     requests_log: list[Any] = []
 
     async def fake_send(request: Any, *, timeout_seconds: int = 10, _depth: int = 0) -> Any:
         requests_log.append(request)
-        if isinstance(request, _OrderListReq):
-            return _OrderListRes(orders_by_position.get(int(request.positionId), []))
-        if isinstance(request, _DealListReq):
-            # Honour the request's from/to window like the broker does: a deal
-            # outside it is not returned, which is what made the flat 7-day
-            # scan miss closes older than a week.
-            from_ms = int(getattr(request, "fromTimestamp", 0) or 0)
-            to_ms = int(getattr(request, "toTimestamp", 0) or 0)
-            failure = (
-                deal_list_fail_predicate(from_ms, to_ms)
-                if callable(deal_list_fail_predicate)
-                else None
-            )
-            if failure:
-                if isinstance(failure, BaseException):
-                    raise failure
-                raise CTraderApiError("TEST_FAILURE", "deal list window failed")
-
-            def _deal_ts(deal: Any) -> int:
-                for attr in ("executionTimestamp", "utcLastUpdateTimestamp", "createTimestamp"):
-                    value = int(getattr(deal, attr, 0) or 0)
-                    if value:
-                        return value
-                return 0
-
-            response = _DealListRes(
-                [
-                    deal
-                    for deal in (deal_list or [])
-                    if not _deal_ts(deal)
-                    or from_ms <= _deal_ts(deal) < to_ms
-                ]
-            )
-            response.hasMore = (
-                deal_list_has_more(from_ms, to_ms)
-                if callable(deal_list_has_more)
-                else deal_list_has_more
-            )
-            return response
-        if isinstance(request, _OrderDetailsReq):
-            order = details_by_order.get(int(request.orderId))
-            return _OrderDetailsRes(order=order, deals=[])
-        raise AssertionError(f"unexpected broker request {type(request).__name__}")
+        return broker.handle(request)
 
     adapter._send_request_with_refresh_retry = fake_send  # type: ignore[assignment]
     adapter._test_requests = requests_log
     adapter._broker_close_deal_list_min_interval_seconds = 0.0
+    adapter._fake_broker = broker
     return adapter
 
 
@@ -326,25 +431,24 @@ def test_a_position_close_books_against_the_parent_deployment_ledger(database) -
 
 
 def test_the_close_lands_on_a_broker_close_signal_of_the_parents_deployment(database) -> None:
-    import shared.database as db
 
     signal_id = _persist_entry(database, qty=10.0)
     adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(signal_id)]})
 
     asyncio.run(adapter._persist_execution_event(_event(_closing_order(), _close_deal())))
 
-    close_signal_id = db.broker_close_signal_id(signal_id)
-    with db.get_session() as session:
-        close_signal = session.get(db.LiveSignalModel, close_signal_id)
+    close_signal_id = broker_close_signal_id(signal_id)
+    with _db_core.get_session() as session:
+        close_signal = session.get(LiveSignalModel, close_signal_id)
         executions = session.exec(
-            db.select(db.LiveExecutionModel).where(
-                db.LiveExecutionModel.signal_id == close_signal_id
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.signal_id == close_signal_id
             )
         ).all()
     assert close_signal is not None
     assert close_signal.deployment_id == DEP_ENTRY
     assert close_signal.action == "sell"  # the reducing side of a buy entry
-    assert close_signal.source == db.BROKER_CLOSE_SIGNAL_SOURCE
+    assert close_signal.source == BROKER_CLOSE_SIGNAL_SOURCE
     assert float(executions[0].filled_qty) == pytest.approx(10.0)
     assert float(executions[0].actual_price) == pytest.approx(95.0)
 
@@ -352,7 +456,7 @@ def test_the_close_lands_on_a_broker_close_signal_of_the_parents_deployment(data
 def test_a_sell_entry_is_closed_by_a_buy_deal(database) -> None:
     signal_id = _persist_entry(database, action="sell", qty=4.0)
     closing = _closing_order(volume=4.0)
-    closing.tradeSide = 1  # BUY closes the short
+    closing.tradeData.tradeSide = 1  # BUY closes the short
     deal = _close_deal(volume=4.0)
     deal.tradeSide = 1
     adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(signal_id)]})
@@ -393,12 +497,11 @@ def test_a_redelivered_close_is_a_skip_not_a_second_close(database) -> None:
     asyncio.run(adapter._persist_execution_event(event))
 
     assert _ledger(database) == pytest.approx(0.0)
-    import shared.database as db
 
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(
-            db.select(db.LiveExecutionModel).where(
-                db.LiveExecutionModel.signal_id == db.broker_close_signal_id(signal_id)
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.signal_id == broker_close_signal_id(signal_id)
             )
         ).all()
     assert len(rows) == 1
@@ -467,7 +570,6 @@ def test_a_close_with_no_position_id_is_flagged(database) -> None:
 def test_an_own_exit_fill_is_never_taken_for_a_broker_close(database) -> None:
     """Our ClosePositionReq orders persist their broker order id on the exit
     signal, so the normal path resolves them before the close path is tried."""
-    import shared.database as db
 
     entry_id = _persist_entry(database, qty=10.0)
     exit_signal = LiveSignal(
@@ -483,7 +585,7 @@ def test_an_own_exit_fill_is_never_taken_for_a_broker_close(database) -> None:
             "risk_sizing_mode": "exit_only",
         },
     )
-    exit_id, created = db.save_live_signal(exit_signal)
+    exit_id, created = save_live_signal(exit_signal)
     assert created
     adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
 
@@ -491,21 +593,893 @@ def test_an_own_exit_fill_is_never_taken_for_a_broker_close(database) -> None:
 
     # The fill landed on the EXIT signal (sell, -10), not on a broker_close row:
     # net ledger is entry(+10) + exit(-10) = 0 either way, so count the rows.
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         exit_rows = session.exec(
-            db.select(db.LiveExecutionModel).where(
-                db.LiveExecutionModel.signal_id == exit_id
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.signal_id == exit_id
             )
         ).all()
         close_rows = session.exec(
-            db.select(db.LiveExecutionModel).where(
-                db.LiveExecutionModel.signal_id == db.broker_close_signal_id(entry_id)
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.signal_id == broker_close_signal_id(entry_id)
             )
         ).all()
     assert len(exit_rows) == 1
     assert exit_rows[0].dedupe_key == "ctrader:deal:9001"
     assert close_rows == []
     assert _reconciliation_flags(database) == []
+
+
+# ─── own close fills whose clientOrderId is not ours (#144 follow-up) ──────────────────────────
+#
+# ``ProtoOAClosePositionReq`` has no ``clientOrderId`` field (payloadType,
+# ctidTraderAccountId, positionId, volume), so the execution event for one of
+# our exits carries an SDK/broker-assigned id - never the signal UUID. The
+# attribution is the broker order id the submit persisted instead; without it
+# the fill was booked as a synthetic broker-side close and every later
+# reconcile of the exit signal hit the dedupe-key collision.
+
+SDK_CLOSE_CLIENT_ORDER_ID = "12345-0f1e2d3c-ProtoOAClosePositionReq-3"
+
+
+def _persist_exit_signal(
+    database,
+    *,
+    deployment_id: str = DEP_ENTRY,
+    order_id: int | None = CLOSE_ORDER_ID,
+    action: str = "sell",
+    metadata_extra: dict[str, Any] | None = None,
+) -> str:
+    """An exit-only signal as the internal runner persists it.
+
+    ``order_id=None`` leaves ``broker_order_id`` unset, the state between
+    ``save_live_signal`` and ``set_live_signal_broker_order_id``.
+    """
+
+    metadata: dict[str, Any] = {
+        "signal_intent": "exit",
+        "exit_only": True,
+        "risk_sizing_mode": "exit_only",
+        **(metadata_extra or {}),
+    }
+    if order_id is not None:
+        metadata["broker_order_id"] = str(order_id)
+    signal = LiveSignal(
+        deployment_id=deployment_id,
+        symbol="AAPL",
+        action=action,
+        theoretical_price=95.0,
+        timestamp=T1,
+        metadata=metadata,
+    )
+    signal_id, created = save_live_signal(signal)
+    assert created
+    return signal_id
+
+
+def _sdk_closing_order(*, order_id: int = CLOSE_ORDER_ID, volume: float = 10.0) -> Any:
+    """The closing order as the broker reports it for a ClosePositionReq:
+    an SDK-assigned ``clientOrderId`` that is not our signal UUID."""
+    order = _closing_order(order_id=order_id, volume=volume)
+    order.clientOrderId = SDK_CLOSE_CLIENT_ORDER_ID
+    return order
+
+
+def _signal_execution_rows(database, signal_id: str) -> list[Any]:
+
+    with _db_core.get_session() as session:
+        return session.exec(
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.signal_id == signal_id
+            )
+        ).all()
+
+
+def test_own_close_fill_with_sdk_client_order_id_attributes_by_broker_order_id(
+    database,
+) -> None:
+    """The soak bug: the fill's clientOrderId parses as no signal, but its
+    order id is persisted on the exit signal - attribute there, book no
+    synthetic broker-side close."""
+
+    entry_id = _persist_entry(database, qty=10.0)
+    exit_id = _persist_exit_signal(database)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+
+    asyncio.run(adapter._persist_execution_event(_event(_sdk_closing_order(), _close_deal())))
+
+    exit_rows = _signal_execution_rows(database, exit_id)
+    assert len(exit_rows) == 1
+    assert exit_rows[0].dedupe_key == "ctrader:deal:9001"
+    assert exit_rows[0].broker_order_id == str(CLOSE_ORDER_ID)
+    assert _signal_execution_rows(database, broker_close_signal_id(entry_id)) == []
+    with _db_core.get_session() as session:
+        assert (
+            session.get(LiveSignalModel, broker_close_signal_id(entry_id)) is None
+        )
+    assert _ledger(database) == pytest.approx(0.0)
+    assert _reconciliation_flags(database) == []
+
+
+def test_own_close_fill_attributes_via_the_in_memory_order_map(database) -> None:
+    """Same attribution while the process lives: ``_order_id_to_signal_id``
+    resolves the order id even before ``broker_order_id`` is persisted."""
+
+    entry_id = _persist_entry(database, qty=10.0)
+    exit_id = _persist_exit_signal(database, order_id=None)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+    adapter._order_id_to_signal_id[CLOSE_ORDER_ID] = exit_id
+
+    asyncio.run(adapter._persist_execution_event(_event(_sdk_closing_order(), _close_deal())))
+
+    assert len(_signal_execution_rows(database, exit_id)) == 1
+    assert _signal_execution_rows(database, broker_close_signal_id(entry_id)) == []
+    assert _ledger(database) == pytest.approx(0.0)
+
+
+def test_an_ambiguous_order_id_attributes_to_the_single_exit_owner(database) -> None:
+    """Pre-mortem: ``broker_order_id`` is not unique, so a recovered duplicate
+    can leave an entry and an exit signal sharing one order id. Only an
+    exit-only signal can claim a position-close fill this way - when exactly
+    one match is an exit it is the plausible owner; booking the fill as a
+    broker-side close would leave the real exit looking unfilled."""
+
+    entry_id = _persist_entry(database, qty=10.0)
+    exit_id = _persist_exit_signal(
+        database,
+        order_id=ENTRY_ORDER_ID,
+        metadata_extra={"position_id": POSITION_ID},
+    )
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+
+    asyncio.run(
+        adapter._persist_execution_event(
+            _event(
+                _sdk_closing_order(order_id=ENTRY_ORDER_ID),
+                _close_deal(order_id=ENTRY_ORDER_ID),
+            )
+        )
+    )
+
+    assert len(_signal_execution_rows(database, exit_id)) == 1
+    assert _signal_execution_rows(database, broker_close_signal_id(entry_id)) == []
+    assert _ledger(database) == pytest.approx(0.0)
+
+
+def test_a_close_fill_on_another_position_does_not_attribute_to_the_exit(
+    database,
+) -> None:
+    """Pre-mortem: a broker order id shared across signals can resolve to an
+    exit that closed a DIFFERENT position. The fill's own ``positionId`` is
+    the last check: a recorded position id that disagrees disproves the
+    match, and the fill takes the broker-close path against the real
+    opener."""
+
+    entry_id = _persist_entry(database, qty=10.0)
+    exit_id = _persist_exit_signal(
+        database,
+        metadata_extra={"position_id": 9999},
+    )
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+
+    asyncio.run(adapter._persist_execution_event(_event(_sdk_closing_order(), _close_deal())))
+
+    assert _signal_execution_rows(database, exit_id) == []
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
+    assert _ledger(database) == pytest.approx(0.0)
+
+
+def test_malformed_position_metadata_fails_closed_to_the_broker_close(
+    database,
+) -> None:
+    """Pre-mortem: an exit signal whose ``position_ids`` metadata is
+    malformed cannot disprove the order-id match, but a corrupt exit must
+    not claim the fill either - attribution fails closed and the deal
+    books against the position's real opener."""
+
+    entry_id = _persist_entry(database, qty=10.0)
+    exit_id = _persist_exit_signal(
+        database,
+        metadata_extra={"position_ids": [1, 2]},
+    )
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+
+    asyncio.run(adapter._persist_execution_event(_event(_sdk_closing_order(), _close_deal())))
+
+    assert _signal_execution_rows(database, exit_id) == []
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
+    assert _ledger(database) == pytest.approx(0.0)
+
+
+def test_a_string_false_exit_only_flag_is_not_an_exit(database) -> None:
+    """Pre-mortem: ``exit_only`` can arrive as the string ``"false"`` in JSON
+    metadata; the canonical predicate must not count it, so the fill takes
+    the broker-close path instead of attributing to a non-exit."""
+
+    entry_id = _persist_entry(database, qty=10.0)
+    exit_id = _persist_exit_signal(
+        database,
+        metadata_extra={"exit_only": "false", "risk_sizing_mode": "sized"},
+    )
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+
+    asyncio.run(adapter._persist_execution_event(_event(_sdk_closing_order(), _close_deal())))
+
+    assert _signal_execution_rows(database, exit_id) == []
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
+    assert _ledger(database) == pytest.approx(0.0)
+
+
+def test_a_broker_side_close_with_an_sdk_style_client_order_id_still_books(
+    database,
+) -> None:
+    """An order id no signal owns is still a genuine broker-side close: the
+    non-UUID clientOrderId changes nothing for it."""
+
+    entry_id = _persist_entry(database, qty=10.0)
+    unknown_order_id = 999
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+
+    asyncio.run(
+        adapter._persist_execution_event(
+            _event(
+                _sdk_closing_order(order_id=unknown_order_id),
+                _close_deal(order_id=unknown_order_id),
+            )
+        )
+    )
+
+    close_rows = _signal_execution_rows(database, broker_close_signal_id(entry_id))
+    assert len(close_rows) == 1
+    assert _ledger(database) == pytest.approx(0.0)
+
+
+def test_a_close_fill_during_an_in_flight_submit_is_retained_not_booked(
+    database,
+) -> None:
+    """The fill can reach the listener before ``submit_order`` has the broker
+    order id: while the close submit for the position is in flight the event
+    is retained for reconciliation, never booked as a broker-side close."""
+
+    entry_id = _persist_entry(database, qty=10.0)
+    exit_id = _persist_exit_signal(database, order_id=None)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+    adapter._pending_close_positions[POSITION_ID] = {exit_id: time.monotonic()}
+
+    with pytest.raises(ValueError, match="in flight"):
+        asyncio.run(
+            adapter._persist_execution_event(_event(_sdk_closing_order(), _close_deal()))
+        )
+
+    # Nothing was booked while the submit was in flight.
+    assert _ledger(database) == pytest.approx(10.0)
+    assert _signal_execution_rows(database, broker_close_signal_id(entry_id)) == []
+
+    # The submit completes: broker order id persisted, pending mark cleared.
+    database.set_live_signal_broker_order_id(exit_id, str(CLOSE_ORDER_ID))
+    adapter._pending_close_positions.clear()
+    asyncio.run(adapter._persist_execution_event(_event(_sdk_closing_order(), _close_deal())))
+
+    assert len(_signal_execution_rows(database, exit_id)) == 1
+    assert _signal_execution_rows(database, broker_close_signal_id(entry_id)) == []
+    assert _ledger(database) == pytest.approx(0.0)
+
+
+def test_an_expired_pending_mark_does_not_hold_a_broker_close(
+    database, caplog
+) -> None:
+    """A pending mark only covers the submit window: once it expires a close
+    on the position takes the ordinary broker-close path again - and the
+    expiry is logged so the lost retention is operator-visible."""
+    import logging
+
+
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+    adapter._pending_close_positions[POSITION_ID] = {
+        "00000000-0000-4000-8000-000000000000": time.monotonic() - 7200.0
+    }
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(adapter._persist_execution_event(_event(_sdk_closing_order(), _close_deal())))
+
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
+    assert _ledger(database) == pytest.approx(0.0)
+    assert any(
+        "pending close mark expired" in record.getMessage() for record in caplog.records
+    )
+
+
+def test_restart_reconcile_of_an_attributed_close_fill_has_no_dedupe_collision(
+    database, caplog
+) -> None:
+    """Regression for the 2026-11-26 ERROR: with the fill owned by the exit
+    signal, the per-signal reconcile finds the dedupe key already stored
+    under the SAME signal and skips it - no cross-signal collision."""
+    import logging
+
+
+    entry_id = _persist_entry(database, qty=10.0)
+    exit_id = _persist_exit_signal(database)
+    live_adapter = _adapter(
+        database, position_orders={POSITION_ID: [_entry_order(entry_id)]}
+    )
+    asyncio.run(
+        live_adapter._persist_execution_event(_event(_sdk_closing_order(), _close_deal()))
+    )
+
+    adapter = _reconcilable_adapter(
+        database,
+        position_orders={POSITION_ID: [_entry_order(entry_id)]},
+        deal_list=[_close_deal()],
+        order_details={CLOSE_ORDER_ID: _closing_order()},
+        order_details_deals={CLOSE_ORDER_ID: [_close_deal()]},
+    )
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(adapter.reconcile_executions())
+
+    assert not [
+        record
+        for record in caplog.records
+        if "Dedupe key collision" in record.getMessage()
+    ]
+    with _db_core.get_session() as session:
+        deal_rows = session.exec(
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
+            )
+        ).all()
+    assert len(deal_rows) == 1
+    assert deal_rows[0].signal_id == exit_id
+    assert _ledger(database) == pytest.approx(0.0)
+
+
+# ─── pending-mark lifecycle and the deal-list reconcile ───────────────────────
+#
+# ``submit_order`` marks a position while its ``ClosePositionReq`` is in
+# flight; the mark must (a) keep BOTH fill paths - the stream listener and
+# the deal-list reconcile - from booking our own close as a broker-side
+# close, (b) lift as soon as the submit's outcome is known one way or the
+# other, and (c) never spend the listener's retry budget while it lives.
+
+
+def test_deal_list_reconcile_defers_a_close_while_its_submit_is_pending(
+    database,
+) -> None:
+    """Blocker: the deal-list pass must honour the pending mark too.
+
+    A retained stream fill sets ``_reconciliation_required`` with no backoff,
+    so the very next listener loop runs ``reconcile_executions`` - while the
+    close submit may still be in flight. Booking the deal there would
+    mis-book our own exit exactly like the stream path used to.
+    """
+
+    entry_id = _persist_entry(database, qty=10.0)
+    exit_id = _persist_exit_signal(database, order_id=None)
+    adapter = _reconcilable_adapter(
+        database,
+        position_orders={POSITION_ID: [_entry_order(entry_id)]},
+        deal_list=[_close_deal()],
+        order_details={CLOSE_ORDER_ID: _closing_order()},
+    )
+    adapter._pending_close_positions[POSITION_ID] = {exit_id: time.monotonic()}
+
+    recovered = asyncio.run(adapter.reconcile_executions())
+
+    # Nothing booked, nothing flagged: the deal's window went back on the
+    # scan cursor instead.
+    assert recovered == 0
+    assert _ledger(database) == pytest.approx(10.0)
+    assert _signal_execution_rows(database, broker_close_signal_id(entry_id)) == []
+    assert _reconciliation_flags(database) == []
+    scan_state = database.get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan")
+    assert scan_state is not None
+    pending = scan_state.get("pending") or []
+    assert any(
+        int(start) <= T1_MS < int(end) for start, end in pending
+    ), f"deferred deal window missing from pending ranges: {pending}"
+
+    # Once the submit's outcome is known (mark lifted), the next pass books
+    # the deferred deal through the ordinary broker-close path.
+    adapter._pending_close_positions.clear()
+    asyncio.run(adapter.reconcile_executions())
+
+    assert _ledger(database) == pytest.approx(0.0)
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
+
+
+def test_a_close_fill_for_an_entry_owned_order_id_takes_the_broker_close_path(
+    database,
+) -> None:
+    """M2 pin: the broker-order-id fallback only attributes to an *exit*.
+
+    A position-close fill whose order id resolves to a signal the ledger
+    does not count as reducing must still take the broker-close path and
+    book against the position's real opener - never onto the entry signal,
+    where the fill would open quantity instead of closing it.
+    """
+
+    # The entry signal owns CLOSE_ORDER_ID: an order id a non-exit signal
+    # carries must not claim the close fill.
+    entry_id = _persist_entry(database, qty=10.0, order_id=CLOSE_ORDER_ID)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+
+    asyncio.run(
+        adapter._persist_execution_event(
+            _event(_sdk_closing_order(), _close_deal())
+        )
+    )
+
+    # The fill booked as a broker-side close against the opener's ledger,
+    # not as another fill on the entry signal.
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
+    assert len(_signal_execution_rows(database, entry_id)) == 1
+    assert _ledger(database) == pytest.approx(0.0)
+    assert _reconciliation_flags(database) == []
+
+
+def _exit_submit_signal() -> LiveSignal:
+    return LiveSignal(
+        deployment_id=DEP_ENTRY,
+        symbol="AAPL",
+        action="sell",
+        theoretical_price=95.0,
+        timestamp=T1,
+        metadata={
+            "signal_intent": "exit",
+            "exit_only": True,
+            "risk_sizing_mode": "exit_only",
+            "position_id": POSITION_ID,
+        },
+    )
+
+
+def _close_submit_adapter(database, position_orders: dict[int, list[Any]] | None = None):
+    """An adapter wired for ``submit_order`` on a ClosePositionReq."""
+    adapter = _adapter(
+        database,
+        position_orders=position_orders or {POSITION_ID: []},
+    )
+    adapter._connected = True
+    adapter._authenticated = True
+    adapter._position_ids_by_symbol["AAPL"] = (POSITION_ID,)
+    _m, _mm = _ctrader_messages()
+    adapter._ProtoOAClosePositionReq = _m.ProtoOAClosePositionReq
+    adapter._ProtoOAExecutionEvent = _m.ProtoOAExecutionEvent
+    return adapter
+
+
+def test_a_rejected_close_submit_clears_the_pending_mark(database) -> None:
+    """M3 pin: a definitive broker refusal created no order, so nothing can
+    fill - the pending mark lifts and a later broker-side close on the
+    position books normally."""
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _close_submit_adapter(
+        database, position_orders={POSITION_ID: [_entry_order(entry_id)]}
+    )
+
+    async def refuse(request: Any) -> Any:
+        raise BrokerOrderRejectedError("Order rejected", error_code="TEST")
+
+    adapter._submit_new_order_request = refuse  # type: ignore[assignment]
+    with pytest.raises(BrokerOrderRejectedError):
+        asyncio.run(adapter.submit_order(_exit_submit_signal(), qty=10.0))
+
+    assert not adapter._pending_close_position_active(POSITION_ID)
+    assert POSITION_ID not in adapter._pending_close_positions
+
+    # A later genuine broker-side close on the position is booked, not
+    # retained: the dead submit's mark no longer holds the guard.
+    asyncio.run(
+        adapter._persist_execution_event(
+            _event(_closing_order(), _close_deal())
+        )
+    )
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
+    assert _ledger(database) == pytest.approx(0.0)
+
+
+def test_a_successful_close_submit_clears_the_pending_mark(database) -> None:
+    """M5 pin: once the broker order id is persisted the mark has done its
+    job - a later genuine broker close on the same position books, it is
+    not retained as if a submit were still in flight."""
+
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _close_submit_adapter(
+        database, position_orders={POSITION_ID: [_entry_order(entry_id)]}
+    )
+
+    _m, mm = _ctrader_messages()
+
+    async def accept(request: Any) -> Any:
+        return _event(
+            _closing_order(),
+            None,
+            execution_type=int(mm.ProtoOAExecutionType.ORDER_ACCEPTED),
+        )
+
+    adapter._submit_new_order_request = accept  # type: ignore[assignment]
+    order_id = asyncio.run(adapter.submit_order(_exit_submit_signal(), qty=10.0))
+    assert order_id == str(CLOSE_ORDER_ID)
+
+    assert not adapter._pending_close_position_active(POSITION_ID)
+    assert POSITION_ID not in adapter._pending_close_positions
+
+    # A genuine broker-side close (an order id no signal owns) on the same
+    # position takes the ordinary broker-close path.
+    broker_close_order_id = 999
+    asyncio.run(
+        adapter._persist_execution_event(
+            _event(
+                _closing_order(order_id=broker_close_order_id),
+                _close_deal(order_id=broker_close_order_id, deal_id=9002),
+            )
+        )
+    )
+    close_rows = _signal_execution_rows(database, broker_close_signal_id(entry_id))
+    assert [row.dedupe_key for row in close_rows] == ["ctrader:deal:9002"]
+    assert _ledger(database) == pytest.approx(0.0)
+
+
+def test_a_failed_order_id_persist_rolls_back_the_order_map(
+    database, monkeypatch
+) -> None:
+    """M6 pin: when persisting the broker order id fails, the in-memory
+    ownership maps roll back with it - a fill must not resolve to a signal
+    whose order id was never durably recorded."""
+    import live_runner.ctrader_adapter as adapter_module
+
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _close_submit_adapter(
+        database, position_orders={POSITION_ID: [_entry_order(entry_id)]}
+    )
+
+    _m, mm = _ctrader_messages()
+
+    async def accept(request: Any) -> Any:
+        return _event(
+            _closing_order(),
+            None,
+            execution_type=int(mm.ProtoOAExecutionType.ORDER_ACCEPTED),
+        )
+
+    adapter._submit_new_order_request = accept  # type: ignore[assignment]
+    monkeypatch.setattr(
+        adapter_module, "set_live_signal_broker_order_id", lambda *a, **k: False
+    )
+
+    with pytest.raises(RuntimeError, match="Failed to persist"):
+        asyncio.run(adapter.submit_order(_exit_submit_signal(), qty=10.0))
+
+    assert CLOSE_ORDER_ID not in adapter._order_id_to_signal_id
+    assert CLOSE_ORDER_ID not in adapter._order_id_to_symbol
+    # The pending mark stays: the submit's outcome is unknown, so fills on
+    # the position keep being retained until reconciliation recovers the id.
+    assert adapter._pending_close_position_active(POSITION_ID)
+
+
+def test_an_unknown_outcome_close_submit_keeps_the_mark_and_parks_budget_free(
+    database,
+) -> None:
+    """Should-fix: an UNKNOWN submit outcome (transport failure, not a
+    refusal) keeps the mark for its TTL - but the retained fill parks in
+    ``_unresolved_execution_events`` WITHOUT spending the retry budget, so
+    the listener cannot crash-loop for the mark's whole lifetime."""
+    from live_runner.ctrader_adapter import _PendingCloseFillRetentionError
+
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _close_submit_adapter(
+        database, position_orders={POSITION_ID: [_entry_order(entry_id)]}
+    )
+
+    async def lose_connection(request: Any) -> Any:
+        raise RuntimeError("connection lost before the broker answered")
+
+    adapter._submit_new_order_request = lose_connection  # type: ignore[assignment]
+    with pytest.raises(RuntimeError, match="connection lost"):
+        asyncio.run(adapter.submit_order(_exit_submit_signal(), qty=10.0))
+
+    # Unknown outcome: the mark stays (bounded by the TTL).
+    assert adapter._pending_close_position_active(POSITION_ID)
+
+    event = _event(_sdk_closing_order(), _close_deal())
+    with pytest.raises(_PendingCloseFillRetentionError):
+        asyncio.run(adapter._persist_execution_event(event))
+
+    # What listen_executions does with that error: park, budget-free.
+    adapter._park_budget_free_fill(event, reason="test")
+    assert event in adapter._unresolved_execution_events
+    assert id(event) in adapter._budget_free_fill_event_ids
+    assert adapter._reconciliation_required is True
+    assert id(event) not in adapter._execution_retry_counts
+
+    # A reconciliation pass requeues the parked fill without spending budget.
+    async def no_op_reconcile() -> int:
+        return 0
+
+    adapter.reconcile_executions = no_op_reconcile  # type: ignore[assignment]
+    adapter._reconciliation_retry_at = 0.0
+    asyncio.run(adapter._run_pending_reconciliation(2))
+
+    assert adapter._execution_queue.get_nowait() is event
+    assert id(event) not in adapter._execution_retry_counts
+    assert adapter._budget_free_fill_event_ids == set()
+    assert adapter._reconciliation_required is False
+
+    # ``_ack_execution_event`` forgets a parked id as well: the id() is only
+    # meaningful while the event is referenced, and a stale entry would
+    # budget-free-requeue an unrelated fill that reuses the address.
+    adapter._budget_free_fill_event_ids.add(id(event))
+    adapter._execution_retry_counts[id(event)] = 1
+    adapter._ack_execution_event(event)
+    assert id(event) not in adapter._budget_free_fill_event_ids
+    assert id(event) not in adapter._execution_retry_counts
+
+
+@pytest.mark.parametrize(
+    "retention_error_name",
+    [
+        "_PendingCloseFillRetentionError",
+        "_PositionOrdersUnreadableRetentionError",
+    ],
+)
+def test_the_listener_parks_a_budget_free_fill_without_spending_budget(
+    database, monkeypatch, retention_error_name
+) -> None:
+    """Should-fix 3 pin: ``listen_executions`` must recognise the budget-free
+    retention errors and park the fill budget-free on a paced reconcile - not
+    requeue it against ``EXECUTION_RETRY_LIMIT`` (the crash loop the mark's
+    TTL, or a flapping broker read, would cause) and not run a full broker
+    reconcile on every iteration."""
+    from live_runner import ctrader_adapter as module
+    from live_runner.ctrader_adapter import (
+        _PendingCloseFillRetentionError,
+        _PositionOrdersUnreadableRetentionError,
+    )
+
+    retention_error = {
+        "_PendingCloseFillRetentionError": _PendingCloseFillRetentionError,
+        "_PositionOrdersUnreadableRetentionError": (
+            _PositionOrdersUnreadableRetentionError
+        ),
+    }[retention_error_name]
+
+    adapter = _adapter(database)
+    adapter._connected = True
+    adapter._authenticated = True
+    event = _event(_sdk_closing_order(), _close_deal())
+    persist_calls = 0
+    reconcile_calls = 0
+
+    async def _persist(received: Any) -> None:
+        nonlocal persist_calls
+        assert received is event
+        persist_calls += 1
+        raise retention_error(
+            "cTrader fill retained for reconciliation."
+        )
+
+    async def _reconcile(*, max_signals: int = 200) -> int:
+        nonlocal reconcile_calls
+        reconcile_calls += 1
+        # A parked fill must pace reconciliation, not run it every pass:
+        # raising keeps the listener from hot-looping on a broken pacing
+        # mutant long enough for the assertions below to observe it.
+        raise RuntimeError("reconcile ran while a fill was parked")
+
+    async def _sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(adapter, "_persist_execution_event", _persist)
+    monkeypatch.setattr(adapter, "reconcile_executions", _reconcile)
+    monkeypatch.setattr(module.asyncio, "sleep", _sleep)
+    adapter._execution_queue.put_nowait(event)
+
+    started = time.monotonic()
+    # The listener loops forever; the outer timeout cancels it while it
+    # waits on the (now empty) execution queue.
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(asyncio.wait_for(adapter.listen_executions(), timeout=0.5))
+
+    # Parked once, budget-free: the event is never re-persisted, the retry
+    # budget is untouched, and the listener cannot crash-loop for the
+    # mark's whole TTL.
+    assert persist_calls == 1
+    assert event in adapter._unresolved_execution_events
+    assert id(event) in adapter._budget_free_fill_event_ids
+    assert adapter._execution_retry_counts == {}
+    # Paced: the next reconcile is ~30 s out, so parking does not turn the
+    # listener into one full broker reconcile per iteration.
+    assert reconcile_calls == 0
+    assert adapter._reconciliation_required is True
+    assert (
+        module._BUDGET_FREE_FILL_RECONCILE_SECONDS - 1.0
+        < adapter._reconciliation_retry_at - started
+        <= module._BUDGET_FREE_FILL_RECONCILE_SECONDS + 1.0
+    )
+
+
+def test_clearing_the_last_pending_mark_expedites_parked_fill_reconciliation(
+    database,
+) -> None:
+    """A9 pin: when the last pending mark lifts while fills are parked, the
+    next reconcile is expedited (``_reconciliation_retry_at = 0``) instead of
+    waiting out the paced interval."""
+    exit_id = _persist_exit_signal(
+        database, order_id=None, metadata_extra={"position_id": POSITION_ID}
+    )
+    adapter = _adapter(database)
+    adapter._pending_close_positions[POSITION_ID] = {exit_id: time.monotonic()}
+    event = _event(_sdk_closing_order(), _close_deal())
+    adapter._unresolved_execution_events.append(event)
+    adapter._budget_free_fill_event_ids.add(id(event))
+    adapter._reconciliation_required = True
+    adapter._reconciliation_retry_at = time.monotonic() + 30.0
+
+    adapter._clear_pending_close_mark(POSITION_ID, exit_id)
+
+    assert POSITION_ID not in adapter._pending_close_positions
+    assert adapter._reconciliation_retry_at == 0.0
+    assert adapter._reconciliation_required is True
+
+
+def test_reconciliation_prunes_ids_of_parked_events_that_left_the_deque(
+    database,
+) -> None:
+    """A17 pin: ``_budget_free_fill_event_ids`` must only name events still
+    in ``_unresolved_execution_events`` - a stale id would budget-free-requeue
+    an unrelated fill that later reuses the address."""
+    adapter = _adapter(database)
+    parked = object()
+    stuck = object()
+    # One free queue slot: the parked fill requeues into it, the ordinary
+    # retained fill finds the queue full and stays in the deque.
+    adapter._execution_queue = asyncio.Queue(maxsize=2)
+    adapter._execution_queue.put_nowait(object())
+    adapter._unresolved_execution_events.extend([parked, stuck])
+    adapter._budget_free_fill_event_ids.add(id(parked))
+    adapter._reconciliation_required = True
+    adapter._reconciliation_retry_at = 0.0
+
+    async def no_op_reconcile() -> int:
+        return 0
+
+    adapter.reconcile_executions = no_op_reconcile  # type: ignore[assignment]
+    asyncio.run(adapter._run_pending_reconciliation(2))
+
+    assert list(adapter._unresolved_execution_events) == [stuck]
+    assert id(parked) not in adapter._budget_free_fill_event_ids
+    assert adapter._reconciliation_required is True
+
+
+def test_a_recovered_close_order_id_clears_the_pending_mark(database) -> None:
+    """Should-fix: when reconciliation recovers and persists the close's
+    broker order id, the pending mark lifts - parked fills can attribute as
+    soon as the order id is known instead of waiting out the TTL."""
+    exit_id = _persist_exit_signal(
+        database, order_id=None, metadata_extra={"position_id": POSITION_ID}
+    )
+    adapter = _adapter(database)
+    adapter._pending_close_positions[POSITION_ID] = {exit_id: time.monotonic()}
+
+    async def recovered_order_id(*_args: Any, **_kwargs: Any) -> str:
+        return str(CLOSE_ORDER_ID)
+
+    adapter._recover_broker_order_id = recovered_order_id  # type: ignore[assignment]
+    recovered = asyncio.run(adapter._recover_and_persist_broker_order_id(exit_id))
+
+    assert recovered == str(CLOSE_ORDER_ID)
+    assert POSITION_ID not in adapter._pending_close_positions
+    assert adapter._order_id_to_signal_id[CLOSE_ORDER_ID] == exit_id
+    assert database.get_live_signal_broker_order_id(exit_id) == str(CLOSE_ORDER_ID)
+
+
+def test_a_recovered_persisted_signal_order_id_clears_the_pending_mark(
+    database,
+) -> None:
+    """Same lift on the duplicate-signal recovery path."""
+    exit_id = _persist_exit_signal(
+        database, order_id=None, metadata_extra={"position_id": POSITION_ID}
+    )
+    adapter = _adapter(database)
+    adapter._pending_close_positions[POSITION_ID] = {exit_id: time.monotonic()}
+
+    async def recovered_order_id(*_args: Any, **_kwargs: Any) -> str:
+        return str(CLOSE_ORDER_ID)
+
+    adapter._recover_broker_order_id = recovered_order_id  # type: ignore[assignment]
+    recovered = asyncio.run(
+        adapter._recover_persisted_signal_order_id(
+            exit_id,
+            signal_timestamp=T1,
+            unrecovered_error="unrecovered",
+            unpersisted_error="unpersisted",
+        )
+    )
+
+    assert recovered == str(CLOSE_ORDER_ID)
+    assert POSITION_ID not in adapter._pending_close_positions
+
+
+def test_a_duplicate_signal_with_persisted_order_id_clears_the_pending_mark(
+    database,
+) -> None:
+    """Pre-mortem: the duplicate early-return must lift the mark too - the
+    close's broker order id is already known, so a genuine broker-side close
+    on the position must not stay parked until the TTL."""
+    exit_id = _persist_exit_signal(
+        database,
+        order_id=CLOSE_ORDER_ID,
+        metadata_extra={"position_id": POSITION_ID},
+    )
+    adapter = _adapter(database)
+    adapter._pending_close_positions[POSITION_ID] = {exit_id: time.monotonic()}
+
+    recovered = asyncio.run(adapter._recover_duplicate_signal_order_id(exit_id))
+
+    assert recovered == str(CLOSE_ORDER_ID)
+    assert POSITION_ID not in adapter._pending_close_positions
+    assert adapter._order_id_to_signal_id[CLOSE_ORDER_ID] == exit_id
+
+
+def test_an_exit_only_signal_without_risk_sizing_mode_still_lifts_the_mark(
+    database,
+) -> None:
+    """Pre-mortem: ``_persisted_exit_position_id`` must use the ledger's exit
+    predicate, not only ``risk_sizing_mode=exit_only`` - an ``exit_only``
+    signal with different sizing metadata is still a close the ledger
+    counts, so its pending mark must lift on order-id recovery."""
+    exit_id = _persist_exit_signal(
+        database,
+        order_id=CLOSE_ORDER_ID,
+        metadata_extra={
+            "risk_sizing_mode": "sized",
+            "position_id": POSITION_ID,
+        },
+    )
+    adapter = _adapter(database)
+    adapter._pending_close_positions[POSITION_ID] = {exit_id: time.monotonic()}
+
+    recovered = asyncio.run(adapter._recover_duplicate_signal_order_id(exit_id))
+
+    assert recovered == str(CLOSE_ORDER_ID)
+    assert POSITION_ID not in adapter._pending_close_positions
+
+
+def test_deal_list_reconcile_flags_an_ambiguous_broker_order_id(
+    database,
+) -> None:
+    """Pre-mortem BLOCK: ``broker_order_id`` is indexed, not unique - two
+    signals on the account can share one. The deal may be ours or a
+    broker-side close, so the pass must flag it for an operator rather than
+    book it against the wrong ledger side (or silently skip it as "ours")."""
+    entry_id = _persist_entry(database, qty=10.0)
+    first_exit = _persist_exit_signal(
+        database,
+        order_id=CLOSE_ORDER_ID,
+        metadata_extra={"position_id": POSITION_ID},
+    )
+    second_exit = _persist_exit_signal(
+        database,
+        order_id=CLOSE_ORDER_ID,
+        metadata_extra={"position_id": POSITION_ID},
+    )
+    assert first_exit != second_exit
+    adapter = _reconcilable_adapter(
+        database,
+        position_orders={POSITION_ID: [_entry_order(entry_id)]},
+        deal_list=[_close_deal()],
+    )
+
+    asyncio.run(adapter.reconcile_executions())
+
+    flags = _reconciliation_flags(database)
+    assert len(flags) == 1
+    assert flags[0]["detail"]["cause"] == "ambiguous_broker_order_id"
+    # The close was NOT booked: the entry stays open on the ledger.
+    assert _ledger(database) == pytest.approx(10.0)
 
 
 # ─── the reconciliation backfill ──────────────────────────────────────────────────────────────
@@ -519,11 +1493,17 @@ def _reconcilable_adapter(database, **kwargs) -> CTraderLiveAdapter:
 
 
 def _deal_list_requests(adapter: CTraderLiveAdapter) -> list[Any]:
-    return [r for r in adapter._test_requests if isinstance(r, _DealListReq)]
+    m, _mm = _ctrader_messages()
+    return [r for r in adapter._test_requests if isinstance(r, m.ProtoOADealListReq)]
 
 
 def _order_list_requests(adapter: CTraderLiveAdapter) -> list[Any]:
-    return [r for r in adapter._test_requests if isinstance(r, _OrderListReq)]
+    m, _mm = _ctrader_messages()
+    return [
+        r
+        for r in adapter._test_requests
+        if isinstance(r, m.ProtoOAOrderListByPositionIdReq)
+    ]
 
 
 def _deal_windows(adapter: CTraderLiveAdapter) -> list[tuple[int, int]]:
@@ -599,26 +1579,30 @@ def test_reconcile_books_a_recent_close_when_an_older_window_fails(database) -> 
 def test_reconcile_scans_back_only_to_the_oldest_open_exposure(database) -> None:
     """Flat history is not open exposure: an old closed signal must not drag
     the scan floor back months when the only live lot is newer (#415 B5)."""
-    import shared.database as db
 
+    # The scan floor only reaches past the flat 7-day window when the open
+    # lot itself is older than that, so the closed pair sits at ~60d and the
+    # surviving lot at ~30d.
+    old_at = datetime.now(timezone.utc) - timedelta(days=60)
+    open_timestamp = datetime.now(timezone.utc) - timedelta(days=30)
     old_signal = LiveSignal(
         deployment_id=DEP_ENTRY,
         symbol="AAPL",
         action="buy",
         theoretical_price=100.0,
-        timestamp=T0,
+        timestamp=old_at,
         metadata={"broker_order_id": str(ENTRY_ORDER_ID)},
     )
-    old_signal_id, created = db.save_live_signal(old_signal)
+    old_signal_id, created = save_live_signal(old_signal)
     assert created
-    assert db.save_live_execution(
+    assert save_live_execution(
         LiveExecution(
             signal_id=UUID(old_signal_id),
             actual_price=100.0,
             actual_price_observed="observed",
             filled_qty=10.0,
             commission=0.0,
-            timestamp=T0,
+            timestamp=old_at,
             broker_order_id=str(ENTRY_ORDER_ID),
             dedupe_key=f"ctrader:test:entry:{old_signal_id}",
         )
@@ -628,15 +1612,15 @@ def test_reconcile_scans_back_only_to_the_oldest_open_exposure(database) -> None
         symbol="AAPL",
         action="sell",
         theoretical_price=95.0,
-        timestamp=T0 + timedelta(hours=1),
+        timestamp=old_at + timedelta(hours=1),
         metadata={
             "broker_order_id": str(ENTRY_ORDER_ID + 1),
             "risk_sizing_mode": "exit_only",
         },
     )
-    old_exit_id, created = db.save_live_signal(old_exit)
+    old_exit_id, created = save_live_signal(old_exit)
     assert created
-    assert db.save_live_execution(
+    assert save_live_execution(
         LiveExecution(
             signal_id=UUID(old_exit_id),
             actual_price=95.0,
@@ -649,7 +1633,6 @@ def test_reconcile_scans_back_only_to_the_oldest_open_exposure(database) -> None
         )
     )
 
-    open_timestamp = datetime(2026, 8, 1, 12, 0, 0, tzinfo=timezone.utc)
     open_signal = LiveSignal(
         deployment_id=DEP_ENTRY,
         symbol="AAPL",
@@ -658,9 +1641,9 @@ def test_reconcile_scans_back_only_to_the_oldest_open_exposure(database) -> None
         timestamp=open_timestamp,
         metadata={"broker_order_id": str(ENTRY_ORDER_ID + 10)},
     )
-    open_signal_id, created = db.save_live_signal(open_signal)
+    open_signal_id, created = save_live_signal(open_signal)
     assert created
-    assert db.save_live_execution(
+    assert save_live_execution(
         LiveExecution(
             signal_id=UUID(open_signal_id),
             actual_price=100.0,
@@ -682,7 +1665,8 @@ def test_reconcile_scans_back_only_to_the_oldest_open_exposure(database) -> None
     windows = _deal_windows(adapter)
     assert windows
     assert min(from_ms for from_ms, _to_ms in windows) == expected_floor_ms
-    assert expected_floor_ms > T0_MS
+    # The floor tracks the surviving lot, not the closed pair's older era.
+    assert expected_floor_ms > int(old_at.timestamp() * 1000)
 
 
 def test_reconcile_caps_deal_list_requests_when_has_more_persists(
@@ -692,7 +1676,11 @@ def test_reconcile_caps_deal_list_requests_when_has_more_persists(
     thousands of deal-list requests (#415 B2)."""
     import logging
 
-    signal_id = _persist_entry(database, qty=10.0)
+    # A ~300-day-old open lot puts the scan floor far enough back that the
+    # request budget is genuinely exhausted within one pass.
+    signal_id = _persist_entry(
+        database, qty=10.0, at=T0 - timedelta(days=300)
+    )
     adapter = _reconcilable_adapter(
         database,
         position_orders={POSITION_ID: [_entry_order(signal_id)]},
@@ -747,7 +1735,6 @@ def test_reconcile_does_not_reflag_a_resolved_close_after_restart(database) -> N
     (and re-break a resolution) on every process start (#415 B3). The set
     suppresses re-FLAGGING only - the booking attempt is still retried, so
     the order list IS read again; it just must not write a second flag."""
-    import shared.database as db
 
     _persist_entry(database, qty=10.0)
     old_close = _close_deal(deal_id=9501, timestamp_ms=T0_MS + 3_600_000)
@@ -759,7 +1746,7 @@ def test_reconcile_does_not_reflag_a_resolved_close_after_restart(database) -> N
     asyncio.run(first.reconcile_executions())
     assert len(_reconciliation_flags(database)) == 1
 
-    db.resolve_ledger_reconciliation_flag(
+    resolve_ledger_reconciliation_flag(
         account_id=ACCOUNT,
         symbol="AAPL",
         actor="operator",
@@ -773,7 +1760,7 @@ def test_reconcile_does_not_reflag_a_resolved_close_after_restart(database) -> N
     asyncio.run(second.reconcile_executions())
 
     assert len(_reconciliation_flags(database)) == 1
-    assert db.list_unresolved_ledger_reconciliation_flags(ACCOUNT) == []
+    assert list_unresolved_ledger_reconciliation_flags(ACCOUNT) == []
     # The retry happened (the flagged deal's window was re-scanned) but the
     # durable flag set kept it from writing a second audit row.
     assert _order_list_requests(second)
@@ -856,6 +1843,19 @@ def test_reconcile_processes_a_timestamp_less_deal_once_per_pass(database) -> No
         position_orders={POSITION_ID: []},
         deal_list=[deal],
     )
+    # An undated deal cannot be placed in any ``[from, to)`` window, so the
+    # broker surfaces it on every window's page - the dedupe guard is the
+    # only thing keeping it to one booking.
+    inner_send = adapter._send_request_with_refresh_retry
+    deal_list_req = _ctrader_messages()[0].ProtoOADealListReq
+
+    async def undated_deal_on_every_window(request: Any, **kwargs: Any) -> Any:
+        response = await inner_send(request, **kwargs)
+        if isinstance(request, deal_list_req):
+            response.deal.add().CopyFrom(deal)
+        return response
+
+    adapter._send_request_with_refresh_retry = undated_deal_on_every_window  # type: ignore[assignment]
     calls = 0
     original = adapter._reconcile_position_close_deal
 
@@ -968,7 +1968,6 @@ def test_reconcile_close_beyond_max_lookback_is_not_booked(database, caplog) -> 
 def test_reconcile_skips_a_close_our_own_exit_order_made(database) -> None:
     """A deal whose order id is a persisted signal's broker order is ours:
     the per-signal reconcile books it, the broker-close pass must not."""
-    import shared.database as db
 
     _persist_entry(database, qty=10.0)
     exit_signal = LiveSignal(
@@ -979,7 +1978,7 @@ def test_reconcile_skips_a_close_our_own_exit_order_made(database) -> None:
         timestamp=T1,
         metadata={"broker_order_id": str(CLOSE_ORDER_ID)},
     )
-    db.save_live_signal(exit_signal)
+    exit_signal_id, _ = save_live_signal(exit_signal)
     adapter = _reconcilable_adapter(
         database,
         position_orders={POSITION_ID: []},
@@ -989,25 +1988,28 @@ def test_reconcile_skips_a_close_our_own_exit_order_made(database) -> None:
 
     asyncio.run(adapter.reconcile_executions())
 
-    # Nothing booked as a broker close; no flag either - the order is ours.
+    # The per-signal pass books the exit order's own fill (its OrderDetails
+    # page carries the deal, as the real broker reports it); the broker-close
+    # pass must not book it a second time as a synthetic close.
     assert _reconciliation_flags(database) == []
     entry_id = _entry_row_id(database)
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         close_rows = session.exec(
-            db.select(db.LiveExecutionModel).where(
-                db.LiveExecutionModel.signal_id == db.broker_close_signal_id(entry_id)
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.signal_id == broker_close_signal_id(entry_id)
             )
         ).all()
     assert close_rows == []
-    assert _ledger(database) == pytest.approx(10.0)
+    exit_rows = _signal_execution_rows(database, exit_signal_id)
+    assert [row.dedupe_key for row in exit_rows] == ["ctrader:deal:9001"]
+    assert _ledger(database) == pytest.approx(0.0)
 
 
 def _entry_row_id(database) -> str:
-    import shared.database as db
 
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.exec(
-            db.select(db.LiveSignalModel).where(db.LiveSignalModel.action == "buy")
+            select(LiveSignalModel).where(LiveSignalModel.action == "buy")
         ).first()
     return str(row.id)
 
@@ -1065,7 +2067,7 @@ def test_reconcile_ignores_a_deal_that_is_not_filled(database) -> None:
     """Only FILLED/PARTIALLY_FILLED deals carry volume worth booking (#144)."""
     signal_id = _persist_entry(database, qty=10.0)
     deal = _close_deal()
-    deal.dealStatus = 1  # neither FILLED (2) nor PARTIALLY_FILLED (3)
+    deal.dealStatus = _ctrader_messages()[1].ProtoOADealStatus.REJECTED
     adapter = _reconcilable_adapter(
         database,
         position_orders={POSITION_ID: [_entry_order(signal_id)]},
@@ -1125,7 +2127,7 @@ def test_a_refused_close_on_a_fresh_dedupe_key_is_flagged_and_retained(database)
     signal_id = _persist_entry(database, qty=10.0)
     adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(signal_id)]})
     order = _closing_order()
-    order.tradeSide = 1  # BUY extends the long the parent opened: refused as a close
+    order.tradeData.tradeSide = 1  # BUY extends the long the parent opened: refused as a close
     deal = _close_deal()
     deal.tradeSide = 1
 
@@ -1144,7 +2146,6 @@ def test_one_deal_reaching_both_fill_paths_is_booked_once(database) -> None:
     already derives (#144). A deal booked as a broker close and then resolved
     to a signal (the exit's broker order id persisted after a crash) is a skip,
     never a second row."""
-    import shared.database as db
 
     signal_id = _persist_entry(database, qty=10.0)
     adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(signal_id)]})
@@ -1164,10 +2165,10 @@ def test_one_deal_reaching_both_fill_paths_is_booked_once(database) -> None:
         )
     )
 
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(
-            db.select(db.LiveExecutionModel).where(
-                db.LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
             )
         ).all()
     assert len(rows) == 1
@@ -1175,13 +2176,594 @@ def test_one_deal_reaching_both_fill_paths_is_booked_once(database) -> None:
     assert _ledger(database) == pytest.approx(0.0)
 
 
+# ─── #519: an SL/TP close order that echoes the entry's clientOrderId ─────────────────────────
+#
+# On the live accounts a broker-side SL/TP close does not arrive unnamed: the
+# close order the broker generates carries the ENTRY order's ``clientOrderId``
+# (or an order id that resolves to the entry signal), so the fill resolves to
+# the entry signal and the order's cumulative cap then swallows it as a
+# "duplicate, or beyond the broker cumulative so far". The close only lands at
+# the next reconnect through ``_reconcile_position_close_deal`` - hours of
+# ``position_qty_mismatch`` and Sentry noise in between. A deal that closes
+# position volume may be booked as an ordinary fill ONLY by an exit-only
+# signal; anything else takes the broker-close path, which resolves the
+# position's real opener and books the same synthetic close signal the
+# reconnect path would.
+
+
+def _sltp_closing_order(
+    entry_signal_id: str, *, order_id: int = CLOSE_ORDER_ID, volume: float = 10.0
+) -> Any:
+    """The SL/TP-triggered close order as cTrader reports it on the wire.
+
+    ``closingOrder`` plus the deal's ``closePositionDetail`` mark it a
+    position close, and its ``clientOrderId`` echoes the ENTRY order's - the
+    #519 attribution trap.
+    """
+    order = _closing_order(order_id=order_id, volume=volume)
+    order.orderType = 4  # STOP_LOSS_TAKE_PROFIT
+    order.clientOrderId = str(entry_signal_id)
+    return order
+
+
+def test_a_stop_loss_close_echoing_the_entry_client_order_id_books_live(
+    database,
+) -> None:
+    """#519: the SL/TP close order carries the entry's clientOrderId, so the
+    fill resolves to the ENTRY signal - and the cumulative cap then swallows
+    it. The position-close check must run before that booking: the close is
+    booked live against the parent's synthetic close signal, not skipped."""
+
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(
+        database,
+        position_orders={POSITION_ID: [_entry_order(entry_id), _protection_order()]},
+    )
+
+    asyncio.run(
+        adapter._persist_execution_event(
+            _event(_sltp_closing_order(entry_id), _close_deal())
+        )
+    )
+
+    assert _ledger(database) == pytest.approx(0.0)
+    close_rows = _signal_execution_rows(database, broker_close_signal_id(entry_id))
+    assert [row.dedupe_key for row in close_rows] == ["ctrader:deal:9001"]
+    # The entry signal keeps only its own fill: the close never touched it.
+    assert len(_signal_execution_rows(database, entry_id)) == 1
+    assert _reconciliation_flags(database) == []
+
+
+def test_a_reconnect_reconcile_does_not_double_book_the_stream_close(
+    database,
+) -> None:
+    """#519 idempotency: the stream books the SL/TP close live; the reconnect
+    deal-list pass must see the same ``ctrader:deal:{dealId}`` key and skip -
+    the two paths share one identity, so no second row and no re-flag."""
+
+    entry_id = _persist_entry(database, qty=10.0)
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    deal = _close_deal(timestamp_ms=now_ms)
+    stream_adapter = _adapter(
+        database,
+        position_orders={POSITION_ID: [_entry_order(entry_id), _protection_order()]},
+    )
+    asyncio.run(
+        stream_adapter._persist_execution_event(
+            _event(_sltp_closing_order(entry_id), deal)
+        )
+    )
+    assert _ledger(database) == pytest.approx(0.0)
+
+    adapter = _reconcilable_adapter(
+        database,
+        position_orders={POSITION_ID: [_entry_order(entry_id)]},
+        deal_list=[deal],
+        order_details={CLOSE_ORDER_ID: _closing_order()},
+    )
+    asyncio.run(adapter.reconcile_executions())
+
+    with _db_core.get_session() as session:
+        rows = session.exec(
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
+            )
+        ).all()
+    assert len(rows) == 1
+    assert rows[0].signal_id == broker_close_signal_id(entry_id)
+    assert _ledger(database) == pytest.approx(0.0)
+    assert _reconciliation_flags(database) == []
+
+
+def test_an_own_exit_close_still_attributes_when_the_order_echoes_an_entry_id(
+    database,
+) -> None:
+    """#519 must not break #441: when the close order's broker order id is
+    owned by an exit signal, the fill lands on that exit even though the
+    order echoes the ENTRY's clientOrderId - the entry signal a position
+    close resolves to is never a fill target, and the exit-order-id fallback
+    still runs before the broker-close path."""
+
+    entry_id = _persist_entry(database, qty=10.0)
+    exit_id = _persist_exit_signal(database)  # owns CLOSE_ORDER_ID
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+
+    asyncio.run(
+        adapter._persist_execution_event(
+            _event(_sltp_closing_order(entry_id), _close_deal())
+        )
+    )
+
+    exit_rows = _signal_execution_rows(database, exit_id)
+    assert len(exit_rows) == 1
+    assert exit_rows[0].dedupe_key == "ctrader:deal:9001"
+    assert _signal_execution_rows(database, broker_close_signal_id(entry_id)) == []
+    assert _ledger(database) == pytest.approx(0.0)
+    assert _reconciliation_flags(database) == []
+
+
+def test_a_partial_stop_loss_close_books_only_the_closed_slice(database) -> None:
+    """A partial SL/TP fill on the echoed-clientOrderId close order books
+    just its slice against the parent's close signal - capped by the closing
+    order's own cumulative - and the remainder stays open in the ledger."""
+
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(
+        database,
+        position_orders={POSITION_ID: [_entry_order(entry_id), _protection_order()]},
+    )
+
+    # First slice: 4 of 10 closed; the closing order's executedVolume is 4.
+    asyncio.run(
+        adapter._persist_execution_event(
+            _event(
+                _sltp_closing_order(entry_id, volume=4.0),
+                _close_deal(deal_id=9001, volume=4.0),
+            )
+        )
+    )
+    assert _ledger(database) == pytest.approx(6.0)
+
+    # Second slice: the order's cumulative is now 10, the deal adds 6.
+    asyncio.run(
+        adapter._persist_execution_event(
+            _event(
+                _sltp_closing_order(entry_id, volume=10.0),
+                _close_deal(deal_id=9002, order_id=CLOSE_ORDER_ID, volume=6.0),
+            )
+        )
+    )
+
+    assert _ledger(database) == pytest.approx(0.0)
+    close_rows = _signal_execution_rows(database, broker_close_signal_id(entry_id))
+    assert [row.dedupe_key for row in close_rows] == [
+        "ctrader:deal:9001",
+        "ctrader:deal:9002",
+    ]
+    assert _reconciliation_flags(database) == []
+
+
+# ─── #519 review: order identity, account ownership, both arrival orders ──────────────────────
+
+
+def test_a_netted_book_entry_fill_carrying_close_detail_books_to_the_entry(
+    database,
+) -> None:
+    """Review B2: on a NETTED book our own entry in the opposite direction
+    reduces the open position, so its deal legitimately carries
+    ``closePositionDetail``. Order identity - not the close marker - decides
+    ownership: the fill's order id IS the entry's own broker order id, so it
+    books on the entry signal. Rerouting it to the broker-close path would
+    book deployment B's entry fill as a synthetic close of deployment A's
+    parent and leave B's entry looking unfilled. (The SL/TP echo - a
+    DIFFERENT order id - still takes the broker-close path:
+    ``test_a_stop_loss_close_echoing_the_entry_client_order_id_books_live``.)
+    """
+
+    entry_id = _persist_entry(database, qty=10.0)
+    # Deployment B's opposite-direction entry on the same netted book.
+    other_id = _persist_entry(
+        database, deployment_id=DEP_OTHER, action="sell", qty=4.0, order_id=556
+    )
+    adapter = _adapter(database)
+
+    order = _entry_order(other_id, order_id=556)
+    order.positionId = POSITION_ID
+    deal = _close_deal(order_id=556, volume=4.0, deal_id=9101)
+
+    asyncio.run(adapter._persist_execution_event(_event(order, deal)))
+
+    rows = _signal_execution_rows(database, other_id)
+    assert [row.dedupe_key for row in rows] == [
+        f"ctrader:test:entry:{other_id}",
+        "ctrader:deal:9101",
+    ]
+    # No synthetic broker-close row was created for either deployment.
+    assert _signal_execution_rows(database, broker_close_signal_id(other_id)) == []
+    assert _signal_execution_rows(database, broker_close_signal_id(entry_id)) == []
+    assert _ledger(database) == pytest.approx(10.0)
+    assert _ledger(database, DEP_OTHER) == pytest.approx(-8.0)
+    assert _reconciliation_flags(database) == []
+
+
+def test_position_close_order_identity_checks_map_then_persisted_id(
+    database,
+) -> None:
+    """The identity check behind B2: the in-memory submit map wins, then the
+    persisted ``broker_order_id`` - and a persisted match only counts for a
+    signal on THIS account, since broker order ids are per-account
+    sequences. ``False`` means proven mismatch only; every unverifiable
+    case keeps the resolved signal."""
+    entry_id = _persist_entry(database, qty=10.0)  # persisted broker_order_id "555"
+    adapter = _adapter(database)
+    signal_uuid = UUID(entry_id)
+
+    # The in-memory map proves ownership for this session's submits even
+    # when the persisted id differs - and the comparison is UUID-canonical,
+    # so a casing drift in the stored id cannot reroute our own fill.
+    adapter._order_id_to_signal_id[999] = entry_id
+    adapter._order_id_to_signal_id[997] = entry_id.upper()
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=999)
+        )
+        is True
+    )
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=997)
+        )
+        is True
+    )
+    # The persisted broker_order_id proves it once the map is empty (restart).
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(
+                signal_uuid, order_id=ENTRY_ORDER_ID
+            )
+        )
+        is True
+    )
+    # An order id the persisted id disproves is a proven mismatch.
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=777)
+        )
+        is False
+    )
+    # No broker order id to compare at all is not proof either way: the
+    # signal keeps the fill, exactly as before this check existed.
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=None)
+        )
+        is True
+    )
+    # An order id mapped to a DIFFERENT signal is not this signal's fill.
+    adapter._order_id_to_signal_id[778] = "00000000-0000-4000-8000-000000000000"
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=778)
+        )
+        is False
+    )
+    # A non-UUID value in the map cannot be compared at all - not proof of
+    # mismatch, so the signal keeps the fill.
+    adapter._order_id_to_signal_id[779] = "not-a-uuid"
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=779)
+        )
+        is True
+    )
+    # A persisted id match on ANOTHER account's signal is not proof either.
+    foreign_dep = "55555555-5555-4555-8555-eeeeeeeeeeee"
+    seed_live_deployments(database, [foreign_dep], account_id="ctrader-account-other")
+    foreign_id = _persist_entry(database, deployment_id=foreign_dep, order_id=777)
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(UUID(foreign_id), order_id=777)
+        )
+        is False
+    )
+
+
+def test_position_close_order_identity_without_a_persisted_id_still_owns(
+    database,
+) -> None:
+    """The crash window: a signal whose ``broker_order_id`` was never
+    persisted (submit ack landed, persist did not) can neither prove nor
+    disprove that the fill's order id is its own. That is not a mismatch -
+    the resolved signal keeps the fill, the same behaviour as before the
+    order-identity check existed."""
+    entry_id = _persist_entry(database, qty=10.0, order_id=None)
+    adapter = _adapter(database)
+    signal_uuid = UUID(entry_id)
+
+    # In-memory map miss + no persisted id -> owns, not disproven.
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(
+                signal_uuid, order_id=ENTRY_ORDER_ID
+            )
+        )
+        is True
+    )
+    # The map still proves ownership when it saw the submit.
+    adapter._order_id_to_signal_id[ENTRY_ORDER_ID] = entry_id
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(
+                signal_uuid, order_id=ENTRY_ORDER_ID
+            )
+        )
+        is True
+    )
+
+
+def test_a_close_deal_resolving_to_no_signal_row_takes_the_broker_close_path(
+    database,
+) -> None:
+    """Order identity is mismatch-only-on-proof: a ``clientOrderId`` that
+    parses to a UUID with NO signal row cannot be our own netted entry -
+    signal rows are saved before submit, so an absent row disproves
+    ownership. The fill is not kept on the phantom signal; it takes the
+    broker-close path and books against the position's real opener."""
+
+    entry_id = _persist_entry(database, qty=10.0)
+    phantom_id = "99999999-9999-4999-8999-999999999999"
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+
+    order = _closing_order()
+    order.clientOrderId = phantom_id
+    asyncio.run(adapter._persist_execution_event(_event(order, _close_deal())))
+
+    assert _signal_execution_rows(database, phantom_id) == []
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
+    assert _ledger(database) == pytest.approx(0.0)
+    assert _reconciliation_flags(database) == []
+
+
+def test_an_echoed_client_order_id_naming_a_foreign_exit_is_not_claimed(
+    database,
+) -> None:
+    """Review B3: the shared exit-claim predicate enforces account ownership
+    on the ``clientOrderId`` path too. An SL/TP close echoing the id of an
+    exit-only signal on ANOTHER account must not book there: it falls
+    through to the broker-close path against this position's real opener,
+    and the foreign ledger is untouched."""
+
+    foreign_dep = "55555555-5555-4555-8555-eeeeeeeeeeee"
+    seed_live_deployments(database, [foreign_dep], account_id="ctrader-account-other")
+    foreign_exit = _persist_exit_signal(
+        database, deployment_id=foreign_dep, order_id=None
+    )
+
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+
+    asyncio.run(
+        adapter._persist_execution_event(
+            _event(_sltp_closing_order(foreign_exit), _close_deal())
+        )
+    )
+
+    assert _signal_execution_rows(database, foreign_exit) == []
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
+    assert _ledger(database) == pytest.approx(0.0)
+    assert _ledger(database, foreign_dep) == pytest.approx(0.0)
+    assert _reconciliation_flags(database) == []
+
+
+def test_another_accounts_exit_is_not_claimed_via_the_order_id_map(
+    database,
+) -> None:
+    """Review B3, #441 path: ``_order_id_to_signal_id`` resolving a close
+    fill's order id to an exit signal on ANOTHER account must not claim it
+    either - the account check lives inside the shared predicate, so the
+    in-memory map cannot bypass it."""
+
+    foreign_dep = "55555555-5555-4555-8555-eeeeeeeeeeee"
+    seed_live_deployments(database, [foreign_dep], account_id="ctrader-account-other")
+    foreign_exit = _persist_exit_signal(
+        database,
+        deployment_id=foreign_dep,
+        order_id=None,
+        metadata_extra={"position_id": POSITION_ID},
+    )
+
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+    # The strongest form of the claim short of a persisted broker_order_id.
+    adapter._order_id_to_signal_id[CLOSE_ORDER_ID] = foreign_exit
+
+    asyncio.run(
+        adapter._persist_execution_event(_event(_sdk_closing_order(), _close_deal()))
+    )
+
+    assert _signal_execution_rows(database, foreign_exit) == []
+    assert len(_signal_execution_rows(database, broker_close_signal_id(entry_id))) == 1
+    assert _ledger(database) == pytest.approx(0.0)
+    assert _reconciliation_flags(database) == []
+
+
+def test_reconnect_first_then_the_stream_echo_is_booked_once(database) -> None:
+    """Review N1: the OTHER arrival order - ``reconcile_executions`` books
+    the SL/TP deal first, then the stream event carrying the echoed entry id
+    arrives. The dedupe key is shared, so the stream pass sees the close
+    already recorded: one row, no flag."""
+
+    entry_id = _persist_entry(database, qty=10.0)
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    deal = _close_deal(timestamp_ms=now_ms)
+    adapter = _reconcilable_adapter(
+        database,
+        position_orders={POSITION_ID: [_entry_order(entry_id), _protection_order()]},
+        deal_list=[deal],
+        order_details={CLOSE_ORDER_ID: _closing_order()},
+        order_details_deals={CLOSE_ORDER_ID: [deal]},
+    )
+    asyncio.run(adapter.reconcile_executions())
+    assert _ledger(database) == pytest.approx(0.0)
+
+    # The same adapter now sees the stream event with the echoed entry id.
+    asyncio.run(
+        adapter._persist_execution_event(_event(_sltp_closing_order(entry_id), deal))
+    )
+
+    with _db_core.get_session() as session:
+        rows = session.exec(
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
+            )
+        ).all()
+    assert len(rows) == 1
+    assert rows[0].signal_id == broker_close_signal_id(entry_id)
+    assert _ledger(database) == pytest.approx(0.0)
+    assert _reconciliation_flags(database) == []
+
+
+def test_an_unreadable_position_order_list_parks_the_close_fill_budget_free(
+    database,
+) -> None:
+    """Review S2: every SL/TP close now takes the broker-close path, whose
+    position-order read can fail transiently. ``position_orders_unreadable``
+    is a RETRYABLE cause - the event parks budget-free like a pending-close
+    fill instead of spending ``EXECUTION_RETRY_LIMIT`` and killing the
+    listener on a flapping broker read."""
+    from live_runner.ctrader_adapter import (
+        _BudgetFreeFillRetentionError,
+        _PositionOrdersUnreadableRetentionError,
+    )
+
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+    inner_send = adapter._send_request_with_refresh_retry
+    order_list_req = _ctrader_messages()[0].ProtoOAOrderListByPositionIdReq
+
+    async def unreadable_order_list(request: Any, **kwargs: Any) -> Any:
+        if isinstance(request, order_list_req):
+            return object()
+        return await inner_send(request, **kwargs)
+
+    adapter._send_request_with_refresh_retry = unreadable_order_list  # type: ignore[assignment]
+
+    event = _event(_closing_order(), _close_deal())
+    persist = adapter._persist_execution_event(event)
+    with pytest.raises(_PositionOrdersUnreadableRetentionError) as excinfo:
+        asyncio.run(persist)
+    assert isinstance(excinfo.value, _BudgetFreeFillRetentionError)
+
+    # Flagged once for the operator; nothing booked.
+    assert _ledger(database) == pytest.approx(10.0)
+    flags = _reconciliation_flags(database)
+    assert len(flags) == 1
+    assert flags[0]["detail"]["cause"] == "position_orders_unreadable"
+
+    # The listener parks it budget-free; a reconcile pass requeues it
+    # without spending EXECUTION_RETRY_LIMIT.
+    adapter._park_budget_free_fill(event, reason="test")
+    assert event in adapter._unresolved_execution_events
+    assert id(event) in adapter._budget_free_fill_event_ids
+    assert id(event) not in adapter._execution_retry_counts
+
+    async def no_op_reconcile() -> int:
+        return 0
+
+    adapter.reconcile_executions = no_op_reconcile  # type: ignore[assignment]
+    adapter._reconciliation_retry_at = 0.0
+    asyncio.run(adapter._run_pending_reconciliation(2))
+    assert adapter._execution_queue.get_nowait() is event
+    assert id(event) not in adapter._execution_retry_counts
+
+
+def test_a_failed_position_order_read_parks_the_close_fill_budget_free(
+    database,
+) -> None:
+    """Pre-mortem: ``position_orders_unreadable`` must cover a FAILED read,
+    not only a wrong response type. A broker error or timeout on the
+    position-order request is the same transient cause - the fill parks
+    budget-free instead of spending ``EXECUTION_RETRY_LIMIT``."""
+    from live_runner.ctrader_adapter import _PositionOrdersUnreadableRetentionError
+
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+    inner_send = adapter._send_request_with_refresh_retry
+    order_list_req = _ctrader_messages()[0].ProtoOAOrderListByPositionIdReq
+
+    async def failing_order_list(request: Any, **kwargs: Any) -> Any:
+        if isinstance(request, order_list_req):
+            raise CTraderApiError("TOO_MANY_REQUESTS", "position order list failed")
+        return await inner_send(request, **kwargs)
+
+    adapter._send_request_with_refresh_retry = failing_order_list  # type: ignore[assignment]
+
+    event = _event(_closing_order(), _close_deal())
+    persist = adapter._persist_execution_event(event)
+    with pytest.raises(_PositionOrdersUnreadableRetentionError):
+        asyncio.run(persist)
+
+    assert _ledger(database) == pytest.approx(10.0)
+    flags = _reconciliation_flags(database)
+    assert len(flags) == 1
+    assert flags[0]["detail"]["cause"] == "position_orders_unreadable"
+
+    adapter._park_budget_free_fill(event, reason="test")
+    assert event in adapter._unresolved_execution_events
+    assert id(event) in adapter._budget_free_fill_event_ids
+    assert id(event) not in adapter._execution_retry_counts
+def test_a_non_read_failure_in_close_attribution_is_not_parked_as_unreadable(
+    database,
+) -> None:
+    """Pre-mortem: only a FAILED BROKER READ is the transient
+    ``position_orders_unreadable`` cause. A defect in the attribution code
+    itself must propagate loudly through the budgeted retain path, not park
+    budget-free disguised as a flapping read."""
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+
+    async def broken_resolver(position_id: int, **kwargs: Any) -> Any:
+        raise AttributeError("simulated attribution defect")
+
+    adapter._resolve_position_parent_signal = broken_resolver  # type: ignore[assignment]
+
+    with pytest.raises(AttributeError, match="simulated attribution defect"):
+        asyncio.run(
+            adapter._persist_execution_event(_event(_closing_order(), _close_deal()))
+        )
+
+    assert _reconciliation_flags(database) == []
+
+
+def test_extract_order_and_client_ids_keeps_full_int64_order_ids(database) -> None:
+    """``orderId`` is int64; routing it through ``float`` loses precision
+    above 2^53, and the order-identity check would then compare a truncated
+    id and reroute our own fill."""
+    adapter = _adapter(database)
+    big_order_id = 2**53 + 1
+    order = SimpleNamespace(orderId=big_order_id, clientOrderId="")
+    deal = SimpleNamespace(orderId=0)
+
+    order_id, _ = adapter._extract_order_and_client_ids(order, deal)
+    assert order_id == big_order_id
+
+    # The deal fallback reads int64 the same way.
+    order_id, _ = adapter._extract_order_and_client_ids(None, deal.__class__(orderId=big_order_id))
+    assert order_id == big_order_id
+
+    # An integral float still parses.
+    order_id, _ = adapter._extract_order_and_client_ids(
+        SimpleNamespace(orderId=555.0, clientOrderId=""), None
+    )
+    assert order_id == 555
+
+
 # ─── the flag itself ──────────────────────────────────────────────────────────────────────────
 
 
 def test_flag_live_ledger_reconciliation_writes_a_durable_audit_row(database) -> None:
-    import shared.database as db
 
-    db.flag_live_ledger_reconciliation(
+    flag_live_ledger_reconciliation(
         account_id=ACCOUNT,
         symbol="aapl",
         cause="test_cause",
@@ -1226,10 +2808,10 @@ def test_the_exit_ledger_mismatch_alert_also_flags_reconciliation(database) -> N
     assert flags[0]["detail"]["cause"] == "exit_ledger_mismatch"
 
 
-# ─── flip first-sight provenance read (#168) ─────────────────────────────────
+# ─── position parent-signal provenance read ─────────────────────────────────
 
 
-def test_opening_signal_id_for_position_proves_the_single_opener(
+def test_resolve_position_parent_signal_proves_the_single_opener(
     database,
 ) -> None:
     """One persisted opening order -> its signal id; protection legs and
@@ -1246,17 +2828,17 @@ def test_opening_signal_id_for_position_proves_the_single_opener(
         },
     )
 
-    assert (
-        asyncio.run(adapter.opening_signal_id_for_position(POSITION_ID))
-        == signal_id
+    assert asyncio.run(adapter._resolve_position_parent_signal(POSITION_ID)) == (
+        signal_id,
+        "ok",
     )
 
 
-def test_opening_signal_id_for_position_manual_opener_proves_nothing(
+def test_resolve_position_parent_signal_manual_opener_proves_nothing(
     database,
 ) -> None:
-    """A manual/foreign opener (no persisted signal) returns ``None`` -
-    proven foreign, which the flip manager treats as fail-closed."""
+    """A manual/foreign opener (no persisted signal) resolves to no signal -
+    the caller treats that as fail-closed."""
     adapter = _adapter(
         database,
         position_orders={
@@ -1264,14 +2846,17 @@ def test_opening_signal_id_for_position_manual_opener_proves_nothing(
         },
     )
 
-    assert asyncio.run(adapter.opening_signal_id_for_position(POSITION_ID)) is None
+    assert asyncio.run(adapter._resolve_position_parent_signal(POSITION_ID)) == (
+        None,
+        "no_opening_order",
+    )
 
 
-def test_opening_signal_id_for_position_ambiguous_openers_prove_nothing(
+def test_resolve_position_parent_signal_ambiguous_openers_prove_nothing(
     database,
 ) -> None:
-    """Two distinct persisted openers -> ``None``: the book cannot say which
-    signal owns the position."""
+    """Two distinct persisted openers -> no attribution: the book cannot say
+    which signal owns the position."""
     first = _persist_entry(database, qty=10.0, order_id=555)
     second = _persist_entry(
         database, deployment_id=DEP_OTHER, qty=4.0, order_id=556
@@ -1286,10 +2871,13 @@ def test_opening_signal_id_for_position_ambiguous_openers_prove_nothing(
         },
     )
 
-    assert asyncio.run(adapter.opening_signal_id_for_position(POSITION_ID)) is None
+    assert asyncio.run(adapter._resolve_position_parent_signal(POSITION_ID)) == (
+        None,
+        "ambiguous_parent",
+    )
 
 
-def test_opening_signal_id_for_position_closing_orders_are_skipped(
+def test_resolve_position_parent_signal_closing_orders_are_skipped(
     database,
 ) -> None:
     """Only closingOrder=False rows can open a position: a position whose
@@ -1298,16 +2886,17 @@ def test_opening_signal_id_for_position_closing_orders_are_skipped(
         database, position_orders={POSITION_ID: [_closing_order()]}
     )
 
-    assert asyncio.run(adapter.opening_signal_id_for_position(POSITION_ID)) is None
+    assert asyncio.run(adapter._resolve_position_parent_signal(POSITION_ID)) == (
+        None,
+        "no_opening_order",
+    )
 
 
-def test_opening_signal_id_for_position_unreadable_raises(
+def test_resolve_position_parent_signal_unreadable_reports_the_cause(
     database,
 ) -> None:
-    """An unreadable order list RAISES (transient, retried by the caller)
-    instead of returning ``None`` (proven foreign)."""
-    from live_runner.ctrader_adapter import CTraderApiError
-
+    """An unreadable order list reports ``position_orders_unreadable`` - a
+    transient answer the caller can retry, distinct from proven foreign."""
     adapter = _adapter(database)
 
     async def _wrong_response(request: Any, **_kwargs: Any) -> Any:
@@ -1315,8 +2904,10 @@ def test_opening_signal_id_for_position_unreadable_raises(
 
     adapter._send_request_with_refresh_retry = _wrong_response  # type: ignore[method-assign]
 
-    with pytest.raises(CTraderApiError, match="unreadable"):
-        asyncio.run(adapter.opening_signal_id_for_position(POSITION_ID))
+    assert asyncio.run(adapter._resolve_position_parent_signal(POSITION_ID)) == (
+        None,
+        "position_orders_unreadable",
+    )
 
 
 # ─── bundle-74 findings: flags retry, stream window, scan cursor ────────────────────────────────
@@ -1329,7 +2920,6 @@ def test_reconcile_retries_a_flagged_close_once_the_broker_recovers(database) ->
     retried on a later pass; once the broker answers, the fill is booked and
     the flag is superseded as resolved-by-booking - no second audit row, no
     permanent never-book."""
-    import shared.database as db
 
     signal_id = _persist_entry(database, qty=10.0)
     old_close = _close_deal(deal_id=9101, timestamp_ms=T0_MS + 3_600_000)
@@ -1339,9 +2929,10 @@ def test_reconcile_retries_a_flagged_close_once_the_broker_recovers(database) ->
         deal_list=[old_close],
     )
     inner_send = first._send_request_with_refresh_retry
+    order_list_req = _ctrader_messages()[0].ProtoOAOrderListByPositionIdReq
 
     async def unreadable_order_list(request: Any, **kwargs: Any) -> Any:
-        if isinstance(request, _OrderListReq):
+        if isinstance(request, order_list_req):
             return object()
         return await inner_send(request, **kwargs)
 
@@ -1364,11 +2955,11 @@ def test_reconcile_retries_a_flagged_close_once_the_broker_recovers(database) ->
     assert _ledger(database) == pytest.approx(0.0)
     # No second flag row for the same deal, and the booking superseded the flag.
     assert len(_reconciliation_flags(database)) == 1
-    assert db.list_unresolved_ledger_reconciliation_flags(ACCOUNT) == []
+    assert list_unresolved_ledger_reconciliation_flags(ACCOUNT) == []
     resolved = [
         row
         for row in database.list_live_control_audit(limit=200)
-        if row["action"] == db.LEDGER_RECONCILIATION_RESOLVED_AUDIT_ACTION
+        if row["action"] == LEDGER_RECONCILIATION_RESOLVED_AUDIT_ACTION
     ]
     assert resolved
     # The retry happened through the order-list read, not a re-flag.
@@ -1403,7 +2994,7 @@ def test_reconcile_keeps_window_rows_when_the_subwindow_budget_runs_out(
     subdivision - the parent's deals are the only coverage of the half that
     could not be fetched."""
     monkeypatch.setattr(
-        "live_runner.ctrader_adapter.BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS",
+        "live_runner.reconciliation.ctrader_scan.BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS",
         2,
     )
     signal_id = _persist_entry(database, qty=10.0)
@@ -1462,10 +3053,12 @@ def test_reconcile_cursor_carries_coverage_forward_instead_of_rescanning(
     rather than restarting at ``now`` and starving older windows behind the
     request cap."""
     monkeypatch.setattr(
-        "live_runner.ctrader_adapter.BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS",
+        "live_runner.reconciliation.ctrader_scan.BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS",
         3,
     )
-    _persist_entry(database, qty=10.0)
+    # A ~30-day floor gives the capped first pass real older ranges to leave
+    # pending for the second pass to resume.
+    _persist_entry(database, qty=10.0, at=T0 - timedelta(days=30))
     first = _reconcilable_adapter(database, deal_list=[])
     asyncio.run(first.reconcile_executions())
     first_windows = _deal_windows(first)
@@ -1510,10 +3103,12 @@ def test_reconcile_incomplete_coverage_alerts_once_per_process(
     import logging
 
     monkeypatch.setattr(
-        "live_runner.ctrader_adapter.BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS",
+        "live_runner.reconciliation.ctrader_scan.BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS",
         1,
     )
-    _persist_entry(database, qty=10.0)
+    # A ~30-day floor leaves uncovered ranges that reach the open exposure,
+    # which is what the once-per-process incomplete-coverage alert watches.
+    _persist_entry(database, qty=10.0, at=T0 - timedelta(days=30))
     adapter = _reconcilable_adapter(database, deal_list=[])
 
     with caplog.at_level(logging.ERROR):
@@ -1556,7 +3151,8 @@ def test_reconcile_paces_order_reads_like_deal_list_reads(database) -> None:
     close_order_details = [
         r
         for r in adapter._test_requests
-        if isinstance(r, _OrderDetailsReq) and int(r.orderId) == CLOSE_ORDER_ID
+        if isinstance(r, _ctrader_messages()[0].ProtoOAOrderDetailsReq)
+        and int(r.orderId) == CLOSE_ORDER_ID
     ]
     broker_close_reads = (
         len(_deal_list_requests(adapter))
@@ -1571,12 +3167,11 @@ def test_reconcile_paces_order_reads_like_deal_list_reads(database) -> None:
 
 
 def _resolved_flag_rows(database) -> list[dict[str, Any]]:
-    import shared.database as db
 
     return [
         row
         for row in database.list_live_control_audit(limit=200)
-        if row["action"] == db.LEDGER_RECONCILIATION_RESOLVED_AUDIT_ACTION
+        if row["action"] == LEDGER_RECONCILIATION_RESOLVED_AUDIT_ACTION
     ]
 
 
@@ -1584,7 +3179,6 @@ def test_a_booked_close_does_not_resolve_a_sibling_unresolved_flag(database) -> 
     """B1: flag resolution is per ``account:symbol``, so booking deal A must
     not clear deal B's still-outstanding flag - the loss-breaker halt has to
     stay while the ledger is still wrong."""
-    import shared.database as db
 
     signal_id = _persist_entry(database, qty=10.0)
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -1614,7 +3208,7 @@ def test_a_booked_close_does_not_resolve_a_sibling_unresolved_flag(database) -> 
     # unresolved and no resolution row may be written.
     assert _ledger(database) == pytest.approx(0.0)
     assert _resolved_flag_rows(database) == []
-    assert db.list_unresolved_ledger_reconciliation_flags(ACCOUNT) == [
+    assert list_unresolved_ledger_reconciliation_flags(ACCOUNT) == [
         f"{ACCOUNT}:AAPL"
     ]
 
@@ -1623,7 +3217,6 @@ def test_a_later_deterministic_flag_survives_a_reconnect_pass(database) -> None:
     """B1: a booked-and-resolved deal must not be re-fetched (and re-resolved)
     on reconnect, and a later deterministic flag on the same symbol must not
     be cleared by it."""
-    import shared.database as db
 
     signal_id = _persist_entry(database, qty=10.0)
     # A PARTIAL close: 6 units stay open, so the scan floor keeps reaching
@@ -1637,9 +3230,10 @@ def test_a_later_deterministic_flag_survives_a_reconnect_pass(database) -> None:
         deal_list=[deal],
     )
     inner_send = first._send_request_with_refresh_retry
+    order_list_req = _ctrader_messages()[0].ProtoOAOrderListByPositionIdReq
 
     async def unreadable_order_list(request: Any, **kwargs: Any) -> Any:
-        if isinstance(request, _OrderListReq):
+        if isinstance(request, order_list_req):
             return object()
         return await inner_send(request, **kwargs)
 
@@ -1659,17 +3253,17 @@ def test_a_later_deterministic_flag_survives_a_reconnect_pass(database) -> None:
     )
     asyncio.run(second.reconcile_executions())
     assert _ledger(database) == pytest.approx(6.0)
-    assert db.list_unresolved_ledger_reconciliation_flags(ACCOUNT) == []
+    assert list_unresolved_ledger_reconciliation_flags(ACCOUNT) == []
     assert len(_resolved_flag_rows(database)) == 1
 
     # The stream then flags a genuine deterministic cause on the same symbol.
-    db.flag_live_ledger_reconciliation(
+    flag_live_ledger_reconciliation(
         account_id=ACCOUNT,
         symbol="AAPL",
         cause="ambiguous_parent",
         detail={"deal_id": 9555, "position_id": POSITION_ID + 9},
     )
-    assert db.list_unresolved_ledger_reconciliation_flags(ACCOUNT) == [
+    assert list_unresolved_ledger_reconciliation_flags(ACCOUNT) == [
         f"{ACCOUNT}:AAPL"
     ]
 
@@ -1685,7 +3279,7 @@ def test_a_later_deterministic_flag_survives_a_reconnect_pass(database) -> None:
     )
     asyncio.run(third.reconcile_executions())
 
-    assert db.list_unresolved_ledger_reconciliation_flags(ACCOUNT) == [
+    assert list_unresolved_ledger_reconciliation_flags(ACCOUNT) == [
         f"{ACCOUNT}:AAPL"
     ]
     assert len(_resolved_flag_rows(database)) == 1
@@ -1701,13 +3295,14 @@ def test_a_later_deterministic_flag_survives_a_reconnect_pass(database) -> None:
 def _strip_hasmore_parent_rows(adapter: CTraderLiveAdapter) -> None:
     """Make ``hasMore`` windows return no rows, like a >maxRows account."""
     inner_send = adapter._send_request_with_refresh_retry
+    deal_list_req = _ctrader_messages()[0].ProtoOADealListReq
 
     async def stripped(request: Any, **kwargs: Any) -> Any:
         response = await inner_send(request, **kwargs)
-        if isinstance(request, _DealListReq) and getattr(
+        if isinstance(request, deal_list_req) and getattr(
             response, "hasMore", False
         ):
-            response.deal = []
+            response.ClearField("deal")
         return response
 
     adapter._send_request_with_refresh_retry = stripped  # type: ignore[assignment]
@@ -1768,7 +3363,7 @@ def test_reconcile_requeues_a_budget_cut_hasmore_subwindow(
     import logging
 
     monkeypatch.setattr(
-        "live_runner.ctrader_adapter.BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS",
+        "live_runner.reconciliation.ctrader_scan.BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS",
         2,
     )
     signal_id = _persist_entry(database, qty=10.0)
@@ -1819,9 +3414,10 @@ def test_reconcile_retries_a_deal_whose_processing_timed_out(database) -> None:
         order_details={CLOSE_ORDER_ID: _closing_order()},
     )
     inner_send = first._send_request_with_refresh_retry
+    order_list_req = _ctrader_messages()[0].ProtoOAOrderListByPositionIdReq
 
     async def timeout_order_list(request: Any, **kwargs: Any) -> Any:
-        if isinstance(request, _OrderListReq):
+        if isinstance(request, order_list_req):
             raise TimeoutError("order list timed out")
         return await inner_send(request, **kwargs)
 
@@ -1868,10 +3464,11 @@ def test_reconcile_retries_unprocessed_deals_after_an_order_list_api_error(
         order_details=order_details,
     )
     inner_send = first._send_request_with_refresh_retry
+    order_list_req = _ctrader_messages()[0].ProtoOAOrderListByPositionIdReq
     failed_once = {"done": False}
 
     async def fail_order_list_once(request: Any, **kwargs: Any) -> Any:
-        if isinstance(request, _OrderListReq) and not failed_once["done"]:
+        if isinstance(request, order_list_req) and not failed_once["done"]:
             failed_once["done"] = True
             raise CTraderApiError("TEST_FAILURE", "order list failed")
         return await inner_send(request, **kwargs)
@@ -1922,10 +3519,11 @@ def test_reconcile_retries_unprocessed_deals_after_a_cancellation(
         order_details=order_details,
     )
     inner_send = first._send_request_with_refresh_retry
+    order_list_req = _ctrader_messages()[0].ProtoOAOrderListByPositionIdReq
     cancelled_once = {"done": False}
 
     async def cancel_order_list_once(request: Any, **kwargs: Any) -> Any:
-        if isinstance(request, _OrderListReq) and not cancelled_once["done"]:
+        if isinstance(request, order_list_req) and not cancelled_once["done"]:
             cancelled_once["done"] = True
             raise asyncio.CancelledError()
         return await inner_send(request, **kwargs)
@@ -1957,7 +3555,6 @@ def test_reconcile_persists_the_scan_cursor_off_the_event_loop(
     timeout."""
     import threading
 
-    import shared.database as db
 
     signal_id = _persist_entry(database, qty=10.0)
     close = _close_deal(deal_id=9903, timestamp_ms=T0_MS + 3_600_000)
@@ -1968,7 +3565,7 @@ def test_reconcile_persists_the_scan_cursor_off_the_event_loop(
         order_details={CLOSE_ORDER_ID: _closing_order()},
     )
     write_threads: list[threading.Thread] = []
-    real_set_state = db.set_live_adapter_state
+    real_set_state = set_live_adapter_state
 
     def recording_set_state(*args: Any, **kwargs: Any) -> Any:
         write_threads.append(threading.current_thread())
@@ -1990,7 +3587,7 @@ def test_reconcile_scan_gap_overlaps_the_previous_covered_top(database) -> None:
     """S1: the fresh gap starts a margin BELOW the last covered top, so a
     deal the deal list had not yet shown - or one stamped before it by clock
     skew - is re-read instead of skipped forever."""
-    from live_runner.ctrader_adapter import BROKER_CLOSE_SCAN_CURSOR_OVERLAP_MS
+    from live_runner.reconciliation.ctrader_scan import BROKER_CLOSE_SCAN_CURSOR_OVERLAP_MS
 
     _persist_entry(database, qty=10.0)
     first = _reconcilable_adapter(database, deal_list=[])
@@ -2067,16 +3664,15 @@ def test_reconcile_state_write_failure_still_books_the_close(
 def test_a_flag_without_deal_timestamp_retries_from_its_audit_time(database) -> None:
     """S3: flags written before ``deal_timestamp_ms`` existed still get a
     retry window, derived from the flag row's own timestamp."""
-    import shared.database as db
 
     flag_at = datetime.now(timezone.utc) - timedelta(hours=2)
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
-            db.LiveControlAuditModel(
+            LiveControlAuditModel(
                 id="legacy-flag-1",
                 created_at=flag_at.replace(tzinfo=None),
                 actor="live-runner",
-                action=db.LEDGER_RECONCILIATION_AUDIT_ACTION,
+                action=LEDGER_RECONCILIATION_AUDIT_ACTION,
                 target_type="account_symbol",
                 target_id=f"{ACCOUNT}:AAPL",
                 succeeded=True,
@@ -2094,7 +3690,7 @@ def test_a_flag_without_deal_timestamp_retries_from_its_audit_time(database) -> 
     # the flag retry window.
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     floor_ms = now_ms - BROKER_CLOSE_RECONCILE_WINDOW_MS
-    db.set_live_adapter_state(
+    set_live_adapter_state(
         ACCOUNT,
         "ctrader_broker_close_scan",
         {"pending": [], "floor_ms": floor_ms, "top_ms": now_ms},
@@ -2116,16 +3712,172 @@ def test_adapter_state_keys_from_two_brokers_coexist_on_one_account(database) ->
     """The shared ``live_adapter_state`` table namespaces keys per adapter:
     a cTrader scan cursor and an Alpaca watermark on one account id must not
     collide (#350/#415 reconciliation)."""
-    import shared.database as db
 
-    db.set_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan", {"top_ms": 1})
-    db.set_live_adapter_state(
+    set_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan", {"top_ms": 1})
+    set_live_adapter_state(
         ACCOUNT, "alpaca_reprotect_reconcile_after", {"mark": 2}
     )
 
-    assert db.get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan") == {
+    assert get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan") == {
         "top_ms": 1
     }
-    assert db.get_live_adapter_state(
+    assert get_live_adapter_state(
         ACCOUNT, "alpaca_reprotect_reconcile_after"
     ) == {"mark": 2}
+
+
+# ─── #438 × #441 interaction: teardown vs pending close fills ────────────────────────────────
+
+
+def _teardown_combined_adapter(database, entry_id):
+    """An adapter wired for BOTH the #438 teardown path (real
+    ``_send_request`` deferred handling) and the #441 pending-close-fill
+    bookkeeping, on the isolated DB."""
+    adapter = _adapter(
+        database,
+        position_orders={POSITION_ID: [_entry_order(entry_id), _closing_order()]},
+        deal_list=[_close_deal()],
+        order_details={CLOSE_ORDER_ID: _closing_order()},
+        order_details_deals={CLOSE_ORDER_ID: [_close_deal()]},
+    )
+    adapter._connected = True
+    adapter._authenticated = True
+    adapter._position_ids_by_symbol["AAPL"] = (POSITION_ID,)
+    _m, _mm = _ctrader_messages()
+    adapter._ProtoOAClosePositionReq = _m.ProtoOAClosePositionReq
+    adapter._ProtoOAExecutionEvent = _m.ProtoOAExecutionEvent
+    return adapter
+
+
+class _TrackedDeferred:
+    """Deferred stand-in that records errbacks and resolves a future."""
+
+    def __init__(self, loop):
+        self._future = loop.create_future()
+        self.called = False
+
+    def asFuture(self, _loop):
+        return self._future
+
+    def errback(self, exc):
+        self.called = True
+        if not self._future.done():
+            self._future.set_exception(exc)
+
+
+def _run_teardown_during_inflight_close(database, *, stream_first: bool):
+    """Drive the real path: ``submit_order`` sends the ClosePositionReq, the
+    real ``_send_request`` hands out a deferred on a fake client, and
+    ``_teardown_client()`` (#438) errbacks it while the submit is in flight.
+
+    The #441 pending mark must survive the teardown; the retained stream
+    fill is parked budget-free; after reconnect the reconcile pass recovers
+    the close order id and books the deal exactly once on the exit signal.
+    """
+    from live_runner.base_adapter import is_order_not_submitted
+    from live_runner.ctrader_adapter import (
+        CTraderConnectionLostError,
+        _PendingCloseFillRetentionError,
+    )
+    from live_runner.ctrader_adapter import (
+        CTraderLiveAdapter as _Real,
+    )
+
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _teardown_combined_adapter(database, entry_id)
+    fake_send = adapter._send_request_with_refresh_retry
+    sent = []
+    _m, _mm = _ctrader_messages()
+
+    async def routed(request, *, timeout_seconds=10, _depth=0):
+        if isinstance(request, _m.ProtoOAClosePositionReq):
+            return await _Real._send_request(
+                adapter, request, timeout_seconds=timeout_seconds
+            )
+        return await fake_send(request, timeout_seconds=timeout_seconds)
+
+    adapter._send_request_with_refresh_retry = routed
+    signal = _exit_submit_signal()
+    exit_id = str(signal.id)
+    event = _event(_sdk_closing_order(), _close_deal())
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        adapter._loop = loop
+
+        def send(request, **_kw):
+            deferred = _TrackedDeferred(loop)
+            sent.append(deferred)
+            return deferred
+
+        adapter._client = SimpleNamespace(send=send, _responseDeferreds={})
+        task = asyncio.create_task(adapter.submit_order(signal, qty=10.0))
+        # submit_order does several asyncio.to_thread DB round-trips before
+        # the broker send; yield until the request lands or the task dies.
+        for _ in range(5000):
+            await asyncio.sleep(0)
+            if sent or task.done():
+                break
+        if not sent:
+            await task  # surfaces the real submit error
+        assert sent, "ClosePositionReq never reached the client"
+        if stream_first:
+            # Fill streamed while the submit is in flight: retained, parked.
+            with pytest.raises(_PendingCloseFillRetentionError):
+                await adapter._persist_execution_event(event)
+            adapter._park_budget_free_fill(event, reason="test")
+        adapter._teardown_client()  # #438: errbacks the in-flight close
+        try:
+            await task
+        except CTraderConnectionLostError as exc:
+            assert not is_order_not_submitted(exc)
+        else:
+            raise AssertionError("submit did not fail with connection-lost")
+        # Mark survives the teardown; reconciliation is flagged.
+        assert adapter._pending_close_position_active(POSITION_ID)
+        assert adapter._reconciliation_required
+        if not stream_first:
+            # The fill arrives after the teardown (e.g. redelivered): still
+            # retained.
+            with pytest.raises(_PendingCloseFillRetentionError):
+                await adapter._persist_execution_event(event)
+            adapter._park_budget_free_fill(event, reason="test")
+        # Reconnect, then the listener's reconcile pass.
+        adapter._client = object()
+        adapter._connected = True
+        adapter._authenticated = True
+        adapter._reconciliation_retry_at = 0.0
+        await adapter._run_pending_reconciliation(2)
+        assert not adapter._pending_close_position_active(POSITION_ID)
+        # Requeued parked event is processed again: attributes, dedupes.
+        requeued = adapter._execution_queue.get_nowait()
+        while requeued is not event:
+            requeued = adapter._execution_queue.get_nowait()
+        await adapter._persist_execution_event(requeued)
+        # Second reconcile pass must not double-book either.
+        adapter._reconciliation_required = True
+        adapter._reconciliation_retry_at = 0.0
+        await adapter._run_pending_reconciliation(2)
+
+    asyncio.run(scenario())
+    with _db_core.get_session() as session:
+        rows = session.exec(
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
+            )
+        ).all()
+    assert [r.signal_id for r in rows] == [exit_id]
+    assert database.get_live_signal_broker_order_id(exit_id) == str(CLOSE_ORDER_ID)
+    assert _signal_execution_rows(database, broker_close_signal_id(entry_id)) == []
+    assert _ledger(database) == pytest.approx(0.0)
+    assert _reconciliation_flags(database) == []
+
+
+def test_teardown_during_inflight_close_stream_fill_first(database) -> None:
+    """Stream fill arrives while the ClosePositionReq is still in flight."""
+    _run_teardown_during_inflight_close(database, stream_first=True)
+
+
+def test_teardown_during_inflight_close_fill_after_teardown(database) -> None:
+    """Stream fill arrives only after the teardown errbacked the submit."""
+    _run_teardown_during_inflight_close(database, stream_first=False)

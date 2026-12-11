@@ -45,6 +45,161 @@ def _run_commands(workflow: dict) -> list[str]:
     ]
 
 
+def test_ohlcv_golden_modules_are_strict_gated() -> None:
+    """Every ``tests/strategies/test_native_goldens*.py`` module must fail,
+    not skip, in ohlcv-data-tests: covered by an ``--also-money-path``
+    pattern and kept out of the lenient ``tests/strategies`` pytest run.
+
+    Derived from disk so a second golden module cannot slip into the
+    lenient step and lose its dataset gate silently.
+    """
+    workflow = _workflow("ohlcv-data-tests.yml")
+    runs = _run_commands(workflow)
+    strategies_dir = ROOT / "tests" / "strategies"
+    # Derive the module set from what the tests actually do, not a filename
+    # prefix: any module that drives the golden discovery/regeneration
+    # helpers is a golden-backed module and needs the strict gate.
+    stems = sorted(
+        path.stem
+        for path in strategies_dir.glob("test_*.py")
+        if "discover_goldens" in path.read_text(encoding="utf-8")
+        or "build_golden_payload" in path.read_text(encoding="utf-8")
+    )
+    assert stems, "expected tests/strategies/test_native_goldens.py to exist"
+
+    strict_patterns = [
+        re.compile(pattern)
+        for command in runs
+        for pattern in re.findall(r"--also-money-path\s+'([^']+)'", command)
+    ]
+    assert strict_patterns, (
+        "ohlcv-data-tests must pass --also-money-path to skip_report.py"
+    )
+
+    # Run commands that invoke pytest on the strategies directory itself
+    # (the lenient step); ``tests/strategies/<file>`` arguments do not match
+    # because a path character follows the directory name.
+    lenient_runs = [
+        command
+        for command in runs
+        if "pytest" in command
+        and re.search(r"(?<!\S)tests/strategies(?!\S)", command)
+    ]
+    assert lenient_runs, "ohlcv-data-tests must run the lenient strategies step"
+
+    for stem in stems:
+        module = f"tests.strategies.{stem}"
+        assert any(pattern.search(module) for pattern in strict_patterns), (
+            f"{module} is not covered by --also-money-path: a dataset "
+            "skip would pass the skip report"
+        )
+        assert any(
+            f"--ignore=tests/strategies/{stem}.py" in command
+            for command in lenient_runs
+        ), (
+            f"{stem} is not --ignore'd in the lenient strategies step: "
+            "it would run without FAIL_ON_MISSING_DATA=1"
+        )
+
+    # And a dedicated step must actually execute each module under the
+    # strict flag: --ignore plus --also-money-path alone would stay green
+    # while the goldens ran nowhere with data.
+    steps = [
+        step
+        for job in workflow["jobs"].values()
+        for step in job.get("steps") or []
+    ]
+    for stem in stems:
+        target = f"tests/strategies/{stem}.py"
+        strict_steps = [
+            step
+            for step in steps
+            if target in str(step.get("run", ""))
+            and "FAIL_ON_MISSING_DATA" in str(step.get("env", {}))
+        ]
+        assert strict_steps, (
+            f"no workflow step runs {target} with "
+            "FAIL_ON_MISSING_DATA set: the golden would never execute "
+            "against the synced dataset"
+        )
+
+
+def test_composite_actions_never_interpolate_inputs_into_run_blocks() -> None:
+    """A `${{ inputs.* }}` inside a composite action's ``run:`` is substituted
+    before bash sees it, so a metacharacter in the value is shell code in a
+    step that may hold secrets (fetch-ohlcv runs beside R2_* credentials).
+    Every input must reach the script through ``env:`` and be referenced as
+    ``$VAR`` instead. github.workspace and step outputs are runner-controlled
+    or already-validated and stay allowed."""
+    actions_dir = ROOT / ".github" / "actions"
+    action_files = sorted(actions_dir.glob("*/action.yml"))
+    assert action_files, "expected at least one composite action"
+    for action_file in action_files:
+        doc = yaml.safe_load(action_file.read_text(encoding="utf-8"))
+        runs = (doc.get("runs") or {})
+        for step in runs.get("steps") or []:
+            run = step.get("run")
+            if not isinstance(run, str):
+                continue
+            assert "${{ inputs." not in run, (
+                f"{action_file}: step {step.get('name', step.get('id', '?'))!r} "
+                "interpolates an input into run: — pass it via env: instead"
+            )
+
+
+def test_backtest_job_workflow_stamps_correlation_id_and_sanitizes_upload() -> None:
+    """The dispatch script finds its run by the correlation id in the run
+    name, and the public artifact must not carry per-bar indicator series:
+    a sanitize step has to run between `runner.job run` and upload-artifact."""
+    workflow = _workflow("backtest-job.yml")
+    on = _on_block(workflow)
+    inputs = on["workflow_dispatch"]["inputs"]
+    assert "correlation_id" in inputs, (
+        "the dispatch script correlates its run through this input"
+    )
+    run_name = str(workflow.get("run-name", ""))
+    assert "correlation_id" in run_name, (
+        "run-name must expose the correlation id so `gh run list` can match it"
+    )
+
+    steps = [
+        step
+        for job in workflow["jobs"].values()
+        for step in job.get("steps") or []
+    ]
+    names = [str(step.get("name", "")) for step in steps]
+    sanitize_at = next(
+        (i for i, n in enumerate(names) if "sanitize" in n.lower() or "strip" in n.lower()),
+        None,
+    )
+    upload_at = next(
+        (i for i, step in enumerate(steps) if "upload-artifact" in str(step.get("uses", ""))),
+        None,
+    )
+    assert sanitize_at is not None, (
+        "no step strips per-bar series from result.json before upload"
+    )
+    assert upload_at is not None, "no upload-artifact step found"
+    assert sanitize_at < upload_at, (
+        "the sanitize step must run before upload-artifact"
+    )
+    assert steps[sanitize_at].get("if") == "always()", (
+        "sanitize must run even when the job set failed, like the upload"
+    )
+    # The upload protects a PUBLIC artifact: it must fail closed. Gating on
+    # always() alone would ship the unsanitized tree whenever the sanitize
+    # step itself fails or is cancelled.
+    sanitize_id = steps[sanitize_at].get("id")
+    assert sanitize_id, "the sanitize step needs an id for the upload gate"
+    upload_if = str(steps[upload_at].get("if", ""))
+    assert "always()" in upload_if, (
+        "upload must still run after a failed job set (partial results)"
+    )
+    assert f"steps.{sanitize_id}.outcome == 'success'" in upload_if, (
+        f"upload must be gated on the sanitize step succeeding, got {upload_if!r}"
+    )
+
+
 def test_ci_cancels_only_superseded_pr_runs() -> None:
     workflow = _workflow("ci.yml")
     concurrency = workflow.get("concurrency")
@@ -149,3 +304,236 @@ def test_agent_workflows_skip_drafts_and_keep_free_model_defaults() -> None:
             f"{label} default {default!r} is not a free-tier model; the "
             "workflows hold no API key"
         )
+
+
+AGENT_WORKFLOWS = (
+    "agent-code-review.yml",
+    "agent-mutation-testing.yml",
+    "agent-pre-mortem.yml",
+)
+
+
+def test_agent_workflow_triggers_and_concurrency() -> None:
+    """The agent workflows fire on the pushes that change the diff under
+    review - opened, synchronize, reopened - and on a draft's
+    ready_for_review. `edited` is the trap: it fires for title, body and
+    label edits too, and re-analysing for those spends model quota on a
+    verdict that is already current. Review and mutation must not subscribe
+    to it at all; the pre-mortem keeps it only because a base retarget
+    changes base...head with no other event, and its concurrency group
+    gives a non-base edit a bucket of its own so it cannot cancel the run
+    it would replace."""
+    for name in AGENT_WORKFLOWS:
+        workflow = _workflow(name)
+        on = _on_block(workflow)
+        types = set(on["pull_request"]["types"])
+        assert {"opened", "synchronize", "reopened"} <= types, (
+            f"{name}: a push that changes the diff must re-run the agent"
+        )
+        group = str(workflow["concurrency"]["group"])
+        assert "pull_request.number" in group or "inputs.pr_number" in group, (
+            f"{name}: the concurrency group is not per PR - pushes on "
+            "different PRs would cancel each other"
+        )
+
+    for name in ("agent-code-review.yml", "agent-mutation-testing.yml"):
+        types = set(_on_block(_workflow(name))["pull_request"]["types"])
+        assert "edited" not in types, (
+            f"{name}: `edited` fires for title/body/label edits and would "
+            "spend quota re-analysing an unchanged diff"
+        )
+
+    premortem = _workflow("agent-pre-mortem.yml")
+    types = set(_on_block(premortem)["pull_request"]["types"])
+    assert "edited" in types, (
+        "the pre-mortem needs `edited` for the base retarget, the one edit "
+        "that changes the diff without any other event"
+    )
+    group = str(premortem["concurrency"]["group"])
+    assert "github.event.action == 'edited'" in group
+    assert "changes.base" in group, (
+        "a pre-mortem `edited` that changes no base must land in a bucket "
+        "of its own: joining the analysed run's group would cancel it with "
+        "no replacement and leave the head `pending`"
+    )
+
+
+def test_agent_workflow_status_context_is_stable() -> None:
+    """The pre-mortem reports through a commit status, and branch protection
+    or a human reads that context by name: renaming it silently detaches the
+    verdict from the check it gates."""
+    env = _workflow("agent-pre-mortem.yml")["env"]
+    assert env.get("PREMORTEM_CONTEXT") == "agent/pre-mortem", (
+        f"the pre-mortem status context changed: {env.get('PREMORTEM_CONTEXT')!r}"
+    )
+
+
+def test_agent_workflow_actions_are_sha_pinned() -> None:
+    """Sonar S7637 and the drift the consolidation removed both say the same
+    thing: a `uses:` that names a tag can be re-pointed upstream without a
+    diff here. Every third-party action in the agent workflows - including
+    the shared quota probe - must be a full commit SHA with the tag kept as
+    a comment; local `./` reusable calls are exempt."""
+    for name in (*AGENT_WORKFLOWS, "agent-quota-probe.yml"):
+        for used in _uses_steps(_workflow(name)):
+            if used.startswith("./"):
+                continue
+            ref = used.split("@", 1)[1]
+            assert re.fullmatch(r"[0-9a-f]{40}", ref), (
+                f"{name}: {used} is not pinned to a full commit SHA"
+            )
+
+
+def test_quota_probe_output_is_declared_and_consumed() -> None:
+    """`needs.quota-probe.outputs.available` is the quota gate: the reusable
+    workflow must map it out through `on.workflow_call.outputs` (a job-level
+    output alone never reaches the caller - every read would be an empty
+    string, which is not 'false', and the agent job would run even on a
+    confirmed cap), and every agent workflow must actually read it."""
+    probe = _workflow("agent-quota-probe.yml")
+    on = _on_block(probe)
+    outputs = on["workflow_call"].get("outputs") or {}
+    assert "jobs.probe.outputs.available" in str(outputs.get("available", {})), (
+        "the probe's `available` is not mapped through workflow_call.outputs"
+    )
+    for name in AGENT_WORKFLOWS:
+        text = (WORKFLOWS / name).read_text(encoding="utf-8")
+        assert "needs.quota-probe.outputs.available" in text, (
+            f"{name} never reads the probe's available output"
+        )
+
+
+def test_secret_scan_covers_only_the_change_range() -> None:
+    workflow = _workflow("secret-scan.yml")
+    on = _on_block(workflow)
+    assert "pull_request" in on, "the scan must gate every PR"
+    assert on["push"]["branches"] == ["main"], "pushes are gated on main only"
+    # This job is meant to be a required check: a paths filter on either
+    # trigger would leave it pending on docs-only changes.
+    for trigger in (on.get("pull_request") or {}, on.get("push") or {}):
+        assert "paths" not in trigger
+        assert "paths-ignore" not in trigger
+
+    # Like ci.yml, non-PR runs must group on the run id: keying them on the
+    # ref would let one queued main push silently drop another's pending
+    # scan, leaving a merged commit with no verdict.
+    concurrency = workflow.get("concurrency") or {}
+    group = str(concurrency.get("group", ""))
+    assert "pull_request.number" in group
+    assert "github.run_id" in group
+    assert "github.ref" not in group
+    assert "pull_request" in str(concurrency.get("cancel-in-progress"))
+
+    commands = _run_commands(workflow)
+    # "gitleaks git --config" and not "gitleaks git": the verify step's
+    # `tar ... gitleaks` + `./.cache/gitleaks/gitleaks` adjacency would
+    # otherwise match the looser substring.
+    scans = [c for c in commands if "gitleaks git --config" in c]
+    # One scan step derives the range from the event: a trigger added later
+    # without a range hits the `*)` branch and fails instead of scanning
+    # nothing while reporting green.
+    assert len(scans) == 1, scans
+    scan = scans[0]
+    # --redact keeps a finding's secret out of the public log, and an
+    # explicit --log-opts range keeps the scan off the whole history.
+    assert "--redact" in scan, scan
+    assert "--log-opts" in scan, scan
+    # The allowlist must be passed explicitly, not left to auto-discovery.
+    assert "--config .gitleaks.toml" in scan, scan
+    assert "pull_request" in scan and "push" in scan, scan
+    # Fail closed where the range cannot be determined: a push with no
+    # 'before' SHA and any event the case does not name.
+    assert scan.count("exit 1") >= 2, scan
+    assert not any("gitleaks dir" in c for c in commands)
+
+    # The range commits must exist locally: a shallow checkout would make
+    # base..head unresolvable.
+    checkouts = [
+        step
+        for job in workflow["jobs"].values()
+        for step in job.get("steps") or []
+        if str(step.get("uses", "")).startswith("actions/checkout")
+    ]
+    assert checkouts and checkouts[0]["with"]["fetch-depth"] == 0
+
+    # The binary is pinned by version AND checksum, like the other pinned
+    # tooling in this repo: a cache-miss install downloads the release
+    # archive, an unconditional verify step re-checks the sha256 and
+    # re-extracts the binary on every run (cache hits included), and the
+    # cache key embeds the same pinned checksum so a replaced upstream asset
+    # misses the cache instead of serving a stale archive.
+    steps = {
+        step.get("name"): step
+        for job in workflow["jobs"].values()
+        for step in job.get("steps") or []
+    }
+    install_step = steps["Install gitleaks"]
+    assert "cache-hit" in str(install_step.get("if")), (
+        "the download must be skipped on a cache hit"
+    )
+    install = " ".join(install_step["run"].split())
+    assert "curl" in install
+    assert "gitleaks" in install
+    # The download retries a transient release-CDN failure instead of failing
+    # the required check on the first error, and the curl timeouts keep a
+    # stalled connection from hanging until the job timeout with no retry.
+    assert "for attempt in 1 2 3" in install
+    assert "--connect-timeout" in install
+    assert "--max-time" in install
+    version = re.search(r"/v([0-9][0-9.]*)/gitleaks_", install)
+    assert version, install
+
+    verify_step = steps["Verify gitleaks"]
+    assert "if" not in verify_step, (
+        "Verify must run on cache hits too: gating it on the install step "
+        "would let an unverified cached binary be the scan gate"
+    )
+    verify = " ".join(verify_step["run"].split())
+    assert "sha256sum -c" in verify
+    assert "tar -xzf" in verify
+    sha = re.search(r"[0-9a-f]{64}", verify)
+    assert sha, verify
+
+    # The scan must run the binary extracted from the verified archive.
+    assert "./.cache/gitleaks/gitleaks git" in scan
+
+    # Restore and save share one key embedding the pinned version and the
+    # full checksum, and the save runs only on a cache miss after a
+    # successful verify, so a bad archive is never cached.
+    restore, save = steps["Restore gitleaks"], steps["Save gitleaks cache"]
+    key = restore["with"]["key"]
+    assert save["with"]["key"] == key
+    assert version.group(1) in key
+    assert sha.group(0) in key
+    assert "cache-hit" in str(save.get("if"))
+
+
+def test_gitleaks_allowlist_stays_path_and_value_scoped() -> None:
+    config = tomllib.loads(
+        (ROOT / ".gitleaks.toml").read_text(encoding="utf-8")
+    )
+    allowlist = config["allowlist"]
+    # AND is load-bearing: with the default OR, a matching path or a matching
+    # dummy regex alone would suppress real findings. regexTarget="match" is
+    # required because generic-api-key captures a substring secret that loses
+    # the fixture's distinguishing prefix.
+    assert str(allowlist["condition"]).upper() == "AND"
+    assert allowlist["regexTarget"] == "match"
+    assert allowlist["paths"] and allowlist["regexes"]
+    # Anchored paths: an unanchored pattern would also suppress e.g.
+    # `foo/tests/x.py` or `tests/x.py.bak`. Values stay specific too - no
+    # bare wildcard that would allowlist every secret in those files.
+    assert all(p.startswith("^") and p.endswith("$") for p in allowlist["paths"])
+    assert all("*" not in p for p in allowlist["paths"]), (
+        "path entries name exact files; a wildcard would widen the allowlist"
+    )
+    assert all("tests/" in p for p in allowlist["paths"]), (
+        "the allowlist may only name test fixtures"
+    )
+    # Value entries are the exact dummy literals the fixtures use: an open
+    # character class or quantifier (e.g. `sk-live-[0-9a-f]+`) would also
+    # suppress a real key sharing the prefix.
+    assert all(
+        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~/-]*", r)
+        for r in allowlist["regexes"]
+    ), "value patterns must be exact literals, not regexes"

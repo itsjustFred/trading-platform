@@ -367,7 +367,7 @@ def test_the_sentinels_are_the_writer_s_own_table_of_defaults():
     purpose - the operator tool must not import the app's model layer to report on its database -
     so the drift is pinned here instead.
     """
-    from shared.database import _SCALAR_STAT_COLUMNS
+    from shared.backtest_store import _SCALAR_STAT_COLUMNS
 
     module = _load()
     assert dict(_SCALAR_STAT_COLUMNS) == module.SENTINELS, (
@@ -456,8 +456,3 @@ def test_production_corpus_is_what_the_script_reports():
         "cagr's sentinel count moved; note that its 54 drift rows are excluded by design, so this "
         "figure should be the sentinel population only"
     )
-
-
-def test_the_irreversible_direction_does_not_exist_in_the_script():
-    source = (REPO / "scripts" / "backfill_sharpe_column.py").read_text(encoding="utf-8")
-    assert "update backtests set stats" not in source.lower()

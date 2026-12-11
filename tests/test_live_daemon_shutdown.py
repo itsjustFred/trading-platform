@@ -40,14 +40,20 @@ from typing import Any, NamedTuple
 import pytest
 
 import live_runner.daemon as daemon
+import live_runner.daemon_supervisor as supervisor
 import live_runner.shutdown as shutdown_module
 from live_runner.base_adapter import ControlOutcome
 from live_runner.daemon_cli import EXIT_WORKER_JOIN_TIMEOUT
+from live_runner.deployments_store import (
+    get_live_deployment,
+    list_live_deployment_submission_claims,
+)
 from live_runner.kill_switch import (
     KillSwitchMode,
     KillSwitchState,
     enforce_live_kill_switch,
 )
+from live_runner.runtime import current_runtime
 from live_runner.shutdown import (
     DEFAULT_CLEANUP_TIMEOUT_SECONDS,
     DEFAULT_DRAIN_TIMEOUT_SECONDS,
@@ -63,8 +69,10 @@ from live_runner.shutdown import (
     release_twisted_reactor_threads_bounded,
 )
 from risk import TradeSignal
-from shared.database import get_live_deployment, list_live_deployment_submission_claims
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig
+from tests.conftest import sandboxed_env
+from tests.helpers.adapter import FakeLiveAdapter
 
 ACCOUNT_ID = "acc-1"
 DEPLOYMENT_ID = "22222222-2222-2222-2222-222222222222"
@@ -78,16 +86,7 @@ needs_real_signals = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(autouse=True)
-def _fresh_process_wide_coordinator(monkeypatch: pytest.MonkeyPatch) -> ShutdownCoordinator:
-    """``run_daemon`` leaves the process-wide gate closed; never leak that to other tests."""
-    fresh = ShutdownCoordinator(force_exit_fn=lambda code: pytest.fail("forced exit"))
-    monkeypatch.setattr(daemon, "_SHUTDOWN", fresh)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", fresh)
-    return fresh
-
-
-class _GateAdapter:
+class _GateAdapter(FakeLiveAdapter):
     """Broker stand-in whose order submission can be held open and observed.
 
     ``submit_order`` records its two persistence steps (the broker accepting the
@@ -218,8 +217,8 @@ class _RecordingScheduler:
 
 
 def _seed_deployment(database: Any) -> LiveDeploymentConfig:
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(
             database.LiveAccountModel(
                 id=ACCOUNT_ID, broker="ctrader", name="demo", is_demo=True
@@ -256,14 +255,11 @@ def _trade_signal() -> TradeSignal:
     )
 
 
-def _submit(adapter: _GateAdapter, deployment: LiveDeploymentConfig) -> Any:
-    return daemon._submit_normalized_discord_signal(
-        ACCOUNT_ID,
+async def _submit(adapter: _GateAdapter, deployment: LiveDeploymentConfig) -> Any:
+    return await daemon._submit_internal_strategy_signal(
         adapter,  # type: ignore[arg-type]
         deployment,
         _trade_signal(),
-        signal_timeframe="1h",
-        wait_enabled=False,
     )
 
 
@@ -595,7 +591,7 @@ def test_submit_order_with_risk_counts_itself_in_flight(
     database, _, _ = isolated_db_sandbox
     deployment = _seed_deployment(database)
     coordinator = _new_coordinator()
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     adapter = _GateAdapter()
     seen: list[int] = []
     real_submit = adapter.submit_order
@@ -608,7 +604,7 @@ def test_submit_order_with_risk_counts_itself_in_flight(
 
     async def _probe() -> tuple[int, int, int]:
         coordinator.bind(asyncio.get_running_loop())
-        live_signal = daemon._trade_signal_to_live_signal(_trade_signal(), deployment)
+        live_signal = daemon.trade_signal_to_live_signal(_trade_signal(), deployment)
         submission = asyncio.create_task(
             daemon.submit_order_with_risk(
                 adapter,  # type: ignore[arg-type]
@@ -645,9 +641,9 @@ def test_submit_order_with_risk_is_refused_on_shutdown(
     database, _, _ = isolated_db_sandbox
     deployment = _seed_deployment(database)
     coordinator = _new_coordinator()
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     adapter = _GateAdapter()
-    live_signal = daemon._trade_signal_to_live_signal(_trade_signal(), deployment)
+    live_signal = daemon.trade_signal_to_live_signal(_trade_signal(), deployment)
     coordinator.request("SIGTERM")
 
     with pytest.raises(SubmissionRefusedError, match="shutting down"):
@@ -830,9 +826,9 @@ def test_the_bounded_reactor_release_surfaces_a_failed_release(
 
 def test_idle_daemon_stops_after_the_signal_and_exits_zero(isolated_db_sandbox: Any) -> None:
     """The loops stop on the flag; no new cycle starts after the request."""
-    database, _, _ = isolated_db_sandbox
-    database.init_db()
-    coordinator = daemon._SHUTDOWN
+    _database, _, _ = isolated_db_sandbox
+    _db_core.init_db()
+    coordinator = current_runtime().shutdown
     seen: dict[str, Any] = {}
 
     async def _probe() -> int:
@@ -859,49 +855,7 @@ def test_idle_daemon_stops_after_the_signal_and_exits_zero(isolated_db_sandbox: 
     assert seen["loops"] == [], "no loop may outlive the daemon (it would start a new cycle)"
     # The gate closed behind the run: nothing may start an order any more.
     assert daemon._begin_submission() is False
-    assert daemon._SHUTDOWN.requested is True
-
-
-def test_supertrend_flip_loop_is_wired_and_stops_with_the_daemon(
-    isolated_db_sandbox: Any,
-) -> None:
-    """#168: the flip loop runs under the daemon's lifecycle.
-
-    The loop existing is not the opt-in: with no deployment carrying
-    ``settings.live_supertrend_flip`` it manages nothing (the manager's own
-    tests pin that gate). This test only proves the daemon starts the loop
-    and drains it like every other broker-touching loop.
-    """
-    database, _, _ = isolated_db_sandbox
-    database.init_db()
-    coordinator = daemon._SHUTDOWN
-    seen: dict[str, Any] = {}
-
-    async def _probe() -> int:
-        task = asyncio.get_running_loop().create_task(
-            daemon.run_daemon(
-                accounts_env=ACCOUNTS_ENV,
-                install_signal_handlers=False,
-                drain_timeout_seconds=1.0,
-                cleanup_timeout_seconds=1.0,
-            )
-        )
-        await asyncio.sleep(0.3)
-        seen["running"] = any(
-            t.get_name() == "supertrend-flip-loop" for t in asyncio.all_tasks()
-        )
-        coordinator.request("SIGTERM")
-        code = await asyncio.wait_for(task, timeout=30)
-        seen["lingering"] = [
-            t.get_name()
-            for t in asyncio.all_tasks()
-            if t.get_name() == "supertrend-flip-loop"
-        ]
-        return code
-
-    assert asyncio.run(_probe()) == EXIT_OK
-    assert seen["running"] is True
-    assert seen["lingering"] == []
+    assert current_runtime().shutdown.requested is True
 
 
 def test_gate_follows_an_injected_coordinator(isolated_db_sandbox: Any) -> None:
@@ -953,7 +907,7 @@ def test_the_drain_runs_before_the_listener_tasks_are_cancelled(
     deployment = _seed_deployment(database)
     coordinator = _new_coordinator()
     # The order path counts on the coordinator this shutdown drains on.
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     adapter = _GateAdapter()
     events: list[str] = []
 
@@ -974,12 +928,9 @@ def test_the_drain_runs_before_the_listener_tasks_are_cancelled(
         # The stop flag lands while the listener's order is half-way to the broker.
         coordinator.request("SIGTERM")
         cleanup = asyncio.create_task(
-            daemon._shutdown_cleanup(
+            supervisor.shutdown_cleanup(
                 loop_tasks=(),
                 active_listener_tasks={ACCOUNT_ID: listener},
-                active_discord_tasks={},
-                active_discord_bot_tasks={},
-                active_discord_bots={},
                 active_adapters={ACCOUNT_ID: adapter},
                 scheduler=_RecordingScheduler(),  # type: ignore[arg-type]
                 shutdown=coordinator,
@@ -1040,10 +991,10 @@ def test_a_kill_switch_sweep_in_flight_is_drained_not_cancelled(
     broker outcome unknown. It registers on the shutdown ledger, so the drain
     waits for it exactly like an order submission.
     """
-    database, _, _ = isolated_db_sandbox
-    database.init_db()
+    _database, _, _ = isolated_db_sandbox
+    _db_core.init_db()
     coordinator = _new_coordinator()
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     adapter = _KillSwitchSweepAdapter(hold_flatten=True)
     state = KillSwitchState(
         halts={ACCOUNT_ID: KillSwitchMode.FLATTEN}, readable=True
@@ -1064,12 +1015,9 @@ def test_a_kill_switch_sweep_in_flight_is_drained_not_cancelled(
         # The stop flag lands while the flatten is half-way to the broker.
         coordinator.request("SIGTERM")
         cleanup = asyncio.create_task(
-            daemon._shutdown_cleanup(
+            supervisor.shutdown_cleanup(
                 loop_tasks=(),
                 active_listener_tasks={},
-                active_discord_tasks={},
-                active_discord_bot_tasks={},
-                active_discord_bots={},
                 active_adapters={ACCOUNT_ID: adapter},
                 scheduler=_RecordingScheduler(),  # type: ignore[arg-type]
                 shutdown=coordinator,
@@ -1106,7 +1054,7 @@ def test_no_kill_switch_sweep_starts_after_the_stop_flag(
     the next readable tick, were there one) retries it.
     """
     coordinator = _new_coordinator()
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     adapter = _KillSwitchSweepAdapter()
     state = KillSwitchState(
         halts={ACCOUNT_ID: KillSwitchMode.FLATTEN}, readable=True
@@ -1142,10 +1090,10 @@ def test_the_sync_loop_starts_no_new_work_once_shutdown_is_requested(
     flag is set for this loop the iteration does nothing but sleep - the
     cleanup phases own every adapter and task from there.
     """
-    database, _, _ = isolated_db_sandbox
-    database.init_db()
+    _database, _, _ = isolated_db_sandbox
+    _db_core.init_db()
     coordinator = _new_coordinator()
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     calls: list[str] = []
 
     async def _spy_connect(*args: Any, **kwargs: Any) -> None:
@@ -1166,9 +1114,6 @@ def test_the_sync_loop_starts_no_new_work_once_shutdown_is_requested(
     monkeypatch.setattr(daemon, "_enforce_stopped_deployments", _spy_enforce)
     monkeypatch.setattr(daemon, "enforce_live_kill_switch", _spy_kill_switch)
     monkeypatch.setattr(daemon, "_run_adapter", _spy_listener)
-    monkeypatch.setattr(
-        daemon, "_run_discord_listener_with_retries", _spy_listener
-    )
 
     async def _stop_after_iteration(_seconds: float) -> None:
         raise asyncio.CancelledError
@@ -1180,7 +1125,6 @@ def test_the_sync_loop_starts_no_new_work_once_shutdown_is_requested(
         coordinator.request("SIGTERM")
         with pytest.raises(asyncio.CancelledError):
             await daemon.sync_deployments_loop(
-                {},
                 {},
                 {},
                 accounts_env=Path("/nonexistent/accounts.env"),
@@ -1205,10 +1149,10 @@ def test_a_dropped_exit_is_logged_as_an_error_that_the_position_stays_open(
     database, _, _ = isolated_db_sandbox
     deployment = _seed_deployment(database)
     coordinator = _new_coordinator()
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     coordinator.request("SIGTERM")
     adapter = _GateAdapter()
-    live_signal = daemon._trade_signal_to_live_signal(_trade_signal(), deployment)
+    live_signal = daemon.trade_signal_to_live_signal(_trade_signal(), deployment)
 
     async def _prepared(*_args: Any, **_kwargs: Any) -> tuple[Any, float]:
         return live_signal, 1.0
@@ -1265,12 +1209,9 @@ def test_one_hung_adapter_disconnect_does_not_leave_the_others_connected() -> No
     async def _probe() -> tuple[bool, dict[str, Any]]:
         coordinator.bind(asyncio.get_running_loop())
         active: dict[str, Any] = {"acc-hung": hung, "acc-ok": healthy}
-        ok = await daemon._shutdown_cleanup(
+        ok = await supervisor.shutdown_cleanup(
             loop_tasks=(),
             active_listener_tasks={},
-            active_discord_tasks={},
-            active_discord_bot_tasks={},
-            active_discord_bots={},
             active_adapters=active,
             scheduler=_RecordingScheduler(),  # type: ignore[arg-type]
             shutdown=coordinator,
@@ -1293,12 +1234,9 @@ def test_a_failed_adapter_disconnect_is_a_failed_phase() -> None:
 
     async def _probe() -> bool:
         coordinator.bind(asyncio.get_running_loop())
-        return await daemon._shutdown_cleanup(
+        return await supervisor.shutdown_cleanup(
             loop_tasks=(),
             active_listener_tasks={},
-            active_discord_tasks={},
-            active_discord_bot_tasks={},
-            active_discord_bots={},
             active_adapters={"acc-1": adapter},
             scheduler=_RecordingScheduler(),  # type: ignore[arg-type]
             shutdown=coordinator,
@@ -1332,12 +1270,9 @@ def test_cleanup_closes_connections_and_never_touches_broker_orders(
         listener = asyncio.create_task(_listener())
         await asyncio.sleep(0)
         active_adapters: dict[str, Any] = {ACCOUNT_ID: adapter}
-        ok = await daemon._shutdown_cleanup(
+        ok = await supervisor.shutdown_cleanup(
             loop_tasks=(),
             active_listener_tasks={ACCOUNT_ID: listener},
-            active_discord_tasks={},
-            active_discord_bot_tasks={},
-            active_discord_bots={},
             active_adapters=active_adapters,
             scheduler=scheduler,  # type: ignore[arg-type]
             shutdown=coordinator,
@@ -1364,7 +1299,7 @@ def test_a_failed_cleanup_phase_logs_its_traceback(
         raise RuntimeError("scheduler exploded")
 
     async def _probe() -> bool:
-        return await daemon._bounded(_boom(), timeout=1.0, phase="stop_scheduler")
+        return await supervisor.bounded_phase(_boom(), timeout=1.0, phase="stop_scheduler")
 
     with caplog.at_level("ERROR"):
         assert asyncio.run(_probe()) is False
@@ -1384,7 +1319,7 @@ def test_a_timed_out_cleanup_phase_is_reported_false_and_cancelled() -> None:
             raise
 
     async def _probe() -> bool:
-        return await daemon._bounded(_hang(), timeout=0.05, phase="stop_scheduler")
+        return await supervisor.bounded_phase(_hang(), timeout=0.05, phase="stop_scheduler")
 
     assert asyncio.run(_probe()) is False
     assert cancelled == [True]
@@ -1400,12 +1335,9 @@ def test_cleanup_reports_a_phase_that_fails_but_still_runs_the_rest() -> None:
 
     async def _probe() -> bool:
         coordinator.bind(asyncio.get_running_loop())
-        return await daemon._shutdown_cleanup(
+        return await supervisor.shutdown_cleanup(
             loop_tasks=(),
             active_listener_tasks={},
-            active_discord_tasks={},
-            active_discord_bot_tasks={},
-            active_discord_bots={},
             active_adapters={ACCOUNT_ID: adapter},
             scheduler=_BrokenScheduler(),  # type: ignore[arg-type]
             shutdown=coordinator,
@@ -1453,19 +1385,19 @@ def test_a_drain_that_times_out_exits_non_zero_and_keeps_the_lease(
 
 def test_process_wide_gate_is_restored_after_each_run(isolated_db_sandbox: Any) -> None:
     """A later run with the default coordinator must not inherit an injected one."""
-    database, _, _ = isolated_db_sandbox
-    database.init_db()
+    _database, _, _ = isolated_db_sandbox
+    _db_core.init_db()
     coordinator = _new_coordinator()
 
     async def _probe() -> None:
         task = asyncio.get_running_loop().create_task(_run_daemon(coordinator))
         await asyncio.sleep(0.2)
-        assert daemon._ACTIVE_SHUTDOWN is coordinator
+        assert current_runtime().active_shutdown is coordinator
         coordinator.request("SIGTERM")
         await asyncio.wait_for(task, timeout=30)
 
     asyncio.run(_probe())
-    assert daemon._ACTIVE_SHUTDOWN is daemon._SHUTDOWN
+    assert current_runtime().active_shutdown is current_runtime().shutdown
 
 
 @needs_real_signals
@@ -1473,8 +1405,7 @@ def test_real_sigterm_to_a_daemon_process_exits_cleanly(tmp_path: Path) -> None:
     """End to end through ``main()``: handler install, wake-up, exit code, logs."""
     data_dir = tmp_path / "data"
     data_dir.mkdir()
-    env = dict(os.environ)
-    env.update(
+    env = sandboxed_env(
         DATA_DIR=str(data_dir),
         LOG_DIR=str(tmp_path / "logs"),
         PYTHONPATH=str(Path(__file__).resolve().parents[1]),
@@ -1608,8 +1539,7 @@ def test_the_exit_path_survives_a_task_that_ignores_every_cancel(
     """
     data_dir = tmp_path / "data"
     data_dir.mkdir()
-    env = dict(os.environ)
-    env.update(
+    env = sandboxed_env(
         DATA_DIR=str(data_dir),
         LOG_DIR=str(tmp_path / "logs"),
         PYTHONPATH=str(Path(__file__).resolve().parents[1]),
@@ -1760,8 +1690,7 @@ def _run_the_cooperative_worker_program(tmp_path: Path, *, crash: bool) -> _Work
     data_dir = tmp_path / "data"
     data_dir.mkdir(exist_ok=True)
     marker = tmp_path / "worker-finished"
-    env = dict(os.environ)
-    env.update(
+    env = sandboxed_env(
         DATA_DIR=str(data_dir),
         LOG_DIR=str(tmp_path / "logs"),
         PYTHONPATH=str(Path(__file__).resolve().parents[1]),
@@ -1969,8 +1898,8 @@ def test_main_forces_the_exit_when_the_reactor_release_was_abandoned(
     abandoned: list[bool] = []
 
     async def _fake_run_daemon(**_kwargs: Any) -> int:
-        daemon._SHUTDOWN.note_abandoned_reactor_release()
-        abandoned.append(daemon._SHUTDOWN.reactor_release_abandoned)
+        current_runtime().shutdown.note_abandoned_reactor_release()
+        abandoned.append(current_runtime().shutdown.reactor_release_abandoned)
         return EXIT_CLEANUP_TIMEOUT
 
     monkeypatch.setattr(daemon, "run_daemon", _fake_run_daemon)
@@ -2199,12 +2128,9 @@ def test_a_loop_task_that_ignores_its_cancel_cannot_hold_the_shutdown(
         loop_task = asyncio.create_task(_wedged_loop(), name="wedged-loop")
         await asyncio.sleep(0)
         started = time.monotonic()
-        ok = await daemon._shutdown_cleanup(
+        ok = await supervisor.shutdown_cleanup(
             loop_tasks=(loop_task,),
             active_listener_tasks={},
-            active_discord_tasks={},
-            active_discord_bot_tasks={},
-            active_discord_bots={},
             active_adapters={},
             scheduler=_RecordingScheduler(),  # type: ignore[arg-type]
             shutdown=coordinator,
@@ -2255,7 +2181,7 @@ def test_a_cleanup_phase_that_ignores_its_cancel_cannot_hold_the_shutdown(
 
     async def _probe() -> tuple[bool, float]:
         started = time.monotonic()
-        ok = await daemon._bounded(_wedged(), timeout=0.05, phase="stop_scheduler")
+        ok = await supervisor.bounded_phase(_wedged(), timeout=0.05, phase="stop_scheduler")
         return ok, time.monotonic() - started
 
     with caplog.at_level("ERROR"):
@@ -2285,8 +2211,8 @@ def test_a_listener_that_crashes_while_being_cancelled_fails_the_phase() -> None
     async def _probe() -> bool:
         task = asyncio.create_task(_crashing_listener())
         await asyncio.sleep(0)
-        return await daemon._bounded(
-            daemon._cancel_and_wait([task], timeout=5.0),
+        return await supervisor.bounded_phase(
+            supervisor.cancel_and_wait([task], timeout=5.0),
             timeout=5.0,
             phase="cancel_listeners",
         )
@@ -2326,12 +2252,9 @@ def test_a_reactor_release_that_never_returns_cannot_hold_the_shutdown(
     async def _probe() -> tuple[bool, float]:
         coordinator.bind(asyncio.get_running_loop())
         started = time.monotonic()
-        ok = await daemon._shutdown_cleanup(
+        ok = await supervisor.shutdown_cleanup(
             loop_tasks=(),
             active_listener_tasks={},
-            active_discord_tasks={},
-            active_discord_bot_tasks={},
-            active_discord_bots={},
             active_adapters={},
             scheduler=_RecordingScheduler(),  # type: ignore[arg-type]
             shutdown=coordinator,
@@ -2423,3 +2346,327 @@ def test_the_exit_codes_are_the_values_the_service_manager_sees() -> None:
     # sees a crash start reporting anything else.
     assert EXIT_CRASH == 1
     assert EXIT_CRASH != EXIT_OK
+
+
+# ─── the loop_tasks roster: every broker mutation sits on the shutdown ledger ───
+#
+# ``_run_daemon_locked`` builds ``loop_tasks`` from eight loop factories. The
+# shutdown drain only knows about broker work that registered on the ledger
+# (``ShutdownCoordinator.begin_submission`` via ``daemon._broker_mutation`` or
+# the submission chokepoint's ``_begin_submission``): a loop that mutates a
+# broker order outside it can be cancelled mid-request and the daemon can
+# never say whether the broker applied it. This test runs the real roster
+# wiring with every loop stubbed by a recorder and asserts the classification:
+
+#   * loops that take a ``mutation_gate`` must receive ``daemon._broker_mutation``
+#     itself, and entering that gate inside the run must move the injected
+#     coordinator's in-flight count (the ledger the drain waits on);
+#   * ``sync_deployments_loop`` takes no gate parameter - its broker mutations
+#     (STOPPED enforcement, the kill-switch sweep, submissions) register on the
+#     ledger inside the loop - pinned by source so a refactor cannot drop it
+#     silently;
+#   * the balance poller takes no gate parameter either, but it is NOT
+#     read-only: its tripped-loss-breaker pending-entry cancel is a broker
+#     mutation registered on the ledger inside
+#     ``_cancel_pending_entries_for_tripped_loss_breakers`` - pinned by
+#     source the same way;
+#   * the remaining loops are read-only (service sync, commission backfill,
+#     broker reconciliation) and must not grow a gate they do not need.
+
+
+def test_the_loop_roster_puts_every_broker_mutation_on_the_shutdown_ledger(
+    isolated_db_sandbox: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inspect
+
+    _database, _, _ = isolated_db_sandbox
+    _db_core.init_db()
+    coordinator = _new_coordinator()
+    captured: dict[str, dict[str, Any]] = {}
+    ledger: dict[str, dict[str, Any]] = {}
+
+    def _recorder(name: str) -> Any:
+        def _spy(*args: Any, **kwargs: Any) -> Any:
+            captured[name] = dict(kwargs)
+            # ``run_trailing_stops_loop`` takes no gate parameter: the daemon
+            # hands ``_broker_mutation`` to the ``LiveTrailingStopManager`` it
+            # constructs, so the gate under test lives on that first argument.
+            gate = kwargs.get("mutation_gate")
+            if gate is None and args:
+                gate = getattr(args[0], "_mutation_gate", None)
+
+            async def _coro() -> None:
+                if gate is None:
+                    return
+                async with gate() as may_mutate:
+                    ledger[name] = {
+                        "may_mutate": may_mutate,
+                        "inflight": coordinator.inflight,
+                    }
+
+            return _coro()
+
+        return _spy
+
+    class _Scheduler:
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+    def _no_thread_call(*_args: Any, **_kwargs: Any) -> list[Any]:
+        return []
+
+    def _balance_poller(*_args: Any, **_kwargs: Any) -> Any:
+        captured["balance_poller"] = {}
+
+        async def _coro() -> None:
+            return None
+
+        return asyncio.ensure_future(_coro())
+
+    monkeypatch.setattr(daemon, "_recover_failed_services", _no_thread_call)
+    monkeypatch.setattr(daemon, "ServiceScheduler", _Scheduler)
+    monkeypatch.setattr(
+        daemon, "sync_deployments_loop", _recorder("sync_deployments_loop")
+    )
+    monkeypatch.setattr(
+        supervisor, "sync_services_loop", _recorder("sync_services_loop")
+    )
+    monkeypatch.setattr(daemon, "_start_balance_poller", _balance_poller)
+    monkeypatch.setattr(
+        daemon, "run_trailing_stops_loop", _recorder("run_trailing_stops_loop")
+    )
+    monkeypatch.setattr(
+        daemon, "_backfill_commissions_loop", _recorder("_backfill_commissions_loop")
+    )
+    monkeypatch.setattr(
+        daemon,
+        "run_broker_reconciliation_loop",
+        _recorder("run_broker_reconciliation_loop"),
+    )
+    monkeypatch.setattr(
+        daemon, "run_internal_strategy_loop", _recorder("run_internal_strategy_loop")
+    )
+    monkeypatch.setattr(
+        daemon,
+        "run_protective_stop_maintenance_loop",
+        _recorder("run_protective_stop_maintenance_loop"),
+    )
+
+    code = asyncio.run(_run_daemon(coordinator))
+
+    assert code == EXIT_OK
+    assert set(captured) == {
+        "sync_deployments_loop",
+        "sync_services_loop",
+        "balance_poller",
+        "run_trailing_stops_loop",
+        "_backfill_commissions_loop",
+        "run_broker_reconciliation_loop",
+        "run_internal_strategy_loop",
+        "run_protective_stop_maintenance_loop",
+    }
+
+    # Every loop whose work can mutate a broker order was handed the daemon's
+    # ledger gate itself - not a look-alike - and the gate really registers on
+    # the coordinator this run drains. The trailing loop's gate rides on the
+    # ``LiveTrailingStopManager`` it is constructed with, so it is checked
+    # through ``ledger`` (the probe entered it) rather than ``captured``.
+    for name in (
+        "run_trailing_stops_loop",
+        "run_internal_strategy_loop",
+        "run_protective_stop_maintenance_loop",
+    ):
+        assert ledger[name]["may_mutate"] is True, name
+        assert ledger[name]["inflight"] >= 1, (
+            f"{name}: the gate did not register in-flight broker work"
+        )
+    assert (
+        captured["run_internal_strategy_loop"].get("mutation_gate")
+        is daemon._broker_mutation
+    )
+    assert (
+        captured["run_protective_stop_maintenance_loop"].get("mutation_gate")
+        is daemon._broker_mutation
+    )
+
+    # The deployment sync registers inside the loop instead of taking a gate:
+    # its STOPPED enforcement and kill-switch sweep must keep routing through
+    # ``_broker_mutation``.
+    assert "_broker_mutation" in inspect.getsource(daemon.sync_deployments_loop)
+    assert "_broker_mutation" in inspect.getsource(daemon._enforce_stopped_deployments)
+    assert "mutation_gate" not in captured["sync_deployments_loop"]
+
+    # The balance poller is not read-only either: the only broker mutation on
+    # its path is the tripped-loss-breaker pending-entry cancel, which must
+    # keep registering on the ledger. Pin both links of that path - the poll
+    # reaching the sweep and the sweep sitting under ``_broker_mutation`` -
+    # so a refactor cannot silently ungate it the way the roster probe
+    # (which only sees a ``mutation_gate`` kwarg) cannot.
+    assert "_cancel_pending_entries_for_tripped_loss_breakers" in inspect.getsource(
+        daemon._poll_adapter_balance
+    )
+    assert "_broker_mutation" in inspect.getsource(
+        daemon._cancel_pending_entries_for_tripped_loss_breakers
+    )
+    assert "mutation_gate" not in captured["balance_poller"]
+
+    # Read-only loops take no gate; none of them may grow broker mutations
+    # without also joining this roster's gated set above.
+    for name in (
+        "sync_services_loop",
+        "_backfill_commissions_loop",
+        "run_broker_reconciliation_loop",
+    ):
+        assert "mutation_gate" not in captured[name], name
+
+
+def test_every_runner_cancel_orders_call_sits_on_the_shutdown_ledger() -> None:
+    """AST pin (#624): every ``cancel_orders`` broker call in
+    ``live_runner/internal_strategy_runner.py`` must run inside the
+    shutdown ledger's mutation gate or the submission chokepoint.
+
+    ``sweep_pending_entry_cancels`` counts as a broker call too: it reaches
+    ``adapter.cancel_orders`` through ``kill_switch._cancel_pending_symbol_group``
+    without a ``cancel_orders`` node of its own in this file, so a new direct
+    call outside the gate would slip past a ``cancel_orders``-only scan.
+
+    "Inside the gate" means an ``async with _mutation_gate_or_admit(...)``
+    ancestor. The one exception is the ``_cancel`` closure inside
+    ``_cancel_pending_refs``: its broker call cannot sit inside the ``with``
+    lexically, so the pin instead requires every ``_cancel()`` invocation in
+    that function to be either inside the gate or inside the
+    ``order_lock_held`` branch — the shape the daemon's submission section
+    (already on the ledger via ``_begin_submission``) takes. A new cancel
+    path added without one of those wrappers fails here rather than reaching
+    the broker mid-drain.
+
+    The scan is lexical, not semantic: gate depth is not reset inside a
+    nested ``def``, a call on the gate's refused branch still counts as
+    gated, and any callable named ``_cancel`` inside ``_cancel_pending_refs``
+    is exempt — it pins source shape, and a deliberately obfuscated bypass
+    is out of scope.
+    """
+    import ast
+
+    import live_runner.internal_strategy_runner as runner_module
+
+    tree = ast.parse(Path(runner_module.__file__).read_text())
+
+    class _Scan(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.funcs: list[str] = []
+            self.gate_depth = 0
+            self.lock_held_depth = 0
+            self.cancel_sites: list[dict[str, Any]] = []
+            self.sweep_sites: list[dict[str, Any]] = []
+            self.closure_calls: list[dict[str, Any]] = []
+
+        @staticmethod
+        def _callee_name(func: ast.expr) -> str | None:
+            if isinstance(func, ast.Attribute):
+                return func.attr
+            if isinstance(func, ast.Name):
+                return func.id
+            return None
+
+        def _context(self, node: ast.AST) -> dict[str, Any]:
+            return {
+                "funcs": list(self.funcs),
+                "gate": self.gate_depth > 0,
+                "lock_held": self.lock_held_depth > 0,
+                "line": getattr(node, "lineno", -1),
+            }
+
+        def _visit_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            self.funcs.append(node.name)
+            self.generic_visit(node)
+            self.funcs.pop()
+
+        visit_FunctionDef = _visit_func
+        visit_AsyncFunctionDef = _visit_func
+
+        def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
+            gated = any(
+                isinstance(item.context_expr, ast.Call)
+                and isinstance(item.context_expr.func, ast.Name)
+                and item.context_expr.func.id == "_mutation_gate_or_admit"
+                for item in node.items
+            )
+            if gated:
+                self.gate_depth += 1
+            self.generic_visit(node)
+            if gated:
+                self.gate_depth -= 1
+
+        def visit_If(self, node: ast.If) -> None:
+            held = (
+                isinstance(node.test, ast.Name)
+                and node.test.id == "order_lock_held"
+            )
+            if held:
+                self.lock_held_depth += 1
+            for stmt in node.body:
+                self.visit(stmt)
+            if held:
+                self.lock_held_depth -= 1
+            for stmt in node.orelse:
+                self.visit(stmt)
+
+        def visit_Call(self, node: ast.Call) -> None:
+            name = self._callee_name(node.func)
+            if name == "cancel_orders":
+                self.cancel_sites.append(self._context(node))
+            elif name == "sweep_pending_entry_cancels":
+                self.sweep_sites.append(self._context(node))
+            elif name == "_cancel":
+                self.closure_calls.append(self._context(node))
+            self.generic_visit(node)
+
+    scan = _Scan()
+    scan.visit(tree)
+
+    # The pin must actually see the known sites, not pass vacuously.
+    enclosing = {site["funcs"][-1] for site in scan.cancel_sites}
+    assert {"_cancel_working_entry_orders", "_cancel"} <= enclosing, (
+        f"expected cancel_orders sites inside "
+        f"_cancel_working_entry_orders and _cancel_pending_refs' _cancel "
+        f"closure; found {sorted(enclosing)}"
+    )
+    # ``sweep_pending_entry_cancels`` sites must sit inside the gate too -
+    # the account lock the sweep takes itself is not the shutdown ledger.
+    sweep_enclosing = {site["funcs"][-1] for site in scan.sweep_sites}
+    assert "_sweep_pending_cancels_on_ledger" in sweep_enclosing, (
+        f"expected a sweep_pending_entry_cancels site inside "
+        f"_sweep_pending_cancels_on_ledger; found {sorted(sweep_enclosing)}"
+    )
+    for site in scan.sweep_sites:
+        assert site["gate"], (
+            f"sweep_pending_entry_cancels at line {site['line']} is outside "
+            "the mutation gate"
+        )
+    for site in scan.cancel_sites:
+        if site["gate"]:
+            continue
+        assert site["funcs"][-2:] == ["_cancel_pending_refs", "_cancel"], (
+            f"cancel_orders at line {site['line']} is outside the mutation "
+            "gate and outside _cancel_pending_refs' chokepoint path"
+        )
+
+    # Every _cancel() invocation in _cancel_pending_refs must be on the
+    # ledger: inside the gate, or inside the order_lock_held branch the
+    # submission chokepoint already covers.
+    invocations = [
+        call
+        for call in scan.closure_calls
+        if call["funcs"] and call["funcs"][-1] == "_cancel_pending_refs"
+    ]
+    assert invocations, "expected the _cancel() invocations in _cancel_pending_refs"
+    for call in invocations:
+        assert call["gate"] or call["lock_held"], (
+            f"_cancel() at line {call['line']} runs outside both the "
+            "mutation gate and the order_lock_held submission-chokepoint "
+            "branch"
+        )

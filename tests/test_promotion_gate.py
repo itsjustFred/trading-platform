@@ -209,6 +209,16 @@ def strategy_deployment(name: str = STRATEGY_NAME, **overrides: Any) -> LiveDepl
         "settings": {"risk_per_trade_pct": 0.01},
     }
     values.update(overrides)
+    sources = {str(values.get("signal_source") or "").lower(),
+               str(values.get("signal_source_type") or "").lower()}
+    if "discord" in sources:
+        # Discord ingestion is retired: the source only exists on stored rows,
+        # which load through the stored-row path the DB read uses.
+        from shared.models import STORED_ROW_CONTEXT
+
+        return LiveDeploymentConfig.model_validate(
+            values, context={STORED_ROW_CONTEXT: True}
+        )
     return LiveDeploymentConfig(**values)
 
 
@@ -237,6 +247,56 @@ def promote_ramjet_bot(evidence_dir: Path | None = None) -> Any:
         root=target.root,
     )
     return target
+
+
+def test_strategy_target_rejects_reserved_aux_dir_name(tmp_path: Path) -> None:
+    """A deployment naming a reserved aux dir must not resolve to its file.
+
+    Discovery ignores ``strategies/<aux>/`` material, so promotion must refuse
+    the same names instead of loading code the registry would never list.
+    """
+    from live_runner.promotion import PromotionTargetError, strategy_target
+
+    root = tmp_path / "strategies"
+    reserved = root / "reference"
+    reserved.mkdir(parents=True)
+    (reserved / "reference.py").write_text(STRATEGY_SOURCE, encoding="utf-8")
+
+    with pytest.raises(PromotionTargetError, match="reserved"):
+        strategy_target("reference", strategies_dir=root)
+
+
+def test_strategy_target_rejects_symlinked_strategy_dir(tmp_path: Path) -> None:
+    """A strategy dir symlinked outside the tree must not be promoted.
+
+    Discovery resolves candidates and skips anything escaping the strategies
+    tree; promotion must apply the same containment before loading code.
+    """
+    from live_runner.promotion import PromotionTargetError, strategy_target
+
+    root = tmp_path / "strategies"
+    root.mkdir()
+    outside = tmp_path / "outside" / "evil"
+    outside.mkdir(parents=True)
+    (outside / "evil.py").write_text(STRATEGY_SOURCE, encoding="utf-8")
+    (root / "evil").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(PromotionTargetError, match="strategies tree"):
+        strategy_target("evil", strategies_dir=root)
+
+
+def test_strategy_target_rejects_dir_symlinked_into_aux_dir(tmp_path: Path) -> None:
+    """A strategy dir aliasing auxiliary material must not be promoted."""
+    from live_runner.promotion import PromotionTargetError, strategy_target
+
+    root = tmp_path / "strategies"
+    aux = root / "foo" / "reference"
+    aux.mkdir(parents=True)
+    (aux / "sneaky.py").write_text(STRATEGY_SOURCE, encoding="utf-8")
+    (root / "sneaky").symlink_to(aux, target_is_directory=True)
+
+    with pytest.raises(PromotionTargetError, match="auxiliary"):
+        strategy_target("sneaky", strategies_dir=root)
 
 
 def use_strategies_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -938,13 +998,14 @@ def test_editing_a_processor_parent_package_init_makes_the_bot_experimental(
         enforce_promotion_gate(ramjet_deployment(), real_money=True)
 
 
-def test_the_daemon_and_the_gate_resolve_the_same_processor() -> None:
-    from live_runner.daemon import _deployment_signal_processor_name
+def test_the_gate_and_the_model_resolve_the_same_processor() -> None:
+    """The promotion gate and the deployment model share one processor resolver:
+    the daemon's Discord dispatch that used to hold a second copy is gone."""
     from live_runner.promotion import deployment_signal_processor_name
 
     deployment = strategy_deployment(settings={"signal_processor": " RamJet "})
-    assert _deployment_signal_processor_name(deployment) == "ramjet"
     assert deployment_signal_processor_name(deployment) == "ramjet"
+    assert deployment.signal_processor_name == "ramjet"
 
 
 # --------------------------------------------------------------------------- #

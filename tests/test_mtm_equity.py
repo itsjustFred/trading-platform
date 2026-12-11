@@ -6,7 +6,7 @@ drawdown of an open position was invisible (a 40 % crash inside one long hold
 reported ``max_drawdown_pct == 0``). Sizing is a separate concern and stays on
 realized cash (``tests/test_engine_behavior.py::TestSizingEquityExcludesUnrealizedPnl``).
 Only the native adapter is re-scoped: vectorbt, pynecore and the signal replay
-are frozen (ADR ``docs/adr/0001-native-single-strategy-engine.md``) and keep
+are frozen (ADR ``docs/adr/0002-native-single-strategy-engine.md``) and keep
 their existing realized-only curves until they are removed.
 
 Layout:
@@ -16,7 +16,7 @@ Layout:
 * ``TestStats*`` - ``compute_stats`` on the MTM curve vs the realized balance.
 * ``TestEnginePaths`` - the native adapter (single + multi symbol) on the same
   40 % mid-hold crash fixture. The frozen engines (vectorbt, pynecore, signal
-  replay) keep their realized-only curves per ADR 0001 and are not covered
+  replay) keep their realized-only curves per ADR 0002 and are not covered
   here.
 * ``TestPublishedDailySeries`` - ``stats.daily_returns`` / ``daily_equity_curve``
   describe the same equity path as the persisted curve.
@@ -44,6 +44,7 @@ from runner.engines.mtm_equity import (
 from runner.engines.native_adapter import NativeAdapter
 from runner.stats import compute_stats, compute_stats_for_result
 from shared.models import EquityPoint, Trade, TradeExit
+from tests.builders import make_backtest_config
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
@@ -276,6 +277,49 @@ class TestBuilderThinning:
         # after the exit at bar 3 equity sits at its peak: only the end points remain
         assert [i for i in range(3, 20) if _stamps(20)[i] in times] == [3, 19]
 
+    def test_thin_false_keeps_the_utc_midnight_point_the_daily_rebase_needs(self):
+        # #603: the account loss breaker replays this curve and re-bases its
+        # daily baseline on the FIRST observation of each UTC day. A flat
+        # at-peak run is thinned to its end points (above), which would drop
+        # every UTC midnight inside the run and delay the re-base — and with
+        # it the daily latch reset — to wherever the flat run ends. The
+        # breaker's ``thin=False`` view must keep every bar (and so the
+        # midnight boundary) of a run that never trades.
+        n = 72  # three UTC days of hourly bars
+        stamps = _stamps(n, "h")
+        closes = {"AAA": pd.Series(100.0, index=stamps)}
+        thinned, _ = build_mark_to_market_curve(
+            [], closes, CAPITAL, start_time=stamps[0].isoformat()
+        )
+        full, _ = build_mark_to_market_curve(
+            [], closes, CAPITAL, start_time=stamps[0].isoformat(), thin=False
+        )
+        midnight = pd.Timestamp("2024-01-02T00:00:00+00:00")
+        assert midnight not in {pd.Timestamp(p.time) for p in thinned}
+        assert midnight in {pd.Timestamp(p.time) for p in full}
+        assert len(full) == n
+
+    def test_thinning_boundary_with_exactly_two_points(self):
+        # Boundary pin for the thinning condition: a 2-point grid has no
+        # interior point to drop, so it must come through unthinned; a flat
+        # 3-point grid thins to its end points. (``> 2`` vs ``>= 2`` is
+        # behaviourally equivalent here, so this is an edge-case pin rather
+        # than a mutation kill.)
+        closes = {"AAA": _closes([100.0, 100.0], "D")}
+        curve, _ = build_mark_to_market_curve(
+            [], closes, CAPITAL, start_time=_stamps(2, "D")[0].isoformat()
+        )
+        assert len(curve) == 2  # No thinning for 2-point grid
+        # Now verify that the condition `len(grid) > 2` correctly prevents thinning
+        # by checking that with 3 points, thinning DOES occur for flat runs
+        closes3 = {"AAA": _closes([100.0, 100.0, 100.0], "D")}
+        curve3, _ = build_mark_to_market_curve(
+            [], closes3, CAPITAL, start_time=_stamps(3, "D")[0].isoformat()
+        )
+        # 3 flat points -> thinned to 2 (first and last)
+        assert len(curve3) == 2
+
+
 
 class TestBuilderNaNCloses:
     def test_nan_close_mid_hold_carries_the_last_valid_mark(self):
@@ -462,9 +506,11 @@ def generate_signals(df, params):
 
 
 def _write_symbol(data_dir: Path, symbol: str, frame: pd.DataFrame, timeframe: str = "1d") -> None:
-    target = data_dir / "ohlcv" / "test_source" / "equities" / symbol
-    target.mkdir(parents=True, exist_ok=True)
-    frame.to_parquet(target / f"{timeframe}.parquet", index=False)
+    from shared import ohlcv_store
+
+    ohlcv_store.write_frame(
+        data_dir, "test_source", symbol, timeframe, frame, asset_class="equities"
+    )
 
 
 
@@ -476,7 +522,7 @@ def _strategy(tmp_path: Path) -> Path:
 
 
 def _config(tmp_path: Path, symbols: list[str]) -> BacktestConfig:
-    return BacktestConfig(
+    return make_backtest_config(
         strategy_name="hold_through_crash",
         symbols=symbols,
         timeframe="1d",

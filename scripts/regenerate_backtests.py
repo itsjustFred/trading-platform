@@ -15,6 +15,10 @@ The previous corpus is destroyed in the process, so the script is guarded:
   previous corpus is restored automatically, so a failing batch can never leave
   the repository without historical results. Use
   ``scripts.regenerate_backtests.restore_backups`` to restore a backup manually.
+- A strategy whose ``STRATEGY_META.parameters`` declares its own cost model is
+  refused during planning — before the snapshot and purge — because the
+  gross-parity override (``fees='zero'``/``slippage='none'``) would otherwise
+  silently discard that declaration.
 
 Usage:
     python -m scripts.regenerate_backtests                     # dry run (default)
@@ -26,7 +30,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 import shutil
 import sqlite3
 from dataclasses import dataclass, field
@@ -34,18 +37,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-import pandas as pd
-import pyarrow.parquet as pq
 from dotenv import load_dotenv
 from pydantic import ValidationError
 from sqlalchemy import delete
-from sqlalchemy.engine import make_url
 
 # isort: split
 
 # --- import-origin guard ---
 # `shared` must resolve to this checkout, not the installed package. The mechanism lives in
-# scripts/_import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
+# scripts/import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
 # the repo root, which would repair `import shared` and defeat the guard - so a direct run is
 # refused (exit 2) instead of mutating another tree's schema. See
 # tests/test_script_import_origin.py; run as:
@@ -56,7 +56,7 @@ from pathlib import Path as _path
 _scripts_dir = str(_path(__file__).resolve().parent)
 if _scripts_dir not in _sys.path:
     _sys.path.insert(0, _scripts_dir)
-import _import_origin as _guard
+import import_origin as _guard
 
 _guard.ensure_own_checkout("regenerate_backtests")
 # --- end import-origin guard ---
@@ -66,18 +66,26 @@ _guard.ensure_own_checkout("regenerate_backtests")
 # dropping it would take this script off the roster and out of the gate that keeps it alive.
 import shared  # noqa: F401
 from runner.cli import get_engine
-from runner.engines.base import BacktestConfig, resolve_strategy_parameters
-from runner.engines.contract import default_signal_exit_fill_for_engine
+from runner.engines.base import resolve_strategy_parameters
+from runner.fees import (
+    FEE_MODEL_PARAM_KEY,
+    FEE_RATE_PARAM_KEYS,
+    FEES_PARAM_KEY,
+    fee_declared,
+)
+from runner.run_request import EngineRunRequest, build_backtest_config
+from runner.slippage import SLIPPAGE_COST_PARAM_KEYS, slippage_declared
 from runner.stats import compute_stats_for_result
-from shared.database import (
+from shared import backtest_store, ohlcv_store
+from shared.backtest_store import BACKTESTS_DIR, backtests_dir_for_data_dir
+from shared.db import core as _db_core
+from shared.db.core import DB_FILENAME, get_session, init_db
+from shared.db.models import (
     BacktestRecord,
     DrawingRecord,
     EquityPoint,
     IndicatorRecord,
     TradeRecord,
-    get_session,
-    init_db,
-    save_result_to_sqlite,
 )
 from shared.models import StrategyType
 from shared.strategy_registry import (
@@ -96,9 +104,7 @@ DATA_DIR = (
     if _data_dir_env
     else (PROJECT_ROOT / "data").resolve()
 )
-BACKTESTS_DIR = DATA_DIR / "backtests"
 TIMEFRAME_PRIORITY = ["1h", "4h", "1d", "15m", "5m", "30m", "1m"]
-TIMEFRAME_PATTERN = re.compile(r"^(?:tick|s1|mn1|\d+[smhdw])$", re.IGNORECASE)
 
 _SQLITE_BACKUP_TABLES = (
     "backtests",
@@ -109,46 +115,14 @@ _SQLITE_BACKUP_TABLES = (
 )
 
 
-def _looks_like_timeframe(value: str) -> bool:
-    return bool(TIMEFRAME_PATTERN.match(str(value or "").strip().lower()))
-
-
-def _parse_symbol_timeframe(parquet_path: Path, ohlcv_root: Path) -> tuple[str, str] | None:
-    try:
-        rel = parquet_path.relative_to(ohlcv_root)
-    except ValueError:
-        return None
-    parts = rel.parts
-    if len(parts) < 4:
-        return None
-
-    stem = parquet_path.stem
-    if len(parts) >= 5:
-        symbol = parts[-2]
-        timeframe = stem if _looks_like_timeframe(stem) else "1d"
-        return symbol.upper(), timeframe.lower()
-
-    if _looks_like_timeframe(stem):
-        symbol = parts[-2]
-        timeframe = stem
-        return symbol.upper(), timeframe.lower()
-
-    return stem.upper(), "1d"
-
-
 def _build_symbol_index(data_dir: Path) -> dict[str, dict[str, list[Path]]]:
-    ohlcv_root = data_dir / "ohlcv"
     index: dict[str, dict[str, list[Path]]] = {}
-    if not ohlcv_root.exists():
-        return index
-
-    for parquet_path in sorted(ohlcv_root.rglob("*.parquet")):
-        parsed = _parse_symbol_timeframe(parquet_path, ohlcv_root)
-        if parsed is None:
-            continue
-        symbol, timeframe = parsed
-        index.setdefault(symbol, {}).setdefault(timeframe, []).append(parquet_path)
+    for entry in ohlcv_store.list_datasets(data_dir):
+        index.setdefault(entry.symbol.upper(), {}).setdefault(
+            entry.timeframe, []
+        ).extend(entry.segments)
     return index
+
 
 
 ASSET_CLASS_CANDIDATES: list[tuple[tuple[str, ...], list[str]]] = [
@@ -209,59 +183,16 @@ def _select_symbol_timeframe(
     return fallback_symbol, first_timeframe, timeframe_map[first_timeframe][0]
 
 
-def _select_timestamp_column(columns: list[str]) -> str | None:
-    lowered = {column.lower(): column for column in columns}
-    for candidate in ("timestamp", "datetime", "date", "time"):
-        if candidate in lowered:
-            return lowered[candidate]
-    return None
-
-
 def _read_parquet_date_range(parquet_path: Path) -> tuple[str, str]:
-    parquet_file = pq.ParquetFile(parquet_path)
-    metadata = parquet_file.metadata
-    if metadata is None or metadata.num_rows == 0 or metadata.num_row_groups == 0:
-        raise RuntimeError(f"File {parquet_path} has no rows")
-
-    columns = list(parquet_file.schema_arrow.names)
-    timestamp_column = _select_timestamp_column(columns)
-    if timestamp_column is None:
-        raise RuntimeError(f"No timestamp-like column in {parquet_path}")
-
-    column_index = columns.index(timestamp_column)
-    first_stats = metadata.row_group(0).column(column_index).statistics
-    last_stats = metadata.row_group(metadata.num_row_groups - 1).column(column_index).statistics
-
-    start_value = (
-        first_stats.min
-        if (first_stats is not None and getattr(first_stats, "has_min_max", False))
-        else None
-    )
-    end_value = (
-        last_stats.max
-        if (last_stats is not None and getattr(last_stats, "has_min_max", False))
-        else None
-    )
-
-    if start_value is None:
-        first_group = parquet_file.read_row_group(0, columns=[timestamp_column])
-        if first_group.num_rows == 0:
-            raise RuntimeError(f"Could not determine start timestamp for {parquet_path}")
-        start_value = first_group.column(0)[0].as_py()
-    if end_value is None:
-        last_group = parquet_file.read_row_group(
-            metadata.num_row_groups - 1,
-            columns=[timestamp_column],
+    try:
+        bounds = ohlcv_store.parquet_timestamp_bounds(
+            parquet_path, timestamp_column=None, verify_edges=False
         )
-        if last_group.num_rows == 0:
-            raise RuntimeError(f"Could not determine end timestamp for {parquet_path}")
-        end_value = last_group.column(0)[last_group.num_rows - 1].as_py()
-
-    start_ts = pd.to_datetime(start_value, utc=True, errors="coerce")
-    end_ts = pd.to_datetime(end_value, utc=True, errors="coerce")
-    if pd.isna(start_ts) or pd.isna(end_ts):
-        raise RuntimeError(f"Could not parse timestamp range for {parquet_path}")
-    return start_ts.date().isoformat(), end_ts.date().isoformat()
+    except (OSError, ValueError, IndexError, AttributeError, KeyError) as exc:
+        raise RuntimeError(f"Could not read timestamps from {parquet_path}: {exc}") from exc
+    if bounds is None:
+        raise RuntimeError(f"Could not determine timestamp range for {parquet_path}")
+    return bounds[0].date().isoformat(), bounds[1].date().isoformat()
 
 
 @dataclass
@@ -270,6 +201,7 @@ class RegenerationPlan:
 
     entries: list[dict[str, str]] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    cost_conflicts: list[str] = field(default_factory=list)
     sqlite_backtests: int = 0
     json_backtests: int = 0
     no_data: bool = False
@@ -292,31 +224,107 @@ class RegenerationOutcome:
 TRADES_JSON_GLOB = "*.trades.json"
 
 
-def _existing_db_path() -> Path:
-    """Resolve the SQLite database file backing the active engine.
+def _sqlite_db_path(*, require_exists: bool) -> Path:
+    """Resolve the SQLite file backing the active engine, refusing unsafe URLs.
 
-    The engine is created at import time from the resolved DATA_DIR, so tests that
-    swap ``shared.database.ENGINE`` need the path derived from the engine URL
-    rather than the module-level ``DB_PATH`` constant. The URL is parsed with
-    SQLAlchemy's own parser instead of string surgery — URL renderings differ
-    between versions (relative ``sqlite:///x.db`` vs absolute
-    ``sqlite:////abs/x.db``), and mis-deriving the path would silently back up
-    and restore the wrong database file.
+    Goes through ``shared.db.core.database_file_for_url`` - the same resolver
+    the daemon's lock, preflight and backup paths use - so the ``file:`` URI
+    rules, the ``make_url`` parity check and the ``realpath`` canonicalisation
+    (a symlinked database selects the file the engine really opens) cannot
+    drift between the tools that must agree on one file. A relative SQLite
+    path resolves against the process cwd - exactly what the engine opens -
+    where the previous inline check refused it as non-absolute.
     """
-    from shared.database import DB_PATH, ENGINE
+    from shared.db.core import (
+        DatabaseFileUnresolvableError,
+        database_file_for_url,
+        get_engine,
+    )
 
-    database = make_url(str(ENGINE.url)).database
-    if database:
-        engine_path = Path(database)
-        if engine_path.is_absolute():
-            return engine_path
-    return DB_PATH
+    url = str(get_engine().url)
+    try:
+        path = database_file_for_url(url)
+    except DatabaseFileUnresolvableError as exc:
+        raise SystemExit(f"Refusing unsafe database engine: {exc}") from exc
+    if require_exists and not path.exists():
+        raise SystemExit(
+            "Refusing unsafe database engine: SQLite database file "
+            f"{path} does not exist (URL {url!r})"
+        )
+    return path
+
+
+def _existing_db_path() -> Path:
+    """Resolve the existing SQLite database file backing the active engine.
+
+    Unsafe engine URLs — non-SQLite, in-memory, or a missing file — refuse
+    instead of falling back to ``DB_PATH``: backing up or purging the wrong
+    database is worse than stopping. A relative SQLite path is NOT refused:
+    it resolves against the process cwd, exactly what the engine opens (see
+    ``_sqlite_db_path``).
+    """
+    return _sqlite_db_path(require_exists=True)
+
+
+def _db_path_for_data_dir(data_dir: Path, *, require_exists: bool) -> Path:
+    """Resolve the SQLite file a corpus rooted at ``data_dir`` backs up to.
+
+    For the live ``_db_core.DATA_DIR`` this is the engine's own URL —
+    backup, purge and restore must all hit that one file. For any other
+    requested data dir the corpus is treated as standalone: its database is
+    ``<data_dir>/backtests.db`` (the ``DATABASE_URL``/engine override belongs
+    to the live corpus only), so a restore aimed at another root never splits
+    JSON artifacts under ``other/backtests`` from a database written to the
+    live engine.
+    """
+
+    resolved = Path(data_dir).expanduser().resolve()
+    live = Path(_db_core.DATA_DIR).expanduser().resolve()
+    if resolved == live:
+        return _sqlite_db_path(require_exists=require_exists)
+    path = resolved / _db_core.DB_FILENAME
+    if require_exists and not path.exists():
+        raise SystemExit(
+            "Refusing unsafe database path: SQLite database file "
+            f"{path} does not exist"
+        )
+    return path
+
+
+def _ensure_sqlite_schema(db_path: Path) -> None:
+    """Create the current schema in ``db_path``, then run the app migrations.
+
+    ``create_all`` alone leaves an older database without the columns the
+    migration steps own (stat columns, ``tags``, ``equity_curve``, ...), so
+    the row copy would fail on INSERT. ``_migrate_schema`` — the same path
+    ``init_db`` uses — brings an unmigrated target up first, so a manual
+    restore into an older DB gets both halves.
+    """
+    from sqlalchemy import create_engine
+    from sqlmodel import SQLModel
+
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    engine = create_engine(
+        f"sqlite:///{db_path.as_posix()}",
+        connect_args={"check_same_thread": False, "timeout": 30.0},
+    )
+    try:
+        SQLModel.metadata.create_all(engine)
+        _db_core._migrate_schema(engine)
+    finally:
+        engine.dispose()
 
 
 def _dump_sqlite_backup(db_path: Path, backup_dir: Path) -> Path | None:
     if not db_path.exists():
         return None
-    destination = backup_dir / db_path.name
+    # The snapshot is written under the canonical name so restore prefers it
+    # regardless of the live engine's filename (DATABASE_URL may point at
+    # e.g. engine.db while a standalone data dir restores into backtests.db);
+    # restore still accepts a legacy non-canonical snapshot when it is the
+    # only valid one.
+    destination = backup_dir / DB_FILENAME
     # Snapshot the live database with SQLite's online backup API instead of
     # copying the file: the engine runs in WAL mode, so a raw copy can miss
     # commits that still live in ``<db>-wal`` and can tear mid-checkpoint.
@@ -342,7 +350,10 @@ def _restore_sqlite_backup(db_path: Path, backup_file: Path) -> None:
     """
     if not backup_file.exists():
         return
-    init_db()
+    # ``init_db`` only prepares the live engine's database; a restore aimed at
+    # another data dir writes a different file, so ensure the target schema
+    # directly instead of relying on the cached engine.
+    _ensure_sqlite_schema(db_path)
     target = sqlite3.connect(db_path)
     source = sqlite3.connect(backup_file)
     try:
@@ -390,29 +401,145 @@ def _backup_json_files(backtests_dir: Path, backup_dir: Path) -> int:
     return copied
 
 
-def _restore_json_backups(backtests_dir: Path, backup_dir: Path) -> int:
+def _corpus_json_dir(data_dir: Path) -> Path:
+    """The artifact directory a ``data_dir`` maps to, in the store's layout.
+
+    Not an ad-hoc ``data_dir / "backtests"`` join: the store owns that suffix
+    now, and this script's snapshot and purge both go through
+    ``BACKTESTS_DIR``. Deriving the restore target any other way would let the
+    restore write into a corpus that was never purged — and the restore
+    *unlinks* what the snapshot does not name, so a drifted root would delete
+    live artifacts.
+    """
+    return backtests_dir_for_data_dir(data_dir)
+
+
+def _restore_json_backups(
+    backtests_dir: Path,
+    backup_dir: Path,
+    *,
+    drop_unsnapshotted: bool = False,
+) -> int:
+    """Copy the snapshotted artifacts back; optionally drop the rest.
+
+    By default nothing is unlinked: ``restore_backups`` is the documented
+    *manual* entry point, and an operator restoring an older snapshot days
+    later must not lose the backtests created since — the SQLite half of the
+    restore already drops those rows, so the artifact is the last copy, and a
+    blanket unlink here is permanent data loss.
+
+    ``drop_unsnapshotted`` removes every ``*.trades.json`` the snapshot does
+    not name. Only ``_restore_empty_run`` passes it, and only because the
+    purge ran before the snapshot: at that point anything left in the corpus
+    was written by the run that just failed, and letting it survive would put
+    a backtest the run never produced into the restored corpus. A failed
+    strategy also unlinks its own artifact (see :func:`_run_strategy`), so the
+    sweep is a backstop, not the primary mechanism.
+    """
     source_dir = backup_dir / "backtests"
     if not source_dir.exists():
-        return 0
+        if not drop_unsnapshotted:
+            return 0
+        snapshoted_names: set[str] = set()
+    else:
+        snapshoted_names = {entry.name for entry in source_dir.glob(TRADES_JSON_GLOB)}
     backtests_dir.mkdir(parents=True, exist_ok=True)
+    if drop_unsnapshotted:
+        for stale in sorted(backtests_dir.glob(TRADES_JSON_GLOB)):
+            if stale.name not in snapshoted_names:
+                # Named, not silent: if a drifted root ever pointed this at a
+                # live corpus, the log says which files went.
+                print(f"Removing artifact the snapshot does not hold: {stale}")
+                stale.unlink()
     restored = 0
-    for path in source_dir.glob(TRADES_JSON_GLOB):
+    for path in sorted(source_dir.glob(TRADES_JSON_GLOB)):
         shutil.copy2(path, backtests_dir / path.name)
         restored += 1
     return restored
 
 
-def restore_backups(backup_dir: Path, *, data_dir: Path | None = None) -> tuple[int, int]:
-    """Restore a regeneration backup into ``data_dir``. Returns (sqlite, json) counts."""
+def _is_backtest_snapshot(db_path: Path) -> bool:
+    """Whether ``db_path`` looks like a regeneration snapshot.
+
+    A snapshot is a full copy of the live database, so it must carry the
+    ``backtests`` table. Anything else — an unrelated SQLite file dropped
+    into the backup dir — must refuse: ``_restore_sqlite_backup`` deletes
+    every backtest table in the target before reading the source, so a bogus
+    source would empty the corpus while reporting a successful restore.
+    """
+    try:
+        with sqlite3.connect(db_path) as connection:
+            row = connection.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'backtests'"
+            ).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
+def _find_backup_db(resolved_backup_dir: Path) -> Path | None:
+    """Locate the SQLite snapshot inside ``resolved_backup_dir``.
+
+    Current snapshots are named ``DB_FILENAME``; pre-#570 snapshots were
+    named ``db_path.name`` — the ``DATABASE_URL`` file, which need not end
+    in ``.db`` — so every regular file carrying the backtest schema is a
+    candidate, not just ``*.db``. Multiple valid candidates prefer the
+    canonical name; a directory whose files are all bogus refuses rather
+    than restoring the JSON half against an empty database.
+    """
+    candidates = sorted(
+        path for path in resolved_backup_dir.glob("*") if path.is_file()
+    )
+    if not candidates:
+        return None
+    valid = [path for path in candidates if _is_backtest_snapshot(path)]
+    canonical = resolved_backup_dir / DB_FILENAME
+    if canonical in valid:
+        return canonical
+    if len(valid) > 1:
+        raise SystemExit(
+            f"Refusing ambiguous backup: {resolved_backup_dir} holds "
+            f"{len(valid)} backtest snapshots and none named {DB_FILENAME}"
+        )
+    if len(valid) == 1:
+        return valid[0]
+    raise SystemExit(
+        f"Refusing backup: {resolved_backup_dir} holds {len(candidates)} "
+        "file(s) but none is a backtest snapshot"
+    )
+
+
+def restore_backups(
+    backup_dir: Path,
+    *,
+    data_dir: Path | None = None,
+    drop_unsnapshotted: bool = False,
+) -> tuple[int, int]:
+    """Restore a regeneration backup into ``data_dir``. Returns (sqlite, json) counts.
+
+    Artifacts the snapshot does not name survive unless ``drop_unsnapshotted``
+    is set, which only :func:`_restore_empty_run` does (see
+    :func:`_restore_json_backups`).
+    """
     resolved_backup_dir = _validate_backup_dir(backup_dir)
     resolved_data_dir = data_dir if data_dir is not None else DATA_DIR
-    db_path = _existing_db_path()
+    db_path = _db_path_for_data_dir(resolved_data_dir, require_exists=False)
+    backup_db = _find_backup_db(resolved_backup_dir)
     sqlite_restored = 0
-    json_restored = _restore_json_backups(resolved_data_dir / "backtests", resolved_backup_dir)
-    backup_db = resolved_backup_dir / db_path.name
-    if backup_db.exists():
+    # The SQLite half restores first: it is one transaction, so a schema
+    # mismatch rolls back leaving the corpus untouched — restoring the JSON
+    # half first would split it from a database that then fails to restore.
+    if backup_db is not None:
+        # Name the chosen snapshot: with several valid-looking files in the
+        # backup dir, "restored" counts alone cannot show which one won.
+        print(f"Restoring SQLite snapshot: {backup_db}")
         _restore_sqlite_backup(db_path, backup_db)
         sqlite_restored = 1
+    corpus_dir = _corpus_json_dir(resolved_data_dir)
+    json_restored = _restore_json_backups(
+        corpus_dir, resolved_backup_dir, drop_unsnapshotted=drop_unsnapshotted
+    )
     return sqlite_restored, json_restored
 
 
@@ -453,7 +580,10 @@ def plan_regeneration(
     live corpus — counting them afterwards always yields 0.
     """
     resolved_data_dir = DATA_DIR
-    backtests_dir = resolved_data_dir / "backtests"
+    # Derived from the same binding as the store's ``BACKTESTS_DIR``: a test
+    # that patches only one of the two must not split the corpus root from
+    # the artifacts it counts and purges.
+    backtests_dir = BACKTESTS_DIR
     plan = RegenerationPlan(
         sqlite_backtests=_count_sqlite_backtests(),
         json_backtests=len(list(backtests_dir.glob(TRADES_JSON_GLOB)))
@@ -486,7 +616,7 @@ def plan_regeneration(
             plan.skipped.append(f"{strategy_path.name}: could not determine date range ({exc})")
             continue
 
-        engine_name = "pynecore" if strategy_path.stem.startswith("pynecore_") else "vectorbt"
+        engine_name = "pynecore" if strategy_path.stem.startswith("pynecore_") else "native"
         plan.entries.append(
             {
                 "strategy": strategy_path.stem,
@@ -498,13 +628,110 @@ def plan_regeneration(
                 "end": end_date,
             }
         )
+
+    for entry in plan.entries:
+        cost_keys = _strategy_declared_cost_keys(Path(entry["path"]))
+        if cost_keys is None:
+            plan.cost_conflicts.append(
+                f"{entry['strategy']}: could not resolve STRATEGY_META.parameters "
+                "for the cost-model check"
+            )
+        elif cost_keys:
+            plan.cost_conflicts.append(
+                f"{entry['strategy']}: STRATEGY_META.parameters declares its own "
+                f"cost model ({', '.join(cost_keys)})"
+            )
     return plan
 
 
 def _count_sqlite_backtests() -> int:
-    from shared.database import list_backtest_ids
+    from shared.backtest_store import list_backtest_ids
 
     return len(list_backtest_ids())
+
+
+def _engine_declares_sizing(engine_name: str, parameters: dict[str, Any]) -> bool:
+    """Whether the engine would size without ``config.risk_per_trade_pct``.
+
+    Mirrors the native engine's rule via ``_configured_risk_amount``: only a
+    positive ``fixed_risk_amount`` counts — ``0.0``/absent is the documented
+    "off" idiom. ``risk_per_trade_pct`` inside ``parameters`` is intentionally
+    ignored by the engine (strategy parameters must not rewrite engine risk
+    policy), and the frozen engines size solely from
+    ``config.risk_per_trade_pct``, so neither declares sizing here.
+    """
+    if engine_name != "native":
+        return False
+    # Share the engine's own fixed-risk resolution (#170) so accepted
+    # spellings and validation can never drift apart; an unusable declared
+    # value is a config error the engine names itself at run time, so it
+    # counts as "no usable sizing" here and the 1% fallback still applies.
+    from runner.engine_pkg.trading_engine import _configured_risk_amount  # noqa: PLC2701
+
+    try:
+        return _configured_risk_amount(parameters) > 0
+    except ValueError:
+        return False
+
+
+def _declared_fee_keys(parameters: dict[str, Any]) -> list[str]:
+    """The fee-declaration keys present in ``parameters``.
+
+    Names come from the resolver-exported constants so the message can
+    never disagree with ``resolve_fee_model`` about which keys exist.
+    """
+    matched: list[str] = []
+    if parameters.get(FEE_MODEL_PARAM_KEY) is not None:
+        matched.append(FEE_MODEL_PARAM_KEY)
+    matched.extend(key for key in FEE_RATE_PARAM_KEYS if key in parameters)
+    fees = parameters.get(FEES_PARAM_KEY)
+    if fees is not None and str(fees).strip().lower() != "zero":
+        matched.append(FEES_PARAM_KEY)
+    return matched
+
+
+def _declared_slippage_keys(parameters: dict[str, Any]) -> list[str]:
+    """The ``SLIPPAGE_COST_PARAM_KEYS`` entries carrying a value."""
+    return [
+        key
+        for key in SLIPPAGE_COST_PARAM_KEYS
+        if parameters.get(key) is not None and parameters.get(key) != {}
+    ]
+
+
+def _declared_cost_keys(parameters: dict[str, Any]) -> list[str]:
+    """Cost-model keys in ``parameters`` that the gross override would hide.
+
+    Detects the same cost-model keys that ``runner.fees.resolve_fee_model``
+    and ``runner.slippage.slippage_declared`` treat as declarations;
+    validation is left to the run-time resolvers. Gross-equivalent
+    spellings (``fees='zero'``, ``slippage='none'``) agree with the
+    override and are not conflicts; anything costed is. When a resolver
+    predicate (``fee_declared``/``slippage_declared``) recognises a
+    declaration that none of the resolver-exported keys name — a cost key
+    added to a resolver later — the conflict is still reported under a
+    placeholder rather than silently overridden.
+    """
+    keys: list[str] = []
+    if fee_declared(parameters):
+        keys.extend(_declared_fee_keys(parameters) or ["fee (declared)"])
+    if slippage_declared(parameters):
+        keys.extend(_declared_slippage_keys(parameters) or ["slippage (declared)"])
+    return keys
+
+
+def _strategy_declared_cost_keys(strategy_path: Path) -> list[str] | None:
+    """Declared cost keys for planning, before anything is destroyed.
+
+    ``None`` when the parameters cannot be resolved: such a strategy
+    cannot be proven cost-clean either, so the plan reports it as a
+    conflict rather than discovering the failure after the purge.
+    """
+    try:
+        parameters = resolve_strategy_parameters(strategy_path, {})
+    except (OSError, RuntimeError, ValueError, KeyError, ImportError):
+        return None
+    return _declared_cost_keys(parameters)
 
 
 def _run_strategy(
@@ -519,24 +746,47 @@ def _run_strategy(
     strategy_name = entry["strategy"]
     engine = get_engine(engine_name)
     parameters = resolve_strategy_parameters(strategy_path, {})
+    declared_cost_keys = _declared_cost_keys(parameters)
+    if declared_cost_keys:
+        raise BacktestRunError(
+            f"{strategy_name}: STRATEGY_META.parameters declares its own cost "
+            f"model ({', '.join(declared_cost_keys)}); regeneration forces the "
+            "gross-parity declarations fees='zero'/slippage='none' and refuses "
+            "to override them silently"
+        )
     # #84: explicit no-cost declaration — regeneration preserves the
     # canonical gross-parity artifacts until a realistic fee model lands.
-    parameters = {**parameters, "fees": "zero"}
+    # ``slippage: "none"`` is the matching explicit opt-out (#130): the
+    # auto per-class model refuses datasets whose manifest carries no
+    # asset_class, and a gross-parity corpus must not silently pick up
+    # per-class costs either.
+    parameters = {**parameters, "fees": "zero", "slippage": "none"}
+    declares_sizing = _engine_declares_sizing(engine_name, parameters)
 
     try:
-        config = BacktestConfig(
-            strategy_name=strategy_name,
-            symbols=[entry["symbol"]],
-            timeframe=entry["timeframe"],
-            start_date=entry["start"],
-            end_date=entry["end"],
-            initial_capital=100_000.0,
-            modeling_resolution="open_close",
-            data_dir=str(data_dir),
-            parameters=parameters,
-            # Frozen engines (pynecore/vectorbt here) refuse next_open; declare
-            # the legacy close fill they simulate so meta stays truthful.
-            signal_exit_fill=default_signal_exit_fill_for_engine(engine_name),
+        # Shared request->config builder (#556): ``signal_exit_fill`` stays
+        # unset so the builder declares the engine's fill — next_open on
+        # native, the legacy close fill the frozen engines (pynecore here)
+        # simulate and refuse to deviate from, so meta stays truthful.
+        config = build_backtest_config(
+            EngineRunRequest(
+                engine_name=engine_name,
+                strategy_name=strategy_name,
+                symbols=(entry["symbol"],),
+                timeframe=entry["timeframe"],
+                start_date=entry["start"],
+                end_date=entry["end"],
+                initial_capital=100_000.0,
+                modeling_resolution="open_close",
+                # The engine refuses a run with no sizing declaration
+                # (C1): fall back to 1% only when the engine would otherwise
+                # refuse — a declared sizing rule, or the C1/config error the
+                # engine names itself, must stand rather than be re-sized.
+                risk_per_trade_pct=None if declares_sizing else 0.01,
+                data_dir=str(data_dir),
+                parameters=parameters,
+            ),
+            engine=engine,
         )
     except ValidationError as exc:
         raise BacktestRunError(f"{strategy_name}: invalid config ({exc})") from exc
@@ -550,9 +800,19 @@ def _run_strategy(
     try:
         result = engine.run(config, str(strategy_path))
         result.stats = {**(result.stats or {}), **compute_stats_for_result(result)}
-        save_result_to_sqlite(result)
         output_name = f"{result.meta.id}.trades.json"
-        result.save(str(backtests_dir / output_name))
+        try:
+            backtest_store.save(result, path=backtests_dir / output_name)
+        except backtest_store.BacktestSqlitePersistError as exc:
+            # The artifact lands before the row is written, so a failed
+            # SQLite half has already left a JSON file behind. The run counts
+            # as failed (the failure is reported below), so the artifact must
+            # go with it: a failed strategy's JSON would otherwise be imported
+            # by the next startup ``migrate_json_to_sqlite`` as a backtest the
+            # run never produced, and a corpus restore would keep it as an
+            # extra entry the corpus never had.
+            (backtests_dir / output_name).unlink(missing_ok=True)
+            raise BacktestRunError(f"{strategy_name}: run failed ({exc})") from exc
     except (
         OSError,
         RuntimeError,
@@ -609,7 +869,7 @@ def _validate_backup_dir(backup_dir: Path) -> Path:
 def _snapshot_corpus(resolved_backup_dir: Path) -> None:
     """Copy the SQLite backtest tables and JSON artifacts into ``resolved_backup_dir``."""
     resolved_backup_dir.mkdir(parents=True, exist_ok=True)
-    db_path = _existing_db_path()
+    db_path = _db_path_for_data_dir(DATA_DIR, require_exists=True)
     _dump_sqlite_backup(db_path, resolved_backup_dir)
     json_backed_up = _backup_json_files(BACKTESTS_DIR, resolved_backup_dir)
     print(f"Backup snapshot: {resolved_backup_dir} ({json_backed_up} JSON file(s))")
@@ -642,7 +902,19 @@ def _restore_empty_run(
     resolved_backup_dir: Path, outcome: RegenerationOutcome
 ) -> RegenerationOutcome:
     """Put the previous corpus back when not a single strategy regenerated."""
-    restored_sqlite, restored_json = restore_backups(resolved_backup_dir, data_dir=DATA_DIR)
+    try:
+        restored_sqlite, restored_json = restore_backups(
+            resolved_backup_dir, data_dir=DATA_DIR, drop_unsnapshotted=True
+        )
+    except Exception as exc:
+        # The purge already ran: never let a failed restore fail silently —
+        # name the kept backup so the corpus can be recovered by hand.
+        print(
+            "⛔ Corpus restore FAILED "
+            f"({exc}). The purge already ran — restore manually from the kept "
+            f"backup: {resolved_backup_dir}"
+        )
+        raise
     outcome.restored = True
     print(
         "⚠️  No strategy regenerated successfully — previous corpus restored from backup "
@@ -676,6 +948,35 @@ def regenerate(
     resolved_backup_dir = _validate_backup_dir(
         backup_dir if backup_dir is not None else _default_backup_dir()
     )
+    # Refuse an unsafe engine URL before ``init_db``/backup/purge: a non-SQLite
+    # or file-less URL must never reach the destructive path. The corpus root
+    # must also resolve to that same file — a DATA_DIR that disagrees with the
+    # live engine would split the backup/purge target from the JSON corpus.
+    engine_db = _sqlite_db_path(require_exists=False)
+    corpus_db = _db_path_for_data_dir(DATA_DIR, require_exists=False)
+    if corpus_db != engine_db:
+        raise SystemExit(
+            "Refusing unsafe regeneration target: DATA_DIR "
+            f"{DATA_DIR} resolves to {corpus_db} but the engine database is "
+            f"{engine_db}; backup, purge and restore must target one file"
+        )
+    # The purge deletes from every backtest table, so the schema must exist
+    # even on a fresh DATA_DIR — ``init_db`` is otherwise only reached later
+    # through ``plan_regeneration``/``list_backtest_ids``.
+    init_db()
+    plan = plan_regeneration(strategies=strategies)
+    if plan.cost_conflicts:
+        # The conflict is knowable before anything is destroyed: refuse the
+        # whole run so a cost-declaring strategy never loses its existing
+        # results to a regeneration that exits non-zero after the purge.
+        raise SystemExit(
+            "Refusing to regenerate — strategy cost-model declarations would "
+            "be silently overridden by the gross-parity declarations "
+            "fees='zero'/slippage='none':\n"
+            + "\n".join(f"  - {message}" for message in plan.cost_conflicts)
+            + "\nThe existing corpus is unchanged (nothing was snapshotted "
+            "or purged)."
+        )
     _snapshot_corpus(resolved_backup_dir)
     outcome.backup_dir = resolved_backup_dir
 
@@ -684,7 +985,6 @@ def regenerate(
     purged_json = _purge_json_backtests(BACKTESTS_DIR)
     print(f"Purged existing corpus: sqlite backtests + {purged_json} JSON file(s)")
 
-    plan = plan_regeneration(strategies=strategies)
     successes, skipped, failures = _execute_runs(plan)
 
     outcome.successes = successes
@@ -758,6 +1058,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         for message in plan.skipped:
             print(f"  ! skipped: {message}")
+        for message in plan.cost_conflicts:
+            print(f"  ! refused: {message}")
         print(
             f"At risk: sqlite_backtests={plan.sqlite_backtests} "
             f"json_backtests={plan.json_backtests}. Pass --yes to regenerate."

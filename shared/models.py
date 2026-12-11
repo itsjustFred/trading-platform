@@ -31,10 +31,12 @@ from pydantic import (
     model_validator,
 )
 
+from shared import constants as _tf_constants
 from shared.atomic_io import write_text_atomically
+from shared.paths import PathContainmentError, safe_join
 from shared.trailing import (
-    supertrend_flip_opted_in,
     validate_live_deployment_trailing_override,
+    validate_no_removed_flip_opt_in,
 )
 
 #: Validation-context flag set when a deployment is rehydrated from the DB.
@@ -199,6 +201,29 @@ class LiveAccount(BaseModel):
     ctid: str | None = None
 
 
+@dataclass(frozen=True)
+class LiveKillSwitchState:
+    """One halt scope as stored, with the history of its latest episode."""
+
+    scope: str
+    mode: str
+    halted_at: datetime | None = None
+    halted_by: str = "unknown"
+    reason: str = ""
+    cleared_at: datetime | None = None
+    cleared_by: str | None = None
+
+    @property
+    def active(self) -> bool:
+        """Whether this scope is halted right now.
+
+        A cleared row is kept rather than deleted, so "who halted this account,
+        when, and who lifted it" stays answerable after the fact.
+        """
+        return self.cleared_at is None
+
+
+
 class LiveDeploymentConfig(BaseModel):
     """Live deployment record (strategy + account + market + runtime status)."""
 
@@ -261,7 +286,7 @@ class LiveDeploymentConfig(BaseModel):
     def _validate_trailing_mode_override(self, info: ValidationInfo) -> "LiveDeploymentConfig":
         # Issue #150 fail closed, first stage: only the account id is known
         # here, not its broker, so this rejects a trailing mode that NO live
-        # broker executes (unknown modes, supertrend_flip). Live support is
+        # broker executes (unknown or removed modes). Live support is
         # per broker (#167): the broker-aware stage runs where the account is
         # resolved (`create_live_deployment`, `update_live_deployment_account`,
         # `parse_live_deployments_config`) and again at signal time against
@@ -275,10 +300,25 @@ class LiveDeploymentConfig(BaseModel):
         # logs the row at load.
         if isinstance(info.context, dict) and info.context.get(STORED_ROW_CONTEXT):
             return self
+        # Discord signal ingestion was removed (maintainer decision 2026-11-26):
+        # a NEW deployment cannot ask for it. Stored rows still carry the value
+        # and load through STORED_ROW_CONTEXT above - they stay listed and are
+        # skipped by the daemon, never an error here.
+        for source_field in (self.signal_source, self.signal_source_type):
+            if str(source_field or "").strip().lower() == "discord":
+                raise ValueError(
+                    f"Live deployment '{self.strategy_name}' uses signal source "
+                    "'discord', which was removed; Discord signal ingestion no "
+                    "longer exists. Use signal source 'internal' or retire the "
+                    "deployment."
+                )
+        validate_no_removed_flip_opt_in(
+            self.settings,
+            context=f"live deployment '{self.strategy_name}'",
+        )
         validate_live_deployment_trailing_override(
             self.signal_config,
             context=f"live deployment '{self.strategy_name}'",
-            flip_opted_in=supertrend_flip_opted_in(self.settings),
         )
         return self
 
@@ -451,8 +491,9 @@ class LiveExecution(BaseModel):
     # The fill's fee in account currency (USD), or ``None`` when it is not known (#124).
     #
     # ``0.0`` is a *known* zero (Alpaca equities are commission-free) and ``None`` is "the broker
-    # has not told us yet": Alpaca posts crypto fees end of day as ``CFEE`` account activities, so
-    # at fill time the fee is unknown and a later backfill fills it in. The field is required on
+    # has not told us yet": Alpaca reports crypto fees only as ``CFEE`` account activities
+    # posted in batches after the fill, so at fill time the fee is unknown and a later
+    # backfill fills it in. The field is required on
     # purpose - an adapter must decide which of the two it has, rather than inherit a default
     # zero that silently overstates net PnL. Readers treat ``None`` as "net PnL incomplete".
     #
@@ -476,6 +517,16 @@ class LiveExecution(BaseModel):
     #
     # Recording it decides nothing and changes no behaviour. It makes the decision *possible*.
     broker_fill_id: int | None = None
+
+    # The broker's per-position identifier the fill belongs to, where the broker has one
+    # (cTrader `deal.positionId`; Alpaca leaves it unset). On a hedging book every entry opens
+    # its own position, so this is the cheapest exact record of which position an entry opened -
+    # the exit resolver prefers it over re-deriving the mapping with an order-list read (#422).
+    #
+    # Same contract as `broker_fill_id`: recorded evidence, not a constraint - nullable,
+    # unindexed, and rows written before the column existed carry no verdict and fall back to
+    # the resolver.
+    broker_position_id: int | None = None
 
     # Whether `actual_price` is a price the broker actually stated: `observed`, `sent_bad`,
     # `absent`, and for prices computed from broker data `derived` / `derived_unavailable` (#124,
@@ -523,10 +574,20 @@ class LiveLossBreakerRecord(BaseModel):
 
     One row per scope: ``account:<account_id>`` covers every deployment on the
     account and observes the broker account's equity; ``deployment:<id>``
-    covers that deployment alone and observes a synthetic equity - the account
-    equity minus every OTHER deployment's trading P&L - so the scope moves
-    only with its own deployment's P&L. ``day_start_equity``/``peak_equity``/
-    ``last_equity`` are always in the scope's own equity units.
+    covers that deployment alone and observes a synthetic equity anchored at
+    first observation - ``equity_anchor + own trading P&L`` - so the scope
+    moves only with its own deployment's P&L and is immune to P&L no
+    deployment owns, deposits/withdrawals and other deployments' P&L.
+    ``day_start_equity``/``peak_equity``/``last_equity`` are always in the
+    scope's own equity units.
+
+    ``equity_anchor`` is the deployment scope's anchored base: the scope's
+    equity with its own P&L removed (``scope_equity - own_pnl``), captured on
+    the first anchored observation and shifted by ``reset_live_loss_breaker_drawdown``
+    so an operator reset re-bases the series. It is ``None`` for account
+    scopes and for deployment rows written before the anchor existed; such a
+    row anchors on its next observation, continuing from its last observed
+    equity so migration itself cannot trip the breaker.
 
     ``utc_day`` is the UTC day ``day_start_equity`` belongs to; the daily
     breaker re-bases automatically when it changes. ``peak_equity`` is the
@@ -546,6 +607,11 @@ class LiveLossBreakerRecord(BaseModel):
     drawdown_breached: bool = False
     last_equity: float | None = None
     last_observed_at: datetime | None = None
+    # Deployment scopes only: the anchored base the synthetic equity is
+    # measured from (``last_equity = equity_anchor + own trading P&L`` at the
+    # anchoring observation). ``None`` on account scopes and on deployment
+    # rows that have not anchored yet.
+    equity_anchor: float | None = None
     # JSON detail of the most recent breach latch (kind, equity, threshold,
     # observed loss/drawdown fraction, UTC instant) for `status` output.
     breach_detail: dict[str, Any] | None = None
@@ -583,7 +649,19 @@ class Portfolio(BaseModel):
 
 # ─── Timeframe constants ────────────────────────────────────────────────────
 
-VALID_TIMEFRAMES = ("tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w")
+# The timeframe vocabulary is defined once in ``shared.constants`` and
+# re-exported here so execution-path modules keep importing
+# ``shared.models.VALID_TIMEFRAMES``: monthly data is downloadable and
+# analysable but refused on the execution paths. This is the import
+# execution-path code must use - ``shared.constants.STORE_TIMEFRAMES``
+# still contains the variable-duration tokens. Derived from the store set
+# so the two cannot silently drift; a test pins the exclusion (#514).
+STORE_TIMEFRAMES = _tf_constants.STORE_TIMEFRAMES
+VALID_TIMEFRAMES = _tf_constants.VALID_TIMEFRAMES
+VARIABLE_DURATION_TIMEFRAMES = _tf_constants.VARIABLE_DURATION_TIMEFRAMES
+_VARIABLE_DURATION_TIMEFRAMES = _tf_constants.VARIABLE_DURATION_TIMEFRAMES
+_FIXED_DURATION_TIMEFRAMES = _tf_constants.FIXED_DURATION_TIMEFRAMES
+
 VALID_DIRECTIONS = ("LONG", "SHORT")
 
 
@@ -826,13 +904,68 @@ class EquityPoint:
 LEGACY_SIGNAL_EXIT_FILL = "close"
 
 
+def backtest_duration_days(start_date: str, end_date: str) -> int:
+    """Whole days between two configured bounds; 0 on any parse failure.
+
+    Shared by the engine adapters that stamp ``BacktestMeta.duration_days`` —
+    a malformed configured date must degrade to 0, never fail the run (RUN-D03).
+
+    Both bounds accept either a whole date (``YYYY-MM-DD``) or an ISO-8601 UTC
+    datetime: the elapsed span is measured, so a date-only end keeps its exact
+    historical meaning (a whole-day difference, as a date subtraction gives)
+    while a sub-day job-spec range (#556) measures its real duration instead of
+    degrading to 0. Naive datetimes are read as UTC, offsets are normalised
+    first, and the span is truncated to whole days.
+    """
+    try:
+        start = datetime.fromisoformat(str(start_date).strip().replace("Z", "+00:00"))
+        end = datetime.fromisoformat(str(end_date).strip().replace("Z", "+00:00"))
+    except Exception as exc:  # except-kind: best-effort - bad dates yield duration_days=0
+        # The degradation is deliberate (RUN-D03: a bad date must never fail a
+        # run) but it is not invisible: the stored ``duration_days: 0`` is
+        # otherwise indistinguishable from a real zero-length window, and the
+        # viewer reports it.
+        logger.warning(
+            "Unparseable backtest bound(s) %r/%r; duration_days degrades to 0 (%s)",
+            start_date,
+            end_date,
+            exc,
+        )
+        return 0
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    else:
+        start = start.astimezone(timezone.utc)
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    else:
+        end = end.astimezone(timezone.utc)
+    # No guard around the subtraction: both operands are timezone-aware
+    # datetimes at this point, so ``end - start`` cannot raise. The parse
+    # failures this function must degrade from were caught above.
+    span = (end - start).days
+    # Inverted bounds are a configuration error, not a negative duration:
+    # ``duration_days`` is reported in the viewer and read by consumers that
+    # treat it as a measured span, so it never goes negative. RUN-D03 forbids
+    # failing the run over a bad date, so this degrades too - but it is not
+    # silent: a real window and a typo would otherwise both read 0.
+    if span < 0:
+        logger.warning(
+            "Inverted backtest bounds %r/%r; duration_days reports 0 instead of %d",
+            start_date,
+            end_date,
+            span,
+        )
+    return max(span, 0)
+
+
 @dataclass
 class BacktestMeta:
     """Metadata about a backtest run."""
 
     id: str  # unique id, e.g. "mr-rsi2-sp500-20260224-143022"
     created_at: str  # ISO 8601 UTC
-    engine: str  # "vectorbt", "lean", "pynecore"
+    engine: str  # "native", "lean", "pynecore"
 
     # Strategie(n) — kann eine oder mehrere sein
     strategies: list[str] = field(default_factory=list)  # Namen der Strategien
@@ -1238,11 +1371,15 @@ class BacktestResult:
             # S8707: the unconfined branch is intentional — CLI callers pass
             # operator-chosen paths, and only viewer id-derived paths pass
             # root= to confine the read to their data directory (#230).
+            # Resolved first so a relative path keeps its old meaning (cwd-
+            # relative), then checked with the shared containment helper. The
+            # root itself is allowed here because the is_file() check below
+            # answers a directory with FileNotFoundError, as before.
             resolved = p.resolve()
-            if not resolved.is_relative_to(Path(root).resolve()):
-                raise ValueError(f"Backtest result path escapes root {root}: {path}")
-            # Read the canonical path the check just approved.
-            p = resolved
+            try:
+                p = safe_join(root, resolved, allow_absolute=True, allow_base=True)
+            except PathContainmentError as exc:
+                raise ValueError(f"Backtest result path escapes root {root}: {path}") from exc
         if not p.is_file():
             raise FileNotFoundError(f"Backtest result file not found: {path}")
         return cls.from_json(p.read_text(encoding="utf-8"))

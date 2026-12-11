@@ -30,7 +30,8 @@ sys.path.insert(0, str(REPO))
 
 from runner.engine import TradeEngine  # noqa: E402
 from runner.engines.base import BacktestConfig, resolve_strategy_parameters  # noqa: E402
-from runner.engines.native_adapter import _load_ohlcv, _load_strategy_module  # noqa: E402
+from runner.engines.native_adapter import load_ohlcv, load_strategy_module  # noqa: E402
+from runner.run_request import EngineRunRequest, build_backtest_config  # noqa: E402
 
 # name: (strategy, symbol, timeframe, start, end, extra parameters)
 CASES: dict[str, tuple[str, str, str, str, str, dict]] = {
@@ -60,18 +61,30 @@ CASES: dict[str, tuple[str, str, str, str, str, dict]] = {
 def _build(name: str, data_dir: Path):
     strat, symbol, tf, start, end, extra = CASES[name]
     path = REPO / "strategies" / strat / f"{strat}.py"
-    module = _load_strategy_module(str(path))
-    data = _load_ohlcv(data_dir, symbol, tf, start, end)
+    module = load_strategy_module(str(path))
+    data = load_ohlcv(data_dir, symbol, tf, start, end)
     if data is None or data.empty:
         raise RuntimeError(f"no data for {name}")
     cfg_kwargs = {k: v for k, v in extra.items() if k in BacktestConfig.model_fields}
     params = {k: v for k, v in extra.items() if k not in BacktestConfig.model_fields}
-    cfg = BacktestConfig(
-        strategy_name=strat, symbols=[symbol], timeframe=tf, start_date=start,
-        end_date=end, initial_capital=100_000.0, risk_per_trade_pct=0.01,
-        parameters=resolve_strategy_parameters(str(path), {"fees": "zero", **params}),
-        data_dir=str(data_dir),
-        **cfg_kwargs,
+    # Shared request->config builder (#556): every BacktestConfig field is an
+    # EngineRunRequest field, so ``cfg_kwargs`` passes through unchanged.
+    cfg = build_backtest_config(
+        EngineRunRequest(
+            engine_name="native",
+            strategy_name=strat,
+            symbols=(symbol,),
+            timeframe=tf,
+            start_date=start,
+            end_date=end,
+            initial_capital=100_000.0,
+            risk_per_trade_pct=0.01,
+            data_dir=str(data_dir),
+            parameters=resolve_strategy_parameters(
+                str(path), {**params, "fees": "zero", "slippage": "none"}
+            ),
+            **cfg_kwargs,
+        )
     )
     return TradeEngine(cfg, symbol=symbol), data, module.generate_signals
 

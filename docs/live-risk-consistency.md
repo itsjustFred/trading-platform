@@ -13,6 +13,7 @@ removed.
 | `risk/engine.py` | Backtest risk engine | Complete `RiskEngine` class with a configurable `RiskConfig` |
 | `risk/live.py` | Live levels and gate rules | `resolve_live_levels()` (the only entry/SL/TP resolver), `entry_gate_settings()`, `entry_deviation_sl_fraction()`; no sizing |
 | `live_runner/daemon.py` | Live sizing and submission | `size_live_signal_for_submission()` (the only live sizing entry point) / `prepare_order_with_risk()`: sizing with the deployment's `RiskConfig` through `RiskEngine`, levels from `resolve_live_levels()`, entry-deviation gate |
+| `live_runner/entry_gate.py::EntryGate` | Ordered entry gate (G27) | `check()`: the entry checks above as named steps in fixed order (`pre_broker` phase), plus `check_halt_recheck()`/`check_pre_submit_caps()` (`post_broker` phase) at their await points — including a halt re-check directly before `adapter.submit_order()`, after the caps; exits never reach it |
 
 ## Critical Differences
 
@@ -35,7 +36,10 @@ Live always enforces that the stop loss points in the right direction.
 Both paths use the same defaults from `RiskConfig`:
 - `max_risk_per_trade: 0.01` (1%)
 - `max_total_exposure: 0.05` (5%)
-- `max_positions: 5`
+- `max_positions: 5` — the ACCOUNT-wide open-position cap (#422): every open
+  broker position counts. The optional `max_deployment_positions` deployment
+  setting is the per-deployment cap and defaults to `max_positions`, so
+  backtests (where the deployment cap IS `max_positions`) are unchanged.
 - `default_sl_atr_multiplier: 2.0`
 - `fallback_stop_pct: 0.02` (2%)
 
@@ -50,7 +54,7 @@ Where:
 - `risk_amount = balance * risk_percent`
 - `risk_percent = min(max_risk_per_trade, max_total_exposure - current_exposure)`
 - `position_size = min(position_size, max_notional_per_trade * balance / (entry_price * pip_value))`
-  (notional ceiling, `max_notional_per_trade` as a fraction of the balance, default 0.20;
+  (notional ceiling, `max_notional_per_trade` as a fraction of the balance, default 1.0;
   values above 1 are leverage and are bounded by the broker maximum for the account and
   asset — `min(configured, broker_max_leverage)`, 1x when unknown, #240).
   The notional of one position in account currency is `position_size * entry_price * pip_value`
@@ -78,6 +82,65 @@ metadata: `qty`/`explicit_qty` (quantity override), `max_risk_per_trade`,
 `max_entry_deviation_sl_fraction`. The pip value comes from the broker
 (`adapter.get_pip_value()`, #146) or from a trusted caller; there is no implicit 1.0 in
 the live path any more.
+
+Open-position caps (#422): a live entry is checked against two caps resolved
+by `risk/live.py::deployment_position_limits`. `max_positions` is the
+account-wide cap — every open broker position counts, whoever opened it. The
+optional `max_deployment_positions` is the per-deployment cap: on netted or
+single-deployment accounts the account count is the deployment count; on a
+proven-hedged account shared by several deployments positions whose
+openers resolve exclusively to this deployment's entry signals count, and so
+does every position attribution cannot classify (it may be this
+deployment's own — fail closed); only positions provably foreign count
+against the account cap alone. Unreadable attribution refuses the entry
+(`DeploymentAttributionError`), like
+`UnreadableBrokerPositionQtyError`. A cap refusal raises
+`PositionLimitError` naming the scope (`account`/`deployment`), the count and
+the limit; the submission records it as `<scope>_position_cap`.
+
+Working pending entries count against both caps (#562): a resting
+stop/limit entry is committed-but-unfilled exposure no position row shows,
+matching the backtest engine, which counts pendings against its position
+cap. The account's unfilled entry ORDERS that the broker still lists as
+working are added to the `max_positions` count and each is charged
+`max_risk_per_trade` in the `max_total_exposure` estimate; this
+deployment's own working pendings are added to the attributed
+`max_deployment_positions` count. One slot per ORDER, not per ref: the
+ledger names an entry under its signal id and its broker order id, and the
+broker reports a working order under both. The pending-entry read runs
+BEFORE the position read on both cap paths: a broker-side fill landing
+between the reads then counts once — as the still-working order when the
+fill preceded the working-order read, as the new position when it
+followed — and the only double-count is a fill inside the window itself,
+which over-counts (fail closed). A partially filled pending deliberately
+occupies two slots until its remainder resolves: the filled part is a
+broker position AND the unfilled remainder is still a working order.
+Only LEDGER-tracked pendings count: a working entry order placed manually
+at the broker is not in the ledger and consumes no cap slot, while manual
+positions do count through the position read. An unreadable ledger or
+working-order read refuses the entry (`UnreadableWorkingOrdersError`),
+fail closed like the unreadable-quantity case.
+
+**Superseded pendings at the account and deployment caps (#562 decision
+(k)(a)):** the internal runner's per-symbol cap (`internal_max_open_per_symbol`)
+subtracts the resting pendings the incoming signal supersedes, exactly as the
+engine does, and it stamps their signal ids into the signal's metadata
+(`live_runner/pending_entries.py::PENDING_ENTRY_SUPERSEDES_KEY`). The entry
+gate (`live_runner/entry_gate.py::EntryGate._without_superseded_pendings`)
+then frees exactly those slots in the account `max_positions` and the
+attributed `max_deployment_positions` counts, and in the `max_total_exposure`
+risk-at-stake estimate that charges each pending `max_risk_per_trade` - but only for the submitting
+deployment's own working pendings the read actually counted, so a stamp
+naming a sibling's order or a dead one frees nothing, and a malformed stamp
+frees nothing. A cancel/replace at the cap therefore goes out as the backtest
+would replace it. It stays safe because the pre-submit supersede hook refuses
+the entry unless the cancel of every superseded pending is proven (nothing
+outstanding, no target whose refs all came back unmatched - it may have
+filled - and no fill-less target whose order the cancel found executed,
+partially before the cancel or filled instead of it), so a freed slot can
+never hide a fill. The hookless `submit_order_with_risk` path drops the stamp. A signal without the stamp
+(any non-runner source) keeps the old, conservative count.
+
 Risk policy comes exclusively from deployment/runtime config (`RiskConfig`), state
 (`current_positions`, `current_exposure`) from the portfolio/broker source of truth. The
 former `qty`/`explicit_qty` bypass around the whole risk engine is removed;
@@ -120,18 +183,18 @@ against the deployment's own ledger, not against the count.
 
 Fail closed (entry refused, reason in the log `Pip value unavailable`): adapter without
 `get_pip_value`, error or timeout (`PIP_VALUE_FETCH_TIMEOUT_SECONDS` = 60 s,
-`live_runner/daemon.py:1223`), a value that is not finite and positive,
+`live_runner/daemon.py`), a value that is not finite and positive,
 `value != units_per_qty * conversion_rate`, a rate other than 1 without quotes, or a
 conversion quote that violates the entry gate's freshness rule (missing/invalid time,
 future, older than `max_entry_quote_age_seconds`). Exit-only orders need no pip value.
 
 Worst-case wait before an entry is submitted: the daemon bounds both broker fetches it
-makes on the entry path — 60 s for the pip value (`PIP_VALUE_FETCH_TIMEOUT_SECONDS`,
-`live_runner/daemon.py:1223`) and 20 s for the entry-gate quote
-(`ENTRY_QUOTE_FETCH_TIMEOUT_SECONDS` = 20.0, `live_runner/daemon.py:1086`). Pip value and
+makes on the entry path — 60 s for the pip value (`PIP_VALUE_FETCH_TIMEOUT_SECONDS`
+in `live_runner/daemon.py`) and 20 s for the entry-gate quote
+(`ENTRY_QUOTE_FETCH_TIMEOUT_SECONDS` = 20.0, `live_runner/daemon.py`). Pip value and
 sizing run before the entry-deviation gate, so an entry that times out on both waits about
 80 s before it is refused. The cTrader quote timeout of 5 s
-(`quote_timeout_seconds = 5.0`, `live_runner/ctrader_adapter.py:849`) is an
+(`quote_timeout_seconds = 5.0`, `live_runner/ctrader_adapter.py`) is an
 adapter-internal bound inside that 20 s.
 
 Persisted on the signal: `pip_value`, `pip_value_source`, `pip_value_units_per_qty`,
@@ -144,10 +207,11 @@ Consequence of the corrected notional cap: `RiskConfig` accepts
 `max_notional_per_trade` above 1 — that is leverage, bounded by the broker
 maximum for the account and asset (#240; `risk/config.py` validates only
 `> 0`, the effective ceiling is `min(configured, broker_max_leverage)` with an
-undeterminable maximum failing closed to 1x). On a 100-USD account
-0.01 lot EURUSD (~1,100 USD notional) is already above the default 0.20 cap,
-so such entries are refused (below `minVolume`) unless the deployment raises
-`max_notional_per_trade` and the broker maximum allows it.
+undeterminable maximum failing closed to 1x). On a 100-USD account the
+default 1.0 cap is 100 USD of order notional, so 0.01 lot EURUSD
+(~1,100 USD notional) is already above it — such entries are refused
+(below `minVolume`) unless the deployment raises
+`max_notional_per_trade` above 1 and the broker maximum allows it.
 
 ## Single Level Resolver (#125)
 
@@ -166,6 +230,22 @@ drift apart:
   error; a malformed TP (non-numeric, boolean, non-finite, `<= 0`) is refused. Submission
   rule C1 stands: without a TP only with an explicit
   `take_profit_policy="unbounded_exit_on_opposite_signal"`.
+- **Unknown spellings are refused, not ignored** (N08, maintainer decision
+  2026-12-02): any other SL/TP-shaped metadata key — `sl`, `stopLoss`,
+  `take_profit_price`, `tp2`, `target1`, ... — is silently ignored by the
+  resolver: the publisher's level never reaches sizing or the broker order,
+  a missing stop would be replaced by the `fallback_stop_pct` (2%) fallback
+  so sizing and risk run on the wrong distance, a missing TP would be
+  refused by the SL/TP guard anyway, and a second spelling beside an
+  allowlisted key is dropped. The entry gate therefore refuses the entry
+  before any broker read
+  (`risk/signal_levels.py::unknown_level_keys`, invoked by
+  `live_runner/entry_gate.py::_step_unknown_level_keys`), logs an ERROR
+  alert naming the account, signal id and offending keys, and records the
+  refusal at stage `prepare`. Only TOP-LEVEL metadata keys are checked — a
+  level-shaped key nested inside a mapping value (e.g.
+  `{"bracket": {"sl": ...}}`) is not seen. Exits are never refused by this
+  check.
 
 ## Entry Deviation Gate (#125)
 
@@ -195,7 +275,7 @@ on it.
 
 Both limits come per deployment from `settings`, never from signal metadata, and are
 validated by `risk.live.entry_gate_settings()`: when the deployment is created
-(`shared.database.create_live_deployment` and the API endpoint, 400) and again on dispatch
+(`live_runner.deployments_store.create_live_deployment` and the API endpoint, 400) and again on dispatch
 (fail-closed, before the quote fetch):
 
 | Setting | Default | Valid |
@@ -256,14 +336,20 @@ gedeutet.
 ## Pre-Submit-Hart-Caps (#302)
 
 `live_runner/pre_submit_caps.py::enforce_pre_submit_caps()` ist die letzte
-Prüfung vor dem Broker-Submit der Daemon-Pfade — nach dem Sizing, nach dem
-Submission-Claim, unmittelbar vor `adapter.submit_order()`. Sie wird an beiden
+Cap-Prüfung vor dem Broker-Submit der Daemon-Pfade — nach dem Sizing, nach dem
+Submission-Claim; danach läuft der entries-only Halt-Recheck, dann
+`adapter.submit_order()`. Sie wird an beiden
 Submit-Chokepoints aufgerufen (`submit_order_with_risk()` und der Discord-
 Dispatch in `_prepare_claim_and_submit_signal()`). Innerhalb von
-`scripts/live_smoke.py` laufen nur die direkten `adapter.submit_order`-Aufrufe
-(:596 Einstieg, :1481 Close) an den Caps vorbei; die Aufrufe über
-`submit_order_with_risk` (:702, :1130, :1570) unterliegen ihnen wie jeder
-Daemon-Pfad. `live_runner/test_signal_trigger.py:86` ist ein weiterer direkter
+`scripts/live_smoke.py` laufen nur die direkten Order-Calls an den Caps
+vorbei: die `submit_order`-Aufrufe in
+`scripts/live_smoke.py::_ctrader_order_worker` (Einstieg),
+`scripts/live_smoke.py::_alpaca_roundtrip_check` (Einstieg) und
+`scripts/live_smoke.py::_close_filled_alpaca_position` (Close) sowie die
+cTrader-Close-Requests per `ProtoOAClosePositionReq`. Der Aufruf über
+`submit_order_with_risk` in `scripts/live_smoke.py::_ctrader_strategy_e2e_worker`
+unterliegt ihnen wie jeder Daemon-Pfad.
+`live_runner/test_signal_trigger.py::_run` ist ein weiterer direkter
 Submit. Alles Operator-Werkzeuge für manuelle Tests, kein Daemon-Pfad; ein
 Fehler dort hat damit kein Cap-Backstop.
 **Unabhängig vom Sizing-Code** sind die Broker-Fakten: Quote, Pip-Value,
@@ -332,7 +418,7 @@ bewusst zwei Audit-Zeilen — Klemme und Verweigerung); lässt die
 freie Marge nicht einmal einen Lot-Step zu, wird abgelehnt
 (`broker_leverage_cap`). Die Klemme ist damit ein Backstop gegen eine
 kaputte Größe, keine Platform-Notional-Policy: das Sizing deckelt den
-Notional pro Order bei `max_notional_per_trade` (Default 0.20; `RiskConfig`
+Notional pro Order bei `max_notional_per_trade` (Default 1.0; `RiskConfig`
 erlaubt seit #240 Werte > 1) — die effektive Obergrenze ist
 `min(konfiguriert, broker_max_leverage)`, bei unbestimmtem Broker-Maximum
 fail-closed 1× (`risk.config.effective_max_notional_per_trade`).
@@ -456,7 +542,12 @@ marker under the account order lock and then `_order_book_lock`; a terminal
 trade update of the exit order on the stream raises an ERROR alert only and
 never places orders (maintainer decision 2026-11-22 - the stream replay raced
 the exit path's own cancel/submit/re-place), and the marker is also cleared
-right after the re-place when the exit order is already fully filled.
+right after the re-place when the exit order is already fully filled. Marker
+clears are never blind (#362): a flat read clears only while none of the
+marker-owned orders still work, and the immediate clear after a full fill
+re-checks position and open orders first - the position must still match the
+planned remainder AND the working protection must cover it, so a fill landing
+between the read and the clear still finds the marker and replay resolves it.
 
 Refused before persistence in addition (ValueError, no signal row, no order): SL/TP on the
 wrong side of the entry, SL/TP within one tick of the entry, a missing/invalid SL/TP level,
@@ -464,11 +555,11 @@ extended-hours brackets and crypto symbols (Alpaca has no bracket/OTO orders for
 
 Crypto consequence on main: every Alpaca crypto entry is refused before submission —
 `AlpacaLiveAdapter._normalize_bracket_entry` classifies the symbol and raises for
-`classify_alpaca_symbol(symbol) == "crypto"`
-(`live_runner/alpaca_adapter.py:1268-1273`). Even a plain (non-bracket) crypto entry as
+`classify_alpaca_symbol(symbol) == "crypto"` (`live_runner/alpaca_adapter.py`). Even a plain
+(non-bracket) crypto entry as
 proposed in #241 would be refused today by the entry-deviation gate, because that gate
 needs a quote and `AlpacaLiveAdapter.get_quote` requests only
-`StockLatestQuoteRequest(feed="iex")` (`live_runner/alpaca_adapter.py:1751`) — there is no
+`StockLatestQuoteRequest(feed="iex")` (`live_runner/alpaca_adapter.py`) — there is no
 crypto quote path. Crypto bars themselves are available (`get_market_data` uses
 `CryptoBarsRequest`), so the blockers are order submission and the gate quote, not market
 data. **Pending #241** (BTC on Alpaca as a plain order plus a separately managed stop) has
@@ -487,7 +578,10 @@ sending); a take profit below one tick is sent as one tick (never 0).
 `live_runner/broker_reconciliation.py` periodically compares the local ledger truth
 (`live_executions` fills per deployment) with the broker state per account: net
 position per symbol, expected working orders and - where the adapter can list them -
-protective stops. An unreadable broker state counts as a mismatch (fail closed), but
+protective stops. The expected order quantity is the normalized submitted qty the
+adapter persisted (cTrader volume grid, Alpaca whole shares); a sub-step remainder on
+older unnormalized rows is never expected, while a remainder of one broker volume step
+or more still is. An unreadable broker state counts as a mismatch (fail closed), but
 only stops the deployment's **entries** after
 `broker_reconciliation_consecutive_mismatches` consecutive failed passes (default 2)
 (the status stays ACTIVE; exits and trailing keep running); a clean pass resets the
@@ -521,13 +615,13 @@ The three cases this file used to list as a wish list are pinned on main as foll
 | Case (former wish list) | Pinned by |
 |---|---|
 | Identical inputs → identical output between `RiskEngine.calculate_position_size` and the live path `size_live_signal_for_submission` | `tests/test_risk_consistency.py::test_risk_engine_and_live_size_match_for_valid_signals` (parametrized buy/sell) |
-| Both paths use the same `RiskConfig` defaults | `tests/test_risk_consistency.py::test_risk_engine_and_live_use_same_defaults` |
+| Both paths use the same `RiskConfig` dataclass defaults | `tests/test_risk_consistency.py::test_risk_engine_and_live_share_riskconfig_dataclass_defaults` |
 | Strict stop-direction check enforced in the live path | `tests/test_risk_consistency.py::test_live_size_rejects_wrong_stop_direction`; the backtest side of the same divergence: `tests/test_risk_consistency.py::test_backtest_engine_allows_wrong_stop_direction` |
 | Fallback stop used for sizing (percent fallback, no ATR in metadata) | `tests/test_live_sizing_single_resolver.py::test_daemon_fallback_stop_is_submitted_and_used_for_sizing` and `tests/test_live_sizing_single_resolver.py::test_gate_measures_against_the_fallback_stop_sizing_used` |
 
 Not pinned as a backtest-vs-live parity case: an ATR-based fallback stop computed in both
 paths. The fallback itself is one shared `RiskEngine` function
-(`risk/engine.py::_fallback_stop_loss`: ATR × `default_sl_atr_multiplier`, otherwise
+(`risk/engine.py::RiskEngine::_fallback_stop_loss`: ATR × `default_sl_atr_multiplier`, otherwise
 `entry_price * fallback_stop_pct`) and is covered on the engine side by
 `tests/test_live_execution_safety.py::test_fallback_stop_is_below_entry_for_buys_and_above_for_sells`
 (ATR 1.5) and

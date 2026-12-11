@@ -30,7 +30,7 @@ from __future__ import annotations
 
 # --- import-origin guard ---
 # `shared` must resolve to this checkout, not the installed package. The mechanism lives in
-# scripts/_import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
+# scripts/import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
 # the repo root, which would repair `import shared` and defeat the guard - so a direct run is
 # refused (exit 2) instead of computing features against another tree's data. See
 # tests/test_script_import_origin.py; run as:
@@ -41,7 +41,7 @@ from pathlib import Path as _path
 _scripts_dir = str(_path(__file__).resolve().parent)
 if _scripts_dir not in _sys.path:
     _sys.path.insert(0, _scripts_dir)
-import _import_origin as _guard
+import import_origin as _guard
 
 _guard.ensure_own_checkout("signal_archive_market_features")
 # --- end import-origin guard ---
@@ -63,10 +63,10 @@ from live_runner.signal_archive import (
     utcnow_iso,
 )
 from live_runner.signal_sources.execution_timing import timeframe_seconds
-from runner.engines.contract import normalize_ohlcv_frame, select_ohlcv_path
+from shared import ohlcv_store
 from shared.atomic_io import write_text_atomically
 from shared.constants import DATA_DIR, normalize_timeframe
-from shared.logging import get_logger, route_console_logs_to_stderr
+from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
 
 logger = get_logger("signal-archive-features")
 
@@ -186,14 +186,24 @@ def _frame_for_signal(
     data_source: str = "",
 ) -> tuple[pd.DataFrame | None, Path | None, str | None]:
     """The lookback window of bars closed at signal time, or a skip reason."""
-    bar_seconds = timeframe_seconds(timeframe)
+    try:
+        bar_seconds = timeframe_seconds(timeframe)
+    except ValueError:
+        # ``timeframe_seconds`` refuses labels outside the execution
+        # vocabulary; that is the same "no usable timeframe" answer the
+        # old ``None`` result produced, so it gets the same skip reason
+        # rather than aborting the whole archive pass (#488).
+        return None, None, "unknown_timeframe"
     if bar_seconds is None:
         return None, None, "unknown_timeframe"
-    path, _candidates = select_ohlcv_path(data_root, symbol, timeframe, data_source=data_source)
-    if path is None:
+    entry = ohlcv_store.find_dataset(
+        data_root, symbol, timeframe, data_source=data_source
+    )
+    if entry is None:
         return None, None, "no_ohlcv"
+    path = entry.path
     try:
-        frame = pd.read_parquet(path)
+        frame = ohlcv_store.read_frame(entry)
     except Exception as exc:  # except-kind: loop-survival
         logger.warning(
             "OHLCV parquet unreadable; signal skipped",
@@ -201,7 +211,6 @@ def _frame_for_signal(
         )
         return None, path, "ohlcv_unreadable"
     try:
-        frame = normalize_ohlcv_frame(frame)
         closed = _closed_bars(frame, signal_time, bar_seconds)
     except Exception as exc:  # except-kind: loop-survival
         # One malformed feed must not abort the whole archive pass; the
@@ -387,9 +396,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--data-source",
         default="",
-        help="Restrict OHLCV selection to a source (see select_ohlcv_path)",
+        help="Restrict OHLCV selection to a source (see ohlcv_store.find_dataset)",
     )
     args = parser.parse_args(argv)
+    ensure_log_dir()
 
     route_console_logs_to_stderr()
 

@@ -14,11 +14,12 @@ from live_runner import preflight_db
 from live_runner.preflight import main as preflight_main
 from live_runner.preflight import run_live_preflight
 from live_runner.preflight_db import resolve_db_path, run_db_preflight
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig
 
 
 def _url(path: Path) -> str:
-    """A DATABASE_URL in the form shared.database._sqlite_url builds."""
+    """A DATABASE_URL in the form _db_core._sqlite_url builds."""
     return f"sqlite:///{path.as_posix()}"
 
 
@@ -52,8 +53,18 @@ _YAML_ONE = """
 """
 
 
+def _config(*, discord_stored: bool = False, **fields) -> LiveDeploymentConfig:
+    """Build a config; discord sources only exist on stored rows now."""
+    if discord_stored:
+        from shared.models import STORED_ROW_CONTEXT
+
+        return LiveDeploymentConfig.model_validate(fields, context={STORED_ROW_CONTEXT: True})
+    return LiveDeploymentConfig(**fields)
+
+
 def _yaml_one(signal_source: str = "internal", signal_source_id: str = "") -> LiveDeploymentConfig:
-    return LiveDeploymentConfig(
+    return _config(
+        discord_stored=signal_source == "discord",
         strategy_name="equity_momentum",
         account_id="alpaca-paper",
         symbols=["AAPL"],
@@ -82,10 +93,12 @@ def _seed(
     account_id="alpaca-paper",
     signal_source="internal",
     signal_source_id="",
+    settings: dict | None = None,
 ) -> str:
     database.ensure_live_account(account_id, "alpaca", name=account_id)
     created = database.create_live_deployment(
-        LiveDeploymentConfig(
+        _config(
+            discord_stored=signal_source == "discord",
             strategy_name=strategy,
             account_id=account_id,
             symbols=list(symbols),
@@ -94,13 +107,41 @@ def _seed(
             signal_source=signal_source,
             signal_source_id=signal_source_id,
             signal_config={"channel_id": _DISCORD_CHANNEL} if signal_source == "discord" else {},
+            settings=settings or {},
         )
     )
     return str(created.id)
 
 
+def _seed_stored_row(
+    database, *, symbols=("AAPL",), timeframe="1h"
+) -> str:
+    """Write a deployment row the write path would now refuse.
+
+    G05: ``create_live_deployment`` rejects empty symbols/timeframe, so a row
+    like this can only exist as legacy data - which is exactly what the DB
+    preflight read-side check exists to catch. Insert it directly.
+    """
+    database.ensure_live_account("alpaca-paper", "alpaca", name="alpaca-paper")
+    deployment = _config(
+        strategy_name="equity_momentum",
+        account_id="alpaca-paper",
+        symbols=list(symbols),
+        timeframe=timeframe,
+        status="ACTIVE",
+        signal_source="internal",
+        signal_source_id="",
+        signal_config={},
+    )
+    _db_core.init_db()
+    with _db_core.get_session() as session:
+        session.add(database.LiveDeploymentModel.from_live_deployment(deployment))
+        session.commit()
+    return str(deployment.id)
+
+
 def _db_path(database) -> Path:
-    return Path(database.DB_PATH)
+    return Path(_db_core.DB_PATH)
 
 
 def _orphan_actives(database, *, account_id="ghost-account", row_id="orphan-1") -> None:
@@ -112,7 +153,7 @@ def _orphan_actives(database, *, account_id="ghost-account", row_id="orphan-1") 
     connection that does not enforce foreign keys -- which is what a deleted account row leaves
     behind for the read-only check.
     """
-    with sqlite3.connect(database.DB_PATH) as connection:
+    with sqlite3.connect(_db_core.DB_PATH) as connection:
         connection.execute(
             "INSERT INTO live_deployments "
             "(id, strategy_name, account_id, symbols, timeframe, status, signal_source, "
@@ -159,7 +200,7 @@ def test_active_db_deployment_missing_from_yaml_is_an_error(isolated_db) -> None
 
 def test_active_db_deployment_without_symbols_is_an_error(isolated_db) -> None:
     database = isolated_db[0]
-    _seed(database, symbols=())
+    _seed_stored_row(database, symbols=())
 
     report = run_db_preflight([], db_path=_db_path(database))
 
@@ -168,7 +209,7 @@ def test_active_db_deployment_without_symbols_is_an_error(isolated_db) -> None:
 
 def test_active_db_deployment_without_timeframe_is_an_error(isolated_db) -> None:
     database = isolated_db[0]
-    _seed(database, timeframe="")
+    _seed_stored_row(database, timeframe="")
 
     report = run_db_preflight([], db_path=_db_path(database))
 
@@ -236,15 +277,6 @@ def test_signal_source_drift_between_db_and_yaml_is_reported(isolated_db) -> Non
     assert any("signal_source" in w for w in report.warnings), report.warnings
 
 
-def test_matching_signal_source_is_not_reported(isolated_db) -> None:
-    database = isolated_db[0]
-    _seed(database, signal_source="discord", signal_source_id="news-svc")
-
-    report = run_db_preflight([_yaml_one("discord", "news-svc")], db_path=_db_path(database))
-
-    assert report.warnings == [], report.warnings
-
-
 def test_empty_stored_signal_source_falls_back_to_the_type_like_the_daemon(isolated_db) -> None:
     """The daemon rehydrates ``signal_source or signal_source_type`` (to_live_deployment).
 
@@ -253,7 +285,7 @@ def test_empty_stored_signal_source_falls_back_to_the_type_like_the_daemon(isola
     """
     database = isolated_db[0]
     _seed(database, signal_source="discord")
-    with sqlite3.connect(database.DB_PATH) as connection:
+    with sqlite3.connect(_db_core.DB_PATH) as connection:
         connection.execute(
             "UPDATE live_deployments SET signal_source = '', signal_source_type = 'discord'"
         )
@@ -469,7 +501,7 @@ def test_sqlite_url_file_strips_the_slash_before_a_windows_drive_letter(monkeypa
     resolve the database - and the daemon's single-instance lock beside it - to ``/C:/x.db``,
     a file the engine never opens.
     """
-    from shared.database import sqlite_url_file
+    from shared.db.core import sqlite_url_file
 
     monkeypatch.setattr(os, "name", "nt")
     assert sqlite_url_file("sqlite:///file:///C:/data/live.db?uri=true") == "C:/data/live.db"
@@ -477,21 +509,62 @@ def test_sqlite_url_file_strips_the_slash_before_a_windows_drive_letter(monkeypa
 
 def test_sqlite_url_file_keeps_the_slash_before_a_drive_letter_on_posix() -> None:
     """On POSIX ``/C:/x.db`` is a literal absolute path, not a drive letter."""
-    from shared.database import sqlite_url_file
+    from shared.db.core import sqlite_url_file
 
     assert sqlite_url_file("sqlite:///file:///C:/data/live.db?uri=true") == "/C:/data/live.db"
 
 
-def test_resolve_db_path_decodes_a_percent_encoded_url(tmp_path: Path, monkeypatch) -> None:
+def test_resolve_db_path_keeps_a_percent_encoded_plain_path_encoded(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """SQLAlchemy hands ``my%20db.db`` to SQLite verbatim: the engine opens a file
+    literally named ``my%20db.db``, so the check must look at that file, not a
+    decoded ``my db.db`` the engine never creates (G21)."""
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path.as_posix()}/my%20db.db")
 
-    assert resolve_db_path() == tmp_path / "my db.db"
+    assert resolve_db_path() == tmp_path / "my%20db.db"
 
 
-def test_resolve_db_path_keeps_a_relative_url_relative(tmp_path: Path, monkeypatch) -> None:
+def test_resolve_db_path_resolves_a_relative_url_against_the_cwd(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A relative URL opens relative to the process cwd - the same base the
+    engine uses - so the resolved absolute path is what gets checked."""
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DATABASE_URL", "sqlite:///backtests.db")
 
-    assert resolve_db_path() == Path("backtests.db")
+    assert resolve_db_path() == (tmp_path / "backtests.db").resolve()
+
+
+def test_resolve_db_path_resolves_an_explicit_symlink(tmp_path: Path) -> None:
+    """``--db-path`` through a symlink names the same file the engine opens:
+    the check must look at the real path, not the alias."""
+    real = tmp_path / "real.db"
+    real.touch()
+    alias = tmp_path / "alias.db"
+    alias.symlink_to(real)
+
+    assert resolve_db_path(alias) == real.resolve()
+
+
+def test_resolve_db_path_resolves_a_symlinked_default_database(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``DATA_DIR/backtests.db`` through a symlink is checked where the file
+    really is - the same file the daemon's lock sits beside."""
+    from shared import constants
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    real = data_dir / "real.db"
+    real.touch()
+    (data_dir / "backtests.db").symlink_to(real)
+    constants.set_data_dir(data_dir)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    try:
+        assert resolve_db_path() == real.resolve()
+    finally:
+        constants.reset_data_dir()
 
 
 def test_empty_explicit_db_path_is_not_the_default(tmp_path: Path, monkeypatch) -> None:
@@ -506,17 +579,26 @@ def test_empty_explicit_db_path_is_not_the_default(tmp_path: Path, monkeypatch) 
 
 
 def test_resolve_db_path_refuses_an_in_memory_url(monkeypatch) -> None:
-    """An in-memory database is not a file the check can read, and it is not empty either."""
+    """An in-memory database is not a file the check can read, and it is not empty either.
+    The refusal is the shared resolver's own exception - one type for one
+    misconfiguration, whichever entry point reports it."""
+    from shared.db.core import DatabaseFileUnresolvableError
+
     monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
 
-    with pytest.raises(ValueError, match="in-memory"):
+    with pytest.raises(DatabaseFileUnresolvableError, match="in-memory SQLite"):
         resolve_db_path()
 
 
 def test_resolve_db_path_refuses_a_non_sqlite_url(monkeypatch) -> None:
+    """A non-SQLite ``DATABASE_URL`` raises ``DatabaseFileUnresolvableError`` -
+    the same type ``database_file_for_url`` raises - not a preflight-local
+    ``ValueError`` spelling."""
+    from shared.db.core import DatabaseFileUnresolvableError
+
     monkeypatch.setenv("DATABASE_URL", "postgresql://user:pw@localhost/trading")
 
-    with pytest.raises(ValueError, match="SQLite"):
+    with pytest.raises(DatabaseFileUnresolvableError, match="scheme"):
         resolve_db_path()
 
 
@@ -736,12 +818,13 @@ def test_padded_stored_signal_source_is_an_error_not_a_clean_match(isolated_db) 
     """
     database = isolated_db[0]
     _seed(database, signal_source="discord")
-    with sqlite3.connect(database.DB_PATH) as connection:
+    with sqlite3.connect(_db_core.DB_PATH) as connection:
         connection.execute("UPDATE live_deployments SET signal_source = ' discord'")
 
     report = run_db_preflight(
         [
-            LiveDeploymentConfig(
+            _config(
+                discord_stored=True,
                 strategy_name="equity_momentum",
                 account_id="alpaca-paper",
                 symbols=["AAPL"],
@@ -760,7 +843,7 @@ def test_non_string_stored_symbols_are_not_manufactured_into_symbols(isolated_db
     """A foreign row with [null] is an error naming the item, not the symbol "NONE"."""
     database = isolated_db[0]
     _seed(database)
-    with sqlite3.connect(database.DB_PATH) as connection:
+    with sqlite3.connect(_db_core.DB_PATH) as connection:
         connection.execute("UPDATE live_deployments SET symbols = '[null]'")
 
     report = run_db_preflight(
@@ -791,7 +874,7 @@ def test_active_db_row_whose_yaml_twin_is_paused_names_the_paused_entry(isolated
 
 
 def _stored_symbol_filter(database, deployment_id: str) -> list[str]:
-    with sqlite3.connect(database.DB_PATH) as connection:
+    with sqlite3.connect(_db_core.DB_PATH) as connection:
         raw = connection.execute(
             "SELECT symbol_filter FROM live_deployments WHERE id = ?", (deployment_id,)
         ).fetchone()[0]
@@ -820,7 +903,7 @@ def test_symbol_filter_is_normalized_on_write_and_on_read(isolated_db) -> None:
     model = database.LiveDeploymentModel.from_live_deployment(config)
     assert model.symbol_filter_json == ["AAPL", "MSFT"]
 
-    with sqlite3.connect(database.DB_PATH) as connection:
+    with sqlite3.connect(_db_core.DB_PATH) as connection:
         connection.execute(
             "UPDATE live_deployments SET symbol_filter = ? WHERE id = ?",
             ('[" aapl ", " "]', str(created.id)),
@@ -840,7 +923,7 @@ def test_active_internal_db_row_without_yaml_twin_warns_no_runner(isolated_db) -
 
     report = run_db_preflight([], db_path=_db_path(database))
 
-    assert any("no live strategy runner" in w for w in report.warnings), report.warnings
+    assert any("will never trade" in w for w in report.warnings), report.warnings
 
 
 def test_active_discord_db_row_does_not_warn_no_runner(isolated_db) -> None:
@@ -849,7 +932,8 @@ def test_active_discord_db_row_does_not_warn_no_runner(isolated_db) -> None:
 
     report = run_db_preflight(
         [
-            LiveDeploymentConfig(
+            _config(
+                discord_stored=True,
                 strategy_name="equity_momentum",
                 account_id="alpaca-paper",
                 symbols=["AAPL"],
@@ -862,7 +946,7 @@ def test_active_discord_db_row_does_not_warn_no_runner(isolated_db) -> None:
         db_path=_db_path(database),
     )
 
-    assert not any("no live strategy runner" in w for w in report.warnings), report.warnings
+    assert not any("will never trade" in w for w in report.warnings), report.warnings
 
 
 def test_internal_db_row_with_yaml_twin_is_not_double_warned(isolated_db) -> None:
@@ -872,25 +956,22 @@ def test_internal_db_row_with_yaml_twin_is_not_double_warned(isolated_db) -> Non
 
     report = run_db_preflight([_yaml_one()], db_path=_db_path(database))
 
-    assert not any("no live strategy runner" in w for w in report.warnings), report.warnings
+    assert not any("will never trade" in w for w in report.warnings), report.warnings
 
 
-def test_internal_db_row_with_a_tradeable_yaml_twin_warns(isolated_db) -> None:
-    """The row is missed by both preflights unless the DB side reports it.
-
-    ``_validate_deployments`` warns for an ACTIVE non-Discord *YAML* deployment,
-    so a Discord twin it is silent about, and the DB diff used to skip the warning
-    whenever a twin existed at all: the DB row's own value went unreported except
-    as ``signal_source`` drift, which is a comparison, not a warning.
-    """
+def test_internal_db_row_with_an_untradeable_yaml_twin_is_not_double_warned(
+    isolated_db,
+) -> None:
+    """A discord twin is itself untradeable now, so the YAML preflight reports the
+    row and the DB diff does not repeat it; the source drift is still named."""
     database = isolated_db[0]
     _seed(database)
 
     report = run_db_preflight([_yaml_one("discord", "news-svc")], db_path=_db_path(database))
 
-    warnings = [warning for warning in report.warnings if "no live strategy runner" in warning]
-    assert len(warnings) == 1, report.warnings
-    assert "equity_momentum" in warnings[0]
+    warnings = [warning for warning in report.warnings if "will never trade" in warning]
+    assert warnings == [], report.warnings
+    assert any("signal_source differs" in w for w in report.warnings), report.warnings
 
 
 def test_a_discord_db_row_with_a_discord_yaml_twin_stays_quiet(isolated_db) -> None:
@@ -901,3 +982,82 @@ def test_a_discord_db_row_with_a_discord_yaml_twin_stays_quiet(isolated_db) -> N
     report = run_db_preflight([_yaml_one("discord", "news-svc")], db_path=_db_path(database))
 
     assert report.warnings == [], report.warnings
+
+
+def test_active_internal_db_row_opted_in_does_not_warn_no_runner(isolated_db) -> None:
+    """#429: the DB row's own settings decide - an opted-in internal row with a
+    resolvable strategy is tradeable, so 'will never trade' would be false."""
+    database = isolated_db[0]
+    _seed(
+        database,
+        strategy="example_sma",
+        settings={"internal_runner_enabled": True},
+    )
+
+    report = run_db_preflight([], db_path=_db_path(database))
+
+    assert not any("will never trade" in w for w in report.warnings), report.warnings
+
+
+def test_uppercase_internal_signal_source_type_rehydrates_like_the_daemon(
+    isolated_db,
+) -> None:
+    """#429: ``to_live_deployment`` lowercases the stored type, so an
+    ``INTERNAL`` row is still the opted-in internal deployment the daemon
+    trades - not a validation failure that falls back to 'will never trade'."""
+    database = isolated_db[0]
+    _seed(
+        database,
+        strategy="example_sma",
+        settings={"internal_runner_enabled": True},
+    )
+    with sqlite3.connect(_db_core.DB_PATH) as connection:
+        connection.execute(
+            "UPDATE live_deployments SET signal_source_type = 'INTERNAL'"
+        )
+
+    report = run_db_preflight([], db_path=_db_path(database))
+
+    assert not any("will never trade" in w for w in report.warnings), report.warnings
+
+
+def test_active_internal_db_row_without_opt_in_warns_the_runner_reason(
+    isolated_db,
+) -> None:
+    database = isolated_db[0]
+    _seed(database, strategy="example_sma")
+
+    report = run_db_preflight([], db_path=_db_path(database))
+
+    assert any("internal_runner_enabled" in w for w in report.warnings), report.warnings
+
+
+def test_db_row_that_cannot_rehydrate_is_an_error_not_a_false_untradeable_warning() -> None:
+    """#429 pre-mortem: a stored row the daemon's model rejects must fail the
+    preflight, not silently fall back to the source-level 'will never trade'."""
+    yaml_dep = _config(
+        strategy_name="example_sma",
+        account_id="alpaca-paper",
+        symbols=["AAPL"],
+        timeframe="1h",
+        signal_source="internal",
+        settings={"internal_runner_enabled": True},
+    )
+    row = preflight_db.DbDeploymentRow(
+        id="not-a-uuid",
+        strategy_name="example_sma",
+        account_id="alpaca-paper",
+        symbols=("AAPL",),
+        timeframe="1h",
+        signal_source="internal",
+        signal_source_id="",
+        signal_source_type="internal",
+        settings={"internal_runner_enabled": True},
+    )
+
+    report = preflight_db.diff_db_and_yaml(
+        [row], {"alpaca-paper"}, [yaml_dep], db_path="db"
+    )
+
+    assert any("cannot be rehydrated" in e for e in report.errors), report.errors
+    assert not any("will never trade" in w for w in report.warnings), report.warnings

@@ -3,12 +3,16 @@
 Sizing bugs have shipped before (cTrader ~1000x too large, #146; a 100x-off
 fallback scale, #184). Every gate upstream of this point is part of, or fed by,
 the sizing path; this module is the independent check that runs after sizing,
-after the submission claim, and immediately before ``adapter.submit_order``.
+after the submission claim, and just before ``adapter.submit_order`` - the
+entry-only halt re-check runs between the two.
 It is wired into the daemon's two submit chokepoints (``submit_order_with_risk``
-and ``_prepare_claim_and_submit_signal``); the direct ``adapter.submit_order``
-calls in ``scripts/live_smoke.py`` (:596 entry, :1481 close) and
+and ``_prepare_claim_and_submit_signal``); the direct order calls in
+``scripts/live_smoke.py`` (``_ctrader_order_worker`` entry,
+``_alpaca_roundtrip_check`` entry, ``_close_filled_alpaca_position`` close and
+the cTrader ``ProtoOAClosePositionReq`` closes) and
 ``live_runner/test_signal_trigger.py`` bypass it, while live_smoke's own
-``submit_order_with_risk`` calls (:702, :1130, :1570) do run the caps.
+``submit_order_with_risk`` call in ``_ctrader_strategy_e2e_worker`` does run
+the caps.
 
 Only the broker facts are re-derived here — the live quote (with its freshness
 checked against ``max_entry_quote_age_seconds``), the pip value and the
@@ -33,7 +37,7 @@ instrument's quantity step) and the remaining caps run against the clamped
 size. An undeterminable broker maximum fails closed to 1x. The clamp is a
 backstop against a broken size, not the platform's notional policy —
 sizing caps order notional at ``max_notional_per_trade`` (default
-0.20, ``RiskConfig``), which since #240 may exceed 1: the effective
+1.0, ``RiskConfig``), which since #240 may exceed 1: the effective
 ceiling is ``min(configured, broker_max_leverage)`` with an undeterminable
 broker maximum failing closed to 1x (``risk.config.effective_max_notional_per_trade``).
 
@@ -82,14 +86,20 @@ from typing import TYPE_CHECKING, Any, Mapping, NoReturn, overload
 from live_runner.base_adapter import (
     BaseLiveAdapter,
     LiveQuote,
+    adapter_implements,
     coerce_positive_live_qty,
     live_quote_time_rule,
     validate_live_quote_prices,
 )
 from live_runner.exit_signals import is_exit_order, round_exit_qty_down
+from live_runner.pending_entries import (
+    is_pending_entry_signal,
+    pending_entry_spec,
+)
 from risk.live import entry_gate_settings, resolve_live_levels
 from shared.logging import get_logger
 from shared.models import LiveDeploymentConfig, LiveSignal
+from shared.money import MoneyParseError, is_bool_value, parse_money
 
 if TYPE_CHECKING:
     from risk.config import RiskConfig
@@ -148,7 +158,7 @@ class PreSubmitCapSettings:
 
 
 def _cap_number(raw: Any, *, key: str) -> float:
-    if raw is None or isinstance(raw, bool):
+    if raw is None or is_bool_value(raw):
         raise ValueError(f"{key} must be a number, got {raw!r}")
     try:
         value = float(raw)
@@ -324,7 +334,7 @@ async def _record_cap_audit(
 ) -> None:
     """Append a cap decision to the live audit trail; never masks it."""
     try:
-        from shared.database import record_live_control_audit
+        from live_runner.control_state import record_live_control_audit
 
         await asyncio.to_thread(
             record_live_control_audit,
@@ -362,13 +372,32 @@ async def safe_max_leverage(adapter: BaseLiveAdapter, symbol: str) -> float | No
         return None
     if value is None:
         return None
-    try:
-        leverage = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(leverage) or leverage <= 0:
+    leverage = _usable_cap_number(value)
+    if leverage is None or leverage <= 0:
+        logger.warning(
+            "Max leverage is present but unusable; treating it as unknown (1x)",
+            extra={"data": {"symbol": symbol, "value": repr(value)}},
+        )
         return None
     return leverage
+
+
+def _usable_cap_number(value: Any) -> float | None:
+    """A present broker/setting figure as a usable non-negative float.
+
+    ``None`` covers every unusable reading — boolean (``float(True)`` is
+    ``1.0``), unparseable, non-finite or negative — so callers degrade
+    through their documented fallback; the caller logs the raw value.
+    Callers' remaining ``<= 0``/``< 0`` checks only ever see zero: a
+    negative never reaches them (code-review on #601).
+    """
+    if is_bool_value(value):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
 
 
 async def _safe_used_margin(adapter: BaseLiveAdapter) -> float | None:
@@ -381,23 +410,23 @@ async def _safe_used_margin(adapter: BaseLiveAdapter) -> float | None:
     margin) lands here too and fails closed the same way.
     """
     try:
-        method = getattr(adapter, "get_used_margin", None)
-        if not callable(method):
-            return None
-        value = await method()
+        value = await adapter.get_used_margin()
+    except NotImplementedError:
+        return None
     except Exception as exc:  # except-kind: money-decision
-        logger.debug(
+        logger.warning(
             "Used-margin lookup raised; treating it as unknown (refuse)",
             extra={"data": {"error": repr(exc)}},
         )
         return None
     if value is None:
         return None
-    try:
-        margin = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(margin) or margin < 0:
+    margin = _usable_cap_number(value)
+    if margin is None or margin < 0:
+        logger.warning(
+            "Used margin is present but unusable; treating it as unknown (refuse)",
+            extra={"data": {"value": repr(value)}},
+        )
         return None
     return margin
 
@@ -407,16 +436,72 @@ def _adapter_qty_step(adapter: BaseLiveAdapter, symbol: str) -> float | None:
 
     Both real adapters expose it as ``exit_qty_step`` — the step is a property
     of the instrument, not of the order side. An adapter without one leaves
-    its own submit-time conversion to floor the clamped quantity.
+    its own submit-time conversion to floor the clamped quantity; an adapter
+    that claims the step but raises ``NotImplementedError`` anyway is a
+    contract violation and propagates (fails closed), never reads as
+    "unsupported".
     """
-    method = getattr(adapter, "exit_qty_step", None)
-    if not callable(method):
+    if not adapter_implements(adapter, BaseLiveAdapter.exit_qty_step):
         return None
     try:
-        step = float(method(symbol))
+        step_raw = adapter.exit_qty_step(symbol)
     except (TypeError, ValueError, OverflowError):
         return None
-    return step if math.isfinite(step) and step > 0 else None
+    # (#601) a boolean is not a step — ``float(True)`` is ``1.0``. ``None`` is
+    # safe HERE (unlike the exit-side floor in ``daemon``): the adapter's own
+    # submit-time conversion stays authoritative for entries, so an
+    # unreadable step degrades to "no pre-floor", never to a guessed 1.0.
+    step = _usable_cap_number(step_raw)
+    if step is None or step <= 0:
+        if step_raw is not None:
+            logger.warning(
+                "Adapter qty step is present but unusable; treating it as unreported",
+                extra={"data": {"symbol": symbol, "value": repr(step_raw)}},
+            )
+        return None
+    return step
+
+
+def _broker_number(value: Any, field: str) -> float:
+    """One broker-supplied figure as a float; ``parse_money`` refuses first.
+
+    (#601) ``float(True)`` is ``1.0`` — a boolean pip value or equity used to
+    pass the finite checks and compute caps on fabricated figures (a $1
+    pip_value understates notional ~1000x and lifts the leverage ceiling).
+    """
+    try:
+        return parse_money(value)
+    except MoneyParseError as exc:
+        raise MoneyParseError(f"{field} must be a number, got {value!r}") from exc
+
+
+async def _fail_on_stale_quote(
+    *,
+    quote: Any,
+    max_quote_age: float,
+    figures: dict[str, Any],
+    fail: Callable[..., Awaitable[NoReturn]],
+) -> None:
+    """Refuse when the broker quote fails the freshness rule (#125)."""
+    quote_time = quote.timestamp if isinstance(quote, LiveQuote) else None
+    time_rule, quote_age = live_quote_time_rule(
+        quote_time, now=datetime.now(timezone.utc), max_age_seconds=max_quote_age
+    )
+    if time_rule is None:
+        return
+    await fail(
+        "stale_quote",
+        f"the broker quote is not current ({time_rule}): time {quote_time!r}, "
+        f"age {quote_age!r}s, limit {max_quote_age}s",
+        {
+            **figures,
+            "quote_time": (
+                quote_time.isoformat() if isinstance(quote_time, datetime) else None
+            ),
+            "quote_age_seconds": quote_age,
+            "max_quote_age_seconds": max_quote_age,
+        },
+    )
 
 
 async def _verify_broker_facts(
@@ -429,6 +514,7 @@ async def _verify_broker_facts(
     caps: PreSubmitCapSettings,
     max_quote_age: float,
     base_figures: Mapping[str, Any],
+    pending_entry: bool,
     fail: Callable[..., Awaitable[NoReturn]],
 ) -> dict[str, Any]:
     """Fetch and validate every broker fact the caps need; return ``figures``.
@@ -484,8 +570,8 @@ async def _verify_broker_facts(
     try:
         bid, ask = validate_live_quote_prices(quote, symbol=signal.symbol)
         quote_price = ask if signal.action == "buy" else bid
-        pip = float(pip_value.value)
-        equity_value = float(equity)
+        pip = _broker_number(pip_value.value, "pip value")
+        equity_value = _broker_number(equity, "account equity")
     except (ValueError, TypeError, AttributeError) as exc:
         await fail("broker_facts_unusable", str(exc))
     if not math.isfinite(pip) or pip <= 0:
@@ -517,6 +603,9 @@ async def _verify_broker_facts(
     # Price deviation: the resolved entry against the side the order fills
     # against, as a fraction of the live quote. Absolute — a quote that ran
     # away in either direction means the sized levels no longer describe it.
+    # Recorded for EVERY submission (the audit figure names what the caps saw)
+    # but only GATED for a market entry: a resting level is meant to sit away
+    # from the market, so the comparison below skips it for pendings.
     deviation = abs(entry_price - quote_price) / quote_price
     figures: dict[str, Any] = {
         **base_figures,
@@ -538,26 +627,14 @@ async def _verify_broker_facts(
     # Quote freshness, the same rule the entry-deviation gate applies (#125):
     # the caps compare against a live quote, so a stale cached spot — or one
     # with no usable broker time — must not pass.
-    quote_time = quote.timestamp if isinstance(quote, LiveQuote) else None
-    time_rule, quote_age = live_quote_time_rule(
-        quote_time, now=datetime.now(timezone.utc), max_age_seconds=max_quote_age
+    await _fail_on_stale_quote(
+        quote=quote, max_quote_age=max_quote_age, figures=figures, fail=fail
     )
-    if time_rule is not None:
-        await fail(
-            "stale_quote",
-            f"the broker quote is not current ({time_rule}): time {quote_time!r}, "
-            f"age {quote_age!r}s, limit {max_quote_age}s",
-            {
-                **figures,
-                "quote_time": (
-                    quote_time.isoformat() if isinstance(quote_time, datetime) else None
-                ),
-                "quote_age_seconds": quote_age,
-                "max_quote_age_seconds": max_quote_age,
-            },
-        )
 
-    if deviation > caps.max_price_deviation_fraction:
+    if deviation > caps.max_price_deviation_fraction and not pending_entry:
+        # #527: a resting stop/limit level is meant to sit away from the
+        # market, so the deviation cap does not apply; the level itself is
+        # still verified as the resolved entry and priced into the caps.
         await fail(
             "price_deviation",
             f"entry {entry_price!r} deviates from the live quote {quote_price!r} "
@@ -578,8 +655,10 @@ async def enforce_pre_submit_caps(
 ) -> float:
     """Check the hard caps; return the quantity that may be submitted.
 
-    Runs after sizing and the submission claim, immediately before the
-    broker call. ``qty`` is the binding quantity the adapter will submit.
+    Runs after sizing and the submission claim, just before the broker
+    call - the entry-only halt re-check runs between this and
+    ``adapter.submit_order``. ``qty`` is the binding quantity the adapter
+    will submit.
     ``risk_config`` is the deployment's :class:`RiskConfig` — the caller
     resolves it so this module never re-reads sizing policy.
 
@@ -656,6 +735,31 @@ async def enforce_pre_submit_caps(
             {**base_figures, "entry_price": entry_price},
         )
 
+    # #527: a pending entry fills at its resting level, not the quote —
+    # the deviation cap does not apply to it (the level is meant to sit
+    # away from the market). The notional and leverage caps below still
+    # bound CURRENT exposure: they price at the higher of the resting
+    # level and the live quote, so a level that has gone stale against
+    # the market cannot understate the order's notional.
+    pending_entry = is_pending_entry_signal(signal.metadata)
+    pending_level: float | None = None
+    if pending_entry:
+        try:
+            pending_spec = pending_entry_spec(signal.metadata)
+        except ValueError as exc:
+            # #562 code-review: a malformed pending spec RAISES here (a bad
+            # level, an unparsable expiry bound), and this is the last line of
+            # defence before the broker — the signal is refused as a cap
+            # violation instead of an exception escaping the caps and leaving
+            # the submission lease held with an unknown outcome.
+            await _fail("unresolved_pending_level", str(exc))
+        if pending_spec is None:
+            await _fail(
+                "unresolved_pending_level",
+                "the signal is marked pending but its spec does not parse",
+            )
+        pending_level = pending_spec.level
+
     figures = await _verify_broker_facts(
         adapter=adapter,
         signal=signal,
@@ -665,9 +769,22 @@ async def enforce_pre_submit_caps(
         caps=caps,
         max_quote_age=max_quote_age,
         base_figures=base_figures,
+        pending_entry=pending_entry,
         fail=_fail,
     )
     quote_price = float(figures["quote_price"])
+    if pending_entry and pending_level is not None:
+        # Notional grows with price on either side, so the higher of the
+        # resting trigger and the live quote is the conservative bound:
+        # for a buy limit resting BELOW the market the live quote wins
+        # (the fill can go no higher than it), for a buy stop resting
+        # ABOVE the market the level wins (it catches a level the market
+        # has already run past).
+        cap_price = max(pending_level, quote_price)
+        figures["pending_entry_level"] = pending_level
+        figures["cap_price"] = cap_price
+    else:
+        cap_price = quote_price
     pip = float(figures["pip_value"])
     equity_value = float(figures["account_equity"])
     used_margin = figures["used_margin"]
@@ -678,7 +795,7 @@ async def enforce_pre_submit_caps(
 
     # Notional in account currency: qty * price * pip_value (pip_value is the
     # account-currency P&L of one qty unit per 1.0 price move).
-    notional = qty_value * quote_price * pip
+    notional = qty_value * cap_price * pip
     if caps.max_notional_equity_fraction is not None:
         # An explicitly configured fraction is a hard refuse cap — the
         # operator's deliberate limit, which may sit below the broker maximum.
@@ -700,7 +817,7 @@ async def enforce_pre_submit_caps(
     # clamped size.
     leverage_ceiling = broker_leverage * free_margin
     if notional > leverage_ceiling:
-        max_qty_leverage = leverage_ceiling / (quote_price * pip)
+        max_qty_leverage = leverage_ceiling / (cap_price * pip)
         step = _adapter_qty_step(adapter, signal.symbol)
         try:
             clamped_qty = (
@@ -753,13 +870,22 @@ async def enforce_pre_submit_caps(
             clamp_data, action="pre_submit_leverage_clamp", succeeded=True
         )
         qty_value = clamped_qty
-        notional = qty_value * quote_price * pip
+        notional = qty_value * cap_price * pip
         figures["qty"] = qty_value
         figures["qty_before_clamp"] = clamp_data["qty_before_clamp"]
         figures["leverage_clamped"] = True
 
-    # Risk at the stop vs the deployment's configured per-trade risk.
-    risk_at_stop = qty_value * abs(entry_price - stop_loss) * pip
+    # Risk at the stop vs the deployment's configured per-trade risk. For a
+    # pending entry the fill price is the resting (tick-rounded) level, so
+    # the stop distance is measured from it — the same price basis the
+    # notional cap uses — not the unrounded ``entry_price`` sizing
+    # reference. Sub-tick either way; one basis keeps the claim honest.
+    risk_entry_price = (
+        pending_level
+        if pending_entry and pending_level is not None
+        else entry_price
+    )
+    risk_at_stop = qty_value * abs(risk_entry_price - stop_loss) * pip
     configured_risk = float(risk_config.max_risk_per_trade) * equity_value
     max_risk = caps.max_risk_multiple * configured_risk
     if risk_at_stop > max_risk:

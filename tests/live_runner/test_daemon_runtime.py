@@ -1,0 +1,131 @@
+"""Unit tests for ``live_runner.runtime.DaemonRuntime`` (G28 part 2).
+
+The characterization tests in ``test_daemon_runtime_state.py`` pin the daemon's
+observable behaviour; these pin the object itself: that it starts empty, that
+its narrow methods mutate exactly the state the daemon used to keep in module
+globals, that two instances are independent, and that ``current_runtime``
+raises rather than silently inventing state.
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+import live_runner.runtime as runtime_module
+from live_runner.runtime import (
+    DaemonRuntime,
+    current_runtime,
+    ensure_runtime,
+)
+from live_runner.shutdown import ShutdownCoordinator
+
+
+def _coordinator() -> ShutdownCoordinator:
+    return ShutdownCoordinator(force_exit_fn=lambda code: pytest.fail("forced exit"))
+
+
+def test_runtime_starts_empty_with_one_coordinator_for_both_gates() -> None:
+    runtime = DaemonRuntime(shutdown=_coordinator())
+    assert runtime.pending_cancel_passes == {}
+    assert runtime.ctrader_auth_blocked_accounts == set()
+    assert runtime.ctrader_auth_blocked_reasons == {}
+    assert runtime.ctrader_account_credential_signatures == {}
+    assert runtime.active_shutdown is runtime.shutdown
+
+
+def test_block_and_clear_ctrader_account() -> None:
+    runtime = DaemonRuntime()
+    runtime.block_ctrader_account("acc-1", "not authorized")
+    assert "acc-1" in runtime.ctrader_auth_blocked_accounts
+    assert runtime.ctrader_auth_blocked_reasons["acc-1"] == "not authorized"
+    runtime.block_ctrader_account("acc-1", "new reason")
+    assert runtime.ctrader_auth_blocked_reasons["acc-1"] == "new reason"
+    runtime.clear_ctrader_block("acc-1")
+    assert "acc-1" not in runtime.ctrader_auth_blocked_accounts
+    assert "acc-1" not in runtime.ctrader_auth_blocked_reasons
+    # Clearing an unblocked account is a no-op, not an error.
+    runtime.clear_ctrader_block("never-blocked")
+
+
+def test_credential_signature_reports_previous_and_stores_new() -> None:
+    runtime = DaemonRuntime()
+    assert runtime.update_credential_signature("acc-1", "sig-1") is None
+    assert runtime.update_credential_signature("acc-1", "sig-1") == "sig-1"
+    assert runtime.update_credential_signature("acc-1", "sig-2") == "sig-1"
+    assert runtime.ctrader_account_credential_signatures["acc-1"] == "sig-2"
+
+
+def test_pending_cancel_passes_count_and_prune() -> None:
+    runtime = DaemonRuntime()
+    assert runtime.record_pending_cancel_pass("dep-1") == 1
+    assert runtime.record_pending_cancel_pass("dep-1") == 2
+    assert runtime.record_pending_cancel_pass("dep-2") == 1
+    runtime.drop_pending_cancel_passes_except({"dep-1"})
+    assert runtime.pending_cancel_passes == {"dep-1": 2}
+    runtime.clear_pending_cancel_pass("dep-1")
+    assert runtime.pending_cancel_passes == {}
+    runtime.clear_pending_cancel_pass("dep-1")  # no-op
+
+
+def test_exit_lock_is_per_loop_account_and_symbol() -> None:
+    runtime = DaemonRuntime()
+
+    async def _probe() -> None:
+        first = runtime.exit_lock("acc-1", "aapl")
+        # The symbol is normalised; the account id is used verbatim.
+        assert first is runtime.exit_lock("acc-1", "AAPL")
+        assert first is not runtime.exit_lock("ACC-1", "AAPL")
+        assert first is not runtime.exit_lock("acc-2", "AAPL")
+        assert first is not runtime.exit_lock("acc-1", "MSFT")
+
+    asyncio.run(_probe())
+
+
+def test_submission_ledger_follows_active_shutdown() -> None:
+    process_coordinator = _coordinator()
+    injected = _coordinator()
+    runtime = DaemonRuntime(shutdown=process_coordinator)
+
+    assert runtime.begin_submission() is True
+    runtime.end_submission()
+
+    runtime.active_shutdown = injected
+    injected.request("SIGTERM")
+    assert runtime.begin_submission() is False
+    # The process coordinator is untouched by the injected one's flag.
+    assert process_coordinator.requested is False
+    assert runtime.shutdown.begin_submission() is True
+    runtime.shutdown.end_submission()
+
+
+def test_current_runtime_raises_when_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(runtime_module, "_RUNTIME", None)
+    with pytest.raises(RuntimeError, match="current_runtime"):
+        current_runtime()
+
+
+def test_ensure_runtime_installs_once_and_keeps_existing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(runtime_module, "_RUNTIME", None)
+    first = ensure_runtime()
+    assert isinstance(first, DaemonRuntime)
+    assert ensure_runtime() is first
+    custom = DaemonRuntime(shutdown=_coordinator())
+    monkeypatch.setattr(runtime_module, "_RUNTIME", custom)
+    assert current_runtime() is custom
+    assert ensure_runtime() is custom
+
+
+def test_two_runtimes_are_independent() -> None:
+    first = DaemonRuntime()
+    second = DaemonRuntime()
+    first.block_ctrader_account("acc-1", "reason")
+    first.record_pending_cancel_pass("dep-1")
+    assert second.ctrader_auth_blocked_accounts == set()
+    assert second.pending_cancel_passes == {}
+    assert second.shutdown is not first.shutdown

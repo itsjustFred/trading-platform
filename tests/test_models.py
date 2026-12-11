@@ -377,3 +377,122 @@ class TestStrategyMeta:
         assert "tags" not in d
         assert "source_url" not in d
         assert "notes" not in d
+
+
+def test_new_discord_live_deployment_is_refused() -> None:
+    """Discord signal ingestion is retired: a NEW deployment naming it fails
+    closed at the model, while stored rows still load via STORED_ROW_CONTEXT."""
+    from shared.models import LiveDeploymentConfig
+
+    for fields in (
+        {"signal_source": "discord"},
+        {"signal_source_type": "discord"},
+        {"signal_source": "discord", "signal_source_type": "discord"},
+    ):
+        with pytest.raises(ValueError, match="discord"):
+            LiveDeploymentConfig(
+                strategy_name="discord::nitro",
+                account_id="acc-1",
+                symbols=["AAPL"],
+                timeframe="1h",
+                **fields,
+            )
+
+
+def test_execution_timeframes_are_store_set_minus_mn1() -> None:
+    """``shared.models.VALID_TIMEFRAMES`` is the execution vocabulary: every
+    store timeframe except ``mn1``, whose variable-length bars have no fixed
+    duration for the fixed-seconds consumers on the live/backtest paths
+    (#488). Derived from the store set so the two cannot drift silently;
+    this test pins the single deliberate exclusion."""
+    from shared import constants, models
+
+    # Pinned literally: a new store timeframe must force a decision here —
+    # either it has a fixed duration and joins this set, or it joins
+    # ``_VARIABLE_DURATION_TIMEFRAMES`` — rather than leaking into the
+    # execution vocabulary by default (#488).
+    assert set(models.VALID_TIMEFRAMES) == {
+        "tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w",
+    }
+    assert "mn1" in constants.STORE_TIMEFRAMES
+    assert models._VARIABLE_DURATION_TIMEFRAMES == frozenset({"mn1"})  # noqa: SLF001
+    assert set(models.VALID_TIMEFRAMES) == (
+        set(constants.STORE_TIMEFRAMES) - set(models._VARIABLE_DURATION_TIMEFRAMES)  # noqa: SLF001
+    )
+
+
+def test_valid_timeframes_has_a_single_definition() -> None:
+    """#514: the execution vocabulary is defined once in
+    ``shared.constants``; ``shared.models`` re-exports it so the two modules
+    cannot drift into separate sources of truth."""
+    from shared import constants, models
+
+    assert models.VALID_TIMEFRAMES is constants.VALID_TIMEFRAMES
+    assert (
+        models.VARIABLE_DURATION_TIMEFRAMES
+        is constants.VARIABLE_DURATION_TIMEFRAMES
+    )
+
+
+def test_store_timeframes_have_explicit_execution_classification() -> None:
+    """Every store timeframe must be classified EXPLICITLY as fixed- or
+    variable-duration — inferring fixed duration from ``<n><unit>`` grammar
+    would let a future variable-duration token spelled like ``3m`` leak into
+    ``VALID_TIMEFRAMES`` and give live paths a fabricated bar length (#488
+    pre-mortem)."""
+    from shared import constants, models
+
+    variable = set(models._VARIABLE_DURATION_TIMEFRAMES)  # noqa: SLF001
+    fixed = set(models._FIXED_DURATION_TIMEFRAMES)  # noqa: SLF001
+    assert variable.isdisjoint(fixed)
+    assert variable | fixed == set(constants.STORE_TIMEFRAMES)
+    # Fixed tokens must really parse as bar lengths — a variable-duration
+    # label filed under "fixed" would otherwise fabricate a duration.
+    import re
+
+    bar_re = re.compile(r"^\d+[smhdw]$")
+    for tf in fixed - {"tick", "s1"}:
+        assert bar_re.match(tf), tf
+
+
+def test_execution_paths_import_timeframes_from_models_not_constants() -> None:
+    """``shared.constants.STORE_TIMEFRAMES`` is the STORE vocabulary and
+    still contains ``mn1``; execution-path modules must take the narrower
+    ``shared.models.VALID_TIMEFRAMES`` or a variable-duration token can be
+    treated as executable (#488)."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    offenders: list[str] = []
+    for package in ("live_runner", "runner", "risk"):
+        for path in (root / package).rglob("*.py"):
+            text = path.read_text(encoding="utf-8")
+            rel = path.relative_to(root)
+            for match in re.finditer(
+                r"from\s+shared\.constants\s+import\s+([^#\n]+)", text
+            ):
+                if re.search(r"\b(?:VALID_TIMEFRAMES|STORE_TIMEFRAMES)\b", match.group(1)):
+                    line = text[: match.start()].count("\n") + 1
+                    offenders.append(f"{rel}:{line}")
+            # The store vocabulary must not leak in by any other spelling:
+            # a star import, or attribute access through `shared.constants`
+            # or an alias of it (`constants`, `shared_constants`, `_constants`,
+            # ...). Only `models.VALID_TIMEFRAMES` / `shared.models.` resolve
+            # to the execution set.
+            for match in re.finditer(
+                r"from\s+shared\.constants\s+import\s+\*", text
+            ):
+                line = text[: match.start()].count("\n") + 1
+                offenders.append(f"{rel}:{line}")
+            for match in re.finditer(
+                r"\b(?!models\b|shared\.models\b)[A-Za-z_][\w.]*"
+                r"\.(?:VALID_TIMEFRAMES|STORE_TIMEFRAMES)\b",
+                text,
+            ):
+                line = text[: match.start()].count("\n") + 1
+                offenders.append(f"{rel}:{line}")
+    assert offenders == [], (
+        "execution-path modules must import VALID_TIMEFRAMES from "
+        f"shared.models, not shared.constants (STORE_TIMEFRAMES): {offenders}"
+    )

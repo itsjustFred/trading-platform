@@ -9,22 +9,25 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from types import SimpleNamespace
 
 import pytest
 
 import live_runner.daemon as daemon
+import live_runner.daemon_supervisor as supervisor
 from live_runner.alpaca_adapter import AlpacaLiveAdapter
 from live_runner.base_adapter import ControlOutcome, LiveQuote, order_not_submitted
-from live_runner.shutdown import ShutdownCoordinator
-from shared.database import (
+from live_runner.control_state import (
     clear_live_deployment_stopped_enforced,
+    list_stopped_enforced_deployment_ids,
+)
+from live_runner.deployments_store import (
     get_live_deployment,
     list_live_deployment_submission_claims,
-    list_stopped_enforced_deployment_ids,
     update_live_deployment_status,
-    update_service_status,
 )
+from live_runner.runtime import current_runtime
+from live_runner.shutdown import ShutdownCoordinator
+from shared.db import core as _db_core
 from shared.models import (
     LiveAccountConfig,
     LiveDeploymentConfig,
@@ -32,6 +35,8 @@ from shared.models import (
     ServiceStatus,
     ServiceType,
 )
+from shared.services_store import update_service_status
+from tests.helpers.adapter import FakeLiveAdapter
 
 DEPLOYMENT_ID = "11111111-1111-1111-1111-111111111111"
 ACCOUNT_ID = "acc-1"
@@ -52,6 +57,10 @@ class _ControlAdapter:
     calls: list[str] = field(default_factory=list)
     submitted: list[tuple[object, float | None]] = field(default_factory=list)
     disconnect_calls: int = 0
+
+    @property
+    def is_demo(self) -> bool:
+        return self.demo is True
 
     async def cancel_open_orders(self) -> ControlOutcome:
         self.calls.append("cancel")
@@ -106,18 +115,9 @@ class _ControlAdapter:
         self.disconnect_calls += 1
 
 
-@pytest.fixture(autouse=True)
-def _fresh_process_wide_coordinator(monkeypatch: pytest.MonkeyPatch) -> ShutdownCoordinator:
-    """``run_daemon`` leaves the process-wide gate closed; never leak that to other tests."""
-    fresh = ShutdownCoordinator(force_exit_fn=lambda code: pytest.fail("forced exit"))
-    monkeypatch.setattr(daemon, "_SHUTDOWN", fresh)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", fresh)
-    return fresh
-
-
 def _seed(database, *, status: str = "STOPPED", is_demo: bool = True) -> None:
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(
             database.LiveAccountModel(
                 id=ACCOUNT_ID,
@@ -207,12 +207,9 @@ def _drain(
     drain_timeout: float = 5.0,
 ) -> asyncio.Task[bool]:
     return asyncio.get_running_loop().create_task(
-        daemon._shutdown_cleanup(
+        supervisor.shutdown_cleanup(
             loop_tasks=loop_tasks,
             active_listener_tasks={},
-            active_discord_tasks={},
-            active_discord_bot_tasks={},
-            active_discord_bots={},
             active_adapters={},
             scheduler=_RecordingScheduler(),  # type: ignore[arg-type]
             shutdown=coordinator,
@@ -240,7 +237,7 @@ def test_a_running_stopped_enforcement_is_drained_not_cancelled(
     _seed(database)
     adapter = _HoldingAdapter()
     coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
 
     async def _probe() -> bool:
         coordinator.bind(asyncio.get_running_loop())
@@ -285,7 +282,7 @@ def test_a_stopped_sweep_is_refused_once_shutdown_was_requested(
     _seed(database)
     adapter = _ControlAdapter()
     coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     coordinator.request("SIGTERM")
 
     with caplog.at_level("WARNING"):
@@ -355,7 +352,7 @@ def test_the_orphan_sweep_after_the_flatten_is_drained_not_cancelled(
     _seed(database)
     adapter = _HoldingOrphanAdapter()
     coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
 
     async def _probe() -> bool:
         coordinator.bind(asyncio.get_running_loop())
@@ -401,7 +398,7 @@ def test_the_orphan_sweep_runs_when_the_signal_lands_during_the_flatten(
     database, _, _ = isolated_db_sandbox
     _seed(database)
     coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     adapter = _SignalOnFlattenAdapter(coordinator)
 
     with caplog.at_level("WARNING"):
@@ -482,7 +479,7 @@ def test_pending_cancel_blocks_the_stamp_but_still_flattens(
 ) -> None:
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    daemon._PENDING_CANCEL_PASSES.clear()
+    current_runtime().pending_cancel_passes.clear()
     adapter = _ControlAdapter(cancel=_PENDING)
 
     with caplog.at_level("WARNING"):
@@ -501,7 +498,7 @@ def test_pending_cancel_blocks_the_stamp_but_still_flattens(
 def test_pending_cancel_that_cancels_is_stamped_next_pass(isolated_db_sandbox) -> None:
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    daemon._PENDING_CANCEL_PASSES.clear()
+    current_runtime().pending_cancel_passes.clear()
     _enforce(database, _ControlAdapter(cancel=_PENDING))
     assert not _stamped(database)
 
@@ -509,7 +506,7 @@ def test_pending_cancel_that_cancels_is_stamped_next_pass(isolated_db_sandbox) -
 
     assert _stamped(database)
     assert ledger == {DEPLOYMENT_ID}
-    assert daemon._PENDING_CANCEL_PASSES == {}
+    assert current_runtime().pending_cancel_passes == {}
 
 
 def test_pending_cancel_that_fills_is_flattened_then_stamped(
@@ -517,7 +514,7 @@ def test_pending_cancel_that_fills_is_flattened_then_stamped(
 ) -> None:
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    daemon._PENDING_CANCEL_PASSES.clear()
+    current_runtime().pending_cancel_passes.clear()
     _enforce(database, _ControlAdapter(cancel=_PENDING))
 
     # The order filled: the book is clean, the flatten now closes the new position.
@@ -533,7 +530,7 @@ def test_persistent_pending_cancel_escalates_to_error(
 ) -> None:
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    daemon._PENDING_CANCEL_PASSES.clear()
+    current_runtime().pending_cancel_passes.clear()
     limit = daemon.PENDING_CANCEL_ESCALATION_PASSES
 
     with caplog.at_level("WARNING"):
@@ -553,21 +550,21 @@ def test_pending_cancel_counter_resets_when_deployment_leaves_stopped(
 ) -> None:
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    daemon._PENDING_CANCEL_PASSES.clear()
+    current_runtime().pending_cancel_passes.clear()
     for _ in range(3):
         _enforce(database, _ControlAdapter(cancel=_PENDING))
-    assert daemon._PENDING_CANCEL_PASSES[DEPLOYMENT_ID] == 3
+    assert current_runtime().pending_cancel_passes[DEPLOYMENT_ID] == 3
 
     # Resumed (or deleted): the stuck episode is over, so its count must not survive.
     update_live_deployment_status(DEPLOYMENT_ID, "PAUSED")
     _enforce(database, _ControlAdapter())
-    assert DEPLOYMENT_ID not in daemon._PENDING_CANCEL_PASSES
+    assert DEPLOYMENT_ID not in current_runtime().pending_cancel_passes
 
     # A later STOPPED episode starts from pass 1: WARNING, not an inflated ERROR.
     update_live_deployment_status(DEPLOYMENT_ID, "STOPPED")
     with caplog.at_level("WARNING"):
         _enforce(database, _ControlAdapter(cancel=_PENDING))
-    assert daemon._PENDING_CANCEL_PASSES[DEPLOYMENT_ID] == 1
+    assert current_runtime().pending_cancel_passes[DEPLOYMENT_ID] == 1
     assert not [r for r in caplog.records if r.levelname == "ERROR"]
 
 
@@ -660,7 +657,7 @@ def test_daemon_cleanup_clears_a_stamp_when_it_observes_a_pause(
     database, _, _ = isolated_db_sandbox
     _seed(database, status="PAUSED")
     assert clear_live_deployment_stopped_enforced(DEPLOYMENT_ID) is True
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         record = session.get(database.LiveDeploymentModel, DEPLOYMENT_ID)
         record.stopped_enforced_at = datetime.now(timezone.utc).replace(tzinfo=None)
         session.add(record)
@@ -677,7 +674,7 @@ def test_shared_account_is_not_flattened_for_one_stopped_deployment(
 ) -> None:
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveDeploymentModel(
                 id="22222222-2222-2222-2222-222222222222",
@@ -710,14 +707,39 @@ def test_demo_gate_requires_a_literal_true_flag() -> None:
     would accept `paper=False`, which is exactly the live account this gate
     exists to refuse.
     """
-    assert daemon._adapter_is_demo(SimpleNamespace()) is False
-    assert daemon._adapter_is_demo(SimpleNamespace(paper=False)) is False
-    assert daemon._adapter_is_demo(SimpleNamespace(demo=False)) is False
-    assert daemon._adapter_is_demo(SimpleNamespace(paper=None)) is False
-    assert daemon._adapter_is_demo(SimpleNamespace(paper=True)) is True
-    assert daemon._adapter_is_demo(SimpleNamespace(demo=True)) is True
-    # The real adapter goes through its own branch, which a SimpleNamespace
-    # double never reaches; `paper=False` must stay "not demo" there too.
+    # An adapter that cannot say reads as "not demo"; the flag-name probes
+    # below exercise the base ``is_demo`` fallback for an unregistered broker.
+    assert daemon._adapter_is_demo(FakeLiveAdapter()) is False
+
+    class _FlagAdapter(FakeLiveAdapter):
+        pass
+
+    for flags, expected in [
+        ({"paper": False}, False),
+        ({"demo": False}, False),
+        ({"paper": None}, False),
+        ({"paper": True}, True),
+        ({"demo": True}, True),
+    ]:
+        adapter = _FlagAdapter()
+        for name, value in flags.items():
+            setattr(adapter, name, value)
+        assert daemon._adapter_is_demo(adapter) is expected
+
+    # A registered broker reads only its preflight demo field: ``demo=True``
+    # on an Alpaca-shaped adapter is not proof, ``paper`` is.
+    class _AlpacaDemoFlagOnly(FakeLiveAdapter):
+        broker_name = "alpaca"
+        demo = True
+
+    class _AlpacaPaperFlag(FakeLiveAdapter):
+        broker_name = "alpaca"
+        paper = True
+
+    assert daemon._adapter_is_demo(_AlpacaDemoFlagOnly()) is False
+    assert daemon._adapter_is_demo(_AlpacaPaperFlag()) is True
+    # The real adapter resolves the same field; `paper=False` must stay
+    # "not demo" there too.
     assert (
         daemon._adapter_is_demo(
             AlpacaLiveAdapter(api_key="k", secret_key="s", paper=False)
@@ -793,42 +815,6 @@ def test_recover_failed_services_does_not_resurrect_a_paused_bot(
     daemon._recover_failed_services()
 
     assert database.get_service(str(service.id)).status == ServiceStatus.PAUSED
-    assert str(service.id) not in daemon._DISCORD_SERVICE_RECONNECT_RETRY_NOT_BEFORE
-
-
-def test_sync_running_discord_bot_rechecks_the_pause(
-    isolated_db_sandbox, monkeypatch
-) -> None:
-    database, _, _ = isolated_db_sandbox
-    service = database.create_service(
-        Service(name="bot", type=ServiceType.DISCORD_BOT, status=ServiceStatus.RUNNING)
-    )
-    update_service_status(str(service.id), ServiceStatus.PAUSED)
-    started: list[str] = []
-
-    async def _ensure(*args, **kwargs):
-        started.append("started")
-
-    monkeypatch.setattr(daemon, "_ensure_discord_bot_source", _ensure)
-    monkeypatch.setattr(
-        daemon,
-        "_resolve_discord_bot_runtime",
-        lambda *args, **kwargs: ("KEY", "token", "channel"),
-    )
-    monkeypatch.setattr(
-        daemon, "_resolve_discord_service_trusted_author_ids", lambda *a, **k: {"1"}
-    )
-
-    asyncio.run(
-        daemon._sync_running_discord_bot(
-            service.model_copy(update={"status": ServiceStatus.RUNNING}),
-            active_discord_bots={},
-            active_discord_bot_tasks={},
-            accounts_env_values={},
-        )
-    )
-
-    assert started == []
 
 
 def _trade_signal() -> object:
@@ -850,13 +836,10 @@ def _trade_signal() -> object:
 
 def _submit(database, adapter: _ControlAdapter) -> None:
     asyncio.run(
-        daemon._submit_normalized_discord_signal(
-            ACCOUNT_ID,
+        daemon._submit_internal_strategy_signal(
             adapter,
             _deployment(database),
             _trade_signal(),
-            signal_timeframe="1h",
-            wait_enabled=False,
         )
     )
 
@@ -964,13 +947,10 @@ def test_exit_claim_is_not_gated_by_the_entries_halt(
     exit_signal.action = "sell"
     exit_signal.metadata = {**dict(exit_signal.metadata), "exit_only": True}
     asyncio.run(
-        daemon._submit_normalized_discord_signal(
-            ACCOUNT_ID,
+        daemon._submit_internal_strategy_signal(
             adapter,
             _deployment(database),
             exit_signal,
-            signal_timeframe="1h",
-            wait_enabled=False,
         )
     )
 
@@ -1149,7 +1129,7 @@ def test_the_exit_gates_all_read_the_one_status_set(isolated_db_sandbox) -> None
     derive from one tuple; this pins that they still agree after any change to it.
     """
     import live_runner.daemon as daemon
-    from shared.database import LIVE_DISPATCH_EXIT_STATUSES
+    from live_runner.deployments_store import LIVE_DISPATCH_EXIT_STATUSES
 
     assert daemon.EXIT_DISPATCH_STATUSES == frozenset(LIVE_DISPATCH_EXIT_STATUSES)
     assert daemon.ENTRY_DISPATCH_STATUSES == frozenset({"ACTIVE"})
@@ -1276,60 +1256,6 @@ def test_automated_writers_never_overwrite_operator_intent(
     assert database.get_service(str(service.id)).status == ServiceStatus.RUNNING
 
 
-@pytest.mark.parametrize("operator_status", [ServiceStatus.PAUSED, ServiceStatus.STOPPED])
-def test_discord_reconnect_does_not_mark_an_operator_paused_or_stopped_bot_running(
-    isolated_db_sandbox, operator_status
-) -> None:
-    database, _, _ = isolated_db_sandbox
-    service = database.create_service(
-        Service(name="bot", type=ServiceType.DISCORD_BOT, status=ServiceStatus.FAILED)
-    )
-    update_service_status(
-        str(service.id), operator_status, respect_operator_intent=False
-    )  # the operator establishes the pause/stop
-    service_id = str(service.id)
-
-    class _Source:
-        is_connected = False
-
-        async def reconnect(self) -> None:
-            return None
-
-    daemon._DISCORD_SERVICE_RECONNECT_RETRY_NOT_BEFORE.pop(service_id, None)
-    asyncio.run(
-        daemon._reconnect_discord_bot_source(
-            service, _Source(), service_id, running_task=None
-        )
-    )
-
-    assert database.get_service(service_id).status == operator_status
-
-
-@pytest.mark.parametrize("operator_status", [ServiceStatus.PAUSED, ServiceStatus.STOPPED])
-def test_discord_terminal_listener_failure_does_not_overwrite_operator_intent(
-    isolated_db_sandbox, operator_status
-) -> None:
-    database, _, _ = isolated_db_sandbox
-    service = database.create_service(
-        Service(name="bot", type=ServiceType.DISCORD_BOT, status=ServiceStatus.RUNNING)
-    )
-    update_service_status(
-        str(service.id), operator_status, respect_operator_intent=False
-    )  # the operator establishes the pause/stop
-
-    class _Source:
-        is_paused = False
-
-        async def listen_signals(self):
-            raise RuntimeError("401 Unauthorized: improper token")
-            yield  # pragma: no cover
-
-    assert daemon._is_terminal_discord_runtime_error(RuntimeError("401 Unauthorized"))
-    asyncio.run(daemon._run_discord_bot_service_listener(service, _Source()))
-
-    assert database.get_service(str(service.id)).status == operator_status
-
-
 def test_resumed_and_restopped_deployment_with_a_stale_ledger_still_needs_enforcement(
     isolated_db_sandbox,
 ) -> None:
@@ -1370,3 +1296,26 @@ def test_a_stamped_deployment_in_the_ledger_needs_no_adapter(isolated_db_sandbox
     assert (
         daemon._account_ids_needing_stopped_enforcement([_deployment(database)], ledger) == set()
     )
+
+
+def test_recover_failed_services_never_resurrects_a_discord_bot(
+    isolated_db_sandbox,
+) -> None:
+    """Discord signal ingestion was removed: a FAILED discord_bot row has no
+    runner left, so recovery leaves it FAILED while a scheduled job recovers."""
+    database, _, _ = isolated_db_sandbox
+    discord_bot = database.create_service(
+        Service(name="bot", type=ServiceType.DISCORD_BOT, status=ServiceStatus.FAILED)
+    )
+    job = database.create_service(
+        Service(
+            name="job",
+            type=ServiceType.SCHEDULED_JOB,
+            status=ServiceStatus.FAILED,
+        )
+    )
+
+    daemon._recover_failed_services()
+
+    assert database.get_service(str(discord_bot.id)).status == ServiceStatus.FAILED
+    assert database.get_service(str(job.id)).status == ServiceStatus.RUNNING

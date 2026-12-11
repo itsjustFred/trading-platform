@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from live_runner.base_adapter import EXIT_ONLY_RISK_SIZING_MODE
 from shared.logging import get_logger
 from shared.lot_grid import floor_qty_to_step
+from shared.money import is_bool_value
 
 logger = get_logger("live-runner")
 
@@ -68,6 +69,16 @@ class NothingToExitError(ValueError):
     def __init__(self, message: str, *, broker_qty: float = 0.0) -> None:
         super().__init__(message)
         self.broker_qty = float(broker_qty)
+
+
+class LotPositionUnresolvedError(NothingToExitError):
+    """A hedging-book exit whose own broker position cannot be proven (#422).
+
+    Still a :class:`NothingToExitError` for sizing callers, but distinct so
+    the submit path records a *refused* exit - the prepare step already
+    emitted the ERROR alert and possibly the durable flag - rather than the
+    routine "nothing of this deployment's to close" ignore.
+    """
 
 
 class LedgerMismatchError(ValueError):
@@ -117,10 +128,9 @@ class ExitBelowStepError(ValueError):
         self.qty_step = float(qty_step)
 
 
-# Deprecated alias for the pre-#278 name. Open PRs (#329, #369, #350, #367)
-# still import ``round_exit_qty_down`` from this module; main is not
-# branch-protected, so deleting it would break them silently on merge.
-# Remove this alias in a follow-up once those PRs have landed and migrated.
+# Deprecated alias for the previous name of ``floor_qty_to_step``. New code
+# should import ``floor_qty_to_step`` from ``shared.lot_grid`` directly;
+# ``pre_submit_caps`` still imports the alias from this module.
 round_exit_qty_down = floor_qty_to_step
 
 
@@ -223,6 +233,13 @@ def _broker_quantity(positions: Iterable[Mapping[str, object]], symbol: str) -> 
         if str(position.get("symbol") or "").strip().upper() != wanted:
             continue
         raw = position.get("qty")
+        # (#601) ``float(True)`` is ``1.0`` — a boolean broker quantity used to
+        # size a real close. Refuse like any other unreadable quantity.
+        if is_bool_value(raw):
+            raise ValueError(
+                f"Exit signal for {wanted} received an invalid broker position "
+                f"quantity {raw!r}."
+            )
         try:
             # Untrusted broker JSON: the qty is whatever the adapter stored (str,
             # int, float or garbage), so `float()` is the parse and its TypeError/

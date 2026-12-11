@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from live_runner import daemon
-from shared.database import LiveDeploymentModel
+from shared.db.live_models import LiveDeploymentModel
 from shared.models import LiveAccountConfig, LiveDeploymentConfig
 from shared.trailing import ANY_BROKER, validate_live_deployment_trailing_mode
 
@@ -54,14 +54,21 @@ def _deployment(
     *,
     timeframe: str = "5m",
 ) -> LiveDeploymentConfig:
-    return LiveDeploymentConfig(
-        strategy_name="ramjet-live",
-        account_id="acct-1",
-        symbols=["AAPL"],
-        timeframe=timeframe,
-        signal_source_type="discord",
-        signal_source="discord",
-        signal_config=signal_config or {},
+    # Discord ingestion is retired: the source only exists on stored rows, so
+    # these fixtures load through the stored-row path the DB read uses.
+    from shared.models import STORED_ROW_CONTEXT
+
+    return LiveDeploymentConfig.model_validate(
+        {
+            "strategy_name": "ramjet-live",
+            "account_id": "acct-1",
+            "symbols": ["AAPL"],
+            "timeframe": timeframe,
+            "signal_source_type": "discord",
+            "signal_source": "discord",
+            "signal_config": signal_config or {},
+        },
+        context={STORED_ROW_CONTEXT: True},
     )
 
 
@@ -133,49 +140,22 @@ def test_creating_a_percent_default_on_an_untrailable_timeframe_is_refused(
     assert database.get_live_deployment(str(deployment.id)) is None
 
 
-def test_yaml_percent_default_on_an_untrailable_timeframe_is_refused(
-    tmp_path, monkeypatch
-) -> None:
-    from live_runner.config_parser import parse_live_deployments_config
-
-    _bot_defaulting_to(monkeypatch, trailing_mode="percent", trailing_percent=0.02)
-    config = tmp_path / "live.yaml"
-    config.write_text(
-        """
-accounts:
-  - id: alp
-    broker: alpaca
-
-deployments:
-  - strategy_name: ramjet-live
-    account_id: alp
-    symbols: [AAPL]
-    timeframe: 1d
-    status: PAUSED
-    signal_source: discord
-    signal_config:
-      channel_id: "123"
-      signal_processor: ramjet
-""",
-        encoding="utf-8",
-    )
-
-    with pytest.raises(ValueError, match="cannot be executed live on timeframe"):
-        parse_live_deployments_config(config)
-
-
 def test_a_stored_row_with_a_percent_default_on_an_untrailable_timeframe_is_reported(
     monkeypatch,
 ) -> None:
-    """Loudness gap, not a trading one: the signal-time gates still refuse, so
-    the load path must say why instead of staying quiet."""
+    """Loudness gap, not a trading one: the row is quarantined for entries
+    and the reason is alerted once - but it stays managed like on main."""
     _bot_defaulting_to(monkeypatch, trailing_mode="percent", trailing_percent=0.02)
     deployment = _stored_row(
         {"signal_processor": "ramjet"}, timeframe="1d"
     ).to_live_deployment()
 
-    errors = _load_stored_row(monkeypatch, deployment)
+    loaded_ids, errors, quarantine = _load_stored_row(monkeypatch, deployment)
 
+    assert loaded_ids == [str(deployment.id)]
+    assert "cannot be executed live on timeframe" in quarantine.get(
+        str(deployment.id), ""
+    )
     assert len(errors) == 1
     _msg, args, _kwargs = errors[0]
     assert "cannot be executed live on timeframe" in str(args)
@@ -189,17 +169,15 @@ def test_every_stage_resolves_a_blank_timeframe_override_the_same_way() -> None:
         {"signal_processor": "ramjet", "timeframe": "   "},
         timeframe="5m",
     )
-    from live_runner import config_parser as config_parser_module
     from live_runner import daemon as daemon_module
     from live_runner import trailing_stops as trailing_stops_module
 
     resolvers = (
         deployment.signal_timeframe,
-        config_parser_module._signal_timeframe(deployment),
         daemon_module._deployment_signal_timeframe(deployment),
         trailing_stops_module._signal_timeframe(deployment),
     )
-    assert resolvers == ("5m", "5m", "5m", "5m")
+    assert resolvers == ("5m", "5m", "5m")
 
 
 def test_a_signal_config_timeframe_override_wins_over_the_deployment_timeframe(
@@ -211,10 +189,8 @@ def test_a_signal_config_timeframe_override_wins_over_the_deployment_timeframe(
     deployment = _deployment(
         {"signal_processor": "ramjet", "timeframe": "1d"}, timeframe="5m"
     )
-    from live_runner.config_parser import _signal_timeframe as yaml_signal_timeframe
 
     assert deployment.signal_timeframe == "1d"
-    assert yaml_signal_timeframe(deployment) == "1d"
     with pytest.raises(ValueError, match="cannot be executed live on timeframe"):
         _check(deployment, broker="alpaca")
 
@@ -325,37 +301,6 @@ def test_creating_a_deployment_whose_bot_default_live_cannot_run_is_refused(
     assert database.get_live_deployment(str(deployment.id)) is None
 
 
-def test_yaml_deployment_whose_bot_default_live_cannot_run_is_refused(
-    tmp_path, monkeypatch
-) -> None:
-    from live_runner.config_parser import parse_live_deployments_config
-
-    _bot_defaulting_to(monkeypatch, **_FLIP_OVERRIDES)
-    config = tmp_path / "live.yaml"
-    config.write_text(
-        """
-accounts:
-  - id: alp
-    broker: alpaca
-
-deployments:
-  - strategy_name: ramjet-live
-    account_id: alp
-    symbols: [AAPL]
-    timeframe: 5m
-    status: PAUSED
-    signal_source: discord
-    signal_config:
-      channel_id: "123"
-      signal_processor: ramjet
-""",
-        encoding="utf-8",
-    )
-
-    with pytest.raises(ValueError, match="supertrend_flip"):
-        parse_live_deployments_config(config)
-
-
 def test_re_pointing_to_a_broker_that_cannot_run_the_bot_default_is_refused(
     isolated_db, monkeypatch
 ) -> None:
@@ -367,7 +312,10 @@ def test_re_pointing_to_a_broker_that_cannot_run_the_bot_default_is_refused(
     deployment.account_id = "acct-alpaca"
     database.create_live_deployment(deployment)
 
-    with pytest.raises(ValueError, match="not supported"):
+    # G05: re-point runs the same rule set create does, in the same order, so
+    # the StockKit route check - which create would also hit first - refuses
+    # before the trailing check gets a say.
+    with pytest.raises(ValueError, match="must route to Alpaca account"):
         database.update_live_deployment_account(str(deployment.id), "acct-ctrader")
 
 
@@ -386,8 +334,16 @@ def _stored_row(signal_config: dict, timeframe: str = "5m") -> LiveDeploymentMod
     )
 
 
-def _load_stored_row(monkeypatch, deployment: LiveDeploymentConfig) -> list[tuple]:
-    """Run the daemon's load path over one stored deployment; return its errors."""
+def _load_stored_row(
+    monkeypatch, deployment: LiveDeploymentConfig
+) -> tuple[list[str], list[tuple], dict[str, str]]:
+    """Run the daemon's load path over one stored deployment.
+
+    Returns ``(loaded_ids, errors, quarantine)``. G05 quarantine: an invalid
+    stored row is NEVER dropped - it stays in ``loaded_ids`` and managed, and
+    ``quarantine`` maps its id to the validation reason the entry gate refuses
+    entries with, alerted once per row per reason.
+    """
     errors: list[tuple] = []
     monkeypatch.setattr(
         daemon,
@@ -402,36 +358,49 @@ def _load_stored_row(monkeypatch, deployment: LiveDeploymentConfig) -> list[tupl
     monkeypatch.setattr(daemon, "list_live_deployments", lambda: [deployment])
 
     _accounts, loaded = asyncio.run(daemon._load_db_accounts_and_deployments())
-    assert [str(item.id) for item in loaded] == [str(deployment.id)]
-    return errors
+    from live_runner.runtime import current_runtime
+
+    return (
+        [str(item.id) for item in loaded],
+        errors,
+        dict(current_runtime().deployment_entry_quarantine),
+    )
 
 
-def test_stored_row_with_a_flip_bot_default_still_loads_and_logs_an_error(
+def test_stored_row_with_a_flip_bot_default_is_quarantined_and_logged(
     monkeypatch,
 ) -> None:
-    """A row written before this check existed must not make the list raise."""
+    """A row written before this check existed must not make the list raise -
+    G05 quarantines it: still loaded and managed, entries refused with the
+    validation reason alerted once."""
     _bot_defaulting_to(monkeypatch, **_FLIP_OVERRIDES)
     deployment = _stored_row({"signal_processor": "ramjet"}).to_live_deployment()
 
-    errors = _load_stored_row(monkeypatch, deployment)
+    loaded_ids, errors, quarantine = _load_stored_row(monkeypatch, deployment)
 
+    assert loaded_ids == [str(deployment.id)]
+    assert "supertrend_flip" in quarantine.get(str(deployment.id), "")
     assert len(errors) == 1
     msg, args, _kwargs = errors[0]
-    assert "unsupported trailing mode" in msg
+    assert "quarantined" in msg
     assert "supertrend_flip" in str(args)
 
 
 def test_stored_row_with_a_working_bot_default_loads_quietly(monkeypatch) -> None:
     deployment = _stored_row({"signal_processor": "ramjet"}).to_live_deployment()
 
-    assert _load_stored_row(monkeypatch, deployment) == []
+    loaded_ids, errors, quarantine = _load_stored_row(monkeypatch, deployment)
+    assert loaded_ids == [str(deployment.id)]
+    assert errors == []
+    assert quarantine == {}
 
 
-def test_a_stored_row_on_an_unknown_account_is_not_charged_to_any_broker(
+def test_a_stored_row_on_an_unknown_account_is_quarantined(
     monkeypatch,
 ) -> None:
-    """The load path must not refuse more than the signal-time gates do: an
-    account the list cannot resolve degrades to the "any live broker" stage."""
+    """G05: the load path refuses what create refuses - an account the list
+    cannot resolve is itself invalid. Quarantine keeps the row managed (it
+    has no adapter to trade on anyway) and refuses only its entries."""
     _bot_defaulting_to(monkeypatch, trailing_mode="percent", trailing_percent=0.02)
     deployment = _stored_row({"signal_processor": "ramjet"}).to_live_deployment()
     errors: list[tuple] = []
@@ -443,9 +412,16 @@ def test_a_stored_row_on_an_unknown_account_is_not_charged_to_any_broker(
     monkeypatch.setattr(daemon, "list_live_accounts", lambda: [])
     monkeypatch.setattr(daemon, "list_live_deployments", lambda: [deployment])
 
-    asyncio.run(daemon._load_db_accounts_and_deployments())
+    _accounts, loaded = asyncio.run(daemon._load_db_accounts_and_deployments())
+    from live_runner.runtime import current_runtime
 
-    assert errors == []
+    assert [str(item.id) for item in loaded] == [str(deployment.id)]
+    assert "Unknown live account" in current_runtime().deployment_entry_quarantine.get(
+        str(deployment.id), ""
+    )
+    assert len(errors) == 1
+    _msg, args, _kwargs = errors[0]
+    assert "Unknown live account" in str(args)
 
 
 def test_the_any_broker_stage_still_refuses_a_mode_no_broker_runs(monkeypatch) -> None:

@@ -12,7 +12,6 @@ Covers:
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 import optuna
@@ -90,8 +89,8 @@ class TestRiskParityCovarianceSource:
         )
         monkeypatch.setattr(
             optimizer_module,
-            "_run_vectorbt_backtest",
-            lambda config, strategy_path: _empty_vectorbt_result(config),
+            "_run_native_backtest",
+            lambda config, strategy_path: _empty_native_result(config),
         )
 
         base_result = _base_result(tmp_path)
@@ -100,27 +99,120 @@ class TestRiskParityCovarianceSource:
             target_metric="sharpe_ratio",
             optimization_mode="risk_parity_covariance",
         )
-        optimizer_module._run_risk_parity_covariance_optimization(
-            config=config,
-            base_result=base_result,
-            strategy_identifier="golden_sma",
-            strategy_path=Path("/tmp/whatever.py"),
-            strategy_slug="golden_sma",
-            symbols=["GOLD1", "GOLD2"],
-            candidate_universes=[],
-            timeframe="1h",
-            initial_capital=100_000.0,
-            train_period={"start": "2024-01-01T00:00:00+00:00", "end": "2024-06-01T00:00:00+00:00"},
-            test_period={"start": "2024-06-01T00:00:00+00:00", "end": "2024-12-31T00:00:00+00:00"},
-            base_parameters={},
-            progress_callback=None,
-        )
+        # The routing ledger is installed by ``run_optimization``'s wrapper, so
+        # a direct inner-function call needs one: the risk-parity payload reads
+        # ``job_routing`` back out of it.
+        with optimizer_module.routing_ledger():
+            optimizer_module._run_risk_parity_covariance_optimization(
+                config=config,
+                base_result=base_result,
+                strategy_identifier="golden_sma",
+                strategy_path=Path("/tmp/whatever.py"),
+                strategy_slug="golden_sma",
+                symbols=["GOLD1", "GOLD2"],
+                candidate_universes=[],
+                timeframe="1h",
+                initial_capital=100_000.0,
+                train_period={
+                    "start": "2024-01-01T00:00:00+00:00",
+                    "end": "2024-06-01T00:00:00+00:00",
+                },
+                test_period={
+                    "start": "2024-06-01T00:00:00+00:00",
+                    "end": "2024-12-31T00:00:00+00:00",
+                },
+                base_parameters={},
+                progress_callback=None,
+            )
 
         columns = set(recorded["returns"].columns)
         assert columns == {"GOLD1", "GOLD2"}, (
             "covariance must be computed from asset-price returns; got the "
             f"trade-PnL pseudo-equity columns {sorted(columns)}"
         )
+
+    def test_risk_parity_payload_marks_how_its_window_run_was_built(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        """The risk-parity payload carries the ``job_routing`` marker.
+
+        Its OOS window run trades two symbols on one account, so no single-job
+        spec can express it and the run must fall back MARKED
+        (``symbols_not_single``): dropping the key from the payload leaves the
+        audit trail with no record of how the run was built.
+        Mutation-testing survivor (``runner/optimizer.py:2500``).
+        """
+        monkeypatch.setattr(
+            optimizer_module,
+            "select_best_risk_parity_universe",
+            lambda returns_frame, candidate_universes=None: {
+                "best_symbols": list(returns_frame.columns),
+                "best_weights": {
+                    name: 1.0 / len(returns_frame.columns)
+                    for name in returns_frame.columns
+                },
+                "best_score": 1.0,
+                "best_sharpe": 1.0,
+                "best_volatility": 0.1,
+                "best_diversification_ratio": 1.0,
+                "best_avg_abs_correlation": 0.0,
+            },
+        )
+        monkeypatch.setattr(
+            optimizer_module,
+            "_asset_returns_frame_from_market_data",
+            lambda **kwargs: pd.DataFrame(),
+        )
+        monkeypatch.setattr(
+            optimizer_module,
+            "_asset_returns_frame_from_base_result",
+            lambda result: pd.DataFrame(
+                {"GOLD1": [0.01, -0.02], "GOLD2": [0.0, 0.03]}
+            ),
+        )
+        monkeypatch.setattr(
+            optimizer_module,
+            "_run_native_backtest",
+            lambda config, strategy_path: _empty_native_result(config),
+        )
+        monkeypatch.setattr(optimizer_module, "OPTIMIZATIONS_DIR", tmp_path)
+
+        # The ledger is installed by ``run_optimization``'s wrapper, so an
+        # inner-function call needs it: the payload marker is the study's
+        # routing ledger, and a call without one records nothing.
+        with optimizer_module.routing_ledger() as ledger:
+            payload = optimizer_module._run_risk_parity_covariance_optimization(
+                config=OptimizationConfig(
+                    base_backtest_id="bt_x",
+                    target_metric="sharpe_ratio",
+                    optimization_mode="risk_parity_covariance",
+                ),
+                base_result=_base_result(tmp_path),
+                strategy_identifier="golden_sma",
+                strategy_path=Path("/tmp/whatever.py"),
+                strategy_slug="golden_sma",
+                symbols=["GOLD1", "GOLD2"],
+                candidate_universes=[],
+                timeframe="1h",
+                initial_capital=100_000.0,
+                train_period={
+                    "start": "2024-01-01T00:00:00+00:00",
+                    "end": "2024-06-01T00:00:00+00:00",
+                },
+                test_period={
+                    "start": "2024-06-01T00:00:00+00:00",
+                    "end": "2024-12-31T00:00:00+00:00",
+                },
+                base_parameters={},
+                progress_callback=None,
+            )
+
+        assert payload["job_routing"] == ledger.as_payload()
+        assert payload["job_routing"] == {
+            "job_spec": 0,
+            "legacy": 1,
+            "fallback_reasons": {"symbols_not_single": 1},
+        }
 
 
 # ─── No-trade trials cannot win (AC 2) ──────────────────────────────────────
@@ -133,10 +225,10 @@ class TestNoTradeTrialsCannotWin:
         """A trial that never trades must not beat honest negative Sharpe."""
         captured: dict[str, float] = {}
 
-        def fake_run_vectorbt(config: BacktestConfig, strategy_path) -> object:
-            return _empty_vectorbt_result(config)
+        def fake_run_native(config: BacktestConfig, strategy_path) -> object:
+            return _empty_native_result(config)
 
-        monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_vectorbt)
+        monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_native)
         monkeypatch.setattr(
             optimizer_module,
             "_load_base_backtest",
@@ -238,13 +330,13 @@ class TestNoTradeTrialsCannotWin:
 # ─── Shared fixture ──────────────────────────────────────────────────────────
 
 
-def _empty_vectorbt_result(config: BacktestConfig):
+def _empty_native_result(config: BacktestConfig):
     from shared.models import BacktestMeta, BacktestResult
 
     meta = BacktestMeta(
         id="trial",
         created_at="2024-01-01T00:00:00+00:00",
-        engine="vectorbt",
+        engine="native",
         strategies=["s"],
         backtest_start=config.start_date,
         backtest_end=config.end_date,
@@ -260,7 +352,7 @@ def _base_result(tmp_path: Path):
     meta = BacktestMeta(
         id="bt_x",
         created_at="2024-01-01T00:00:00+00:00",
-        engine="vectorbt",
+        engine="native",
         strategies=["golden_sma"],
         backtest_start="2024-01-01",
         backtest_end="2024-12-31",
@@ -307,14 +399,14 @@ def _two_point_curve(end_equity: float):
     ]
 
 
-def _vectorbt_result(config, trades, equity_curve):
-    """A vectorbt ``BacktestResult`` for one trial/period run."""
+def _native_result(config, trades, equity_curve):
+    """A ``BacktestResult`` for one trial/period run."""
     from shared.models import BacktestMeta, BacktestResult
 
     meta = BacktestMeta(
         id="trial",
         created_at="2024-01-01T00:00:00+00:00",
-        engine="vectorbt",
+        engine="native",
         strategies=["s"],
         backtest_start=config.start_date,
         backtest_end=config.end_date,
@@ -323,7 +415,7 @@ def _vectorbt_result(config, trades, equity_curve):
     return BacktestResult(meta=meta, trades=trades, equity_curve=equity_curve)
 
 
-def _install_fake_vectorbt(monkeypatch, tmp_path, run_fn, *, sampler=None) -> list:
+def _install_fake_native(monkeypatch, tmp_path, run_fn, *, sampler=None) -> list:
     """Route ``run_optimization`` through ``run_fn``; returns created studies.
 
     Patches the engine, the base-backtest loader, the strategy reference and
@@ -342,7 +434,7 @@ def _install_fake_vectorbt(monkeypatch, tmp_path, run_fn, *, sampler=None) -> li
         return study
 
     monkeypatch.setattr(optimizer_module.optuna, "create_study", spy_create_study)
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", run_fn)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", run_fn)
     monkeypatch.setattr(
         optimizer_module, "_load_base_backtest", lambda _id: _base_result(tmp_path)
     )
@@ -378,7 +470,7 @@ def _run_two_window_study(
             "_split_backtest_period",
             lambda *args, **kwargs: _fixed_three_way_split(),
         )
-    studies = _install_fake_vectorbt(
+    studies = _install_fake_native(
         monkeypatch,
         tmp_path,
         run_fn,
@@ -404,6 +496,249 @@ def test_runtime_config_accepts_zero_risk_sizing(tmp_path: Path):
     runtime = optimizer_module._runtime_config_from_base_result(result)
 
     assert runtime["risk_per_trade_pct"] == 0.0
+
+
+def test_runtime_config_rejects_risk_above_one(tmp_path: Path):
+    result = _base_result(tmp_path)
+    result.meta.risk_per_trade_pct = 1.5
+
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        optimizer_module._runtime_config_from_base_result(result)
+
+
+def test_runtime_config_round_trips_a_configured_rule(tmp_path: Path):
+    # #431: the runtime snapshot is what every trial and the OOS holdout
+    # are rebuilt from, so a base that ran under ``rules.loss_breaker``
+    # must carry the rule into the trials. Without it the optimizer's
+    # target metric and promotion decision are computed on a rule-FREE
+    # run while the base artifact advertised the rule — the only trace
+    # being that ``loss_breaker_trips`` never appears in the trial stats.
+    # ``rules_config`` — the configured rule set published verbatim — is
+    # the authoritative source.
+    result = _base_result(tmp_path)
+    result.meta.data["rules_config"] = {
+        "loss_breaker": {
+            "enabled": True,
+            "daily_loss_fraction": 0.05,
+            "max_drawdown_fraction": 0.2,
+            "flatten_on_trip": False,
+        }
+    }
+
+    runtime = optimizer_module._runtime_config_from_base_result(result)
+
+    assert runtime["rules"] == {
+        "loss_breaker": {
+            "enabled": True,
+            "daily_loss_fraction": 0.05,
+            "max_drawdown_fraction": 0.2,
+            "flatten_on_trip": False,
+        }
+    }
+
+
+def test_runtime_config_round_trips_a_legacy_resolved_rules_meta(tmp_path: Path):
+    # An artifact published BEFORE ``rules_config`` existed carries only the
+    # resolved per-symbol grids, provenance keys included. Reading that back
+    # is the legacy fallback, and it must keep each rule model's own fields
+    # or ``build_backtest_config`` raises for every trial — the B2 crash
+    # again, this time on an old base artifact rather than a fresh one.
+    from runner.run_request import EngineRunRequest, build_backtest_config
+
+    result = _base_result(tmp_path)
+    result.meta.data["rules"] = {
+        "broker_volume": {
+            "GOLD1": {
+                "mode": "refuse",
+                "min_volume": 0.01,
+                "volume_step": 0.01,
+                "sources": {
+                    "min_volume": "spec",
+                    "volume_step": "param:min_lot",
+                },
+                "pct_min_volume": 0.001,
+                "pct_volume_step": 0.0001,
+                "unit_ambiguous": True,
+            }
+        },
+        "loss_breaker": {
+            "GOLD1": {
+                "enabled": True,
+                "daily_loss_fraction": 0.05,
+                "max_drawdown_fraction": 0.2,
+                "flatten_on_trip": False,
+            }
+        },
+    }
+
+    runtime = optimizer_module._runtime_config_from_base_result(result)
+
+    assert runtime["rules"] == {
+        "broker_volume": {
+            "mode": "refuse",
+            "min_volume": 0.01,
+            "volume_step": 0.01,
+        },
+        "loss_breaker": {
+            "enabled": True,
+            "daily_loss_fraction": 0.05,
+            "max_drawdown_fraction": 0.2,
+            "flatten_on_trip": False,
+        },
+    }
+    config = build_backtest_config(
+        EngineRunRequest(
+            engine_name="native",
+            strategy_name="s",
+            symbols=("GOLD1",),
+            timeframe="1h",
+            start_date="2024-01-01",
+            end_date="2024-12-31",
+            rules=runtime["rules"],
+        )
+    )
+    assert config.rules is not None
+    assert config.rules.broker_volume is not None
+    assert config.rules.broker_volume.min_volume == pytest.approx(0.01)
+    assert config.rules.loss_breaker is not None
+    assert config.rules.loss_breaker.daily_loss_fraction == pytest.approx(0.05)
+    # ``rules_config`` still wins over the legacy grids when both are present.
+    result.meta.data["rules_config"] = {
+        "broker_volume": {"mode": "round_up", "min_volume": 0.02}
+    }
+    assert optimizer_module._runtime_config_from_base_result(result)["rules"] == {
+        "broker_volume": {"mode": "round_up", "min_volume": 0.02}
+    }
+
+
+def test_runtime_config_round_trips_a_broker_volume_rule(tmp_path: Path):
+    # Regression: the resolved ``rules`` meta a ruled run publishes for
+    # ``broker_volume`` carries provenance keys (``sources`` …) that
+    # ``BrokerVolumeRule`` forbids — round-tripping THAT crashed every
+    # trial in ``build_backtest_config``. ``rules_config`` carries the
+    # configured rule verbatim, so the runtime validates.
+    from runner.run_request import EngineRunRequest, build_backtest_config
+
+    result = _base_result(tmp_path)
+    result.meta.data["rules_config"] = {
+        "broker_volume": {
+            "mode": "refuse",
+            "min_volume": 0.01,
+            "volume_step": 0.01,
+        }
+    }
+    # The resolved per-symbol grid a real ruled run also publishes —
+    # with the provenance keys that must NOT leak into the runtime.
+    result.meta.data["rules"] = {
+        "broker_volume": {
+            "GOLD1": {
+                "mode": "refuse",
+                "min_volume": 0.01,
+                "volume_step": 0.01,
+                "sources": {"min_volume": "param:min_lot"},
+            }
+        }
+    }
+
+    runtime = optimizer_module._runtime_config_from_base_result(result)
+
+    assert runtime["rules"] == {
+        "broker_volume": {
+            "mode": "refuse",
+            "min_volume": 0.01,
+            "volume_step": 0.01,
+        }
+    }
+    config = build_backtest_config(
+        EngineRunRequest(
+            engine_name="native",
+            strategy_name="s",
+            symbols=("GOLD1",),
+            timeframe="1h",
+            start_date="2024-01-01",
+            end_date="2024-12-31",
+            rules=runtime["rules"],
+        )
+    )
+    assert config.rules is not None
+    assert config.rules.broker_volume is not None
+    assert config.rules.broker_volume.min_volume == pytest.approx(0.01)
+
+
+def test_runtime_config_round_trips_combined_rules_into_a_trial_request(
+    tmp_path: Path,
+):
+    # A base ruled with BOTH rules must round-trip both — and a trial
+    # ``EngineRunRequest`` splatted with the whole runtime snapshot must
+    # validate through ``build_backtest_config`` exactly like the
+    # optimizer's cell runner builds it.
+    from runner.run_request import EngineRunRequest, build_backtest_config
+
+    result = _base_result(tmp_path)
+    result.meta.data["rules_config"] = {
+        "broker_volume": {"mode": "round_up", "min_volume": 0.01},
+        "loss_breaker": {
+            "daily_loss_fraction": 0.07,
+            "flatten_on_trip": True,
+        },
+    }
+
+    runtime = optimizer_module._runtime_config_from_base_result(result)
+
+    assert runtime["rules"] == {
+        "broker_volume": {"mode": "round_up", "min_volume": 0.01},
+        "loss_breaker": {
+            "daily_loss_fraction": 0.07,
+            "flatten_on_trip": True,
+        },
+    }
+    request = EngineRunRequest(
+        engine_name="native",
+        strategy_name="s",
+        symbols=("GOLD1",),
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-12-31",
+        initial_capital=100_000.0,
+        parameters={},
+        **dict(runtime),
+    )
+    config = build_backtest_config(request)
+    assert config.rules is not None
+    assert config.rules.broker_volume is not None
+    assert config.rules.broker_volume.mode == "round_up"
+    assert config.rules.loss_breaker is not None
+    assert config.rules.loss_breaker.daily_loss_fraction == pytest.approx(0.07)
+    assert config.rules.loss_breaker.flatten_on_trip is True
+
+
+def test_runtime_config_refuses_a_multi_symbol_legacy_rules_meta(tmp_path: Path):
+    # Regression: the legacy fallback re-reads ONE symbol's resolved grid as
+    # the configured rule. On a multi-symbol legacy artifact that is a guess
+    # — each symbol's grid is resolved from its own instrument spec — so the
+    # snapshot must refuse instead of sizing every symbol under whichever
+    # entry the dict happened to yield first.
+    result = _base_result(tmp_path)
+    result.meta.data["rules"] = {
+        "broker_volume": {
+            "GOLD1": {"mode": "refuse", "min_volume": 0.01, "volume_step": 0.01},
+            "GOLD2": {"mode": "refuse", "min_volume": 0.5, "volume_step": 0.1},
+        }
+    }
+    with pytest.raises(ValueError, match="broker_volume"):
+        optimizer_module._runtime_config_from_base_result(result)
+
+
+def test_runtime_config_leaves_rules_unset_for_a_rule_free_base(tmp_path: Path):
+    # The snapshot must stay byte-identical for a rule-free base: no
+    # ``rules`` key at all — ``EngineRunRequest.rules`` defaults to
+    # ``None``, so an explicit ``None`` would only add a key a rule-free
+    # run never published.
+    result = _base_result(tmp_path)
+
+    runtime = optimizer_module._runtime_config_from_base_result(result)
+
+    assert "rules" not in runtime
 
 
 # ─── Mutation hardening: penalty margin + empty-study guard ─────────────────
@@ -521,7 +856,7 @@ class TestMetricDirection:
 
         monkeypatch.setattr(optimizer_module.optuna, "create_study", spy_create_study)
         monkeypatch.setattr(
-            optimizer_module, "_run_vectorbt_backtest", lambda *a, **k: _empty_vectorbt_result(a[0])
+            optimizer_module, "_run_native_backtest", lambda *a, **k: _empty_native_result(a[0])
         )
         monkeypatch.setattr(
             optimizer_module,
@@ -633,8 +968,8 @@ class TestRiskAdjustedObjectiveWiring:
     """C3: the objective return carries the haircut, not the raw metric."""
 
     def test_sparse_trial_returns_adjusted_value(self, monkeypatch, tmp_path):
-        def fake_run_vectorbt(config, strategy_path):
-            return _vectorbt_result(
+        def fake_run_native(config, strategy_path):
+            return _native_result(
                 config,
                 [_pnl_trade(i, 100.0) for i in (1, 2, 3)],
                 # A flat curve keeps max_drawdown_pct measurable (0.0) so the
@@ -643,7 +978,7 @@ class TestRiskAdjustedObjectiveWiring:
                 _two_point_curve(100_000.0),
             )
 
-        studies = _install_fake_vectorbt(monkeypatch, tmp_path, fake_run_vectorbt)
+        studies = _install_fake_native(monkeypatch, tmp_path, fake_run_native)
 
         config = OptimizationConfig(
             base_backtest_id="bt_x",
@@ -670,25 +1005,25 @@ class TestRiskAdjustedObjectiveWiring:
         path as an undefined objective (#132).
         """
 
-        def fake_run_vectorbt(config, strategy_path):
+        def fake_run_native(config, strategy_path):
             if config.parameters.get("window") == 2:
                 # Corrupt artifact: trades exist and total_pnl is positive,
                 # but there is no equity curve, so max_drawdown_pct is
                 # undefined while the target metric stays measurable.
-                return _vectorbt_result(
+                return _native_result(
                     config,
                     [_pnl_trade(i, 100.0) for i in (1, 2, 3)],
                     [],
                 )
             # Measured loser: negative pnl on a readable two-point curve.
-            return _vectorbt_result(
+            return _native_result(
                 config,
                 [_pnl_trade(i, -10.0) for i in (1, 2, 3)],
                 _two_point_curve(99_000.0),
             )
 
         payload, trials = _run_two_window_study(
-            monkeypatch, tmp_path, fake_run_vectorbt
+            monkeypatch, tmp_path, fake_run_native
         )
         corrupt = trials[2]
         loser = trials[3]
@@ -721,7 +1056,7 @@ class TestRiskAdjustedObjectiveWiring:
         ``risk_adjust_objective=False`` leaves the same run selectable.
         """
 
-        def fake_run_vectorbt(config, strategy_path):
+        def fake_run_native(config, strategy_path):
             # _fixed_three_way_split windows: train 2024-01..05, validation
             # 2024-06..09, test 2024-10..12.
             on_validation = str(config.start_date).startswith("2024-06")
@@ -731,25 +1066,25 @@ class TestRiskAdjustedObjectiveWiring:
                     # a positive total_pnl, but no equity curve, so
                     # max_drawdown_pct is undefined while the target metric
                     # stays measurable.
-                    return _vectorbt_result(
+                    return _native_result(
                         config,
                         [_pnl_trade(i, 100.0) for i in (1, 2, 3)],
                         [],
                     )
-                return _vectorbt_result(
+                return _native_result(
                     config,
                     [_pnl_trade(i, 100.0) for i in (1, 2, 3)],
                     _two_point_curve(100_000.0),
                 )
             # window == 3: the measured loser on every segment.
-            return _vectorbt_result(
+            return _native_result(
                 config,
                 [_pnl_trade(i, -10.0) for i in (1, 2, 3)],
                 _two_point_curve(99_000.0),
             )
 
         payload, trials = _run_two_window_study(
-            monkeypatch, tmp_path, fake_run_vectorbt, fixed_three_way=True
+            monkeypatch, tmp_path, fake_run_native, fixed_three_way=True
         )
         corrupt = trials[2]
         loser = trials[3]
@@ -772,7 +1107,7 @@ class TestRiskAdjustedObjectiveWiring:
         payload_off, trials_off = _run_two_window_study(
             monkeypatch,
             tmp_path,
-            fake_run_vectorbt,
+            fake_run_native,
             risk_adjust_objective=False,
             fixed_three_way=True,
         )
@@ -918,7 +1253,7 @@ def test_reported_split_geometry_matches_the_applied_split():
     assert last_fold_end <= pd.Timestamp(split.validation["end"])
 
 
-def test_run_optimization_forwards_the_configured_embargo():
+def test_run_optimization_forwards_the_configured_embargo(monkeypatch, tmp_path: Path):
     """Wiring guard: `run_optimization` must forward `config.embargo_pct`.
 
     Testing `_split_backtest_period` alone does not cover this: the bug it
@@ -926,15 +1261,39 @@ def test_run_optimization_forwards_the_configured_embargo():
     caller never passed the configured value, so the optimizer ran contiguous
     windows and the diagnostics described a gap that did not exist.
     """
-    import inspect
-
-    source = inspect.getsource(optimizer_module.run_optimization)
-    call = re.search(r"_split_backtest_period\((.*?)\)\s*\n", source, re.S)
-    assert call is not None, "run_optimization no longer calls _split_backtest_period"
-    assert "embargo_pct" in call.group(1), (
-        "run_optimization must pass embargo_pct into _split_backtest_period; "
-        "without it the embargo is never applied to the windows that run"
+    from tests.test_optimizer_three_way import (
+        _config as _three_way_config,
     )
+    from tests.test_optimizer_three_way import (
+        _patch_environment as _patch_three_way_environment,
+    )
+
+    config = _three_way_config(embargo_pct=0.05)
+    environment = _patch_three_way_environment(
+        monkeypatch,
+        tmp_path,
+        config=config,
+        metrics={
+            "train": {1: 2.0, 2: 1.0},
+            "validation": {1: 1.0, 2: 2.0},
+            "test": {1: 3.0, 2: 0.5},
+        },
+    )
+    calls = environment["calls"]
+    split = environment["split"]
+
+    run_optimization(config)
+
+    # The patched runner only accepts the embargoed three-way windows, so a
+    # dropped embargo_pct makes every backtest call raise before this point.
+    assert calls, "no backtest ran"
+    for earlier_end, later_start in (
+        (split.train["end"], split.validation["start"]),
+        (split.validation["end"], split.test["start"]),
+    ):
+        assert pd.Timestamp(later_start) - pd.Timestamp(earlier_end) > pd.Timedelta(0), (
+            "the configured embargo must produce a real gap between segments"
+        )
 
 # ─── Legacy signal_exit_fill default (review of #208) ───────────────────────
 
@@ -982,6 +1341,32 @@ class TestLegacySignalExitFill:
         runtime = optimizer_module._runtime_config_from_base_result(_base_result(tmp_path))
 
         assert runtime["signal_exit_fill"] == "next_open"
+
+    def test_blank_stored_signal_exit_fill_fails_loudly(self, tmp_path: Path):
+        """A recorded-but-empty exit model must not silently become the
+        engine default (#563): before the shared builder, ``BacktestConfig``
+        rejected "" via ``normalize_signal_exit_fill``; the builder would
+        resolve it to ``next_open`` instead, so the snapshot reader refuses
+        it up front."""
+        result = _base_result(tmp_path)
+        result.meta.signal_exit_fill = ""
+
+        with pytest.raises(ValueError, match="signal_exit_fill"):
+            optimizer_module._runtime_config_from_base_result(result)
+
+    def test_non_string_stored_signal_exit_fill_fails_loudly(self, tmp_path: Path):
+        """A corrupt non-string runtime value fails loudly too — and the
+        message says the value is unusable rather than claiming it is
+        "empty" (#566)."""
+        result = _base_result(tmp_path)
+        result.meta.signal_exit_fill = None
+        result.meta.data = {
+            **(result.meta.data or {}),
+            "signal_exit_fill": 0,
+        }
+
+        with pytest.raises(ValueError, match="non-string"):
+            optimizer_module._runtime_config_from_base_result(result)
 
 
 # ─── Three-way split config validation (Issue #164) ─────────────────────────

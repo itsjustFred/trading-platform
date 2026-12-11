@@ -55,6 +55,9 @@ def _quote(bid: float, ask: float, **kwargs: Any):
 @dataclass
 class _GateAdapter(BaseLiveAdapter):
     """Flat broker account with a configurable quote."""
+
+    async def disconnect(self) -> None:
+        return None
     # Provably demo: the promotion gate (#165) must pass through to the logic under test.
     demo = True
 
@@ -103,6 +106,9 @@ class _GateAdapter(BaseLiveAdapter):
 @dataclass
 class _QuotelessAdapter(BaseLiveAdapter):
     """An adapter that never implemented quotes (inherits the base default)."""
+
+    async def disconnect(self) -> None:
+        return None
     # Provably demo: the promotion gate (#165) must pass through to the logic under test.
     demo = True
 
@@ -182,12 +188,6 @@ def _at_entry(entry: float = 100.0):
 
 
 # ── single resolver: entry / SL / TP precedence ───────────────────────────────
-
-
-def test_daemon_has_no_own_level_lookup():
-    """Acceptance: daemon.py no longer carries its own SL/TP alias lookup."""
-    assert not hasattr(daemon, "_first_metadata_float")
-    assert daemon.resolve_live_levels is resolve_live_levels
 
 
 def test_daemon_sizes_from_metadata_entry_price_not_theoretical_price():
@@ -420,7 +420,10 @@ def test_daemon_ignores_metadata_position_count_when_broker_cannot_report():
     the engine, so a payload count of 999 rejected and a 0 bypassed)."""
 
     class _NoPositions(_GateAdapter):
-        get_positions = None  # type: ignore[assignment]
+        # Re-bind the base default: ``adapter_implements`` reads it as
+        # "unsupported"; an override raising ``NotImplementedError`` is a
+        # contract violation that propagates instead.
+        get_positions = BaseLiveAdapter.get_positions
 
     deployment = _deployment(max_positions=1)
     adapter = _NoPositions(quote=_at_entry())
@@ -440,9 +443,11 @@ def test_daemon_broker_position_count_binds_over_payload():
         deployment, {"stop_loss": 95.0, "take_profit": 110.0, "current_positions": 0}
     )
 
-    with pytest.raises(ValueError, match="zero-size"):
+    # #422: the account cap refuses with a named PositionLimitError.
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
         _prepare(adapter, deployment, signal)
 
+    assert excinfo.value.scope == "account"
     assert adapter.submitted == []
 
 
@@ -989,20 +994,12 @@ def test_discord_path_rejects_deviation_before_claiming(monkeypatch, caplog):
         lambda deployment_id, token, **_kwargs: claims.append(token) or True,
     )
     monkeypatch.setattr(daemon, "release_live_deployment_submission", lambda token: None)
-    monkeypatch.setattr(daemon, "_deployment_can_dispatch", lambda deployment, **_k: True)
     deployment = _deployment()
     adapter = _GateAdapter(quote=_quote(bid=97.9, ask=98.0))
 
     with caplog.at_level(logging.WARNING, logger="live-runner"):
         asyncio.run(
-            daemon._submit_normalized_discord_signal(
-                "acc-1",
-                adapter,
-                deployment,
-                _discord_trade_signal(),
-                signal_timeframe="1h",
-                wait_enabled=False,
-            )
+            daemon._submit_internal_strategy_signal(adapter, deployment, _discord_trade_signal())
         )
 
     assert adapter.submitted == []
@@ -1017,19 +1014,11 @@ def test_discord_path_submits_when_quote_is_close(monkeypatch):
         lambda deployment_id, token, **_kwargs: True,
     )
     monkeypatch.setattr(daemon, "release_live_deployment_submission", lambda token: None)
-    monkeypatch.setattr(daemon, "_deployment_can_dispatch", lambda deployment, **_k: True)
     deployment = _deployment()
     adapter = _GateAdapter(quote=_quote(bid=99.8, ask=99.9))
 
     asyncio.run(
-        daemon._submit_normalized_discord_signal(
-            "acc-1",
-            adapter,
-            deployment,
-            _discord_trade_signal(),
-            signal_timeframe="1h",
-            wait_enabled=False,
-        )
+        daemon._submit_internal_strategy_signal(adapter, deployment, _discord_trade_signal())
     )
 
     assert len(adapter.submitted) == 1

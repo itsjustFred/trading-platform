@@ -26,6 +26,9 @@ from typing import Any, Iterator
 import pytest
 from fastapi.testclient import TestClient
 
+import viewer.http_helpers as vh
+import viewer.routers.live as vrl
+import viewer.routers.services as vrs
 from live_runner import daemon
 from live_runner import promotion as live_promotion
 from live_runner.base_adapter import BaseLiveAdapter
@@ -172,6 +175,9 @@ def test_preflight_refuses_a_missing_strategy_file_on_real_money(
 @dataclass(slots=True)
 class _Adapter(BaseLiveAdapter):
     """Adapter double. ``demo`` is the flag ``_adapter_is_demo`` reads."""
+
+    async def disconnect(self) -> None:
+        return None
 
     demo: Any = None
     submitted: list[LiveSignal] = field(default_factory=list)
@@ -346,7 +352,7 @@ def _discovery(monkeypatch: pytest.MonkeyPatch, viewer, accounts: Any) -> None:
             raise accounts
         return accounts
 
-    monkeypatch.setattr(viewer, "_cached_live_accounts_payload", _payload)
+    monkeypatch.setattr(vh, "_cached_live_accounts_payload", _payload)
 
 
 @pytest.mark.parametrize(
@@ -364,23 +370,24 @@ def _discovery(monkeypatch: pytest.MonkeyPatch, viewer, accounts: Any) -> None:
 def test_viewer_broker_reported_demo_flag_fails_closed(
     monkeypatch: pytest.MonkeyPatch, accounts: Any, expected: bool | None
 ) -> None:
+    import viewer.live_control as live_control
     import viewer.main as viewer
 
     _discovery(monkeypatch, viewer, accounts)
-    assert asyncio.run(viewer._broker_reported_demo_flag("a")) is expected
+    assert asyncio.run(live_control.broker_reported_demo_flag("a")) is expected
 
 
 def test_viewer_broker_verdict_is_fresh_not_the_30s_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     """A broker that reclassifies the account must be seen at once, not after the cache TTL."""
-    import viewer.main as viewer
+    import viewer.live_control as live_control
 
     answers = [[{"id": "a", "is_demo": True, "is_demo_asserted": True}]]
-    monkeypatch.setattr(viewer, "_discover_live_accounts_payload", lambda: answers[0])
+    monkeypatch.setattr(vh, "_discover_live_accounts_payload", lambda: answers[0])
     # Warm the 30 s discovery cache with the account as demo.
-    viewer._cached_live_accounts_payload(force_refresh=True)
+    vh._cached_live_accounts_payload(force_refresh=True)
 
     answers[0] = [{"id": "a", "is_demo": False, "is_demo_asserted": True}]
-    assert asyncio.run(viewer._broker_reported_demo_flag("a")) is False
+    assert asyncio.run(live_control.broker_reported_demo_flag("a")) is False
 
 
 def _top_n(
@@ -392,18 +399,17 @@ def _top_n(
 ):
     import viewer.main as viewer
 
-    monkeypatch.setattr(viewer, "_seed_default_live_accounts", lambda: None)
     account: dict[str, Any] = {"id": "ct-1", "broker": "ctrader"}
     if is_demo is not None:
         account.update(is_demo=is_demo, is_demo_asserted=True)
     _discovery(monkeypatch, viewer, [account])
     monkeypatch.setattr(
-        viewer,
+        vh,
         "list_live_accounts",
         lambda: [LiveAccountConfig(id="ct-1", broker="ctrader", name="cTrader")],
     )
     monkeypatch.setattr(
-        viewer,
+        vh,
         "list_backtest_metadata_rows",
         lambda: [
             {
@@ -421,7 +427,7 @@ def _top_n(
         ],
     )
     created: list[Any] = []
-    monkeypatch.setattr(viewer, "create_live_deployment", lambda d: created.append(d) or d)
+    monkeypatch.setattr(vrl, "create_live_deployment", lambda d: created.append(d) or d)
     response = TestClient(viewer.app).post(
         "/api/live/deployments/ctrader/top5",
         json={"dry_run": dry_run, "activate": activate},
@@ -507,11 +513,11 @@ def _viewer_log_records(viewer: ModuleType) -> Iterator[list[logging.LogRecord]]
             records.append(record)
 
     handler = _Capture()
-    viewer.logger.addHandler(handler)
+    vh.logger.addHandler(handler)
     try:
         yield records
     finally:
-        viewer.logger.removeHandler(handler)
+        vh.logger.removeHandler(handler)
 
 
 def test_viewer_top_n_pause_on_real_money_is_logged_with_the_reason(
@@ -576,14 +582,13 @@ def _create(
     settings: dict | None = None,
     signal_processor: str | None = None,
 ):
-    """POST /api/live/deployments for an Alpaca Discord deployment of STRATEGY_NAME."""
+    """POST /api/live/deployments for an internal Alpaca deployment of STRATEGY_NAME."""
     import viewer.main as viewer
     from shared.models import Service, ServiceStatus, ServiceType
 
-    monkeypatch.setattr(viewer, "_seed_default_live_accounts", lambda: None)
     _discovery(monkeypatch, viewer, discovery)
     monkeypatch.setattr(
-        viewer,
+        vrs,
         "list_services",
         lambda *args, **kwargs: [
             Service(
@@ -600,7 +605,7 @@ def _create(
         ],
     )
     monkeypatch.setattr(
-        viewer,
+        vrl,
         "_ensure_live_account_for_deployment",
         lambda account_id: {
             "id": account_id,
@@ -611,7 +616,7 @@ def _create(
         },
     )
     created: list[Any] = []
-    monkeypatch.setattr(viewer, "create_live_deployment", lambda d: created.append(d) or d)
+    monkeypatch.setattr(vrl, "create_live_deployment", lambda d: created.append(d) or d)
     response = TestClient(viewer.app).post(
         "/api/live/deployments",
         json={
@@ -619,10 +624,8 @@ def _create(
             "account_id": "acc-1",
             "symbols": ["AAPL"],
             "timeframe": "1h",
-            "signal_source_type": "discord",
-            "signal_source_id": STRATEGY_NAME,
+            "signal_source_type": "internal",
             "signal_config": {
-                "channel_id": "1431465140905185452",
                 **({"signal_processor": signal_processor} if signal_processor else {}),
             },
             "settings": settings or {},
@@ -667,18 +670,7 @@ def test_viewer_create_accepts_a_promoted_signal_bot_on_real_money(
     assert len(created) == 1
 
 
-def test_viewer_create_refuses_a_discord_deployment_without_a_processor_on_real_money(
-    strategies_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The raw channel signal is traded, not the same-named strategy file (#165)."""
-    promote_strategy_file(strategies_dir)
-    response, created = _create(monkeypatch, _LIVE, settings={"risk_per_trade_pct": 0.01})
-    assert response.status_code == 409, response.text
-    assert "raw channel signals" in response.json()["detail"]
-    assert created == []
-
-
-def _paused_discord_deployment(database_module, *, signal_processor: str | None = None) -> str:
+def _paused_internal_deployment(database_module, *, strategy_name: str = STRATEGY_NAME) -> str:
     database_module.ensure_live_account(
         "acc-1", "alpaca", is_demo=True, broker_login="PA3T0MQAGQ51"
     )
@@ -686,17 +678,15 @@ def _paused_discord_deployment(database_module, *, signal_processor: str | None 
     database_module.create_live_deployment(
         database_module.LiveDeploymentConfig(
             id=uuid.UUID(did),
-            strategy_name=STRATEGY_NAME,
+            strategy_name=strategy_name,
             account_id="acc-1",
             symbols=["AAPL"],
             timeframe="1h",
             status="PAUSED",
-            signal_source_type="discord",
-            signal_source="discord",
-            signal_config={
-                "channel_id": "1431465140905185452",
-                **({"signal_processor": signal_processor} if signal_processor else {}),
-            },
+            signal_source_type="internal",
+            signal_source="internal",
+            signal_config={},
+            settings={"internal_runner_enabled": True},
         )
     )
     return did
@@ -705,60 +695,70 @@ def _paused_discord_deployment(database_module, *, signal_processor: str | None 
 def _activate(monkeypatch: pytest.MonkeyPatch, did: str, *, broker_confirms_demo: bool):
     import viewer.main as viewer
 
-    async def _reverify(_account_id: str) -> bool:
+    broker_calls: list[str] = []
+
+    async def _reverify(account_id: str) -> bool:
+        broker_calls.append(account_id)
         return broker_confirms_demo
 
-    monkeypatch.setattr(viewer, "_reverify_account_against_broker", _reverify)
-    return TestClient(viewer.app).put(
+    monkeypatch.setattr(vrl, "_reverify_account_against_broker", _reverify)
+    response = TestClient(viewer.app).put(
         f"/api/live/deployments/{did}/status",
         json={"status": "ACTIVE", "confirmation": {"confirmed_deployment_id": did}},
     )
+    return response, broker_calls
 
 
-def test_viewer_activation_on_demo_passes_without_promotion(
+def test_viewer_activation_of_an_internal_deployment_is_refused_before_the_broker(
     strategies_dir: Path, isolated_db_sandbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Internal has no viewer arm path (main's behaviour, kept by the Discord
+    removal): the 409 lands before the broker round-trip, so promotion and
+    demo state are never consulted."""
     database_module, _engine, _data_dir = isolated_db_sandbox
-    did = _paused_discord_deployment(database_module)
-    response = _activate(monkeypatch, did, broker_confirms_demo=True)
-    assert response.status_code == 200, response.text
-    assert database_module.get_live_deployment(did).status == "ACTIVE"
-
-
-def test_viewer_activation_on_unconfirmed_account_names_the_promotion_refusal(
-    strategies_dir: Path, isolated_db_sandbox, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    database_module, _engine, _data_dir = isolated_db_sandbox
-    did = _paused_discord_deployment(database_module)
-    response = _activate(monkeypatch, did, broker_confirms_demo=False)
-    assert response.status_code == 409
-    detail = response.json()["detail"]
-    assert "refusing to activate" in detail
-    assert "Promotion gate refused" in detail
+    did = _paused_internal_deployment(database_module)
+    response, broker_calls = _activate(monkeypatch, did, broker_confirms_demo=True)
+    assert response.status_code == 409, response.text
+    assert "no live evaluator" in response.json()["detail"]
+    assert broker_calls == []
     assert database_module.get_live_deployment(did).status == "PAUSED"
 
-    from shared.database import list_live_control_audit
+
+def test_viewer_activation_refusal_is_audited_without_broker_contact(
+    strategies_dir: Path, isolated_db_sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database_module, _engine, _data_dir = isolated_db_sandbox
+    did = _paused_internal_deployment(database_module)
+    response, broker_calls = _activate(monkeypatch, did, broker_confirms_demo=False)
+    assert response.status_code == 409
+    assert "no live evaluator" in response.json()["detail"]
+    assert broker_calls == []
+    assert database_module.get_live_deployment(did).status == "PAUSED"
+
+    from live_runner.control_state import list_live_control_audit
 
     [entry] = [
         item
         for item in list_live_control_audit()
         if item.get("target_id") == did and not item.get("succeeded")
     ]
-    assert "Promotion gate refused" in entry["detail"]["promotion_gate"]
+    assert "no live evaluator" in entry["detail"]["reason"]
 
 
-def test_viewer_demo_only_block_still_refuses_a_promoted_signal_bot_on_real_money(
-    bots_root: Path, isolated_db_sandbox, monkeypatch: pytest.MonkeyPatch
+def test_viewer_activation_refusal_does_not_consult_promotion_state(
+    strategies_dir: Path, isolated_db_sandbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Promotion is necessary, not sufficient: the demo-only block stays (#165)."""
+    """Promotion is still enforced at create/top-N; on the arm path the source
+    gate fires first, so a promoted strategy changes nothing."""
     database_module, _engine, _data_dir = isolated_db_sandbox
-    promote_ramjet_bot()
-    did = _paused_discord_deployment(database_module, signal_processor="ramjet")
-    response = _activate(monkeypatch, did, broker_confirms_demo=False)
+    promote_strategy_file(strategies_dir)
+    did = _paused_internal_deployment(database_module)
+    response, broker_calls = _activate(monkeypatch, did, broker_confirms_demo=False)
     assert response.status_code == 409
     detail = response.json()["detail"]
-    assert "refusing to activate" in detail
+    assert "no live evaluator" in detail
     assert "Promotion gate" not in detail
+    assert broker_calls == []
     assert database_module.get_live_deployment(did).status == "PAUSED"
 
 
@@ -766,11 +766,17 @@ def test_viewer_activation_gate_uses_the_same_function(
     strategies_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The latent post-block check refuses real money on its own (no second copy)."""
-    import viewer.main as viewer
+    import viewer.live_control as live_control
 
     deployment = strategy_deployment()
-    assert viewer._promotion_gate_refusal(deployment, demo_flag=True) is None
-    assert "Promotion gate refused" in viewer._promotion_gate_refusal(deployment, demo_flag=None)
-    assert "Promotion gate refused" in viewer._promotion_gate_refusal(deployment, demo_flag=False)
+    assert live_control.promotion_gate_refusal(deployment, demo_flag=True) is None
+    assert (
+        "Promotion gate refused"
+        in live_control.promotion_gate_refusal(deployment, demo_flag=None)
+    )
+    assert (
+        "Promotion gate refused"
+        in live_control.promotion_gate_refusal(deployment, demo_flag=False)
+    )
     promote_strategy_file(strategies_dir)
-    assert viewer._promotion_gate_refusal(deployment, demo_flag=False) is None
+    assert live_control.promotion_gate_refusal(deployment, demo_flag=False) is None

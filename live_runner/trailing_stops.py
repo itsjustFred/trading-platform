@@ -22,6 +22,15 @@ Design, in the order the guarantees depend on each other:
   declare ``supports_stop_amendment`` (atomic amend/replace) are trailed. A
   refused or failed amendment is logged, reported to Sentry and retried with
   backoff; the previous broker-side stop is untouched meanwhile.
+* **A stop is never sent at or beyond the latest close.** A long's stop sits
+  below the last close and a short's above it; at or beyond it the order is not
+  a stop but an immediate fill (or a broker refusal). A catch-up replays every
+  close it skipped, so a peak the market has since fallen through would trail
+  the stop exactly there: the amendment goes to the last trailed level that
+  stays clear of the last close, and the closes it stops at stay unprocessed
+  (replayed on the next pass) instead of being applied to a stop that would
+  cross. A stop the broker already holds on the wrong side of the market is
+  left alone.
 * **Trigger.** Work happens once per closed bar: an account is visited when a
   bar boundary of its fastest ACTIVE deployment timeframe has passed (or a
   retry is due). Between boundaries the loop only compares timestamps — no
@@ -34,30 +43,39 @@ Scope limits (deliberate, documented in ``docs/live-deploy-runbook.md``):
 * A position is attributed to the newest *filled entry* signal for its symbol
   among the account's ACTIVE deployments. Exactly one amendable protective
   stop per symbol is required; anything else is reported and left alone.
+* A stop that covers more than the position still holds — a bracket stop leg
+  left at the entry's quantity by a partial exit — is left untrailed: moving
+  its price is verified, resizing it is not (#258).
 """
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import math
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, NamedTuple
 
 import pandas as pd
 
-from live_runner.base_adapter import BaseLiveAdapter, ProtectiveStop
+from live_runner.base_adapter import (
+    BaseLiveAdapter,
+    ProtectiveStop,
+    adapter_implements,
+)
+from live_runner.ledger.store import find_latest_filled_live_entry_signals
 from live_runner.shutdown import BrokerMutationGate
-from live_runner.signal_sources.execution_timing import _timeframe_seconds
+from live_runner.signal_sources.execution_timing import timeframe_seconds
 from risk import RiskEngine, TradeSignal
-from shared.database import find_latest_filled_live_entry_signals
 from shared.logging import get_logger
 from shared.models import LiveDeploymentConfig
-from shared.sentry import capture_exception
+from shared.money import is_bool_value
+from shared.sentry import capture_exception, capture_message
 from shared.trailing import (
+    REMOVED_TRAILING_MODES,
     TRAILING_MODE_NONE,
-    TRAILING_MODE_SUPERTREND_FLIP,
     TRAILING_SL_CONFIG_METADATA_KEY,
     live_supported_trailing_modes,
     live_trailing_timeframes,
@@ -94,11 +112,18 @@ TRAILING_GIVEN_UP_PROBE_SECONDS = 15 * 60
 #: (night, weekend, holiday), not late: the pass waits for the next boundary
 #: instead of hammering the broker every few minutes.
 TRAILING_BAR_GRACE_SECONDS = 900
+#: Slack allowed when comparing a stop order's quantity with the position's.
+#: Alpaca reports fractional quantities as floats (0.000143382 and friends), so
+#: a stop that matches the position to the last of its own digits must not be
+#: mistaken for one that covers more than is held.
+_STOP_QTY_TOLERANCE = 1e-9
 
 EntrySignalLoader = Callable[[list[str], list[str]], dict[str, dict[str, Any]]]
 
 
-def adapter_live_trailing_modes(adapter: Any) -> frozenset[str]:
+def adapter_live_trailing_modes(
+    adapter: BaseLiveAdapter | None,
+) -> frozenset[str]:
     """Trailing modes the live path executes through this adapter instance.
 
     The per-broker table in ``shared.trailing`` AND the adapter's own
@@ -109,14 +134,16 @@ def adapter_live_trailing_modes(adapter: Any) -> frozenset[str]:
     if adapter is None:
         return live_supported_trailing_modes(None, supports_stop_amendment=False)
     try:
-        broker = getattr(adapter, "broker_name", "")
-        can_amend = getattr(adapter, "supports_stop_amendment", False) is True
+        broker = adapter.broker_name
+        can_amend = adapter.supports_stop_amendment is True
     except Exception:  # except-kind: money-decision
         return live_supported_trailing_modes(None, supports_stop_amendment=False)
     return live_supported_trailing_modes(broker, supports_stop_amendment=can_amend)
 
 
-def adapter_live_trailing_timeframes(adapter: Any) -> frozenset[str]:
+def adapter_live_trailing_timeframes(
+    adapter: BaseLiveAdapter | None,
+) -> frozenset[str]:
     """Signal timeframes the live path can trail on through this adapter instance.
 
     The per-broker table in ``shared.trailing`` AND the adapter's own market-data
@@ -125,10 +152,12 @@ def adapter_live_trailing_timeframes(adapter: Any) -> frozenset[str]:
     if adapter is None:
         return frozenset()
     try:
-        timeframes = live_trailing_timeframes(getattr(adapter, "broker_name", ""))
-        serves = getattr(adapter, "supports_market_data_timeframe", None)
-        if callable(serves):
-            timeframes = frozenset(item for item in timeframes if serves(item))
+        timeframes = live_trailing_timeframes(adapter.broker_name)
+        timeframes = frozenset(
+            item
+            for item in timeframes
+            if adapter.supports_market_data_timeframe(item)
+        )
     except Exception:  # except-kind: money-decision
         return frozenset()
     return timeframes
@@ -166,6 +195,14 @@ class _Outage:
         return self.permanent or self.next_probe_at is None or moment < self.next_probe_at
 
 
+class _ClosedBars(NamedTuple):
+    """``_new_closed_bars`` result: usable ``(open_time, close)`` bars plus
+    the ``(open_time, raw_close)`` pairs skipped as unusable (#601)."""
+
+    bars: list[tuple[datetime, float]]
+    unusable: list[tuple[datetime, Any]]
+
+
 @dataclass
 class _Trail:
     """In-memory progress of one trailed position. Safe to lose."""
@@ -173,7 +210,15 @@ class _Trail:
     signal_id: str
     last_bar_time: datetime | None = None
     outage: _Outage = field(default_factory=_Outage)
-    stop_qty_warned: bool = False
+    #: Whether the last pass found the broker's stop covering more than the
+    #: position holds (#258). Losing it costs one repeated report at most.
+    stop_qty_oversized: bool = False
+    #: Open times of unusable-close bars already reported, so a bad bar that
+    #: stays the newest closed bar does not warn on every pass (#601).
+    #: Bounded: a stuck trail must not grow it without limit.
+    reported_unusable_bars: deque[datetime] = field(
+        default_factory=lambda: deque(maxlen=256)
+    )
 
     @property
     def consecutive_failures(self) -> int:
@@ -214,6 +259,12 @@ def _position_qty(position: Mapping[str, Any]) -> float:
     if position.get("qty_unparseable"):
         raise _TrailingFailure(
             f"broker position qty is unparseable ({position.get('qty_raw')!r})"
+        )
+    # (#601) ``float(True)`` is ``1.0`` — a boolean broker quantity used to pass
+    # the finite check and size trailing decisions on a fabricated 1.0.
+    if is_bool_value(position.get("qty")):
+        raise _TrailingFailure(
+            f"broker position qty is a boolean ({position.get('qty')!r})"
         )
     try:
         qty = float(position.get("qty") or 0.0)
@@ -279,7 +330,7 @@ class LiveTrailingStopManager:
             account_id: adapter
             for account_id, adapter in adapters.items()
             if account_id in active_by_account
-            and getattr(adapter, "supports_stop_amendment", False) is True
+            and adapter.supports_stop_amendment is True
         }
         # Accounts that left the eligible set keep no state: their positions
         # are no longer ours to trail, and a later return starts from the
@@ -322,11 +373,19 @@ class LiveTrailingStopManager:
         deployments: list[LiveDeploymentConfig],
         moment: datetime,
     ) -> bool:
-        seconds = [
-            value
-            for value in (_timeframe_seconds(_signal_timeframe(item)) for item in deployments)
-            if value
-        ]
+        seconds = []
+        for item in deployments:
+            try:
+                value = timeframe_seconds(_signal_timeframe(item))
+            except ValueError:
+                # Unrecognised or variable-duration timeframe: it
+                # contributes no bar length here, and the per-position
+                # pass reports it as a permanent failure rather than
+                # letting the ``<n><unit>`` grammar size the schedule on
+                # a fabricated bar (#488).
+                continue
+            if value:
+                seconds.append(value)
         # A deployment without a usable timeframe still has to be visited so
         # the problem is reported per position; a minute is the fallback pace.
         slot_seconds = min(seconds) if seconds else 60
@@ -433,13 +492,14 @@ class LiveTrailingStopManager:
 
     @staticmethod
     async def _read_positions(adapter: BaseLiveAdapter) -> dict[str, Mapping[str, Any]]:
-        get_positions = getattr(adapter, "get_positions", None)
-        if not callable(get_positions):
+        try:
+            rows = await adapter.get_positions()
+        except NotImplementedError:
             raise _TrailingFailure(
                 f"{type(adapter).__name__} cannot report positions to trail"
-            )
+            ) from None
         positions: dict[str, Mapping[str, Any]] = {}
-        for row in await get_positions():
+        for row in rows:
             symbol = _normalize_symbol(row.get("symbol"))
             if symbol:
                 positions[symbol] = row
@@ -580,11 +640,15 @@ class LiveTrailingStopManager:
         if entry is None:
             return None
         trailing_cfg = (entry.get("metadata") or {}).get(TRAILING_SL_CONFIG_METADATA_KEY)
-        # ``supertrend_flip`` belongs to LiveSupertrendFlipManager (#168): the
-        # percent trail must never touch it, whatever the adapter supports.
+        # A persisted entry signal can still name a removed mode (e.g. a
+        # position opened before the workflow was deleted): the order is
+        # already at the broker, so there is nothing left to refuse — the
+        # position simply has no trailing, exactly as the removed
+        # ``supertrend_flip`` skip did on main. New signals naming a removed
+        # mode are still refused at submission and validation.
         if isinstance(trailing_cfg, Mapping) and normalize_trailing_mode(
             trailing_cfg.get("mode")
-        ) == TRAILING_MODE_SUPERTREND_FLIP:
+        ) in REMOVED_TRAILING_MODES:
             return None
         # A persisted signal whose mode this adapter cannot execute should
         # have been refused at submission; if one exists it is reported, never
@@ -636,7 +700,14 @@ class LiveTrailingStopManager:
             self._trails[key] = trail
 
         timeframe = _signal_timeframe(deployment)
-        bar_seconds = _timeframe_seconds(timeframe)
+        try:
+            bar_seconds = timeframe_seconds(timeframe)
+        except ValueError as exc:
+            raise _TrailingFailure(
+                f"deployment timeframe {timeframe!r} is not a recognised "
+                "execution timeframe",
+                permanent=True,
+            ) from exc
         if not bar_seconds:
             raise _TrailingFailure(
                 f"deployment timeframe {timeframe!r} has no bar length to trail on",
@@ -648,17 +719,57 @@ class LiveTrailingStopManager:
         current = self._single_stop(stops, symbol, reducing_side)
         context["stop_order_id"] = current.order_id
         context["current_stop"] = current.stop_price
-        self._warn_on_stop_quantity(trail, current, position, context)
+        if self._stop_covers_more_than_held(trail, current, position, context):
+            # #258: the stop's quantity cannot be corrected on an unverified
+            # replace, so nothing is sent to the broker. Not a failure: no
+            # retry, no alert, and no bar is consumed, so the trail catches up
+            # on every close it skipped once the stop matches the position.
+            # The pass itself did work — the broker's positions and stops were
+            # read — so it ends a failure run like any other successful pass.
+            # Skipping that would let a run recorded before the pause survive
+            # into the resumed trail, where the first failure after the resize
+            # is measured against a first failure from hours earlier and gives
+            # the position up on the spot (and a given-up outage would stay
+            # given up through a pause only an operator can end).
+            self._resume(trail.outage, context)
+            return False
 
         get_market_data = self._market_data_source(adapter, timeframe)
         frame = await get_market_data(symbol, timeframe=timeframe, limit=TRAILING_BAR_LOOKBACK)
-        bars = self._new_closed_bars(
+        closed = self._new_closed_bars(
             frame,
             bar_length=timedelta(seconds=bar_seconds),
             moment=moment,
             entered_at=entry["timestamp"],
             after=trail.last_bar_time,
         )
+        bars = closed.bars
+        for bar_open_time, raw_close in closed.unusable:
+            if bar_open_time in trail.reported_unusable_bars:
+                continue
+            trail.reported_unusable_bars.append(bar_open_time)
+            logger.warning(
+                "Live trailing stop skipping a bar with an unusable close; "
+                "the trail continues on the remaining bars",
+                extra={
+                    "data": {
+                        **context,
+                        "bar_open": bar_open_time.isoformat(),
+                        "close_raw": repr(raw_close),
+                    }
+                },
+            )
+        if closed.unusable and (
+            not bars or closed.unusable[-1][0] > bars[-1][0]
+        ):
+            # The NEWEST closed bar is unusable: trailing on the older bars
+            # would gate the "never amend at or beyond the last close"
+            # check with a stale close the broker can refuse or fill at
+            # market — fail the pass so the outage path counts it and the
+            # next tick retries with fresh data (pre-mortem on #601).
+            raise _TrailingFailure(
+                f"{len(closed.unusable)} closed bar(s) had unusable closes"
+            )
         newest_seen = bars[-1][0] if bars else trail.last_bar_time
         awaiting_bar = self._is_awaiting_bar(newest_seen, moment, bar_seconds)
         if not bars:
@@ -666,7 +777,7 @@ class LiveTrailingStopManager:
             self._resume(trail.outage, context)
             return awaiting_bar
 
-        target = self._trail_target(
+        levels = self._trail_levels(
             adapter=adapter,
             action=action,
             symbol=symbol,
@@ -676,6 +787,27 @@ class LiveTrailingStopManager:
             current=current,
             bars=bars,
         )
+        # The catch-up after a pause replays every close it skipped, so the
+        # trail can reach a level the market has already traded through: a peak
+        # earlier in the pause and a fall since leaves the trailed stop above the
+        # last close for a long (below for a short). Such a stop is not a stop -
+        # the broker refuses it (and the retry loop would end in give-up) or it
+        # fills at the market on the spot - so an amendment is never sent at or
+        # beyond the last close. ``_amendable_level`` picks the last level that
+        # stays clear of it; the bars after it are left unprocessed rather than
+        # applied to a stop that would cross.
+        target, applied = self._amendable_level(
+            levels, last_close=bars[-1][1], reducing_side=reducing_side
+        )
+        if target is None:
+            context["last_close"] = bars[-1][1]
+            logger.warning(
+                "Live trailing stop would sit at or beyond the latest close; "
+                "no amendment is sent and the bars stay unprocessed",
+                extra={"data": {**context, "unprocessed_bars": len(bars)}},
+            )
+            self._resume(trail.outage, context)
+            return awaiting_bar
         improves = (
             target > current.stop_price if reducing_side == "sell" else target < current.stop_price
         )
@@ -704,27 +836,29 @@ class LiveTrailingStopManager:
                         **context,
                         "new_stop": amended.stop_price,
                         "new_stop_order_id": amended.order_id,
-                        "bar_time": bars[-1][0].isoformat(),
+                        "bar_time": bars[applied - 1][0].isoformat(),
+                        "bars_applied": applied,
+                        "bars_left_unprocessed": len(bars) - applied,
                     }
                 },
             )
         # Only reached when the broker confirmed the amendment (or none was
         # needed): a failed amendment leaves these bars unprocessed, so the
-        # retry recomputes the same target.
-        trail.last_bar_time = bars[-1][0]
+        # retry recomputes the same target. The same holds for the bars the
+        # last clear level stops at: they are replayed, not dropped.
+        trail.last_bar_time = bars[applied - 1][0]
         self._resume(trail.outage, context)
         return awaiting_bar
 
     @staticmethod
     def _market_data_source(adapter: BaseLiveAdapter, timeframe: str) -> Callable[..., Any]:
-        get_market_data = getattr(adapter, "get_market_data", None)
-        if not callable(get_market_data):
+        get_market_data = adapter.get_market_data
+        if not adapter_implements(adapter, BaseLiveAdapter.get_market_data):
             raise _TrailingFailure(
                 f"{type(adapter).__name__} provides no market data to trail on",
                 permanent=True,
             )
-        serves = getattr(adapter, "supports_market_data_timeframe", None)
-        if (callable(serves) and not serves(timeframe)) or str(
+        if (not adapter.supports_market_data_timeframe(timeframe)) or str(
             timeframe
         ).strip().lower() not in adapter_live_trailing_timeframes(adapter):
             # No retry can make the broker serve this timeframe.
@@ -754,7 +888,7 @@ class LiveTrailingStopManager:
         )
         return (newest_seen is None or newest_seen < expected_open) and within_grace
 
-    def _trail_target(
+    def _trail_levels(
         self,
         *,
         adapter: BaseLiveAdapter,
@@ -765,16 +899,26 @@ class LiveTrailingStopManager:
         position: Mapping[str, Any],
         current: ProtectiveStop,
         bars: list[tuple[datetime, float]],
-    ) -> float:
+    ) -> list[tuple[datetime, float]]:
         """The broker-tick-rounded stop after one engine call per new bar close.
 
-        Same arithmetic as the replay adapter, starting from the stop the broker holds.
-        The percent arithmetic does not read the entry price; the model only requires a
-        positive one, so a broker row without it falls back to the first bar close rather
-        than blocking the trail.
+        Same arithmetic as the replay adapter, starting from the stop the broker holds, in
+        bar order: entry ``i`` is the stop the engine holds once the first ``i + 1`` closes
+        have been applied. The percent arithmetic does not read the entry price; the model
+        only requires a positive one, so a broker row without it falls back to the first
+        bar close rather than blocking the trail.
         """
+        raw_entry_price = position.get("entry_price")
         try:
-            entry_price = float(position.get("entry_price") or 0.0)
+            # (#601) a boolean is not a price — ``float(True)`` is ``1.0``. It
+            # takes the same "no usable entry price" fallback as a missing
+            # one (the percent arithmetic never reads it; the model only
+            # requires a positive placeholder).
+            entry_price = (
+                0.0
+                if is_bool_value(raw_entry_price)
+                else float(raw_entry_price or 0.0)
+            )
         except (TypeError, ValueError):
             entry_price = 0.0
         if not math.isfinite(entry_price) or entry_price <= 0:
@@ -788,11 +932,41 @@ class LiveTrailingStopManager:
             timeframe=timeframe,
             metadata={TRAILING_SL_CONFIG_METADATA_KEY: dict(trailing_cfg)},
         )
-        for _bar_time, close in bars:
+        levels: list[tuple[datetime, float]] = []
+        for bar_time, close in bars:
             self._risk_engine.apply_trailing_stop(signal, market_price=close)
-        if signal.stop_loss is None:
-            raise _TrailingFailure("trailing produced no stop")
-        return adapter.round_stop_price(current, float(signal.stop_loss))
+            if signal.stop_loss is None:
+                raise _TrailingFailure("trailing produced no stop")
+            levels.append(
+                (bar_time, adapter.round_stop_price(current, float(signal.stop_loss)))
+            )
+        return levels
+
+    @staticmethod
+    def _amendable_level(
+        levels: list[tuple[datetime, float]], *, last_close: float, reducing_side: str
+    ) -> tuple[float | None, int]:
+        """The last trailed level that stays clear of the last close, and how many bars it covers.
+
+        A long's stop has to sit *below* the last close and a short's *above* it: at or
+        beyond it the order is not a stop, it is an immediate fill (or a broker refusal).
+        The engine only ever moves a stop in the favourable direction, so once a level
+        reaches the wrong side of the last close every later level has too — the answer is
+        the prefix of levels that stay clear, and the bars after that prefix are left
+        unprocessed (they are replayed on the next pass, never applied to a stop that
+        would cross). ``None`` means even the first level is already on the wrong side,
+        which is what a stop the market has fallen through since the bar closed looks
+        like: nothing is amended and the broker's stop stays in force.
+        """
+        applied = 0
+        target: float | None = None
+        for _bar_time, level in levels:
+            clear = level < last_close if reducing_side == "sell" else level > last_close
+            if not clear:
+                break
+            target = level
+            applied += 1
+        return target, applied
 
     @staticmethod
     def _single_stop(
@@ -808,30 +982,45 @@ class LiveTrailingStopManager:
             )
         return symbol_stops[0]
 
-    @staticmethod
-    def _warn_on_stop_quantity(
+    def _stop_covers_more_than_held(
+        self,
         trail: _Trail,
         stop: ProtectiveStop,
         position: Mapping[str, Any],
         context: Mapping[str, Any],
-    ) -> None:
-        """Warn once when the stop covers more than the position still holds.
+    ) -> bool:
+        """Whether the stop covers more than the position holds, and is left untrailed.
 
-        An amendment moves the price only; the stop's quantity is never changed. After a
-        partial exit a bracket stop leg can still be sized to the original entry. What the
-        broker does when it triggers (cap, oversell, reject) is not verified, so this is
-        reported, not corrected.
+        An amendment moves a stop's price; it does not change its quantity. After a
+        partial exit a bracket stop leg can still be sized to the original entry, and
+        what the broker does when such a stop triggers (cap, oversell, reject) has
+        never been observed. Resizing it needs a replace carrying ``qty``, which the
+        paper probe for #258 has not verified, so a stop that covers more than the
+        position holds is left exactly as the broker has it: the price is not moved
+        either, because the trail would otherwise keep amending a stop that cannot
+        sell the position it protects. A stop the broker reports no quantity for is
+        trailed — nothing is known to be wrong with it.
+
+        The result is compared with the previous pass, so the report is raised on
+        every transition into the mismatch (a second partial exit after a resize is
+        reported again) rather than once per position. Only an operator can end the
+        pause, and a WARNING nobody reads would leave a live position untrailed
+        indefinitely, so the transition is an ERROR (which Sentry captures); a
+        repeat while the mismatch lasts is silent, because the state has not
+        changed and one report per transition is the alert.
         """
-        if trail.stop_qty_warned or stop.qty is None:
-            return
         held = abs(_position_qty(position))
-        if stop.qty > held + 1e-9:
-            trail.stop_qty_warned = True
-            logger.warning(
-                "Protective stop quantity exceeds the open position; trailing moves the "
-                "stop price only and does not resize it",
-                extra={"data": {**context, "stop_qty": stop.qty, "position_qty": held}},
+        oversized = stop.qty is not None and stop.qty > held + _STOP_QTY_TOLERANCE
+        if oversized == trail.stop_qty_oversized:
+            return oversized
+        trail.stop_qty_oversized = oversized
+        if oversized:
+            self._surface_message(
+                "Protective stop quantity exceeds the open position; the stop is left "
+                "untrailed until it is resized to the quantity held",
+                {**context, "stop_qty": stop.qty, "position_qty": held},
             )
+        return oversized
 
     @staticmethod
     def _new_closed_bars(
@@ -841,8 +1030,14 @@ class LiveTrailingStopManager:
         moment: datetime,
         entered_at: datetime,
         after: datetime | None,
-    ) -> list[tuple[datetime, float]]:
+    ) -> _ClosedBars:
         """Closed bars to trail on, oldest first, as ``(open_time, close)``.
+
+        Returns a :class:`_ClosedBars`: a bar with an unusable close is
+        skipped into ``unusable`` and reported to the caller rather than
+        failing the whole walk — one corrupt bar must not stop the trail
+        for every later bar, and must not re-fail every pass while it
+        stays the newest closed bar (#601).
 
         A bar counts once it has fully closed (``open + length <= now``) and
         only if it closed after the entry signal; bars at or before ``after``
@@ -853,6 +1048,7 @@ class LiveTrailingStopManager:
         if "timestamp" not in frame.columns or "close" not in frame.columns:
             raise _TrailingFailure("market data has no timestamp/close columns")
         bars: list[tuple[datetime, float]] = []
+        unusable: list[tuple[datetime, Any]] = []
         ordered = frame.sort_values("timestamp")
         # Both are columns of the same sorted frame, so the two are the same
         # length by construction: ``strict=True`` turns them getting out of step
@@ -869,13 +1065,22 @@ class LiveTrailingStopManager:
                 continue
             if after is not None and open_time <= after:
                 continue
-            close = float(raw_close)
-            if not math.isfinite(close) or close <= 0:
-                raise _TrailingFailure(
-                    f"bar {open_time.isoformat()} has an unusable close ({raw_close!r})"
-                )
+            # (#601) ``float(True)`` is ``1.0`` and an unparseable close used to
+            # escape as a bare ValueError — both are the same unusable bar,
+            # skipped rather than failing the whole walk.
+            try:
+                close = float(raw_close)
+            except (TypeError, ValueError, OverflowError):
+                close = math.nan
+            if (
+                is_bool_value(raw_close)
+                or not math.isfinite(close)
+                or close <= 0
+            ):
+                unusable.append((open_time, raw_close))
+                continue
             bars.append((open_time, close))
-        return bars
+        return _ClosedBars(bars=bars, unusable=unusable)
 
     # ── failure surfacing ────────────────────────────────────────────────
 
@@ -894,6 +1099,17 @@ class LiveTrailingStopManager:
         with contextlib.suppress(Exception):
             capture_exception(
                 exc,
+                service_name="live-runner",
+                context={"component": "live_trailing_stops", **context},
+            )
+
+    @staticmethod
+    def _surface_message(message: str, context: Mapping[str, Any]) -> None:
+        """Report a state an operator has to act on: an ERROR (which Sentry captures)."""
+        logger.error(message, extra={"data": dict(context)})
+        with contextlib.suppress(Exception):
+            capture_message(
+                message,
                 service_name="live-runner",
                 context={"component": "live_trailing_stops", **context},
             )

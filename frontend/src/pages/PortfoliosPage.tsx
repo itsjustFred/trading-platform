@@ -8,7 +8,9 @@ import type {
   PortfoliosDuplicatesResponse,
   PortfoliosSortField,
   SignalProcessorOption,
+  PortfoliosDeduplicateConfirmResponse,
   PortfoliosDeduplicateDryRunResponse,
+  PortfoliosRemoveEmptyConfirmResponse,
   PortfoliosRemoveEmptyDryRunResponse,
 } from "../api/types";
 import {
@@ -23,16 +25,22 @@ import {
   getSymbols,
   removeEmptyPortfolios,
 } from "../api/client";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { DuplicateGroupsModal } from "../components/DuplicateGroupsModal";
+import { DryRunConfirmModal } from "../components/DryRunConfirmModal";
 import { FilterBar } from "../components/FilterBar";
 import { Modal } from "../components/Modal";
 import { Sparkline } from "../components/Sparkline";
 // `useToast` lives in the context module so this page and the provider do not
 // have to import each other (react-refresh/only-export-components).
 import { useToast } from "../components/toastContext";
+import { useDryRunConfirm } from "../hooks/useDryRunConfirm";
+import { describeError } from "../lib/errorMessage";
 import {
   formatMaintenanceDeletionResult,
   reconcileMaintenanceSelection,
 } from "../lib/maintenanceDeletion";
+import { psrTone, sharpeTone } from "../lib/statFormat";
 import { formatPValue, pValueColor } from "../utils/stats";
 
 let componentIdCounter = 0;
@@ -83,20 +91,14 @@ const PORTFOLIO_SORT_OPTIONS: Array<{
   { label: "Trade Count", value: "trade_count" },
 ];
 
-function psrTone(psr: number): string {
-  if (psr > 0.95) return "#3fb950";
-  if (psr > 0.5) return "#d29922";
-  return "#f85149";
-}
-
 const PortfolioCard = memo(function PortfolioCard({
   portfolio,
   onDelete,
 }: {
   portfolio: PortfolioSummary & {
     equity_mini?: number[];
-    max_drawdown_pct?: number;
-    net_profit_pct?: number;
+    max_drawdown_pct?: number | null;
+    net_profit_pct?: number | null;
   };
   onDelete: (id: string, event: React.MouseEvent) => void;
 }) {
@@ -141,6 +143,7 @@ const PortfolioCard = memo(function PortfolioCard({
         </div>
         <button
           type="button"
+          aria-label={`Delete portfolio ${portfolio.name || portfolio.id}`}
           onClick={(event) => onDelete(portfolio.id, event)}
           style={{
             background: "none",
@@ -186,20 +189,19 @@ const PortfolioCard = memo(function PortfolioCard({
             flexWrap: "wrap",
           }}
         >
-          {portfolio.sharpe !== 0 && (
+          {portfolio.sharpe != null && portfolio.sharpe !== 0 && (
             <span>
               Sharpe (higher = better){" "}
               <b
                 style={{
-                  color:
-                    portfolio.sharpe >= 1 ? "#3fb950" : "var(--color-text)",
+                  color: sharpeTone(portfolio.sharpe) ?? "var(--color-text)",
                 }}
               >
                 {Number(portfolio.sharpe).toFixed(2)}
               </b>
             </span>
           )}
-          {portfolio.cagr !== 0 && (
+          {portfolio.cagr != null && portfolio.cagr !== 0 && (
             <span>
               CAGR (higher = better){" "}
               <b style={{ color: portfolio.cagr >= 0 ? "#3fb950" : "#f85149" }}>
@@ -234,7 +236,7 @@ const PortfolioCard = memo(function PortfolioCard({
           {portfolio.psr != null && (
             <span>
               PSR (higher = better){" "}
-              <b style={{ color: psrTone(Number(portfolio.psr)) }}>
+              <b style={{ color: psrTone(Number(portfolio.psr)) ?? "var(--color-text-muted)" }}>
                 {(Number(portfolio.psr) * 100).toFixed(0)}%
               </b>
             </span>
@@ -318,12 +320,10 @@ export function PortfoliosPage() {
     useState<PortfoliosDuplicatesResponse | null>(null);
   const [showDuplicatesModal, setShowDuplicatesModal] = useState(false);
   const [loadingDuplicates, setLoadingDuplicates] = useState(false);
-  const [runningDeduplicate, setRunningDeduplicate] = useState(false);
-  const [showDeduplicateConfirm, setShowDeduplicateConfirm] = useState(false);
-  const [deduplicateCandidates, setDeduplicateCandidates] = useState<PortfoliosDeduplicateDryRunResponse | null>(null);
-  const [showRemoveEmptyConfirm, setShowRemoveEmptyConfirm] = useState(false);
-  const [removeEmptyCandidates, setRemoveEmptyCandidates] = useState<PortfoliosRemoveEmptyDryRunResponse | null>(null);
-  const [runningRemoveEmpty, setRunningRemoveEmpty] = useState(false);
+  const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [bulkDeleteIds, setBulkDeleteIds] = useState<string[] | null>(null);
+  const [bulkDeleteBusy, setBulkDeleteBusy] = useState(false);
 
   const [formName, setFormName] = useState("");
   const [formCapital, setFormCapital] = useState("100000");
@@ -350,7 +350,7 @@ export function PortfoliosPage() {
       })
       .catch((error: unknown) => {
         const message =
-          error instanceof Error ? error.message : "Failed to load portfolios";
+          describeError(error, "Failed to load portfolios");
         showToast(message, "error");
       })
       .finally(() => setLoading(false));
@@ -369,9 +369,7 @@ export function PortfoliosPage() {
       })
       .catch((error: unknown) => {
         const message =
-          error instanceof Error
-            ? error.message
-            : "Failed to load strategy references";
+          describeError(error, "Failed to load strategy references");
         showToast(message, "error");
       });
   }, [showToast]);
@@ -383,6 +381,72 @@ export function PortfoliosPage() {
     retrySelectionIds.current = update.retryIds;
     setSelectedIds(update.selectedIds);
   };
+
+  const deduplicateFlow = useDryRunConfirm<
+    PortfoliosDeduplicateDryRunResponse,
+    PortfoliosDeduplicateConfirmResponse
+  >({
+    runDryRun: () => deduplicatePortfolios({ dry_run: true }),
+    runConfirm: (ids) => deduplicatePortfolios({ dry_run: false, ids }),
+    emptyMessage: "No duplicate portfolios to remove.",
+    dryRunErrorFallback: "Could not check duplicates",
+    confirmErrorFallback: "Could not remove duplicates",
+    formatResult: (payload) =>
+      formatMaintenanceDeletionResult(
+        "duplicate portfolio(s)",
+        payload.deleted_ids.length,
+        payload.items,
+      ),
+    describeRows: (dryRun) =>
+      dryRun.items.map((item) => ({
+        key: item.id,
+        primary: (
+          <>
+            {item.name || item.id}
+            {item.component_count !== undefined && (
+              <> · {item.component_count} components</>
+            )}
+          </>
+        ),
+        secondary: item.fingerprint
+          ? `fp: ${item.fingerprint.slice(0, 8)}`
+          : undefined,
+      })),
+    onEmpty: () => setShowDuplicatesModal(false),
+    onCandidates: () => setShowDuplicatesModal(false),
+    onSuccess: (payload) => {
+      applyMaintenanceResult(payload.items);
+      loadPortfolios();
+    },
+    onCancel: () => setShowDuplicatesModal(true),
+  });
+
+  const removeEmptyFlow = useDryRunConfirm<
+    PortfoliosRemoveEmptyDryRunResponse,
+    PortfoliosRemoveEmptyConfirmResponse
+  >({
+    runDryRun: () => removeEmptyPortfolios({ dry_run: true }),
+    runConfirm: (ids) => removeEmptyPortfolios({ dry_run: false, ids }),
+    emptyMessage: "No empty portfolios to remove.",
+    dryRunErrorFallback: "Could not check empty portfolios",
+    confirmErrorFallback: "Could not remove empty portfolios",
+    formatResult: (payload) =>
+      formatMaintenanceDeletionResult(
+        "empty portfolio(s)",
+        payload.deleted,
+        payload.items,
+      ),
+    describeRows: (dryRun) =>
+      dryRun.candidates.map((candidate) => ({
+        key: candidate.id,
+        primary: candidate.name || candidate.id,
+        secondary: `components: ${candidate.component_count}`,
+      })),
+    onSuccess: (payload) => {
+      applyMaintenanceResult(payload.items);
+      loadPortfolios();
+    },
+  });
 
   const setComponentField = useCallback(
     (id: string, field: keyof ComponentDraft, value: string) => {
@@ -469,14 +533,18 @@ export function PortfoliosPage() {
       }
     } catch (error: unknown) {
       const message =
-        error instanceof Error ? error.message : "Failed to create portfolio";
+        describeError(error, "Failed to create portfolio");
       showToast(message, "error");
     }
   };
 
-  const handleDelete = async (id: string, e: React.MouseEvent) => {
+  const handleDelete = (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!window.confirm("Delete this portfolio?")) return;
+    setDeleteTargetId(id);
+  };
+
+  const performDeletePortfolio = async (id: string) => {
+    setDeleteBusy(true);
     try {
       await deletePortfolio(id);
       setSelectedIds((current) => {
@@ -489,8 +557,11 @@ export function PortfoliosPage() {
       loadPortfolios();
     } catch (error: unknown) {
       const message =
-        error instanceof Error ? error.message : "Failed to delete portfolio";
+        describeError(error, "Failed to delete portfolio");
       showToast(message, "error");
+    } finally {
+      setDeleteBusy(false);
+      setDeleteTargetId(null);
     }
   };
 
@@ -504,10 +575,15 @@ export function PortfoliosPage() {
     });
   };
 
-  const handleBulkDelete = async () => {
+  const handleBulkDelete = () => {
     if (selectedCount === 0) return;
-    const ids = [...selectedIds];
-    if (!window.confirm(`Delete ${ids.length} selected portfolios?`)) return;
+    setBulkDeleteIds([...selectedIds]);
+  };
+
+  const performBulkDelete = async () => {
+    if (!bulkDeleteIds || bulkDeleteIds.length === 0) return;
+    const ids = bulkDeleteIds;
+    setBulkDeleteBusy(true);
     try {
       const result = await deletePortfoliosBulk(ids);
       const notice = formatMaintenanceDeletionResult(
@@ -520,8 +596,11 @@ export function PortfoliosPage() {
       loadPortfolios();
     } catch (error: unknown) {
       const message =
-        error instanceof Error ? error.message : "Bulk delete failed";
+        describeError(error, "Bulk delete failed");
       showToast(message, "error");
+    } finally {
+      setBulkDeleteBusy(false);
+      setBulkDeleteIds(null);
     }
   };
 
@@ -533,122 +612,11 @@ export function PortfoliosPage() {
       setShowDuplicatesModal(true);
     } catch (error: unknown) {
       const message =
-        error instanceof Error ? error.message : "Could not check duplicates";
+        describeError(error, "Could not check duplicates");
       showToast(message, "error");
     } finally {
       setLoadingDuplicates(false);
     }
-  };
-
-  const handleDeduplicate = async () => {
-    setRunningDeduplicate(true);
-    try {
-      // Phase 1: dry run to get candidates
-      const dryRunPayload = await deduplicatePortfolios({ dry_run: true });
-      if (dryRunPayload.dry_run && dryRunPayload.candidate_ids.length === 0) {
-        showToast("No duplicate portfolios to remove.", "info");
-        setShowDuplicatesModal(false);
-        return;
-      }
-      // Store candidates and show confirmation modal
-      setDeduplicateCandidates(dryRunPayload);
-      setShowDeduplicateConfirm(true);
-      setShowDuplicatesModal(false);
-    } catch (error: unknown) {
-      const message =
-        error instanceof Error ? error.message : "Could not check duplicates";
-      showToast(message, "error");
-    } finally {
-      setRunningDeduplicate(false);
-    }
-  };
-
-  const handleDeduplicateConfirm = async () => {
-    if (!deduplicateCandidates || runningDeduplicate) return;
-    const candidateIds = deduplicateCandidates.candidate_ids;
-    setRunningDeduplicate(true);
-    try {
-      // Phase 2: confirm with candidate ids
-      const payload = await deduplicatePortfolios({ dry_run: false, ids: candidateIds });
-      const notice = formatMaintenanceDeletionResult(
-        "duplicate portfolio(s)",
-        payload.deleted_ids.length,
-        payload.items,
-      );
-      showToast(notice.message, notice.tone);
-      applyMaintenanceResult(payload.items);
-      setShowDeduplicateConfirm(false);
-      setDeduplicateCandidates(null);
-      loadPortfolios();
-    } catch (error: unknown) {
-      const message =
-        error instanceof Error ? error.message : "Could not remove duplicates";
-      showToast(message, "error");
-    } finally {
-      setRunningDeduplicate(false);
-    }
-  };
-
-  const handleDeduplicateCancel = () => {
-    setShowDeduplicateConfirm(false);
-    setDeduplicateCandidates(null);
-    setShowDuplicatesModal(true);
-  };
-
-  const handleRemoveEmpty = async () => {
-    setRunningRemoveEmpty(true);
-    try {
-      // Phase 1: dry run to get candidates
-      const dryRunPayload = await removeEmptyPortfolios({ dry_run: true });
-      if (dryRunPayload.dry_run && dryRunPayload.candidate_ids.length === 0) {
-        showToast("No empty portfolios to remove.", "info");
-        return;
-      }
-      // Store candidates and show confirmation modal
-      setRemoveEmptyCandidates(dryRunPayload);
-      setShowRemoveEmptyConfirm(true);
-    } catch (error: unknown) {
-      const message =
-        error instanceof Error
-          ? error.message
-          : "Could not check empty portfolios";
-      showToast(message, "error");
-    } finally {
-      setRunningRemoveEmpty(false);
-    }
-  };
-
-  const handleRemoveEmptyConfirm = async () => {
-    if (!removeEmptyCandidates || runningRemoveEmpty) return;
-    const candidateIds = removeEmptyCandidates.candidate_ids;
-    setRunningRemoveEmpty(true);
-    try {
-      // Phase 2: confirm with candidate ids
-      const payload = await removeEmptyPortfolios({ dry_run: false, ids: candidateIds });
-      const notice = formatMaintenanceDeletionResult(
-        "empty portfolio(s)",
-        payload.deleted,
-        payload.items,
-      );
-      showToast(notice.message, notice.tone);
-      applyMaintenanceResult(payload.items);
-      setShowRemoveEmptyConfirm(false);
-      setRemoveEmptyCandidates(null);
-      loadPortfolios();
-    } catch (error: unknown) {
-      const message =
-        error instanceof Error
-          ? error.message
-          : "Could not remove empty portfolios";
-      showToast(message, "error");
-    } finally {
-      setRunningRemoveEmpty(false);
-    }
-  };
-
-  const handleRemoveEmptyCancel = () => {
-    setShowRemoveEmptyConfirm(false);
-    setRemoveEmptyCandidates(null);
   };
 
   const inputStyle: React.CSSProperties = {
@@ -800,7 +768,7 @@ export function PortfoliosPage() {
               </button>
               <button
                 type="button"
-                onClick={() => void handleRemoveEmpty()}
+                onClick={() => void removeEmptyFlow.start()}
                 style={{
                   borderRadius: "8px",
                   border: "1px solid rgba(248,113,113,0.4)",
@@ -816,7 +784,7 @@ export function PortfoliosPage() {
               {selectedCount > 0 ? (
                 <button
                   type="button"
-                  onClick={() => void handleBulkDelete()}
+                  onClick={handleBulkDelete}
                   style={{
                     borderRadius: "8px",
                     border: "1px solid rgba(248,113,113,0.4)",
@@ -862,276 +830,80 @@ export function PortfoliosPage() {
         </>
       )}
 
-      <Modal
+      <DuplicateGroupsModal
         open={showDuplicatesModal}
-        onClose={() => {
-          if (runningDeduplicate) return;
-          setShowDuplicatesModal(false);
-        }}
+        onClose={() => setShowDuplicatesModal(false)}
+        onStart={() => void deduplicateFlow.start()}
+        running={deduplicateFlow.running}
         title="Remove Portfolio Duplicates"
-        width="520px"
-      >
-        <div style={{ display: "grid", gap: "14px" }}>
-          <div
-            style={{
-              color: "var(--color-text-muted)",
-              fontSize: "0.84rem",
-              lineHeight: 1.45,
-            }}
-          >
-            Found <b>{duplicatesInfo?.total_groups ?? 0}</b> duplicate group(s)
-            across <b>{duplicatesInfo?.total_portfolios ?? 0}</b> portfolios.
-          </div>
-          {duplicatesInfo && duplicatesInfo.total_groups > 0 ? (
-            <div
-              style={{
-                maxHeight: "180px",
-                overflowY: "auto",
-                border: "1px solid var(--color-border)",
-                borderRadius: "8px",
-                padding: "8px 10px",
-                fontSize: "0.76rem",
-                color: "var(--color-text-muted)",
-              }}
-            >
-              {duplicatesInfo.groups.slice(0, 8).map((group) => (
-                <div
-                  key={group.fingerprint}
-                  style={{
-                    padding: "5px 0",
-                    borderBottom: "1px solid rgba(255,255,255,0.06)",
-                  }}
-                >
-                  {group.name || "Untitled"} · {group.component_count}{" "}
-                  components · {group.portfolios.length} entries
-                </div>
-              ))}
-            </div>
-          ) : null}
-          <div
-            style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}
-          >
-            <button
-              type="button"
-              onClick={() => setShowDuplicatesModal(false)}
-              disabled={runningDeduplicate}
-              style={{
-                borderRadius: "8px",
-                border: "1px solid var(--color-border)",
-                background: "transparent",
-                color: "var(--color-text-muted)",
-                padding: "8px 12px",
-                cursor: runningDeduplicate ? "not-allowed" : "pointer",
-              }}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleDeduplicate()}
-              disabled={
-                runningDeduplicate || (duplicatesInfo?.total_groups ?? 0) === 0
-              }
-              style={{
-                borderRadius: "8px",
-                border: "1px solid rgba(248,113,113,0.4)",
-                background: "rgba(127,29,29,0.24)",
-                color: "#fecaca",
-                padding: "8px 12px",
-                cursor: runningDeduplicate ? "not-allowed" : "pointer",
-                opacity:
-                  runningDeduplicate ||
-                  (duplicatesInfo?.total_groups ?? 0) === 0
-                    ? 0.6
-                    : 1,
-              }}
-            >
-              {runningDeduplicate ? "Removing..." : "Confirm Remove Duplicates"}
-            </button>
-          </div>
-        </div>
-      </Modal>
+        totalGroups={duplicatesInfo?.total_groups ?? 0}
+        totalItems={duplicatesInfo?.total_portfolios ?? 0}
+        itemNoun="portfolios"
+        groups={(duplicatesInfo?.groups ?? []).slice(0, 8).map((group) => ({
+          key: group.fingerprint,
+          text: (
+            <>
+              {group.name || "Untitled"} · {group.component_count} components ·{" "}
+              {group.portfolios.length} entries
+            </>
+          ),
+        }))}
+      />
 
-      <Modal
-        open={showDeduplicateConfirm}
-        onClose={handleDeduplicateCancel}
+      <DryRunConfirmModal
+        open={deduplicateFlow.confirmOpen}
+        onClose={deduplicateFlow.cancel}
+        onConfirm={() => void deduplicateFlow.confirm()}
+        running={deduplicateFlow.running}
         title="Confirm Remove Duplicate Portfolios"
-        width="600px"
-      >
-        {deduplicateCandidates && (
-          <div style={{ display: "grid", gap: "14px" }}>
-            <div
-              style={{
-                color: "var(--color-text-muted)",
-                fontSize: "0.84rem",
-                lineHeight: 1.45,
-              }}
-            >
-              The following <b>{deduplicateCandidates.candidate_ids.length}</b>
-              duplicate portfolio(s) will be deleted (newest kept):
-            </div>
-            <div
-              style={{
-                maxHeight: "240px",
-                overflowY: "auto",
-                border: "1px solid var(--color-border)",
-                borderRadius: "8px",
-                padding: "8px 10px",
-                fontSize: "0.76rem",
-                color: "var(--color-text)",
-              }}
-            >
-              {deduplicateCandidates.items.map((item) => (
-                <div
-                  key={item.id}
-                  style={{
-                    padding: "5px 0",
-                    borderBottom:
-                      "1px solid rgba(255,255,255,0.06)",
-                    display: "flex",
-                    justifyContent: "space-between",
-                    gap: "10px",
-                  }}
-                >
-                  <span>
-                    {item.name || item.id}
-                    {item.component_count !== undefined && (
-                      <> · {item.component_count} components</>
-                    )}
-                  </span>
-                  <span style={{ color: "var(--color-text-muted)" }}>
-                    {item.fingerprint ? `fp: ${item.fingerprint.slice(0, 8)}` : ""}
-                  </span>
-                </div>
-              ))}
-            </div>
-            <div
-              style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}
-            >
-              <button
-                type="button"
-                onClick={handleDeduplicateCancel}
-                disabled={runningDeduplicate}
-                style={{
-                  borderRadius: "8px",
-                  border: "1px solid var(--color-border)",
-                  background: "transparent",
-                  color: "var(--color-text-muted)",
-                  padding: "8px 12px",
-                  cursor: runningDeduplicate ? "not-allowed" : "pointer",
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleDeduplicateConfirm()}
-                disabled={runningDeduplicate}
-                style={{
-                  borderRadius: "8px",
-                  border: "1px solid rgba(248,113,113,0.4)",
-                  background: "rgba(127,29,29,0.24)",
-                  color: "#fecaca",
-                  padding: "8px 12px",
-                  cursor: runningDeduplicate ? "not-allowed" : "pointer",
-                  opacity: runningDeduplicate ? 0.6 : 1,
-                }}
-              >
-                {runningDeduplicate ? "Removing..." : "Confirm Delete"}
-              </button>
-            </div>
-          </div>
-        )}
-      </Modal>
+        description={
+          <>
+            The following <b>{deduplicateFlow.candidateCount}</b> duplicate
+            portfolio(s) will be deleted (newest kept):
+          </>
+        }
+        rows={deduplicateFlow.rows}
+      />
 
-      <Modal
-        open={showRemoveEmptyConfirm}
-        onClose={handleRemoveEmptyCancel}
+      <DryRunConfirmModal
+        open={removeEmptyFlow.confirmOpen}
+        onClose={removeEmptyFlow.cancel}
+        onConfirm={() => void removeEmptyFlow.confirm()}
+        running={removeEmptyFlow.running}
         title="Confirm Remove Empty Portfolios"
-        width="600px"
-      >
-        {removeEmptyCandidates && (
-          <div style={{ display: "grid", gap: "14px" }}>
-            <div
-              style={{
-                color: "var(--color-text-muted)",
-                fontSize: "0.84rem",
-                lineHeight: 1.45,
-              }}
-            >
-              The following <b>{removeEmptyCandidates.candidate_ids.length}</b>
-              empty portfolio(s) will be deleted:
-            </div>
-            <div
-              style={{
-                maxHeight: "240px",
-                overflowY: "auto",
-                border: "1px solid var(--color-border)",
-                borderRadius: "8px",
-                padding: "8px 10px",
-                fontSize: "0.76rem",
-                color: "var(--color-text)",
-              }}
-            >
-              {removeEmptyCandidates.candidates.map((candidate) => (
-                <div
-                  key={candidate.id}
-                  style={{
-                    padding: "5px 0",
-                    borderBottom:
-                      "1px solid rgba(255,255,255,0.06)",
-                    display: "flex",
-                    justifyContent: "space-between",
-                    gap: "10px",
-                  }}
-                >
-                  <span>
-                    {candidate.name || candidate.id}
-                  </span>
-                  <span style={{ color: "var(--color-text-muted)" }}>
-                    components: {candidate.component_count}
-                  </span>
-                </div>
-              ))}
-            </div>
-            <div
-              style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}
-            >
-              <button
-                type="button"
-                onClick={handleRemoveEmptyCancel}
-                disabled={runningRemoveEmpty}
-                style={{
-                  borderRadius: "8px",
-                  border: "1px solid var(--color-border)",
-                  background: "transparent",
-                  color: "var(--color-text-muted)",
-                  padding: "8px 12px",
-                  cursor: runningRemoveEmpty ? "not-allowed" : "pointer",
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleRemoveEmptyConfirm()}
-                disabled={runningRemoveEmpty}
-                style={{
-                  borderRadius: "8px",
-                  border: "1px solid rgba(248,113,113,0.4)",
-                  background: "rgba(127,29,29,0.24)",
-                  color: "#fecaca",
-                  padding: "8px 12px",
-                  cursor: runningRemoveEmpty ? "not-allowed" : "pointer",
-                  opacity: runningRemoveEmpty ? 0.6 : 1,
-                }}
-              >
-                {runningRemoveEmpty ? "Removing..." : "Confirm Delete"}
-              </button>
-            </div>
-          </div>
-        )}
-      </Modal>
+        description={
+          <>
+            The following <b>{removeEmptyFlow.candidateCount}</b> empty
+            portfolio(s) will be deleted:
+          </>
+        }
+        rows={removeEmptyFlow.rows}
+      />
+
+      <ConfirmDialog
+        open={deleteTargetId !== null}
+        onClose={() => setDeleteTargetId(null)}
+        onConfirm={() => {
+          if (deleteTargetId !== null) {
+            void performDeletePortfolio(deleteTargetId);
+          }
+        }}
+        title="Delete this portfolio?"
+        message="This cannot be undone."
+        confirmLabel="Delete"
+        busy={deleteBusy}
+        busyLabel="Deleting..."
+      />
+      <ConfirmDialog
+        open={bulkDeleteIds !== null}
+        onClose={() => setBulkDeleteIds(null)}
+        onConfirm={() => void performBulkDelete()}
+        title={`Delete ${bulkDeleteIds?.length ?? 0} selected portfolios?`}
+        message="This cannot be undone."
+        confirmLabel="Delete"
+        busy={bulkDeleteBusy}
+        busyLabel="Deleting..."
+      />
 
       <Modal
         open={showCreate}

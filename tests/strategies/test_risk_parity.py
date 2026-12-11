@@ -2,31 +2,28 @@
 Unit tests for the Risk Parity Python reimplementation.
 
 The original QuantConnect algorithm lives in
-`strategy-comparisons/risk_parity/risk_parity_strategy.py`.  A native LEAN
+`strategies/risk_parity/reference/risk_parity_strategy.py`.  A native LEAN
 backtest is not practical here (missing credentials / local equity data), so
 the regression surface is the fallback script
 `scripts/run_risk_parity_backtest.py`.
 """
 
-import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 
-sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-
 from scripts.run_risk_parity_backtest import (
     ASSETS,
     TICKERS,
     _simulate_portfolio_value,
-    compounded_growth,
     adjust_for_regime,
     apply_tail_risk_hedge,
     apply_volatility_scaling,
     calculate_covariance,
     calculate_risk_parity_weights,
+    compounded_growth,
     detect_correlation_regime,
     first_available_trading_dates,
     latest_correlation_regime,
@@ -370,8 +367,9 @@ def test_pdf_gate_bounds_checked_in_reference_stats():
 
     ref_path = (
         Path(__file__).parent.parent.parent
-        / "strategy-comparisons"
+        / "strategies"
         / "risk_parity"
+        / "reference"
         / "risk_parity_reference.json"
     )
     reference = json.loads(ref_path.read_text(encoding="utf-8"))
@@ -724,8 +722,9 @@ def test_checked_in_reference_stays_within_lean_ground_truth():
 
     ref_path = (
         Path(__file__).parent.parent.parent
-        / "strategy-comparisons"
+        / "strategies"
         / "risk_parity"
+        / "reference"
         / "risk_parity_reference.json"
     )
     reference = json.loads(ref_path.read_text(encoding="utf-8"))

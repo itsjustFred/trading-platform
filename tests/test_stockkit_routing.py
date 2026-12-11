@@ -36,16 +36,24 @@ def _deployment(
     account_id: str | None = None,
     signal_source: str = "discord",
 ) -> LiveDeploymentConfig:
-    return LiveDeploymentConfig(
-        id=str(uuid4()),
-        strategy_name=f"discord::{route}",
-        account_id=account_id or str(uuid4()),
-        symbols=["AAPL"],
-        timeframe="1h",
-        status="PAUSED",
-        signal_source=signal_source,
-        signal_config={"service_name": route, "channel_id": channel_id},
-    )
+    fields = {
+        "id": str(uuid4()),
+        "strategy_name": f"discord::{route}",
+        "account_id": account_id or str(uuid4()),
+        "symbols": ["AAPL"],
+        "timeframe": "1h",
+        "status": "PAUSED",
+        "signal_source": signal_source,
+        "signal_config": {"service_name": route, "channel_id": channel_id},
+    }
+    if str(signal_source).lower() == "discord":
+        # Discord ingestion is retired: the source only exists on stored rows.
+        from shared.models import STORED_ROW_CONTEXT
+
+        return LiveDeploymentConfig.model_validate(
+            fields, context={STORED_ROW_CONTEXT: True}
+        )
+    return LiveDeploymentConfig(**fields)
 
 
 # ─── Route inference: the right bot for the right channel ────────────────────
@@ -294,7 +302,7 @@ def test_an_unreadable_accounts_env_is_logged_not_swallowed(isolated_db, monkeyp
     import logging
     from uuid import uuid4
 
-    import live_runner.credential_env as credential_env
+    import live_runner.accounts_env as accounts_env_module
     from shared.models import LiveDeploymentConfig
 
     database = isolated_db[0]
@@ -303,7 +311,7 @@ def test_an_unreadable_accounts_env_is_logged_not_swallowed(isolated_db, monkeyp
     def _boom(_path):
         raise OSError("accounts env unreadable")
 
-    monkeypatch.setattr(credential_env, "load_accounts_env_values", _boom)
+    monkeypatch.setattr(accounts_env_module, "load", _boom)
     deployment = LiveDeploymentConfig(
         id=uuid4(),
         strategy_name="plain",

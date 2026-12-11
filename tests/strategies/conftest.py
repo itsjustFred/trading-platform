@@ -27,8 +27,9 @@ import pyarrow.parquet as pq
 import pytest
 
 from runner.engines.contract import parse_date_bound
+from shared import ohlcv_store
 from shared.constants import DATA_DIR
-from tests.helpers import resolve_ohlcv_root
+from tests.helpers import resolve_ohlcv_root, resolve_store_data_root
 
 # Opt-in strict mode: missing local market data fails instead of skipping.
 FAIL_ON_MISSING_DATA = str(os.environ.get("FAIL_ON_MISSING_DATA", "")).strip().lower() in {
@@ -116,6 +117,17 @@ def _ohlcv_root() -> Path:
     return resolve_ohlcv_root(DATA_DIR)
 
 
+def _store_data_root(ohlcv_root: Path) -> Path:
+    """The data root whose ``ohlcv`` child is ``ohlcv_root``.
+
+    Delegates to :func:`tests.helpers.resolve_store_data_root`, shared with
+    the dataset-backed tests that hand the engine a ``data_dir`` and with
+    the slice-pin check, so the gate and the engine never disagree about
+    which directory the opt-in names.
+    """
+    return resolve_store_data_root(ohlcv_root)
+
+
 def _candidate_ohlcv_paths(symbol: str, timeframe: str) -> list[Path]:
     root = _ohlcv_root()
     if not root.exists():
@@ -126,12 +138,11 @@ def _candidate_ohlcv_paths(symbol: str, timeframe: str) -> list[Path]:
     if not symbol or not timeframe:
         return []
 
-    paths = list(root.rglob(f"{symbol}/**/{timeframe}.parquet"))
-
-    # Canonical layout: .../<symbol>/<timeframe>.parquet
-    if timeframe == "1d":
-        # Some datasets are exported as .../<symbol>.parquet (typically 1d).
-        paths.extend(root.rglob(f"{symbol}.parquet"))
+    paths: list[Path] = []
+    for entry in ohlcv_store.list_datasets(
+        _store_data_root(root), symbol=symbol, timeframe=timeframe
+    ):
+        paths.extend(entry.segments or (entry.path,))
 
     return sorted({path.resolve() for path in paths})
 
@@ -304,8 +315,7 @@ def skip_when_required_data_or_dependency_missing(request: pytest.FixtureRequest
     module_name = str(getattr(module, "__name__", "") or "").lower()
 
     if "pynecore" in module_name and importlib.util.find_spec("pynecore") is None:
-        record_data_skip("pynecore is not installed in this environment")
-        pytest.skip("pynecore is not installed in this environment")
+        _data_gate_result("pynecore is not installed in this environment")
 
     symbol = getattr(module, "TEST_SYMBOL", None)
     timeframe = getattr(module, "TEST_TIMEFRAME", None)

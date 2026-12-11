@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -75,22 +74,6 @@ class TestPreflightValidator:
         errors, _ = _validate_deployments(accounts, deployments)
         assert any("no timeframe configured" in e for e in errors)
 
-    def test_discord_channel_warning(self):
-        accounts = [LiveAccountConfig(id="acc1", broker="alpaca")]
-        deployments = [
-            LiveDeploymentConfig(
-                strategy_name="test_strat",
-                account_id="acc1",
-                symbols=["AAPL"],
-                timeframe="1h",
-                signal_source="discord",
-                signal_config={},
-            )
-        ]
-        _, warnings = _validate_deployments(accounts, deployments)
-        assert any("channel_id" in w for w in warnings)
-
-
 class TestRunLivePreflight:
     """Integration-style tests for run_live_preflight."""
 
@@ -134,7 +117,9 @@ ALPACA_API_KEY=test_key
 ALPACA_SECRET_KEY=test_secret
 ALPACA_PAPER=true
 """)
-        result = run_live_preflight(config, accounts_env_path=accounts_env, check_connectivity=False)
+        result = run_live_preflight(
+            config, accounts_env_path=accounts_env, check_connectivity=False
+        )
         assert result.ok is True
         assert result.accounts[0].ok is True
         assert result.accounts[0].paper is True
@@ -246,7 +231,7 @@ def test_active_non_discord_deployment_warns_it_will_never_trade():
     assert errors == []
     assert len(warnings) == 1
     assert "internal_strat" in warnings[0]
-    assert "no live strategy runner" in warnings[0]
+    assert "internal strategy runner" in warnings[0]
 
 
 def test_non_active_non_discord_deployment_does_not_warn():
@@ -268,6 +253,56 @@ def test_non_active_non_discord_deployment_does_not_warn():
 
     assert errors == []
     assert warnings == []
+
+
+def test_active_opted_in_internal_deployment_does_not_warn():
+    """#429: an ACTIVE internal deployment the strategy runner covers is not
+    untradeable - the YAML preflight sees the opt-in in ``settings`` and must
+    not claim the daemon will never trade it."""
+    deployments = [
+        LiveDeploymentConfig(
+            strategy_name="example_sma",
+            account_id="acc1",
+            symbols=["AAPL"],
+            timeframe="1h",
+            status="ACTIVE",
+            signal_source="internal",
+            signal_source_type="internal",
+            settings={"internal_runner_enabled": True},
+        )
+    ]
+
+    errors, warnings = _validate_deployments(
+        [LiveAccountConfig(id="acc1", broker="alpaca")], deployments
+    )
+
+    assert errors == []
+    assert warnings == []
+
+
+def test_active_internal_deployment_without_opt_in_warns_the_runner_reason():
+    """#429: the warning names the runner's own blocker, not a blanket
+    'no runner' claim."""
+    deployments = [
+        LiveDeploymentConfig(
+            strategy_name="example_sma",
+            account_id="acc1",
+            symbols=["AAPL"],
+            timeframe="1h",
+            status="ACTIVE",
+            signal_source="internal",
+            signal_source_type="internal",
+        )
+    ]
+
+    errors, warnings = _validate_deployments(
+        [LiveAccountConfig(id="acc1", broker="alpaca")], deployments
+    )
+
+    assert errors == []
+    assert len(warnings) == 1
+    assert "internal_runner_enabled" in warnings[0]
+    assert "will never trade" in warnings[0]
 
 
 if __name__ == "__main__":

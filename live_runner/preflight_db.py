@@ -19,15 +19,16 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from live_runner.deployment_policy import (
+    DEFAULT_SIGNAL_SOURCE,
     KNOWN_SIGNAL_SOURCES,
     normalize_signal_source,
     untradeable_signal_source_reason,
 )
 from shared.constants import normalize_symbols, normalize_timeframe
-from shared.database import sqlite_url_file
+from shared.db.core import database_file_for_url
+from shared.db.live_models import LiveDeploymentModel
 from shared.models import LiveDeploymentConfig
 
 #: (strategy_name, account_id): how a YAML deployment and a DB row are matched.
@@ -43,6 +44,11 @@ class DbDeploymentRow:
     timeframe: str
     signal_source: str
     signal_source_id: str
+    #: The stored source type and settings: the internal strategy runner's
+    #: opt-in lives in ``settings``, so an ACTIVE ``internal`` row is only
+    #: untradeable when the runner's own answer says so (#429).
+    signal_source_type: str = ""
+    settings: dict[str, Any] = field(default_factory=dict)
     #: Stored symbol items the daemon cannot match: non-strings, blanks, or padded spellings.
     unclean_symbols: tuple[str, ...] = ()
 
@@ -70,31 +76,29 @@ def resolve_db_path(explicit: str | Path | None = None) -> Path:
     """The SQLite file the daemon would use: explicit, ``DATABASE_URL`` or ``DATA_DIR``.
 
     An explicit empty path is still explicit: it names no file and fails the existence check,
-    rather than quietly checking the default database instead.
+    rather than quietly checking the default database instead. Every branch resolves to the
+    real file: ``DATABASE_URL`` and ``DATA_DIR`` branches go through
+    ``shared.db.core.database_file_for_url`` (a symlinked database is checked
+    where it really is); an explicit path resolves with ``Path.resolve()``,
+    which follows symlinks but applies no URL decoding - an explicit value is
+    a filesystem path, not a URL.
     """
     if explicit is not None:
-        return Path(explicit)
+        return Path(explicit).resolve()
     import os
 
     url = os.environ.get("DATABASE_URL", "").strip()
     if url:
-        parsed = urlparse(url)
-        if not parsed.scheme.lower().startswith("sqlite"):
-            raise ValueError(f"DB preflight supports SQLite only, got {parsed.scheme!r}.")
-        raw = sqlite_url_file(url)
-        if raw == ":memory:":
-            # Not a missing file: the daemon would trade ACTIVE rows no on-disk path can show.
-            raise ValueError(
-                "DATABASE_URL points at an in-memory SQLite database, which this read-only check "
-                "cannot inspect; the ACTIVE deployments the daemon trades cannot be verified "
-                "here."
-            )
-        if not raw:
-            raise ValueError("DATABASE_URL has no SQLite file path.")
-        return Path(raw)
+        # ``database_file_for_url`` refuses the URLs that name no file - an
+        # in-memory database is not a missing file: the daemon would trade
+        # ACTIVE rows no on-disk path can show - with a ValueError this
+        # read-only check reports like the other refusals below. Its
+        # ``DatabaseFileUnresolvableError`` is the same type the daemon's own
+        # resolution raises, so one misconfiguration has one exception.
+        return database_file_for_url(url)
     from shared import constants
 
-    return Path(constants.DATA_DIR) / "backtests.db"
+    return (Path(constants.DATA_DIR) / "backtests.db").resolve()
 
 
 def _load_symbols(raw: Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -134,9 +138,12 @@ def read_active_db_deployments(db_path: Path) -> tuple[list[DbDeploymentRow], se
         type_column = "signal_source_type"
         if type_column not in columns:
             type_column = "NULL AS signal_source_type"
+        settings_column = "settings"
+        if settings_column not in columns:
+            settings_column = "NULL AS settings"
         rows = connection.execute(
             "SELECT id, strategy_name, account_id, symbols, timeframe, signal_source, "
-            f"signal_source_id, {type_column} "
+            f"signal_source_id, {type_column}, {settings_column} "
             "FROM live_deployments WHERE upper(status) = 'ACTIVE' ORDER BY strategy_name, id"
         ).fetchall()
         account_ids = {str(row["id"]) for row in connection.execute("SELECT id FROM live_accounts")}
@@ -155,6 +162,8 @@ def read_active_db_deployments(db_path: Path) -> tuple[list[DbDeploymentRow], se
                 # Mirror the daemon's fallback: an empty stored source takes the type.
                 signal_source=str(row["signal_source"] or row["signal_source_type"] or ""),
                 signal_source_id=str(row["signal_source_id"] or ""),
+                signal_source_type=str(row["signal_source_type"] or ""),
+                settings=_load_settings(row["settings"]),
                 unclean_symbols=unclean,
             )
         )
@@ -201,10 +210,9 @@ def _db_row_drift(row: DbDeploymentRow, yaml_dep: LiveDeploymentConfig) -> list[
     information. A padded stored symbol is not hidden by this normalization: ``_db_row_errors``
     reports it as an error.
 
-    ``signal_source`` is on this list because the daemon gates Discord dispatch on the DB value
-    (``live_runner.daemon._dispatchable_discord_deployments_for_account`` and
-    ``_discord_dispatchable_account_ids``): a row that says ``discord`` on a deployment the YAML
-    configures as ``internal`` receives Discord signals, and the YAML-side check in
+    ``signal_source`` is on this list because the daemon routes on the DB value:
+    a row that disagrees with its YAML twin about the source is a deployment the
+    two describe differently, and the YAML-side check in
     ``live_runner.preflight._validate_deployments`` never sees the DB row.
     ``signal_source_id`` is on this list because it names the credential the daemon resolves that
     deployment to.
@@ -232,6 +240,76 @@ def _db_row_drift(row: DbDeploymentRow, yaml_dep: LiveDeploymentConfig) -> list[
             f"{str(yaml_dep.signal_source_id or '')!r})"
         )
     return differences
+
+
+def _load_settings(raw: Any) -> dict[str, Any]:
+    """The stored ``settings`` JSON as a dict; anything unreadable is ``{}``."""
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return {}
+    return dict(parsed) if isinstance(parsed, dict) else {}
+
+
+def _row_as_config(row: DbDeploymentRow) -> LiveDeploymentConfig:
+    """The ACTIVE DB row rehydrated the way the daemon reads it.
+
+    Built through ``LiveDeploymentModel.to_live_deployment`` so the stored-row
+    normalisation (lowercased source type, ``signal_source`` fallback,
+    retired-source tolerance) cannot drift from the daemon's.
+    ``ValidationError`` propagates: a row the daemon's own stored-row loader
+    rejects is a preflight error, not a reason to fall back to the source-level
+    answer.
+    """
+    return LiveDeploymentModel(
+        id=row.id,
+        strategy_name=row.strategy_name,
+        account_id=row.account_id,
+        symbols_json=list(row.symbols),
+        timeframe=row.timeframe,
+        status="ACTIVE",
+        signal_source=row.signal_source,
+        signal_source_type=row.signal_source_type,
+        signal_source_id=row.signal_source_id,
+        settings_json=dict(row.settings),
+    ).to_live_deployment()
+
+
+def _untradeable_reason(deployment: LiveDeploymentConfig | None, signal_source: str) -> str | None:
+    """The daemon's own untradeable answer for one deployment-shaped row.
+
+    ``internal`` is runner-gated, not listener-gated: the internal strategy
+    runner's ``internal_runner_untradeable_reason`` refines the source-level
+    answer so an opted-in row is not warned as never-traded (#429). Imported
+    lazily: it pulls the strategy engine in, which a sqlite-only diagnostic
+    should not pay for unless an internal row actually needs the answer.
+    """
+    reason = untradeable_signal_source_reason(signal_source)
+    if reason is None or deployment is None:
+        return reason
+    if normalize_signal_source(signal_source) != DEFAULT_SIGNAL_SOURCE:
+        return reason
+    from live_runner.internal_strategy_runner import internal_runner_untradeable_reason
+
+    return internal_runner_untradeable_reason(deployment)
+
+
+def _row_untradeable_reason(row: DbDeploymentRow, errors: list[str]) -> str | None:
+    """The row's untradeable reason, or ``None`` when the row cannot be rehydrated.
+
+    A stored row the daemon's own loader rejects is a preflight error, not a
+    reason to fall back to the source-level answer.
+    """
+    try:
+        row_config = _row_as_config(row)
+    except Exception as exc:  # except-kind: money-decision
+        errors.append(
+            f"DB deployment {row.label}: stored row cannot be rehydrated as a "
+            f"live deployment ({exc}); the daemon's stored-row loader would "
+            "reject it."
+        )
+        return None
+    return _untradeable_reason(row_config, row.signal_source)
 
 
 def _yaml_active_by_key(
@@ -282,20 +360,21 @@ def diff_db_and_yaml(
 
     for row in db_rows:
         errors.extend(_db_row_errors(row, db_account_ids))
-        reason = untradeable_signal_source_reason(row.signal_source)
+        reason = _row_untradeable_reason(row, errors)
         # The YAML twin already reports this row when *it* is the untradeable one
-        # (`_validate_deployments` warns for every ACTIVE non-Discord entry), so
-        # repeating it here would double-count. Silently skipping whenever a twin
-        # exists does not work: a Discord twin is tradeable, so the YAML check is
-        # quiet about it and this row's own untradeable value would go unreported.
+        # (`_validate_deployments` warns for every ACTIVE entry the runner does
+        # not cover), so repeating it here would double-count. Silently skipping
+        # whenever a twin exists does not work: a twin the runner covers is
+        # tradeable, so the YAML check is quiet about it and this row's own
+        # untradeable value would go unreported.
         yaml_twin = yaml_active.get(row.key)
         twin_is_untradeable = yaml_twin is not None and (
-            untradeable_signal_source_reason(yaml_twin.signal_source) is not None
+            _untradeable_reason(yaml_twin, yaml_twin.signal_source) is not None
         )
         if reason is not None and not twin_is_untradeable:
             warnings.append(
                 f"DB deployment {row.label}: {reason}; it will never trade. "
-                "Stop it or move it to a Discord signal source."
+                "Stop it or fix what the reason names."
             )
         if row.key in db_by_key:
             # Not cosmetic drift: the daemon dispatches every ACTIVE match, so this row submits

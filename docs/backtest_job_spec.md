@@ -1,0 +1,743 @@
+# Backtest job spec and `run_job` (#487)
+
+One versioned file describes a backtest — or a *set* of single jobs — and one
+entry point runs it, locally and in CI. This is the basis for running the
+platform's backtests (single runs, optimization grids, portfolios) on GitHub
+Actions (#470, #477).
+
+Implementation: `runner/job.py` (`JobSpec`, `expand_jobs`, `run_job`,
+`run_jobs`, `load_spec`, `manifest_sha256`, `verify_manifest_pin`).
+
+Every engine `BacktestConfig` — this entry point's, the legacy callers'
+(`runner.cli run`, the grid/matrix/walk-forward/optimizer cell runners) and
+the `scripts/` backtest utilities (`engine_equivalence`,
+`regenerate_backtests`, `overnight_strategy_discovery`,
+`intraday_volatility_breakout_audit/run_native_window`) — is
+built through the one shared request→config builder,
+`runner/run_request.py` (`EngineRunRequest`, `build_backtest_config`,
+`build_engine_run`), so "spec/request → engine config" has a single
+definition (#556). The optimizer and walk-forward window runs express each
+window as a single-job spec and build their config through the same
+spec→request function as `run_job` (`runner/job.py::job_engine_request`) —
+see "Optimizer and walk-forward windows" below. Routing the remaining entry
+points onto actual job sets (`expand_jobs`) is follow-up work.
+
+## Spec schema (version 1)
+
+```yaml
+version: 1
+strategy: intraday_volatility_breakout   # registered strategy only (see below)
+engine: platform                          # platform | mt5
+params: {lookback: 20}                    # mapping, or a LIST of mappings
+symbols: [EURUSD, XAUUSD]
+# omit symbols_mode or set "expand" → matrix default (one job per symbol);
+# "together" → all symbols inside ONE job (portfolio strategies, #556).
+# "expand" normalizes to None and stays out of the canonical payload, so
+# existing job digests remain stable.
+timeframes: [M15, H1]                     # platform, alias or file-token spellings
+range: {from: 2022-01-01, to: 2025-12-31} # inclusive bounds, from <= to
+data: {source: dukascopy, manifest_sha: <64-hex sha256>}
+fills: bid_ask                            # only accepted value
+```
+
+Optional execution fields (all default to the `runner.cli run` defaults):
+
+| field | meaning |
+| --- | --- |
+| `initial_capital` | starting equity (default 100000) |
+| `risk_per_trade_pct` | max loss per trade, fraction of equity |
+| `max_position_exposure_pct` | per-position notional cap, fraction of equity — one position's notional may reach equity × value (values > 1 are leverage, bounded by `max_leverage`); it is NOT a cap on total open risk — the aggregate open-risk ceiling is the separate `RiskConfig.max_total_exposure` (`docs/sizing-semantics.md`) |
+| `max_leverage` | max notional/equity |
+| `modeling_resolution` | intrabar modeling (`open_close` default; see `runner.engines.base::VALID_RESOLUTIONS`) |
+| `signal_exit_fill` | `next_open` (default on native) or `close` — the #153/#208 signal-exit fill convention; unset resolves to the engine's declared default via the shared builder |
+| `allow_fallback_stop` | risk-engine guard passthrough (`true` default when unset) |
+| `reject_missing_stop` | risk-engine guard passthrough (`false` default when unset) |
+| `require_explicit_column_roles` | column-role guard passthrough (`false` default when unset) |
+| `fixed_risk_max_total_exposure` | open-risk ceiling for fixed-risk sizing (fraction of equity); refused on any multi-symbol run |
+| `fixed_risk_max_positions` | max concurrent positions for fixed-risk sizing; same multi-symbol refusal |
+| `fees` | `"zero"` or `{rate, flat_per_trade}` — the #84 mandatory cost declaration |
+| `slippage`, `slippage_bps`, `slippage_default_bps` | the #130 fill-price model params |
+| `rules` | optional rule-set section — see "Rule sets" below (#431) |
+| `warmup_start` | optional ISO date before `range.from` that extends the loaded data window for indicator warmup; trading is still gated to `range.from`..`range.to` (same contract as `runner.cli --warmup-start`) |
+
+Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
+
+- `version` must be `1`; unknown keys are rejected so typos fail loudly.
+- `engine` accepts `platform` and `mt5`. `mt5` validates but `run_job`
+  raises `NotImplementedError` pointing at #477 — only the platform engine
+  (the registry's `native` adapter) runs today.
+- `fills` accepts only `bid_ask`, and `run_job` **enforces** it: canonical
+  OHLC is the bid series and buys fill at ask / sells at bid (#472), which
+  is only true on a two-sided frame. Before the engine runs, `run_job`
+  loads the job's frame through the same store path the engine uses and
+  refuses loudly (`JobSpecError`) when it carries no usable `ask_*` quote
+  columns — a single-price feed can never produce `bid_ask`-labelled
+  output. The realized per-symbol `price_basis` is recorded in the result
+  meta under `slippage.models` and copied into `stats.json` as
+  `price_basis`.
+- `range.from`/`range.to` accept either a whole date (`2024-01-01`) or an
+  ISO-8601 UTC datetime (`2024-01-01T13:30:00Z` or `+00:00`; a space
+  separator is also accepted) for sub-day windows — the shape the
+  optimizer/walk-forward train/test slices need
+  (#556). Date bounds are exactly `YYYY-MM-DD`: compact (`20240101`),
+  ISO-week and padded spellings are refused. Datetimes must carry an
+  explicit UTC designator: naive datetimes and non-UTC offsets are refused
+  at load. A date bound keeps its exact historical meaning (a date `to`
+  covers its whole day, end-of-day inclusive), its serialised form and its
+  job hash; a datetime bound is exact — a midnight datetime is an instant,
+  not a whole day, so write `YYYY-MM-DD` when the intent is a full day.
+  Bars are selected by their open `timestamp` within the inclusive window —
+  the same convention dates already use — so a datetime `to` of
+  `15:00:00Z` on H1 includes the bar that OPENS at 15:00 (it covers
+  15:00–16:00) and excludes the 16:00 bar. When `modeling_resolution`
+  loads a finer intrabar frame, that last base bar's sub-bars are loaded
+  through the bar's close rather than stopping at the `to` instant. Mixed
+  date/datetime bounds are allowed and ordered by instant; a window
+  that resolves to a single instant is refused (`attach_daily_equity`
+  needs a non-empty span). `warmup_start` stays a whole ISO date.
+- `symbols`/`timeframes` are non-empty lists; entries are normalized
+  (symbols uppercased, timeframes resolved to the execution vocabulary —
+  `M15`→`15m`, `H1`→`1h`; store-only `mn1` is refused) and deduplicated.
+  With `symbols_mode: together` the basket is additionally **sorted**, so
+  `[B, A]` and `[A, B]` are the same job (same dedupe key and output
+  digest).
+- `symbols_mode: together` with **more than one symbol refuses**
+  `fixed_risk_max_total_exposure`/`fixed_risk_max_positions`: each symbol
+  runs its own engine and `RiskEngine`, and the shared-equity replay
+  re-scales quantities without re-imposing an aggregate cap, so the
+  declared ceiling would apply per symbol rather than to the basket. Use
+  expand mode or drop the caps until an account-level cap exists (#556).
+  The same refusal is enforced for **every** multi-symbol run at the
+  shared request→config builder (`runner.run_request::build_backtest_config`),
+  so `runner.cli run --symbols A B` and any other entry point that carries
+  the caps refuses them the same way before the engine runs; a single
+  symbol keeps accepting them. `max_leverage` and
+  `max_position_exposure_pct` are not refused but are
+  likewise enforced **per symbol** in a together basket, not across it
+  (see `docs/sizing-semantics.md`, "Per symbol, not per account").
+- `rules.loss_breaker` with **more than one symbol needs
+  `symbols_mode: together`**: an expand-mode spec is refused, because its
+  one-symbol jobs would each measure the breaker against the full
+  `initial_capital` and under-trip once combined into a portfolio. A
+  `together` job gets the account scope on the shared-equity replay (see
+  "Account scope on multi-symbol runs" below).
+- `strategy` must resolve to a **registered strategy under `strategies/`**:
+  a registry slug/alias or the `strategies/<slug>/<slug>.py` folder
+  convention. Arbitrary `.py` paths are refused — spec content must never
+  name code outside the strategy tree. `mt5`/`reference`/`_template`/
+  `original_xlsx` auxiliary dirs are refused, and `signal_processor`
+  strategies are refused at run time, same as `runner.cli run`.
+- `data.source` + `data.manifest_sha` are **required**: the spec pins the
+  exact `manifest.json` content it was written against. `manifest_sha` is
+  the sha256 hex digest of the manifest file's bytes — compute it with
+  `python -m runner.job manifest-sha --source dukascopy`. The manifest
+  records rows, first/last timestamps and columns per file, so the pin
+  covers the whole source's declared shape (any dataset addition, removal
+  or re-declaration anywhere in the source changes the hash — a refresh of
+  an unrelated symbol invalidates every spec pinned to that source) but
+  NOT file contents: an in-place rewrite keeping rows, bounds and columns
+  identical passes the pin. A mismatch fails loudly
+  (`ManifestMismatchError`) before any engine work; there is no
+  "unpinned" mode, because an optional hash silently loses the check that
+  makes a CI run reproducible. `run_job` additionally refuses when the
+  dataset `find_dataset` selects is not under the named source (the
+  `data_source` filter also matches asset class/region), so the pin can
+  never be sidestepped onto unpinned data.
+- `fees`/`slippage*` map onto the same engine params `runner.cli`'s fee and
+  slippage flags produce; conflicting declarations (e.g. `slippage: none`
+  with `slippage_bps`) are rejected at load. Like the CLI flags, a declared
+  cost model is laid over strategy `STRATEGY_META.parameters` defaults, so
+  a strategy parameter can never silently override the spec's cost
+  declaration (spec wins).
+
+## Rule sets (`rules`)
+
+`rules` is an optional mapping on the spec — and on `EngineRunRequest` /
+`BacktestConfig` — that switches on maintainer-decided run rules without
+changing the engine's defaults — the shape #431 chose for live-parity and
+later prop-firm rules. Today only the job-spec entry points
+(`run_job`/`run_jobs`) forward it; the optimizer, walk-forward, grid,
+matrix, grid_tester and `runner.cli` builders do not yet — that wiring is
+follow-up work on #431. The model
+is `runner/engines/rules.py::BacktestRuleSet`; unknown rule names and
+unknown keys are rejected at load, same as every other spec field.
+
+```yaml
+rules:
+  broker_volume:
+    mode: refuse            # refuse | round_up
+    min_volume: 0.01        # optional override (default: instrument spec)
+    volume_step: 0.01       # optional override (default: instrument spec)
+  loss_breaker:
+    enabled: true           # default true; false observes but never refuses
+    daily_loss_fraction: 0.05    # live default
+    max_drawdown_fraction: 0.20  # live default
+    flatten_on_trip: false       # prop-firm extension, no live equivalent
+```
+
+`broker_volume` governs how the engine treats
+a risk-sized volume against the broker's volume grid:
+
+- `refuse` is **live parity**: the sized volume is floored onto the
+  volume step and an entry whose volume is below the minimum is
+  **skipped, not traded** — never rounded up. Live floors broker volume
+  units with its own `_floor_to_volume_step` inside
+  `live_runner/ctrader_adapter.py::_resolve_order_volume`; the parity is
+  the floor-then-refuse rule (the *backtest* engine floors the share
+  quantity with `shared.lot_grid::floor_qty_to_step`), not the same
+  function. Each
+  refusal is counted and reported as
+  `broker_volume_refusals` in `stats.json` / `result.stats`
+  (`runner/engines/contract.py::BROKER_VOLUME_REFUSALS_KEY`, summed
+  across symbols by `runner/engines/native_adapter.py`).
+- `round_up` reproduces the legacy raise-to-minimum semantics — the
+  `max(shares, min_lot)` raise every fixed-risk run applies today (the
+  pct path never had that raise; under a rule `round_up` raises there
+  too — see `docs/sizing-semantics.md`).
+
+The minimum and step resolve per symbol, in order: the rule's explicit
+`min_volume`/`volume_step` overrides → the MT5-verified instrument spec
+table in `runner/engines/rules.py::instrument_volume_spec` (exact symbol
+match only — today `EURUSD`, `USATECH.IDX`, `USA500.IDX`, values from the
+Dukascopy-demo MT5 tester specs) → the strategy's own
+`min_lot`/`lot_step` sizing parameters. There is deliberately NO
+asset-class fallback: an unverified "typical" grid would fake live
+parity, so every other symbol needs explicit overrides or strategy lot
+parameters. The spec table is also **lot-denominated only**: its values
+are lots under the MT5 tick convention, which the engine's fixed-risk
+branch produces only when `fixed_risk_amount` is configured AND the
+declared `tick_value`/`tick_size` pair yields
+`tick_value / tick_size == units_per_lot` (the symbol's contract size —
+`100000` for EURUSD, `1.0` for the index CFDs; see
+`runner/engines/rules.py::InstrumentVolumeSpec`). The pct path — and any
+run on the quantity-units bridge (`tick_size == tick_value == point`,
+`tools/mt5_ci/contract_specs.py`) or the default `1.0/1.0` pair — sizes
+in base units, where a 0.01-lot minimum would enforce nothing, so the
+table is suppressed and the run must carry explicit overrides or
+strategy lot parameters instead. On a lot-denominated run the pct path
+still applies the rule with the grid converted to base units by the
+same `tick_value / tick_size` factor (published as
+`pct_min_volume`/`pct_volume_step` in the result meta alongside the
+lot-denominated grid). `mode: "round_up"` additionally requires
+`min_volume` to be a whole multiple of `volume_step` — it books the
+minimum itself as a quantity, so an off-grid minimum would publish a
+volume the broker's grid cannot express (`refuse` only compares
+`volume < min` and is exempt).
+A rule that resolves only one of the two — or neither — is a
+configuration error raised at engine construction: live always has the
+pair, and a minimum without a step could book off-grid sizes live
+would floor. A ruled request on an engine
+that cannot apply rules (anything but `native` today) is refused by the
+shared config builder rather than silently ignored. The strategy's
+`max_lot` ceiling is still applied, but floored on the rule's grid — a
+`max_lot` below `volume_step` floors to 0 and the engine warns at
+startup.
+
+Only a real sub-minimum volume is refused and counted — the same
+post-cap check runs on both the fixed-risk and pct sizing paths: a
+positive post-cap size below the minimum, or a positive
+risk-accepted size the broker grid floored to 0. A RiskEngine rejection (`missing_stop`,
+`max_positions`, …) returns before the rule runs — `round_up` cannot
+resurrect it at the minimum and `refuse` does not count it — and a zero
+produced by the leverage/free-margin clamp is a margin rejection, not a
+broker-volume refusal. Every order's creation-time size is only an
+estimate priced at the signal bar's close — MARKET and pending orders
+are all re-sized at the fill price: the rule does not apply to the
+estimate, and binds at the fill re-size instead — so an estimate that
+would have been refused can no longer skip order creation. A fill-time
+refusal on a pending entry is counted **twice by design**: once in
+`broker_volume_refusals` and once in `pending_entry_orders.skipped` (the
+fill produced no trade); a MARKET fill-time drop is logged but not in
+the pending-entry stats. The
+resolved grid and its per-field provenance are published on
+`result.meta.data["rules"]["broker_volume"][symbol]` so two ruled runs
+are comparable from the result alone. When the run is not
+lot-denominated (`tick_value / tick_size` absent or equal to 1 — the
+quantity-units bridge) on a symbol whose lot differs from one base
+unit, the resolved grid applies verbatim in base units on every sizing
+path: the engine warns at startup and the meta entry carries
+`"unit_ambiguous": true`, because lot-convention values (e.g. a 0.01
+minimum) then enforce far less than the broker minimum while still
+claiming the broker grid. The warning is expected noise when
+base-unit overrides are deliberate — it fires on the unit convention,
+not on the values' provenance. Every ruled position also carries
+the applied grid on `trade.meta["broker_volume"]` (in the quantity's own
+unit): on a multi-symbol run the shared-equity replay re-scales
+percent-sized quantities by the running portfolio equity — a raw ratio
+that can land off the broker grid — so it re-floors the re-scaled volume
+onto the stamped grid. A `refuse`-mode trade that lands below the minimum
+after the re-scale is dropped (the broker never would have booked it —
+a non-positive re-scale on negative shared equity drops too) and counted
+on `meta.data["shared_equity"]["broker_volume_dropped"]` and, for
+multi-symbol ruled runs, `stats["broker_volume_dropped"]` — these drops
+are NOT in `broker_volume_refusals`, which only counts sizing-time
+refusals; `round_up` lifts a sub-minimum re-scaled volume to the minimum
+like the sizing path's pre-cap raise.
+
+`loss_breaker` replays the live loss breaker
+(`live_runner/loss_breaker.py`, state machine in
+`shared/loss_breaker.py`) inside the run. The engine observes its
+mark-to-market equity — the same equity the equity curve reports —
+twice per bar on the bar-close mark (once after the bar's fills and
+fill-bar stop check, before new entries are decided, and once at the
+close), and applies live's two breakers:
+
+- `daily_loss_fraction` (default `0.05`): equity down this fraction of
+  the start-of-day equity. "Start of day" is the last equity observed
+  before the UTC day boundary; the first observation of the new day
+  re-bases to it and clears the daily latch.
+- `max_drawdown_fraction` (default `0.20`): equity down this fraction
+  from the peak equity ever observed. The latch never resets inside a
+  run — live clears it only via the operator `reset-drawdown` command,
+  which a backtest has no equivalent of.
+
+A breach refuses NEW entries only — exits are never blocked; on a NEW
+latch every pending entry order still resting is cancelled — live now
+cancels resting pending entries on a breaker trip and on PAUSED — while
+positions stay open. Because the
+observation runs after the bar's fills, an order that triggered on the
+trip bar keeps its fill — live's fills likewise precede the poll that
+trips — and only what is still resting afterwards is dropped. Breach
+latches,
+refusals and the resolved limits are reported as `loss_breaker_trips` /
+`loss_breaker_refused_entries` in `stats.json` / `result.stats`
+(`runner/engines/contract.py` keys, published only when the rule is
+configured) and
+`result.meta.data["rules"]["loss_breaker"][symbol]`, published only when
+the rule is configured — including `enabled: false`, which observes the
+equity series but never refuses (live always observes its account scope
+even when the breaker is disabled).
+
+### Account scope on multi-symbol runs (#603)
+
+Live gates an entry when EITHER scope breaches — the account scope
+(`account:<id>`, broker account equity including unrealized) or the
+deployment scope (one strategy's P&L across all its symbols). A
+multi-symbol backtest is ONE deployment on one account, so both scopes
+measure the same portfolio curve. A multi-symbol `BacktestConfig` run
+through `NativeAdapter` therefore gates on that curve only: the adapter
+evaluates the account scope on the shared-equity replay, and each
+symbol's engine does NOT gate on its own per-symbol series — one
+symbol's loss that another symbol offsets trips neither live scope
+(#634 B1). The account curve is the same portfolio mark-to-market
+curve the run's reporting equity uses, replayed through the same
+`shared/loss_breaker.py` state machine
+(`runner/engines/account_loss_breaker.py::build_account_loss_breaker_schedule`).
+
+The account equity only exists once every symbol's trades are known, so
+the adapter iterates engine passes: a probe pass runs ungated, the
+shared-equity replay builds the account schedule, and the engines re-run
+with that gate injected until the gate's decisions on the run's own bar
+timelines reproduce themselves (a fixed point). The iteration is causal,
+so consecutive passes agree for strictly longer each pass
+(`runner/engines/account_loss_breaker.py::first_gating_divergence`) —
+nothing a gate decision at bar T causes is observed at T: an allowed
+entry fills at T+1 at the earliest, and a `flatten_on_trip` close runs
+at the END of bar T — after the bar's own signal/level exits, so it never
+replaces one — judged on the pre-flatten mark, its costs (like the
+end-of-data close's) observed just after T
+(`runner/engines/account_loss_breaker.py::_post_flatten_exit_legs`) and
+credited to shared equity only after every entry filled at T's open
+(`runner/engines/_shared.py::POST_OBSERVATION_EXIT_REASONS`), so it
+cannot re-size them; the
+pass count grows with the number of latches that move later trades (a
+month of frequent daily latches can take six or more passes). A pass
+whose divergence from the previous one does not move later is a hard
+error, not a last-pass fallback: there is no self-consistent result to
+report. A probe whose schedule never refuses and never latches is
+already the fixed point and costs no second pass. On each bar an engine maps to the
+freshest account observation at or before it — live's gate reads the
+latest equity, never a future one — and a new account latch cancels that
+symbol's resting pending entries and, under `flatten_on_trip`, closes
+its positions at the end of that symbol's first bar at/after the latch
+(after the bar's own exits). The entry gate on that bar already refuses.
+
+The account scope publishes under the same rule name at
+`result.meta.data["rules"]["loss_breaker"]["account"]` (resolved limits,
+`flatten_on_trip`, `trips`) next to the per-symbol entries, which carry
+`scope: "account"` (their limits are evaluated on the account curve
+only). `loss_breaker_trips` in `result.stats` is the account scope's
+latch count, counted ONCE — the scope is account-wide, so counting it
+per engine would multiply by the symbol count.
+`loss_breaker_refused_entries` sums the account gate's refused entry
+attempts across all symbols. Single-symbol runs keep the per-engine path
+only: there the engine's own curve IS the account curve.
+
+On a `JobSpec`, `symbols_mode: together` keeps the basket in ONE
+multi-symbol run, so a ruled `together` job gets the account scope above.
+An expand-mode spec with more than one symbol and `rules.loss_breaker` is
+refused (`runner/job.py::JobSpec._loss_breaker_needs_one_account`, message
+`runner/engines/contract.py::LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE`):
+its one-symbol jobs would each measure the breaker against the full
+`initial_capital`, and a portfolio built from them
+(`runner/portfolio_optimizer.py::optimize_portfolio_job_specs`) would
+never see the account trip. A bare multi-symbol `TradeEngine`
+constructed without the adapter is refused too
+(`runner/engine_pkg/trading_engine.py::TradeEngine._resolve_loss_breaker_rule`,
+message `runner/engines/contract.py::LOSS_BREAKER_SINGLE_SYMBOL_MESSAGE`)
+— one engine cannot see the account curve, so it must not pretend to.
+
+Documented approximations vs live:
+
+- **Bar granularity.** Live's entry gate observes the freshest broker
+  equity; the backtest observes the current bar's mark-to-market after
+  the bar's fills and fill-bar stop check but before new entries are
+  decided, so the gate sees equity through the entry bar's own close —
+  at least as strict as live at bar close for entries decided on that
+  bar. What remains approximate is INTRABAR: live polls balance
+  continuously inside the bar, so a loss that develops and recovers
+  within one bar — or a trough below the limit that the close does not
+  show — is never observed, and this approximation can be **lenient**
+  there even though the bar-close gate itself is conservative. Each bar
+  is observed twice on the same timestamp (post-fill and end-of-bar);
+  on the first bar of a new UTC day the start-of-day re-base uses the
+  last bar-close mark before the boundary (the previous bar's end-of-bar
+  equity) — live would use its last intraday poll before midnight,
+  which differs only by the move between that bar's close and the poll.
+- **Scope.** Live gates per account AND per deployment; a backtest run
+  is one deployment on one account, so both are the same curve — on a
+  multi-symbol run the shared-equity replay's mark-to-market curve (one
+  observation per bar timestamp, built from the run's own replayed
+  trades). What stays approximate is the BASIS: the
+  account curve values positions at bar closes through
+  `runner/engines/mtm_equity.py::build_mark_to_market_curve` (unthinned —
+  the reporting thinning would drop flat-at-peak points whose timestamps
+  carry the UTC-day boundaries the daily breaker re-bases on), where
+  live's account equity is the broker's own balance-plus-unrealized.
+- **Unusable equity.** Live skips the observation on non-positive or
+  non-finite equity and the entry gate fails closed; the backtest does
+  the same per bar — entries are refused while the latest mark is
+  unusable, and a later usable bar clears it.
+
+`flatten_on_trip` (default `false`) is the prop-firm extension live does
+not have: on a NEW breach latch every open position — including one a
+MARKET order opened at this bar's open, before the latch was observed —
+is closed at that bar's close (`exit_reason="loss_breaker"`) and every
+entry order still resting is dropped. `false` keeps live semantics
+exactly: entries blocked, everything else untouched.
+
+**Default is unchanged**: with no `rules` section the engine behaves
+exactly as before this field existed — no grid floor, no minimum raise
+beyond the strategy's `min_lot`, no refusals, and no loss-breaker
+observation at all (results stay byte-identical, stats keys included).
+
+## Optimizer and walk-forward windows (#556)
+
+The optimizer (`runner/optimizer.py`: train trials, validation runs, the
+test-holdout run and the risk-parity holdout run) and the walk-forward runner
+(`runner/walkforward.py::_run_fold_backtest`: every IS and OOS fold) run
+hundreds of *window runs* per study. They go through the job spec in
+`runner/job_trials.py::route_window_config`:
+
+1. the window (symbol, timeframe, `range`, sizing, parameters) is expressed as a
+   single-job `JobSpec`, with sub-day train/validation/test/fold boundaries in
+   the datetime `range` form (#637);
+2. the engine config is built by `runner/job.py::job_engine_request` +
+   `runner/run_request.py::build_backtest_config` — the exact function pair
+   `run_job` builds from (`tests/test_job_spec_window_routing.py` spies both
+   callers);
+3. the caller then runs the engine and its **own** stats pipeline on that
+   config, exactly as before.
+
+A window run deliberately does **not** call `run_job`: it needs the result in
+memory, not a result directory, and `run_job`'s `attach_daily_equity` +
+canonical-stats pipeline publishes a superset of the stats the optimizer and
+walk-forward store (extra `daily_returns`, `daily_return_count`, `price_basis`
+keys) — routing trials through it would change every persisted trial table
+and add ~12 % wall time per run (0.62 s vs 0.56 s per window on a synthetic
+hourly benchmark). Results are byte-identical to the pre-routing construction:
+`tests/test_job_spec_window_routing.py` runs an optimizer study and a
+walk-forward run with sub-day boundaries both ways
+(`runner.job_trials.ROUTING_ENABLED` on/off) and compares trades, equity
+curves and stats exactly.
+
+The data pin of a window spec (`data.source`, `data.manifest_sha`) is derived
+from the store the run reads (hash cached on the manifest's mtime/size), not
+supplied from outside, so it documents the run rather than gating it.
+
+**Fallback, never silent.** A window the spec cannot express keeps the legacy
+`EngineRunRequest` build, is counted in the result payload's `job_routing`
+block (`{"job_spec": n, "legacy": m, "fallback_reasons": {reason: count}}`,
+on the optimizer result and the walk-forward report) and logged once per
+reason at WARNING; a fallback caused by a routing or builder bug logs at
+ERROR with its traceback every time it happens. Reasons (`runner/job_trials.py`):
+
+| reason | when |
+| --- | --- |
+| `routing_disabled` | `ROUTING_ENABLED` is off (differential tests, escape hatch) |
+| `engine_not_expressible` | anything but the native adapter |
+| `symbols_not_single` | a multi-symbol window (a spec expands to one-symbol jobs; the shared-account `symbols_mode: together` form is #608) |
+| `engine_knob_not_in_spec` | `allow_fallback_stop` off, `reject_missing_stop`, `require_explicit_column_roles`, `fixed_risk_*`, or a `data_source` the spec has no field for |
+| `strategy_unresolvable` | the strategy file is not a registered strategy under `strategies/` (or its slug resolves to another file) |
+| `data_shape` | no dataset, datasets under several sources, the pinned source selecting a different file than the unfiltered lookup (base or intrabar timeframe), or a single-price frame (`fills: bid_ask` cannot be honoured) |
+| `store_fault` | a store/manifest/frame read raised (`OSError`/`ValueError`); the legacy path reports its own error. Any other exception type is a routing bug: still marked, but logged at ERROR with its traceback |
+| `spec_invalid` | the assembled spec failed validation (e.g. a naive or non-UTC window bound). A valid spec the shared builder then refuses is a builder bug: logged at ERROR with its traceback |
+| `request_not_canonical` | the spec cannot reproduce the request's own spelling of a carried field (`eurusd` symbol, a `...Z` window bound, a `strategy_name` that is not the registry slug), or drops one — `runner/job_trials.py::_not_echoed` compares every `EngineRunRequest` field the spec carries, so the routed config can never differ from the legacy one by spelling or by a dropped field |
+
+`tests/test_job_spec_window_routing.py::test_every_engine_run_request_field_is_carried_or_falls_back`
+walks every `EngineRunRequest` field and fails until a newly added field is
+classified as carried by the spec or as a fallback knob;
+`...::test_routed_config_equals_legacy_with_every_knob_non_default` compares the
+routed and legacy configs field by field with every spec-carried knob off its
+default. `active_routing_payload()` raises outside a
+`runner/job_trials.py::routing_ledger` block instead of publishing zero counts.
+
+A request the legacy builder refuses (unknown engine, `signal_exit_fill:
+open`, a timeframe outside the vocabulary) still fails with the legacy
+builder's error — routing never rescues a malformed request.
+
+## Expansion: spec → single jobs
+
+`expand_jobs(spec)` (`runner/job.py::expand_jobs`) produces the job list:
+params sets (outermost) × symbols × timeframes, deduplicated on
+`(symbol(s), timeframe, params)`. Each returned spec has exactly one
+symbol group, one timeframe and one params mapping.
+
+- By default every symbol becomes its own single-symbol job. A portfolio
+  strategy that trades a basket in ONE engine run (e.g. the risk-parity
+  strategies) sets `symbols_mode: together`: the whole `symbols` list
+  stays inside each expanded job and `run_job` passes it to the engine
+  as one multi-symbol `BacktestConfig`. `params` and `timeframes` still
+  expand; only the symbol axis collapses. Unset/`expand` keeps the
+  historical matrix semantics, and old specs' output-dir digests are
+  unchanged because unset optional fields stay out of the canonical
+  payload.
+- `params` as a **list of mappings** is how optimization grids are
+  expressed: every param set becomes its own job through the same
+  `run_job` entry point — no optimizer rewiring needed (#487 notes this as
+  the job-set mechanism; the portfolio side is wired — see
+  `runner/portfolio_optimizer.py::optimize_portfolio_job_specs`).
+- A portfolio run is a *set of specs*: pass several spec files to the CLI
+  (or a list to `run_jobs`); each expands and runs independently.
+  `optimize_portfolio_job_specs` runs that set through `run_jobs` and
+  feeds each job's persisted `result.json` equity curve into the weight
+  search, so a portfolio can be authored entirely as job specs (#556).
+- An explicit `runs:` list (per-pair symbol/timeframe combos like
+  `parity.yaml`) is a planned non-breaking extension — the matrix shape
+  does not preclude it, but it is not built yet.
+
+## `run_job(spec, out_dir)`
+
+`runner/job.py::run_job` accepts any `JobSpec` but requires it to expand to
+exactly one job (use `run_jobs`/`expand_jobs` for sets). It:
+
+1. Rejects `engine: mt5` (`NotImplementedError`, #477).
+2. Verifies `data.manifest_sha` against
+   `<data_root>/ohlcv/<source>/manifest.json` and checks the pinned source
+   actually declares the dataset for every symbol in the job (a
+   `symbols_mode: together` basket probes each member).
+3. Resolves `strategy` (registry slug/alias or
+   `strategies/<slug>/<slug>.py` folder convention only — arbitrary `.py`
+   paths are refused; `mt5`/`reference`/`_template`/`original_xlsx`
+   auxiliary dirs are refused) and refuses `signal_processor` strategies,
+   same as `runner.cli run`. Before that, `fills: bid_ask` is enforced: the
+   job's frame is loaded through `shared.ohlcv_store` and a frame without
+   usable `ask_*` quote columns fails loudly instead of degrading to
+   single-price fills.
+4. Runs the native engine through `runner.engines.registry::get_engine`
+   with the same `BacktestConfig` fields and post-run meta contract as
+   `runner.cli cmd_run` (`pnl_basis`, `slippage`, `risk_config`,
+   `execution_context`, universe provenance, daily equity, canonical
+   stats), then writes the output contract below.
+
+`run_jobs(specs, out_dir)` expands every spec and runs each job;
+`summary.json` at `out_dir` indexes the set.
+
+## Output contract
+
+Each job writes into `out_dir/<strategy>__<SYMBOL[_SYMBOL...]>__<TF_TOKEN>__<digest16>/`
+(``symbols_mode: together`` joins the basket with ``_``, or writes
+``<FIRST>_and_<N>_more`` once the joined token passes 120 characters so the
+name stays under NAME_MAX; digest covers the
+full single-job spec, so different params/ranges never collide). All artifacts are written atomically
+(`shared.atomic_io::write_parquet_atomically` / `write_text_atomically`),
+so a crash mid-write never leaves a partial file behind.
+
+- `trades.parquet` — one row per trade: `trade_id`, `symbol`, `direction`
+  (`LONG`/`SHORT`), `entry_time`, `entry_price`, `quantity`, `exit_time`,
+  `exit_price` (quantity-weighted mean of exit legs), `exit_count`, `pnl`
+  (gross), `net_pnl`, `fees`, `exit_reason`, `holding_bars`. Timestamps are
+  UTC. Partial exits collapse into the aggregate row; per-leg detail stays
+  in `result.json`.
+- `stats.json` — the canonical stats dict (`runner.stats::compute_stats`
+  output merged over engine stats): `total_trades`, `winners`, `losers`,
+  `win_rate`, `profit_factor`, `total_pnl` (net of fees), `avg_winner`,
+  `avg_loser`, `max_drawdown_pct`, `sharpe_ratio`, `sortino_ratio`,
+  `calmar_ratio`, `cagr`, `total_return`, `psr`, `p_value`, plus
+  `undefined_metrics` naming anything unmeasurable. `price_basis` records
+  the realized per-symbol fill basis (`{"<SYMBOL>": "bid_ask"}`) copied from
+  the engine's slippage-model record — with `fills: bid_ask` enforced it is
+  always `bid_ask`, and it is written so the claim is verifiable.
+- `result.json` — the full `BacktestResult` (`shared.models::BacktestResult`),
+  including the mark-to-market equity curve, meta and `job_spec` echo.
+- `job.json` — the resolved single-job spec that produced the directory.
+- `summary.json` (output root only) — `run_status` (`completed`/`failed`),
+  per-job directory, symbol (the first), `symbols` (the whole list, one
+  entry in expand mode), timeframe, engine, fills, realized
+  `price_basis`, trade count and stats for the whole set. Jobs that
+  succeeded before a failure are listed under `jobs`; the job that raised
+  is listed under `failed_jobs` with its error — the file is written even
+  when the set aborts, so a partial result tree is never left unindexed.
+  `run_jobs` deduplicates jobs on their full canonical payload across all
+  input specs: two specs expanding to an identical single job run once.
+
+Grid/matrix cell artifacts are a special case: a cell routed through
+`run_job` persists this same `result.json` shape, so its `meta.data`
+carries strictly MORE provenance keys than a legacy-path cell artifact —
+`pnl_basis`, `risk_config`, `execution_context`, `job_spec` (with the
+`manifest_sha_scope` note) and universe provenance. Cell consumers must
+not assume key-set equality across routed and legacy cells in one grid;
+the venue-context keys inside `execution_context` are stripped before
+the cell's stats are computed so both paths annualise identically.
+
+This holds for in-process grids only. A `--subprocess` cell runs through
+`runner.cli`, which writes `execution_context` under the full CLI
+persisted-meta contract — venue keys (`data_dir`, `data_source`) intact,
+no strip is applied — so a subprocess cell annualises Sharpe/Sortino
+under the manifest asset class where a routed in-process cell falls back
+to the symbol-shape heuristics the legacy path uses. Such cells are
+stamped `subprocess_unpinned` (below), so a consumer can tell them
+apart; #596 tracks the deliberate reconciliation.
+
+Routing provenance is what lets a grid summary count its unpinned
+cells: `pin_fallback`, `spec_inexpressible` (with the reason the spec
+refused — `store_fault`, `data_shape`, `engine_not_expressible`,
+`strategy_unresolvable`, `window_unparseable` or `spec_invalid` — on
+`spec_inexpressible_reason`) and `subprocess_unpinned` are stamped on
+the cell row AND the artifact. A `--resume`d artifact carrying none of
+them and no `job_spec` predates routing: it ran with no manifest pin
+and no `fills: bid_ask` enforcement, so the reused row is stamped
+`reused_unpinned` (and the artifact re-stamped) and the grid summary
+counts it under `reused_unpinned_cells` rather than reporting the
+cell as pinned.
+
+## Viewer dispatch (#556)
+
+`POST /api/backtests/run` (`viewer/routers/backtests.py::run_backtest`) still spawns a
+child process per request — task bookkeeping, the stdout watchdog and the
+`PROGRESS:`/`Saved to:` contract are unchanged — but the child command is
+now chosen per request:
+
+- `runner/job_viewer.py::viewer_job_spec` is the expressibility gate. When
+  the request maps onto a spec without changing semantics — native engine,
+  exactly one symbol, explicit `start`/`end`, a registry strategy, and an
+  OHLCV source whose two-sided frame the pinned manifest covers — the
+  viewer writes the spec to a temp file and runs
+  `python -m runner.job_viewer run --spec <file> --name <slug> --data-dir
+  <dir> --backtests-dir <dir> --strategies-dir <dir> --progress-stdout`.
+  The child calls `runner.job.run_job` (with a `progress_callback` added
+  for this path) and then persists the same artifact contract
+  `runner.cli run` produces: `<name>_<ts>.trades.json` under
+  `BACKTESTS_DIR`, a best-effort SQLite row, and the `Saved to:` log line
+  the viewer parses for `backtest_id`.
+- Everything else keeps `python -m runner.cli run`. The gate declines
+  *closed*: multi-symbol requests (a spec expands symbols into separate
+  single-capital jobs — not the shared-capital run requested), non-native
+  engines, empty/auto-detected dates, a non-empty `data_source` (the `run`
+  subcommand has no such flag), single-price feeds (`fills: bid_ask` is
+  enforced, never degraded), non-registry strategy paths, signal
+  processors, and any value `JobSpec` validation rejects. Cost
+  declarations keep riding inside `parameters` verbatim on both paths —
+  `BacktestRunRequest` carries no dedicated fee/slippage fields.
+
+## CLI
+
+```bash
+python -m runner.job run --spec job.yaml --out DIR [--data-dir DIR]
+                          [--strategies-dir DIR] [--spec job2.yaml ...]
+python -m runner.job expand --spec job.yaml   # JSON list of single jobs
+python -m runner.job manifest-sha --source dukascopy [--data-dir DIR]
+```
+
+`--spec` is repeatable: several specs form one job set (the portfolio
+shape). `--data-dir` overrides the OHLCV root (default `DATA_DIR`); data is
+read only through `shared.ohlcv_store` — nothing downloads.
+
+## Running on GitHub Actions
+
+`.github/workflows/backtest-job.yml` runs a spec through the same
+`runner.job run` entry point on a GitHub runner (#556). It is
+`workflow_dispatch`-only: the `spec` input takes **inline YAML/JSON** or a
+**path to a spec file committed on the dispatched ref**
+(`scripts/ci/backtest_job_inputs.py::materialize_spec_input` resolves both —
+the path must stay inside the checkout, and an inline spec is written to
+`job-spec.yaml`). The workflow then:
+
+1. Validates the spec through `runner.job` and derives the fetch plan —
+   the spec's own `symbols`, `timeframes` and `data.source`, nothing more.
+2. Syncs exactly those `(symbol, timeframe)` slices plus `manifest.json`
+   from the `tp-ohlcv` R2 mirror via `.github/actions/fetch-ohlcv`, read-only,
+   with the same `cloudflare_r2` environment secrets as the parity
+   workflows. Because the full source manifest is downloaded, the spec's
+   `data.manifest_sha` pin verifies exactly as it does locally — a partial
+   sync cannot weaken it.
+3. Runs `python -m runner.job run --spec <spec> --out backtest-results
+   --data-dir <synced root>`.
+4. Rebuilds every artifact to the public allow-list
+   (`scripts/ci/sanitize_backtest_results.py`) — the artifact is public,
+   so nothing per-bar or strategy-controlled may ship.
+5. Uploads `backtest-results` as the `backtest-job-results` artifact,
+   `if: always() && steps.sanitize.outcome == 'success'` so a failed job
+   set still yields its `failed_jobs` summary but a failed sanitize
+   never ships the unsanitized tree. OHLCV data, secrets and env are
+   never uploaded — the repository is public.
+
+**Artifact contents.** Each job directory carries `trades.parquet`,
+`stats.json`, `job.json` and a rebuilt `result.json`; the output root
+carries `summary.json`. The sanitizer is an allow-list — files are
+constructed, not filtered — so a `BacktestResult` field added later is
+dropped by default until reviewed. Exactly what ships:
+
+- `job.json` and `trades.parquet` are untouched (the resolved spec echo
+  and the trades list).
+- `result.json` keeps only `trades`, scalar `stats` (plus the bounded
+  provenance keys `undefined_metrics`/`price_basis`), and — for intraday
+  spec timeframes only — `daily_equity_curve`, the DAILY series promoted
+  from `meta.data.daily_equity_curve`. The per-bar `equity_curve`,
+  `drawings`, `indicators`, `meta`, `equity_evidence_status` and every
+  unknown key are dropped. On a `1d`/`1w` spec "daily" IS per-bar, so
+  `daily_returns`/`daily_equity_curve` are dropped there too — the
+  timeframe comes from the sibling `job.json` and anything unrecognised
+  fails closed.
+- `stats.json` and each `summary.json` `jobs[]` entry's `stats` get the
+  same stats filter (`daily_returns` only for intraday specs).
+
+**Runner selection** follows the maintainer decision on #556: hosted
+runners for now, self-hosted later. The job runs on
+`${{ vars.BACKTEST_RUNNER || 'ubuntu-latest' }}` — to move to a
+self-hosted runner, set the repository variable `BACKTEST_RUNNER`
+(Settings → Secrets and variables → Actions → Variables) to the runner
+label; no workflow edit needed. `ubuntu-latest` stays the default until
+then.
+
+**Dispatching from a checkout** — `scripts/dispatch_backtest_job.py`
+validates the spec locally first (a spec that would fail on the runner
+fails here for free), then runs `gh workflow run` with a random
+`correlation_id`, waits for the run whose `run-name` carries that id —
+never "the newest unseen run", so a concurrent dispatch of the same
+workflow cannot be mistaken for ours — watches it and downloads the
+artifact into the same layout `run_job` writes locally
+(`<DATA_DIR>/backtest_jobs/<spec-name>` by default — inline specs get an
+`inline-spec-<hash>` name so different specs never share a directory — or
+`--out DIR`). `--out` must be empty or absent: a non-empty directory is
+refused before anything is dispatched, so stale job directories can never
+merge with a fresh download. A
+failed run still uploads its partial tree (the upload is gated on the
+sanitize step succeeding), so the script
+downloads it, prints the `failed_jobs` summary and exits non-zero; every
+downloaded `job.json` is verified against the dispatched spec inside the
+download temp dir — before anything is copied into `--out` — and a
+mismatch fails loudly leaving the destination untouched.
+
+```bash
+python -m scripts.dispatch_backtest_job --spec specs/my_job.yaml
+python -m scripts.dispatch_backtest_job --spec '{"version": 1, ...}' --ref my-branch
+```
+
+A `--spec` file is read and dispatched *inline*, so it does not need to be
+committed; a committed path can also be typed into the workflow_dispatch
+`spec` box directly. `workflow_dispatch` requires the workflow file on the
+default branch, so the workflow is dispatchable only after this lands on
+`main`; `--ref` selects which ref's workflow file and code run.
+
+The R2 sync in CI is described in `docs/DATA_SOURCES.md` "R2 sync in CI".

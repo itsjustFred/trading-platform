@@ -13,7 +13,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from shared.models import LiveExecution, LiveSignal
+from shared.models import LiveExecution
+from tests.builders import make_live_signal
 
 BASE_TS = datetime(2026, 1, 5, 14, 30, tzinfo=timezone.utc)
 
@@ -33,7 +34,7 @@ def _save_signal(
     merged = {"idempotency_key": uuid.uuid4().hex, **(metadata or {})}
     if broker_order_id:
         merged["broker_order_id"] = broker_order_id
-    signal = LiveSignal(
+    signal = make_live_signal(
         id=uuid.uuid4(),
         deployment_id=deployment_id,
         symbol=symbol,
@@ -214,7 +215,7 @@ def test_short_entries_count_and_reduce(isolated_db) -> None:
 def test_exit_fill_tolerance_boundary(isolated_db) -> None:
     """A residual at or below ``_EXIT_FILL_TOLERANCE`` does not count; one
     share above it does."""
-    from shared.database import _EXIT_FILL_TOLERANCE
+    from live_runner.ledger.store import _EXIT_FILL_TOLERANCE
     from tests.conftest import seed_live_deployments
 
     database, _engine, _data_dir = isolated_db
@@ -688,3 +689,68 @@ def test_unfilled_entry_refs_can_be_narrowed_to_one_symbol(isolated_db) -> None:
     assert msft not in aapl_refs
     assert "bo-msft" not in aapl_refs
     assert aapl_refs < all_refs
+
+
+def _pending_entry(
+    database, deployment_id: str, *, symbol="AAPL", action="buy",
+    requested_qty=10.0, filled_qty=None, broker_order_id="pend-bo",
+    timestamp=None,
+) -> str:
+    return _save_signal(
+        database,
+        deployment_id=deployment_id,
+        symbol=symbol,
+        action=action,
+        filled_qty=filled_qty,
+        broker_order_id=broker_order_id,
+        timestamp=timestamp,
+        metadata={
+            "qty": requested_qty,
+            "explicit_qty": requested_qty,
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 99.0,
+        },
+    )
+
+
+def test_pending_entry_exactly_at_fill_tolerance_is_not_listed(isolated_db) -> None:
+    """Mutation guard (#562): a pending whose persisted fills reach
+    ``requested - _EXIT_FILL_TOLERANCE`` has no quantity outstanding — the
+    ``<`` comparison must drop it, a ``<=`` would keep a dead row listed
+    forever."""
+    from live_runner.ledger.store import (
+        _EXIT_FILL_TOLERANCE,
+        list_live_deployment_pending_entry_orders,
+    )
+    from tests.conftest import seed_live_deployments
+
+    database, _engine, _dir = isolated_db
+    deployment_id = str(uuid.uuid4())
+    seed_live_deployments(database, [deployment_id])
+    _pending_entry(
+        database,
+        deployment_id,
+        requested_qty=10.0,
+        filled_qty=10.0 - _EXIT_FILL_TOLERANCE,
+    )
+
+    assert list_live_deployment_pending_entry_orders(deployment_id) == []
+
+
+def test_plain_entry_is_not_listed_as_a_pending(isolated_db) -> None:
+    """Mutation guard (#562): ``list_live_deployment_pending_entry_orders``
+    must keep its ``pending_entry_order_type`` filter — a plain unfilled
+    market entry is not a resting pending and must not feed the expiry or
+    supersede sweeps."""
+    from live_runner.ledger.store import list_live_deployment_pending_entry_orders
+    from tests.conftest import seed_live_deployments
+
+    database, _engine, _dir = isolated_db
+    deployment_id = str(uuid.uuid4())
+    seed_live_deployments(database, [deployment_id])
+    _entry(database, deployment_id, broker_order_id="mkt-bo")  # no fills, market
+    _pending_entry(database, deployment_id, broker_order_id="pend-bo")
+
+    orders = list_live_deployment_pending_entry_orders(deployment_id)
+
+    assert [order.broker_order_id for order in orders] == ["pend-bo"]

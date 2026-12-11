@@ -19,11 +19,13 @@ from typing import Any
 
 import pytest
 
+import viewer.routers.live
+from shared.db import core as _db_core
 from shared.models import LiveExecution
 
 
 def _deployment(database: Any, deployment_id: str = "dep-delete") -> str:
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         if session.get(database.LiveAccountModel, "acct-delete") is None:
             session.add(
                 database.LiveAccountModel(id="acct-delete", broker="fixture", name="acct-delete")
@@ -44,7 +46,7 @@ def _deployment(database: Any, deployment_id: str = "dep-delete") -> str:
 
 def _signal(database: Any, deployment_id: str) -> uuid.UUID:
     signal_id = uuid.uuid4()
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveSignalModel(
                 id=str(signal_id),
@@ -76,14 +78,14 @@ def _execution(database: Any, signal_id: uuid.UUID) -> None:
 
 
 def _deployment_exists(database: Any, deployment_id: str) -> bool:
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         return session.get(database.LiveDeploymentModel, deployment_id) is not None
 
 
 def test_a_deployment_without_history_is_deleted(isolated_db) -> None:
     """The ordinary case must keep working, and keep reporting True."""
     database, _engine, _data_dir = isolated_db
-    database.init_db()
+    _db_core.init_db()
     deployment_id = _deployment(database)
 
     assert database.delete_live_deployment(deployment_id) is True
@@ -92,7 +94,7 @@ def test_a_deployment_without_history_is_deleted(isolated_db) -> None:
 
 def test_an_absent_deployment_reports_false(isolated_db) -> None:
     database, _engine, _data_dir = isolated_db
-    database.init_db()
+    _db_core.init_db()
 
     assert database.delete_live_deployment("never-existed") is False
 
@@ -107,7 +109,7 @@ def test_a_blank_id_is_refused_without_touching_the_database(isolated_db) -> Non
     blank id is not resolved to it.
     """
     database, _engine, _data_dir = isolated_db
-    database.init_db()
+    _db_core.init_db()
     deployment_id = _deployment(database)
 
     for blank in ("", "   ", None):
@@ -120,7 +122,7 @@ def test_a_blank_id_is_refused_without_touching_the_database(isolated_db) -> Non
 def test_a_deployment_with_signals_refuses_with_a_typed_error(isolated_db) -> None:
     """The regression: no `IntegrityError` escapes, and nothing is half-deleted."""
     database, _engine, _data_dir = isolated_db
-    database.init_db()
+    _db_core.init_db()
     deployment_id = _deployment(database)
     _signal(database, deployment_id)
 
@@ -142,7 +144,7 @@ def test_a_deployment_with_signals_refuses_with_a_typed_error(isolated_db) -> No
 def test_the_execution_count_is_reported_too(isolated_db) -> None:
     """The message has to say what would be destroyed, not just that something would."""
     database, _engine, _data_dir = isolated_db
-    database.init_db()
+    _db_core.init_db()
     deployment_id = _deployment(database)
     signal_id = _signal(database, deployment_id)
     _execution(database, signal_id)
@@ -162,12 +164,12 @@ def test_the_refusal_does_not_depend_on_the_foreign_key_being_present(isolated_d
     orphaned signals behind - the exact state the migration exists to remove.
     """
     database, engine, _data_dir = isolated_db
-    database.init_db()
+    _db_core.init_db()
     deployment_id = _deployment(database)
     _signal(database, deployment_id)
 
     with engine.begin() as connection:
-        database.event.remove(engine, "connect", database._configure_sqlite_connection)
+        _db_core.event.remove(engine, "connect", _db_core._configure_sqlite_connection)
         connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
         connection.exec_driver_sql("ALTER TABLE live_signals RENAME TO live_signals__no_fk")
         connection.exec_driver_sql(
@@ -187,7 +189,7 @@ def test_the_refusal_does_not_depend_on_the_foreign_key_being_present(isolated_d
             database.delete_live_deployment(deployment_id)
         assert _deployment_exists(database, deployment_id)
     finally:
-        database.event.listen(engine, "connect", database._configure_sqlite_connection)
+        _db_core.event.listen(engine, "connect", _db_core._configure_sqlite_connection)
 
 
 def test_the_endpoint_reports_a_refusal_as_a_conflict(monkeypatch) -> None:
@@ -202,21 +204,21 @@ def test_the_endpoint_reports_a_refusal_as_a_conflict(monkeypatch) -> None:
     import viewer.main as viewer_main_module
 
     def _refuse(deployment_id: str) -> bool:
-        raise viewer_main_module.LiveDeploymentInUseError(
+        raise viewer.routers.live.LiveDeploymentInUseError(
             deployment_id, signal_count=1, execution_count=2
         )
 
-    monkeypatch.setattr(viewer_main_module, "delete_live_deployment", _refuse)
+    monkeypatch.setattr(viewer.routers.live, "delete_live_deployment", _refuse)
     # The endpoint reads the row (to remember its status and to know whether the claim gate
     # needs closing) before deleting. A STOPPED row needs no gate write, so this isolates the
     # refusal path from the drain machinery.
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "get_live_deployment",
         lambda deployment_id: SimpleNamespace(status="STOPPED"),
     )
     monkeypatch.setattr(
-        viewer_main_module, "list_live_deployment_submission_claims", lambda deployment_id: []
+        viewer.routers.live, "list_live_deployment_submission_claims", lambda deployment_id: []
     )
     client = TestClient(viewer_main_module.app)
 
@@ -246,7 +248,7 @@ def test_an_unconfirmed_delete_is_refused_before_any_delete_is_attempted(monkeyp
         attempts.append(deployment_id)
         return True
 
-    monkeypatch.setattr(viewer_main_module, "delete_live_deployment", _record)
+    monkeypatch.setattr(viewer.routers.live, "delete_live_deployment", _record)
     client = TestClient(viewer_main_module.app)
 
     response = client.delete("/api/live/deployments/dep-keep")

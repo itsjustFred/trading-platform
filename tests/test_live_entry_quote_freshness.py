@@ -32,11 +32,16 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
+import numpy as np
 import pytest
 
 import live_runner.daemon as daemon
+import viewer.http_helpers
+import viewer.routers.live
 from live_runner.base_adapter import BaseLiveAdapter, LiveQuote
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig, LiveSignal
+from tests.builders import make_live_deployment, make_live_signal
 
 #: 21:00 ET on a trading day: the review's after-hours Discord buy.
 NOW = datetime(2026, 11, 10, 2, 0, tzinfo=timezone.utc)
@@ -60,6 +65,9 @@ def _quote(*, age: float | None = 1.0, bid: float = 99.99, ask: float = 100.0, *
 
 @dataclass
 class _Adapter(BaseLiveAdapter):
+
+    async def disconnect(self) -> None:
+        return None
     # Provably demo: the promotion gate (#165) must pass through to the logic under test.
     demo = True
 
@@ -98,7 +106,7 @@ class _Adapter(BaseLiveAdapter):
 
 
 def _deployment(**settings: Any) -> LiveDeploymentConfig:
-    return LiveDeploymentConfig(
+    return make_live_deployment(
         id=str(uuid4()),
         strategy_name="demo",
         account_id="acc-1",
@@ -112,7 +120,7 @@ def _deployment(**settings: Any) -> LiveDeploymentConfig:
 
 
 def _signal(deployment: LiveDeploymentConfig, metadata: dict | None = None) -> LiveSignal:
-    return LiveSignal(
+    return make_live_signal(
         deployment_id=str(deployment.id),
         symbol="AAPL",
         action="buy",
@@ -368,6 +376,7 @@ def test_invalid_max_quote_age_is_rejected_at_dispatch(bad):
         {"max_entry_quote_age_seconds": -5},
         {"max_entry_quote_age_seconds": float("inf")},
         {"max_entry_quote_age_seconds": True},
+        {"max_entry_quote_age_seconds": np.bool_(True)},
     ],
 )
 def test_entry_gate_settings_validator_rejects_invalid_values(settings):
@@ -387,8 +396,8 @@ def test_entry_gate_settings_validator_defaults():
 
 
 def _seed_account(database, account_id: str) -> None:
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(
             database.LiveAccountModel(
                 id=account_id, broker="alpaca", name="paper", is_demo=True
@@ -432,9 +441,8 @@ def _api_client(monkeypatch, created: list):
 
     import viewer.main as viewer_main_module
 
-    monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.routers.live,
         "_ensure_live_account_for_deployment",
         lambda account_id: {
             "id": account_id,
@@ -448,7 +456,7 @@ def _api_client(monkeypatch, created: list):
         created.append(deployment)
         return deployment
 
-    monkeypatch.setattr(viewer_main_module, "create_live_deployment", _create)
+    monkeypatch.setattr(viewer.routers.live, "create_live_deployment", _create)
     return TestClient(viewer_main_module.app)
 
 
@@ -480,13 +488,12 @@ def test_api_refuses_invalid_gate_settings_before_storing(monkeypatch, settings)
 
 
 def test_api_accepts_valid_gate_settings(monkeypatch):
-    import viewer.main as viewer_main_module
 
     created: list = []
     client = _api_client(monkeypatch, created)
     # The promotion gate (#165) reads the broker's demo verdict; report acc-gate as demo.
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer.http_helpers,
         "_cached_live_accounts_payload",
         lambda **_: [{"id": "acc-gate", "is_demo": True, "is_demo_asserted": True}],
     )

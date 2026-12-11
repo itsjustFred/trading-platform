@@ -17,7 +17,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from datetime import date as _date
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -31,12 +30,8 @@ from runner.engines import contract
 from runner.engines._drawings import _normalize_drawings
 from runner.engines._shared import (
     resolve_bar_spread,
-)
-from runner.engines._shared import (
-    resolve_max_leverage as _resolve_max_leverage,
-)
-from runner.engines._shared import (
-    resolve_max_position_exposure_pct as _resolve_max_position_exposure_pct,
+    resolve_max_leverage,
+    resolve_max_position_exposure_pct,
 )
 from runner.engines._shared import (
     serialize_meta_value as _serialize_meta_value,
@@ -49,8 +44,16 @@ from runner.engines.base import (
 )
 from runner.fees import resolve_fee_model
 from runner.stats import compute_stats_for_result
+from shared import ohlcv_store
 from shared.constants import DATA_DIR
-from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
+from shared.models import (
+    BacktestMeta,
+    BacktestResult,
+    EquityPoint,
+    Trade,
+    TradeExit,
+    backtest_duration_days,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -248,7 +251,7 @@ def _pyne_cli_start_bound(start_date: str) -> str:
 def _frozen_signal_exit_fill(config: BacktestConfig) -> BacktestConfig:
     """Refuse the native-only ``next_open`` exit model on this frozen adapter.
 
-    ADR ``docs/adr/0001-native-single-strategy-engine.md``: frozen engines
+    ADR ``docs/adr/0002-native-single-strategy-engine.md``: frozen engines
     keep their existing semantics until removal and get fail-loud guards, not
     silent re-interpretation. ``next_open`` is the native default, so a
     ``BacktestConfig`` that never touched the field would otherwise simulate
@@ -306,8 +309,9 @@ class PyneCoreAdapter(EngineAdapter):
             # mirroring the native adapter); trades are gated to start_date
             # after parsing.
             load_start = _effective_load_start(config)
-            df = _load_ohlcv(
-                data_root, symbol, config.timeframe, load_start, config.end_date
+            df, entry = _load_ohlcv(
+                data_root, symbol, config.timeframe, load_start, config.end_date,
+                data_source=config.data_source or "",
             )
             if df is None or df.empty:
                 # Same rule as the native/vectorbt adapters (F24): a symbol with
@@ -322,11 +326,7 @@ class PyneCoreAdapter(EngineAdapter):
             trades, symbol_stats = self._run_pyne_for_symbol(
                 config, strategy_path, symbol, df, context_builder, trade_counter
             )
-            asset_class = _infer_asset_class(
-                Path(config.data_dir) if config.data_dir else DATA_DIR,
-                symbol,
-                config.timeframe,
-            )
+            asset_class = _infer_asset_class(entry)
             asset_classes[str(symbol).upper()] = asset_class
             trade_counter += len(trades)
             all_trades.extend(trades)
@@ -583,13 +583,7 @@ def _pyne_meta(
     total_bars: int,
 ) -> BacktestMeta:
     """Assemble the BacktestMeta for a pyne run."""
-    duration_days = 0
-    try:
-        d_start = _date.fromisoformat(config.start_date)
-        d_end = _date.fromisoformat(config.end_date)
-        duration_days = (d_end - d_start).days
-    except (ValueError, TypeError):
-        pass
+    duration_days = backtest_duration_days(config.start_date, config.end_date)
 
     now = datetime.now(timezone.utc)
     return BacktestMeta(
@@ -1068,42 +1062,27 @@ def _load_ohlcv(
     timeframe: str,
     start_date: str,
     end_date: str,
-) -> pd.DataFrame | None:
-    """Find and load OHLCV parquet for a symbol."""
-    ohlcv_root = data_root / "ohlcv"
-    matches = sorted(
-        ohlcv_root.rglob(f"**/{symbol}/{timeframe}.parquet"),
-        key=lambda path: path.as_posix(),
+    *,
+    data_source: str = "",
+) -> tuple[pd.DataFrame | None, ohlcv_store.DatasetEntry | None]:
+    """Find and load OHLCV data for a symbol via the manifest store."""
+    entry, df = ohlcv_store.load_dataset(
+        data_root,
+        symbol,
+        timeframe,
+        start=start_date,
+        end=end_date,
+        data_source=data_source,
     )
-    if not matches:
-        return None
-
-    df = pd.read_parquet(matches[0])
-    df.columns = [c.lower() for c in df.columns]
-    df = contract.normalize_ohlcv_frame(df)
-
-    if "timestamp" in df.columns:
-        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
-        # Conformance (Cleanup 16-A, F9): shared date-filter convention — a
-        # date-only end boundary is inclusive of the full day.
-        df = contract.apply_date_filter(df, start=start_date, end=end_date)
-
-    return df.reset_index(drop=True)
+    if entry is None:
+        return None, None
+    return df, entry
 
 
-def _infer_asset_class(data_root: Path, symbol: str, timeframe: str) -> str:
-    matches = sorted(
-        (data_root / "ohlcv").rglob(f"**/{symbol}/{timeframe}.parquet"),
-        key=lambda path: path.as_posix(),
-    )
-    if not matches:
+def _infer_asset_class(entry: ohlcv_store.DatasetEntry | None) -> str:
+    if entry is None:
         return "unknown"
-    parts = matches[0].parts
-    try:
-        ohlcv_idx = parts.index("ohlcv")
-        return parts[ohlcv_idx + 2].lower()
-    except (ValueError, IndexError):
-        return "unknown"
+    return entry.asset_class or "unknown"
 
 
 def _normalize_trade_exits(trades: list[Trade]) -> None:
@@ -1189,7 +1168,7 @@ def _apply_risk_sizing(
     equity = float(config.initial_capital)
     if not math.isfinite(equity) or equity <= 0:
         raise ValueError("PyneCore initial capital must be finite and > 0")
-    max_leverage = _resolve_max_leverage(config.max_leverage)
+    max_leverage = resolve_max_leverage(config.max_leverage)
     if not math.isfinite(max_leverage) or max_leverage <= 0:
         raise ValueError("PyneCore max_leverage must be finite and > 0")
 
@@ -1238,7 +1217,7 @@ def _apply_risk_sizing(
     for trade, entry_time, _exit_time in ordered:
         _release_through(entry_time)
         symbol_class = class_by_symbol.get(str(trade.symbol).upper(), asset_class)
-        max_position_exposure_pct = _resolve_max_position_exposure_pct(
+        max_position_exposure_pct = resolve_max_position_exposure_pct(
             config.max_position_exposure_pct, symbol_class
         )
         if not 0 < max_position_exposure_pct <= 1:

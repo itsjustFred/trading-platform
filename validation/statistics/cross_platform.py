@@ -13,23 +13,20 @@ report was produced on instead of assuming a fixed timezone.
 from __future__ import annotations
 
 import json
+import logging
 import math
-import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
-
 from shared.models import BacktestResult
-from validation.importers.mt5_xlsx import MT5XLSXImporter
+from validation.importers.mt5_html import MT5HTMLImporter
+
+logger = logging.getLogger(__name__)
 
 AUDIT_METRICS = ("trade_count", "win_rate", "net_profit", "cagr", "sharpe_ratio")
 REFERENCE_RISK_FREE_RATE = 0.0
-# ~100 years of daily equity points is already degenerate for a parity
-# curve; anything longer means a corrupt timestamp, not a real strategy.
-_MAX_PARITY_CURVE_DAYS = 366 * 100
 
 
 @dataclass(frozen=True)
@@ -62,32 +59,33 @@ class MT5ComparisonCase:
 
 def build_comparison_matrix(
     *,
-    comparisons_dir: Path,
+    strategies_dir: Path,
     reports_dir: Path,
     platform_data_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Compare MT5 and QuantConnect references with available platform artifacts."""
-    comparisons_dir = comparisons_dir.resolve()
+    """Compare strategy reference reports with available platform artifacts."""
+    strategies_dir = strategies_dir.resolve()
     reports_dir = reports_dir.resolve()
     platform_data_dir = (platform_data_dir or reports_dir.parent / "data" / "backtests").resolve()
     rows: list[dict[str, Any]] = []
 
+    ivb_reference_dir = strategies_dir / "intraday_volatility_breakout" / "reference"
     mt5_cases = [
         MT5ComparisonCase(
             case_id="intraday_volatility_breakout_sp500_m1",
-            reference_path=comparisons_dir / "intraday_volatility_breakout" / "SP500_M1.xlsx",
+            reference_path=ivb_reference_dir / "SP500_M1.htm",
             platform_path=platform_data_dir / "intraday_volatility_breakout_sp500_m1.json",
             broker_clock="dukascopy_mt5_index",
         ),
         MT5ComparisonCase(
             case_id="intraday_volatility_breakout_eurusd_h1",
-            reference_path=comparisons_dir / "intraday_volatility_breakout" / "EURUSD_H1.xlsx",
+            reference_path=ivb_reference_dir / "EURUSD_H1.htm",
             platform_path=platform_data_dir / "intraday_volatility_breakout_eurusd_h1.json",
             broker_clock="dukascopy_mt5_forex",
         ),
         MT5ComparisonCase(
             case_id="intraday_volatility_breakout_nas100_m15",
-            reference_path=comparisons_dir / "intraday_volatility_breakout" / "NAS100_M15.xlsx",
+            reference_path=ivb_reference_dir / "NAS100_M15.htm",
             platform_path=platform_data_dir / "intraday_volatility_breakout_nas100_m15.json",
             broker_clock="dukascopy_mt5_index",
         ),
@@ -98,7 +96,7 @@ def build_comparison_matrix(
     rows.append(
         _build_json_reference_row(
             "risk_parity_quantconnect",
-            comparisons_dir / "risk_parity" / "risk_parity_reference.json",
+            strategies_dir / "risk_parity" / "reference" / "risk_parity_reference.json",
             platform_data_dir / "risk_parity_quantconnect_reimplementation.json",
         )
     )
@@ -117,10 +115,8 @@ def build_comparison_matrix(
 
 
 def _build_mt5_row(case: MT5ComparisonCase) -> dict[str, Any]:
-    reference = MT5XLSXImporter().load(case.reference_path, broker_clock=case.broker_clock)
-    reference_stats = _normalize_mt5_stats(
-        reference.stats, case.reference_path, reference.raw_metadata
-    )
+    reference = MT5HTMLImporter().load(case.reference_path, broker_clock=case.broker_clock)
+    reference_stats = _normalize_mt5_stats(reference.stats, reference.raw_metadata)
     platform_stats = _load_platform_stats(
         case.platform_path, risk_free_rate=REFERENCE_RISK_FREE_RATE
     )
@@ -147,7 +143,7 @@ def _build_mt5_row(case: MT5ComparisonCase) -> dict[str, Any]:
     )
     row = _row_payload(
         case_id=case.case_id,
-        reference_framework="mt5_xlsx",
+        reference_framework="mt5_html",
         reference_path=case.reference_path,
         platform_path=case.platform_path,
         reference_stats=reference_stats,
@@ -164,7 +160,7 @@ def _build_mt5_row(case: MT5ComparisonCase) -> dict[str, Any]:
             ),
             (
                 "MT5 CAGR is derived from report period, initial deposit and "
-                "net profit because the XLSX summary omits CAGR."
+                "net profit because the MT5 report summary omits CAGR."
             ),
             (
                 "Sharpe parity applies the platform's trading-day filtering "
@@ -208,13 +204,13 @@ def _platform_return_context(platform_path: Path) -> dict[str, Any]:
     # The platform side recovers a book-level asset class from the OHLCV
     # path layout when metadata does not carry one; mirror that here so the
     # imported curve resolves the identical annualisation convention.
-    from runner.stats import _book_asset_class
+    from runner.stats import book_asset_class
 
     symbol_list = [str(symbol) for symbol in symbols if str(symbol or "").strip()]
     return {
         "symbols": symbol_list,
         "data_source": data_source,
-        "asset_class": _book_asset_class(
+        "asset_class": book_asset_class(
             meta_data, context, symbol_list, data_source, data_dir
         ),
         "data_dir": data_dir,
@@ -275,81 +271,29 @@ def _realized_exit_sharpe_ratio(
     """Platform Sharpe formula applied to a trade list's realized exits.
 
     Neither side of the parity check carries a like-for-like equity graph
-    (the MT5 XLSX report has none at all, and the platform artifact's curve
+    (the MT5 HTML report has none at all, and the platform artifact's curve
     is mark-to-market), so the curve is rebuilt
     from the trade list: initial capital plus cumulative net PnL booked at
     each position's last exit — the same realized-equity evidence the trade
-    list is the primary carrier of. ``compute_stats`` then applies the
+    list is the primary carrier of. The curve builder is shared with
+    ``runner.trade_stats`` (#476) so the MT5-deals-CSV path and this HTML
+    path produce the identical curve from the identical trade list.
+    ``compute_stats`` then applies the
     identical trading-day filtering and asset-class annualisation (252 for
     equities/FX/CFDs, 365 for 24/7 crypto — the platform artifact's own
     venue context is passed through ``**context``) used for the platform
     artifact, which is what makes the two Sharpes comparable (#229).
-
-    The rebuilt curve is calendar-filled — one point per calendar day, flat
-    between exits — because that is the curve shape production publishes:
-    ``attach_daily_equity`` emits a point for every calendar day. An
-    exits-only curve would space its observations by exit frequency and
-    annualise on a different basis than the platform side, which is exactly
-    the mismatch this comparison exists to remove; the venue calendar drops
-    the weekend/holiday filler rows on both sides identically.
 
     Fails closed (``None``) when the trade list cannot support the curve:
     fewer than two exits, an unparseable exit timestamp, or a non-finite
     PnL — a silently thinned curve would compare a different strategy.
     """
     from runner.stats import compute_stats
-    from shared.models import EquityPoint
+    from runner.trade_stats import realized_exit_equity_curve
 
-    exits: list[tuple[pd.Timestamp, float]] = []
-    for trade in trades:
-        if not trade.exits:
-            continue
-        exit_ts = pd.to_datetime(str(trade.exits[-1].time), utc=True, errors="coerce")
-        if pd.isna(exit_ts):
-            return None
-        if trade.net_pnl is not None:
-            pnl = float(trade.net_pnl)
-        else:
-            pnl = float(trade.pnl or 0.0) - float(trade.fees or 0.0)
-        if not math.isfinite(pnl):
-            return None
-        exits.append((pd.Timestamp(exit_ts), pnl))
-    if len(exits) < 2:
+    points = realized_exit_equity_curve(trades, float(initial_capital))
+    if points is None:
         return None
-    exits.sort(key=lambda item: item[0])
-
-    start_candidates = []
-    for trade in trades:
-        entry_ts = pd.to_datetime(str(trade.entry_time), utc=True, errors="coerce")
-        if not pd.isna(entry_ts):
-            start_candidates.append(pd.Timestamp(entry_ts))
-    start = min(start_candidates) if start_candidates else exits[0][0]
-
-    pnl_by_day: dict[Any, float] = {}
-    for exit_ts, pnl in exits:
-        day = exit_ts.date()
-        pnl_by_day[day] = pnl_by_day.get(day, 0.0) + pnl
-
-    points = [EquityPoint(time=start.isoformat(), equity=float(initial_capital))]
-    equity = float(initial_capital)
-    day = start.date()
-    last_day = exits[-1][0].date()
-    if (last_day - day).days > _MAX_PARITY_CURVE_DAYS:
-        # A corrupt far-future exit timestamp would otherwise make the
-        # per-day loop below unbounded; the curve is degenerate data, so
-        # fail closed like the other unusable-trade-list cases.
-        return None
-    while day <= last_day:
-        equity += pnl_by_day.get(day, 0.0)
-        # End-of-day stamp: always after the day's own timestamps, so the
-        # daily resample in compute_stats books that day's exits on that day.
-        points.append(
-            EquityPoint(
-                time=datetime.combine(day, datetime.max.time(), tzinfo=timezone.utc).isoformat(),
-                equity=equity,
-            )
-        )
-        day += timedelta(days=1)
 
     symbols = context.get("symbols") or list(fallback_symbols or [])
     stats = compute_stats(
@@ -448,13 +392,24 @@ def _metric_delta(
 
 def _normalize_mt5_stats(
     stats: dict[str, Any],
-    reference_path: Path,
     raw_metadata: dict[str, Any],
 ) -> dict[str, float | None]:
     normalized = _normalize_reference_stats(stats)
     meta = raw_metadata.get("parsed_meta", {}) if isinstance(raw_metadata, dict) else {}
     initial_capital = _safe_float(meta.get("initial_capital"))
-    period = _extract_mt5_period(reference_path)
+    period = _meta_report_period(meta)
+    if (
+        normalized["cagr"] is None
+        and initial_capital
+        and normalized["net_profit"] is not None
+        and period is None
+    ):
+        # Every other CAGR input is present but the report period is not:
+        # the row will silently lack CAGR, so make the gap observable.
+        logger.warning(
+            "MT5 reference has no parsed report_period; CAGR cannot be "
+            "derived and will be absent from the parity matrix."
+        )
     if (
         normalized["cagr"] is None
         and initial_capital
@@ -513,23 +468,46 @@ def _load_platform_stats(
     return normalized
 
 
-def _extract_mt5_period(path: Path) -> tuple[datetime, datetime] | None:
-    try:
-        df = pd.read_excel(path, sheet_name=0, header=None, nrows=12, dtype=object)
-    except Exception:
+def _meta_report_period(meta: Any) -> tuple[datetime, datetime] | None:
+    """Read the period the importer already parsed into ``parsed_meta``."""
+    if not isinstance(meta, dict):
         return None
+    period = meta.get("report_period")
+    if period is None:
+        # MT5 imports always write report_period; its absence means a
+        # stored/hand-built reference predates the field — CAGR cannot be
+        # derived, so make the gap observable.
+        logger.warning("parsed_meta has no report_period; CAGR skipped")
+        return None
+    if not isinstance(period, dict):
+        # The importer stores {"start","end"} ISO strings; anything else is
+        # a contract drift — make it observable instead of dropping CAGR
+        # silently.
+        logger.warning(
+            "parsed_meta.report_period has unexpected shape %r; CAGR skipped",
+            type(period).__name__,
+        )
+        return None
+    try:
+        start = _iso_to_utc(period["start"])
+        end = _iso_to_utc(period["end"])
+    except (KeyError, TypeError, ValueError):
+        logger.warning(
+            "parsed_meta.report_period %r is not parseable as "
+            "{start,end} ISO dates; CAGR skipped",
+            period,
+        )
+        return None
+    return start, end
 
-    pattern = re.compile(r"\((\d{4}\.\d{2}\.\d{2})\s*-\s*(\d{4}\.\d{2}\.\d{2})\)")
-    for value in df.to_numpy().ravel():
-        if value is None or (isinstance(value, float) and math.isnan(value)):
-            continue
-        match = pattern.search(str(value))
-        if not match:
-            continue
-        start = datetime.strptime(match.group(1), "%Y.%m.%d").replace(tzinfo=timezone.utc)
-        end = datetime.strptime(match.group(2), "%Y.%m.%d").replace(tzinfo=timezone.utc)
-        return start, end
-    return None
+
+def _iso_to_utc(value: Any) -> datetime:
+    """Parse an ISO timestamp to UTC, converting aware values instead of
+    re-labelling them (the importer stores naive UTC dates)."""
+    parsed = datetime.fromisoformat(str(value))
+    if parsed.tzinfo is not None:
+        return parsed.astimezone(timezone.utc)
+    return parsed.replace(tzinfo=timezone.utc)
 
 
 def _safe_float(value: Any) -> float | None:

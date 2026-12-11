@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import re
 import socket
 import ssl
 import struct
@@ -12,24 +11,32 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from live_runner.accounts_env import (
+    DEFAULT_ACCOUNTS_ENV,
+)
+from live_runner.accounts_env import (
+    load as load_accounts_env_values,
+)
+from live_runner.accounts_env import (
+    resolve_path as resolve_accounts_env_path,
+)
 from live_runner.alpaca_adapter import (
-    _alpaca_acc_indexes,
-    _alpaca_credential_block,
-    _alpaca_credential_blocks,
-    _default_alpaca_credentials,
+    alpaca_acc_indexes,
+    alpaca_credential_block,
+    alpaca_credential_blocks,
+    default_alpaca_credentials,
 )
 from live_runner.base_adapter import money_digits_from_trader, money_scale
-from live_runner.credential_env import load_accounts_env_values, resolve_accounts_env_path
+from live_runner.brokers.ctrader import (
+    ACCESS_TOKEN_ENV,
+    APP_ID_ENV,
+    APP_SECRET_ENV,
+)
 from shared.logging import get_logger
 from shared.models import LiveAccount
 from shared.money import parse_money, parse_optional
 
 logger = get_logger("live-account-discovery")
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_ACCOUNTS_ENV = PROJECT_ROOT / ".accounts.env"
-
-_ALPACA_ACC_RE = re.compile(r"^ALPACA_API_KEY_ACC(?P<index>\d+)$")
 
 
 class CTraderUnavailableError(RuntimeError):
@@ -237,13 +244,13 @@ def _iter_alpaca_credentials(env: dict[str, str]) -> list[dict[str, Any]]:
             "secret_key": str(block["secret_key"]),
             "paper": bool(block["paper"]),
         }
-        for block in _alpaca_credential_blocks(env, _alpaca_acc_indexes(env))
+        for block in alpaca_credential_blocks(env, alpaca_acc_indexes(env))
     )
 
     if indexed:
         return indexed
 
-    default_credentials = _default_alpaca_credentials(env)
+    default_credentials = default_alpaca_credentials(env)
     if default_credentials is None:
         return []
     api_key, secret_key, paper = default_credentials
@@ -262,9 +269,9 @@ def _iter_alpaca_credentials_safe(env: dict[str, str]) -> list[dict[str, Any]]:
     typo'd ALPACA_PAPER_ACC{N}) skips that block instead of aborting the whole
     discovery run, which would also drop accounts from the other broker."""
     blocks: list[dict[str, Any]] = []
-    for idx in _alpaca_acc_indexes(env):
+    for idx in alpaca_acc_indexes(env):
         try:
-            block = _alpaca_credential_block(env, idx)
+            block = alpaca_credential_block(env, idx)
         except ValueError as exc:
             logger.warning(
                 "Skipping malformed Alpaca credential block during discovery",
@@ -286,7 +293,7 @@ def _iter_alpaca_credentials_safe(env: dict[str, str]) -> list[dict[str, Any]]:
         return blocks
 
     try:
-        default_credentials = _default_alpaca_credentials(env)
+        default_credentials = default_alpaca_credentials(env)
     except ValueError as exc:
         logger.warning(
             "Skipping malformed default Alpaca credentials during discovery",
@@ -482,7 +489,7 @@ def _message_to_debug_fields(message: Any) -> dict[str, Any]:
             )
             if isinstance(payload, dict):
                 return payload
-        except Exception:  # except-kind: loop-survival
+        except Exception:  # except-kind: loop-survival  # noqa: S110
             pass
     if not hasattr(message, "ListFields"):
         return {}
@@ -951,9 +958,9 @@ async def discover_configured_accounts(
 
     discovered_accounts: dict[tuple[str, str], LiveAccount] = {}
 
-    ctrader_app_id = str(env.get("CTRADER_APP_ID", "")).strip()
-    ctrader_app_secret = str(env.get("CTRADER_APP_SECRET", "")).strip()
-    ctrader_access_token = str(env.get("CTRADER_ACCESS_TOKEN", "")).strip()
+    ctrader_app_id = str(env.get(APP_ID_ENV, "")).strip()
+    ctrader_app_secret = str(env.get(APP_SECRET_ENV, "")).strip()
+    ctrader_access_token = str(env.get(ACCESS_TOKEN_ENV, "")).strip()
     if ctrader_app_id and ctrader_app_secret and ctrader_access_token:
         try:
             ctrader_accounts = await discover_ctrader_accounts(

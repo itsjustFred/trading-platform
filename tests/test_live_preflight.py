@@ -5,7 +5,15 @@ from textwrap import dedent
 
 import pytest
 
-from live_runner.preflight import _parse_bool_env, run_live_preflight
+from live_runner.accounts_env import parse_bool_env
+from live_runner.preflight import _resolve_ctrader_credentials, run_live_preflight
+
+_CTRADER_CREDENTIALS = {
+    "CTRADER_APP_ID": "app",
+    "CTRADER_APP_SECRET": "secret",
+    "CTRADER_ACCESS_TOKEN": "token",
+    "CTRADER_REFRESH_TOKEN": "refresh",
+}
 
 
 def _write_config(path: Path, content: str) -> Path:
@@ -16,9 +24,12 @@ def _write_config(path: Path, content: str) -> Path:
 # ─── strict boolean parsing (CTRADER_DEMO must never implicitly select live) ──
 
 
-def test_parse_bool_env_missing_defaults_to_demo() -> None:
+def test_ctrader_credentials_missing_demo_defaults_to_demo() -> None:
     # Missing CTRADER_DEMO must stay True (demo), never implicitly live.
-    assert _parse_bool_env("CTRADER_DEMO", None, default=True) is True
+    credentials = _resolve_ctrader_credentials(dict(_CTRADER_CREDENTIALS))
+
+    assert credentials is not None
+    assert credentials[4] is True
 
 
 @pytest.mark.parametrize(
@@ -39,18 +50,42 @@ def test_parse_bool_env_missing_defaults_to_demo() -> None:
         ("off", False),
     ],
 )
-def test_parse_bool_env_recognized_tokens(value: str, expected: bool) -> None:
-    assert _parse_bool_env("CTRADER_DEMO", value, default=True) is expected
+def test_ctrader_credentials_recognized_demo_tokens(value: str, expected: bool) -> None:
+    credentials = _resolve_ctrader_credentials(
+        dict(_CTRADER_CREDENTIALS, CTRADER_DEMO=value)
+    )
+
+    assert credentials is not None
+    assert credentials[4] is expected
 
 
 @pytest.mark.parametrize("value", ["tru", "flase", "", "   ", "maybe", "2"])
-def test_parse_bool_env_garbage_raises_naming_var_and_valid_values(value: str) -> None:
+def test_ctrader_credentials_garbage_demo_raises_naming_var_and_valid_values(
+    value: str,
+) -> None:
     with pytest.raises(ValueError) as excinfo:
-        _parse_bool_env("CTRADER_DEMO", value, default=True)
+        _resolve_ctrader_credentials(dict(_CTRADER_CREDENTIALS, CTRADER_DEMO=value))
+
+    with pytest.raises(ValueError) as canonical:
+        parse_bool_env("CTRADER_DEMO", value, default=True)
+
+    assert str(excinfo.value) == str(canonical.value)
     message = str(excinfo.value)
     assert "CTRADER_DEMO" in message
     assert "true" in message
     assert "false" in message
+
+
+@pytest.mark.parametrize(
+    "missing", ["CTRADER_APP_ID", "CTRADER_APP_SECRET", "CTRADER_ACCESS_TOKEN"]
+)
+def test_ctrader_credentials_missing_required_key_returns_none(missing: str) -> None:
+    """Each of app_id/app_secret/access_token is required: a partial set must
+    resolve to ``None`` so preflight reports missing credentials instead of
+    constructing an adapter with empty strings."""
+    env = {key: value for key, value in _CTRADER_CREDENTIALS.items() if key != missing}
+
+    assert _resolve_ctrader_credentials(env) is None
 
 
 def test_live_preflight_passes_for_demo_and_paper_accounts(tmp_path: Path) -> None:
@@ -119,6 +154,82 @@ def test_live_preflight_reports_missing_credentials(tmp_path: Path) -> None:
     assert "Missing Alpaca credentials" in result.accounts[0].errors[0]
 
 
+def test_live_preflight_warns_when_alpaca_account_resolves_to_live(
+    tmp_path: Path,
+) -> None:
+    """A resolved ``paper=False`` must surface the live-mode warning so an
+    operator notices a live account before connectivity runs."""
+    config_path = _write_config(
+        tmp_path / "live_deployments.yaml",
+        """
+        accounts:
+          - id: alpaca-live
+            broker: alpaca
+
+        deployments: []
+        """,
+    )
+
+    result = run_live_preflight(
+        config_path,
+        env={
+            "ALPACA_API_KEY": "alpaca-key",
+            "ALPACA_SECRET_KEY": "alpaca-secret",
+            "ALPACA_PAPER": "false",
+        },
+    )
+
+    assert result.accounts[0].paper is False
+    assert any(
+        "resolves to live mode" in warning
+        for warning in result.accounts[0].warnings
+    )
+
+
+def test_live_preflight_warns_when_ctrader_account_resolves_to_live(
+    tmp_path: Path,
+) -> None:
+    """A resolved ``demo=False`` must surface the live-mode warning."""
+    config_path = _write_config(
+        tmp_path / "live_deployments.yaml",
+        """
+        accounts:
+          - id: "10105152"
+            broker: ctrader
+
+        deployments: []
+        """,
+    )
+
+    result = run_live_preflight(
+        config_path,
+        env=dict(_CTRADER_CREDENTIALS, CTRADER_DEMO="false"),
+    )
+
+    assert result.accounts[0].demo is False
+    assert any(
+        "resolves to live mode" in warning
+        for warning in result.accounts[0].warnings
+    )
+
+
+def test_live_preflight_uses_default_accounts_env_when_none_provided(
+    tmp_path: Path,
+) -> None:
+    """With no ``accounts_env_path`` the preflight resolves the module default,
+    not some other file."""
+    import live_runner.preflight as preflight
+
+    config_path = _write_config(
+        tmp_path / "live_deployments.yaml",
+        "accounts: []\ndeployments: []\n",
+    )
+
+    result = run_live_preflight(config_path, env={})
+
+    assert result.accounts_env_path == str(preflight.DEFAULT_ACCOUNTS_ENV)
+
+
 def test_live_preflight_rejects_non_numeric_ctrader_account_id(tmp_path: Path) -> None:
     config_path = _write_config(
         tmp_path / "live_deployments.yaml",
@@ -178,9 +289,10 @@ def test_live_preflight_reports_unknown_deployment_account(tmp_path: Path) -> No
     )
 
     assert result.ok is False
-    assert result.deployment_errors == [
-        "orphan_strategy (missing-account): references unknown account_id."
-    ]
+    # G05: the YAML load refuses an unknown account_id outright (it could
+    # never trade), so preflight reports the config error instead of the
+    # downstream per-deployment diff.
+    assert result.deployment_errors == ["Unknown live account 'missing-account'"]
 
 
 
@@ -657,7 +769,7 @@ _ENV_REF_CONFIG = """
         account_id: alpaca-paper
         symbols: [AAPL]
         timeframe: 1h
-        signal_source: discord
+        signal_source: internal
         signal_config:
           channel_id: "${PREFLIGHT_TEST_CHANNEL_ID}"
     """
@@ -783,7 +895,7 @@ def test_live_preflight_unreadable_accounts_env_reports_failure_not_crash(
     environment; preflight must not raise an unhandled OSError traceback just
     because the YAML parse now reads the same file.
     """
-    import live_runner.credential_env as credential_env
+    import live_runner.accounts_env as accounts_env
 
     config_path = _write_config(
         tmp_path / "live_deployments.yaml",
@@ -799,15 +911,15 @@ def test_live_preflight_unreadable_accounts_env_reports_failure_not_crash(
             timeframe: 1h
         """,
     )
-    accounts_env = tmp_path / ".accounts.env"
-    accounts_env.write_text("ALPACA_API_KEY=file-key\n", encoding="utf-8")
+    accounts_env_path = tmp_path / ".accounts.env"
+    accounts_env_path.write_text("ALPACA_API_KEY=file-key\n", encoding="utf-8")
 
     def _deny(_path: object) -> dict[str, str]:
         raise PermissionError(13, "Permission denied")
 
-    monkeypatch.setattr(credential_env, "dotenv_values", _deny)
+    monkeypatch.setattr(accounts_env, "dotenv_values", _deny)
 
-    result = run_live_preflight(config_path, accounts_env_path=accounts_env)
+    result = run_live_preflight(config_path, accounts_env_path=accounts_env_path)
 
     assert result.ok is False
     assert any("Missing Alpaca credentials" in e for e in result.accounts[0].errors)
@@ -817,7 +929,7 @@ def test_live_preflight_unreadable_accounts_env_warns_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The accounts env file is read once per preflight, so its read warning is logged once."""
-    import live_runner.credential_env as credential_env
+    import live_runner.accounts_env as accounts_env
 
     config_path = _write_config(
         tmp_path / "live_deployments.yaml",
@@ -833,8 +945,8 @@ def test_live_preflight_unreadable_accounts_env_warns_once(
             timeframe: 1h
         """,
     )
-    accounts_env = tmp_path / ".accounts.env"
-    accounts_env.write_text("ALPACA_API_KEY=file-key\n", encoding="utf-8")
+    accounts_env_path = tmp_path / ".accounts.env"
+    accounts_env_path.write_text("ALPACA_API_KEY=file-key\n", encoding="utf-8")
     warnings: list[str] = []
 
     class _Recorder:
@@ -844,10 +956,10 @@ def test_live_preflight_unreadable_accounts_env_warns_once(
     def _deny(_path: object) -> dict[str, str]:
         raise PermissionError(13, "Permission denied")
 
-    monkeypatch.setattr(credential_env, "dotenv_values", _deny)
-    monkeypatch.setattr(credential_env, "logger", _Recorder())
+    monkeypatch.setattr(accounts_env, "dotenv_values", _deny)
+    monkeypatch.setattr(accounts_env, "logger", _Recorder())
 
-    run_live_preflight(config_path, accounts_env_path=accounts_env)
+    run_live_preflight(config_path, accounts_env_path=accounts_env_path)
 
     assert warnings == ["Could not read accounts env file; continuing with process env only"]
 
@@ -1286,7 +1398,7 @@ def test_live_preflight_crash_path_redacts_expanded_values_in_json(
             account_id: alpaca-paper
             symbols: [AAPL]
             timeframe: 1h
-            signal_source: discord
+            signal_source: internal
             signal_config:
               channel_id: "${PREFLIGHT_TEST_SECRET_REF}"
         """,
@@ -1344,7 +1456,7 @@ def test_preflight_main_uses_accounts_env_flag_for_result_and_redaction(
             account_id: alpaca-paper
             symbols: [AAPL]
             timeframe: 1h
-            signal_source: discord
+            signal_source: internal
             signal_config:
               channel_id: "${PREFLIGHT_TEST_SECRET_REF}"
         """,
@@ -1467,7 +1579,7 @@ def test_live_preflight_crash_traceback_redacts_expanded_values_everywhere(
             account_id: alpaca-paper
             symbols: [AAPL]
             timeframe: 1h
-            signal_source: discord
+            signal_source: internal
             signal_config:
               channel_id: "${PREFLIGHT_TEST_SECRET_REF}"
         """,
@@ -1585,7 +1697,7 @@ def test_live_preflight_ctrader_invalid_demo_value_is_redacted(tmp_path: Path) -
 def test_redact_values_matches_a_value_in_its_repr_escaped_form() -> None:
     """Exception text often quotes a value with ``!r``; a backslash or quote in
     the value is then escaped, so the raw value alone would not match."""
-    from live_runner.preflight import _redact_values
+    from live_runner.accounts_env import redact as _redact_values
 
     value = "tok\\en-'quoted'-secret"
     message = f"Invalid value: {value!r}. Raw: {value}"

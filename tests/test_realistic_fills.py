@@ -9,9 +9,9 @@ B. Signal-driven exits fill at the NEXT bar's open, like entries. A signal on
    ``meta["signal_exit_deferred_to_end_of_data"]``.
 
 Covered engines: native ``TradeEngine`` (the only engine under development,
-ADR ``docs/adr/0001-native-single-strategy-engine.md``), ``SignalReplayAdapter``
+ADR ``docs/adr/0002-native-single-strategy-engine.md``), ``SignalReplayAdapter``
 (separate product, already gap-aware) and the shared ``contract`` primitives.
-The frozen vectorbt/pynecore adapters keep their level fills and legacy
+The frozen pynecore/lean adapters keep their level fills and legacy
 signal-exit convention and REFUSE ``signal_exit_fill="next_open"`` outright
 (fail loud, not warn-and-run), so their gap/next-open coverage is intentionally
 absent here — their containment is pinned at the level in
@@ -42,13 +42,8 @@ from runner.engines.pynecore_adapter import (
     _frozen_signal_exit_fill as _pyne_frozen_fill,
 )
 from runner.engines.signal_replay_adapter import ReplaySignal, SignalReplayAdapter
-from runner.engines.vectorbt_adapter import (
-    VectorbtAdapter,
-)
-from runner.engines.vectorbt_adapter import (
-    _frozen_signal_exit_fill as _vbt_frozen_fill,
-)
 from shared.models import Trade, TradeExit
+from tests.builders import make_backtest_config
 
 # --------------------------------------------------------------------------- #
 # shared primitives
@@ -93,7 +88,7 @@ class TestContractPrimitives:
             )
 
     def test_signal_exit_fill_default_is_next_open(self):
-        assert BacktestConfig(
+        assert make_backtest_config(
             strategy_name="x",
             symbols=["X"],
             timeframe="1h",
@@ -101,7 +96,7 @@ class TestContractPrimitives:
             end_date="2024-01-02",
         ).signal_exit_fill == "next_open"
         for legacy in ("close", "Next_Open"):
-            assert BacktestConfig(
+            assert make_backtest_config(
                 strategy_name="x",
                 symbols=["X"],
                 timeframe="1h",
@@ -178,7 +173,7 @@ def _native(
         "parameters": {"fees": "zero", "slippage": "none", **(parameters or {})},
     }
     payload.update(config_kwargs)
-    return TradeEngine(BacktestConfig(**payload), symbol="T").run(frame, strategy_fn)
+    return TradeEngine(make_backtest_config(**payload), symbol="T").run(frame, strategy_fn)
 
 
 class TestNativeGapThroughProtectiveLevels:
@@ -370,7 +365,7 @@ class TestNativeSignalExitNextOpen:
             exits.iloc[3] = True
             return entries, exits, {"direction": pd.Series("LONG", index=df.index)}, []
 
-        cfg = BacktestConfig(
+        cfg = make_backtest_config(
             strategy_name="reverse",
             symbols=["T"],
             timeframe="1h",
@@ -512,9 +507,9 @@ class TestNativeGapEdgeCases:
         assert stop_leg.quantity == pytest.approx(trade.quantity / 2)
 
     def test_short_ask_open_gap_fills_at_the_ask_open(self):
-        # ask_ohlc: the SHORT stop triggers on the ask. Bid open 104.7 alone is
-        # NOT beyond the 105 stop, but ask open (104.7 + 0.4 = 105.1) is — a
-        # gap the bid-only view would miss. Fill is the ask open.
+        # Two-sided frame: the SHORT stop triggers on the ask. Bid open 104.7
+        # alone is NOT beyond the 105 stop, but ask open (104.7 + 0.4 = 105.1)
+        # is — a gap the bid-only view would miss. Fill is the ask open.
         rows = [
             _flat(100.0), _flat(100.0),
             (104.7, 105.3, 104.5, 105.0), _flat(105.0),
@@ -524,7 +519,7 @@ class TestNativeGapEdgeCases:
             direction="SHORT",
             stop=105.0,
             spread=0.4,
-            parameters={"spread_price_col": "spread_price", "ask_ohlc": True},
+            parameters={"spread_price_col": "spread_price"},
         )
         (trade,) = result.trades
         assert trade.exits[-1].price == pytest.approx(105.1)
@@ -727,7 +722,7 @@ class TestPyneCoreContainment:
 
 class TestFrozenEnginesRefuseNextOpen:
     def _config(self, fill: str) -> BacktestConfig:
-        return BacktestConfig(
+        return make_backtest_config(
             strategy_name="frozen",
             symbols=["T"],
             timeframe="1h",
@@ -736,19 +731,19 @@ class TestFrozenEnginesRefuseNextOpen:
             signal_exit_fill=fill,
         )
 
-    @pytest.mark.parametrize("guard", [_vbt_frozen_fill, _pyne_frozen_fill, _lean_frozen_fill])
+    @pytest.mark.parametrize("guard", [_pyne_frozen_fill, _lean_frozen_fill])
     def test_next_open_is_refused(self, guard):
         with pytest.raises(ValueError, match="next_open"):
             guard(self._config("next_open"))
 
-    @pytest.mark.parametrize("guard", [_vbt_frozen_fill, _pyne_frozen_fill, _lean_frozen_fill])
+    @pytest.mark.parametrize("guard", [_pyne_frozen_fill, _lean_frozen_fill])
     def test_legacy_close_fill_passes_through(self, guard):
         # "open" was removed (issue #153): BacktestConfig rejects it before the
         # guard runs, so only the legacy "close" fill remains to pass through.
         config = self._config("close")
         assert guard(config) is config
 
-    @pytest.mark.parametrize("adapter", [VectorbtAdapter, PyneCoreAdapter, LeanAdapter])
+    @pytest.mark.parametrize("adapter", [PyneCoreAdapter, LeanAdapter])
     def test_run_refuses_next_open_before_touching_data(self, adapter, tmp_path):
         # The guard runs before data loading, so a next_open config fails loud
         # even with no OHLCV on disk.
@@ -759,7 +754,6 @@ class TestFrozenEnginesRefuseNextOpen:
 
     def test_default_signal_exit_fill_for_engine(self):
         assert default_signal_exit_fill_for_engine("native") == "next_open"
-        assert default_signal_exit_fill_for_engine("vectorbt") == "close"
         assert default_signal_exit_fill_for_engine("pynecore") == "close"
         assert default_signal_exit_fill_for_engine("lean") == "close"
 
@@ -824,23 +818,27 @@ class TestGapIsTheFirstEvent:
 
 
 # --------------------------------------------------------------------------- #
-# SHORT protective exits buy the ask (native)
+# SHORT protective exits use the ask side (native, #472)
 # --------------------------------------------------------------------------- #
 
 _SPREAD = 0.4
-# (stop, tp, bar, expected fill = base + spread). The last case gaps just
-# through the target (opens 89.8 below the 90 target) by less than the spread:
-# the fill at the ask (90.2) is WORSE than the target. That is realistic - a
-# gap fill is a market fill at the available price.
+# (stop, tp, bar, expected fill). The level is ask-denominated: it triggers
+# when the ASK reaches it and fills AT it, so no spread is added on top.
+# A gap is judged on the ask side too — a bid open below the target is not a
+# gap when the ask open is still above it.
 _SHORT_SPREAD_CASES = [
-    (105.0, None, (110.0, 112.0, 109.0, 111.0), 110.0 + _SPREAD),  # gap through stop
-    (105.0, None, (101.0, 106.0, 100.5, 104.0), 105.0 + _SPREAD),  # stop touch
-    (120.0, 90.0, (95.0, 96.0, 88.0, 89.0), 90.0 + _SPREAD),  # target touch
-    (120.0, 90.0, (89.8, 90.0, 88.0, 89.0), 89.8 + _SPREAD),  # gap through target
+    (105.0, None, (110.0, 112.0, 109.0, 111.0), 110.0 + _SPREAD),  # ask gaps stop
+    (105.0, None, (101.0, 106.0, 100.5, 104.0), 105.0),  # ask touches stop
+    (120.0, 90.0, (95.0, 96.0, 88.0, 89.0), 90.0),  # ask touches target
+    # Bid open 89.8 is past the 90 target but the ask open (90.2) is not —
+    # no gap on the ask side, the ask low reaches the level, fill is the
+    # level itself.
+    (120.0, 90.0, (89.8, 90.0, 88.0, 89.0), 90.0),  # bid gaps, ask does not
+    (120.0, 90.0, (89.4, 90.0, 88.0, 89.0), 89.8),  # ask gaps target
 ]
 
 
-class TestShortProtectiveFillsCarryTheSpread:
+class TestShortProtectiveFillsUseTheAskSide:
     @pytest.mark.parametrize(("stop", "tp", "bar", "fill"), _SHORT_SPREAD_CASES)
     def test_native(self, stop, tp, bar, fill):
         result = _native(

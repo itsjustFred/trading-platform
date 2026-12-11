@@ -12,23 +12,24 @@ from __future__ import annotations
 
 import pytest
 
-from shared.database import (
+from live_runner.accounts_store import ensure_live_account
+from live_runner.control_state import (
     KILL_SWITCH_GLOBAL_SCOPE,
-    LiveAccountModel,
     clear_live_kill_switch,
-    ensure_live_account,
     get_live_kill_switch_state,
-    get_session,
     read_live_kill_switch_scopes,
     set_live_kill_switch,
 )
+from shared.db import core as _db_core
+from shared.db.core import get_session
+from shared.db.live_models import LiveAccountModel
 
 
 @pytest.fixture
 def account(isolated_db_sandbox) -> str:
     """One known live account: an account-scoped halt must name a real one."""
-    database, _engine, _data_dir = isolated_db_sandbox
-    database.init_db()
+    _database, _engine, _data_dir = isolated_db_sandbox
+    _db_core.init_db()
     with get_session() as session:
         session.add(LiveAccountModel(id="acc-1", broker="alpaca", name="acc-1"))
         session.commit()
@@ -240,11 +241,11 @@ def test_two_racing_halt_writes_cannot_downgrade_each_other(
     import threading
     import time
 
-    database, _engine, _data_dir = isolated_db_sandbox
+    _database, _engine, _data_dir = isolated_db_sandbox
 
     set_live_kill_switch(account, "entries", actor="operator")
 
-    blocker = sqlite3.connect(str(database.DB_PATH), timeout=30)
+    blocker = sqlite3.connect(str(_db_core.DB_PATH), timeout=30)
     outcomes: dict[str, object] = {}
     try:
         blocker.execute("BEGIN IMMEDIATE")
@@ -300,11 +301,10 @@ def test_a_resume_racing_a_re_halt_cannot_interleave_into_a_lost_update(
     """
     import threading
 
-    import shared.database as database
 
     set_live_kill_switch(account, "entries", actor="operator")
 
-    real_utcnow = database._utcnow_naive
+    real_utcnow = _db_core._utcnow_naive
     clear_holds_lock = threading.Event()
     halt_queued = threading.Event()
 
@@ -317,7 +317,7 @@ def test_a_resume_racing_a_re_halt_cannot_interleave_into_a_lost_update(
             halt_queued.wait(timeout=30)
         return real_utcnow()
 
-    monkeypatch.setattr(database, "_utcnow_naive", _slow_utcnow)
+    monkeypatch.setattr("live_runner.control_state._utcnow_naive", _slow_utcnow)
 
     outcomes: dict[str, object] = {}
 
@@ -377,11 +377,11 @@ def test_a_resume_waits_for_the_write_lock_before_it_reads_the_row(
     import threading
     import time
 
-    database, _engine, _data_dir = isolated_db_sandbox
+    _database, _engine, _data_dir = isolated_db_sandbox
 
     set_live_kill_switch(account, "entries", actor="operator")
 
-    blocker = sqlite3.connect(str(database.DB_PATH), timeout=30)
+    blocker = sqlite3.connect(str(_db_core.DB_PATH), timeout=30)
     outcomes: dict[str, object] = {}
     try:
         blocker.execute("BEGIN IMMEDIATE")
@@ -405,7 +405,7 @@ def test_a_resume_waits_for_the_write_lock_before_it_reads_the_row(
         blocker.execute(
             "UPDATE live_kill_switch SET cleared_at = ?, cleared_by = 'raw-sql' "
             "WHERE scope = ?",
-            (database._utcnow_naive().isoformat(sep=" "), account),
+            (_db_core._utcnow_naive().isoformat(sep=" "), account),
         )
         blocker.commit()
 
@@ -483,7 +483,7 @@ def test_a_halt_for_an_unknown_account_is_allowed_when_accounts_are_unreadable(
     def _unreadable() -> list:
         raise OSError("database is unavailable")
 
-    monkeypatch.setattr("shared.database.list_live_accounts", _unreadable)
+    monkeypatch.setattr("live_runner.accounts_store.list_live_accounts", _unreadable)
 
     # 'acc-unverified' names no account either, but nothing can prove that now.
     set_live_kill_switch("acc-unverified", "flatten", actor="operator")

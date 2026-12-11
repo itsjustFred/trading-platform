@@ -6,7 +6,7 @@ import math
 import os
 import re
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
 from functools import lru_cache
@@ -17,16 +17,25 @@ from typing import Any, Callable
 import pandas as pd
 import pyarrow.parquet as pq
 
-from data_tools.path_safety import ensure_dataset_path_within, validate_dataset_component
+from data_tools.path_safety import validate_dataset_component
 from shared import market_calendar, venue_calendar
-from shared.constants import DATA_DIR, normalize_timeframe
+from shared.constants import DATA_DIR, STORE_TIMEFRAMES, normalize_timeframe
+from shared.ohlcv_store import (
+    DatasetEntry,
+    dataset_bounds,
+    list_datasets,
+    parquet_timestamp_bounds,
+    read_frame,
+)
 
 logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[float, str], None]
 LogCallback = Callable[[str], None]
 
-TIMEFRAME_ORDER = ["tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"]
+# Derived from the store vocabulary so a new store timeframe cannot be
+# silently skipped by coverage/gap math (#488 pre-mortem).
+TIMEFRAME_ORDER = list(STORE_TIMEFRAMES)
 US_INTRADAY_TIMEFRAMES = {"1m", "5m", "15m", "30m", "1h"}
 DEFAULT_HF_INTRADAY_COVERAGE_END = "2025-07-31"
 DEFAULT_ALPACA_INTRADAY_START = "2025-07-01"
@@ -65,6 +74,12 @@ INTERNAL_GAP_WARN_DAYS = 1
 # counting would reject every multi-week segment); >=95% of expected bars
 # must be present and no single bar-to-bar gap may exceed 3x the timeframe
 # in trading minutes, regardless of density.
+#
+# Nominal spacing surrogate for ``mn1`` coverage/density math only - monthly
+# bars are 28-31 days, so this is deliberately NOT a fixed bar length and
+# must never feed candle-close, staleness or bar-duration logic; it is
+# private so no other module can import it as a bar length (#488).
+_MN1_NOMINAL_MINUTES = 43200.0
 TIMEFRAME_MINUTES: dict[str, float] = {
     "1m": 1.0,
     "5m": 5.0,
@@ -74,11 +89,20 @@ TIMEFRAME_MINUTES: dict[str, float] = {
     "4h": 240.0,
     "1d": 1440.0,
     "1w": 10080.0,
+    # Nominal-only surrogate for monthly coverage/density math (bars are
+    # 28-31 days); NEVER a bar length - see _MN1_NOMINAL_MINUTES (#488).
+    "mn1": _MN1_NOMINAL_MINUTES,
 }
+# ``tick``/``s1`` have no fixed bar length and carry no minute step; every
+# other timeframe in ``TIMEFRAME_ORDER`` must, or coverage math silently
+# skips or KeyErrors on it (#488 pre-mortem).
+assert set(TIMEFRAME_MINUTES) == set(TIMEFRAME_ORDER) - {"tick", "s1"}
 SEGMENT_MIN_DENSITY = 0.95
 SEGMENT_MAX_GAP_MULTIPLIER = 3.0
-US_EQUITY_ASSET_CLASSES = frozenset(
-    {"equity", "stock", "stocks", "etf", "index"}
+# Canonical spellings from shared.venue_calendar: index underlyings share
+# the US equity session calendar, so they belong in the same set.
+US_EQUITY_ASSET_CLASSES = (
+    venue_calendar.US_EQUITY_ASSET_CLASSES | venue_calendar.INDEX_ASSET_CLASSES
 )
 US_EQUITY_CALENDAR_SOURCES = frozenset(
     {"alpaca", "dolthub", "huggingface", "test", "yfinance"}
@@ -452,7 +476,7 @@ def ensure_backtest_data(
                 f"Downloading data for {requirement.symbol} {requirement.timeframe}...",
             )
 
-        source_plan = _auto_download_source_plan(
+        source_plan = auto_download_source_plan(
             symbol=requirement.symbol,
             timeframe=requirement.timeframe,
             start=requirement.start or None,
@@ -474,7 +498,7 @@ def ensure_backtest_data(
                     f"via {source} ({step_start or 'auto'} -> {step_end or 'latest'})"
                     f"{coverage_note}"
                 )
-            _download_missing_ohlcv_data(
+            download_missing_ohlcv_data(
                 data_root=data_root,
                 symbol=requirement.symbol,
                 timeframe=requirement.timeframe,
@@ -511,6 +535,33 @@ def ensure_backtest_data(
 
     _invalidate_catalog_cache(data_root)
     return downloaded
+
+
+def check_backtest_data_gaps(
+    *,
+    symbols: list[str],
+    timeframe: str,
+    start: str = "",
+    end: str = "",
+    data_dir: str | Path = "",
+    modeling_resolution: str = "main_timeframe",
+) -> None:
+    """Raise when stored OHLCV coverage fails the internal-gap gate.
+
+    This is the check half of :func:`ensure_backtest_data` without its
+    download half: callers that must not fetch data (the viewer's job-spec
+    dispatch, #556) still get the same fail-closed coverage verdict the CLI
+    path enforces before a backtest starts.
+    """
+    requirements = _build_requirements(
+        symbols=symbols,
+        timeframe=timeframe,
+        start=start,
+        end=end,
+        modeling_resolution=modeling_resolution,
+    )
+    if requirements:
+        _fail_on_internal_gaps(_resolve_data_root(data_dir), requirements)
 
 
 def _resolve_data_root(data_dir: str | Path) -> Path:
@@ -550,7 +601,7 @@ def timeframe_nominal_days(timeframe: str | None) -> float:
     # sizing `s1` and `tick` as *one day* when they are one second. That silently
     # loosened their gap threshold 3x (1.0 -> 3.0 days), so a two-day hole in tick
     # data was reported as `ok` rather than as a warning. These are real labels:
-    # `KNOWN_TIMEFRAMES` in consolidate_parquets and the viewer both spell them this
+    # `STORE_TIMEFRAMES` in shared.ohlcv_store and the viewer both spell them this
     # way, and the grid downloader lists them by name in UNSUPPORTED_TIMEFRAMES.
     #
     # Not a backtest hazard on its own - `TIMEFRAME_MINUTES` has no entry for either,
@@ -559,6 +610,12 @@ def timeframe_nominal_days(timeframe: str | None) -> float:
     # should believe.
     if normalized in _SUBD_DAILY_TIMEFRAME_NOMINAL_DAYS:
         return _SUBD_DAILY_TIMEFRAME_NOMINAL_DAYS[normalized]
+    if normalized in ("mn1", "monthly"):
+        # ``mn1`` is a unit-first store label like ``s1``/``tick``, so the
+        # numeric-prefix regex below cannot express it. Its nominal spacing
+        # is the same 30-day surrogate ``TIMEFRAME_MINUTES`` uses for
+        # coverage math - never a bar length, since months vary 28-31 days.
+        return _MN1_NOMINAL_MINUTES / 1440.0
     match = re.match(r"^(\d+(?:\.\d+)?)\s*([a-z]+)$", normalized)
     if match is None:
         return 1.0
@@ -580,6 +637,19 @@ def timeframe_nominal_days(timeframe: str | None) -> float:
     if unit == "s":
         return count / 86_400.0
     return count
+
+
+# Every store timeframe must resolve through an explicit branch above — the
+# numeric-prefix fallback cannot express unit-first labels like ``mn1``, so
+# a new store token without a branch would silently size as 1.0 day and
+# skew gap/coverage math (#489 pre-mortem).
+_NOMINAL_DAYS_LABEL_RE = re.compile(r"^\d+(?:\.\d+)?(?:mo|[smhdw])$")
+assert all(
+    tf in _SUBD_DAILY_TIMEFRAME_NOMINAL_DAYS
+    or tf == "mn1"
+    or _NOMINAL_DAYS_LABEL_RE.match(tf) is not None
+    for tf in STORE_TIMEFRAMES
+), "store timeframe missing a timeframe_nominal_days branch"
 
 
 def scaled_gap_threshold_days(
@@ -636,116 +706,17 @@ def _fail_on_internal_gaps(data_root: Path, requirements: list[DataRequirement])
             )
 
 
-def _parquet_has_bar_in_range(path: Path, start_ts: pd.Timestamp, end_ts: pd.Timestamp) -> bool:
-    """Return whether the parquet at ``path`` has any timestamp within ``[start_ts, end_ts]``."""
-    try:
-        frame = pd.read_parquet(path, columns=["timestamp"])
-    except Exception as exc:
-        logger.warning("Could not inspect OHLCV timestamps for %s: %s", path, exc)
-        return False
-    if "timestamp" not in frame.columns or frame.empty:
-        return False
-    timestamps = pd.to_datetime(
-        frame["timestamp"], utc=True, errors="coerce", format="mixed"
-    ).dropna()
-    return ((timestamps >= start_ts) & (timestamps <= end_ts)).any()
-
-
-def _timestamp_column_index(parquet_file: "pq.ParquetFile") -> int | None:
-    """Index of the (case-insensitive) ``timestamp`` column, or None if absent."""
-    columns = list(parquet_file.schema_arrow.names)
-    lowered = [column.lower() for column in columns]
-    if "timestamp" not in lowered:
-        return None
-    return lowered.index("timestamp")
-
-
-def _stat_boundary(
-    metadata: "pq.FileMetaData", column_index: int, row_group_index: int, boundary: str
-) -> pd.Timestamp | None:
-    """Min/max timestamp statistic of one row group, or None when unavailable."""
-    stats = metadata.row_group(row_group_index).column(column_index).statistics
-    if stats is None or not getattr(stats, "has_min_max", False):
-        return None
-    value = stats.min if boundary == "min" else stats.max
-    parsed = pd.to_datetime(value, utc=True, errors="coerce")
-    return None if pd.isna(parsed) else pd.Timestamp(parsed)
-
-
-def _row_group_edge_timestamp(
-    parquet_file: "pq.ParquetFile",
-    columns: list[str],
-    column_index: int,
-    row_group_index: int,
-    *,
-    last: bool,
-) -> pd.Timestamp | None:
-    """First (``last=False``) or last (``last=True``) timestamp of a row group."""
-    group = parquet_file.read_row_group(row_group_index, columns=[columns[column_index]])
-    if not group.num_rows:
-        return None
-    position = group.num_rows - 1 if last else 0
-    parsed = pd.to_datetime(group.column(0)[position].as_py(), utc=True, errors="coerce")
-    return None if pd.isna(parsed) else pd.Timestamp(parsed)
-
-
-def ohlcv_timestamp_bounds(path: Path | str) -> tuple[pd.Timestamp, pd.Timestamp] | None:
-    """Public entry point for :func:`_parquet_timestamp_bounds`.
-
-    Returns ``(first_timestamp, last_timestamp)`` of a stored OHLCV parquet, or
-    None when the bounds cannot be established (unreadable file, no timestamp
-    column, no rows). Callers that need to know *when* a symbol's data exists —
-    e.g. the universe provenance / survivorship diagnostic — read the bounds
-    through this name; None means "unknown", never "no data".
-    """
-    return _parquet_timestamp_bounds(Path(path))
-
-
 def _parquet_timestamp_bounds(path: Path) -> tuple[pd.Timestamp, pd.Timestamp] | None:
     """Read the min/max timestamp of a parquet without materializing the column.
 
-    Row-group min/max statistics are used when present; only the boundary row
-    groups are read as a fallback. This keeps repeated coverage checks cheap
-    instead of scanning the full timestamp column every time (DV-B17).
-
-    Statistics are only a *lower bound* for the true max: a writer that
-    appended rows out of order (or disabled statistics) reports a max below
-    the newest stored row. The last-group statistic is therefore
-    cross-checked against the actual last row of that group — the same rule
-    as :meth:`data_tools.downloaders.base.Downloader._read_latest_timestamp`.
+    Delegates to the shared parquet boundary reader so coverage checks use the
+    same statistics-plus-boundary-row rule as downloader resume (DV-B17).
     """
     try:
-        parquet_file = pq.ParquetFile(path)
+        return parquet_timestamp_bounds(path)
     except Exception as exc:
         logger.warning("Could not inspect OHLCV timestamps for %s: %s", path, exc)
         return None
-
-    column_index = _timestamp_column_index(parquet_file)
-    if column_index is None:
-        return None
-    columns = list(parquet_file.schema_arrow.names)
-    metadata = parquet_file.metadata
-    if metadata is None or metadata.num_rows == 0 or metadata.num_row_groups == 0:
-        return None
-
-    last_group = metadata.num_row_groups - 1
-    start = _stat_boundary(metadata, column_index, 0, "min")
-    end = _stat_boundary(metadata, column_index, last_group, "max")
-
-    # The last-group statistic understates the newest row for out-of-order
-    # appends, so it is cross-checked against the group's actual last row.
-    row_end = _row_group_edge_timestamp(
-        parquet_file, columns, column_index, last_group, last=True
-    )
-    if row_end is not None and (end is None or row_end > end):
-        end = row_end
-
-    if start is None:
-        start = _row_group_edge_timestamp(parquet_file, columns, column_index, 0, last=False)
-
-    if start is None or end is None:
-        return None
-    return start, end
 
 
 def _find_gaps_inside_file(
@@ -813,15 +784,16 @@ def _find_gaps_inside_file(
 
 
 def find_internal_gaps(
-    symbol_dir: Path,
+    data_root: str | Path,
+    symbol: str,
     timeframe: str | None = None,
     *,
     threshold_days: float | None = None,
 ) -> list[dict[str, object]]:
-    """Detect holes *inside* the stored timestamp range of one symbol directory.
+    """Detect holes *inside* the stored timestamp range of one symbol.
 
     Coverage based on global min/max passes files that simply stop in the
-    middle (DV-B15). This compares the bar-to-bar boundaries of every parquet
+    middle (DV-B15). This compares the bar-to-bar boundaries of every dataset
     that belongs to the symbol: adjacent files (segmented/monthly storage) and
     the bars inside one file. Every hole longer than ``threshold_days``
     (default: ``INTERNAL_GAP_WARN_DAYS``, 1 calendar day) is reported, largest
@@ -829,74 +801,63 @@ def find_internal_gaps(
     whichever one happened to be longest. Gaps are measured in calendar days, so a
     regular weekend (~2 days) is reported as a warning.
     """
-    def _matches_timeframe(path: Path) -> bool:
-        if timeframe is None:
-            return True
-        stem = path.stem.lower()
-        normalized = timeframe.lower()
-        return (
-            stem == normalized
-            or stem.startswith(f"{normalized}_")
-            or stem.startswith(f"{normalized}-")
-        )
+    normalized_symbol = str(symbol or "").strip().upper()
+    normalized_timeframe = ""
+    if timeframe is not None and str(timeframe).strip():
+        normalized_timeframe = normalize_timeframe(str(timeframe).strip())
+    try:
+        validate_dataset_component(normalized_symbol, name="symbol")
+        if normalized_timeframe:
+            validate_dataset_component(normalized_timeframe, name="timeframe")
+    except ValueError:
+        return []
 
     if threshold_days is None:
         # Without a timeframe there is no nominal spacing to scale against, so
         # widening would only hide real holes. Keep the fixed floor.
         threshold_days = (
-            scaled_gap_threshold_days(timeframe, INTERNAL_GAP_WARN_DAYS)
-            if timeframe
+            scaled_gap_threshold_days(normalized_timeframe, INTERNAL_GAP_WARN_DAYS)
+            if normalized_timeframe
             else INTERNAL_GAP_WARN_DAYS
         )
 
-    parquet_paths = sorted(
-        path for path in symbol_dir.rglob("*.parquet") if _matches_timeframe(path)
+    entries = list_datasets(
+        data_root,
+        symbol=normalized_symbol,
+        timeframe=normalized_timeframe,
     )
-    bounds: list[tuple[pd.Timestamp, pd.Timestamp, Path]] = []
-    for path in parquet_paths:
-        file_bounds = _parquet_timestamp_bounds(path)
-        if file_bounds is not None:
-            bounds.append((file_bounds[0], file_bounds[1], path))
-    if not bounds:
-        return []
-
     gaps: list[InternalGap] = []
-
-    # Gap between the bars of adjacent files (e.g. monthly/segmented storage).
-    bounds.sort(key=lambda item: item[0])
-    for (_, previous_end, _), (next_start, _, _) in pairwise(bounds):
-        gap_days = (next_start - previous_end).total_seconds() / 86_400
-        if gap_days > threshold_days:
-            gaps.append(
-                InternalGap(
-                    start=previous_end.date().isoformat(),
-                    end=next_start.date().isoformat(),
-                    gap_days=gap_days,
-                    start_ts=previous_end.isoformat(),
-                    end_ts=next_start.isoformat(),
-                )
-            )
-
-    # Largest hole inside each file; see _find_gaps_inside_file for the cost.
-    for _, _, path in bounds:
-        file_gaps = _find_gaps_inside_file(path, threshold_days=threshold_days)
-        gaps.extend(file_gaps)
-
-    # Every hole above the threshold, largest first. The `max()` this replaces
-    # collapsed *across* files as well as within them, so the same fail-open
-    # applied to a segmented layout: a real outage in one month's file was invisible
-    # whenever a longer holiday week lived in another. Largest first keeps the
-    # "most actionable gap first" property the collapse was there to provide.
-    return [gap.to_dict() for gap in sorted(gaps, key=lambda g: g.gap_days, reverse=True)]
-
-
-def _contained_rglob(root: Path, pattern: str) -> Iterator[Path]:
-    for path in root.rglob(pattern):
-        try:
-            ensure_dataset_path_within(root, path)
-        except ValueError:
+    for entry in entries:
+        entry_threshold = (
+            threshold_days
+            if threshold_days is not None
+            else scaled_gap_threshold_days(entry.timeframe, INTERNAL_GAP_WARN_DAYS)
+        )
+        bounds = []
+        for path in entry.segments or (entry.path,):
+            file_bounds = _parquet_timestamp_bounds(path)
+            if file_bounds is not None:
+                bounds.append((file_bounds[0], file_bounds[1], path))
+        if not bounds:
             continue
-        yield path
+        bounds.sort(key=lambda item: item[0])
+        for (_, previous_end, _), (next_start, _, _) in pairwise(bounds):
+            gap_days = (next_start - previous_end).total_seconds() / 86_400
+            if gap_days > entry_threshold:
+                gaps.append(
+                    InternalGap(
+                        start=previous_end.date().isoformat(),
+                        end=next_start.date().isoformat(),
+                        gap_days=gap_days,
+                        start_ts=previous_end.isoformat(),
+                        end_ts=next_start.isoformat(),
+                    )
+                )
+        for _, _, path in bounds:
+            gaps.extend(
+                _find_gaps_inside_file(path, threshold_days=entry_threshold)
+            )
+    return [gap.to_dict() for gap in sorted(gaps, key=lambda g: g.gap_days, reverse=True)]
 
 
 def has_ohlcv_bars_in_range(
@@ -930,24 +891,26 @@ def has_ohlcv_bars_in_range(
     except ValueError:
         return False
 
-    ohlcv_root = _resolve_data_root(data_dir) / "ohlcv"
-    matches = sorted(
-        path
-        for path in _contained_rglob(ohlcv_root, f"**/{normalized_timeframe}.parquet")
-        if path.parent.name.upper() == normalized_symbol
-    )
-    return any(_parquet_has_bar_in_range(path, start_ts, end_ts) for path in matches)
+    for entry in list_datasets(
+        _resolve_data_root(data_dir),
+        symbol=normalized_symbol,
+        timeframe=normalized_timeframe,
+    ):
+        frame = read_frame(entry, start=start, end=end, columns=["timestamp"])
+        if not frame.empty:
+            return True
+    return False
 
 
-def _segment_dataset_files(
+def _segment_dataset_entries(
     symbol: str,
     timeframe: str,
     data_dir: str | Path,
-) -> list[Path]:
-    """Parquet files for ``symbol``/``timeframe`` under ``ohlcv/``.
+) -> list[DatasetEntry]:
+    """Manifest entries for ``symbol``/``timeframe`` under ``ohlcv/``.
 
-    One directory scan serves timestamp collection AND venue-pair discovery;
-    callers that need both must not ``rglob`` twice per segment.
+    One manifest scan serves timestamp collection AND venue-pair discovery;
+    callers that need both must not scan twice per segment.
     """
     normalized_symbol = str(symbol or "").strip().upper()
     normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
@@ -956,35 +919,35 @@ def _segment_dataset_files(
         validate_dataset_component(normalized_timeframe, name="timeframe")
     except ValueError:
         return []
-    ohlcv_root = _resolve_data_root(data_dir) / "ohlcv"
-    return sorted(
-        path
-        for path in _contained_rglob(ohlcv_root, f"**/{normalized_timeframe}.parquet")
-        if path.parent.name.upper() == normalized_symbol
+    return list_datasets(
+        _resolve_data_root(data_dir),
+        symbol=normalized_symbol,
+        timeframe=normalized_timeframe,
     )
 
 
-def _timestamps_in_files(
-    files: list[Path],
+def _timestamps_in_entries(
+    entries: list[DatasetEntry],
     start_ts: pd.Timestamp,
     end_ts: pd.Timestamp,
 ) -> list[pd.Timestamp]:
     """Collect sorted unique bar timestamps in ``[start_ts, end_ts]``."""
     stamps: set[pd.Timestamp] = set()
-    for path in files:
-        try:
-            frame = pd.read_parquet(path, columns=["timestamp"])
-        except Exception:
-            continue
-        if "timestamp" not in frame.columns or frame.empty:
-            continue
-        parsed = pd.to_datetime(
-            frame["timestamp"], utc=True, errors="coerce", format="mixed"
-        ).dropna()
-        for value in parsed:
-            ts = pd.Timestamp(value)
-            if start_ts <= ts <= end_ts:
-                stamps.add(ts)
+    for entry in entries:
+        for path in entry.segments or (entry.path,):
+            try:
+                frame = pd.read_parquet(path, columns=["timestamp"])
+            except Exception:
+                continue
+            if "timestamp" not in frame.columns or frame.empty:
+                continue
+            parsed = pd.to_datetime(
+                frame["timestamp"], utc=True, errors="coerce", format="mixed"
+            ).dropna()
+            for value in parsed:
+                ts = pd.Timestamp(value)
+                if start_ts <= ts <= end_ts:
+                    stamps.add(ts)
     return sorted(stamps)
 
 
@@ -995,20 +958,15 @@ def _segment_venue_metadata(
 ) -> tuple[set[str], set[str]]:
     normalized_symbol = str(symbol or "").strip().upper()
     normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
-    ohlcv_root = _resolve_data_root(data_dir) / "ohlcv"
-    matches = _contained_rglob(
-        ohlcv_root,
-        f"**/{normalized_timeframe}.parquet",
-    )
     asset_classes: set[str] = set()
     sources: set[str] = set()
-    for path in matches:
-        if path.parent.name.upper() != normalized_symbol:
-            continue
-        parts = path.relative_to(ohlcv_root).parts
-        if len(parts) >= 4:
-            sources.add(parts[0].lower())
-            asset_classes.add(parts[1].lower())
+    for entry in list_datasets(
+        _resolve_data_root(data_dir),
+        symbol=normalized_symbol,
+        timeframe=normalized_timeframe,
+    ):
+        sources.add(entry.source.lower())
+        asset_classes.add(entry.asset_class.lower())
     return asset_classes, sources
 
 
@@ -1025,52 +983,13 @@ def _uses_us_equity_calendar(
     if asset_classes:
         return False
     normalized = str(symbol or "").strip().upper()
-    if _is_forex_symbol(normalized) or _is_dukascopy_symbol(normalized):
+    if is_forex_symbol(normalized) or is_dukascopy_symbol(normalized):
         return False
     crypto_bases = {"BTC", "ETH", "SOL", "XRP", "ADA", "DOGE", "LTC", "AVAX"}
     base = normalized.split("-", 1)[0].removesuffix("USD")
     if base in crypto_bases:
         return False
     return _US_STOCK_SYMBOL_PATTERN.fullmatch(normalized) is not None
-
-
-def _venue_pairs_from_files(
-    files: list[Path],
-    ohlcv_root: Path,
-) -> set[tuple[str, str]]:
-    pairs: set[tuple[str, str]] = set()
-    for path in files:
-        parts = path.relative_to(ohlcv_root).parts
-        if len(parts) >= 4:
-            pairs.add((parts[0].lower(), parts[1].lower()))
-        elif len(parts) == 3:
-            pairs.add((parts[0].lower(), ""))
-    return pairs
-
-
-def _segment_venue_pairs(
-    symbol: str,
-    timeframe: str,
-    data_dir: str | Path,
-) -> set[tuple[str, str]]:
-    """``(source, asset_class)`` pairs declared by matching dataset paths.
-
-    Layouts are ``ohlcv/<source>/<asset_class>/.../<symbol>/<tf>.parquet``;
-    a three-component ``ohlcv/<source>/<symbol>/<tf>.parquet`` path (test
-    fixtures) contributes the source with no asset class.
-    """
-    normalized_symbol = str(symbol or "").strip().upper()
-    normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
-    try:
-        validate_dataset_component(normalized_symbol, name="symbol")
-        validate_dataset_component(normalized_timeframe, name="timeframe")
-    except ValueError:
-        return set()
-    ohlcv_root = _resolve_data_root(data_dir) / "ohlcv"
-    return _venue_pairs_from_files(
-        _segment_dataset_files(normalized_symbol, normalized_timeframe, data_dir),
-        ohlcv_root,
-    )
 
 
 def _resolve_segment_venue_calendar(
@@ -1087,7 +1006,10 @@ def _resolve_segment_venue_calendar(
     files, avoiding a second ``rglob`` per segment.
     """
     if pairs is None:
-        pairs = _segment_venue_pairs(symbol, timeframe, data_dir)
+        pairs = {
+            (entry.source.lower(), entry.asset_class.lower())
+            for entry in _segment_dataset_entries(symbol, timeframe, data_dir)
+        }
     pairs = pairs or {("", "")}
     calendars: list[venue_calendar.VenueCalendar] = []
     for src, asset in sorted(pairs):
@@ -1197,8 +1119,8 @@ def has_sufficient_segment_coverage(
         explicit_session = _explicit_session_window(session, session_start, session_end)
     except ValueError:
         return False
-    files = _segment_dataset_files(symbol, normalized_timeframe, data_dir)
-    stamps = _timestamps_in_files(files, start_ts, end_ts)
+    entries = _segment_dataset_entries(symbol, normalized_timeframe, data_dir)
+    stamps = _timestamps_in_entries(entries, start_ts, end_ts)
     if not stamps:
         return False
 
@@ -1224,8 +1146,10 @@ def has_sufficient_segment_coverage(
                 return False
         return True
 
-    ohlcv_root = _resolve_data_root(data_dir) / "ohlcv"
-    pairs = _venue_pairs_from_files(files, ohlcv_root)
+    pairs = {
+        (entry.source.lower(), entry.asset_class.lower())
+        for entry in entries
+    }
     calendar = _resolve_segment_venue_calendar(
         symbol, normalized_timeframe, data_dir, pairs=pairs
     )
@@ -1404,6 +1328,12 @@ def _build_requirements(
         symbol = str(raw_symbol or "").strip().upper()
         if not symbol:
             continue
+        # Legacy spellings (US100, US500, ...) resolve to the canonical
+        # pipeline name so coverage checks and the download target the same
+        # dataset the store actually publishes (#488).
+        dukascopy_canonical = _dukascopy_canonical_symbol(symbol)
+        if dukascopy_canonical is not None:
+            symbol = dukascopy_canonical
         validate_dataset_component(symbol, name="symbol")
         for required_timeframe in timeframes:
             validate_dataset_component(required_timeframe, name="timeframe")
@@ -1475,17 +1405,13 @@ def _coverage_for(data_root: Path, symbol: str, timeframe: str) -> tuple[str, st
         validate_dataset_component(timeframe, name="timeframe")
     except ValueError:
         return None
-    ohlcv_root = data_root / "ohlcv"
-    matches = sorted(_contained_rglob(ohlcv_root, f"**/{symbol}/{timeframe}.parquet"))
-    if not matches:
-        return None
-
+    entries = list_datasets(data_root, symbol=symbol, timeframe=timeframe)
     starts: list[str] = []
     ends: list[str] = []
-    for path in matches:
-        bounds = _parquet_timestamp_bounds(path)
+    for entry in entries:
+        bounds = dataset_bounds(entry)
         if bounds is None:
-            logger.warning("Could not inspect OHLCV coverage for %s", path)
+            logger.warning("Could not inspect OHLCV coverage for %s", entry.path)
             continue
         start, end = bounds
         starts.append(start.date().isoformat())
@@ -1664,14 +1590,8 @@ def analyze_ohlcv_coverage(data_root: Path, requirement: DataRequirement) -> dic
             "failed_downloads": [],
             "error": str(exc),
         }
-    symbol_dir_candidates = sorted(
-        _contained_rglob(data_root / "ohlcv", f"**/{symbol}")
-    )
-    gaps: list[dict[str, object]] = []
+    gaps = find_internal_gaps(data_root, symbol, timeframe)
     bounds = _coverage_for(data_root, symbol, timeframe)
-
-    for candidate in symbol_dir_candidates:
-        gaps.extend(find_internal_gaps(candidate, timeframe))
 
     error: str | None = None
     # Both the stored-bounds check below and the gap window filter further down
@@ -1770,40 +1690,45 @@ def _normalize_coverage_date(value: str | None) -> str | None:
     return pd.Timestamp(parsed).date().isoformat()
 
 
-def _is_forex_symbol(symbol: str) -> bool:
+def is_forex_symbol(symbol: str) -> bool:
+    # Calendar heuristic only — it decides whether the US equity calendar
+    # applies, not which vendor serves the symbol. Routing is decided by
+    # ``_dukascopy_canonical_symbol``/``is_dukascopy_symbol`` (#488).
     normalized = str(symbol or "").strip().upper()
-    if "/" in normalized:
+    if venue_calendar.is_fx_pair(normalized):
         return True
+    # Exotic pairs can quote a currency outside ``FX_CURRENCY_CODES``
+    # (USDBDT, EURXOF). Requiring BOTH halves ISO would class them as US
+    # equity tickers - the stock pattern accepts any 6-letter symbol - so a
+    # single known currency half is enough. Requiring NEITHER would
+    # re-admit equity names like NVIDIA into the forex bucket.
     if len(normalized) == 6 and normalized.isalpha():
-        return True
-    try:
-        from data_tools.downloaders.dukascopy_native import SYMBOL_CONFIG
-
-        return normalized in {
-            key.upper()
-            for key, value in SYMBOL_CONFIG.items()
-            if str(value.get("asset_class", "")).strip().lower() == "forex"
-        }
-    except Exception:
-        return False
+        return (
+            normalized[:3] in venue_calendar.FX_CURRENCY_CODES
+            or normalized[3:] in venue_calendar.FX_CURRENCY_CODES
+        )
+    # Metals (XAUUSD/XAGUSD) are Dukascopy instruments and are excluded by
+    # the ``is_dukascopy_symbol`` checks at both call sites.
+    return False
 
 
-def _is_dukascopy_symbol(symbol: str) -> bool:
-    normalized = str(symbol or "").strip().upper()
-    try:
-        from data_tools.downloaders.dukascopy_native import SYMBOL_CONFIG
+def _dukascopy_canonical_symbol(symbol: str) -> str | None:
+    """Canonical pipeline symbol for ``symbol``, or ``None`` if unserved."""
+    from data_tools.dukascopy.convert import canonical_symbol
 
-        return normalized in {key.upper() for key in SYMBOL_CONFIG}
-    except Exception:
-        return False
+    return canonical_symbol(symbol)
 
 
-def _is_us_intraday_stock(symbol: str, timeframe: str) -> bool:
+def is_dukascopy_symbol(symbol: str) -> bool:
+    return _dukascopy_canonical_symbol(symbol) is not None
+
+
+def is_us_intraday_stock(symbol: str, timeframe: str) -> bool:
     normalized_symbol = str(symbol or "").strip().upper()
     normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
     if normalized_timeframe not in US_INTRADAY_TIMEFRAMES:
         return False
-    if _is_forex_symbol(normalized_symbol) or _is_dukascopy_symbol(normalized_symbol):
+    if is_forex_symbol(normalized_symbol) or is_dukascopy_symbol(normalized_symbol):
         return False
     if not _US_STOCK_SYMBOL_PATTERN.fullmatch(normalized_symbol):
         return False
@@ -1812,17 +1737,19 @@ def _is_us_intraday_stock(symbol: str, timeframe: str) -> bool:
     return True
 
 
-def _auto_download_source(symbol: str, timeframe: str) -> str:
+def auto_download_source(symbol: str, timeframe: str) -> str:
     normalized_symbol = str(symbol or "").strip().upper()
     normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
-    if _is_dukascopy_symbol(normalized_symbol) or _is_forex_symbol(normalized_symbol):
+    # Only symbols the Dukascopy pipeline can fetch route there; other
+    # forex-looking pairs fall through to the generic vendors (#488).
+    if _dukascopy_canonical_symbol(normalized_symbol) is not None:
         return "dukascopy"
-    if _is_us_intraday_stock(normalized_symbol, normalized_timeframe):
+    if is_us_intraday_stock(normalized_symbol, normalized_timeframe):
         return "huggingface"
     return "yfinance"
 
 
-def _auto_download_source_plan(
+def auto_download_source_plan(
     *,
     symbol: str,
     timeframe: str,
@@ -1831,7 +1758,7 @@ def _auto_download_source_plan(
 ) -> list[dict[str, str | None]]:
     normalized_symbol = str(symbol or "").strip().upper()
     normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
-    default_source = _auto_download_source(normalized_symbol, normalized_timeframe)
+    default_source = auto_download_source(normalized_symbol, normalized_timeframe)
     if default_source != "huggingface":
         return [{"source": default_source, "start": start, "end": end}]
 
@@ -1883,7 +1810,7 @@ def _auto_download_source_plan(
     return plan
 
 
-def _download_missing_ohlcv_data(
+def download_missing_ohlcv_data(
     *,
     data_root: Path,
     symbol: str,
@@ -1961,20 +1888,56 @@ def _download_missing_ohlcv_data(
         return
 
     if selected_source in {"dukascopy", "jforex"}:
-        from data_tools.downloaders.dukascopy_native import DukascopyNativeDownloader
-
-        DukascopyNativeDownloader().download(
+        _download_dukascopy_pipeline_missing(
+            data_root=data_root,
             symbol=normalized_symbol,
             timeframe=normalized_timeframe,
-            output_dir=data_root,
             start=start,
             end=end,
-            offer_side="bid",
         )
         return
 
     raise ValueError(
         f"Unsupported auto-download source '{selected_source}' for {normalized_symbol}"
+    )
+
+
+def _download_dukascopy_pipeline_missing(
+    *,
+    data_root: Path,
+    symbol: str,
+    timeframe: str,
+    start: str | None,
+    end: str | None,
+) -> None:
+    # The Dukascopy pipeline is the only writer of ohlcv/dukascopy: it
+    # fetches bi5, stores two-sided bid/ask M1 and rebuilds every higher
+    # timeframe from M1. There is no per-timeframe or single-side mode.
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    # ``normalize_timeframe`` only knows the small alias table; genesis
+    # spellings (``m5``, ``h4``, ``w1`` …) pass through unchanged and would
+    # fail the whitelist below. ``platform_timeframe_spelling`` maps both
+    # genesis and platform spellings onto the platform tokens the pipeline
+    # serves (#488).
+    pipeline_timeframe = dukascopy_pipeline.convert.platform_timeframe_spelling(
+        normalize_timeframe(timeframe)
+    )
+    if pipeline_timeframe not in dukascopy_pipeline.TIMEFRAME_WHITELIST:
+        raise ValueError(
+            f"Dukascopy pipeline does not provide timeframe "
+            f"'{timeframe}' for {symbol} "
+            f"(supported: {', '.join(sorted(dukascopy_pipeline.TIMEFRAME_WHITELIST))})"
+        )
+    dukascopy_symbol = _dukascopy_canonical_symbol(symbol)
+    if dukascopy_symbol is None:
+        raise ValueError(f"Dukascopy pipeline does not serve symbol '{symbol}'")
+    dukascopy_pipeline.update_dataset(
+        data_root,
+        symbols=[dukascopy_symbol],
+        timeframes=[pipeline_timeframe],
+        start=start or None,
+        end=dukascopy_pipeline.exclusive_end_for_inclusive(end),
     )
 
 

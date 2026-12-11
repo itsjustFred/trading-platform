@@ -18,21 +18,35 @@ from risk.engine import RiskEngine
 from risk.models import TradeSignal as RiskTradeSignal
 from risk.models import realized_risk_amount, realized_risk_percent
 from runner.engines import contract
+from runner.engines._shared import (
+    ASK_COLUMNS,
+    bar_price,
+    frame_has_ask_side,
+)
 from runner.fees import resolve_fee_model
 from runner.slippage import BarSpreadSlippage, resolve_slippage_model
 from runner.stats import compute_stats_for_result
-from shared.constants import DATA_DIR, VALID_TIMEFRAMES, normalize_timeframe
-from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
+from shared import ohlcv_store
+from shared.constants import DATA_DIR, normalize_timeframe
+from shared.models import (
+    VALID_TIMEFRAMES,
+    BacktestMeta,
+    BacktestResult,
+    EquityPoint,
+    Trade,
+    TradeExit,
+)
+from shared.money import (
+    MoneyParseError,
+    is_bool_value,
+    parse_money,
+    parse_optional,
+)
 from shared.trailing import (
     REPLAY_SUPPORTED_TRAILING_MODES,
-    TRAILING_MODE_SUPERTREND_FLIP,
     TRAILING_SL_CONFIG_METADATA_KEY,
-    SupertrendFlipPlan,
-    parse_supertrend_flip_plan,
-    tp1_partial_quantity,
     validate_trailing_sl_config,
 )
-from signal_bots.ramjet.processor import calculate_supertrend
 from signal_bots.registry import get_signal_processor
 
 logger = logging.getLogger(__name__)
@@ -56,16 +70,45 @@ def _to_timestamp(value: Any) -> pd.Timestamp:
     return pd.Timestamp(ts)
 
 
-def _to_optional_float(value: Any) -> float | None:
-    if value is None:
-        return None
+def _positive_price_or_refuse(parsed: float | None, value: Any, field: str) -> float | None:
+    """The ``> 0`` half of the payload price rule, shared by both helpers."""
+    if parsed is not None and parsed <= 0:
+        raise ValueError(f"{field} must be finite and > 0, got {value!r}")
+    return parsed
+
+
+def _to_optional_price(value: Any, field: str) -> float | None:
+    """An optional payload price level: ``None`` only when the field is absent.
+
+    (#601) a present-but-unusable level refuses — NaN used to map to "absent"
+    (a guessed fallback stop downstream), ``float(True)`` became ``1.0``,
+    and ``inf`` slipped past ``pd.isna``. A present level must be a finite
+    price ``> 0``; both callers (``stop_loss``/``take_profit``) are prices,
+    so the positivity check lives here rather than being re-guarded per
+    call site (code-review on #601). The bool/parse/finite discipline is
+    ``shared.money.parse_optional``; only the ``> 0`` price rule is local.
+    """
     try:
-        numeric = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid numeric value: {value!r}") from exc
-    if pd.isna(numeric):
-        return None
-    return numeric
+        parsed = parse_optional(value)
+    except MoneyParseError as exc:
+        raise ValueError(f"{field} must be finite and > 0, got {value!r}") from exc
+    return _positive_price_or_refuse(parsed, value, field)
+
+
+def _to_required_price(value: Any, field: str) -> float:
+    """A required positive-finite payload price (``entry_price``).
+
+    Same refusal discipline as ``_to_optional_price`` — (#601) a boolean,
+    non-finite or unparseable value raises naming the field; there is no
+    "absent" for a required price.
+    """
+    try:
+        parsed = parse_money(value)
+    except MoneyParseError as exc:
+        raise ValueError(f"{field} must be finite and > 0, got {value!r}") from exc
+    result = _positive_price_or_refuse(parsed, value, field)
+    assert result is not None  # parse_money never returns None
+    return result
 
 
 def _coerce_action(value: Any) -> str:
@@ -106,16 +149,10 @@ class ReplaySignal:
 
         timestamp = _to_timestamp(payload.get("timestamp"))
         action = _coerce_action(payload.get("action"))
-        entry_price = float(payload.get("entry_price"))
-        if not math.isfinite(entry_price) or entry_price <= 0:
-            raise ValueError("entry_price must be finite and > 0")
+        entry_price = _to_required_price(payload.get("entry_price"), "entry_price")
 
-        stop_loss = _to_optional_float(payload.get("stop_loss"))
-        take_profit = _to_optional_float(payload.get("take_profit"))
-        if stop_loss is not None and (not math.isfinite(stop_loss) or stop_loss <= 0):
-            raise ValueError("stop_loss must be finite and > 0")
-        if take_profit is not None and (not math.isfinite(take_profit) or take_profit <= 0):
-            raise ValueError("take_profit must be finite and > 0")
+        stop_loss = _to_optional_price(payload.get("stop_loss"), "stop_loss")
+        take_profit = _to_optional_price(payload.get("take_profit"), "take_profit")
 
         return cls(
             timestamp=timestamp,
@@ -128,52 +165,6 @@ class ReplaySignal:
             source=source or "internal",
             metadata=dict(metadata),
         )
-
-
-#: ``supertrend_flip`` phases (#168), in order.
-_FLIP_PHASE_BEFORE_TP1 = "before_tp1"
-_FLIP_PHASE_AWAIT_GREEN = "await_green"
-_FLIP_PHASE_ACTIVE = "active"
-#: Fill convention of the flip leg (the only exit that is not at a level or at
-#: the signal bar's close): decided at the flip bar's close, filled at the next
-#: bar's open. Recorded per trade so the run-level ``signal_exit_fill`` is not
-#: read as covering it.
-FLIP_EXIT_FILL = "next_bar_open"
-
-
-@dataclass(slots=True)
-class _FlipState:
-    """Progress of one ``supertrend_flip`` position through its workflow."""
-
-    plan: SupertrendFlipPlan
-    phase: str = _FLIP_PHASE_BEFORE_TP1
-    #: Set at the close of the first red bar after activation; the remainder
-    #: is then closed at the OPEN of the next bar (next-open fill model).
-    exit_pending: bool = False
-    tp1_time: pd.Timestamp | None = None
-    #: Bar that touched the TP1 level while the whole-share tranche floored to
-    #: zero shares, so TP1 was skipped there (the original bot's answer).
-    tp1_skipped_time: pd.Timestamp | None = None
-    activation_time: pd.Timestamp | None = None
-    flip_bar_time: pd.Timestamp | None = None
-
-    def to_meta(self) -> dict[str, Any]:
-        def iso(value: pd.Timestamp | None) -> str | None:
-            return _to_iso(value) if value is not None else None
-
-        return {
-            "tp1_price": self.plan.tp1_price,
-            "tp1_exit_fraction": self.plan.tp1_exit_fraction,
-            "breakeven_after_tp1": self.plan.breakeven_after_tp1,
-            "supertrend_period": self.plan.supertrend_period,
-            "supertrend_multiplier": self.plan.supertrend_multiplier,
-            "phase": self.phase,
-            "tp1_time": iso(self.tp1_time),
-            "tp1_skipped_time": iso(self.tp1_skipped_time),
-            "activation_time": iso(self.activation_time),
-            "flip_bar_time": iso(self.flip_bar_time),
-            "flip_exit_fill": FLIP_EXIT_FILL,
-        }
 
 
 def _unchecked_window(
@@ -208,12 +199,6 @@ class _OpenPosition:
     trailing_updates: int = 0
     mae: float = 0.0
     mfe: float = 0.0
-    #: ``supertrend_flip`` workflow state; ``None`` for every other mode.
-    flip: _FlipState | None = None
-    #: Exits already taken from this position (TP1 partial). ``quantity`` is
-    #: what is still open; the trade's entry quantity is ``quantity`` plus the
-    #: partial quantities.
-    partial_exits: list[TradeExit] = field(default_factory=list)
 
 
 def _net_pnl_of(trade: Trade) -> float:
@@ -233,17 +218,10 @@ class SignalReplayAdapter:
     silently skipped); protective exits settle across ALL open positions per
     signal, not just the signaled symbol.
 
-    Exception (#168): the ``supertrend_flip`` exit fills at the OPEN of the
-    bar after the red flip bar, because the flip is only known at that bar's
-    close. If the flip bar is the last bar of the data the position is closed
-    like every other open position at the end of the data. See
-    :meth:`_check_flip_bar` for the full per-bar ordering.
-
-    Gap fills (#287, extended by the 2026-11-13 owner decision): BOTH the
-    ``supertrend_flip`` workflow and the plain protective path fill at the
-    bar's OPEN when the bar opens beyond the level
-    (``contract.resolve_protective_exit``); intrabar touches keep the level
-    fill.
+    Gap fills (#287, extended by the 2026-11-13 owner decision): the
+    protective path fills at the bar's OPEN when the bar opens beyond the
+    level (``contract.resolve_protective_exit``); intrabar touches keep the
+    level fill.
     """
 
     def __init__(
@@ -269,6 +247,16 @@ class SignalReplayAdapter:
         self._max_leverage = max_leverage
         self.initial_capital = float(initial_capital)
         self.default_timeframe = normalize_timeframe(default_timeframe) or default_timeframe
+        # The fallback grid must honour the same execution vocabulary the
+        # explicit ``timeframe`` argument and the engine contract validate
+        # against - ``mn1`` or any unlisted label would otherwise run a
+        # backtest on a bar grid live execution refuses (#488).
+        if self.default_timeframe and self.default_timeframe not in VALID_TIMEFRAMES:
+            raise ValueError(
+                f"Invalid default_timeframe {default_timeframe!r} "
+                f"(normalised {self.default_timeframe!r}); expected one of "
+                f"{', '.join(VALID_TIMEFRAMES)}"
+            )
         # #84: explicit fee model (no silent gross); resolved at run() so
         # per-run metadata can also declare costs.
         self._fee_model = fee_model
@@ -299,6 +287,36 @@ class SignalReplayAdapter:
             raise ValueError("OHLCV frame requires timestamp column")
 
         frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
+        missing = [
+            column
+            for column in ("open", "high", "low", "close")
+            if column not in frame.columns
+        ]
+        if missing:
+            raise ValueError(
+                f"OHLCV frame requires columns: {', '.join(missing)}"
+            )
+        # #615: to_numeric would silently turn a boolean cell into 1.0/0.0
+        # before bar_price ever sees it — refuse the corrupt column here.
+        # ask_* cells skip to_numeric but _row_value refuses booleans just
+        # the same, so they are gated up front for a consistent failure
+        # point instead of a mid-run surprise. A boolean-dtype column
+        # (numpy ``bool``, ``BooleanDtype``, arrow ``bool``, bool
+        # categorical) is boolean outright; only plain object-dtype columns
+        # need the per-cell scan, so numeric columns skip the O(rows) map
+        # (bundle32 nit 3). ``is_bool_dtype`` — not a ``kind == "b"`` check
+        # — because a bool categorical reports kind "O" and would otherwise
+        # slip past the gate into ``to_numeric``'s silent 1.0/0.0.
+        for column in ("open", "high", "low", "close", *ASK_COLUMNS):
+            if column not in frame.columns:
+                continue
+            series = frame[column]
+            if pd.api.types.is_bool_dtype(series.dtype) or (
+                series.dtype == object and series.map(is_bool_value).any()
+            ):
+                raise ValueError(
+                    f"{column} contains boolean values; price columns must be numeric"
+                )
         frame["open"] = pd.to_numeric(frame.get("open"), errors="coerce")
         frame["high"] = pd.to_numeric(frame.get("high"), errors="coerce")
         frame["low"] = pd.to_numeric(frame.get("low"), errors="coerce")
@@ -362,9 +380,24 @@ class SignalReplayAdapter:
             if frame is not None and not frame.empty:
                 bars = frame[frame["timestamp"] <= as_of]
                 if not bars.empty:
-                    mark = float(bars.iloc[-1]["close"])
+                    mark = bar_price(bars.iloc[-1], "close")
             total += float(position.quantity) * mark
         return total
+
+    def _effective_notional_cap(self) -> float:
+        """Per-trade notional ceiling for replay sizing (fraction of equity).
+
+        An explicit ``risk_config.max_notional_per_trade`` wins, bounded by
+        the declared ``max_leverage`` (``effective_max_notional_per_trade``,
+        fail-closed 1x). Unset (``None``) means "bounded by leverage" — the
+        same rule the native engine applies (improvement-run N01 follow-up):
+        the ceiling is ``effective_max_leverage`` itself, i.e. 1.0x equity
+        when ``max_leverage`` is undeclared.
+        """
+        configured = self.risk_config.max_notional_per_trade
+        if configured is None:
+            return effective_max_leverage(self._max_leverage)
+        return effective_max_notional_per_trade(configured, self._max_leverage)
 
     def _free_margin_quantity_cap(
         self,
@@ -397,7 +430,10 @@ class SignalReplayAdapter:
         leverage = effective_max_leverage(self._max_leverage)
         open_notional = self._open_position_notionals(open_positions, frames, as_of)
         available_notional = equity * leverage - open_notional
-        if available_notional <= 0:
+        if not math.isfinite(available_notional) or available_notional <= 0:
+            # A NaN mark must read as "nothing fits" (0.0), not slip this
+            # gate: NaN <= 0 is False, so the cap would hand back a NaN
+            # notional and poison the sizing call (pre-mortem nan-or-unknown).
             return 0.0
         # pip_value is 1.0 in replay, so notional = qty * price.
         return available_notional / entry_price
@@ -421,18 +457,13 @@ class SignalReplayAdapter:
         """
         unrealized = 0.0
         for symbol, position in open_positions.items():
-            # #168: a TP1 partial exit is realized but its trade is not closed
-            # yet; its gross PnL belongs to the balance now (costs are priced
-            # once, when the trade closes — same as the native engine).
-            for partial in position.partial_exits:
-                unrealized += float(partial.pnl or 0.0)
             frame = frames.get(symbol)
             if frame is None or frame.empty:
                 continue
             bars = frame[frame["timestamp"] <= as_of]
             if bars.empty:
                 continue
-            mark = float(bars.iloc[-1]["close"])
+            mark = bar_price(bars.iloc[-1], "close")
             if position.direction == "LONG":
                 unrealized += (mark - position.entry_price) * position.quantity
             else:
@@ -441,8 +472,8 @@ class SignalReplayAdapter:
 
     @staticmethod
     def _update_excursions(position: _OpenPosition, bar: pd.Series) -> None:
-        high = float(bar["high"])
-        low = float(bar["low"])
+        high = bar_price(bar, "high")
+        low = bar_price(bar, "low")
         if position.direction == "LONG":
             favorable = (high - position.entry_price) * position.quantity
             adverse = (low - position.entry_price) * position.quantity
@@ -468,7 +499,10 @@ class SignalReplayAdapter:
         )
         next_stop = self.risk_engine.apply_trailing_stop(
             synthetic_signal,
-            market_price=float(bar["close"]),
+            # (#601) ``float(bar["close"])`` turned a boolean close into a
+            # fabricated 1.0 quote before ``_finite_number`` could refuse
+            # it — parse through the shared money validator instead.
+            market_price=bar_price(bar, "close"),
         )
         if next_stop is None:
             return
@@ -533,21 +567,9 @@ class SignalReplayAdapter:
             pnl=float(pnl),
             reason=exit_reason,
         )
-        # #168: a position with partial exits becomes ONE trade with all its
-        # exit legs (the Trade model's multi-exit form, as the native engine
-        # records it). Quantity is the entry quantity, PnL the sum over legs,
-        # and fees are priced once at the quantity-weighted average exit price
-        # (exact for the notional model). Without partials every figure is
-        # computed exactly as before.
-        exits = [*position.partial_exits, final_exit]
+        exits = [final_exit]
         trade_quantity = float(position.quantity)
         fee_exit_price = float(exit_price)
-        if position.partial_exits:
-            pnl = sum(float(item.pnl or 0.0) for item in exits)
-            trade_quantity = sum(float(item.quantity) for item in exits)
-            fee_exit_price = (
-                sum(float(item.price) * float(item.quantity) for item in exits) / trade_quantity
-            )
 
         risk_amount = float(position.risk_amount or 0.0)
         gross_notional = position.entry_price * trade_quantity
@@ -623,11 +645,6 @@ class SignalReplayAdapter:
                 "final_take_profit": position.take_profit,
                 "trailing_stop_updates": position.trailing_updates,
                 "signal_metadata": position.signal_metadata,
-                **(
-                    {"supertrend_flip": position.flip.to_meta()}
-                    if position.flip is not None
-                    else {}
-                ),
             },
         )
 
@@ -652,12 +669,12 @@ class SignalReplayAdapter:
         # price actually available), not at the skipped level - the gap is
         # checked BEFORE the stop-first range test, mirroring native
         # _check_stops. Intrabar touches keep filling at the level.
-        bar_open = float(bar["open"])
+        bar_open = bar_price(bar, "open")
         event, gapped = contract.resolve_protective_exit(
             direction=position.direction,
             bar_open=bar_open,
-            high=float(bar["high"]),
-            low=float(bar["low"]),
+            high=bar_price(bar, "high"),
+            low=bar_price(bar, "low"),
             stop_price=stop_level,
             take_profit_price=tp_level,
         )
@@ -687,10 +704,6 @@ class SignalReplayAdapter:
         frame: pd.DataFrame,
         end_timestamp: pd.Timestamp,
     ) -> Trade | None:
-        if position.flip is not None:
-            return self._process_flip_exits(
-                position=position, frame=frame, end_timestamp=end_timestamp
-            )
         if position.stop_loss is None and position.take_profit is None:
             position.last_checked_at = end_timestamp
             return None
@@ -708,336 +721,6 @@ class SignalReplayAdapter:
 
         position.last_checked_at = end_timestamp
         return None
-
-    # ── supertrend_flip workflow (#168) ─────────────────────────────────
-
-    def _supertrend_states(
-        self, frame: pd.DataFrame, plan: SupertrendFlipPlan
-    ) -> pd.DataFrame:
-        """Supertrend ``supertrend``/``supertrend_ready`` columns for ``frame``.
-
-        Computed with the RamJet processor's own implementation, once per
-        frame and parameter set. The computation is a forward recursion, so
-        the row of bar ``N`` depends on bars ``0..N`` only: evaluating the
-        whole frame at once is free of lookahead (pinned by a prefix test).
-        """
-        cache: dict[tuple[int, int, float], tuple[pd.DataFrame, pd.DataFrame]] | None
-        cache = getattr(self, "_supertrend_cache", None)
-        if cache is None:
-            cache = {}
-            self._supertrend_cache = cache
-        key = (id(frame), plan.supertrend_period, plan.supertrend_multiplier)
-        cached = cache.get(key)
-        if cached is not None and cached[0] is frame:
-            return cached[1]
-        computed = calculate_supertrend(
-            frame[["open", "high", "low", "close"]],
-            plan.supertrend_period,
-            plan.supertrend_multiplier,
-        )
-        if "supertrend" not in computed.columns or "supertrend_ready" not in computed.columns:
-            raise ValueError("Supertrend computation returned no direction/readiness columns")
-        states = computed[["supertrend", "supertrend_ready"]]
-        cache[key] = (frame, states)
-        return states
-
-    def _process_flip_exits(
-        self,
-        *,
-        position: _OpenPosition,
-        frame: pd.DataFrame,
-        end_timestamp: pd.Timestamp,
-    ) -> Trade | None:
-        """Walk the bars up to ``end_timestamp`` through the flip workflow."""
-        assert position.flip is not None
-        window = _unchecked_window(frame, position, end_timestamp)
-        if window.empty:
-            position.last_checked_at = end_timestamp
-            return None
-        states = self._supertrend_states(frame, position.flip.plan)
-        for index, bar in window.iterrows():
-            trade = self._check_flip_bar(position, bar, int(index), states.loc[index])
-            if trade is not None:
-                return trade
-            position.last_checked_at = pd.Timestamp(bar["timestamp"])
-        position.last_checked_at = end_timestamp
-        return None
-
-    def _check_flip_bar(
-        self,
-        position: _OpenPosition,
-        bar: pd.Series,
-        index: int,
-        supertrend: pd.Series,
-    ) -> Trade | None:
-        """Process one bar of a ``supertrend_flip`` position.
-
-        Chronological order inside the bar:
-
-        1. Open: a flip exit decided at the previous bar's close fills here,
-           at the open. Nothing else is evaluated on this bar.
-        2. Intrabar: before TP1, the stop and the TP1 level go through
-           ``contract.resolve_protective_exit`` — the gap-at-open check first
-           (#287: a bar opening beyond a level fills at the open), then the
-           adapter's shared same-bar policy (stop-first when both levels are
-           touched — the whole position then stops out and TP1 does not
-           happen). After TP1 only the stop is checked, with the same gap
-           rule. A stop moved to breakeven on the TP1 bar takes effect from
-           the next bar: inside the TP1 bar the order of the touches is
-           unknown, the same rule the ``percent`` trail follows.
-        3. Close: the Supertrend of this bar (from bars up to and including
-           it) is evaluated once TP1 has happened — from the bar AFTER the
-           TP1 bar, never on the TP1 bar's own close: nothing that happens at
-           or inside the TP1 bar after the TP1 fill may move or trigger the
-           trail. Not ready counts as neither green nor red. Waiting for green:
-           green activates. Active: red marks the exit for the next bar's open.
-        """
-        flip = position.flip
-        assert flip is not None
-        bar_time = pd.Timestamp(bar["timestamp"])
-
-        if flip.exit_pending:
-            open_price = float(bar["open"])
-            self._update_excursions(position, pd.Series({"high": open_price, "low": open_price}))
-            return self._close_position(
-                position,
-                exit_time=bar_time,
-                exit_price=open_price,
-                exit_reason="supertrend_flip",
-                exit_bar_index=index,
-                bar=bar,
-            )
-
-        self._update_excursions(position, bar)
-        bar_open = float(bar["open"])
-        high = float(bar["high"])
-        low = float(bar["low"])
-        stop_price = float(position.stop_loss) if position.stop_loss is not None else None
-        if flip.phase == _FLIP_PHASE_BEFORE_TP1:
-            return self._check_flip_bar_before_tp1(
-                position,
-                bar=bar,
-                bar_time=bar_time,
-                index=index,
-                bar_open=bar_open,
-                high=high,
-                low=low,
-                stop_price=stop_price,
-            )
-        # #287: the open is the bar's first event — a bar that opens beyond the
-        # stop gapped through it and fills at the open, beating any later
-        # same-bar touch (mirrors ``resolve_protective_exit`` / native
-        # ``_check_stops``). Intrabar touches keep the level fill.
-        stop_event, gapped = contract.resolve_protective_exit(
-            direction=position.direction,
-            bar_open=bar_open,
-            high=high,
-            low=low,
-            stop_price=stop_price,
-            take_profit_price=None,
-        )
-        if stop_event == "stop":
-            assert stop_price is not None  # a hit is only reported for a set level
-            return self._close_flip_at_stop(
-                position,
-                bar,
-                bar_time,
-                index,
-                exit_price=bar_open if gapped else stop_price,
-            )
-
-        ready = bool(supertrend["supertrend_ready"])
-        if not ready:
-            return None
-        green = bool(supertrend["supertrend"])
-        if flip.phase == _FLIP_PHASE_AWAIT_GREEN:
-            if green:
-                flip.phase = _FLIP_PHASE_ACTIVE
-                flip.activation_time = bar_time
-        elif flip.phase == _FLIP_PHASE_ACTIVE and not green:
-            flip.exit_pending = True
-            flip.flip_bar_time = bar_time
-        return None
-
-    def _check_flip_bar_before_tp1(
-        self,
-        position: _OpenPosition,
-        *,
-        bar: pd.Series,
-        bar_time: pd.Timestamp,
-        index: int,
-        bar_open: float,
-        high: float,
-        low: float,
-        stop_price: float | None,
-    ) -> Trade | None:
-        """Intrabar step of a flip position that has not reached TP1 yet."""
-        flip = position.flip
-        assert flip is not None
-        # #287: gap checked first — a bar that opens beyond the stop or TP1
-        # fills at the open; otherwise the shared stop-first same-bar policy.
-        event, gapped = contract.resolve_protective_exit(
-            direction=position.direction,
-            bar_open=bar_open,
-            high=high,
-            low=low,
-            stop_price=stop_price,
-            take_profit_price=flip.plan.tp1_price,
-        )
-        if event == "stop":
-            assert stop_price is not None  # a hit is only reported for a set level
-            return self._close_flip_at_stop(
-                position,
-                bar,
-                bar_time,
-                index,
-                exit_price=bar_open if gapped else stop_price,
-            )
-        if event != "tp":
-            return None
-        tp1_level = float(flip.plan.tp1_price)
-        trade = self._take_tp1(
-            position,
-            bar,
-            bar_time,
-            index,
-            fill_price=bar_open if gapped else tp1_level,
-        )
-        if trade is not None:
-            return trade
-        # A gap through TP1 makes the open the bar's first event, but the
-        # bar's remaining range is still live for the remainder: live keeps
-        # the remainder's ORIGINAL stop working all bar (the breakeven
-        # amendment only takes effect on the next bar, #176), so a later
-        # same-bar trade through that stop exits the remainder at the stop
-        # level. The fill cannot itself be a gap — the open already sat
-        # beyond TP1, on the stop's safe side. An intrabar (non-gap) TP1
-        # fill needs no check: ``resolve_same_bar_exit`` only returns "tp"
-        # when the stop was not touched.
-        if gapped and stop_price is not None:
-            stopped = (
-                low <= stop_price
-                if position.direction == "LONG"
-                else high >= stop_price
-            )
-            if stopped:
-                return self._close_position(
-                    position,
-                    exit_time=bar_time,
-                    exit_price=float(stop_price),
-                    exit_reason="stop_loss",
-                    exit_bar_index=index,
-                    bar=bar,
-                )
-        # The TP1 bar after the TP1 fill is dead for the workflow: its close is
-        # not read (no activation, no flip) and its range is not checked against
-        # the stop moved on it — the next bar's intrabar pass is the first one
-        # that sees that stop. The Supertrend evaluation starts on the bar after.
-        return None
-
-    def _take_tp1(
-        self,
-        position: _OpenPosition,
-        bar: pd.Series,
-        bar_time: pd.Timestamp,
-        index: int,
-        *,
-        fill_price: float,
-    ) -> Trade | None:
-        """Exit the whole-share TP1 tranche; returns a trade if nothing is left.
-
-        ``fill_price`` is the TP1 level, or the bar's open when the bar gapped
-        through it (#287).
-
-        The tranche is ``quantity * tp1_exit_fraction`` floored to whole shares
-        — the original bot's arithmetic (``shared.trailing.tp1_partial_quantity``),
-        so the replay never sells shares the bot would not, and a live TP1
-        tranche order (whole shares only) matches the replayed one.
-        """
-        flip = position.flip
-        assert flip is not None
-        plan = flip.plan
-        exit_quantity = tp1_partial_quantity(position.quantity, plan.tp1_exit_fraction)
-        if exit_quantity <= 0.0:
-            # The original bot skips TP1 here ("No shares to sell at TP1.
-            # Skipping."): no sell, no breakeven stop, and ``tp1_hit`` stays
-            # false, so the Supertrend workflow is never armed. Mirrored: the
-            # position stays in the before-TP1 phase under its ORIGINAL stop,
-            # and the TP1 level keeps being re-checked on the following bars
-            # exactly like the bot re-checks it on every pass. The event is
-            # reported once, at the bar that first reached TP1 and sold
-            # nothing — every later bar only repeats it.
-            if flip.tp1_skipped_time is None:
-                flip.tp1_skipped_time = bar_time
-            return None
-        flip.phase = _FLIP_PHASE_AWAIT_GREEN
-        flip.tp1_time = bar_time
-        if exit_quantity >= float(position.quantity):
-            # Full close routes through _close_position, which applies the
-            # adverse slippage itself — pass the pre-slippage fill price.
-            return self._close_position(
-                position,
-                exit_time=bar_time,
-                exit_price=fill_price,
-                exit_reason="tp1",
-                exit_bar_index=index,
-                bar=bar,
-            )
-        # #130: the TP1 partial leg is a fill like any other — it slips
-        # adversely (LONG sells lower, SHORT buys higher) before PnL books.
-        tp1_fill = self._slip(
-            fill_price,
-            "sell" if position.direction == "LONG" else "buy",
-            position.symbol,
-            bar,
-        )
-        if position.direction == "LONG":
-            pnl = (tp1_fill - position.entry_price) * exit_quantity
-        else:
-            pnl = (position.entry_price - tp1_fill) * exit_quantity
-        position.partial_exits.append(
-            TradeExit(
-                time=_to_iso(bar_time),
-                price=float(tp1_fill),
-                quantity=exit_quantity,
-                pnl=float(pnl),
-                reason="tp1",
-            )
-        )
-        position.quantity = float(position.quantity) - exit_quantity
-        if plan.breakeven_after_tp1:
-            breakeven = float(position.entry_price)
-            if position.stop_loss is None or abs(breakeven - float(position.stop_loss)) > 1e-12:
-                position.stop_loss = breakeven
-                # trailing_updates counts every stop move, so for a flip position
-                # it is the breakeven move (the only stop move the workflow makes).
-                position.trailing_updates += 1
-        return None
-
-    def _close_flip_at_stop(
-        self,
-        position: _OpenPosition,
-        bar: pd.Series,
-        bar_time: pd.Timestamp,
-        index: int,
-        *,
-        exit_price: float,
-    ) -> Trade:
-        flip = position.flip
-        assert flip is not None and position.stop_loss is not None
-        at_breakeven = (
-            flip.phase != _FLIP_PHASE_BEFORE_TP1
-            and flip.plan.breakeven_after_tp1
-            and abs(float(position.stop_loss) - float(position.entry_price)) <= 1e-12
-        )
-        return self._close_position(
-            position,
-            exit_time=bar_time,
-            exit_price=exit_price,
-            exit_reason="breakeven_stop" if at_breakeven else "stop_loss",
-            exit_bar_index=index,
-            bar=bar,
-        )
 
     def _apply_signal_processor(
         self,
@@ -1062,6 +745,11 @@ class SignalReplayAdapter:
         try:
             processed = self.signal_processor.process_signal(raw_signal, context)
         except ValueError:
+            # Only the processor call may be swallowed: the ReplaySignal
+            # build below (incl. the `_to_required_price` refusal on
+            # processed.entry_price) must stay OUTSIDE this try, or a
+            # refused price would silently drop the signal instead of
+            # failing the run (pre-mortem coincidental-correctness).
             return None
 
         processed_metadata = dict(signal.metadata)
@@ -1072,7 +760,7 @@ class SignalReplayAdapter:
             timestamp=signal.timestamp,
             symbol=signal.symbol,
             action=_coerce_action(processed.action),
-            entry_price=float(processed.entry_price),
+            entry_price=_to_required_price(processed.entry_price, "processed.entry_price"),
             stop_loss=processed.stop_loss,
             take_profit=processed.take_profit,
             timeframe=processed.timeframe or signal.timeframe,
@@ -1115,8 +803,6 @@ class SignalReplayAdapter:
         self._slippage_params = slippage_params
         self._slippage_models = {}
         self._slippage_meta = {}
-        # #168: per-run Supertrend cache (keyed by frame identity).
-        self._supertrend_cache = {}
         normalized_timeframe = normalize_timeframe(timeframe) or self.default_timeframe
         frames = self._prepare_replay_frames(ohlcv_by_symbol)
         if not frames:
@@ -1127,13 +813,12 @@ class SignalReplayAdapter:
                 slippage_params, asset_class=asset_class
             )
             self._slippage_models[replay_symbol] = model
-            # #130: same price-basis rule as the native adapter —
-            # "bid_ask" only when the bar-spread model can use the ask
-            # columns; fixed/none models fill on the canonical (bid)
-            # series even when ask columns happen to be present.
-            has_two_sided = any(
-                str(col).startswith("ask_") for col in replay_frame.columns
-            )
+            # #130: replay fills stay on the canonical (bid) series — unlike
+            # native (#472), which reports "bid_ask" whenever the frame
+            # carries usable ask columns. Here "bid_ask" means the resolved
+            # bar-spread model can actually use the ask columns; a fixed or
+            # none model on the same data fills on the bid.
+            has_two_sided = frame_has_ask_side(replay_frame)
             price_basis = (
                 "bid_ask"
                 if has_two_sided and isinstance(model, BarSpreadSlippage)
@@ -1168,24 +853,10 @@ class SignalReplayAdapter:
             trailing_cfg = (effective_signal.metadata or {}).get(
                 TRAILING_SL_CONFIG_METADATA_KEY
             )
-            trailing_mode = validate_trailing_sl_config(
+            validate_trailing_sl_config(
                 trailing_cfg,
                 supported=REPLAY_SUPPORTED_TRAILING_MODES,
                 context=f"signal replay ({effective_signal.symbol})",
-            )
-            # #168: the supertrend_flip workflow needs all of its parameters;
-            # a missing or invalid one rejects the signal the same way.
-            flip_plan = (
-                parse_supertrend_flip_plan(
-                    trailing_cfg,
-                    effective_signal.metadata,
-                    action=effective_signal.action,
-                    take_profit=effective_signal.take_profit,
-                    stop_loss=effective_signal.stop_loss,
-                    context=f"signal replay ({effective_signal.symbol})",
-                )
-                if trailing_mode == TRAILING_MODE_SUPERTREND_FLIP
-                else None
             )
             # Settle protective exits for ALL open positions up to this
             # signal's fill time (CodeRabbit round): previously only the
@@ -1226,7 +897,7 @@ class SignalReplayAdapter:
             if filled is None:
                 continue
             fill_index, fill_bar = filled
-            raw_fill_price = float(fill_bar["close"])
+            raw_fill_price = bar_price(fill_bar, "close")
             fill_time = pd.Timestamp(fill_bar["timestamp"])
             target_direction = "LONG" if effective_signal.action == "buy" else "SHORT"
             # #130: the entry leg slips adversely (buy pays up, sell receives
@@ -1290,10 +961,10 @@ class SignalReplayAdapter:
                 pip_value=1.0,
                 current_exposure=exposure,
                 # #240: max_notional_per_trade may exceed 1 (leverage); the
-                # declared broker maximum bounds it, 1x when unknown.
-                max_notional_per_trade=effective_max_notional_per_trade(
-                    self.risk_config.max_notional_per_trade, self._max_leverage
-                ),
+                # declared broker maximum bounds it, 1x when unknown. Unset
+                # means "bounded by leverage" — the same rule the native
+                # engine applies (N01 follow-up).
+                max_notional_per_trade=self._effective_notional_cap(),
             )
             quantity = float(sized.position_size)
             # #240: the per-trade ceiling alone does not bound the AGGREGATE —
@@ -1322,9 +993,9 @@ class SignalReplayAdapter:
                 entry_price=fill_price,
                 signal_entry_price=float(effective_signal.entry_price),
                 quantity=quantity,
-                stop_loss=risk_signal.stop_loss,
+                stop_loss=sized.resolved_stop_loss,
                 take_profit=risk_signal.take_profit,
-                initial_stop_loss=risk_signal.stop_loss,
+                initial_stop_loss=sized.resolved_stop_loss,
                 initial_take_profit=risk_signal.take_profit,
                 # #84: store the realized stop-loss amount, not the policy
                 # figure (they differ on notional-cap).
@@ -1335,7 +1006,6 @@ class SignalReplayAdapter:
                 signal_time=effective_signal.timestamp,
                 signal_metadata=dict(effective_signal.metadata),
                 last_checked_at=fill_time,
-                flip=_FlipState(plan=flip_plan) if flip_plan is not None else None,
             )
             open_positions[signal.symbol] = opened
             emit(10.0 + ((index / total_signals) * 80.0), _REPLAY_PROGRESS_MESSAGE)
@@ -1358,7 +1028,7 @@ class SignalReplayAdapter:
             closed = self._close_position(
                 position,
                 exit_time=pd.Timestamp(last_bar["timestamp"]),
-                exit_price=float(last_bar["close"]),
+                exit_price=bar_price(last_bar, "close"),
                 exit_reason="end_of_data",
                 exit_bar_index=last_index,
                 bar=last_bar,
@@ -1420,7 +1090,7 @@ class SignalReplayAdapter:
             },
             initial_capital=float(self.initial_capital),
             risk_per_trade_pct=float(self.risk_config.max_risk_per_trade),
-            max_position_exposure_pct=float(self.risk_config.max_notional_per_trade),
+            max_position_exposure_pct=self.risk_config.max_notional_per_trade,
             max_leverage=self._max_leverage,
             modeling_resolution=normalized_timeframe,
             signal_exit_fill="close",
@@ -1431,14 +1101,13 @@ class SignalReplayAdapter:
                 "max_risk_per_trade": float(self.risk_config.max_risk_per_trade),
                 "max_total_exposure": float(self.risk_config.max_total_exposure),
                 "max_positions": int(self.risk_config.max_positions),
-                "max_notional_per_trade": float(self.risk_config.max_notional_per_trade),
+                "max_notional_per_trade": self.risk_config.max_notional_per_trade,
                 "max_leverage": self._max_leverage,
-                # #240: the ceilings that actually bound sizing — the
-                # configured cap clamped by the declared broker maximum
-                # (1x when unknown), recorded next to the raw declarations.
-                "effective_max_notional_per_trade": effective_max_notional_per_trade(
-                    self.risk_config.max_notional_per_trade, self._max_leverage
-                ),
+                # #240: the ceilings that actually bound sizing — an explicit
+                # cap clamped by the declared broker maximum (1x when
+                # unknown), or the leverage bound itself when unset (N01
+                # follow-up), recorded next to the raw declarations.
+                "effective_max_notional_per_trade": self._effective_notional_cap(),
                 "effective_max_leverage": effective_max_leverage(self._max_leverage),
                 "signal_processor": self.signal_processor_name or None,
                 **(metadata or {}),
@@ -1529,6 +1198,15 @@ class SignalReplayEngine:
         self.data_dir = Path(data_dir or DATA_DIR).expanduser().resolve()
         self.risk_config = risk_config or RiskConfig()
         self.default_timeframe = normalize_timeframe(default_timeframe) or "1h"
+        # Same execution-vocabulary refusal as the inner adapter's
+        # constructor: a variable-duration or unlisted fallback would run a
+        # backtest on a bar grid live execution refuses (#488).
+        if self.default_timeframe not in VALID_TIMEFRAMES:
+            raise ValueError(
+                f"Invalid default_timeframe {default_timeframe!r} "
+                f"(normalised {self.default_timeframe!r}); expected one of "
+                f"{', '.join(VALID_TIMEFRAMES)}"
+            )
         self.signal_processor_name = str(signal_processor_name or "").strip().lower()
         # #240: declared broker maximum leverage, forwarded to the adapter.
         self._max_leverage = max_leverage
@@ -1545,35 +1223,47 @@ class SignalReplayEngine:
     def _infer_replay_timeframe(
         signals: list[ReplaySignal],
         fallback: str,
-    ) -> str:
-        declared = [
-            normalized
+    ) -> tuple[str, list[str]]:
+        """Return ``(grid, unreplayable_declared)``.
+
+        ``unreplayable_declared`` lists the distinct declared signal
+        timeframes the execution vocabulary filtered out (e.g. ``mn1`` -
+        monthly replay is unsupported because the engine contract validates
+        against the same set). The caller records them in the result
+        metadata so a substituted bar grid is never silent (#488).
+        """
+        declared_raw = [
+            normalize_timeframe(signal.timeframe)
             for signal in signals
-            if (normalized := normalize_timeframe(signal.timeframe)) in VALID_TIMEFRAMES
+            if str(getattr(signal, "timeframe", "") or "").strip()
         ]
+        declared = [tf for tf in declared_raw if tf in VALID_TIMEFRAMES]
+        unreplayable = sorted(set(declared_raw) - set(declared))
+        if not declared and declared_raw:
+            logger.warning(
+                "signal_replay: no declared signal timeframe is replayable "
+                "(%s); falling back to timestamp-shape inference",
+                unreplayable,
+            )
         if declared:
-            order = {
-                "tick": 0,
-                "s1": 1,
-                "1m": 2,
-                "5m": 3,
-                "15m": 4,
-                "30m": 5,
-                "1h": 6,
-                "4h": 7,
-                "1d": 8,
-                "1w": 9,
-            }
-            return min(declared, key=lambda value: order.get(value, len(order)))
+            # Rank by position in the execution vocabulary itself: the store
+            # set is declared finest-to-coarsest, so a timeframe added there
+            # gets a sensible rank automatically instead of silently sorting
+            # last via the ``len(order)`` fallback (#488).
+            order = {tf: i for i, tf in enumerate(VALID_TIMEFRAMES)}
+            return (
+                min(declared, key=lambda value: order.get(value, len(order))),
+                unreplayable,
+            )
         has_intraday = any(
             any((signal.timestamp.hour, signal.timestamp.minute, signal.timestamp.second))
             for signal in signals
         )
         if has_intraday:
-            return "1m"
+            return "1m", unreplayable
         if signals:
-            return "1d"
-        return fallback
+            return "1d", unreplayable
+        return fallback, unreplayable
 
     def _load_ohlcv(
         self,
@@ -1588,37 +1278,36 @@ class SignalReplayEngine:
         if not normalized_symbol:
             return None
 
-        ohlcv_root = self.data_dir / "ohlcv"
-        matches = sorted(ohlcv_root.rglob(f"**/{normalized_symbol}/{normalized_timeframe}.parquet"))
-        if not matches:
+        # The replay historically merged every source's copy of the symbol at
+        # this timeframe; the manifest store keeps one entry per source, so
+        # merge them all in deterministic path order (first entry's asset
+        # class wins, same "first match" convention as before).
+        entries = sorted(
+            ohlcv_store.list_datasets(
+                self.data_dir,
+                symbol=normalized_symbol,
+                timeframe=normalized_timeframe,
+            ),
+            key=lambda entry: entry.path.as_posix(),
+        )
+        if not entries:
             return None
-        # #130: classify the instrument from the OHLCV layout so the
-        # slippage defaults apply per asset class (first match wins, same
-        # convention as the native adapter).
-        self._asset_class_by_symbol[normalized_symbol] = contract.ohlcv_path_metadata(
-            matches[0]
-        )["asset_class"]
+        # #130: classify the instrument from the manifest entry so the
+        # slippage defaults apply per asset class.
+        self._asset_class_by_symbol[normalized_symbol] = entries[0].asset_class or ""
 
-        frames: list[pd.DataFrame] = []
-        for path in matches:
-            try:
-                frame = pd.read_parquet(path)
-            except (ValueError, OSError):
-                continue
-            frame.columns = [str(column).lower() for column in frame.columns]
-            frame = contract.normalize_ohlcv_frame(frame)
-            if "timestamp" not in frame.columns:
-                continue
-            frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
-            frame = frame.dropna(subset=["timestamp"])
-            if not frame.empty:
-                frames.append(frame)
-
+        frames = [
+            frame
+            for entry in entries
+            if not (frame := ohlcv_store.read_frame(entry)).empty
+        ]
         if not frames:
             return None
 
         merged = pd.concat(frames, ignore_index=True, sort=False)
-        merged = merged.drop_duplicates(subset=["timestamp"], keep="last").sort_values("timestamp")
+        merged = merged.drop_duplicates(subset=["timestamp"], keep="last").sort_values(
+            "timestamp"
+        )
         merged = merged.reset_index(drop=True)
         # Conformance (Cleanup 16-A, F9): shared date-filter convention — a
         # date-only end boundary is inclusive of the full day. This must be
@@ -1672,10 +1361,25 @@ class SignalReplayEngine:
             ReplaySignal.from_payload(signal, default_timeframe=self.default_timeframe)
             for signal in signals
         ]
-        resolved_timeframe = normalize_timeframe(timeframe or "") or self._infer_replay_timeframe(
-            replay_signals,
-            self.default_timeframe,
-        )
+        explicit_timeframe = normalize_timeframe(timeframe or "")
+        if explicit_timeframe:
+            # The explicit grid must honour the same execution vocabulary the
+            # engine contract validates against - ``mn1`` or any unlisted label
+            # would otherwise run a backtest on a bar grid live execution
+            # refuses (#488).
+            if explicit_timeframe not in VALID_TIMEFRAMES:
+                raise ValueError(
+                    f"Invalid replay timeframe {timeframe!r} "
+                    f"(normalised {explicit_timeframe!r}); expected one of "
+                    f"{', '.join(VALID_TIMEFRAMES)}"
+                )
+            resolved_timeframe = explicit_timeframe
+            unreplayable_timeframes: list[str] = []
+        else:
+            resolved_timeframe, unreplayable_timeframes = self._infer_replay_timeframe(
+                replay_signals,
+                self.default_timeframe,
+            )
         selected_symbols = sorted(
             {
                 str(symbol or "").strip().upper()
@@ -1741,6 +1445,14 @@ class SignalReplayEngine:
             metadata={
                 "signal_source": "signal_replay",
                 "signal_processor": processor_name or None,
+                # Declared signal timeframes the replay grid could not honour
+                # (e.g. mn1 - unsupported by the engine contract): recorded so
+                # a substituted bar grid is visible in the result, not silent.
+                **(
+                    {"unreplayable_signal_timeframes": unreplayable_timeframes}
+                    if unreplayable_timeframes
+                    else {}
+                ),
             },
             progress_callback=progress_callback,
         )
