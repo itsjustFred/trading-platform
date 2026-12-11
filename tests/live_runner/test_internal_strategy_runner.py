@@ -1685,6 +1685,37 @@ def test_bundle_engine_config_matches_legacy_inline_and_shared_builder(
     assert bundle.engine.config.model_dump() == shared.model_dump()
 
 
+def test_bundle_engine_config_pins_first_symbol_of_multi_symbol_deployment(
+    tmp_path: Path,
+) -> None:
+    """#556 pin, multi-symbol: the bundle's ``TradeEngine`` is built for the
+    deployment's first symbol only, exactly as the pre-#556 inline config was —
+    passing every deployment symbol to the shared builder would change the
+    engine config on the money path."""
+    path = _strategy_file(tmp_path, META)
+    _, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    deployment = _deployment(symbols=["AAPL", "MSFT"])
+
+    asyncio.run(
+        runner.run_once(
+            [deployment], {"acct-1": FakeAdapter()}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    bundle = runner._bundles[str(deployment.id)]
+    legacy = BacktestConfig(
+        strategy_name=deployment.strategy_name,
+        symbols=["AAPL"],
+        timeframe="1m",
+        start_date="1970-01-01",
+        end_date="2100-01-01",
+        parameters=resolve_strategy_parameters(path, None),
+    )
+    assert bundle.engine.config.symbols == ["AAPL"]
+    assert bundle.engine.config.model_dump() == legacy.model_dump()
+
+
 def test_nan_close_row_is_skipped(tmp_path: Path) -> None:
     """A NaN close on the signal bar must not become an order price."""
     frame = _bars(count=30, last_open=BASE)
