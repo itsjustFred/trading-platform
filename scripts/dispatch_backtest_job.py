@@ -551,12 +551,16 @@ def _run_outcome_exit(out_dir: Path, run_id: int, watch_failed: bool) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     runner = args.runner
-    if runner is not None and (
-        not runner or not _RUNNER_LABEL_RE.fullmatch(runner)
-    ):
+    # The regex requires at least one character, so fullmatch alone also
+    # refuses the empty string — no separate emptiness check is needed.
+    if runner is not None and not _RUNNER_LABEL_RE.fullmatch(runner):
+        # The rejected value is unvalidated operator input and this line can
+        # end up in CI logs and terminal scrollback — report the shape,
+        # never the value (a pasted secret must not be echoed).
         print(
-            f"error: invalid --runner {runner!r}: expected a runner label "
-            "(letters, digits, '.', '_' or '-', no whitespace)",
+            f"error: invalid --runner value ({len(runner)} chars): expected "
+            "a runner label (letters, digits, '.', '_' or '-', no "
+            "whitespace)",
             file=sys.stderr,
         )
         return 1

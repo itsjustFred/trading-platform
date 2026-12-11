@@ -290,6 +290,31 @@ def test_invalid_runner_is_refused_before_dispatch(
     assert "invalid --runner" in capsys.readouterr().err
 
 
+def test_invalid_runner_error_never_echoes_the_value(
+    tmp_path, fake_gh, capsys
+) -> None:
+    # The rejected --runner value is unvalidated operator input: a pasted
+    # secret must not reach stderr (CI logs, terminal scrollback) — report
+    # the shape, never the value.
+    secret = "postgres://bob:hunter2@example.com/db"
+    fake = fake_gh()
+    rc = dj.main(
+        [
+            "--spec",
+            _spec_json(),
+            "--runner",
+            secret,
+            "--out",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert rc == 1
+    assert fake.calls == [], "runner validation must precede any gh call"
+    err = capsys.readouterr().err
+    assert secret not in err, "the rejected --runner value must not be echoed"
+    assert "invalid --runner" in err
+
+
 @pytest.mark.parametrize(
     "bad_label",
     [
