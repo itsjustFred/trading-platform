@@ -26,7 +26,15 @@ python -m runner.backtest_grid --strategy strategies/my_strategy/my_strategy.py 
 
 # Alle Strategien über das Grid (Matrix-Runner)
 python -m runner.backtest_matrix --symbols EURUSD,GBPUSD --timeframes 1h,4h
+
+# With a rule set (#431): every cell applies it, and it is part of the cell identity
+python -m runner.backtest_grid --strategy strategies/example_sma/example_sma.py --symbols EURUSD --timeframes 1h --rules '{"broker_volume": {"mode": "refuse"}}'
 ```
+
+`--rules` takes the job spec's `rules` mapping as JSON. It applies on every
+cell route (job spec, legacy, `--subprocess`), and an engine that cannot
+apply it refuses the whole grid before any cell runs. See
+`docs/backtest_job_spec.md` "Rule sets per entry point".
 
 ## Output
 

@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from data_tools.file_fingerprint import file_fingerprint
+from runner.engines.rules import RuleSetInput, canonical_rule_set
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
 
@@ -170,12 +171,22 @@ def cell_identity(
     params: Mapping[str, Any] | None = None,
     data_dir: str = "",
     intrabar_timeframe: str = "",
+    rules: RuleSetInput = None,
 ) -> dict[str, Any]:
     """Build the identity of one grid cell.
 
     Every argument is the *request* the cell was (or would be) run with; the
     resolved window must already be resolved, so the identity cannot describe
     "whatever dates were detected" and quietly change between two runs.
+
+    ``rules`` is the cell's #431 rule set. A ruled cell's config half carries
+    it (canonical JSON, like ``params``), so a ruled and a rule-free run of
+    the same cell never share a fingerprint and ``--resume`` cannot reuse a
+    result computed under different rules. A rule-free cell (``None`` or a
+    section that configures no rule) gets NO ``rules`` key at all: its
+    fingerprint stays byte-identical to the one written before rules joined
+    the identity, so existing artifacts keep matching without a
+    ``GRID_IDENTITY_VERSION`` bump.
     """
     config = {
         "accounting_version": ACCOUNTING_VERSION,
@@ -200,6 +211,9 @@ def cell_identity(
         "params": _canonical(dict(params or {})),
         "data_dir": str(data_root_for(data_dir).parent),
     }
+    canonical_rules = canonical_rule_set(rules)
+    if canonical_rules is not None:
+        config["rules"] = _canonical(canonical_rules)
     data = data_fingerprint(
         _candidate_frames(
             symbol=symbol,

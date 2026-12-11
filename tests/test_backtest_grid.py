@@ -1284,3 +1284,260 @@ def test_compute_stats_publishes_the_fractional_units_the_grid_declares():
     assert stats["total_return"] == pytest.approx(0.00075, abs=1e-6)
     assert stats["cagr"] is not None
     assert abs(stats["cagr"]) < 1
+
+
+# ─── #431: per-run rule sets reach every grid route ─────────────────────────
+
+_GRID_RULES = {"broker_volume": {"mode": "refuse", "min_volume": 1.0, "volume_step": 1.0}}
+
+
+def test_subprocess_command_forwards_the_canonical_rule_set(tmp_path):
+    """The child runs exactly the rules the parent stamps into the identity."""
+    from runner.engines.rules import canonical_rule_set
+
+    common = dict(
+        strategy=str(tmp_path / "trend_following.py"),
+        symbol="SP500",
+        timeframe="1h",
+        start="2025-01-01",
+        end="2025-12-31",
+        engine="native",
+        capital=10000.0,
+        risk_pct=0.01,
+        output_path=tmp_path / "out.trades.json",
+    )
+    ruled = build_cli_command(**common, rules={"broker_volume": {"volume_step": 1.0}})
+    rules_arg = json.loads(ruled[ruled.index("--rules") + 1])
+    assert rules_arg == canonical_rule_set({"broker_volume": {"volume_step": 1.0}})
+    assert rules_arg["broker_volume"]["mode"] == "refuse", "defaults are resolved"
+
+    for rule_free in (None, {}):
+        assert "--rules" not in build_cli_command(**common, rules=rule_free)
+
+
+def test_resume_recomputes_when_the_rule_set_changed(tmp_path):
+    """A rule-free artifact must never answer a ruled request, and vice versa."""
+    from dataclasses import replace
+
+    from runner.engines.rules import BacktestRuleSet
+
+    request, _artifact, _parquet = _identity_fixture(tmp_path)
+    ruled = replace(request, rules=BacktestRuleSet.model_validate(_GRID_RULES))
+
+    assert _cell_record(request)["status"] == "skipped_existing"
+    assert _cell_record(ruled)["status"] == "pending"
+
+
+def test_resume_reuses_a_ruled_artifact_only_under_the_same_rules(tmp_path):
+    from dataclasses import replace
+
+    from runner.engines.rules import BacktestRuleSet
+
+    rules = BacktestRuleSet.model_validate(_GRID_RULES)
+    rule_free, artifact, _parquet = _identity_fixture(tmp_path)
+    ruled = replace(rule_free, rules=rules)
+    # Re-stamp the artifact as a ruled run would have written it.
+    bg._stamp_cell_identity(artifact, bg._cell_identity(ruled, "2024-01-01", "2024-01-05"))
+
+    assert _cell_record(ruled)["status"] == "skipped_existing"
+    assert _cell_record(rule_free)["status"] == "pending"
+    other_rules = BacktestRuleSet.model_validate(
+        {"broker_volume": {**_GRID_RULES["broker_volume"], "mode": "round_up"}}
+    )
+    assert _cell_record(replace(rule_free, rules=other_rules))["status"] == "pending"
+
+
+def test_ruled_in_process_cell_hands_its_rules_to_the_engine(monkeypatch, tmp_path):
+    """The legacy direct route builds the engine config with the cell's rules."""
+    from shared.models import BacktestMeta, BacktestResult
+
+    request, artifact, _parquet = _identity_fixture(tmp_path, stamp=False)
+    artifact.unlink()
+    monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda strategy: None)
+    monkeypatch.setattr(bg, "detect_strategy_type", lambda path: bg.StrategyType.MARKET_DATA)
+    monkeypatch.setattr(
+        bg, "resolve_strategy_parameters", lambda strategy, params: dict(params or {})
+    )
+    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: [])
+    monkeypatch.setattr(bg, "attach_daily_equity", lambda result, **kwargs: result)
+    monkeypatch.setattr(bg, "merge_canonical_stats", lambda result: None)
+    seen = {}
+
+    class RuledEngine:
+        name = "native"
+        supports_rules = True
+        supported_rule_names = frozenset({"broker_volume", "loss_breaker"})
+
+        def validate_config(self, config):
+            return []
+
+        def run(self, config, strategy):
+            seen["rules"] = config.rules
+            return BacktestResult(
+                meta=BacktestMeta(
+                    id=bg.build_run_id(strategy, "AAPL", "1d"),
+                    created_at="2024-01-06T00:00:00+00:00",
+                    engine="native",
+                    strategies=["demo"],
+                    backtest_start="2024-01-01",
+                    backtest_end="2024-01-05",
+                    initial_capital=10_000.0,
+                    data={"symbols": ["AAPL"], "timeframes": ["1d"]},
+                ),
+                trades=[],
+                equity_curve=[],
+                stats={},
+            )
+
+    monkeypatch.setattr(bg, "get_engine", lambda engine: RuledEngine())
+
+    result = run_one_backtest(
+        strategy=request.strategy,
+        symbol="AAPL",
+        timeframe="1d",
+        start="2024-01-01",
+        end="2024-01-05",
+        engine="native",
+        capital=10_000.0,
+        risk_pct=0.01,
+        max_position_exposure_pct=None,
+        max_leverage=None,
+        intrabar_resolution="open_close",
+        params=None,
+        output_dir=request.output_dir,
+        data_dir=request.data_dir,
+        timeout_seconds=10,
+        skip_existing=False,
+        save_sqlite=False,
+        rules=_GRID_RULES,
+    )
+
+    assert result["status"] == "ok", result.get("error")
+    assert seen["rules"] is not None
+    assert seen["rules"].broker_volume.volume_step == 1.0
+    stamped = json.loads(artifact.read_text(encoding="utf-8"))["meta"]["data"]["grid_identity"]
+    assert "rules" in stamped["config"]
+
+
+def test_ruled_subprocess_cell_forwards_rules_and_stamps_them(monkeypatch, tmp_path):
+    from shared.models import BacktestMeta, BacktestResult
+
+    request, artifact, _parquet = _identity_fixture(tmp_path, stamp=False)
+    artifact.unlink()
+    monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda strategy: None)
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        BacktestResult(
+            meta=BacktestMeta(
+                id="grid_demo_aapl_1d",
+                created_at="2024-01-06T00:00:00+00:00",
+                engine="native",
+                strategies=["demo"],
+                backtest_start="2024-01-01",
+                backtest_end="2024-01-05",
+                initial_capital=10_000.0,
+                data={"symbols": ["AAPL"], "timeframes": ["1d"]},
+            ),
+            trades=[],
+            equity_curve=[],
+            stats={},
+        ).save(artifact)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok")
+
+    monkeypatch.setattr(bg.subprocess, "run", fake_run)
+
+    result = run_one_backtest(
+        strategy=request.strategy,
+        symbol="AAPL",
+        timeframe="1d",
+        start="2024-01-01",
+        end="2024-01-05",
+        engine="native",
+        capital=10_000.0,
+        risk_pct=0.01,
+        max_position_exposure_pct=None,
+        max_leverage=None,
+        intrabar_resolution="open_close",
+        params=None,
+        output_dir=request.output_dir,
+        data_dir=request.data_dir,
+        timeout_seconds=10,
+        skip_existing=False,
+        use_subprocess=True,
+        save_sqlite=False,
+        rules=_GRID_RULES,
+    )
+
+    assert result["status"] == "ok"
+    assert "--rules" in seen["cmd"]
+    stamped = json.loads(artifact.read_text(encoding="utf-8"))["meta"]["data"]["grid_identity"]
+    assert "rules" in stamped["config"]
+
+
+def test_grid_refuses_rules_its_engine_cannot_apply_before_running_cells(
+    monkeypatch, tmp_path
+):
+    """Refuse, don't ignore: no cell may run rule-free under a ruled request."""
+    strategy = tmp_path / "trend_following.py"
+    strategy.write_text("STRATEGY_META = {'name': 'trend_following'}\n", encoding="utf-8")
+
+    class RuleFreeEngine:
+        name = "pynecore"
+
+    def fail_if_cell_runs(**kwargs):
+        raise AssertionError("grid cells must not run for a refused rule set")
+
+    monkeypatch.setattr(bg, "run_one_backtest", fail_if_cell_runs)
+    monkeypatch.setattr(bg, "get_engine", lambda engine: RuleFreeEngine())
+
+    with pytest.raises(ValueError, match="does not apply backtest rules"):
+        run_backtest_grid(
+            strategy=str(strategy),
+            symbols=["AAPL"],
+            timeframes=["1d"],
+            start="2024-01-01",
+            end="2024-01-31",
+            engine="pynecore",
+            output_dir=tmp_path / "out",
+            save_sqlite=False,
+            rules=_GRID_RULES,
+        )
+
+
+def test_grid_tasks_and_summary_carry_the_rule_set(monkeypatch, tmp_path):
+    from runner.engines.rules import BacktestRuleSet, canonical_rule_set
+
+    strategy = tmp_path / "trend_following.py"
+    strategy.write_text("STRATEGY_META = {'name': 'trend_following'}\n", encoding="utf-8")
+    seen: list = []
+
+    def fake_cell(**kwargs):
+        seen.append(kwargs["rules"])
+        return {"symbol": kwargs["symbol"], "timeframe": kwargs["timeframe"], "status": "ok"}
+
+    monkeypatch.setattr(bg, "run_one_backtest", fake_cell)
+
+    ruled = run_backtest_grid(
+        strategy=str(strategy),
+        symbols=["AAPL", "MSFT"],
+        timeframes=["1d"],
+        output_dir=tmp_path / "ruled",
+        save_sqlite=False,
+        rules=_GRID_RULES,
+    )
+    assert seen == [BacktestRuleSet.model_validate(_GRID_RULES)] * 2
+    assert ruled["rules"] == canonical_rule_set(_GRID_RULES)
+
+    seen.clear()
+    rule_free = run_backtest_grid(
+        strategy=str(strategy),
+        symbols=["AAPL"],
+        timeframes=["1d"],
+        output_dir=tmp_path / "free",
+        save_sqlite=False,
+        rules={},
+    )
+    assert seen == [None], "an empty section is the rule-free run"
+    assert "rules" not in rule_free

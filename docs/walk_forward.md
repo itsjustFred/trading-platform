@@ -31,6 +31,12 @@ python -m runner.cli walkforward --strategy strategies/my_strat/my_strat.py --sy
 `--strategy` takes a strategy file path; a bare name such as `example_sma` is not
 resolved by the walk-forward path.
 
+`--rules JSON` (#431) applies a rule set (the job spec's `rules` mapping, e.g.
+`'{"loss_breaker": {}}'`) to every IS and OOS fold, and the report's `config`
+records it. An engine that cannot apply it is refused before any fold runs.
+Portfolio walk-forward (`backtest_ids`) runs no engine and refuses a rule set.
+See `docs/backtest_job_spec.md` "Rule sets per entry point".
+
 ## Parameter
 
 | Parameter | Beschreibung | Default |
