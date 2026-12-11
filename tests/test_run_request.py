@@ -104,6 +104,21 @@ def test_signal_exit_fill_defaults_to_next_open_and_explicit_wins():
     assert explicit.signal_exit_fill == "close"
 
 
+def test_signal_exit_fill_default_is_native_only():
+    """#318/pre-mortem: ``signal_exit_fill=None`` is the native engine's
+    declared default (``next_open``) — and nobody else's. A non-native
+    adapter reaching the builder must declare its fill explicitly; silently
+    inheriting ``next_open`` would persist fill meta for fills the adapter
+    never simulated."""
+    class _NonNativeEngine:
+        name = "mt5"
+
+    with pytest.raises(ValueError, match="signal_exit_fill"):
+        build_backtest_config(
+            _minimal_request(), engine=_NonNativeEngine()  # type: ignore[arg-type]
+        )
+
+
 def test_optimizer_base_runtime_maps_onto_request():
     """``_runtime_config_from_base_result``'s kwargs block is the optimizer's
     runtime snapshot; every key must land on the shared request so the
@@ -219,9 +234,11 @@ def test_configured_rule_the_engine_does_not_implement_is_refused():
     with pytest.raises(ValueError, match="does not implement backtest rule"):
         build_backtest_config(request, engine=_PartialEngine())  # type: ignore[arg-type]
 
-    # An empty rule set configures nothing and stays accepted.
+    # An empty rule set configures nothing and stays accepted. The fill is
+    # declared explicitly because ``signal_exit_fill=None`` resolves to the
+    # native engine's default only (#318) — this double is not native.
     config = build_backtest_config(
-        _minimal_request(rules={}),
+        _minimal_request(rules={}, signal_exit_fill="close"),
         engine=_PartialEngine(),  # type: ignore[arg-type]
     )
     assert config.rules is not None

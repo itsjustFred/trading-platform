@@ -706,9 +706,9 @@ def _run_legacy_cell(
     )
     # Shared request->config builder (#556): identical mapping to the one
     # run_job and runner.cli run use. ``signal_exit_fill`` stays unset so the
-    # builder declares the engine's default — the legacy close fill on the
-    # frozen engines, next_open on native — keeping the persisted meta
-    # truthful exactly like the inline construction did.
+    # builder applies the engine's declared default — next_open on native,
+    # the only engine since #318 — keeping the persisted meta truthful
+    # exactly like the inline construction did.
     config = build_backtest_config(
         EngineRunRequest(
             engine_name=request.engine,
