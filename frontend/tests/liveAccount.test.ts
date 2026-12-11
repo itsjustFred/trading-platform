@@ -1,0 +1,47 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import type { LiveAccount } from "../src/api/types.ts";
+import { liveAccountLabel, liveAccountOptionLabel } from "../src/lib/liveAccount.ts";
+
+// The label helpers are shared by LiveHub and LiveKillSwitchPanel; the
+// kill-switch scope list and the deployment cards must never disagree about
+// what an account is called.
+
+const NAMED: LiveAccount = {
+  id: "acc-1",
+  name: "Main",
+  broker: "alpaca",
+  balance: 100_000,
+  is_demo: true,
+};
+
+const UNNAMED_DEMO: LiveAccount = {
+  id: "acc-2",
+  name: "  ",
+  broker: "mt5",
+  balance: 0,
+  is_demo: true,
+};
+
+const UNNAMED_LIVE: LiveAccount = {
+  id: "acc-3",
+  name: "",
+  broker: "ctrader",
+  balance: 0,
+  is_demo: false,
+};
+
+test("a configured name wins over the broker descriptor", () => {
+  assert.equal(liveAccountLabel(NAMED), "Main");
+});
+
+test("a blank name falls back to broker plus environment", () => {
+  assert.equal(liveAccountLabel(UNNAMED_DEMO), "mt5 Demo");
+  assert.equal(liveAccountLabel(UNNAMED_LIVE), "ctrader Live");
+});
+
+test("the option label adds broker and environment for selects", () => {
+  assert.equal(liveAccountOptionLabel(NAMED), "Main · alpaca · Demo");
+  assert.equal(liveAccountOptionLabel(UNNAMED_LIVE), "ctrader Live · ctrader · Live");
+});

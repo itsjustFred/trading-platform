@@ -19,7 +19,7 @@ nevertheless checks per row and skips the first, so it stays correct if that cha
 
 The load path decides which side is authoritative:
 
-    BacktestResult(stats=backtest.stats or {})                      shared/database.py
+    BacktestResult(stats=backtest.stats or {})                      shared/backtest_store.py
     viewer -> _stats_payload_from_result -> raw["sharpe_ratio"]     viewer/core.py
 
 The payload is what the viewer displays, what the API returns and what a reader sees. The columns

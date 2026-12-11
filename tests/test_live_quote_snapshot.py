@@ -35,9 +35,19 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
+from sqlmodel import select
 
 import live_runner.daemon as daemon
 from live_runner.base_adapter import LiveQuote
+from live_runner.ledger.store import list_live_signal_executions_for_deployments
+from shared.db import core as _db_core
+from shared.db.live_models import (
+    LiveAccountModel,
+    LiveDeploymentModel,
+    LiveExecutionModel,
+    LiveSignalModel,
+    LiveSignalRejectionModel,
+)
 from shared.models import (
     LiveDeploymentConfig,
     LiveExecution,
@@ -66,12 +76,12 @@ _QUOTE_METADATA = {
 @pytest.fixture
 def db(isolated_db):
     database, _engine, _data_dir = isolated_db
-    database.init_db()
-    with database.get_session() as session:
-        session.add(database.LiveAccountModel(id=ACCOUNT, broker="fixture", name=ACCOUNT))
+    _db_core.init_db()
+    with _db_core.get_session() as session:
+        session.add(LiveAccountModel(id=ACCOUNT, broker="fixture", name=ACCOUNT))
         session.flush()
         session.add(
-            database.LiveDeploymentModel(
+            LiveDeploymentModel(
                 id=DEPLOYMENT,
                 strategy_name="quote-snapshot",
                 account_id=ACCOUNT,
@@ -124,23 +134,23 @@ def _execution(
 
 
 def _signal_row(database, signal: LiveSignal):
-    with database.get_session() as session:
-        return session.get(database.LiveSignalModel, str(signal.id))
+    with _db_core.get_session() as session:
+        return session.get(LiveSignalModel, str(signal.id))
 
 
 def _execution_rows(database, signal: LiveSignal):
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         return list(
             session.exec(
-                database.select(database.LiveExecutionModel).where(
-                    database.LiveExecutionModel.signal_id == str(signal.id)
+                select(LiveExecutionModel).where(
+                    LiveExecutionModel.signal_id == str(signal.id)
                 )
             ).all()
         )
 
 
 def _serialized(database, signal: LiveSignal) -> dict[str, Any]:
-    rows = database.list_live_signal_executions_for_deployments([DEPLOYMENT])
+    rows = list_live_signal_executions_for_deployments([DEPLOYMENT])
     return next(row for row in rows if row["signal_id"] == str(signal.id))
 
 
@@ -269,7 +279,7 @@ def test_execution_without_order_context_stays_null(db) -> None:
 
 
 def test_migration_adds_quote_snapshot_columns_to_legacy_signals(isolated_db_no_schema) -> None:
-    database, engine, _data_dir = isolated_db_no_schema
+    _database, engine, _data_dir = isolated_db_no_schema
     with engine.begin() as conn:
         conn.execute(
             text(
@@ -313,7 +323,7 @@ def test_migration_adds_quote_snapshot_columns_to_legacy_signals(isolated_db_no_
             )
         )
 
-    database.init_db()
+    _db_core.init_db()
 
     with engine.connect() as conn:
         columns = {
@@ -353,8 +363,8 @@ def test_migration_adds_quote_snapshot_columns_to_legacy_signals(isolated_db_no_
 
 
 def _rejection_rows(database) -> list[Any]:
-    with database.get_session() as session:
-        return list(session.exec(database.select(database.LiveSignalRejectionModel)).all())
+    with _db_core.get_session() as session:
+        return list(session.exec(select(LiveSignalRejectionModel)).all())
 
 
 def test_gate_rejection_is_persisted_with_its_quote_snapshot(db) -> None:
@@ -630,12 +640,28 @@ def test_crossed_quote_is_flagged_as_no_snapshot(db) -> None:
     assert row["spread_bps"] is None
 
 
+def test_partial_quote_snapshot_is_flagged_as_missing(db) -> None:
+    """A snapshot missing any one of bid/ask/price is no snapshot at all."""
+    metadata = {
+        key: value for key, value in _QUOTE_METADATA.items() if key != "entry_quote_price"
+    }
+    signal = _signal(metadata=metadata)
+    db.save_live_signal(signal)
+    db.save_live_execution(_execution(signal))
+
+    row = _serialized(db, signal)
+    assert row["quote_snapshot_missing"] is True
+    assert row["signal_delay_bps"] is None
+    assert row["execution_slippage_bps"] is None
+    assert row["spread_bps"] is None
+
+
 def test_unusable_fill_price_hides_only_execution_slippage(db) -> None:
     signal = _signal()
     db.save_live_signal(signal)
     db.save_live_execution(_execution(signal, price=0.0))
     # Mark the stored price unusable the way the adapters do.
-    with db.get_session() as session:
+    with _db_core.get_session() as session:
         model = session.exec(
             db.select(db.LiveExecutionModel).where(
                 db.LiveExecutionModel.signal_id == str(signal.id)
@@ -655,24 +681,80 @@ def test_unusable_fill_price_hides_only_execution_slippage(db) -> None:
 # ── broker paths ──────────────────────────────────────────────────────────────
 
 
-def test_alpaca_submit_stamps_order_timing(db, monkeypatch) -> None:
+def _ctrader_adapter_with_proto_types(
+    adapter: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Populate ``adapter._Proto*`` with the real OpenAPI message types.
+
+    ``CTraderLiveAdapter._load_openapi_types`` also installs the asyncio
+    Twisted reactor process-wide - correct on the production connect path,
+    and the reason the reconcile scenarios run in a subprocess. These tests
+    never connect, so the install is skipped and the imports run under the
+    same reactor-suppressing context ``tests.fakes.ctrader`` uses.
+    """
+    from live_runner import ctrader_adapter as ctrader_module
+    from live_runner.account_discovery import _without_installed_reactor
+
+    monkeypatch.setattr(
+        ctrader_module, "_ensure_asyncio_twisted_reactor", lambda _loop: None
+    )
+    loop = asyncio.new_event_loop()
+    try:
+        adapter._loop = loop
+        with _without_installed_reactor():
+            adapter._load_openapi_types()
+    finally:
+        adapter._loop = None
+        loop.close()
+
+
+def _ctrader_broker() -> Any:
+    from tests.fakes.ctrader import FakeCTraderBroker, FakeCTraderSymbol
+
+    return FakeCTraderBroker(
+        account_id=46736452,
+        symbols=[FakeCTraderSymbol.fx("EURUSD", 1)],
+        mark_prices={"EURUSD": 1.2345},
+    )
+
+
+def _ctrader_entry_order(broker: Any, signal_id: str) -> int:
+    """Place and fill a market buy through the fake broker; return its order id."""
+    from live_runner.account_discovery import _without_installed_reactor
+
+    with _without_installed_reactor():
+        from ctrader_open_api.messages import OpenApiMessages_pb2 as messages
+        from ctrader_open_api.messages import OpenApiModelMessages_pb2 as model
+
+    request = messages.ProtoOANewOrderReq()
+    request.ctidTraderAccountId = broker.account_id
+    request.symbolId = 1
+    request.orderType = model.ProtoOAOrderType.MARKET
+    request.tradeSide = model.ProtoOATradeSide.BUY
+    request.volume = 500_000
+    request.timeInForce = model.ProtoOATimeInForce.IMMEDIATE_OR_CANCEL
+    request.clientOrderId = signal_id
+    broker.handle(request)
+    broker.advance(1.0)
+    return next(iter(broker.orders))
+
+
+def test_alpaca_submit_stamps_order_timing(db) -> None:
     """The stamps bracket the broker call and persist with the order id."""
     from live_runner import alpaca_adapter as alpaca_module
     from live_runner.alpaca_adapter import AlpacaLiveAdapter
+    from tests.fakes.alpaca import FakeAlpacaTradingClient
 
-    order_id = str(uuid4())
-
-    class _Client:
-        def submit_order(self, order_data=None, **_kwargs):
-            return SimpleNamespace(id=order_id, symbol="AAPL")
+    client = FakeAlpacaTradingClient(mark_prices={"AAPL": 100.0})
 
     adapter = AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
     adapter._connected = True
-    adapter._trading_client = _Client()
+    adapter._trading_client = client
 
     signal = _signal(metadata={**_QUOTE_METADATA, "stop_loss": 95.0, "take_profit": 110.0})
     result = asyncio.run(adapter.submit_order(signal, qty=1.0))
 
+    order_id = client.submissions[0].id
     assert result == order_id
     row = _signal_row(db, signal)
     assert row.broker_order_id == order_id
@@ -686,8 +768,12 @@ def test_alpaca_submit_stamps_order_timing(db, monkeypatch) -> None:
 
 def test_alpaca_stream_fill_records_order_context(monkeypatch, db) -> None:
     """A stream fill stores the order's own type and requested quantity."""
+    from alpaca.trading.enums import OrderSide, TimeInForce
+    from alpaca.trading.requests import LimitOrderRequest
+
     from live_runner import alpaca_adapter as module
     from live_runner.alpaca_adapter import AlpacaLiveAdapter
+    from tests.fakes.alpaca import FakeAlpacaTradingClient
 
     saved: list[LiveExecution] = []
     monkeypatch.setattr(
@@ -710,25 +796,20 @@ def test_alpaca_stream_fill_records_order_context(monkeypatch, db) -> None:
     signal = _signal(metadata={})
     db.save_live_signal(signal)
     signal_id = str(signal.id)
-    order_id = str(uuid4())
-    update = SimpleNamespace(
-        event="fill",
-        execution_id=str(uuid4()),
-        price="100.2",
-        qty="1",
-        position_qty="1",
-        timestamp=datetime(2026, 11, 10, 12, 0, 30, tzinfo=timezone.utc),
-        order=SimpleNamespace(
-            id=order_id,
-            client_order_id=signal_id,
-            symbol="AAPL",
-            asset_class="us_equity",
-            order_type="limit",
-            qty="1",
-            filled_qty="1",
-            filled_avg_price="100.2",
-        ),
+
+    client = FakeAlpacaTradingClient(mark_prices={"AAPL": 100.5})
+    request = LimitOrderRequest(
+        symbol="AAPL",
+        qty=1.0,
+        side=OrderSide.BUY,
+        time_in_force=TimeInForce.GTC,
+        limit_price=101.0,
+        client_order_id=signal_id,
     )
+    order = client.submit_order(request)
+    client.advance(2.0)
+    update = next(u for u in client.trade_updates if u.event == "fill")
+    assert order.id == update.order.id
 
     asyncio.run(adapter._on_trade_update(update))
 
@@ -739,30 +820,32 @@ def test_alpaca_stream_fill_records_order_context(monkeypatch, db) -> None:
 
 def test_alpaca_reconciled_fill_records_order_context(db) -> None:
     """The reconciliation path reads the same fields off the order payload."""
+    from alpaca.trading.enums import OrderSide, TimeInForce
+    from alpaca.trading.requests import MarketOrderRequest
+
     from live_runner.alpaca_adapter import AlpacaLiveAdapter
+    from tests.fakes.alpaca import FakeAlpacaTradingClient
 
     signal = _signal(metadata={})
     db.save_live_signal(signal)
-    order_id = str(uuid4())
+
+    client = FakeAlpacaTradingClient(mark_prices={"AAPL": 100.2})
+    request = MarketOrderRequest(
+        symbol="AAPL",
+        qty=1.0,
+        side=OrderSide.BUY,
+        time_in_force=TimeInForce.GTC,
+        client_order_id=str(signal.id),
+    )
+    order = client.submit_order(request)
+    client.advance(2.0)
+    assert order.status == "filled"
+    order_id = order.id
     db.set_live_signal_broker_order_id(str(signal.id), order_id)
 
     adapter = AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True, account_id=ACCOUNT)
     adapter._connected = True
-    order = SimpleNamespace(
-        id=order_id,
-        client_order_id=str(signal.id),
-        symbol="AAPL",
-        asset_class="us_equity",
-        order_type="market",
-        qty="1",
-        filled_qty="1",
-        filled_avg_price="100.2",
-        filled_at=datetime(2026, 11, 10, 12, 0, 30, tzinfo=timezone.utc),
-    )
-    adapter._trading_client = SimpleNamespace(
-        get_order_by_client_id=lambda _cid: order,
-        get_order_by_id=lambda _oid: order,
-    )
+    adapter._trading_client = client
 
     assert asyncio.run(adapter.reconcile_executions()) >= 0
     rows = _execution_rows(db, signal)
@@ -771,14 +854,14 @@ def test_alpaca_reconciled_fill_records_order_context(db) -> None:
     assert rows[0].requested_qty == pytest.approx(1.0)
 
 
-def test_ctrader_stream_fill_records_order_context(isolated_db) -> None:
-    database = isolated_db[0]
-    database.init_db()
-    with database.get_session() as session:
-        session.add(database.LiveAccountModel(id="acc-1", broker="ctrader", name="acc-1"))
+def test_ctrader_stream_fill_records_order_context(isolated_db, monkeypatch) -> None:
+    _database = isolated_db[0]
+    _db_core.init_db()
+    with _db_core.get_session() as session:
+        session.add(LiveAccountModel(id="acc-1", broker="ctrader", name="acc-1"))
         session.flush()
         session.add(
-            database.LiveDeploymentModel(
+            LiveDeploymentModel(
                 id="acc-1",
                 strategy_name="quote-snapshot",
                 account_id="acc-1",
@@ -788,16 +871,18 @@ def test_ctrader_stream_fill_records_order_context(isolated_db) -> None:
         )
         session.commit()
     signal_id = "99999999-9999-4999-8999-999999999999"
-    with database.get_session() as session:
+    broker = _ctrader_broker()
+    broker_order_id = _ctrader_entry_order(broker, signal_id)
+    with _db_core.get_session() as session:
         session.add(
-            database.LiveSignalModel(
+            LiveSignalModel(
                 id=signal_id,
                 deployment_id="acc-1",
                 symbol="EURUSD",
                 action="BUY",
                 theoretical_price=1.2345,
                 source="internal",
-                broker_order_id="45678",
+                broker_order_id=str(broker_order_id),
                 timestamp=NOW,
             )
         )
@@ -809,44 +894,21 @@ def test_ctrader_stream_fill_records_order_context(isolated_db) -> None:
         app_id="app", app_secret="secret", access_token="token", account_id="46736452"
     )
     adapter.account_config_id = "acc-1"
-    adapter._ProtoOAExecutionType = SimpleNamespace(ORDER_FILLED=1, ORDER_PARTIAL_FILL=2)
-    adapter._ProtoOAOrderType = SimpleNamespace(
-        Name=lambda value: {1: "MARKET", 2: "LIMIT"}.get(value)
-    )
+    _ctrader_adapter_with_proto_types(adapter, monkeypatch)
     adapter._symbol_name_to_id = {"EURUSD": 1}
-    adapter._order_id_to_symbol[45678] = "EURUSD"
 
-    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import ProtoOAOrder
-
-    stream_order = ProtoOAOrder()
-    stream_order.orderId = 45678
-    stream_order.clientOrderId = signal_id
-    stream_order.orderType = 1
-    stream_order.tradeData.volume = 500_000
-    stream_order.executedVolume = 500_000
-    stream_order.utcLastUpdateTimestamp = 1_700_000_000_000
-
-    event = SimpleNamespace(
-        executionType=1,
-        order=stream_order,
-        deal=SimpleNamespace(
-            dealId=6001,
-            orderId=45678,
-            symbolId=1,
-            filledVolume=500_000,
-            executionPrice=1.2345,
-            executionTimestamp=1_700_000_000_000,
-            commission=0,
-        ),
-        HasField=lambda field: field in {"order", "deal"},
+    event = next(
+        ev
+        for ev in broker.events
+        if int(ev.executionType) == adapter._ProtoOAExecutionType.ORDER_FILLED
     )
 
     asyncio.run(adapter._persist_execution_event(event))
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.exec(
-            database.select(database.LiveExecutionModel).where(
-                database.LiveExecutionModel.signal_id == signal_id
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.signal_id == signal_id
             )
         ).one()
     assert row.order_type == "MARKET"
@@ -854,14 +916,14 @@ def test_ctrader_stream_fill_records_order_context(isolated_db) -> None:
     assert row.requested_qty == pytest.approx(500.0)
 
 
-def test_ctrader_reconciled_fill_records_order_context(isolated_db) -> None:
-    database = isolated_db[0]
-    database.init_db()
-    with database.get_session() as session:
-        session.add(database.LiveAccountModel(id="acc-1", broker="ctrader", name="acc-1"))
+def test_ctrader_reconciled_fill_records_order_context(isolated_db, monkeypatch) -> None:
+    _database = isolated_db[0]
+    _db_core.init_db()
+    with _db_core.get_session() as session:
+        session.add(LiveAccountModel(id="acc-1", broker="ctrader", name="acc-1"))
         session.flush()
         session.add(
-            database.LiveDeploymentModel(
+            LiveDeploymentModel(
                 id="acc-1",
                 strategy_name="quote-snapshot",
                 account_id="acc-1",
@@ -871,67 +933,57 @@ def test_ctrader_reconciled_fill_records_order_context(isolated_db) -> None:
         )
         session.commit()
     signal_id = "88888888-8888-4888-8888-888888888888"
-    with database.get_session() as session:
+    broker = _ctrader_broker()
+    broker_order_id = _ctrader_entry_order(broker, signal_id)
+    with _db_core.get_session() as session:
         session.add(
-            database.LiveSignalModel(
+            LiveSignalModel(
                 id=signal_id,
                 deployment_id="acc-1",
                 symbol="EURUSD",
                 action="BUY",
                 theoretical_price=1.2345,
                 source="internal",
-                broker_order_id="45678",
+                broker_order_id=str(broker_order_id),
                 timestamp=NOW,
             )
         )
         session.commit()
 
+    from live_runner.account_discovery import _without_installed_reactor
     from live_runner.ctrader_adapter import CTraderLiveAdapter
 
     adapter = CTraderLiveAdapter(
         app_id="app", app_secret="secret", access_token="token", account_id="46736452"
     )
     adapter.account_config_id = "acc-1"
-    adapter._ProtoOADealStatus = SimpleNamespace(FILLED=2, PARTIALLY_FILLED=3)
-    adapter._ProtoOAOrderType = SimpleNamespace(
-        Name=lambda value: {1: "MARKET", 2: "LIMIT"}.get(value)
-    )
+    _ctrader_adapter_with_proto_types(adapter, monkeypatch)
     adapter._symbol_name_to_id = {"EURUSD": 1}
-    adapter._order_id_to_symbol[45678] = "EURUSD"
 
-    deal = SimpleNamespace(
-        dealId=7001,
-        dealStatus=2,
-        orderId=45678,
-        symbolId=1,
-        filledVolume=500_000,
-        executionPrice=1.2345,
-        executionTimestamp=1_700_000_000_000,
-        utcLastUpdateTimestamp=0,
-        commission=0,
-    )
-    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import ProtoOAOrder
+    with _without_installed_reactor():
+        from ctrader_open_api.messages import OpenApiMessages_pb2 as messages
 
-    order = ProtoOAOrder()
-    order.orderType = 1
-    order.tradeData.volume = 500_000
-    details = SimpleNamespace(order=[order], deal=[deal])
+        details_req = messages.ProtoOAOrderDetailsReq()
+        details_req.ctidTraderAccountId = broker.account_id
+        details_req.orderId = broker_order_id
+        details_res = broker.handle(details_req)
+
     from uuid import UUID
 
     recovered = asyncio.run(
         adapter._persist_recovered_deals(
             signal_id=signal_id,
             signal_uuid=UUID(signal_id),
-            broker_order_id="45678",
-            details_res=details,
+            broker_order_id=str(broker_order_id),
+            details_res=details_res,
         )
     )
 
     assert recovered == 1
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         row = session.exec(
-            database.select(database.LiveExecutionModel).where(
-                database.LiveExecutionModel.signal_id == signal_id
+            select(LiveExecutionModel).where(
+                LiveExecutionModel.signal_id == signal_id
             )
         ).one()
     assert row.order_type == "MARKET"
@@ -940,45 +992,46 @@ def test_ctrader_reconciled_fill_records_order_context(isolated_db) -> None:
 
 def test_ctrader_submit_stamps_order_timing(db, monkeypatch) -> None:
     """The stamps bracket the broker call and persist with the order id."""
+    from live_runner import ctrader_adapter as ctrader_module
     from live_runner.ctrader_adapter import CTraderLiveAdapter
+    from tests.fakes.ctrader import fake_ctrader_transport
 
-    adapter = CTraderLiveAdapter(
-        app_id="app", app_secret="secret", access_token="token", account_id="46736452"
-    )
-    adapter._connected = True
-    adapter._authenticated = True
-    adapter._symbol_name_to_id = {"EURUSD": 1}
-    adapter._ProtoOAExecutionEvent = type("_NoExecutionEvent", (), {})
-
-    async def _symbol_id(_symbol):
-        return 1
-
-    async def _submit(_request):
-        return SimpleNamespace(orderId=654321)
-
-    monkeypatch.setattr(adapter, "_resolve_symbol_id", _symbol_id)
     monkeypatch.setattr(
-        adapter,
-        "_build_new_order_request",
-        lambda signal, symbol_id, volume, label=None: SimpleNamespace(volume=volume),
+        ctrader_module, "_ensure_asyncio_twisted_reactor", lambda _loop: None
     )
-    monkeypatch.setattr(adapter, "_submit_new_order_request", _submit)
+    broker = _ctrader_broker()
+    with fake_ctrader_transport(broker) as (_b, client):
+        adapter = CTraderLiveAdapter(
+            app_id="app", app_secret="secret", access_token="token", account_id="46736452"
+        )
 
-    signal = LiveSignal(
-        deployment_id=DEPLOYMENT,
-        symbol="EURUSD",
-        action="buy",
-        theoretical_price=1.2345,
-        timestamp=NOW,
-        metadata={"stop_loss": 1.23, "take_profit": 1.24},
-    )
-    # The deployment row is seeded for account 'acct-quote-snapshot'; the
-    # adapter only needs the signal's deployment_id to exist.
-    result = asyncio.run(adapter.submit_order(signal, qty=1.0))
+        async def _run() -> tuple[str, LiveSignal]:
+            adapter._loop = asyncio.get_running_loop()
+            from live_runner.account_discovery import _without_installed_reactor
 
-    assert result == "654321"
+            with _without_installed_reactor():
+                adapter._load_openapi_types()
+            adapter._client = client
+            adapter._connected = True
+            adapter._authenticated = True
+            await adapter._load_symbols_into_cache()
+
+            signal = LiveSignal(
+                deployment_id=DEPLOYMENT,
+                symbol="EURUSD",
+                action="buy",
+                theoretical_price=1.2345,
+                timestamp=NOW,
+                metadata={"stop_loss": 1.23, "take_profit": 1.24},
+            )
+            return await adapter.submit_order(signal, qty=1.0), signal
+
+        result, signal = asyncio.run(_run())
+
+    order_id = str(next(iter(broker.orders)))
+    assert result == order_id
     row = _signal_row(db, signal)
-    assert row.broker_order_id == "654321"
+    assert row.broker_order_id == order_id
     assert row.order_submitted_at is not None
     assert row.broker_ack_at is not None
     assert row.order_submitted_at <= row.broker_ack_at
@@ -988,49 +1041,50 @@ def test_ctrader_submit_puts_the_order_label_on_the_wire(db, monkeypatch) -> Non
     """#422: ``submit_order`` must hand ``_build_order_label``'s result to the
     request - dropping ``label=`` at the call site would silently remove the
     feature while every builder-level test still passed."""
+    from live_runner import ctrader_adapter as ctrader_module
     from live_runner.ctrader_adapter import CTraderLiveAdapter
+    from tests.fakes.ctrader import fake_ctrader_transport
 
-    adapter = CTraderLiveAdapter(
-        app_id="app", app_secret="secret", access_token="token", account_id="46736452"
-    )
-    adapter._connected = True
-    adapter._authenticated = True
-    adapter._symbol_name_to_id = {"EURUSD": 1}
-    adapter._ProtoOAExecutionEvent = type("_NoExecutionEvent", (), {})
-
-    async def _symbol_id(_symbol):
-        return 1
-
-    sent = {}
-
-    async def _submit(request):
-        sent["request"] = request
-        return SimpleNamespace(orderId=654321)
-
-    monkeypatch.setattr(adapter, "_resolve_symbol_id", _symbol_id)
     monkeypatch.setattr(
-        adapter,
-        "_build_new_order_request",
-        lambda signal, symbol_id, volume, label=None: SimpleNamespace(
-            volume=volume, label=label
-        ),
+        ctrader_module, "_ensure_asyncio_twisted_reactor", lambda _loop: None
     )
-    monkeypatch.setattr(adapter, "_submit_new_order_request", _submit)
+    broker = _ctrader_broker()
+    with fake_ctrader_transport(broker) as (_b, client):
+        adapter = CTraderLiveAdapter(
+            app_id="app", app_secret="secret", access_token="token", account_id="46736452"
+        )
 
-    signal = LiveSignal(
-        deployment_id=DEPLOYMENT,
-        symbol="EURUSD",
-        action="buy",
-        theoretical_price=1.2345,
-        timestamp=NOW,
-        metadata={"stop_loss": 1.23, "take_profit": 1.24},
-    )
-    assert asyncio.run(adapter.submit_order(signal, qty=1.0)) == "654321"
+        async def _run() -> str:
+            adapter._loop = asyncio.get_running_loop()
+            from live_runner.account_discovery import _without_installed_reactor
 
+            with _without_installed_reactor():
+                adapter._load_openapi_types()
+            adapter._client = client
+            adapter._connected = True
+            adapter._authenticated = True
+            await adapter._load_symbols_into_cache()
+
+            signal = LiveSignal(
+                deployment_id=DEPLOYMENT,
+                symbol="EURUSD",
+                action="buy",
+                theoretical_price=1.2345,
+                timestamp=NOW,
+                metadata={"stop_loss": 1.23, "take_profit": 1.24},
+            )
+            return await adapter.submit_order(signal, qty=1.0)
+
+        result = asyncio.run(_run())
+
+    assert result == str(next(iter(broker.orders)))
     # DEPLOYMENT's seeded strategy is "quote-snapshot" on account
     # 'acct-quote-snapshot'; the adapter's account has no sibling deployments,
     # so the prefix stays at the 8-char minimum.
-    assert sent["request"].label == "12345678-quote-snapshot"
+    request = next(
+        req for req in broker.requests if type(req).__name__ == "ProtoOANewOrderReq"
+    )
+    assert request.label == "12345678-quote-snapshot"
 
 
 def test_ctrader_requested_qty_reads_trade_data_volume_real_proto(tmp_path) -> None:
@@ -1120,7 +1174,7 @@ def test_conversion_overwrites_payload_received_at_local() -> None:
 
 
 def db_live_signal_quote_snapshot_fields_for_test(signal):
-    from shared.database import _live_signal_quote_snapshot_fields
+    from shared.db.live_models import _live_signal_quote_snapshot_fields
 
     return _live_signal_quote_snapshot_fields(signal.metadata)
 
@@ -1131,12 +1185,13 @@ def test_projection_exception_stores_nulls_and_warns(db, monkeypatch) -> None:
     ``projection_failed`` marker."""
     import logging
 
-    import shared.database as database_module
 
     def _boom(*_args, **_kwargs):
         raise RuntimeError("projection exploded")
 
-    monkeypatch.setattr(database_module, "_lift_optional_float", _boom)
+    import shared.db.live_models as _live_models
+
+    monkeypatch.setattr(_live_models, "_lift_optional_float", _boom)
 
     records: list[logging.LogRecord] = []
 

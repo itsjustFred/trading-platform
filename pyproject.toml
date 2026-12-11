@@ -271,3 +271,28 @@ ignore_missing_imports = true
 # Imported-but-unchecked modules are followed so signatures resolve, but their
 # own errors are not reported (they are outside `files`).
 follow_imports = "silent"
+
+[[tool.mypy.overrides]]
+# These modules moved verbatim out of shared/database.py (S01), which lived
+# outside the checked surface; their SQLModel column-attribute typing was
+# never verified. Only the error codes actually observed are disabled -
+# typing them properly is tracked in #620.
+module = "live_runner.accounts_store"
+disable_error_code = ["attr-defined"]
+
+[[tool.mypy.overrides]]
+module = "live_runner.control_state"
+disable_error_code = ["attr-defined", "union-attr"]
+
+[[tool.mypy.overrides]]
+module = "live_runner.deployments_store"
+disable_error_code = ["arg-type", "attr-defined"]
+
+[[tool.mypy.overrides]]
+module = "live_runner.ledger.store"
+disable_error_code = [
+    "arg-type",
+    "attr-defined",
+    "call-overload",
+    "union-attr",
+]

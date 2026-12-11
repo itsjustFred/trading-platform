@@ -18,6 +18,8 @@ from typing import Any
 import pandas as pd
 import pytest
 
+import viewer.http_helpers
+import viewer.routers.backtests
 from runner.slippage import (
     BarSpreadSlippage,
     FixedBpsSlippage,
@@ -1150,6 +1152,7 @@ class TestViewerOhlcvAssetClass:
         from viewer import core
 
         monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+        monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", core.DATA_DIR)
         write_ohlcv(
             tmp_path,
             "EURUSD",
@@ -1173,6 +1176,7 @@ class TestViewerOhlcvAssetClass:
         from viewer import core
 
         monkeypatch.setattr(core, "DATA_DIR", tmp_path)
+        monkeypatch.setattr(viewer.http_helpers, "DATA_DIR", core.DATA_DIR)
         frame = _engine_frame()
         write_ohlcv(tmp_path, "MIXED", frame, source="aaa_src", asset_class="equities")
         write_ohlcv(tmp_path, "MIXED", frame, source="zzz_src", asset_class="crypto")
@@ -1189,21 +1193,13 @@ class TestViewerSlippageWiring:
     def replay_client(self, monkeypatch, tmp_path: Path):
         from fastapi.testclient import TestClient
 
+        import viewer.http_helpers
         import viewer.main as viewer_app_module
-        from viewer import core as legacy_module
+        import viewer.routers.backtests
+        from tests.conftest import patch_viewer_dir_constants
 
-        for module in (viewer_app_module, legacy_module):
-            monkeypatch.setattr(module, "DATA_DIR", tmp_path)
-            monkeypatch.setattr(module, "BACKTESTS_DIR", tmp_path / "backtests")
-            monkeypatch.setattr(module, "LOGS_DIR", tmp_path / "logs")
-            monkeypatch.setattr(
-                module, "TASK_LOGS_DIR", tmp_path / "logs" / "tasks"
-            )
-            monkeypatch.setattr(
-                module, "OPTIMIZATIONS_DIR", tmp_path / "optimizations"
-            )
-            monkeypatch.setattr(module, "PORTFOLIOS_DIR", tmp_path / "portfolios")
-        viewer_app_module.DATA_TASKS.clear()
+        patch_viewer_dir_constants(monkeypatch, tmp_path)
+        viewer.http_helpers.DATA_TASKS.clear()
 
         captured: dict[str, Any] = {}
 
@@ -1240,13 +1236,15 @@ class TestViewerSlippageWiring:
                 )
 
         monkeypatch.setattr(
-            viewer_app_module, "SignalReplayAdapter", _FakeAdapter
+            viewer.routers.backtests, "SignalReplayAdapter", _FakeAdapter
+        )
+        import shared.backtest_store as backtest_store
+
+        monkeypatch.setattr(
+            backtest_store, "save_result_to_sqlite", lambda _r: None
         )
         monkeypatch.setattr(
-            viewer_app_module, "save_result_to_sqlite", lambda _r: None
-        )
-        monkeypatch.setattr(
-            viewer_app_module, "_upsert_backtest_meta_cache", lambda _i: None
+            viewer.http_helpers, "_upsert_backtest_meta_cache", lambda _i: None
         )
         return TestClient(viewer_app_module.app), captured
 
@@ -1338,7 +1336,6 @@ class TestViewerSlippageWiring:
     def test_run_backtest_from_signals_forwards_slippage_fields(
         self, monkeypatch, replay_client, tmp_path: Path
     ) -> None:
-        import viewer.main as viewer_app_module
 
         client, _captured = replay_client
         forwarded: list[Any] = []
@@ -1348,7 +1345,7 @@ class TestViewerSlippageWiring:
             return {"task_id": "fake", "job_id": "fake", "status": "queued"}
 
         monkeypatch.setattr(
-            viewer_app_module, "run_backtest_signals", _fake_run_signals
+            viewer.routers.backtests, "run_backtest_signals", _fake_run_signals
         )
 
         slippage = {

@@ -116,6 +116,48 @@ def test_rebound_state_scalars_never_imported_or_globalized_by_value():
     assert not offenders, offenders
 
 
+def _module_defined_names(path) -> set[str]:
+    """Top-level names a module defines (assignments, defs, classes)."""
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+    defined = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defined.add(node.name)
+        elif isinstance(node, ast.Assign):
+            defined.update(t.id for t in node.targets if isinstance(t, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            defined.add(node.target.id)
+    return defined
+
+
+def test_viewer_main_does_not_rebind_moved_names():
+    """``viewer.main`` must not re-bind names owned by ``http_helpers``/routers.
+
+    Every moved name has exactly one patch site — the module that owns it.
+    A re-export on ``viewer.main`` gives tests two namespaces to patch and
+    lets a stale ``viewer.main.X`` patch silently miss the real reader.
+    ``PROJECT_ROOT``/``DATA_DIR``/``LOG_DIR``/``logger`` are exempt: they are
+    ``main``'s own bootstrap bindings, resolved before the heavy imports.
+    """
+    from pathlib import Path
+
+    import viewer.main as viewer_main
+
+    repo_root = Path(__file__).resolve().parent.parent
+    owned: set[str] = set()
+    for path in [repo_root / "viewer" / "http_helpers.py", *sorted(
+        (repo_root / "viewer" / "routers").glob("*.py")
+    )]:
+        owned |= _module_defined_names(path)
+    owned -= {"PROJECT_ROOT", "DATA_DIR", "LOG_DIR", "logger"}
+
+    rebound = sorted(name for name in owned if hasattr(viewer_main, name))
+    assert not rebound, f"viewer.main re-binds moved names: {rebound}"
+
+
 def test_state_names_never_assigned_on_other_modules():
     """No ``<module>._<state name> = ...`` outside ``viewer.state``.
 

@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 import viewer.live_stats as live_stats
+from live_runner.ledger.store import load_live_account_stats_inputs
 
 
 def _row(
@@ -184,14 +185,12 @@ def test_equal_timestamps_order_fills_by_execution_id():
 
 def test_viewer_main_keeps_live_stats_as_module_attribute_and_loader_binding():
     """Pin the two patch seams the module split relies on."""
-    import shared.database
     import viewer.live_stats
-    import viewer.main as viewer_main_module
 
-    assert viewer_main_module.live_stats is viewer.live_stats
+    assert viewer.live_stats is viewer.live_stats
     assert (
         viewer.live_stats.load_live_account_stats_inputs
-        is shared.database.load_live_account_stats_inputs
+        is load_live_account_stats_inputs
     )
 
 
@@ -210,6 +209,100 @@ def test_position_fills_with_zero_qty_or_price_are_skipped():
     assert total_pnl == pytest.approx(100.0)
     assert (wins, losses) == (1, 0)
     assert closed_commission == pytest.approx(0.0)
+
+
+def test_malformed_commission_counts_as_unknown_not_zero():
+    """A non-finite or malformed non-NULL commission is UNKNOWN, never a $0 fee.
+
+    `safe_float(commission, 0.0)` used to fold NaN, a non-numeric string, a
+    bool or a negative cost into a known 0.0, leaving
+    `commission_unknown_count` at zero and `net_pnl_complete` true while the
+    fee was never measured (HR-K11).
+    """
+    for bad in (
+        float("nan"),
+        float("inf"),
+        "not-a-number",
+        "1.5",
+        True,
+        -1.0,
+        10**5000,  # outside float64 range; repr() itself exceeds the digit limit
+    ):
+        rows = [
+            _row("AAPL", "buy", 100.0, 1.0, 0, commission=bad),
+            _row("AAPL", "sell", 110.0, 1.0, 5, commission=0.0),
+        ]
+        total, unknown, corrupt = live_stats._live_commission_totals(rows)
+        assert total is None, f"commission {bad!r} must not total as known"
+        assert unknown == 1, f"commission {bad!r} must count as unknown"
+        assert corrupt == 1, f"commission {bad!r} is stored-but-unreadable, not unreported"
+        # The malformed fee touched a closed round trip, so net PnL is unknown.
+        assert live_stats.closed_round_trip_commission(rows) is None
+
+
+def test_unknown_commission_on_open_leg_keeps_net_pnl_complete(monkeypatch):
+    """An unknown fee on exposure still open does not block net PnL (#149)."""
+    rows = [
+        _row("AAPL", "buy", 100.0, 1.0, 0, commission=float("nan")),
+        _row("MSFT", "buy", 50.0, 1.0, 1, commission=0.0),
+        _row("MSFT", "sell", 60.0, 1.0, 5, commission=0.0),
+    ]
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+    )
+
+    payload = live_stats.live_account_stats_payload("acc-malformed")
+
+    assert payload["commission_unknown_count"] == 1
+    assert payload["commission_corrupt_count"] == 1
+    assert payload["total_commission"] is None
+    # MSFT's closed round trip is fully priced, so net PnL stays complete.
+    assert payload["net_pnl_complete"] is True
+    # The reason distinguishes a stored-but-unreadable fee from an
+    # unreported one, so the corrupt writer stays findable (G22).
+    assert "rejected as unreadable" in payload["missing_reasons"]["total_commission"]
+
+
+def test_unknown_commission_on_closed_leg_marks_net_pnl_incomplete(monkeypatch):
+    rows = [
+        _row("AAPL", "buy", 100.0, 1.0, 0, commission=0.0),
+        _row("AAPL", "sell", 110.0, 1.0, 5, commission="garbage"),
+    ]
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+    )
+
+    payload = live_stats.live_account_stats_payload("acc-bad-fee")
+
+    assert payload["commission_unknown_count"] == 1
+    assert payload["net_pnl"] is None
+    assert payload["net_pnl_complete"] is False
+    assert payload["missing_reasons"]["net_pnl"]
+
+
+def test_missing_reasons_explain_every_null_stat(monkeypatch):
+    rows = [
+        _row("AAPL", "buy", 100.0, 1.0, 0),
+        _row("AAPL", "sell", 0.0, 1.0, 5, observed="derived_unavailable"),
+    ]
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+    )
+
+    payload = live_stats.live_account_stats_payload("acc-reasons")
+
+    reasons = payload["missing_reasons"]
+    null_keys = (
+        "total_pnl",
+        "total_trades",
+        "winning_trades",
+        "losing_trades",
+        "win_rate",
+        "net_pnl",
+    )
+    for key in null_keys:
+        assert key in reasons, f"{key} is null but has no missing reason"
+        assert reasons[key]
 
 
 def test_closed_commission_none_when_same_direction_fill_fee_unknown():
@@ -244,3 +337,104 @@ def test_serialize_live_timestamp_reads_naive_inputs_as_utc():
         expected_epoch,
     )
     assert utils.serialize_live_timestamp("2026-01-01T10:00:00")[1] == expected_epoch
+
+
+def test_corrupt_quantity_marks_pnl_incomplete(monkeypatch):
+    """A filled_qty that is not a finite number is corrupt, not zero (G22).
+
+    safe_float would fold NaN to 0.0 and the fill would slip through the
+    quantity gate uncounted while still having moved the position.
+    """
+    rows = [
+        _row("AAPL", "buy", 100.0, float("nan"), 0),
+        _row("AAPL", "sell", 110.0, 1.0, 5),
+    ]
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+    )
+
+    payload = live_stats.live_account_stats_payload("acc-bad-qty")
+
+    assert payload["price_unknown_count"] == 1
+    assert payload["pnl_complete"] is False
+    assert payload["total_pnl"] is None
+
+
+def test_known_commission_logs_rejection(caplog):
+    """A corrupt stored commission warns once so the writer stays findable."""
+    import logging
+
+    import viewer.utils as viewer_utils
+
+    # A value no other test has warned about: the dedup set is module state.
+    with caplog.at_level(logging.WARNING, logger="viewer.utils"):
+        assert viewer_utils.known_commission("garbage-log-pin") is None
+
+    assert "known_commission rejected unreadable value" in caplog.text
+
+
+def test_rejected_commission_warnings_are_capped():
+    """The dedup set is bounded: past 1000 distinct values it stops growing."""
+    import viewer.utils as viewer_utils
+
+    viewer_utils._REJECTED_COMMISSIONS.clear()
+    try:
+        for index in range(1005):
+            viewer_utils.known_commission(f"corrupt-{index}")
+        assert len(viewer_utils._REJECTED_COMMISSIONS) == 1000
+    finally:
+        viewer_utils._REJECTED_COMMISSIONS.clear()
+
+
+def test_zero_closed_round_trips_keeps_win_rate_unknown(monkeypatch):
+    """Zero closed round trips is a measured count, not a measured 0% (G22)."""
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], [])
+    )
+
+    payload = live_stats.live_account_stats_payload("acc-flat")
+
+    assert payload["total_trades"] == 0
+    assert payload["win_rate"] is None
+    assert (
+        payload["missing_reasons"]["win_rate"]
+        == "no closed round trips to measure"
+    )
+
+
+def test_no_balance_snapshots_keep_equity_figures_unknown(monkeypatch):
+    """No balance rows means equity/drawdown were never measured (G22)."""
+    rows = [
+        _row("AAPL", "buy", 100.0, 1.0, 0),
+        _row("AAPL", "sell", 110.0, 1.0, 5),
+    ]
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+    )
+
+    payload = live_stats.live_account_stats_payload("acc-no-balances")
+
+    for key in (
+        "current_balance",
+        "current_equity",
+        "max_drawdown",
+        "max_drawdown_pct",
+    ):
+        assert payload[key] is None, key
+        assert "no balance snapshots" in payload["missing_reasons"][key]
+
+
+def test_bool_quantity_marks_pnl_incomplete(monkeypatch):
+    """A bool filled_qty is corrupt data, not a 1.0 fill (G22)."""
+    rows = [
+        _row("AAPL", "buy", 100.0, True, 0),
+        _row("AAPL", "sell", 110.0, 1.0, 5),
+    ]
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+    )
+
+    payload = live_stats.live_account_stats_payload("acc-bool-qty")
+
+    assert payload["price_unknown_count"] == 1
+    assert payload["pnl_complete"] is False

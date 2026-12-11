@@ -29,11 +29,14 @@ import type {
   DataSourceDetail,
   DataSymbolEntry,
 } from "../api/types";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { DownloadModal } from "../components/DownloadModal";
+import { describeError } from "../lib/errorMessage";
 import { stringifyUnknownValue } from "../lib/unknownValue";
 import { isTerminalTaskStatus } from "../lib/taskStatus";
 import { ResampleModal } from "../components/ResampleModal";
 import { SmartHarvestModal } from "../components/SmartHarvestModal";
+import { useToast } from "../components/toastContext";
 
 type TreeSelection =
   | { kind: "category"; category: string }
@@ -407,6 +410,12 @@ export function DataManagementPage() {
     startDate: "",
   });
   const [backgroundTaskId, setBackgroundTaskId] = useState<string | null>(null);
+  const { showToast } = useToast();
+  const [pendingDelete, setPendingDelete] = useState<
+    | { kind: "entry"; entry: DataSymbolEntry }
+    | { kind: "group"; group: SymbolGroup }
+    | null
+  >(null);
   const categoryEntriesRef = useRef<Record<string, DataSymbolEntry[]>>({});
   const loadingCategoriesRef = useRef<Record<string, boolean>>({});
   const selectionRef = useRef<TreeSelection | null>(null);
@@ -760,14 +769,15 @@ export function DataManagementPage() {
     void loadCategoryDetails(categoryName);
   };
 
-  const handleDeleteEntry = async (
+  const handleDeleteEntry = (
     entry: DataSymbolEntry,
     event?: MouseEvent<HTMLButtonElement>,
   ) => {
     event?.stopPropagation();
-    if (!window.confirm(`Delete ${entry.symbol} ${entry.timeframe}?`)) {
-      return;
-    }
+    setPendingDelete({ kind: "entry", entry });
+  };
+
+  const performDeleteEntry = async (entry: DataSymbolEntry) => {
     try {
       await deleteDataSymbol(entry.path);
       await refreshCurrentSelection(
@@ -780,21 +790,15 @@ export function DataManagementPage() {
           : selection,
       );
     } catch (err: unknown) {
-      window.alert(
-        err instanceof Error ? err.message : "Failed to delete file.",
-      );
+      showToast(describeError(err, "Failed to delete file."), "error");
     }
   };
 
-  const handleDeleteAllForSymbol = async (group: SymbolGroup) => {
-    if (
-      !window.confirm(
-        `Delete all ${group.entries.length} file(s) for ${group.symbol}?`,
-      )
-    ) {
-      return;
-    }
+  const handleDeleteAllForSymbol = (group: SymbolGroup) => {
+    setPendingDelete({ kind: "group", group });
+  };
 
+  const performDeleteAllForSymbol = async (group: SymbolGroup) => {
     try {
       for (const entry of group.entries) {
         await deleteDataSymbol(entry.path);
@@ -804,10 +808,38 @@ export function DataManagementPage() {
         category: selection?.category || selectedCategory?.name || "",
       });
     } catch (err: unknown) {
-      window.alert(
-        err instanceof Error ? err.message : "Failed to delete symbol files.",
+      showToast(
+        describeError(err, "Failed to delete symbol files."),
+        "error",
       );
     }
+  };
+
+  const confirmPendingDelete = () => {
+    if (!pendingDelete) return;
+    const target = pendingDelete;
+    setPendingDelete(null);
+    if (target.kind === "entry") {
+      void performDeleteEntry(target.entry);
+    } else {
+      void performDeleteAllForSymbol(target.group);
+    }
+  };
+
+  const pendingDeleteCopy = (): { title: string; message: string } => {
+    if (pendingDelete?.kind === "group") {
+      return {
+        title: `Delete all files for ${pendingDelete.group.symbol}?`,
+        message: `Delete all ${pendingDelete.group.entries.length} file(s) for ${pendingDelete.group.symbol}?`,
+      };
+    }
+    if (pendingDelete?.kind === "entry") {
+      return {
+        title: "Delete data file?",
+        message: `Delete ${pendingDelete.entry.symbol} ${pendingDelete.entry.timeframe}?`,
+      };
+    }
+    return { title: "", message: "" };
   };
 
   // Top-level action: opens the download dialog with an empty instrument
@@ -1378,6 +1410,15 @@ export function DataManagementPage() {
         defaultAssetClass={harvestDefaults.assetClass}
         defaultStartDate={harvestDefaults.startDate}
       />
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        onClose={() => setPendingDelete(null)}
+        onConfirm={confirmPendingDelete}
+        title={pendingDeleteCopy().title}
+        message={pendingDeleteCopy().message}
+        confirmLabel="Delete"
+      />
     </div>
   );
 }
@@ -1621,7 +1662,7 @@ function SymbolDetailPanel({
   onDeleteRow: (
     entry: DataSymbolEntry,
     event?: MouseEvent<HTMLButtonElement>,
-  ) => Promise<void>;
+  ) => void;
 }>) {
   const sourceLabel =
     group.sources.length === 1
@@ -1718,7 +1759,7 @@ function SymbolDetailPanel({
           <button
             type="button"
             onClick={(event) => {
-              void onDeleteRow(row.entry, event);
+              onDeleteRow(row.entry, event);
             }}
             style={{
               display: "inline-flex",

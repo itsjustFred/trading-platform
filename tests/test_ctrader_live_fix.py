@@ -18,6 +18,7 @@ from uuid import uuid4
 
 import pytest
 
+from shared.db import core as _db_core
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.conftest import sandboxed_env, seed_live_deployments
 
@@ -712,7 +713,7 @@ def test_dedupe_executions_keeps_oldest_row(isolated_db):
         )
     )
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(database.select(database.LiveExecutionModel)).all()
     assert len(rows) == 2
 
@@ -721,7 +722,7 @@ def test_dedupe_executions_keeps_oldest_row(isolated_db):
     deleted = dedupe_executions(confirm=True)
 
     assert deleted == 1
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(database.select(database.LiveExecutionModel)).all()
     assert len(rows) == 1
     assert rows[0].dedupe_key == "legacy:content:1"  # oldest (first inserted) kept
@@ -771,7 +772,7 @@ def test_dedupe_executions_dry_run_does_not_delete(isolated_db):
     would_delete = dedupe_executions(dry_run=True)
 
     assert would_delete == 1
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(database.select(database.LiveExecutionModel)).all()
     assert len(rows) == 2  # unchanged
 
@@ -818,7 +819,7 @@ def test_dedupe_executions_idempotent_on_clean_table(isolated_db):
     deleted = dedupe_executions()
 
     assert deleted == 0
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(database.select(database.LiveExecutionModel)).all()
     assert len(rows) == 2
 
@@ -859,7 +860,7 @@ def test_dedupe_executions_keeps_equal_size_fills_with_distinct_fill_ids(isolate
     from scripts.dedupe_executions import dedupe_executions
 
     assert dedupe_executions(confirm=True) == 0
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(database.select(database.LiveExecutionModel)).all()
     assert len(rows) == 2
 
@@ -901,7 +902,7 @@ def test_dedupe_executions_scopes_broker_fill_ids_to_their_signal(isolated_db):
     from scripts.dedupe_executions import dedupe_executions
 
     assert dedupe_executions(confirm=True) == 0
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(database.select(database.LiveExecutionModel)).all()
     assert len(rows) == 2
     assert {row.signal_id for row in rows} == {str(signal_id) for signal_id in signal_ids}
@@ -938,7 +939,7 @@ def test_dedupe_executions_defaults_to_dry_run_on_real_rows(isolated_db):
     from scripts.dedupe_executions import dedupe_executions
 
     assert dedupe_executions() == 1  # reports the duplicate it would remove
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(database.select(database.LiveExecutionModel)).all()
     assert len(rows) == 2  # unchanged
 
@@ -974,7 +975,7 @@ def test_dedupe_executions_treats_zero_broker_fill_id_as_missing(isolated_db):
     from scripts.dedupe_executions import dedupe_executions
 
     assert dedupe_executions(confirm=True) == 0
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(database.select(database.LiveExecutionModel)).all()
     assert len(rows) == 2
 
@@ -997,7 +998,7 @@ def test_dedupe_executions_never_deletes_rows_without_an_identity_key(isolated_d
     database.save_live_signal(signal)
 
     ts = datetime.now(timezone.utc)
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         for _ in range(2):
             session.add(
                 database.LiveExecutionModel(
@@ -1017,7 +1018,7 @@ def test_dedupe_executions_never_deletes_rows_without_an_identity_key(isolated_d
     from scripts.dedupe_executions import dedupe_executions
 
     assert dedupe_executions(confirm=True) == 0
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         rows = session.exec(database.select(database.LiveExecutionModel)).all()
     assert len(rows) == 2
 
@@ -2030,6 +2031,9 @@ def test_the_base_adapter_does_not_claim_the_controls() -> None:
     from live_runner.base_adapter import BaseLiveAdapter
 
     class _Minimal(BaseLiveAdapter):
+
+        async def disconnect(self) -> None:
+            return None
         async def connect(self) -> None:
             return None
 

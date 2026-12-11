@@ -221,11 +221,12 @@ class _CaptureEngine:
 class TestCliRunWiring:
     def _run_cmd(self, monkeypatch, tmp_path: Path, flag: list[str]) -> dict[str, object]:
         import runner.cli as runner_cli
+        import shared.backtest_store as backtest_store
 
         engine = _CaptureEngine()
         monkeypatch.setattr(runner_cli, "get_engine", lambda _: engine)
         monkeypatch.setattr(runner_cli, "ensure_backtest_data", lambda **_kwargs: [])
-        monkeypatch.setattr(runner_cli, "save_result_to_sqlite", lambda _result: None)
+        monkeypatch.setattr(backtest_store, "save_result_to_sqlite", lambda _result: None)
 
         args = runner_cli.build_parser().parse_args(
             [

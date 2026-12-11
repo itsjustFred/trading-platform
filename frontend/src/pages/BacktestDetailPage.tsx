@@ -12,7 +12,9 @@ import {
 } from "../api/client";
 import { StatCard } from "../components/StatCard";
 import { TradeTable, type TradeTableRow } from "../components/TradeTable";
-import { sharpeTone } from "../lib/statFormat";
+import { describeError } from "../lib/errorMessage";
+import { psrTone, sharpeTone } from "../lib/statFormat";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { RenameModal } from "../components/RenameModal";
 import { OptimizeModal } from "../components/OptimizeModal";
 import { ArrowLeft, ArrowUpRight, PencilLine, Target } from "lucide-react";
@@ -42,12 +44,24 @@ import type {
   Trade,
 } from "../api/types";
 import { requireMetricScale } from "../api/metricScale";
+import { missingReasonFor } from "../lib/metricValue";
 import { formatPValue, pValueColor } from "../utils/stats";
 import { useToast } from "../components/toastContext";
-import { describeError } from "../lib/errorMessage";
 
 const BENCHMARK_SYMBOLS = ["SPY", "QQQ", "IWM", "DIA", "GLD", "TLT", "XAUUSD"];
 const TRADE_PAGE_SIZE = 100;
+
+/** Green above 1.0, red below; neutral when the factor was not measured. */
+function profitFactorTone(value: number | null | undefined): string | undefined {
+  if (value == null) return undefined;
+  return value > 1 ? "#3fb950" : "#f85149";
+}
+
+/** Green above 50%, red below; neutral when the rate was not measured. */
+function winRateTone(value: number | null | undefined): string | undefined {
+  if (value == null) return undefined;
+  return value > 50 ? "#3fb950" : "#f85149";
+}
 
 /** Accepts the untyped equity payloads the API returns and coerces them to numbers. */
 function normalizeEquityPoints(points: unknown): EquityPoint[] {
@@ -161,6 +175,7 @@ export function BacktestDetailPage() {
   const [savingRename, setSavingRename] = useState(false);
   const [renameError, setRenameError] = useState("");
   const [deleting, setDeleting] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 
   useEffect(() => {
     if (!id) return;
@@ -178,7 +193,7 @@ export function BacktestDetailPage() {
         setLoading(false);
       })
       .catch((err) => {
-        setError(err.message || String(err));
+        setError(describeError(err, String(err)));
         setLoading(false);
       });
   }, [id]);
@@ -193,7 +208,7 @@ export function BacktestDetailPage() {
         setHasMoreTrades((rows || []).length >= TRADE_PAGE_SIZE);
       })
       .catch((err) => {
-        setError(err.message || String(err));
+        setError(describeError(err, String(err)));
       })
       .finally(() => {
         setTradesLoading(false);
@@ -254,8 +269,6 @@ export function BacktestDetailPage() {
 
   const handleDelete = async () => {
     if (!id || deleting) return;
-    const confirmed = window.confirm("Delete this backtest?");
-    if (!confirmed) return;
     setDeleting(true);
     try {
       await deleteBacktest(id);
@@ -265,6 +278,7 @@ export function BacktestDetailPage() {
       const message = describeError(error_, "Could not delete backtest");
       showToast(message, "error");
       setDeleting(false);
+      setConfirmDeleteOpen(false);
     }
   };
 
@@ -580,7 +594,7 @@ export function BacktestDetailPage() {
         <div style={{ display: "flex", gap: "10px", flexWrap: "wrap" }}>
           <button
             type="button"
-            onClick={() => void handleDelete()}
+            onClick={() => setConfirmDeleteOpen(true)}
             disabled={deleting}
             style={{
               display: "inline-flex",
@@ -682,28 +696,33 @@ export function BacktestDetailPage() {
           <StatCard
             label="Net Profit"
             value={stats.net_profit}
+            title={missingReasonFor(stats.missing_reasons, "net_profit") ?? undefined}
             format="currency"
           />
           <StatCard
             label="Net Profit %"
             value={stats.net_profit_pct}
+            title={missingReasonFor(stats.missing_reasons, "net_profit_pct") ?? undefined}
             format="percent"
             percentScale={requireMetricScale("backtest_stats", "net_profit_pct")}
           />
           <StatCard
             label="CAGR (higher = better)"
             value={stats.cagr}
+            title={missingReasonFor(stats.missing_reasons, "cagr") ?? undefined}
             format="percent"
             percentScale={requireMetricScale("backtest_stats", "cagr")}
           />
           <StatCard
             label="Sharpe (higher = better)"
             value={stats.sharpe?.toFixed(3)}
+            title={missingReasonFor(stats.missing_reasons, "sharpe") ?? undefined}
             color={sharpeTone(stats.sharpe)}
           />
           <StatCard
             label="Sortino Ratio"
             value={stats.sortino?.toFixed(3)}
+            title={missingReasonFor(stats.missing_reasons, "sortino") ?? undefined}
             color={
               stats.sortino == null
                 ? undefined
@@ -715,6 +734,7 @@ export function BacktestDetailPage() {
           <StatCard
             label="Max DD (lower = better)"
             value={stats.max_drawdown_pct}
+            title={missingReasonFor(stats.missing_reasons, "max_drawdown_pct") ?? undefined}
             format="percent"
             percentScale={requireMetricScale("backtest_stats", "max_drawdown_pct")}
             color={stats.max_drawdown_pct == null ? undefined : "#f85149"}
@@ -724,12 +744,14 @@ export function BacktestDetailPage() {
             value={stats.win_rate}
             format="percent"
             percentScale={requireMetricScale("backtest_stats", "win_rate")}
-            color={stats.win_rate > 50 ? "#3fb950" : "#f85149"}
+            color={winRateTone(stats.win_rate)}
+            title={missingReasonFor(stats.missing_reasons, "win_rate") ?? undefined}
           />
           <StatCard
             label="Profit Factor"
             value={stats.profit_factor?.toFixed(2)}
-            color={stats.profit_factor > 1 ? "#3fb950" : "#f85149"}
+            color={profitFactorTone(stats.profit_factor)}
+            title={missingReasonFor(stats.missing_reasons, "profit_factor") ?? undefined}
           />
           <StatCard
             label="Calmar"
@@ -745,27 +767,22 @@ export function BacktestDetailPage() {
           <StatCard
             label="PSR (higher = better)"
             value={stats.psr}
+            title={missingReasonFor(stats.missing_reasons, "psr") ?? undefined}
             format="percent"
             percentScale={requireMetricScale("backtest_stats", "psr")}
-            color={
-              stats.psr == null
-                ? undefined
-                : stats.psr > 0.95
-                  ? "#3fb950"
-                  : stats.psr > 0.5
-                    ? "#d29922"
-                    : "#f85149"
-            }
+            color={psrTone(stats.psr) ?? "var(--color-text-muted)"}
           />
           <StatCard
             label="p-Value (lower = better)"
             value={formatPValue(stats.p_value)}
+            title={missingReasonFor(stats.missing_reasons, "p_value") ?? undefined}
             color={pValueColor(stats.p_value)}
           />
           <StatCard
             label="Expectancy"
             value={stats.expectancy}
             format="currency"
+            title={missingReasonFor(stats.missing_reasons, "expectancy") ?? undefined}
           />
           <StatCard
             label="Total Trades"
@@ -1097,6 +1114,16 @@ export function BacktestDetailPage() {
           ""
         }
         parameters={info?.parameters || {}}
+      />
+      <ConfirmDialog
+        open={confirmDeleteOpen}
+        onClose={() => setConfirmDeleteOpen(false)}
+        onConfirm={() => void handleDelete()}
+        title="Delete backtest?"
+        message="Delete this backtest?"
+        confirmLabel="Delete"
+        busy={deleting}
+        busyLabel="Deleting..."
       />
     </div>
   );

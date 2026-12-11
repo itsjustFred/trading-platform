@@ -26,6 +26,43 @@ from scripts.ci.skip_report import (
 )
 from tests.conftest import sandboxed_env
 
+# A contract test must live under tests/fakes: anywhere else its
+# classname loses the ``fakes`` segment and, named differently, the
+# leaf fallback too — the money-path gate would never see it. Any
+# import spelling that reaches the fakes package counts.
+_FAKES_IMPORT = re.compile(
+    r"\bfrom\s+\.*(?:tests\.)?fakes(?=[.\s#]|$)"
+    r"|\bimport\s+\.*(?:tests\.)?fakes(?=[.\s#]|$)"
+    r"|\bfrom\s+tests\s+import\s+[^\n]*\bfakes\b",
+    re.MULTILINE,
+)
+
+
+def _fakes_import_ban(rel: str, raw: str) -> str | None:
+    """Why ``rel`` may not import the broker fakes, or ``None`` when allowed.
+
+    The ban protects contract tests: one placed outside ``tests/fakes``
+    loses the ``fakes`` segment and could skip ungated. A file that is
+    already money-path by its own module name (e.g. the migrated
+    ``tests.test_live_*`` consumers) is gated either way, so the import
+    cannot hide a contract test there.
+    """
+    name = rel.rsplit("/", 1)[-1]
+    if not (
+        name.startswith("test_")
+        and name.endswith(".py")
+        and not rel.startswith("tests/fakes/")
+        and _FAKES_IMPORT.search(raw)
+    ):
+        return None
+    module_name = rel[: -len(".py")].replace("/", ".")
+    if is_money_path(module_name):
+        return None
+    return (
+        f"{rel} imports the broker fakes outside tests/fakes: "
+        "its contract tests would lose money-path gating"
+    )
+
 
 def _junit(cases: list[tuple[str, str, str | None]]) -> str:
     """Minimal pytest JUnit XML. ``cases`` are (classname, name, reason|None)."""
@@ -629,17 +666,6 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     )
     _COMMAND_SEP = re.compile(r"[;&|]+")
     _INTERPRETER = re.compile(r"python|executable", re.IGNORECASE)
-    # A contract test must live under tests/fakes: anywhere else its
-    # classname loses the ``fakes`` segment and, named differently, the
-    # leaf fallback too — the money-path gate would never see it. Any
-    # import spelling that reaches the fakes package counts.
-    _FAKE_IMPORT = re.compile(
-        r"\bfrom\s+\.*(?:tests\.)?fakes(?=[.\s#]|$)"
-        r"|\bimport\s+\.*(?:tests\.)?fakes(?=[.\s#]|$)"
-        r"|\bfrom\s+tests\s+import\s+[^\n]*\bfakes\b",
-        re.MULTILINE,
-    )
-
     def _markexpr_hit(text: str) -> bool:
         for match in positive_markexpr.finditer(text):
             segment = _COMMAND_SEP.split(text[: match.start()])[-1]
@@ -746,17 +772,8 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         assert not _broad_hit(raw), (
             f"{rel} may broadly deselect tests/fakes"
         )
-        name = rel.rsplit("/", 1)[-1]
-        if (
-            name.startswith("test_")
-            and name.endswith(".py")
-            and not rel.startswith("tests/fakes/")
-            and _FAKE_IMPORT.search(raw)
-        ):
-            raise AssertionError(
-                f"{rel} imports the broker fakes outside tests/fakes: "
-                "its contract tests would lose money-path gating"
-            )
+        ban = _fakes_import_ban(rel, raw)
+        assert ban is None, ban
         if _is_invocation_surface(rel):
             for line in raw.splitlines():
                 line = line.strip()
@@ -790,6 +807,21 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
                 )
     assert not is_money_path("tests.test_safe_path")
     assert not is_money_path("tests.strategies.test_channel_breakout")
+
+
+def test_the_fakes_import_ban_still_fails_a_non_money_path_importer() -> None:
+    """The repo scan's ban is exercised here on synthetic paths: the inline
+    check could otherwise be narrowed to nothing and still pass vacuously."""
+    src = "from tests.fakes.alpaca import FakeAlpacaTradingClient\n"
+    assert _fakes_import_ban("tests/test_helper.py", src) is not None
+    # Money-path-by-name consumers are gated either way, so the import is
+    # allowed there.
+    assert _fakes_import_ban("tests/test_live_x.py", src) is None
+    # Contract modules live under tests/fakes by definition.
+    assert _fakes_import_ban("tests/fakes/test_alpaca.py", src) is None
+    # Non-test files and files without the import are untouched.
+    assert _fakes_import_ban("tests/helpers.py", src) is None
+    assert _fakes_import_ban("tests/test_helper.py", "import os\n") is None
 
 
 def test_a_drifted_fakes_contract_set_fails_the_import(
@@ -1197,3 +1229,42 @@ def test_every_money_path_importing_module_is_classified() -> None:
         "classify them so their skips cannot pass silently: "
         + ", ".join(unclassified)
     )
+
+
+def test_job_grid_differential_modules_stay_gated():
+    """The anchored ``MUST_NOT_SKIP_PATTERNS`` entries covering the
+    job-grid/job-spec/run-request differentials must keep matching the
+    real module paths — a rename or package split would silently un-gate
+    the money-path tests the patterns exist to protect."""
+    tests_root = Path(__file__).resolve().parents[1] / "tests"
+    for rel in ("test_job_grid.py", "test_job_spec.py", "test_run_request.py"):
+        path = tests_root / rel
+        assert path.is_file(), rel
+        classname = "tests." + path.stem
+        assert is_money_path(classname), classname
+
+
+def test_every_must_not_skip_pattern_matches_a_real_module() -> None:
+    """A renamed money-path suite must not silently escape the never-skip
+    gate: each pattern has to match at least one test module on disk, or
+    the guard it names is skippable again (pre-mortem on #601).
+    Best-effort static scan: it cannot see modules created outside this
+    checkout layout (code-review on #601)."""
+    root = Path(__file__).resolve().parent.parent
+    tests_dir = root / "tests"
+    modules = {
+        "tests."
+        + path.relative_to(tests_dir)
+        .with_suffix("")
+        .as_posix()
+        .replace("/", ".")
+        for path in tests_dir.rglob("test_*.py")
+        if "__pycache__" not in path.parts
+    }
+    # A pattern matching no module on disk is a silently escaped guard —
+    # dead family prefixes are deleted from MUST_NOT_SKIP_PATTERNS rather
+    # than allowlisted (review on #601).
+    for pattern in MUST_NOT_SKIP_PATTERNS:
+        assert any(
+            pattern.search(module) for module in modules
+        ), f"{pattern.pattern} matches no test module"

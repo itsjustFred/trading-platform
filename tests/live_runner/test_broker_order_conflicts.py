@@ -20,12 +20,12 @@ from live_runner.broker_order_conflicts import (
     check_broker_order_conflicts,
     enforce_broker_order_conflict_halts,
 )
-from shared.database import (
+from live_runner.control_state import mark_live_deployment_stopped_enforced
+from live_runner.deployments_store import (
     get_live_deployment,
-    mark_live_deployment_stopped_enforced,
-    save_live_signal,
     update_live_deployment_status,
 )
+from live_runner.ledger.store import save_live_signal
 from shared.models import LiveSignal
 from tests.conftest import seed_live_deployments
 
@@ -448,3 +448,307 @@ def test_the_pause_by_conflict_survives_a_daemon_restart(conflict, caplog) -> No
 
     assert get_live_deployment(DEPLOYMENT_ID).status == "PAUSED"
     assert check_broker_order_conflicts()["status"] == "error"
+
+
+def _cancel_sleep_after(ticks: int):
+    """An ``asyncio.sleep`` stand-in that ends the loop after ``ticks`` iterations."""
+    calls = 0
+
+    async def _sleep(_seconds: float) -> None:
+        nonlocal calls
+        calls += 1
+        if calls >= ticks:
+            raise asyncio.CancelledError
+
+    return _sleep
+
+
+def test_a_hung_conflict_enforcement_is_bounded_and_the_tick_continues(
+    monkeypatch, caplog
+) -> None:
+    """The enforcement runs on a ``to_thread`` worker; unbounded, a wedged
+    database call pins that thread until the shutdown join - fail-closed but
+    late. The tick must wrap it in the named timeout, alert with the same key
+    and still sync the services."""
+    import threading
+
+    import live_runner.daemon_supervisor as supervisor
+
+    release = threading.Event()
+    started = threading.Event()
+
+    def _hang() -> list[dict]:
+        started.set()
+        release.wait(30)
+        return []
+
+    monkeypatch.setattr(
+        supervisor, "enforce_broker_order_conflict_halts", _hang
+    )
+    monkeypatch.setattr(supervisor, "CONFLICT_ENFORCE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(supervisor, "list_services", lambda **_kwargs: [])
+    synced: list[object] = []
+
+    class _Scheduler:
+        async def sync_services(self, services) -> None:
+            synced.append(services)
+
+    # Release the abandoned worker well after the timeout fired, so the loop
+    # close's executor join does not wait out the hang.
+    threading.Timer(0.3, release.set).start()
+    monkeypatch.setattr(supervisor.asyncio, "sleep", _cancel_sleep_after(1))
+
+    loop = supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(loop)
+
+    assert started.is_set()
+    assert synced == [[]], "a timed-out enforcement must not freeze the tick"
+    alerts = [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+        and getattr(record, "data", {}).get("alert")
+        == "live_broker_order_id_conflict_enforce_failed"
+    ]
+    assert alerts, "a timed-out enforcement must alert like any other failure"
+    assert "timed out" in str(alerts[0].data.get("error", ""))
+
+
+def test_persistent_enforcement_failures_escalate_once_then_back_off(
+    monkeypatch, caplog
+) -> None:
+    """A persistent outage (disk full, corruption) must not page identically
+    every 60 s tick forever: the first ``CONFLICT_ENFORCE_ALERT_THRESHOLD``
+    failures each get the ERROR, the next one escalates once, and the ticks
+    after that stay quiet until the state changes."""
+    import live_runner.daemon_supervisor as supervisor
+
+    def _always_fails() -> list[dict]:
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(
+        supervisor, "enforce_broker_order_conflict_halts", _always_fails
+    )
+    monkeypatch.setattr(supervisor, "list_services", lambda **_kwargs: [])
+
+    class _Scheduler:
+        async def sync_services(self, _services) -> None:
+            return None
+
+    threshold = supervisor.CONFLICT_ENFORCE_ALERT_THRESHOLD
+    monkeypatch.setattr(
+        supervisor.asyncio, "sleep", _cancel_sleep_after(threshold + 3)
+    )
+
+    loop = supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(loop)
+
+    records = [
+        record
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert")
+        == "live_broker_order_id_conflict_enforce_failed"
+    ]
+    errors = [r for r in records if r.levelno == logging.ERROR]
+    escalations = [r for r in records if r.levelno >= logging.CRITICAL]
+    assert len(errors) == threshold, (
+        f"expected {threshold} per-tick ERROR alerts, got {len(errors)}"
+    )
+    assert len(escalations) == 1, (
+        "the failure past the threshold must escalate exactly once"
+    )
+    # The escalation lands on the tick right after the ERRORs - a later tick
+    # would delay the "this is not transient" signal by another interval.
+    assert escalations[0].data["consecutive_failures"] == threshold + 1
+    assert len(records) == threshold + 1, (
+        "only the first ``threshold`` ticks and the one escalation carry the "
+        "alert key; the backed-off ticks must not re-page"
+    )
+    backed_off = [
+        r for r in caplog.records if "still failing" in r.getMessage()
+    ]
+    assert backed_off, "the persisted outage must stay in the journal"
+    assert all(r.levelno == logging.INFO for r in backed_off), (
+        "backed-off ticks log at INFO - visible at the usual production "
+        "level without re-paging every tick"
+    )
+
+
+def test_enforcement_alerts_resume_after_a_successful_tick(
+    monkeypatch, caplog
+) -> None:
+    """The backoff is a state, not a latch: one successful enforcement resets
+    the count, so a NEW outage alerts from the first tick again."""
+    import live_runner.daemon_supervisor as supervisor
+
+    threshold = supervisor.CONFLICT_ENFORCE_ALERT_THRESHOLD
+    outcomes: list[object] = [RuntimeError("down")] * (threshold + 2) + [
+        [],
+        RuntimeError("down again"),
+    ]
+    calls = 0
+
+    def _scripted() -> list[dict]:
+        nonlocal calls
+        outcome = outcomes[min(calls, len(outcomes) - 1)]
+        calls += 1
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome  # type: ignore[return-value]
+
+    monkeypatch.setattr(
+        supervisor, "enforce_broker_order_conflict_halts", _scripted
+    )
+    monkeypatch.setattr(supervisor, "list_services", lambda **_kwargs: [])
+
+    class _Scheduler:
+        async def sync_services(self, _services) -> None:
+            return None
+
+    monkeypatch.setattr(
+        supervisor.asyncio, "sleep", _cancel_sleep_after(threshold + 4)
+    )
+
+    loop = supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(loop)
+
+    errors = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.ERROR
+        and getattr(record, "data", {}).get("alert")
+        == "live_broker_order_id_conflict_enforce_failed"
+    ]
+    # threshold failures, one success, one fresh failure: the fresh outage
+    # alerts on its first tick, so ERROR count is threshold + 1.
+    assert len(errors) == threshold + 1
+
+
+def test_sync_loop_logs_a_reasserted_halt_at_info(monkeypatch, caplog) -> None:
+    """The enforcement's ERROR is the page; the loop's re-halt record is the
+    journal line that says which deployments went back to PAUSED this tick -
+    it must stay at INFO so it is visible at the usual production level."""
+    import live_runner.daemon_supervisor as supervisor
+
+    monkeypatch.setattr(
+        supervisor,
+        "enforce_broker_order_conflict_halts",
+        lambda: [{"deployment_id": "dep-1"}],
+    )
+    monkeypatch.setattr(supervisor, "list_services", lambda **_kwargs: [])
+
+    class _Scheduler:
+        async def sync_services(self, _services) -> None:
+            return None
+
+    monkeypatch.setattr(supervisor.asyncio, "sleep", _cancel_sleep_after(1))
+
+    loop = supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(loop)
+
+    rehalts = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.INFO and "Re-halted" in record.getMessage()
+    ]
+    assert rehalts, "a re-asserted halt must leave an INFO journal record"
+
+
+def test_enforcement_runs_before_the_service_sync(monkeypatch) -> None:
+    """The re-halt is first in the tick and in its own ``try``: a service
+    sync that hangs or fails must never delay or skip it - that ordering is
+    the fail-closed property, so pin it with an event sequence."""
+    import live_runner.daemon_supervisor as supervisor
+
+    order: list[str] = []
+
+    def _enforce() -> list[dict]:
+        order.append("enforce")
+        return []
+
+    class _Scheduler:
+        async def sync_services(self, _services) -> None:
+            order.append("sync")
+
+    monkeypatch.setattr(
+        supervisor, "enforce_broker_order_conflict_halts", _enforce
+    )
+    monkeypatch.setattr(supervisor, "list_services", lambda **_kwargs: [])
+    monkeypatch.setattr(supervisor.asyncio, "sleep", _cancel_sleep_after(1))
+
+    loop = supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(loop)
+
+    assert order[:2] == ["enforce", "sync"]
+
+
+def test_conflict_enforcement_bounds_stay_within_the_tick_budget() -> None:
+    """The timeout and the alert threshold are safety bounds, not tuning
+    knobs: the enforcement is a couple of SQL statements, so the bound must
+    stay far below the tick interval, and the threshold must page on the
+    first failures rather than never."""
+    import live_runner.daemon_supervisor as supervisor
+
+    # Pinned, not just bounded: the value is the paging contract - 3 ticks is
+    # ~3 minutes of failures before the single escalation. Drift to 1 pages
+    # on a transient blip; drift to 999 silences a real outage for hours.
+    assert supervisor.CONFLICT_ENFORCE_ALERT_THRESHOLD == 3
+    # Strictly below the tick interval: at equality an abandoned enforcement
+    # thread can still be in flight when the next tick starts a second pass.
+    assert (
+        0
+        < supervisor.CONFLICT_ENFORCE_TIMEOUT_SECONDS
+        < supervisor.SERVICE_SYNC_INTERVAL_SECONDS
+    )
+
+
+def test_cancelling_the_loop_during_enforcement_propagates(
+    monkeypatch,
+) -> None:
+    """A shutdown landing while the enforcement ``to_thread`` call is in
+    flight must stay a cancellation: ``CancelledError`` propagates out of
+    ``_run_conflict_halt_enforcement`` and out of the loop - it is never
+    reported as an enforcement failure."""
+    import threading
+
+    import live_runner.daemon_supervisor as supervisor
+
+    release = threading.Event()
+    started = threading.Event()
+
+    def _hang() -> list[dict]:
+        started.set()
+        release.wait(30)
+        return []
+
+    monkeypatch.setattr(
+        supervisor, "enforce_broker_order_conflict_halts", _hang
+    )
+    # Long enough that the timeout cannot fire first; the cancel is the only
+    # thing that ends the wait.
+    monkeypatch.setattr(supervisor, "CONFLICT_ENFORCE_TIMEOUT_SECONDS", 30.0)
+    monkeypatch.setattr(supervisor, "list_services", lambda **_kwargs: [])
+
+    class _Scheduler:
+        async def sync_services(self, _services) -> None:
+            return None
+
+    async def _drive() -> None:
+        task = asyncio.create_task(
+            supervisor.sync_services_loop(_Scheduler(), interval_seconds=0)
+        )
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        release.set()
+        # If a regression swallowed the cancellation the task would keep
+        # looping; bound the await so that fails instead of hanging.
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=10)
+
+    asyncio.run(_drive())

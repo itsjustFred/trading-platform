@@ -44,7 +44,7 @@ import math
 import re
 import sys
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final, Iterable, Literal
@@ -56,6 +56,7 @@ from pydantic import (
     ConfigDict,
     Field,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -66,6 +67,7 @@ from runner.engines._shared import frame_has_ask_side
 from runner.engines.base import (
     VALID_RESOLUTIONS,
     BacktestConfig,
+    ProgressCallback,
     resolve_strategy_parameters,
 )
 from runner.engines.rules import BacktestRuleSet
@@ -115,6 +117,7 @@ _ENGINE_MT5: Final = "mt5"
 _ENGINE_REGISTRY_NAMES = {_ENGINE_PLATFORM: "native"}
 
 _MANIFEST_SHA_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 #: Same shape as ``shared.ohlcv_store``'s private component rule: store
 #: symbols are canonical names, and a spec symbol must never be able to
 #: carry a path separator or ``..`` into an output directory name.
@@ -130,6 +133,24 @@ class JobSpecError(ValueError):
 
 class ManifestMismatchError(JobSpecError):
     """The OHLCV manifest on disk does not match the spec's pinned hash."""
+
+
+class DatasetContentDriftError(ManifestMismatchError):
+    """A dataset file read by the run changed while the engine ran.
+
+    A subclass so every existing ``ManifestMismatchError`` handler still
+    catches it, while callers that fall back to an unpinned path can tell
+    data drift (the run's inputs moved under it) from a manifest race.
+    """
+
+
+def emit_progress_stdout(percent: float, message: str) -> None:
+    """Emit one ``PROGRESS:<percent>:<message>`` line on stdout.
+
+    Shared by ``runner.cli run --progress-stdout`` and ``runner.job_viewer``
+    so the viewer's task-log parser sees one wire format (#556).
+    """
+    print(f"PROGRESS:{percent:.2f}:{message}", flush=True)
 
 
 def _normalize_spec_timeframe(value: Any) -> str:
@@ -181,31 +202,145 @@ def _dedupe(values: list[str]) -> list[str]:
     return out
 
 
+def _parse_range_bound_text(value: str, *, alias: str) -> date | datetime:
+    """Parse the string form of a range bound: strict date or ISO datetime.
+
+    The returned datetime is not yet checked for its UTC offset; the caller
+    ``_parse_range_bound`` applies that check to every datetime bound.
+    """
+    text = value.strip()
+    error = ValueError(
+        f"range.{alias} must be an ISO date (YYYY-MM-DD) or a UTC "
+        f"datetime (YYYY-MM-DDTHH:MM:SSZ), got {value!r}"
+    )
+    if _ISO_DATE_RE.fullmatch(text):
+        if text != value:
+            raise error
+        try:
+            return date.fromisoformat(text)
+        except ValueError as exc:
+            raise error from exc
+    if not ohlcv_store.bound_has_time(text):
+        raise error
+    try:
+        return datetime.fromisoformat(re.sub(r"[Zz]$", "+00:00", text))
+    except ValueError as exc:
+        raise error from exc
+
+
+def _parse_range_bound(value: Any, *, alias: str) -> date | datetime:
+    """Validate one ``range.from``/``range.to`` bound (#556).
+
+    A whole date stays a ``date`` — the serialised form, canonical payload
+    and job-dir digest of a date-only spec are byte-identical to before.
+    Date spellings are exactly ``YYYY-MM-DD``; Python's lenient ISO parser
+    also accepts compact, week and padded forms, which are not part of the
+    spec grammar. A datetime must be ISO-8601 with an explicit UTC
+    designator (``Z`` or ``+00:00``) and is normalised to UTC; naive
+    datetimes and non-UTC offsets are refused rather than guessed.
+    """
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, date):
+        return value
+    elif isinstance(value, str):
+        parsed_text = _parse_range_bound_text(value, alias=alias)
+        if not isinstance(parsed_text, datetime):
+            return parsed_text
+        parsed = parsed_text
+    else:
+        raise ValueError(
+            f"range.{alias} must be an ISO date or UTC datetime, got "
+            f"{type(value).__name__}"
+        )
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(
+            f"range.{alias} datetime {value!r} carries no UTC offset — "
+            "sub-day bounds must be UTC (suffix Z or +00:00); naive "
+            "datetimes are refused"
+        )
+    if parsed.utcoffset() != timedelta(0):
+        raise ValueError(
+            f"range.{alias} datetime {value!r} is not UTC — sub-day bounds "
+            "must be written in UTC (suffix Z or +00:00)"
+        )
+    return parsed.astimezone(timezone.utc)
+
+
+def _range_bound_instant(bound: date | datetime) -> datetime:
+    """The UTC instant a range bound denotes (a whole date is its midnight)."""
+    if isinstance(bound, datetime):
+        return bound
+    return datetime(bound.year, bound.month, bound.day, tzinfo=timezone.utc)
+
+
 class JobDateRange(BaseModel):
-    """The ``range: {from, to}`` block; both bounds are inclusive dates."""
+    """The ``range: {from, to}`` block; bounds are inclusive.
+
+    Each bound is either a whole date (``2024-01-01``) or an ISO-8601 UTC
+    datetime (``2024-01-01T13:30:00Z`` or ``+00:00``) for the sub-day
+    windows the optimizer/walk-forward produce (#556). Bars are selected by
+    their open ``timestamp`` within the window — the same convention dates
+    already use — so a datetime ``to`` includes the bar that OPENS exactly
+    at that instant, and a date ``to`` still covers its whole day
+    (end-of-day bound, ``ohlcv_store.parse_date_bound``). A midnight
+    datetime is an instant, not a whole day: write ``YYYY-MM-DD`` for a
+    full day. Naive datetimes and non-UTC offsets are refused at validation.
+    """
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    start: date = Field(alias="from")
-    end: date = Field(alias="to")
+    start: date | datetime = Field(alias="from")
+    end: date | datetime = Field(alias="to")
+
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def _bound_is_iso(cls, value: Any, info: ValidationInfo) -> Any:
+        alias = cls.model_fields[info.field_name].alias or info.field_name
+        return _parse_range_bound(value, alias=str(alias))
 
     @model_validator(mode="after")
     def _ordered(self) -> "JobDateRange":
-        if self.start > self.end:
+        start_instant = _range_bound_instant(self.start)
+        end_instant = _range_bound_instant(self.end)
+        # A date-only ``to`` covers its whole day (the F9 end-of-day bound
+        # in ``ohlcv_store.parse_date_bound``); a datetime ``to`` is exact.
+        # The window must be non-empty: ``attach_daily_equity`` refuses
+        # equal bounds, so a range collapsing to a single instant is a
+        # spec error here rather than a late crash.
+        effective_end = (
+            end_instant
+            if isinstance(self.end, datetime)
+            else end_instant + timedelta(days=1) - timedelta(microseconds=1)
+        )
+        if start_instant > effective_end:
             raise ValueError(
                 f"range.from ({self.start.isoformat()}) must not be after "
                 f"range.to ({self.end.isoformat()})"
+            )
+        if start_instant >= effective_end:
+            raise ValueError(
+                f"range.from ({self.start.isoformat()}) and range.to "
+                f"({self.end.isoformat()}) resolve to the same instant — "
+                "the window must be non-empty"
             )
         return self
 
 
 class JobData(BaseModel):
-    """The pinned OHLCV store selection: source plus manifest content hash."""
+    """The pinned OHLCV store selection: source plus manifest content hash.
+
+    ``root`` records the data root the pin was taken against (empty means
+    "unspecified — legacy specs"). ``run_job`` refuses a spec whose pin
+    root does not resolve to the same store it was asked to read, so a
+    caller cannot pin store A and run store B.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     source: str = Field(min_length=1)
     manifest_sha: str
+    root: str = ""
 
     @field_validator("source")
     @classmethod
@@ -288,6 +423,14 @@ class JobSpec(BaseModel):
     engine: Literal["platform", "mt5"] = _ENGINE_PLATFORM
     params: dict[str, Any] | list[dict[str, Any]] = Field(default_factory=dict)
     symbols: list[str] = Field(min_length=1)
+    #: ``None``/``"expand"`` keeps the historical matrix semantics: every
+    #: symbol becomes its own single-symbol job. ``"together"`` keeps the
+    #: symbol list inside ONE job for portfolio-style strategies that trade a
+    #: basket in a single engine run (#556). ``"expand"`` is normalized to
+    #: ``None`` and excluded from the canonical payload so existing job
+    #: digests stay stable — a spec written with ``symbols_mode: "expand"``
+    #: round-trips as ``None`` and ``job.json`` shows no ``symbols_mode``.
+    symbols_mode: Literal["together"] | None = None
     timeframes: list[str] = Field(min_length=1)
     range: JobDateRange
     #: Optional ISO date before ``range.from`` that extends the loaded data
@@ -307,6 +450,14 @@ class JobSpec(BaseModel):
     #: on native, the legacy ``close`` on the frozen engines); an explicit
     #: value passes through to ``BacktestConfig`` like every other engine knob.
     signal_exit_fill: Literal["next_open", "close"] | None = None
+    #: Risk/exit guards the shared engine request carries. ``None`` leaves the
+    #: ``EngineRunRequest`` default in place, so old specs keep their digests
+    #: and semantics; an explicit value is passed through verbatim (#556).
+    allow_fallback_stop: bool | None = None
+    reject_missing_stop: bool | None = None
+    require_explicit_column_roles: bool | None = None
+    fixed_risk_max_total_exposure: float | None = Field(None, gt=0.0, le=1.0)
+    fixed_risk_max_positions: int | None = Field(None, ge=1)
     fees: str | dict[str, Any] | None = None
     slippage: Literal["none", "zero", "spread", "bps", "auto"] | None = None
     slippage_bps: float | None = Field(None, ge=0.0)
@@ -324,6 +475,18 @@ class JobSpec(BaseModel):
         if not text:
             raise ValueError("strategy must be a non-empty string")
         return text
+
+    @field_validator("symbols_mode", mode="before")
+    @classmethod
+    def _symbols_mode_normalized(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        text = str(value).strip().lower()
+        if text in {"", "expand"}:
+            return None
+        if text == "together":
+            return "together"
+        raise ValueError("symbols_mode must be 'expand' or 'together'")
 
     @field_validator("params", mode="before")
     @classmethod
@@ -364,11 +527,19 @@ class JobSpec(BaseModel):
 
     @model_validator(mode="after")
     def _warmup_not_after_range_start(self) -> "JobSpec":
-        if self.warmup_start and date.fromisoformat(self.warmup_start) > self.range.start:
-            raise ValueError(
-                f"warmup_start ({self.warmup_start}) must not be after "
-                f"range.from ({self.range.start.isoformat()})"
+        if self.warmup_start:
+            warmup_day = date.fromisoformat(self.warmup_start)
+            warmup_instant = datetime(
+                warmup_day.year,
+                warmup_day.month,
+                warmup_day.day,
+                tzinfo=timezone.utc,
             )
+            if warmup_instant > _range_bound_instant(self.range.start):
+                raise ValueError(
+                    f"warmup_start ({self.warmup_start}) must not be after "
+                    f"range.from ({self.range.start.isoformat()})"
+                )
         return self
 
     @field_validator("symbols", mode="before")
@@ -413,6 +584,51 @@ class JobSpec(BaseModel):
             )
         return self
 
+    @model_validator(mode="after")
+    def _together_mode_constraints(self) -> "JobSpec":
+        if self.symbols_mode != "together":
+            return self
+        # Basket order is not semantic: sort so [B, A] and [A, B] specs
+        # dedupe to one job and one output digest (#556).
+        self.symbols = sorted(self.symbols)
+        if len(self.symbols) > 1 and (
+            self.fixed_risk_max_total_exposure is not None
+            or self.fixed_risk_max_positions is not None
+        ):
+            raise ValueError(
+                "symbols_mode 'together' with multiple symbols cannot carry "
+                "fixed_risk_max_total_exposure/fixed_risk_max_positions: each "
+                "symbol runs its own engine and RiskEngine, and the "
+                "shared-equity replay re-scales quantities without "
+                "re-imposing an aggregate cap — the declared ceiling would "
+                "apply per symbol, not to the basket. Use expand mode or "
+                "drop the fixed-risk caps until an account-level cap exists "
+                "(#556)."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _loss_breaker_needs_one_account(self) -> "JobSpec":
+        """Refuse ``rules.loss_breaker`` on a multi-symbol EXPAND spec (#603).
+
+        Expansion splits the spec into one-symbol jobs, each running the
+        breaker on its standalone curve against the full
+        ``initial_capital``. That is exact only while every job stays its
+        own account; a spec set is how portfolios are built
+        (``optimize_portfolio_job_specs`` combines the jobs' curves), and
+        there the per-job breakers under-trip the account (three symbols
+        each down 2 % is a 6 % account loss with no trip). ``together``
+        keeps the basket in ONE run whose account scope the adapter gates.
+        """
+        if (
+            self.rules is not None
+            and self.rules.loss_breaker is not None
+            and self.symbols_expand
+            and len(self.symbols) > 1
+        ):
+            raise ValueError(engine_contract.LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE)
+        return self
+
     @property
     def param_sets(self) -> list[dict[str, Any]]:
         """The params mappings the spec expands over (one or many)."""
@@ -421,10 +637,16 @@ class JobSpec(BaseModel):
         return [dict(self.params)]
 
     @property
+    def symbols_expand(self) -> bool:
+        """True when ``symbols`` form the job matrix (default)."""
+        return self.symbols_mode in (None, "expand")
+
+    @property
     def is_single_job(self) -> bool:
         """True when the spec expands to exactly one job."""
+        symbol_jobs = 1 if not self.symbols_expand else len(self.symbols)
         return (
-            len(self.symbols) == 1
+            symbol_jobs == 1
             and len(self.timeframes) == 1
             and len(self.param_sets) == 1
         )
@@ -443,6 +665,14 @@ def _canonical_job_payload(job: JobSpec) -> str:
         for key, value in job.model_dump(mode="python", by_alias=True).items()
         if value is not None
     }
+    # ``data.root`` is the machine-local path the pin was taken against: it
+    # guards which store ``run_job`` reads, but it is not part of WHAT the
+    # job computes (``manifest_sha`` pins the data). Keeping it out of the
+    # identity keeps every existing job's digest and dir name stable and
+    # makes the same job hash the same on every machine.
+    data = payload.get("data")
+    if isinstance(data, dict):
+        payload["data"] = {key: value for key, value in data.items() if key != "root"}
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
 
 
@@ -450,16 +680,36 @@ def expand_jobs(spec: JobSpec) -> list[JobSpec]:
     """Expand a spec's matrix into single jobs, deterministically ordered.
 
     Order: params sets (outermost), then symbols, then timeframes. Identical
-    ``(symbol, timeframe, params)`` combinations are collapsed so a repeated
+    ``(symbol(s), timeframe, params)`` combinations are collapsed so a repeated
     entry can never produce two jobs writing the same output directory.
+    ``symbols_mode: together`` keeps the whole symbol list inside each job —
+    params and timeframes still expand, symbols do not.
+
+    ``model_copy`` runs no validators, so the spec-level
+    ``rules.loss_breaker`` expand-mode refusal is re-checked here (defence
+    in depth for a spec built without validation). A ``together`` job
+    keeps the basket in one multi-symbol ``BacktestConfig``, whose ACCOUNT
+    scope (#603) ``NativeAdapter`` evaluates on the shared-equity replay.
     """
+    if (
+        spec.rules is not None
+        and spec.rules.loss_breaker is not None
+        and spec.symbols_expand
+        and len(spec.symbols) > 1
+    ):
+        raise ValueError(engine_contract.LOSS_BREAKER_EXPAND_MULTI_SYMBOL_MESSAGE)
+    symbol_groups: list[list[str]] = (
+        [[symbol] for symbol in spec.symbols]
+        if spec.symbols_expand
+        else [list(spec.symbols)]
+    )
     jobs: list[JobSpec] = []
     seen: set[str] = set()
     for params in spec.param_sets:
-        for symbol in spec.symbols:
+        for symbols in symbol_groups:
             for timeframe in spec.timeframes:
                 marker = json.dumps(
-                    {"symbol": symbol, "timeframe": timeframe, "params": params},
+                    {"symbols": symbols, "timeframe": timeframe, "params": params},
                     sort_keys=True,
                     separators=(",", ":"),
                     default=str,
@@ -470,7 +720,7 @@ def expand_jobs(spec: JobSpec) -> list[JobSpec]:
                 jobs.append(
                     spec.model_copy(
                         update={
-                            "symbols": [symbol],
+                            "symbols": list(symbols),
                             "timeframes": [timeframe],
                             "params": dict(params),
                         }
@@ -544,7 +794,14 @@ def manifest_sha256(data_root: str | Path, source: str) -> str:
     timeframe — a refresh of an unrelated symbol invalidates every spec
     pinned to that source). What it does NOT cover: file contents. An
     in-place rewrite that keeps rows, bounds and columns identical — e.g.
-    a price correction — hashes the same and passes the pin.
+    a price correction — hashes the same and passes the pin;
+    ``run_job`` additionally fingerprints the dataset files it reads
+    (``_dataset_content_pin``) and refuses to persist when they changed
+    mid-run. That fingerprint is STAT-BASED (``mtime_ns`` + size), not a
+    content hash — best-effort drift detection: a rewrite preserving
+    both stat fields (``copystat``/``rsync -a``) is NOT detected. A
+    per-byte hash was rejected: it would double the dataset read I/O on
+    every cell of a grid.
     """
     path = ohlcv_store.manifest_path(data_root, source)
     try:
@@ -570,6 +827,105 @@ def verify_manifest_pin(
         )
 
 
+def _dataset_content_pin(
+    data_root: Path,
+    symbol: str,
+    timeframe: str,
+    source: str,
+    *,
+    intrabar_timeframe: str | None = None,
+) -> dict[str, tuple[int, int] | None]:
+    """Fingerprint of the dataset files a run reads: ``(mtime_ns, size)``
+    per parquet segment, keyed by resolved path — the same file list
+    ``ohlcv_store.read_frame`` loads (``entry.segments or (entry.path,)``)
+    for the base timeframe and, when ``modeling_resolution`` selects one,
+    the intrabar timeframe.
+
+    The manifest pin proves the DECLARATION (rows/bounds/columns per
+    file); it cannot see an in-place rewrite that keeps that shape —
+    e.g. the downloader's ``keep="last"`` re-file of an already-covered
+    window. Comparing this fingerprint before and after ``engine.run``
+    catches the common case: any rewrite bumps ``mtime_ns`` (and usually
+    ``size``), so a dataset that changed mid-run fails the re-verify
+    instead of persisting trades computed on drifted data. This is
+    STAT-BASED best-effort detection, NOT a content hash — a rewrite
+    engineered to preserve ``mtime_ns`` and ``size`` (``copystat``,
+    ``rsync -a``) passes; hashing bytes was rejected for doubling the
+    dataset read I/O per cell. A file that cannot be stat'ed
+    fingerprints as ``None`` — disappearance is itself a change signal.
+    """
+    pin: dict[str, tuple[int, int] | None] = {}
+    candidates = [timeframe]
+    if intrabar_timeframe and intrabar_timeframe != timeframe:
+        candidates.append(intrabar_timeframe)
+    for candidate in candidates:
+        try:
+            entry = ohlcv_store.find_dataset(
+                data_root, symbol, candidate, data_source=source
+            )
+        except (ValueError, OSError) as exc:
+            # Fail closed: skipping would leave this frame unfingerprinted
+            # — before/after pins would BOTH lack it, the compare would
+            # pass, and an in-place rewrite would go undetected. Only a
+            # genuine miss (``entry is None``) is skippable: no dataset
+            # means no file to drift. ``JobSpecError``, NOT
+            # ``ManifestMismatchError``: this is a STORE fault, not a pin
+            # race — grid cells degrade to the unpinned legacy path on the
+            # latter, which would let a persistently faulty store turn
+            # every routed cell of a grid into a silent unpinned "ok".
+            # Failing the cell keeps the degradation loud (and
+            # ``_all_cells_failed``/``failed_cells`` then fails the grid).
+            raise JobSpecError(
+                f"cannot resolve OHLCV dataset for {symbol} {candidate} "
+                f"under source {source!r}: {exc}"
+            ) from exc
+        if entry is None:
+            # No dataset resolved for this timeframe — there is no file
+            # to fingerprint and the engine's own load will fail loudly.
+            continue
+        if str(entry.source).strip().lower() != source.strip().lower():
+            # ``find_dataset`` matched by asset-class/region and returned
+            # a FOREIGN-source entry: the files the engine may read are
+            # not covered by the pinned source manifest, and skipping
+            # them would leave that frame unfingerprinted — an in-place
+            # rewrite would pass the re-verify. Refuse the pin instead,
+            # same as the base-timeframe refusal in ``run_job``.
+            raise ManifestMismatchError(
+                f"OHLCV dataset for {symbol} {candidate} resolved to "
+                f"source {entry.source!r}, not pinned source {source!r} "
+                "— cannot fingerprint the files the engine reads"
+            )
+        for path in list(entry.segments) or [entry.path]:
+            try:
+                stat = path.stat()
+                pin[str(path.resolve())] = (stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                pin[str(path.resolve())] = None
+    return pin
+
+
+def verify_dataset_content_pin(
+    before: dict[str, tuple[int, int] | None],
+    after: dict[str, tuple[int, int] | None],
+    *,
+    symbol: str,
+    source: str,
+) -> None:
+    """Fail loudly when a dataset file changed while the engine ran."""
+    if before != after:
+        changed = sorted(
+            path
+            for path in set(before) | set(after)
+            if before.get(path) != after.get(path)
+        )
+        raise DatasetContentDriftError(
+            f"OHLCV dataset content changed during the run for "
+            f"{symbol} under source {source!r}: {changed[:3]} "
+            f"(manifest declaration unchanged — an in-place rewrite "
+            "bypasses the manifest pin); re-sync the data and re-run"
+        )
+
+
 # ─── Run ─────────────────────────────────────────────────────────────────────
 
 
@@ -584,6 +940,11 @@ class JobResult:
     result_path: Path
     spec_path: Path
     stats: dict[str, Any]
+    #: The engine's own ``result.stats`` captured BEFORE the canonical
+    #: merge — exactly what a direct ``engine.run`` caller would have
+    #: seen. Grid/matrix cell runners consume this so a routed cell
+    #: reports the same stats dict the legacy path produced.
+    engine_stats: dict[str, Any]
     trade_count: int
 
 
@@ -628,6 +989,63 @@ def _engine_parameters(job: JobSpec, strategy_path: Path) -> dict[str, Any]:
     return {**parameters, **cost_params}
 
 
+def job_engine_request(
+    job: JobSpec, *, strategy_path: Path, data_root: Path
+) -> EngineRunRequest:
+    """The one definition of "single-job spec -> engine run request" (#556).
+
+    ``run_job`` builds its engine config from this, and so do the optimizer
+    and walk-forward window runners (``runner.job_trials``): a window run
+    that is expressible as a spec resolves exactly the knobs a spec run
+    does. ``job`` must already be a single job (one symbol, one timeframe,
+    one params mapping); the caller owns the data-pin and ``fills`` checks
+    that precede an engine run.
+    """
+    return _engine_run_request(
+        job, data_root, _engine_parameters(job, strategy_path)
+    )
+
+
+def _engine_run_request(
+    job: JobSpec,
+    data_root: Path,
+    parameters: dict[str, Any],
+) -> EngineRunRequest:
+    """The ``EngineRunRequest`` one expanded job resolves to.
+
+    Extracted so parity checks (and the viewer dispatch tests, #556) can
+    build the spec side's request without running the engine.
+    ``symbols_mode: together`` jobs carry every basket member.
+    """
+    optional_fields = {
+        "allow_fallback_stop": job.allow_fallback_stop,
+        "reject_missing_stop": job.reject_missing_stop,
+        "require_explicit_column_roles": job.require_explicit_column_roles,
+        "fixed_risk_max_total_exposure": job.fixed_risk_max_total_exposure,
+        "fixed_risk_max_positions": job.fixed_risk_max_positions,
+    }
+    return EngineRunRequest(
+        engine_name=_ENGINE_REGISTRY_NAMES[job.engine],
+        strategy_name=job.strategy,
+        symbols=tuple(job.symbols),
+        timeframe=job.timeframes[0],
+        start_date=job.range.start.isoformat(),
+        end_date=job.range.end.isoformat(),
+        warmup_start=job.warmup_start,
+        initial_capital=job.initial_capital,
+        risk_per_trade_pct=job.risk_per_trade_pct,
+        max_position_exposure_pct=job.max_position_exposure_pct,
+        max_leverage=job.max_leverage,
+        modeling_resolution=job.modeling_resolution,
+        signal_exit_fill=job.signal_exit_fill,
+        data_dir=str(data_root),
+        data_source=job.data.source,
+        parameters=parameters,
+        rules=job.rules,
+        **{key: value for key, value in optional_fields.items() if value is not None},
+    )
+
+
 def _require_single_job(spec: JobSpec) -> JobSpec:
     jobs = expand_jobs(spec)
     if len(jobs) != 1:
@@ -639,13 +1057,22 @@ def _require_single_job(spec: JobSpec) -> JobSpec:
     return jobs[0]
 
 
+#: Longest joined symbol token kept verbatim in a job directory name.
+_MAX_SYMBOL_TOKEN_CHARS = 120
+
+
 def _job_dir_name(job: JobSpec, strategy_path: Path) -> str:
     """Deterministic, collision-free output directory name for one job."""
     slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", strategy_slug_for_path(strategy_path))
-    symbol = job.symbols[0]
+    symbol_token = "_".join(job.symbols)
+    if len(symbol_token) > _MAX_SYMBOL_TOKEN_CHARS:
+        # A large together basket would push the name past NAME_MAX (255)
+        # and fail only after the engine ran; the digest stays the
+        # uniqueness key, the token just stays readable.
+        symbol_token = f"{job.symbols[0]}_and_{len(job.symbols) - 1}_more"
     timeframe_token = ohlcv_store.tf_token(job.timeframes[0])
     digest = hashlib.sha256(_canonical_job_payload(job).encode("utf-8")).hexdigest()[:16]
-    return f"{slug}__{symbol}__{timeframe_token}__{digest}"
+    return f"{slug}__{symbol_token}__{timeframe_token}__{digest}"
 
 
 def _trades_frame(trades: list[Trade]) -> pd.DataFrame:
@@ -800,6 +1227,17 @@ def _annotate_result(
     result.meta.data["job_spec"]["strategy_sha256"] = hashlib.sha256(
         contained_strategy.read_bytes()
     ).hexdigest()
+    # The manifest pin covers the manifest DECLARATION (row counts, first/
+    # last bounds, columns — see ``manifest_sha256``), not file contents:
+    # an in-place rewrite that keeps the declared shape hashes the same.
+    # Record that on the artifact so no reader mistakes ``data.manifest_sha``
+    # for a content hash.
+    result.meta.data["job_spec"]["manifest_sha_scope"] = (
+        "manifest declaration only (row counts, bounds, columns); "
+        "not a file-content hash — drift detection is a stat-based "
+        "(mtime+size) best-effort fingerprint, not byte-identical proof "
+        "(a rewrite preserving mtime+size, e.g. copystat/rsync -a, evades it)"
+    )
 
 
 def _record_price_basis(result: BacktestResult) -> None:
@@ -823,12 +1261,92 @@ def _record_price_basis(result: BacktestResult) -> None:
         result.stats["price_basis"] = basis
 
 
+def _resolve_job_dataset_entries(
+    job: JobSpec, data_root: Path
+) -> list[tuple[str, ohlcv_store.DatasetEntry]]:
+    """Resolve and source-check the store entry for every job symbol.
+
+    Fails before the engine loads bars when the pinned manifest declares no
+    dataset for a symbol/timeframe under the pinned source — the engine
+    would fail too, but with a less precise message. ``symbols_mode:
+    together`` jobs probe each basket member; expand-mode jobs probe their
+    single symbol exactly as before.
+    """
+    timeframe = job.timeframes[0]
+    entries: list[tuple[str, ohlcv_store.DatasetEntry]] = []
+    for symbol in job.symbols:
+        entry = ohlcv_store.find_dataset(
+            data_root, symbol, timeframe, data_source=job.data.source
+        )
+        if entry is None:
+            raise JobSpecError(
+                f"no {symbol}/{timeframe} dataset under source "
+                f"{job.data.source!r} in {ohlcv_store.store_root(data_root)}; "
+                "the spec's data pin does not cover this run"
+            )
+        # ``find_dataset``'s data_source filter also matches asset class and
+        # region, not only the source name — but the manifest pin was verified
+        # against ``ohlcv/<data.source>``, so the dataset actually read must
+        # come from that same source directory or the pin proves nothing.
+        if str(entry.source).strip().lower() != job.data.source.strip().lower():
+            # ManifestMismatchError, not JobSpecError: this is a PIN failure,
+            # and grid cells degrade to the legacy path on exactly that
+            # exception — a JobSpecError would become a hard cell failure
+            # where the intrabar foreign-source refusal in
+            # ``_dataset_content_pin`` falls back.
+            raise ManifestMismatchError(
+                f"data.source {job.data.source!r} resolved {symbol} to a "
+                f"dataset under source {entry.source!r} (via asset-class/"
+                "region match) — not pinned source data; the manifest pin "
+                "only covers the named source, refusing to run unpinned data"
+            )
+        entries.append((symbol, entry))
+    return entries
+
+
+def _require_two_sided_frames(
+    job: JobSpec,
+    entries: list[tuple[str, ohlcv_store.DatasetEntry]],
+) -> None:
+    """Refuse ``fills: bid_ask`` when a job frame carries no usable ask side.
+
+    ``fills: bid_ask`` is a contract, not a hope: the spec declares buys
+    fill at ask and sells at bid, which is only true when the loaded frame
+    is two-sided. Probe the exact frame the engine will load (same store
+    entry, same window) for every symbol and refuse BEFORE engine work when
+    any is empty or carries no usable ask_* quote columns — a silent degrade to
+    bid == ask would publish bid_ask-labelled outputs for single-price fills.
+    """
+    if job.fills != FILLS_BID_ASK:
+        return
+    timeframe = job.timeframes[0]
+    for symbol, entry in entries:
+        probe = ohlcv_store.read_frame(
+            entry,
+            start=job.range.start.isoformat(),
+            end=job.range.end.isoformat(),
+        )
+        if probe.empty or not frame_has_ask_side(probe):
+            # ``ManifestMismatchError`` (a ``JobSpecError``) so grid cells
+            # fall back to the legacy path on this data-shape race too —
+            # the spec contract is unhonourable for THIS data, not wrong.
+            raise ManifestMismatchError(
+                f"fills: bid_ask requires a two-sided frame for "
+                f"{symbol}/{timeframe} under source {job.data.source!r}, but "
+                "the probed window is empty or carries no usable ask_* quote "
+                "columns (single-price feed or missing data). Point "
+                "data.source at a two-sided store or fix the dataset; "
+                "run_job does not degrade fills silently."
+            )
+
+
 def run_job(
     spec: JobSpec,
     out_dir: str | Path,
     *,
     data_dir: str | Path = "",
     strategies_dir: str | Path = DEFAULT_STRATEGIES_DIR,
+    progress_callback: ProgressCallback | None = None,
 ) -> JobResult:
     """Run ONE expanded job spec and write ``trades.parquet`` + ``stats.json``.
 
@@ -838,6 +1356,11 @@ def run_job(
     ``shared.ohlcv_store`` under ``data_dir`` (default ``DATA_DIR``), and the
     source's ``manifest.json`` must hash to ``spec.data.manifest_sha`` before
     any engine work starts.
+
+    ``progress_callback``, when given, is forwarded to ``engine.run`` and
+    receives ``(percent, message)`` updates; the viewer's child process
+    passes :func:`emit_progress_stdout` so its task log sees ``PROGRESS:``
+    lines.
     """
     job = _require_single_job(spec)
     if job.engine == _ENGINE_MT5:
@@ -848,55 +1371,44 @@ def run_job(
         )
 
     data_root = Path(data_dir) if str(data_dir or "").strip() else DATA_DIR
+    pinned_root = str(job.data.root or "").strip()
+    if pinned_root and Path(pinned_root).resolve() != data_root.resolve():
+        # The manifest pin was taken against a different store than the
+        # one this run would read — running anyway would publish "ok"
+        # results on data the pin never proved. JobSpecError, NOT
+        # ManifestMismatchError: this is a caller bug, and grid cells
+        # degrade to the unpinned legacy path on the latter — exactly the
+        # silent divergence the pin exists to prevent.
+        raise JobSpecError(
+            f"spec.data.root {pinned_root!r} does not resolve to the data "
+            f"root {data_root} this run uses — the manifest pin covers a "
+            "different store; refusing to run"
+        )
     verify_manifest_pin(data_root, job.data.source, job.data.manifest_sha)
 
-    # Fail before the engine loads bars when the pinned manifest declares no
-    # dataset for this symbol/timeframe under the pinned source — the engine
-    # would fail too, but with a less precise message.
-    timeframe = job.timeframes[0]
-    symbol = job.symbols[0]
-    entry = ohlcv_store.find_dataset(
-        data_root, symbol, timeframe, data_source=job.data.source
-    )
-    if entry is None:
-        raise JobSpecError(
-            f"no {symbol}/{timeframe} dataset under source "
-            f"{job.data.source!r} in {ohlcv_store.store_root(data_root)}; "
-            "the spec's data pin does not cover this run"
-        )
-    # ``find_dataset``'s data_source filter also matches asset class and
-    # region, not only the source name — but the manifest pin was verified
-    # against ``ohlcv/<data.source>``, so the dataset actually read must
-    # come from that same source directory or the pin proves nothing.
-    if str(entry.source).strip().lower() != job.data.source.strip().lower():
-        raise JobSpecError(
-            f"data.source {job.data.source!r} resolved to a dataset under "
-            f"source {entry.source!r} (via asset-class/region match); the "
-            "manifest pin only covers the named source — refusing to run "
-            "unpinned data"
-        )
+    entries = _resolve_job_dataset_entries(job, data_root)
 
-    # ``fills: bid_ask`` is a contract, not a hope: the spec declares buys
-    # fill at ask and sells at bid, which is only true when the loaded frame
-    # is two-sided. Probe the exact frame the engine will load (same store
-    # entry, same window) and refuse BEFORE engine work when it carries no
-    # usable ask_* quote columns — a silent degrade to bid == ask would
-    # publish bid_ask-labelled outputs for single-price fills.
-    if job.fills == FILLS_BID_ASK:
-        probe = ohlcv_store.read_frame(
-            entry,
-            start=job.range.start.isoformat(),
-            end=job.range.end.isoformat(),
+    # Content fingerprint of the exact files the engine is about to read
+    # (base + intrabar datasets, every basket member). The manifest pin
+    # covers the declaration only; an in-place rewrite that keeps
+    # rows/bounds/columns identical passes it, so the post-run re-verify
+    # below also compares these.
+    timeframe = job.timeframes[0]
+    intrabar_tf = engine_contract.resolve_intrabar_timeframe(
+        timeframe, job.modeling_resolution
+    )
+    content_pins = {
+        symbol: _dataset_content_pin(
+            data_root,
+            symbol,
+            timeframe,
+            job.data.source,
+            intrabar_timeframe=intrabar_tf,
         )
-        if not probe.empty and not frame_has_ask_side(probe):
-            raise JobSpecError(
-                f"fills: bid_ask requires a two-sided frame for "
-                f"{symbol}/{timeframe} under source {job.data.source!r}, but "
-                "the loaded data carries no usable ask_* quote columns "
-                "(single-price feed). Point data.source at a two-sided "
-                "store or fix the dataset; run_job does not degrade fills "
-                "silently."
-            )
+        for symbol, _entry in entries
+    }
+
+    _require_two_sided_frames(job, entries)
 
     strategy_path = resolve_strategy_path(job.strategy, strategies_dir)
     strategy_type = detect_strategy_type(strategy_path, strategy_path.parent)
@@ -906,34 +1418,41 @@ def run_job(
             "market_data strategies only (same restriction as runner.cli run)"
         )
 
-    parameters = _engine_parameters(job, strategy_path)
-    engine, config = build_engine_run(
-        EngineRunRequest(
-            engine_name=_ENGINE_REGISTRY_NAMES[job.engine],
-            strategy_name=job.strategy,
-            symbols=(symbol,),
-            timeframe=timeframe,
-            start_date=job.range.start.isoformat(),
-            end_date=job.range.end.isoformat(),
-            warmup_start=job.warmup_start,
-            initial_capital=job.initial_capital,
-            risk_per_trade_pct=job.risk_per_trade_pct,
-            max_position_exposure_pct=job.max_position_exposure_pct,
-            max_leverage=job.max_leverage,
-            modeling_resolution=job.modeling_resolution,
-            signal_exit_fill=job.signal_exit_fill,
-            data_dir=str(data_root),
-            data_source=job.data.source,
-            parameters=parameters,
-            rules=job.rules,
-        )
-    )
+    request = job_engine_request(job, strategy_path=strategy_path, data_root=data_root)
+    parameters = dict(request.parameters)
+    engine, config = build_engine_run(request)
     assert_slippage_supported(engine.name, parameters)
     errors = engine.validate_config(config)
     if errors:
         raise JobSpecError("; ".join(errors))
 
-    result = engine.run(config, str(strategy_path))
+    result = engine.run(
+        config, str(strategy_path), progress_callback=progress_callback
+    )
+    # The pre-run pin above only proves the manifest at spec start; a
+    # sibling grid cell's auto-download can rewrite it while the engine
+    # reads frames. Re-verify before persisting so a drifted run fails
+    # loudly (grid cells fall back to the unpinned legacy path) instead
+    # of saving trades computed on partially rewritten data.
+    verify_manifest_pin(data_root, job.data.source, job.data.manifest_sha)
+    for symbol, pinned in content_pins.items():
+        verify_dataset_content_pin(
+            pinned,
+            _dataset_content_pin(
+                data_root,
+                symbol,
+                timeframe,
+                job.data.source,
+                intrabar_timeframe=intrabar_tf,
+            ),
+            symbol=symbol,
+            source=job.data.source,
+        )
+    # Snapshot the engine's own stats BEFORE the canonical merge below —
+    # grid/matrix cell runners consume ``engine_stats`` so routed cells
+    # report exactly what the legacy direct ``engine.run`` path returned.
+    # Never rebind this to ``result.stats`` after ``merge_canonical_stats``.
+    engine_stats = dict(result.stats or {})
     _annotate_result(
         result, job, config, data_root, engine.name, strategy_path,
         Path(strategies_dir),
@@ -972,6 +1491,7 @@ def run_job(
         result_path=result_path,
         spec_path=spec_path,
         stats=dict(result.stats),
+        engine_stats=engine_stats,
         trade_count=len(result.trades),
     )
 
@@ -987,6 +1507,7 @@ def _summary_payload(
                 "directory": result.directory.name,
                 "strategy": result.spec.strategy,
                 "symbol": result.spec.symbols[0],
+                "symbols": list(result.spec.symbols),
                 "timeframe": result.spec.timeframes[0],
                 "engine": result.spec.engine,
                 "fills": result.spec.fills,
@@ -1005,6 +1526,7 @@ def _summary_payload(
                 "status": "failed",
                 "strategy": job.strategy,
                 "symbol": job.symbols[0],
+                "symbols": list(job.symbols),
                 "timeframe": job.timeframes[0],
                 "engine": job.engine,
                 "fills": job.fills,

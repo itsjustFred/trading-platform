@@ -9,6 +9,9 @@ import {
 } from "lucide-react";
 
 import { getMatrixGrid } from "../api/client";
+import { metricScale, toPercentPoints, type PercentMetricKey } from "../api/metricScale";
+import { describeError } from "../lib/errorMessage";
+import { UNAVAILABLE_STAT_TEXT, psrTone, sharpeTone } from "../lib/statFormat";
 import { Badge } from "../components/Badge";
 import type { Trade } from "../api/types";
 
@@ -32,7 +35,7 @@ interface StrategySummary {
   requested: number;
   trades: number;
   count: number;
-  total_trades: number;
+  total_trades: number | null;
   total_pnl?: number | null;
   avg_sharpe?: number | null;
   best_sharpe?: number | null;
@@ -70,7 +73,7 @@ interface MatrixRow {
   started_at?: string | null;
   finished_at?: string | null;
   duration_minutes?: number | null;
-  total_trades: number;
+  total_trades: number | null;
   total_pnl?: number | null;
   net_profit_pct?: number | null;
   sharpe?: number | null;
@@ -143,30 +146,35 @@ const TIMEFRAME_ORDER: Record<string, number> = {
 const PAGE_SIZE = 100;
 
 function formatNumber(value: number | null | undefined, digits = 2): string {
-  if (value == null || !Number.isFinite(value)) return "N/A";
+  if (value == null || !Number.isFinite(value)) return UNAVAILABLE_STAT_TEXT;
   return new Intl.NumberFormat("de-DE", {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
   }).format(value);
 }
 
-function formatPctFraction(
+/**
+ * Percent for a matrix_grid metric. The scale comes from the declared
+ * `matrix_grid` payload contract (metricScale.ts), never from guessing the
+ * magnitude of the value. An unmeasured metric renders the shared "—"
+ * marker, never 0%.
+ */
+function formatGridPercent(
   value: number | null | undefined,
+  key: PercentMetricKey,
   digits = 2,
 ): string {
-  if (value == null || !Number.isFinite(value)) return "N/A";
-  const signed = value >= 0 ? "+" : "";
-  return `${signed}${(value * 100).toFixed(digits)}%`;
-}
-
-function formatPctPoints(value: number | null | undefined, digits = 2): string {
-  if (value == null || !Number.isFinite(value)) return "N/A";
-  const signed = value >= 0 ? "+" : "";
-  return `${signed}${value.toFixed(digits)}%`;
+  // A "not-applicable" binding blanks this cell instead of throwing inside
+  // render and taking the whole grid down with it.
+  const scale = metricScale("matrix_grid", key);
+  const points = scale == null ? null : toPercentPoints(value, scale);
+  if (points == null) return UNAVAILABLE_STAT_TEXT;
+  const signed = points >= 0 ? "+" : "";
+  return `${signed}${points.toFixed(digits)}%`;
 }
 
 function formatMetric(value: number | null | undefined, digits = 2): string {
-  if (value == null || !Number.isFinite(value)) return "N/A";
+  if (value == null || !Number.isFinite(value)) return UNAVAILABLE_STAT_TEXT;
   return value.toFixed(digits);
 }
 
@@ -187,22 +195,6 @@ function statusColor(
   return "muted";
 }
 
-function sharpeColor(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value))
-    return "var(--color-text-muted)";
-  if (value >= 1) return "#3fb950";
-  if (value >= 0) return "#d29922";
-  return "#f85149";
-}
-
-function psrColor(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value))
-    return "var(--color-text-muted)";
-  if (value >= 0.95) return "#3fb950";
-  if (value >= 0.5) return "#d29922";
-  return "#f85149";
-}
-
 function cagrColor(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value))
     return "var(--color-text-muted)";
@@ -217,14 +209,22 @@ function drawdownColor(value: number | null | undefined): string {
   return "#f85149";
 }
 
+function sharpeToneColor(value: number | null | undefined): string {
+  return sharpeTone(value) ?? "var(--color-text-muted)";
+}
+
+function psrToneColor(value: number | null | undefined): string {
+  return psrTone(value) ?? "var(--color-text-muted)";
+}
+
 function gridMetricColor(
   value: number | null | undefined,
   metric: GridMetric,
 ): string {
   if (metric === "max_drawdown_pct") return drawdownColor(value);
-  if (metric === "psr") return psrColor(value);
+  if (metric === "psr") return psrToneColor(value);
   if (metric === "net_profit_pct") return cagrColor(value);
-  if (metric === "sharpe") return sharpeColor(value);
+  if (metric === "sharpe") return sharpeToneColor(value);
   return value == null || !Number.isFinite(value)
     ? "var(--color-text-muted)"
     : "#3fb950";
@@ -234,8 +234,10 @@ function formatGridMetric(
   value: number | null | undefined,
   metric: GridMetric,
 ): string {
-  if (metric === "net_profit_pct") return formatPctPoints(value, 2);
-  if (metric === "max_drawdown_pct") return formatPctPoints(value, 2);
+  if (metric === "net_profit_pct")
+    return formatGridPercent(value, "net_profit_pct", 2);
+  if (metric === "max_drawdown_pct")
+    return formatGridPercent(value, "max_drawdown_pct", 2);
   if (metric === "total_trades") return formatNumber(value, 0);
   if (metric === "psr") return formatMetric(value, 3);
   return formatMetric(value, 2);
@@ -297,7 +299,7 @@ export function MatrixGridPage() {
       })
       .catch((err) => {
         if (!cancelled)
-          setError(err instanceof Error ? err.message : String(err));
+          setError(describeError(err, String(err)));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -382,10 +384,22 @@ export function MatrixGridPage() {
         cmp =
           (TIMEFRAME_ORDER[a.timeframe] ?? 99) -
           (TIMEFRAME_ORDER[b.timeframe] ?? 99);
+      } else if (
+        (av === null || av === undefined) &&
+        (bv === null || bv === undefined)
+      ) {
+        // Both unknown: equal, keep them together.
+        cmp = 0;
+      } else if (av === null || av === undefined) {
+        // Unknown sorts last in BOTH directions — a null is not a zero and
+        // must never lead a descending "worst first" view either (G22).
+        return 1;
+      } else if (bv === null || bv === undefined) {
+        return -1;
       } else if (typeof av === "number" && typeof bv === "number") {
         cmp = av - bv;
       } else {
-        cmp = String(av ?? "").localeCompare(String(bv ?? ""));
+        cmp = String(av).localeCompare(String(bv));
       }
       return sortDir === "asc" ? cmp : -cmp;
     });
@@ -469,14 +483,14 @@ export function MatrixGridPage() {
     },
     {
       label: "Best Sharpe",
-      value: topSharpe[0] ? formatMetric(topSharpe[0].sharpe, 2) : "N/A",
+      value: topSharpe[0] ? formatMetric(topSharpe[0].sharpe, 2) : UNAVAILABLE_STAT_TEXT,
       hint: topSharpe[0]
         ? `${topSharpe[0].symbol} · ${topSharpe[0].timeframe}`
         : "",
     },
     {
       label: "Best PSR",
-      value: topPsr[0] ? formatMetric(topPsr[0].psr, 3) : "N/A",
+      value: topPsr[0] ? formatMetric(topPsr[0].psr, 3) : UNAVAILABLE_STAT_TEXT,
       hint: topPsr[0] ? `${topPsr[0].symbol} · ${topPsr[0].timeframe}` : "",
     },
   ];
@@ -861,7 +875,7 @@ function StrategyGridCell({ row, metric }: StrategyGridCellProps) {
       </div>
       <div className="mt-1 text-xs text-text-muted">
         {formatNumber(row.total_trades, 0)} Trades · Win{" "}
-        {formatPctFraction(row.win_rate, 1)}
+        {formatGridPercent(row.win_rate, "win_rate", 1)}
       </div>
       {row.backtest_id ? (
         <div className="mt-2 text-[0.68rem] text-blue">
@@ -977,7 +991,7 @@ function MatrixTableView({
                   </td>
                   <td
                     className="px-2 py-2 text-center"
-                    style={{ color: sharpeColor(summary.best_sharpe) }}
+                    style={{ color: sharpeToneColor(summary.best_sharpe) }}
                   >
                     {formatMetric(summary.best_sharpe, 2)}
                   </td>
@@ -985,17 +999,17 @@ function MatrixTableView({
                     className="px-2 py-2 text-center"
                     style={{ color: cagrColor(summary.avg_cagr) }}
                   >
-                    {formatPctFraction(summary.avg_cagr, 2)}
+                    {formatGridPercent(summary.avg_cagr, "cagr", 2)}
                   </td>
                   <td
                     className="px-2 py-2 text-center"
                     style={{ color: cagrColor(summary.best_cagr) }}
                   >
-                    {formatPctFraction(summary.best_cagr, 2)}
+                    {formatGridPercent(summary.best_cagr, "cagr", 2)}
                   </td>
                   <td
                     className="px-2 py-2 text-center"
-                    style={{ color: psrColor(summary.avg_psr) }}
+                    style={{ color: psrToneColor(summary.avg_psr) }}
                   >
                     {formatMetric(summary.avg_psr, 3)}
                   </td>
@@ -1005,7 +1019,7 @@ function MatrixTableView({
                       color: drawdownColor(summary.worst_max_drawdown_pct),
                     }}
                   >
-                    {formatPctFraction(summary.worst_max_drawdown_pct, 2)}
+                    {formatGridPercent(summary.worst_max_drawdown_pct, "max_drawdown_pct", 2)}
                   </td>
                   <td className="px-2 py-2 text-text-muted">
                     {summary.best_sharpe_combo
@@ -1169,11 +1183,11 @@ function MatrixTableView({
                     className="px-2 py-2 text-right"
                     style={{ color: cagrColor(row.net_profit_pct) }}
                   >
-                    {formatPctPoints(row.net_profit_pct, 2)}
+                    {formatGridPercent(row.net_profit_pct, "net_profit_pct", 2)}
                   </td>
                   <td
                     className="px-2 py-2 text-right"
-                    style={{ color: sharpeColor(row.sharpe) }}
+                    style={{ color: sharpeToneColor(row.sharpe) }}
                   >
                     {formatMetric(row.sharpe, 2)}
                   </td>
@@ -1181,20 +1195,20 @@ function MatrixTableView({
                     className="px-2 py-2 text-right"
                     style={{ color: cagrColor(row.cagr) }}
                   >
-                    {formatPctFraction(row.cagr, 2)}
+                    {formatGridPercent(row.cagr, "cagr", 2)}
                   </td>
                   <td
                     className="px-2 py-2 text-right"
                     style={{ color: drawdownColor(row.max_drawdown_pct) }}
                   >
-                    {formatPctFraction(row.max_drawdown_pct, 2)}
+                    {formatGridPercent(row.max_drawdown_pct, "max_drawdown_pct", 2)}
                   </td>
                   <td className="px-2 py-2 text-right">
-                    {formatPctFraction(row.win_rate, 1)}
+                    {formatGridPercent(row.win_rate, "win_rate", 1)}
                   </td>
                   <td
                     className="px-2 py-2 text-right"
-                    style={{ color: psrColor(row.psr) }}
+                    style={{ color: psrToneColor(row.psr) }}
                   >
                     {formatMetric(row.psr, 3)}
                   </td>
@@ -1333,9 +1347,9 @@ function topRowColor(
     return cagrColor(row.cagr);
   }
   if (metric === "psr") {
-    return psrColor(row.psr);
+    return psrToneColor(row.psr);
   }
-  return sharpeColor(row.sharpe);
+  return sharpeToneColor(row.sharpe);
 }
 
 function TopRows({ title, rows, metric }: Readonly<TopRowsProps>) {
@@ -1366,7 +1380,7 @@ function TopRows({ title, rows, metric }: Readonly<TopRowsProps>) {
                   style={{ color: topRowColor(metric, row) }}
                 >
                   {metric === "cagr"
-                    ? formatPctFraction(row.cagr, 2)
+                    ? formatGridPercent(row.cagr, "cagr", 2)
                     : formatMetric(row[metric], 3)}
                 </div>
                 <div className="text-xs text-text-muted">

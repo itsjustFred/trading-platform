@@ -4,6 +4,7 @@ import { Bot, Sparkles, Wand2 } from "lucide-react";
 import { startAgentConvert } from "../api/client";
 import type { AgentModelId, AgentProviderId } from "../api/types";
 import { LiveTerminal } from "../components/LiveTerminal";
+import { describeError } from "../lib/errorMessage";
 import { isTerminalTaskStatus } from "../lib/taskStatus";
 
 const sampleCode = `//@version=5
@@ -126,9 +127,7 @@ export function StrategyLabPage() {
     } catch (err: unknown) {
       setJobStatus("failed");
       setError(
-        err instanceof Error && err.message
-          ? err.message
-          : "The conversion agent could not be started.",
+        describeError(err, "The conversion agent could not be started."),
       );
     } finally {
       setIsSubmitting(false);

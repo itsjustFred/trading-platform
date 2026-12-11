@@ -10,12 +10,11 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import create_engine, text
 
-from shared.database import (
-    LiveExecutionModel,
-    _prune_duplicate_submission_claims,
-    update_service_status,
-)
+from shared.db import core as _db_core
+from shared.db.core import _prune_duplicate_submission_claims
+from shared.db.live_models import LiveExecutionModel
 from shared.models import Service, ServiceStatus, ServiceType
+from shared.services_store import update_service_status
 
 
 def test_paused_service_is_an_atomic_floor_against_a_failed_write(
@@ -124,8 +123,8 @@ def test_claim_refuses_a_deployment_that_is_not_active(isolated_db_sandbox) -> N
     reopen it while every other test still passed.
     """
     database, _, _ = isolated_db_sandbox
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(
             database.LiveAccountModel(
                 id="acc-1", broker="ctrader", name="demo", is_demo=True
@@ -192,11 +191,11 @@ def test_pending_exit_reprotections_skip_non_exit_only_signals(
     from tests.conftest import seed_live_deployments
 
     database, _, _ = isolated_db_sandbox
-    database.init_db()
+    _db_core.init_db()
     seed_live_deployments(database, ["dep-1"], account_id="acct-1")
     marker = {"side": "sell", "stop_price": 190.0, "take_profit_price": 210.0}
     now = datetime.now(timezone.utc)
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveSignalModel(
                 id="sig-exit",
@@ -250,7 +249,7 @@ def _marker_signal_row(
     *,
     deployment_id: str = "dep-1",
 ):
-    from shared.database import LiveSignalModel
+    from shared.db.live_models import LiveSignalModel
 
     return LiveSignalModel(
         id=signal_id,
@@ -280,10 +279,10 @@ def test_pending_exit_reprotections_returns_newest_per_symbol(
     from tests.conftest import seed_live_deployments
 
     database, _, _ = isolated_db_sandbox
-    database.init_db()
+    _db_core.init_db()
     seed_live_deployments(database, ["dep-1"], account_id="acct-1")
     base = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         for index in range(60):
             session.add(
                 _marker_signal_row(
@@ -318,10 +317,10 @@ def test_pending_exit_reprotections_partition_on_normalized_symbol(
     from tests.conftest import seed_live_deployments
 
     database, _, _ = isolated_db_sandbox
-    database.init_db()
+    _db_core.init_db()
     seed_live_deployments(database, ["dep-1"], account_id="acct-1")
     base = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             _marker_signal_row("sig-aapl-old", "AAPL", base)
         )
@@ -343,10 +342,10 @@ def test_clear_superseded_exit_reprotection_markers(
     from tests.conftest import seed_live_deployments
 
     database, _, _ = isolated_db_sandbox
-    database.init_db()
+    _db_core.init_db()
     seed_live_deployments(database, ["dep-1"], account_id="acct-1")
     base = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         for index in range(3):
             session.add(
                 _marker_signal_row(
@@ -376,10 +375,10 @@ def test_earliest_live_signal_timestamp_bounds_order_scans(
     from tests.conftest import seed_live_deployments
 
     database, _, _ = isolated_db_sandbox
-    database.init_db()
+    _db_core.init_db()
     seed_live_deployments(database, ["dep-1"], account_id="acct-1")
     base = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveSignalModel(
                 id="sig-old",
@@ -438,13 +437,13 @@ def test_earliest_live_open_lot_entry_timestamp_advances_with_round_trips(
     from tests.conftest import seed_live_deployments
 
     database, _, _ = isolated_db_sandbox
-    database.init_db()
+    _db_core.init_db()
     seed_live_deployments(database, ["dep-1"], account_id="acct-1")
     base = datetime(2026, 1, 1, tzinfo=timezone.utc)
     old_entry = base
     old_exit = base + timedelta(hours=1)
     new_entry = base + timedelta(days=30)
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveSignalModel(
                 id="sig-old-entry",
@@ -503,10 +502,10 @@ def test_earliest_live_open_lot_entry_timestamp_is_none_when_all_flat(
     from tests.conftest import seed_live_deployments
 
     database, _, _ = isolated_db_sandbox
-    database.init_db()
+    _db_core.init_db()
     seed_live_deployments(database, ["dep-1"], account_id="acct-1")
     base = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveSignalModel(
                 id="sig-e",
@@ -543,7 +542,7 @@ def test_earliest_live_open_lot_entry_timestamp_is_none_when_all_flat(
 def test_adapter_state_roundtrip(isolated_db_sandbox) -> None:
     """The reconcile watermark persists across adapter instances."""
     database, _, _ = isolated_db_sandbox
-    database.init_db()
+    _db_core.init_db()
 
     assert database.get_live_adapter_state("acct-1", "wm") is None
     database.set_live_adapter_state("acct-1", "wm", {"after": "2026-01-01T00:00:00+00:00"})
@@ -565,7 +564,7 @@ def test_adapter_state_rejects_pipe_in_key_parts(isolated_db_sandbox) -> None:
     keys share one row (#350 review; #415 adopts this definition).
     """
     database, _, _ = isolated_db_sandbox
-    database.init_db()
+    _db_core.init_db()
 
     with pytest.raises(ValueError, match="must not contain"):
         database.set_live_adapter_state("a|b", "c", {"x": 1})
@@ -580,7 +579,10 @@ def test_adapter_state_rejects_pipe_in_key_parts(isolated_db_sandbox) -> None:
 def test_list_live_control_audit_created_after_bounds_window(
     isolated_db_sandbox,
 ) -> None:
-    from shared.database import list_live_control_audit, record_live_control_audit
+    from live_runner.control_state import (
+        list_live_control_audit,
+        record_live_control_audit,
+    )
 
     record_live_control_audit(
         action="t_created_after_probe",
@@ -622,7 +624,7 @@ def _scoped_stop_signal_row(
     metadata: dict | None = None,
 ):
     """One ``live_signals`` row for the scoped-STOPPED ref helpers (#422)."""
-    from shared.database import LiveSignalModel
+    from shared.db.live_models import LiveSignalModel
 
     return LiveSignalModel(
         id=signal_id,
@@ -641,9 +643,9 @@ def _seed_scoped_stop_signals(database) -> None:
     """Entry, exit-only and broker-close rows on two symbols for dep-1."""
     from tests.conftest import seed_live_deployments
 
-    database.init_db()
+    _db_core.init_db()
     seed_live_deployments(database, ["dep-1", "dep-2"], account_id="acct-1")
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add_all(
             [
                 _scoped_stop_signal_row(
@@ -724,7 +726,7 @@ def test_order_refs_by_symbol_surfaces_blank_symbol_rows_as_unattributed(
     would let a stamp land over a still-working order (#422)."""
     database, _, _ = isolated_db_sandbox
     _seed_scoped_stop_signals(database)
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             _scoped_stop_signal_row(
                 "sig-blank",
@@ -764,10 +766,40 @@ def test_scoped_stop_helpers_reject_an_empty_deployment_id(
 ) -> None:
     """An empty id must raise, never silently match every deployment (#29)."""
     database, _, _ = isolated_db_sandbox
-    database.init_db()
+    _db_core.init_db()
 
     for bad in ("", "   ", None):
         with pytest.raises(ValueError, match="deployment id"):
             database.list_live_deployment_entry_signal_ids(bad)
         with pytest.raises(ValueError, match="deployment id"):
             database.list_live_deployment_order_refs_by_symbol(bad)
+
+
+def test_list_live_deployment_signal_symbols_with_no_deployment_ids_reads_nothing(
+    isolated_db_sandbox, monkeypatch
+) -> None:
+    """An empty id list is answered from the guard, not from the database.
+
+    The store strips each deployment id and discards blanks, so a caller
+    whose deployment ids are all blank reaches the query with an empty set. Issuing the query
+    anyway would run ``IN ()`` - a predicate with no values, which every
+    backend treats as "match nothing" and some refuse outright - and cost a
+    session on a sweep that runs every tick. The empty answer is the same
+    either way, so the only thing that can pin the guard is the absence of
+    the read.
+    """
+    from live_runner.ledger import store as ledger_store
+
+    inits = 0
+    real_init_db = ledger_store.init_db
+
+    def _counting_init_db() -> None:
+        nonlocal inits
+        inits += 1
+        real_init_db()
+
+    monkeypatch.setattr(ledger_store, "init_db", _counting_init_db)
+
+    assert ledger_store.list_live_deployment_signal_symbols([]) == ({}, set())
+    assert ledger_store.list_live_deployment_signal_symbols(["", "  "]) == ({}, set())
+    assert inits == 0, "an empty id list must not open a session"

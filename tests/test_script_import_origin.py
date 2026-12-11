@@ -83,6 +83,13 @@ def _divergent_site(tmp_path: Path) -> Path:
     copy.mkdir()
     for source in (REPO_ROOT / "shared").glob("*.py"):
         (copy / source.name).write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    # ``shared.db`` is a subpackage: a faithful copy needs its modules too, or
+    # ``import shared.db.core`` fails inside the divergent tree for a reason
+    # that has nothing to do with the origin guard.
+    db_copy = copy / "db"
+    db_copy.mkdir()
+    for source in (REPO_ROOT / "shared" / "db").glob("*.py"):
+        (db_copy / source.name).write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
     (site / "shared" / "__init__.py").write_text(
         '"""A different tree that still answers `import shared`."""\n', encoding="utf-8"
     )
@@ -226,6 +233,14 @@ def test_the_guard_compares_against_the_scripts_own_checkout() -> None:
         )
 
 
+def _tree_digests(root: Path) -> dict[str, str]:
+    """sha256 of every ``*.py`` under ``root``, keyed by path relative to it."""
+    return {
+        path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(root.rglob("*.py"))
+    }
+
+
 @needs_divergent_tree
 def test_the_two_trees_really_do_differ() -> None:
     """Otherwise the guard is guarding nothing.
@@ -235,18 +250,16 @@ def test_the_two_trees_really_do_differ() -> None:
     loudly than to keep asserting a difference that has been fixed.
     """
     assert INSTALLED_TREE is not None
-    repo_db = REPO_ROOT / "shared" / "database.py"
-    installed_db = INSTALLED_TREE / "database.py"
-    if not repo_db.is_file() or not installed_db.is_file():
-        pytest.skip("one of the two trees is missing, so there is nothing to compare")
-    repo_digest = hashlib.sha256(repo_db.read_bytes()).hexdigest()
-    installed_digest = hashlib.sha256(installed_db.read_bytes()).hexdigest()
-    if repo_digest == installed_digest:
-        pytest.skip(
-            "the checkout and the installed package now hold the same shared/database.py "
-            f"({repo_digest[:12]}). The guard is still correct, but it is no longer preventing a "
-            "difference - worth knowing before treating a refusal as a live problem."
-        )
+    repo_digests = _tree_digests(REPO_ROOT / "shared")
+    installed_digests = _tree_digests(INSTALLED_TREE)
+    if repo_digests != installed_digests:
+        return  # any difference - file set or contents - proves the trees differ
+    pytest.skip(
+        "the checkout and the installed package now hold identical shared/ trees "
+        f"({len(repo_digests)} files). The guard is still correct, but it is no "
+        "longer preventing a difference - worth knowing before treating a refusal "
+        "as a live problem."
+    )
 
 
 @needs_divergent_tree

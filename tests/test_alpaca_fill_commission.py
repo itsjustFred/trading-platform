@@ -34,6 +34,8 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
+import viewer.http_helpers
+from shared.db import core as _db_core
 from shared.models import (
     PRICE_ABSENT,
     PRICE_DERIVED,
@@ -57,8 +59,8 @@ OTHER_DEPLOYMENT = "dep-alpaca-124-b"
 @pytest.fixture
 def db(isolated_db):
     database, _engine, _data_dir = isolated_db
-    database.init_db()
-    with database.get_session() as session:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
         session.add(database.LiveAccountModel(id=ACCOUNT, broker="alpaca", name=ACCOUNT))
         session.flush()
         for deployment_id in (DEPLOYMENT, OTHER_DEPLOYMENT):
@@ -132,7 +134,7 @@ def _local_fill(
 
 
 def _rows(database, signal: LiveSignal) -> list[Any]:
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         return list(
             session.exec(
                 database.select(database.LiveExecutionModel)
@@ -500,7 +502,7 @@ def test_execution_model_round_trips_an_unknown_commission(db):
 
 
 def test_fresh_schema_commission_column_is_nullable(db):
-    with db.get_engine().connect() as connection:
+    with _db_core.get_engine().connect() as connection:
         columns = {
             row[1]: row for row in connection.execute(text("PRAGMA table_info(live_executions)"))
         }
@@ -642,9 +644,9 @@ def _build_legacy_database(isolated_db_no_schema):
 
 
 def test_legacy_not_null_commission_column_is_migrated_to_nullable(isolated_db_no_schema):
-    database, engine = _build_legacy_database(isolated_db_no_schema)
+    _database, engine = _build_legacy_database(isolated_db_no_schema)
 
-    database.init_db()
+    _db_core.init_db()
 
     with engine.connect() as connection:
         columns = {
@@ -695,15 +697,15 @@ def test_legacy_not_null_commission_column_is_migrated_to_nullable(isolated_db_n
 
 
 def test_commission_nullable_migration_is_idempotent(isolated_db_no_schema):
-    database, engine = _build_legacy_database(isolated_db_no_schema)
-    database.init_db()
+    _database, engine = _build_legacy_database(isolated_db_no_schema)
+    _db_core.init_db()
     with engine.begin() as connection:
         connection.execute(
             text("UPDATE live_executions SET commission = 0.0 WHERE id = 'ex-crypto'")
         )
 
     with engine.begin() as connection:
-        assert database._make_live_executions_commission_nullable(connection) is False
+        assert _db_core._make_live_executions_commission_nullable(connection) is False
 
     with engine.connect() as connection:
         value = connection.execute(
@@ -737,7 +739,6 @@ def test_execution_listings_report_unknown_commission_as_none(db):
 
 
 def test_viewer_live_trades_keep_unknown_commission_unknown(monkeypatch):
-    import viewer.main as viewer_main
 
     row = {
         "signal_id": "s",
@@ -756,14 +757,50 @@ def test_viewer_live_trades_keep_unknown_commission_unknown(monkeypatch):
         "broker_order_id": "bo",
         "signal_metadata": {},
     }
-    monkeypatch.setattr(viewer_main, "list_live_deployments_for_account", lambda _a: [])
-    monkeypatch.setattr(
-        viewer_main, "list_live_signal_executions_for_deployments", lambda _ids: [row]
-    )
+    monkeypatch.setattr(viewer.http_helpers, "list_live_deployments_for_account", lambda _a: [])
 
-    payload = asyncio.run(viewer_main._live_trades_payload(ACCOUNT))
+    for corrupt in (None, float("nan"), "garbage", "1.5", True, -1.0):
+        row["commission"] = corrupt
+        monkeypatch.setattr(
+            viewer.http_helpers,
+            "list_live_signal_executions_for_deployments",
+            lambda _ids, _row=row: [_row],
+        )
 
-    assert payload["trades"][0]["commission"] is None
+        payload = asyncio.run(viewer.http_helpers._live_trades_payload(ACCOUNT))
+
+        assert payload["trades"][0]["commission"] is None, (
+            f"corrupt commission {corrupt!r} must stay unknown, not $0"
+        )
+
+
+def test_viewer_live_signals_keep_unknown_commission_unknown(monkeypatch):
+    """The signals payload applies the same known-commission rule as trades."""
+
+    row = {
+        "signal_id": "s",
+        "deployment_id": DEPLOYMENT,
+        "symbol": "BTC/USD",
+        "action": "buy",
+        "signal_metadata": {},
+        "signal_timestamp": datetime(2026, 11, 3, tzinfo=timezone.utc),
+        "execution_timestamp": datetime(2026, 11, 3, tzinfo=timezone.utc),
+    }
+    monkeypatch.setattr(viewer.http_helpers, "list_live_deployments_for_account", lambda _a: [])
+
+    for corrupt in (None, float("nan"), "garbage", "1.5", True, -1.0):
+        row["commission"] = corrupt
+        monkeypatch.setattr(
+            viewer.http_helpers,
+            "list_live_signals_for_deployments",
+            lambda _ids, limit=200, _row=row: [_row],
+        )
+
+        payload = asyncio.run(viewer.http_helpers._live_signals_payload(ACCOUNT))
+
+        assert payload["signals"][0]["commission"] is None, (
+            f"corrupt commission {corrupt!r} must stay unknown, not $0"
+        )
 
 
 def _stats_row(action: str, price: float, qty: float, minute: int, commission: float | None):
@@ -2200,6 +2237,9 @@ def test_base_adapter_backfill_is_a_no_op():
     from live_runner.base_adapter import BaseLiveAdapter
 
     class _Minimal(BaseLiveAdapter):
+
+        async def disconnect(self) -> None:
+            return None
         async def connect(self):  # pragma: no cover
             return None
 
@@ -2604,7 +2644,7 @@ def test_backfill_logs_every_candidate_it_skips(db, live_runner_logs):
 
 
 def test_legacy_migration_classifies_symbols_from_data_not_the_slash(isolated_db_no_schema):
-    database, engine = _build_legacy_database(isolated_db_no_schema)
+    _database, engine = _build_legacy_database(isolated_db_no_schema)
     extra = {
         "sig-nosl": ("BTCUSD", "ex-nosl"),
         "sig-opt": ("AAPL261120C00200000", "ex-opt"),
@@ -2630,7 +2670,7 @@ def test_legacy_migration_classifies_symbols_from_data_not_the_slash(isolated_db
                 {"id": execution_id, "sig": signal_id, "key": f"k:{execution_id}"},
             )
 
-    database.init_db()
+    _db_core.init_db()
 
     with engine.connect() as connection:
         commissions = dict(
@@ -2703,7 +2743,6 @@ def test_viewer_stats_pnl_is_complete_for_derived_prices(monkeypatch):
 
 
 def test_viewer_live_trades_keep_an_unusable_price_unknown(monkeypatch):
-    import viewer.main as viewer_main
 
     row = {
         "signal_id": "s",
@@ -2723,12 +2762,12 @@ def test_viewer_live_trades_keep_an_unusable_price_unknown(monkeypatch):
         "broker_order_id": "bo",
         "signal_metadata": {},
     }
-    monkeypatch.setattr(viewer_main, "list_live_deployments_for_account", lambda _a: [])
+    monkeypatch.setattr(viewer.http_helpers, "list_live_deployments_for_account", lambda _a: [])
     monkeypatch.setattr(
-        viewer_main, "list_live_signal_executions_for_deployments", lambda _ids: [row]
+        viewer.http_helpers, "list_live_signal_executions_for_deployments", lambda _ids: [row]
     )
 
-    trade = asyncio.run(viewer_main._live_trades_payload(ACCOUNT))["trades"][0]
+    trade = asyncio.run(viewer.http_helpers._live_trades_payload(ACCOUNT))["trades"][0]
 
     assert trade["actual_price"] is None
     assert trade["slippage"] is None
@@ -3101,7 +3140,7 @@ def test_daemon_backfill_pass_times_out_a_hung_adapter(monkeypatch):
 
 def test_migration_fails_closed_on_orphan_executions(isolated_db_no_schema):
     """A zero whose signal/deployment/account row is gone is not provably an equity zero."""
-    database, engine = _build_legacy_database(isolated_db_no_schema)
+    _database, engine = _build_legacy_database(isolated_db_no_schema)
     with engine.connect() as connection:
         connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
         connection.execute(
@@ -3143,7 +3182,7 @@ def test_migration_fails_closed_on_orphan_executions(isolated_db_no_schema):
     # closed on them, so run it directly on a connection with enforcement off.
     with engine.connect() as connection:
         connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
-        assert database._make_live_executions_commission_nullable(connection) is True
+        assert _db_core._make_live_executions_commission_nullable(connection) is True
         connection.commit()
         commissions = dict(
             connection.execute(text("SELECT id, commission FROM live_executions")).fetchall()

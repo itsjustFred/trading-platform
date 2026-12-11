@@ -85,8 +85,40 @@ _TERMINAL_ORDER_STATUSES = frozenset(
 )
 
 #: Statuses that still hold quantity against a position.
+#:
+#: Deliberately narrower than the adapter's resting boundary
+#: (``live_runner.alpaca_adapter._SWEEP_GONE_LEG_STATUSES`` and its inverse,
+#: tied together in ``tests/fakes/test_alpaca.py``): this set models what
+#: the *broker* refuses a close over, the adapter's set what its sweeps must
+#: not call gone, and ``tests/test_alpaca_adapter.py``'s mirror names every
+#: status its parametrized sweep tests expect to rest. The seven statuses the
+#: adapter counts as resting but this fake does not model as reserving are
+#: named in ``_FAKE_NON_RESERVING_RESTING_STATUSES`` below and asserted
+#: there, so the difference is a decision with a test rather than a drift.
+#: Do not merge the sets without deciding which of those jobs they serve.
 _RESERVING_ORDER_STATUSES = frozenset(
     {"new", "accepted", "partially_filled", "pending_new", "held", "pending_cancel"}
+)
+
+#: Resting for the adapter's sweeps, not modelled as reserving here. None of
+#: the seven is a state a close on a live position is refused over in the tests
+#: this fake serves, and a test driven through it meets the strict refusal;
+#: the adapter's own wider boundary is what keeps the sweeps conservative.
+#: ``done_for_day`` rests for the sweeps because it resumes next session, but
+#: it does not hold the position's quantity for the rest of this one.
+#: ``pending_replace`` is the one this platform's own amend path produces, so
+#: a future fake that models amends in flight may need it here - that would
+#: be an edit to this set, which the assertion below turns red.
+_FAKE_NON_RESERVING_RESTING_STATUSES = frozenset(
+    {
+        "accepted_for_bidding",
+        "calculated",
+        "done_for_day",
+        "pending_replace",
+        "pending_review",
+        "stopped",
+        "suspended",
+    }
 )
 
 
@@ -324,12 +356,24 @@ class FakeAlpacaTradingClient:
         }
         self.trade_updates: list[FakeAlpacaTradeUpdate] = []
         self.submissions: list[FakeAlpacaOrder] = []
+        #: The raw request objects the adapter handed to ``submit_order``, in
+        #: submission sequence - including their nested
+        #: ``stop_loss``/``take_profit``/``legs`` payloads, which the book's
+        #: flattened orders do not retain.
+        self.submission_requests: list[Any] = []
         self.cancels: list[str] = []
         self.replacements: list[FakeAlpacaOrder] = []
         self.close_calls: list[str] = []
         self.order_filters: list[Any] = []
+        self.order_by_id_calls: list[tuple[str, Any]] = []
+        self.order_by_client_id_calls: list[str] = []
         self._seq = 0
         self._execution_seq = 0
+        #: Order ids whose stop-limit stop has triggered. Once triggered the
+        #: order works as a plain limit for the rest of its life, so the
+        #: trigger has to persist across advances - a mark that retreats
+        #: below the stop again does not un-trigger it.
+        self._stop_triggered: set[str] = set()
 
     # ── the broker clock ──────────────────────────────────────────────────────
 
@@ -447,21 +491,45 @@ class FakeAlpacaTradingClient:
             return [replace(order, legs=[]) for order in page]
         return page
 
-    def get_order_by_id(self, order_id: str) -> FakeAlpacaOrder:
+    def get_order_by_id(
+        self, order_id: str, filter: Any = None  # noqa: A002 - matches alpaca-py's signature
+    ) -> FakeAlpacaOrder:
+        """One order by broker id; ``filter`` is alpaca-py's ``GetOrderByIdRequest``.
+
+        ``nested=True`` is the only way bracket legs come back, as at the
+        broker: a flat fetch returns the order without them, which is why the
+        adapter prefers this call over the client-id lookup when it has a
+        stored order id.
+        """
+        self.order_by_id_calls.append((str(order_id), filter))
+        order = self._find_order(str(order_id))
+        if order is None:
+            raise _not_found(order_id)
+        if order.legs and not bool(getattr(filter, "nested", False)):
+            return replace(order, legs=[])
+        return order
+
+    def _find_order(self, order_id: str) -> FakeAlpacaOrder | None:
         for order in self.book():
             if order.id == order_id:
                 return order
-        raise _not_found(order_id)
+        return None
 
-    def get_order_by_client_id(self, client_order_id: str) -> FakeAlpacaOrder:
-        matches = [order for order in self.book() if order.client_order_id == client_order_id]
+    def get_order_by_client_id(self, client_id: str) -> FakeAlpacaOrder:
+        """One order by client id - a flat fetch: the endpoint has no ``nested``
+        option, so bracket legs never come back through it."""
+        self.order_by_client_id_calls.append(str(client_id))
+        matches = [order for order in self.book() if order.client_order_id == client_id]
         if len(matches) == 1:
-            return matches[0]
+            order = matches[0]
+            if order.legs:
+                return replace(order, legs=[])
+            return order
         if not matches:
-            raise _not_found(f"client_order_id={client_order_id}")
+            raise _not_found(f"client_order_id={client_id}")
         raise _api_error(
             40910000,
-            f"multiple orders match client_order_id={client_order_id}",
+            f"multiple orders match client_order_id={client_id}",
             409,
         )
 
@@ -494,6 +562,7 @@ class FakeAlpacaTradingClient:
         # while parsing them must not leave a half-built parent behind.
         self._attach_legs(order_data, order)
         self.submissions.append(order)
+        self.submission_requests.append(order_data)
         self.orders.append(order)
         # The acknowledgement happens inside the submit call, as it does at the
         # broker; the fill never does - that is the point of the fake clock.
@@ -514,7 +583,9 @@ class FakeAlpacaTradingClient:
 
     def replace_order_by_id(self, order_id: str, order_data: Any = None) -> FakeAlpacaOrder:
         """Replace a working order; Alpaca gives the replacement a NEW order id."""
-        original = self.get_order_by_id(order_id)
+        original = self._find_order(str(order_id))
+        if original is None:
+            raise _not_found(order_id)
         if _text(original.status) in _TERMINAL_ORDER_STATUSES:
             raise _not_found(order_id)
         stop_price = _replacement_float(order_data, "stop_price")
@@ -544,7 +615,8 @@ class FakeAlpacaTradingClient:
         original.replaced_at = self.now
         self.trade_updates.append(self._status_update(original, "replaced"))
         if replacement.parent_order_id is not None:
-            parent = self.get_order_by_id(replacement.parent_order_id)
+            parent = self._find_order(replacement.parent_order_id)
+            assert parent is not None
             parent.legs = [replacement if leg is original else leg for leg in parent.legs]
         self.orders.append(replacement)
         self.replacements.append(replacement)
@@ -626,6 +698,10 @@ class FakeAlpacaTradingClient:
         for order in self.orders:
             if order.symbol.upper() != key or order.parent_order_id is not None:
                 continue
+            if _text(getattr(order, "order_class", "")) == "oco" and order.legs:
+                # An OCO parent IS one leg of the pair: it reserves together
+                # with its child below, once, not twice.
+                continue
             if order.side != reducing_side or _text(order.order_type) == "market":
                 continue
             if _text(order.status) not in _RESERVING_ORDER_STATUSES:
@@ -636,16 +712,24 @@ class FakeAlpacaTradingClient:
                 continue
             # The OCO siblings count once, at the largest open quantity among
             # them: a partially filled leg plus its untouched sibling still
-            # leaves only one execution's worth of quantity in play.
-            siblings = [
+            # leaves only one execution's worth of quantity in play. For an
+            # OCO the parent is itself a leg of the pair, so its remaining
+            # quantity joins the max.
+            quantities = [
                 _float(leg.qty) - _float(leg.filled_qty)
                 for leg in parent.legs
                 if leg.side == reducing_side
                 and _text(leg.order_type) != "market"
                 and _text(leg.status) in _RESERVING_ORDER_STATUSES
             ]
-            if siblings:
-                reserved += max(siblings)
+            if _text(getattr(parent, "order_class", "")) == "oco" and (
+                parent.side == reducing_side
+                and _text(parent.order_type) != "market"
+                and _text(parent.status) in _RESERVING_ORDER_STATUSES
+            ):
+                quantities.append(_float(parent.qty) - _float(parent.filled_qty))
+            if quantities:
+                reserved += max(quantities)
         return reserved
 
     def working_orders(self, symbol: str | None = None) -> list[FakeAlpacaOrder]:
@@ -697,18 +781,29 @@ class FakeAlpacaTradingClient:
         )
 
     def _attach_legs(self, request: Any, parent: FakeAlpacaOrder) -> None:
-        """Create a bracket/OTO's legs as the broker does: child orders of their own."""
-        if _text(getattr(request, "order_class", OrderClass.SIMPLE)) not in {
-            "bracket",
-            "oto",
-            "oco",
-            "mleg",
-        }:
+        """Create a bracket/OTO/OCO's legs as the broker does: child orders of their own."""
+        order_class = _text(getattr(request, "order_class", OrderClass.SIMPLE))
+        if order_class not in {"bracket", "oto", "oco", "mleg"}:
             return
         stop_loss = getattr(request, "stop_loss", None)
         take_profit = getattr(request, "take_profit", None)
         substitutes = getattr(request, "legs", None) or []
-        legs: list[Any] = [stop_loss, take_profit]
+        if order_class == "oco":
+            # Alpaca's OCO is an exit pair on an existing position: the parent
+            # IS the take-profit - its limit price arrives on
+            # ``take_profit.limit_price``, not the request - and only the
+            # stop-loss nests as a child, on the SAME side as the parent.
+            # (Bracket/OTO legs oppose the parent; OCO legs do not.)
+            tp_limit = _sent_float(
+                getattr(take_profit, "limit_price", None), "limit_price"
+            )
+            if tp_limit is not None:
+                parent.limit_price = tp_limit
+            legs = [stop_loss]
+            leg_side = parent.side
+        else:
+            legs = [stop_loss, take_profit]
+            leg_side = _opposite(parent.side)
         legs.extend(substitutes)
         for leg in legs:
             if leg is None:
@@ -720,7 +815,7 @@ class FakeAlpacaTradingClient:
                     id=self._next_order_id(),
                     client_order_id="",
                     symbol=parent.symbol,
-                    side=_opposite(parent.side),
+                    side=leg_side,
                     qty=_float(parent.qty),
                     order_type=OrderType.LIMIT
                     if leg_limit is not None and leg_stop is None
@@ -731,7 +826,12 @@ class FakeAlpacaTradingClient:
                     time_in_force=parent.time_in_force,
                     limit_price=leg_limit,
                     stop_price=leg_stop,
-                    status=OrderStatus.HELD,
+                    # An OCO's stop leg protects an existing position, so it
+                    # is working from the start; a bracket's legs wait for
+                    # the parent fill (the stop stays ``held``, #245).
+                    status=(
+                        OrderStatus.NEW if order_class == "oco" else OrderStatus.HELD
+                    ),
                     asset_class=parent.asset_class,
                     submitted_at=parent.submitted_at,
                     parent_order_id=parent.id,
@@ -851,8 +951,24 @@ class FakeAlpacaTradingClient:
             return True
         mark = self._mark_price(order.symbol)
         buying = _text(order.side) == "buy"
+        if order.stop_price is not None and order.limit_price is not None:
+            # A stop-limit rests until the stop triggers, then works as a
+            # plain limit: a buy stop-limit triggers when the mark rises to
+            # the stop and then fills at the limit or better; a sell
+            # stop-limit triggers when the mark falls to the stop.
+            if order.id not in self._stop_triggered:
+                triggered = (
+                    mark >= order.stop_price if buying else mark <= order.stop_price
+                )
+                if not triggered:
+                    return False
+                self._stop_triggered.add(order.id)
+            return mark <= order.limit_price if buying else mark >= order.limit_price
         if order.limit_price is not None:
-            return mark >= order.limit_price if buying else mark <= order.limit_price
+            # A limit is marketable on the near side of its price: a buy
+            # fills at the limit or better (mark at/below it), a sell at the
+            # limit or better (mark at/above it).
+            return mark <= order.limit_price if buying else mark >= order.limit_price
         if order.stop_price is not None:
             return mark >= order.stop_price if buying else mark <= order.stop_price
         return False
@@ -948,22 +1064,30 @@ class FakeAlpacaTradingClient:
         row.unrealized_pl = after * (price - _float(row.avg_entry_price))
 
     def _cancel_oco_siblings(self, filled: FakeAlpacaOrder) -> list[FakeAlpacaTradeUpdate]:
-        """Remove a filled bracket leg's siblings: OCO, one order is all that runs."""
-        if filled.parent_order_id is None:
-            return []
-        for parent in self.orders:
-            if parent.id != filled.parent_order_id:
+        """Remove a filled OCO member's siblings: one order is all that runs.
+
+        A bracket leg's siblings are its fellow legs (the parent already
+        filled). An OCO is different: the parent IS the take-profit leg of
+        the pair, so a filled stop leg must cancel the still-working parent,
+        and a filled parent must cancel its stop leg.
+        """
+        members: list[FakeAlpacaOrder] = []
+        if filled.parent_order_id is not None:
+            for parent in self.orders:
+                if parent.id == filled.parent_order_id:
+                    members.extend(leg for leg in parent.legs if leg is not filled)
+                    members.append(parent)
+                    break
+        elif _text(getattr(filled, "order_class", "")) == "oco":
+            members.extend(filled.legs)
+        canceled: list[FakeAlpacaTradeUpdate] = []
+        for member in members:
+            if _text(member.status) in _TERMINAL_ORDER_STATUSES:
                 continue
-            canceled = [
-                leg
-                for leg in parent.legs
-                if leg is not filled and _text(leg.status) not in _TERMINAL_ORDER_STATUSES
-            ]
-            for leg in canceled:
-                leg.status = OrderStatus.CANCELED
-                leg.canceled_at = self.now
-            return [self._status_update(leg, "canceled") for leg in canceled]
-        return []
+            member.status = OrderStatus.CANCELED
+            member.canceled_at = self.now
+            canceled.append(self._status_update(member, "canceled"))
+        return canceled
 
     def _status_update(
         self, order: FakeAlpacaOrder, event: str

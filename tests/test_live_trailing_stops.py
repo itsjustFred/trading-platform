@@ -489,6 +489,77 @@ def test_market_data_failure_is_surfaced_and_leaves_the_stop(live: _Live, surfac
     assert "no 1m market data" in surfaced[0][1]["error"]
 
 
+def test_all_unusable_bar_closes_count_as_a_trailing_failure(
+    live: _Live, surfaced
+) -> None:
+    """Every candidate closed bar unusable is a data failure, not "no new
+    bars": the pass must surface through the outage path instead of
+    reporting healthy and letting the stop drift from the market
+    (pre-mortem on #601)."""
+
+    async def _bad_bars(symbol, *, timeframe, limit=200):
+        return _bars([True, True, True])
+
+    live.adapter.get_market_data = _bad_bars  # type: ignore[method-assign]
+
+    live.tick(LiveTrailingStopManager(), T0 + 5 * MINUTE)
+
+    assert live.client.replace_calls == []
+    assert surfaced and "unusable closes" in surfaced[0][1]["error"]
+
+
+def test_newest_unusable_bar_close_fails_the_trailing_pass(
+    live: _Live, surfaced
+) -> None:
+    """Older usable bars do not rescue a pass whose NEWEST closed bar is
+    unusable: trailing on the stale close would gate the "never amend at or
+    beyond the last close" check with a price the market has already left
+    (pre-mortem on #601). The pass must fail so the outage path counts it —
+    a mid-window unusable bar is only skipped, never the newest."""
+    manager = LiveTrailingStopManager()
+    live.feed(manager, [100.0, 103.0])
+    assert live.client.stop_prices() == [101.97]
+
+    # One pass sees a usable bar (104.0 -> would trail to 102.96) AND a
+    # newer unusable one: the failure must win over the usable bar.
+    live.closes.extend([104.0, True])
+    live.tick(manager, T0 + 4 * MINUTE + timedelta(seconds=2))
+
+    assert live.client.stop_prices() == [101.97]
+    assert surfaced and "unusable closes" in surfaced[-1][1]["error"]
+
+
+def test_trail_placeholder_ignores_a_boolean_entry_price(live: _Live) -> None:
+    """(#601) ``float(True)`` is ``1.0`` — a boolean broker entry price must
+    take the documented first-bar-close fallback, not become the model's
+    placeholder. The percent arithmetic never reads it, so this pins WHICH
+    positive placeholder the engine sees: the guard cannot silently degrade
+    to ``1.0``."""
+    captured: list[float] = []
+
+    class _CaptureEngine:
+        def apply_trailing_stop(self, signal, *, market_price):
+            captured.append(signal.entry_price)
+            return signal.stop_loss
+
+    manager = LiveTrailingStopManager(risk_engine=_CaptureEngine())  # type: ignore[arg-type]
+    current = ProtectiveStop(
+        order_id="stop-1", symbol="AAPL", side="sell", stop_price=98.0
+    )
+    manager._trail_levels(
+        adapter=live.adapter,
+        action="buy",
+        symbol="AAPL",
+        timeframe="1m",
+        trailing_cfg={"mode": "percent", "percent": 0.01},
+        position={"entry_price": True},
+        current=current,
+        bars=[(T0 + MINUTE, 100.0)],
+    )
+
+    assert captured == [100.0]
+
+
 @pytest.mark.parametrize("bad_timeframe", ["2h", "mn1"])
 def test_unrecognised_signal_config_timeframe_is_surfaced_not_silent(
     live: _Live, surfaced, bad_timeframe: str
@@ -900,6 +971,9 @@ def test_deactivating_a_deployment_drops_its_trailing_state(live: _Live) -> None
 
 class _NoAmendAdapter(BaseLiveAdapter):
     """A broker adapter that does not declare stop amendment."""
+
+    async def disconnect(self) -> None:
+        return None
 
     broker_name = "alpaca"
 

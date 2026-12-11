@@ -3,6 +3,7 @@ import type { CSSProperties } from "react";
 import { ArrowRight, RotateCcw, Sparkles } from "lucide-react";
 
 import { harvestData } from "../api/client";
+import { describeError } from "../lib/errorMessage";
 import { isTerminalTaskStatus } from "../lib/taskStatus";
 import { LiveTerminal } from "./LiveTerminal";
 import { Modal } from "./Modal";
@@ -125,11 +126,7 @@ export function SmartHarvestModal({
       notifiedJobIdRef.current = null;
       onTaskStarted?.(res.task_id);
     } catch (err: unknown) {
-      setError(
-        err instanceof Error && err.message
-          ? err.message
-          : "Failed to start Smart Harvest task.",
-      );
+      setError(describeError(err, "Failed to start Smart Harvest task."));
     }
   };
 

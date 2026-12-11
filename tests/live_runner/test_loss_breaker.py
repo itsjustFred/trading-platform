@@ -18,8 +18,27 @@ from uuid import uuid4
 import pytest
 
 import live_runner.daemon as daemon
+import live_runner.daemon_supervisor as daemon_supervisor
 import live_runner.loss_breaker as loss_breaker
+from live_runner.accounts_store import (
+    get_latest_live_balance,
+    save_live_balance,
+)
 from live_runner.base_adapter import LiveQuote
+from live_runner.control_state import (
+    _apply_loss_breaker_observation,
+    _loss_breaker_utc_day,
+    get_live_loss_breaker_state,
+    list_live_loss_breaker_states,
+    observe_live_loss_breaker,
+    reanchor_live_loss_breaker_deployment,
+    reset_live_loss_breaker_drawdown,
+)
+from live_runner.deployments_store import update_live_deployment_account
+from live_runner.ledger.store import (
+    save_live_execution,
+    save_live_signal,
+)
 from live_runner.loss_breaker import (
     DEFAULT_DAILY_LOSS_FRACTION,
     DEFAULT_MAX_DRAWDOWN_FRACTION,
@@ -32,17 +51,11 @@ from live_runner.loss_breaker import (
     reanchor_deployment_loss_breaker_scope,
     refuse_entry_if_loss_breaker_tripped,
 )
-from shared.database import (
-    get_latest_live_balance,
-    get_live_loss_breaker_state,
-    list_live_loss_breaker_states,
-    observe_live_loss_breaker,
-    reanchor_live_loss_breaker_deployment,
-    reset_live_loss_breaker_drawdown,
-    save_live_balance,
-    save_live_execution,
-    save_live_signal,
-    update_live_deployment_account,
+from shared.db import core as _db_core
+from shared.db.live_models import (
+    LiveAccountModel,
+    LiveDeploymentModel,
+    LiveExecutionModel,
 )
 from shared.models import LiveBalanceRecord, LiveDeploymentConfig, LiveSignal
 from tests.helpers.adapter import FakeLiveAdapter
@@ -271,6 +284,21 @@ def test_daily_latch_holds_even_if_equity_recovers_same_day():
         _gate(
             deployment, equity=99_000.0, now=DAY1 + timedelta(hours=1), env_values=NO_ENV
         )
+
+
+def test_the_observed_day_key_follows_utc_not_the_stamps_offset():
+    # ``_loss_breaker_utc_day`` is the live side's one use of the shared day
+    # key, and the daily reset boundary hangs off it: a stamp in a non-UTC
+    # zone must land on the UTC day, not on its own wall-clock date. Inlining
+    # a local ``.date()`` here passes every UTC-aware test and silently moves
+    # the reset boundary.
+    eastern = timezone(timedelta(hours=-5))
+    assert (
+        _loss_breaker_utc_day(datetime(2026, 11, 20, 23, 0, tzinfo=eastern))
+        == "2026-11-21"
+    )
+    assert _loss_breaker_utc_day(DAY1) == "2026-11-20"
+    assert _loss_breaker_utc_day(DAY2) == "2026-11-21"
 
 
 def test_daily_breaker_resets_at_utc_day_boundary():
@@ -518,7 +546,8 @@ def test_nonpositive_stored_baseline_refuses_entries():
     observe_live_loss_breaker(
         account_loss_breaker_scope("acc-neg"), "acc-neg", 100_000.0, DAY1
     )
-    from shared.database import LiveLossBreakerStateModel, get_session
+    from shared.db.core import get_session
+    from shared.db.live_models import LiveLossBreakerStateModel
 
     scope = account_loss_breaker_scope("acc-neg")
     with get_session() as session:
@@ -531,6 +560,10 @@ def test_nonpositive_stored_baseline_refuses_entries():
             deployment, equity=100_000.0, now=DAY1, env_values=NO_ENV
         )
     assert excinfo.value.state_unreadable is True
+    # The refusal names the baseline, not a raw arithmetic error: the guard
+    # diagnoses the corrupt row, instead of relying on the fail-closed
+    # handler to catch whatever the division below it would raise.
+    assert "non-positive equity baseline" in str(excinfo.value)
 
 
 # ─── Alert path ────────────────────────────────────────────────────────────────
@@ -803,13 +836,12 @@ def test_poll_skips_deployment_scopes_when_pnl_unmeasurable(caplog):
 
 def _ensure_live_account(account_id: str) -> None:
     """Persist the ``live_accounts`` row deployment/breaker FKs need."""
-    import shared.database as database
 
-    database.init_db()
-    with database.get_session() as session:
-        if session.get(database.LiveAccountModel, account_id) is None:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
+        if session.get(LiveAccountModel, account_id) is None:
             session.add(
-                database.LiveAccountModel(
+                LiveAccountModel(
                     id=account_id, broker="test", name=account_id
                 )
             )
@@ -820,14 +852,13 @@ def _persist_deployment(
     account_id: str, deployment_id: str, *, status: str = "PAUSED"
 ) -> None:
     """Persist the ``live_deployments`` row ``get_live_deployment`` resolves."""
-    import shared.database as database
 
     _ensure_live_account(account_id)
-    database.init_db()
-    with database.get_session() as session:
-        if session.get(database.LiveDeploymentModel, deployment_id) is None:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
+        if session.get(LiveDeploymentModel, deployment_id) is None:
             session.add(
-                database.LiveDeploymentModel(
+                LiveDeploymentModel(
                     id=deployment_id,
                     strategy_name="t",
                     account_id=account_id,
@@ -851,18 +882,17 @@ def _persist_fill(
     commission: float | None = None,
 ) -> None:
     """Persist account+deployment+signal+execution rows for the flow ledger."""
-    import shared.database as database
     from shared.models import LiveExecution, LiveSignal
 
-    database.init_db()
-    with database.get_session() as session:
-        if session.get(database.LiveAccountModel, account_id) is None:
+    _db_core.init_db()
+    with _db_core.get_session() as session:
+        if session.get(LiveAccountModel, account_id) is None:
             session.add(
-                database.LiveAccountModel(id=account_id, broker="test", name=account_id)
+                LiveAccountModel(id=account_id, broker="test", name=account_id)
             )
-        if session.get(database.LiveDeploymentModel, deployment_id) is None:
+        if session.get(LiveDeploymentModel, deployment_id) is None:
             session.add(
-                database.LiveDeploymentModel(
+                LiveDeploymentModel(
                     id=deployment_id,
                     strategy_name="t",
                     account_id=account_id,
@@ -1298,12 +1328,11 @@ def test_unmeasurable_pnl_alert_clears_when_measurable_again(caplog):
     # unmeasurable episode would alert again.
     from sqlalchemy import update
 
-    import shared.database as database
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.exec(
-            update(database.LiveExecutionModel)
-            .where(database.LiveExecutionModel.actual_price_observed == "absent")
+            update(LiveExecutionModel)
+            .where(LiveExecutionModel.actual_price_observed == "absent")
             .values(actual_price_observed="observed")
         )
         session.commit()
@@ -1320,8 +1349,8 @@ def test_ledger_reconciliation_flag_fails_deployment_pnl_closed(caplog):
     deployment P&L is untrustworthy, so it fails closed with an alert."""
     import logging
 
+    from live_runner.control_state import record_live_control_audit
     from live_runner.loss_breaker import account_deployment_trading_pnls
-    from shared.database import record_live_control_audit
 
     dep_id = str(uuid4())
     _persist_fill("acc-recon", dep_id, "AAPL", "buy", 10.0, 100.0)
@@ -1347,7 +1376,8 @@ def test_ledger_reconciliation_flag_fails_deployment_pnl_closed(caplog):
 
 def test_ledger_reconciliation_flag_does_not_leak_across_account_prefix():
     """``acc-1``'s flag must not fail ``acc-10``'s scopes closed."""
-    from shared.database import account_has_ledger_reconciliation_flags, record_live_control_audit
+    from live_runner.control_state import record_live_control_audit
+    from live_runner.ledger.store import account_has_ledger_reconciliation_flags
 
     record_live_control_audit(
         action="ledger_reconciliation_required",
@@ -1565,6 +1595,30 @@ def test_poll_observes_equity_not_balance():
     assert latest.equity == pytest.approx(94_000.0)
 
 
+def test_a_non_finite_observation_is_refused_at_the_db_boundary():
+    # The write boundary's own finite check: a NaN/inf equity or anchor must
+    # be refused there, not stored. A stored NaN would read back as a
+    # non-latching, non-breaching baseline (``NaN >= limit`` is False) and
+    # quietly disarm the breaker for that scope.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            observe_live_loss_breaker(
+                account_loss_breaker_scope("acc-nonfinite"),
+                "acc-nonfinite",
+                bad,
+                DAY1,
+            )
+    with pytest.raises(ValueError):
+        observe_live_loss_breaker(
+            deployment_loss_breaker_scope(str(uuid4())),
+            "acc-nonfinite",
+            100_000.0,
+            DAY1,
+            equity_anchor=bad,
+        )
+    assert list_live_loss_breaker_states("acc-nonfinite") == []
+
+
 def test_zero_equity_poll_writes_no_baseline_row():
     """#5 pin: a zero/negative equity observation must not write a zero
     baseline that would later read as a breach or poison the series."""
@@ -1683,6 +1737,9 @@ def test_base_adapter_get_equity_defaults_to_balance_equity_slot():
     from live_runner.base_adapter import BaseLiveAdapter
 
     class _MinimalAdapter(BaseLiveAdapter):
+
+        async def disconnect(self) -> None:
+            return None
         async def connect(self):
             pass
 
@@ -1702,13 +1759,13 @@ def test_ledger_flag_resolution_unblocks_and_newer_flag_reblocks():
     """A ``ledger_reconciliation_required`` flag fails deployment P&L closed
     only until an operator resolution; a flag NEWER than the latest
     resolution blocks again."""
-    from live_runner.loss_breaker import account_deployment_trading_pnls
-    from shared.database import (
+    from live_runner.control_state import record_live_control_audit
+    from live_runner.ledger.store import (
         account_has_ledger_reconciliation_flags,
         list_unresolved_ledger_reconciliation_flags,
-        record_live_control_audit,
         resolve_ledger_reconciliation_flag,
     )
+    from live_runner.loss_breaker import account_deployment_trading_pnls
 
     dep_id = str(uuid4())
     _persist_fill("acc-resolve", dep_id, "AAPL", "buy", 10.0, 100.0)
@@ -1755,9 +1812,9 @@ def test_ledger_flag_resolution_unblocks_and_newer_flag_reblocks():
 
 def test_ledger_flag_resolution_is_per_symbol():
     """Resolving ``acc-multi:MSFT`` must not clear an unresolved ``AAPL`` flag."""
-    from shared.database import (
+    from live_runner.control_state import record_live_control_audit
+    from live_runner.ledger.store import (
         list_unresolved_ledger_reconciliation_flags,
-        record_live_control_audit,
         resolve_ledger_reconciliation_flag,
     )
 
@@ -1780,10 +1837,8 @@ def test_ledger_flag_resolution_is_per_symbol():
 def test_ledger_flag_on_acc_10_does_not_flag_acc_1():
     """LIKE-leak pin in the other direction: ``acc-10``'s flag must not fail
     ``acc-1``'s scopes closed."""
-    from shared.database import (
-        account_has_ledger_reconciliation_flags,
-        record_live_control_audit,
-    )
+    from live_runner.control_state import record_live_control_audit
+    from live_runner.ledger.store import account_has_ledger_reconciliation_flags
 
     record_live_control_audit(
         action="ledger_reconciliation_required",
@@ -1886,7 +1941,7 @@ def test_run_daemon_points_loss_breaker_env_at_accounts_env(monkeypatch, tmp_pat
     monkeypatch.setattr(daemon, "_recover_failed_services", _noop_sync)
     monkeypatch.setattr(daemon, "ServiceScheduler", lambda: _Scheduler())
     monkeypatch.setattr(daemon, "sync_deployments_loop", _noop_async)
-    monkeypatch.setattr(daemon, "sync_services_loop", _noop_async)
+    monkeypatch.setattr(daemon_supervisor, "sync_services_loop", _noop_async)
     monkeypatch.setattr(daemon, "run_trailing_stops_loop", _noop_async)
     monkeypatch.setattr(daemon, "_backfill_commissions_loop", _noop_async)
     # Runs forever by design; stub it like the other gather members so
@@ -2353,7 +2408,10 @@ def test_reanchor_shifts_series_and_keeps_latch():
     """``re-anchor`` sets the anchor to the CURRENT residual, moves the whole
     equity series by the same delta, keeps BOTH latches, leaves
     ``last_observed_at`` alone and writes an audit row."""
-    from shared.database import latch_live_loss_breaker_breach, list_live_control_audit
+    from live_runner.control_state import (
+        latch_live_loss_breaker_breach,
+        list_live_control_audit,
+    )
 
     account_id = "acc-reanchor"
     dep_a = _deployment(account_id=account_id)
@@ -2658,7 +2716,7 @@ def test_reanchor_refuses_unresolved_ledger_flag():
     """An unresolved ``ledger_reconciliation_required`` flag makes the
     fill-ledger P&L untrustworthy - the same condition the live path fails
     closed on - so the re-anchor refuses."""
-    from shared.database import record_live_control_audit
+    from live_runner.control_state import record_live_control_audit
 
     account_id = "acc-reanchor-flag"
     dep = _deployment(account_id=account_id)
@@ -2770,11 +2828,9 @@ def test_cross_connection_reanchor_cannot_interleave_with_observe(monkeypatch):
     import contextlib
     import threading
 
-    import shared.database as database
 
     monkeypatch.setattr(
-        database,
-        "_loss_breaker_observe_lock",
+        "live_runner.control_state._loss_breaker_observe_lock",
         lambda _scope: contextlib.nullcontext(),
     )
     account_id = "acc-xconn"
@@ -2859,7 +2915,6 @@ def test_observe_and_reanchor_serialize_without_false_latch(monkeypatch):
     import threading
     import time
 
-    import shared.database as database
 
     account_id = "acc-interleave"
     dep = _deployment(account_id=account_id)
@@ -2877,7 +2932,7 @@ def test_observe_and_reanchor_serialize_without_false_latch(monkeypatch):
     reanchor_go = threading.Event()
     reanchor_done = threading.Event()
     fired: list[bool] = []
-    real_apply = database._apply_loss_breaker_observation
+    real_apply = _apply_loss_breaker_observation
 
     def hooked_apply(row, **kwargs):
         # Runs inside the observe write transaction, after the row read and
@@ -2892,7 +2947,7 @@ def test_observe_and_reanchor_serialize_without_false_latch(monkeypatch):
             time.sleep(1.0)
         return real_apply(row, **kwargs)
 
-    monkeypatch.setattr(database, "_apply_loss_breaker_observation", hooked_apply)
+    monkeypatch.setattr("live_runner.control_state._apply_loss_breaker_observation", hooked_apply)
 
     def _reanchor() -> None:
         assert inside_txn.wait(timeout=10)
@@ -3000,3 +3055,397 @@ def test_daemon_accounts_env_loader_delegates_to_accounts_env(
 
     assert daemon._load_accounts_env_values(Path("x")) is sentinel  # noqa: SLF001
     assert seen == [Path("x")]
+
+
+# ── #527 review (decision b): tripped breakers retire resting pendings ────────
+
+
+def _persist_resting_pending(database, deployment: LiveDeploymentConfig) -> str:
+    """A persisted, broker-acknowledged resting pending entry row."""
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    return persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id=deployment.account_id,
+        action="buy",
+        timestamp=DAY1 - timedelta(minutes=5),
+        broker_order_id="bo-pending",
+    )
+
+
+def test_tripped_loss_breaker_cancels_resting_pending_entries(
+    isolated_db_sandbox,
+) -> None:
+    """Entries are refused while a scope is breached, but a pending entry
+    resting from BEFORE the breach would keep live exposure — the balance
+    poll cancels it by name."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    account_id = "acc-breaker-pending"
+    deployment = _deployment(account_id=account_id)
+    signal_id = _persist_resting_pending(database, deployment)
+
+    # A breached ACCOUNT scope covers every deployment on the account.
+    observe_live_loss_breaker(
+        account_loss_breaker_scope(account_id), account_id, 90_000.0, DAY1
+    )
+    from live_runner.control_state import latch_live_loss_breaker_breach
+
+    latch_live_loss_breaker_breach(
+        account_loss_breaker_scope(account_id),
+        "daily",
+        {"reason": "test"},
+        DAY1,
+    )
+
+    adapter = PendingCancelRecordingAdapter(
+        {signal_id, "bo-pending", "other-working"}
+    )
+    asyncio.run(
+        daemon._cancel_pending_entries_for_tripped_loss_breakers(
+            account_id, adapter, [deployment]
+        )
+    )
+
+    assert adapter.cancelled == [{signal_id, "bo-pending"}]
+    assert "other-working" in adapter.working
+
+
+def test_untripped_loss_breaker_leaves_pending_entries(
+    isolated_db_sandbox,
+) -> None:
+    """No breached scope, no cancel: a healthy account's resting pendings
+    are untouched."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    account_id = "acc-breaker-healthy"
+    deployment = _deployment(account_id=account_id)
+    signal_id = _persist_resting_pending(database, deployment)
+    observe_live_loss_breaker(
+        account_loss_breaker_scope(account_id), account_id, 100_000.0, DAY1
+    )
+
+    adapter = PendingCancelRecordingAdapter({signal_id, "bo-pending"})
+    asyncio.run(
+        daemon._cancel_pending_entries_for_tripped_loss_breakers(
+            account_id, adapter, [deployment]
+        )
+    )
+
+    assert adapter.cancelled == []
+
+
+def test_tripped_deployment_scope_cancels_only_its_own_pending_entries(
+    isolated_db_sandbox,
+) -> None:
+    """A DEPLOYMENT scope breach retires that deployment's resting pendings.
+
+    The account scope covers every deployment on the account, but a
+    deployment-scope breach (its own trading P&L) must reach its own rows
+    alone: the account can stay healthy while one deployment bleeds, and a
+    pending that deployment left resting is exactly the exposure its breaker
+    exists to stop. The sibling's pending on the same symbol is a different
+    deployment's ledger row, so it is never named.
+    """
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    account_id = "acc-breaker-dep-scope"
+    deployment = _deployment(account_id=account_id)
+    sibling = _deployment(account_id=account_id)
+    own_signal = _persist_resting_pending(database, deployment)
+    sibling_signal = persist_pending_entry(
+        database,
+        str(sibling.id),
+        account_id=account_id,
+        action="buy",
+        timestamp=DAY1 - timedelta(minutes=5),
+        broker_order_id="bo-pending-sib",
+    )
+    from live_runner.control_state import latch_live_loss_breaker_breach
+
+    # The deployment scope writes its own row first (its own anchor, never
+    # the account's), then that scope latches on its own P&L loss.
+    observe_live_loss_breaker(
+        deployment_loss_breaker_scope(str(deployment.id)),
+        account_id,
+        100_000.0,
+        DAY1,
+    )
+    latch_live_loss_breaker_breach(
+        deployment_loss_breaker_scope(str(deployment.id)),
+        "daily",
+        {"reason": "test"},
+        DAY1,
+    )
+
+    adapter = PendingCancelRecordingAdapter(
+        {own_signal, "bo-pending", sibling_signal, "bo-pending-sib"}
+    )
+    asyncio.run(
+        daemon._cancel_pending_entries_for_tripped_loss_breakers(
+            account_id, adapter, [deployment, sibling]
+        )
+    )
+
+    assert adapter.cancelled == [{own_signal, "bo-pending"}]
+    # The sibling's scope never breached, so its resting pending stays live.
+    assert {sibling_signal, "bo-pending-sib"} <= adapter.working
+
+
+def test_unclean_pending_cancel_is_not_reported_as_cancelled(
+    isolated_db_sandbox, caplog
+) -> None:
+    """#562 pre-mortem: a symbol group whose cancel left refs outstanding
+    must not let the poll's summary claim every resting pending was
+    cancelled — the WARNING would tell the operator the exposure is gone
+    while a pending still rests."""
+    from live_runner.base_adapter import ControlOutcome
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    account_id = "acc-breaker-unclean"
+    deployment = _deployment(account_id=account_id)
+    signal_id = _persist_resting_pending(database, deployment)
+    observe_live_loss_breaker(
+        account_loss_breaker_scope(account_id), account_id, 90_000.0, DAY1
+    )
+    from live_runner.control_state import latch_live_loss_breaker_breach
+
+    latch_live_loss_breaker_breach(
+        account_loss_breaker_scope(account_id),
+        "daily",
+        {"reason": "test"},
+        DAY1,
+    )
+
+    class _UncleanCancelAdapter(PendingCancelRecordingAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            refs = {str(ref) for ref in order_refs}
+            self.cancelled.append(refs)
+            return ControlOutcome(failed=tuple(sorted(refs)))
+
+    adapter = _UncleanCancelAdapter({signal_id, "bo-pending"})
+    with caplog.at_level("WARNING"):
+        asyncio.run(
+            daemon._cancel_pending_entries_for_tripped_loss_breakers(
+                account_id, adapter, [deployment]
+            )
+        )
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert not any(
+        "resting pending entries cancelled" in message for message in messages
+    )
+    assert any("incomplete" in message for message in messages)
+
+
+def test_disabled_deployment_scope_never_latches_when_the_account_holds():
+    # ``enabled=False`` observes the scope (the series stays warm for a
+    # re-enable) but must never evaluate it: a disabled deployment breaker
+    # that latches would refuse entries the operator switched off. The
+    # account scope stays ENABLED here, with a limit the 10 % drop stays
+    # under, so the deployment scope is the one the gate actually reaches.
+    deployment = _deployment(
+        account_id="acc-off-hold",
+        settings={
+            "loss_breaker_enabled": False,
+            "loss_breaker_daily_loss_fraction": 0.01,
+        },
+    )
+    env = {"LOSS_BREAKER_DAILY_LOSS_FRACTION": "0.50"}
+    # Seeds both scopes at 100 000: the deployment scope anchors on the
+    # residual, and its own P&L then moves the scope alone.
+    _gate(
+        deployment,
+        equity=100_000.0,
+        now=DAY1,
+        env_values=env,
+        deployment_pnls={str(deployment.id): 0.0},
+    )
+    # 10 % down: tight enough to latch a 1 % deployment breaker, loose
+    # enough for the account's 50 % — the entry must be ALLOWED.
+    _gate(
+        deployment,
+        equity=90_000.0,
+        now=DAY1,
+        env_values=env,
+        deployment_pnls={str(deployment.id): -10_000.0},
+    )
+    dep_state = get_live_loss_breaker_state(
+        deployment_loss_breaker_scope(str(deployment.id))
+    )
+    assert dep_state is not None
+    assert dep_state.daily_breached is False
+    assert dep_state.drawdown_breached is False
+    # The account scope observed the same equity and likewise held.
+    account_state = get_live_loss_breaker_state(
+        account_loss_breaker_scope("acc-off-hold")
+    )
+    assert account_state is not None
+    assert account_state.daily_breached is False
+
+
+def test_the_balance_poll_retires_resting_pendings_of_a_scope_it_trips(
+    isolated_db_sandbox,
+) -> None:
+    """The poll that TRIPS a scope is the poll that retires its pendings.
+
+    Driving ``_cancel_pending_entries_for_tripped_loss_breakers`` directly
+    pins the sweep; only the real balance poll pins the WIRING — the one line
+    after ``observe_account_loss_breaker_equity`` that hands the tripped
+    scopes to it. That is the seam #595's loss-breaker refactor moved the
+    observation behind, so a re-pointed (or dropped) call would leave a
+    resting pending filling unmanaged while the breaker is already latched
+    and refusing new entries.
+    """
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    account_id = "acc-poll-pending"
+    deployment = _deployment(account_id=account_id)
+    signal_id = _persist_resting_pending(database, deployment)
+    # Seed the account scope's start-of-day equity, so THIS poll's 6 % drop
+    # trips the 5 % daily limit on the poll itself.
+    observe_live_loss_breaker(
+        account_loss_breaker_scope(account_id), account_id, 100_000.0, DAY1
+    )
+
+    class _PollPendingAdapter(PendingCancelRecordingAdapter):
+        """Scripted equity for the poll, recording cancels for the sweep."""
+
+        def __init__(self) -> None:
+            super().__init__({signal_id, "bo-pending", "other-working"})
+            self._equity = 100_000.0
+
+        async def get_balance(self) -> tuple[float, float]:
+            # 6 % below the seeded day-start equity: the account scope trips.
+            self._equity = 94_000.0
+            return (self._equity, self._equity)
+
+    adapter = _PollPendingAdapter()
+    asyncio.run(
+        daemon._poll_adapter_balance(
+            {account_id: adapter},
+            account_id,
+            adapter,
+            DAY1 + timedelta(minutes=1),
+            current_deployments=lambda: [deployment],
+        )
+    )
+
+    state = get_live_loss_breaker_state(account_loss_breaker_scope(account_id))
+    assert state is not None and state.daily_breached is True
+    assert adapter.cancelled == [{signal_id, "bo-pending"}]
+    assert "other-working" in adapter.working
+
+
+def test_shutdown_requested_balance_poll_never_cancels_resting_pendings(
+    isolated_db_sandbox, caplog
+) -> None:
+    """Once shutdown is requested the tripped-breaker pending cancel is a
+    broker mutation the drain refuses: the poll must not reach
+    ``adapter.cancel_orders`` at all - the refs keep resting at the broker
+    until the next start, and that refusal must be on the record (#624 B1).
+    """
+    from live_runner.runtime import current_runtime
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    account_id = "acc-poll-shutdown"
+    deployment = _deployment(account_id=account_id)
+    signal_id = _persist_resting_pending(database, deployment)
+    # Seed the account scope's start-of-day equity so THIS poll's 6 % drop
+    # trips the 5 % daily limit on the poll itself.
+    observe_live_loss_breaker(
+        account_loss_breaker_scope(account_id), account_id, 100_000.0, DAY1
+    )
+
+    class _PollPendingAdapter(PendingCancelRecordingAdapter):
+        def __init__(self) -> None:
+            super().__init__({signal_id, "bo-pending", "other-working"})
+            self._equity = 100_000.0
+
+        async def get_balance(self) -> tuple[float, float]:
+            self._equity = 94_000.0
+            return (self._equity, self._equity)
+
+    adapter = _PollPendingAdapter()
+    current_runtime().active_shutdown.request("SIGTERM")
+    with caplog.at_level("WARNING"):
+        asyncio.run(
+            daemon._poll_adapter_balance(
+                {account_id: adapter},
+                account_id,
+                adapter,
+                DAY1 + timedelta(minutes=1),
+                current_deployments=lambda: [deployment],
+            )
+        )
+
+    # The breaker still observed and latched; only the broker mutation was
+    # refused, so nothing was cancelled and nothing claims a retirement.
+    state = get_live_loss_breaker_state(account_loss_breaker_scope(account_id))
+    assert state is not None and state.daily_breached is True
+    assert adapter.cancelled == []
+    assert {signal_id, "bo-pending", "other-working"} <= adapter.working
+    skipped = [
+        record
+        for record in caplog.records
+        if "shutdown was requested" in record.getMessage()
+    ]
+    assert skipped, "the refused cancel must be logged, not silent"
+    assert all(record.levelno == logging.WARNING for record in skipped)
+
+
+def test_tripped_loss_breaker_pending_cancel_runs_on_the_shutdown_ledger(
+    isolated_db_sandbox,
+) -> None:
+    """Outside a shutdown the per-deployment pending cancel registers on the
+    shutdown ledger for the whole broker call: ``coordinator.inflight`` must
+    be >= 1 while ``adapter.cancel_orders`` runs, so the drain waits for it
+    instead of cancelling it mid-request (#624 B1)."""
+    from live_runner.runtime import current_runtime
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    account_id = "acc-breaker-ledger"
+    deployment = _deployment(account_id=account_id)
+    signal_id = _persist_resting_pending(database, deployment)
+    observe_live_loss_breaker(
+        account_loss_breaker_scope(account_id), account_id, 90_000.0, DAY1
+    )
+    from live_runner.control_state import latch_live_loss_breaker_breach
+
+    latch_live_loss_breaker_breach(
+        account_loss_breaker_scope(account_id),
+        "daily",
+        {"reason": "test"},
+        DAY1,
+    )
+
+    coordinator = current_runtime().active_shutdown
+    inflight_during_cancel: list[int] = []
+
+    class _InflightAdapter(PendingCancelRecordingAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            inflight_during_cancel.append(coordinator.inflight)
+            return await super().cancel_orders(order_refs, symbol=symbol)
+
+    adapter = _InflightAdapter({signal_id, "bo-pending"})
+    asyncio.run(
+        daemon._cancel_pending_entries_for_tripped_loss_breakers(
+            account_id, adapter, [deployment]
+        )
+    )
+
+    assert adapter.cancelled == [{signal_id, "bo-pending"}]
+    assert inflight_during_cancel, "the cancel never reached the broker"
+    assert all(count >= 1 for count in inflight_during_cancel), (
+        f"the pending-entry cancel ran outside the shutdown ledger: "
+        f"inflight={inflight_during_cancel}"
+    )

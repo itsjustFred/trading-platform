@@ -117,6 +117,7 @@ def build_mark_to_market_curve(
     initial_capital: float,
     *,
     start_time: str,
+    thin: bool = True,
 ) -> tuple[list[EquityPoint], list[str]]:
     """Build the MTM reporting curve; returns ``(curve, unmarked_symbols)``.
 
@@ -124,6 +125,11 @@ def build_mark_to_market_curve(
     without a series cannot be marked; its open positions then stay at the
     entry price between legs and the symbol is returned in ``unmarked_symbols``.
     Callers pass bar series already restricted to the backtest window.
+
+    ``thin=False`` keeps every grid observation (the account loss breaker's
+    input, #603): the reporting thinning is lossless for the daily-resampled
+    ratios but drops flat-at-peak interior points whose timestamps still
+    carry UTC-day-boundary information the breaker needs.
     """
     capital = float(initial_capital)
     if not math.isfinite(capital) or capital <= 0:
@@ -215,7 +221,7 @@ def build_mark_to_market_curve(
 
     equity = capital + pnl
     keep = np.ones(len(grid), dtype=bool)
-    if len(grid) > 2:
+    if thin and len(grid) > 2:
         flat = open_count == 0
         same_prev = equity[1:-1] == equity[:-2]
         same_next = equity[1:-1] == equity[2:]

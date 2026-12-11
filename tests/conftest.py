@@ -15,9 +15,16 @@ import threading
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
+from types import ModuleType
 
 import dotenv
 import pytest
+from sqlmodel import SQLModel
+
+# NOTE: no ``shared.*`` imports at module level. Importing one here resolves
+# ``shared.constants.DATA_DIR`` from the inherited environment before the
+# session sandbox variables below are set, which pins every xdist worker to
+# the controller's session database.
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 REPO_DATA_DIR = (PROJECT_ROOT / "data").resolve()
@@ -258,6 +265,14 @@ REAL_DATA_DIRS_ENV_VAR = "TP_TEST_REAL_DATA_DIRS"
 #: keep what the parent chose for it - and, because the marker must be genuine, a caller cannot
 #: use the name to push a variable past the top level's sweeps.
 CHILD_ENV_OVERRIDES_ENV_VAR = "TP_TEST_CHILD_ENV"
+#: The explicit opt-in ``sandboxed_env(allow_unguarded_child=True)`` writes for
+#: a child that must run a script the guards cannot load - the workflow-step
+#: system-``python3`` scripts. Set, the shim warns once on stderr and lets that
+#: one child run with no audit hook, no ``.env`` redirect and no network guard;
+#: it drops the variable on entry, so no grandchild inherits the pass. Unset,
+#: every child whose guard import fails exits 70 (#597).
+CHILD_ALLOW_UNGUARDED_ENV_VAR = "TP_TEST_CHILD_ALLOW_UNGUARDED"
+CHILD_ALLOW_UNGUARDED_FLAG_VALUE = "1"
 CHILD_MARKER_ENV_VARS = frozenset(
     {
         CHILD_SANDBOX_ENV_VAR,
@@ -382,6 +397,11 @@ if _child_markers_are_genuine(os.environ):
                 sys.stderr.flush()
             except Exception:
                 pass
+            if not _CHILD_PROCESS:
+                # os._exit skips atexit, so the session directory this process
+                # just created would leak (#597). A sharing child's
+                # _SESSION_ROOT is the parent's and must stay.
+                shutil.rmtree(_SESSION_ROOT, ignore_errors=True)
             os._exit(70)
         _REAL_DATA_DIRS = _REAL_DATA_DIRS | frozenset(
             Path(entry) for entry in _handed_roots
@@ -665,7 +685,11 @@ CHILD_SANDBOX_SHIM_DIR = _SESSION_ROOT / "child-sandbox"
 
 
 def sandboxed_env(
-    *, shares_sandbox: bool = True, credential_override_reason: str = "", **overrides: str
+    *,
+    shares_sandbox: bool = True,
+    allow_unguarded_child: bool = False,
+    credential_override_reason: str = "",
+    **overrides: str,
 ) -> dict[str, str]:
     """The environment a subprocess a test starts must be handed.
 
@@ -684,6 +708,18 @@ def sandboxed_env(
     override is prepended rather than replaced, so a test that deliberately puts
     another tree on the path (the import-origin probe) keeps that shadowing while
     the shim stays in front of it.
+
+    If the shim cannot import this conftest, the child exits 70 rather than
+    run unguarded - for every interpreter, pytest or not: a sandboxed system
+    ``python3`` has no pytest but can still import ``dotenv`` and the repo
+    code that reads ``.env``, so interpreter capability was never the safety
+    property (#597). ``allow_unguarded_child=True`` is the explicit opt-in
+    for a test that deliberately runs such system-python scripts: the shim
+    then warns once on stderr and lets the child run with NO audit hook, NO
+    ``.env`` redirect and NO network guard, so the opting test must not let
+    that child import repo code that reads ``.env`` or reach the network. The
+    opt-in covers that one process only: the shim drops the variable on entry,
+    so a grandchild it starts is guarded - and exits 70 - like any other.
 
     ``shares_sandbox=False`` is for a child that runs the repo's own suite as a
     pytest process: such a child loads this conftest through pytest, and sharing
@@ -769,6 +805,12 @@ def sandboxed_env(
     # JSON, not os.pathsep: a root path may itself contain the separator (#563).
     # Sorted, so the encoding is deterministic; consumers still treat it as a set.
     env[REAL_DATA_DIRS_ENV_VAR] = json.dumps(sorted(str(root) for root in _REAL_DATA_DIRS))
+    if allow_unguarded_child:
+        # The shim pops it at startup and keeps the value in memory, so the opt-in
+        # covers the one process this call hands the environment to and no
+        # grandchild inherits it; it is not allowlisted either, so a child's own
+        # sandboxed_env() cannot pick it back up.
+        env[CHILD_ALLOW_UNGUARDED_ENV_VAR] = CHILD_ALLOW_UNGUARDED_FLAG_VALUE
     if shares_sandbox:
         # The sharing flag is what makes the child inherit this session's directories instead
         # of building its own. The xdist identity belongs to the worker xdist started, never
@@ -789,6 +831,14 @@ def _write_child_sandbox_shim() -> None:
     accounts-env isolation below instead of the suite's eager one. A child that
     starts without this environment (one a test forgot to hand it to) is exactly
     the leak ``tests/test_subprocess_env_contract.py`` fails on.
+
+    If that import fails, the shim fails closed for EVERY child (#597): a
+    sandboxed system-``python3`` child has no pytest but can still import
+    ``dotenv`` and the repo code that reads ``.env``, so interpreter
+    capability is not the safety property - it exits 70. The one exception
+    is a test that opted in through ``sandboxed_env(allow_unguarded_child=True)``:
+    the shim warns once on stderr and lets that child run with no audit
+    hook, no ``.env`` redirect and no network guard.
     """
     # Only the parent writes it (see the call site): every child starts from the same bytes,
     # and a child rewriting the file another child is about to import is a race for no gain -
@@ -818,30 +868,78 @@ def _write_child_sandbox_shim() -> None:
         + '") == "'
         + CHILD_SANDBOX_FLAG_VALUE
         + '":\n'
-        "    _repo = os.environ['TP_TEST_REPO_ROOT']\n"
         "    _shim = os.path.dirname(os.path.abspath(__file__))\n"
-        "    _path = os.path.join(_repo, 'tests/conftest.py')\n"
-        "    _spec = importlib.util.spec_from_file_location('tp_test_conftest', _path)\n"
-        "    _module = importlib.util.module_from_spec(_spec)\n"
-        "    sys.modules['tp_test_conftest'] = _module\n"
-        "    sys.modules['tests.conftest'] = _module\n"
-        "    _spec.loader.exec_module(_module)\n"
-        "    # A caller-provided sitecustomize runs after the guard, never before it: this file\n"
-        "    # is first on the child's PYTHONPATH so a stray one cannot pre-empt the audit\n"
-        "    # hook, the .env redirect or the accounts-env guard. The first caller entry that\n"
-        "    # holds one gets it run here, which is the one Python itself would have imported.\n"
-        "    for _entry in os.environ.get('PYTHONPATH', '').split(os.pathsep):\n"
-        "        if _entry in (_shim, _repo):\n"
-        "            continue\n"
-        "        _candidate = os.path.join(_entry, 'sitecustomize.py')\n"
-        "        if os.path.isfile(_candidate):\n"
-        "            _spec = importlib.util.spec_from_file_location(\n"
-        "                'caller_sitecustomize', _candidate\n"
+        "    # The opt-in covers only the process the test started: read it once and\n"
+        "    # drop it, so no grandchild inherits an unguarded pass (#597).\n"
+        "    _allow_unguarded = os.environ.pop('"
+        + CHILD_ALLOW_UNGUARDED_ENV_VAR
+        + "', None) == '"
+        + CHILD_ALLOW_UNGUARDED_FLAG_VALUE
+        + "'\n"
+        "    try:\n"
+        "        _repo = os.environ['TP_TEST_REPO_ROOT']\n"
+        "        _path = os.path.join(_repo, 'tests/conftest.py')\n"
+        "        _spec = importlib.util.spec_from_file_location('tp_test_conftest', _path)\n"
+        "        _module = importlib.util.module_from_spec(_spec)\n"
+        "        sys.modules['tp_test_conftest'] = _module\n"
+        "        sys.modules['tests.conftest'] = _module\n"
+        "        _spec.loader.exec_module(_module)\n"
+        "    except BaseException as _guard_error:  # SystemExit too: never run unguarded\n"
+        "        # The module was registered before exec_module ran, so a guard that\n"
+        "        # died partway would otherwise stay importable as a half-initialised\n"
+        "        # tests.conftest for the rest of the child's life.\n"
+        "        sys.modules.pop('tp_test_conftest', None)\n"
+        "        sys.modules.pop('tests.conftest', None)\n"
+        "        # sitecustomize only prints an exception and the child runs anyway,\n"
+        "        # so the fail-closed decision is made here (#597). EVERY sandboxed\n"
+        "        # child whose guard cannot load exits 70: a system-python child has\n"
+        "        # no pytest but can still import dotenv and the repo code that reads\n"
+        "        # `.env`, so interpreter capability is not the safety property. The one\n"
+        "        # exception is a test that opted in - "
+        + CHILD_ALLOW_UNGUARDED_ENV_VAR
+        + " == '"
+        + CHILD_ALLOW_UNGUARDED_FLAG_VALUE
+        + "', written by\n"
+        "        # sandboxed_env(allow_unguarded_child=True) - which gets a warning\n"
+        "        # and runs with no audit hook, no `.env` redirect and no network guard.\n"
+        "        _unguarded = _allow_unguarded\n"
+        "        _message = (\n"
+        "            'tests/conftest.py failed to load in a sandboxed child '\n"
+        "            f'({_guard_error!r}); '\n"
+        "        )\n"
+        "        if _unguarded:\n"
+        "            _message += (\n"
+        "                'child runs UNGUARDED: sandboxed_env('\n"
+        "                'allow_unguarded_child=True) was set for it - no audit '\n"
+        "                'hook, no `.env` redirect, no network guard'\n"
         "            )\n"
-        "            _module = importlib.util.module_from_spec(_spec)\n"
-        "            sys.modules['caller_sitecustomize'] = _module\n"
-        "            _spec.loader.exec_module(_module)\n"
-        "            break\n",
+        "        else:\n"
+        "            _message += 'refusing to run unguarded'\n"
+        "        try:\n"
+        "            sys.stderr.write(_message + '\\n')\n"
+        "            sys.stderr.flush()\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "        if not _unguarded:\n"
+        "            os._exit(70)\n"
+        "    else:\n"
+        "        # A caller-provided sitecustomize runs after the guard, never before it:\n"
+        "        # this file is first on the child's PYTHONPATH so a stray one cannot\n"
+        "        # pre-empt the audit hook, the .env redirect or the accounts-env guard.\n"
+        "        # The first caller entry that holds one gets it run here, which is the\n"
+        "        # one Python itself would have imported.\n"
+        "        for _entry in os.environ.get('PYTHONPATH', '').split(os.pathsep):\n"
+        "            if _entry in (_shim, _repo):\n"
+        "                continue\n"
+        "            _candidate = os.path.join(_entry, 'sitecustomize.py')\n"
+        "            if os.path.isfile(_candidate):\n"
+        "                _spec = importlib.util.spec_from_file_location(\n"
+        "                    'caller_sitecustomize', _candidate\n"
+        "                )\n"
+        "                _module = importlib.util.module_from_spec(_spec)\n"
+        "                sys.modules['caller_sitecustomize'] = _module\n"
+        "                _spec.loader.exec_module(_module)\n"
+        "                break\n",
         encoding="utf-8",
     )
 
@@ -1558,8 +1656,70 @@ def _is_missing_browser_error(message: str) -> bool:
     )
 
 
+class _LiveDatabaseNamespace(ModuleType):
+    """Read-only aggregate of the modules ``shared.database`` was split into.
+
+    ``monkeypatch.setattr`` on this namespace would succeed but reach no
+    production code, so writes raise instead of passing vacuously - patch the
+    owning module directly.
+    """
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AssertionError(
+            "the shared.database namespace is read-only; "
+            "monkeypatch the owning module instead"
+        )
+
+    def __delattr__(self, name: str) -> None:
+        raise AssertionError(
+            "the shared.database namespace is read-only; "
+            "monkeypatch the owning module instead"
+        )
+
+
+def _live_database_namespace() -> ModuleType:
+    """Aggregate view of the modules the old ``shared.database`` was split into.
+
+    Test helpers receive this as ``database``/``database_module`` and read the
+    old module's surface; attribute lookup delegates to the owning module.
+    ``monkeypatch.setattr`` on the namespace does NOT propagate to the owners -
+    patch the owner module directly.
+    """
+    import live_runner.accounts_store as accounts_store
+    import live_runner.control_state as control_state
+    import live_runner.deployments_store as deployments_store
+    import live_runner.ledger.store as ledger_store
+    import shared.db.core as db_core
+    import shared.db.live_models as live_models
+    import shared.services_store as services_store
+
+    module = _LiveDatabaseNamespace("shared.database")
+    owners = (
+        db_core,
+        live_models,
+        services_store,
+        ledger_store,
+        control_state,
+        deployments_store,
+        accounts_store,
+    )
+
+    def _getattr(name: str):
+        for owner in owners:
+            try:
+                return getattr(owner, name)
+            except AttributeError:
+                continue
+        raise AttributeError(
+            f"module {module.__name__!r} has no attribute {name!r}"
+        )
+
+    ModuleType.__setattr__(module, "__getattr__", _getattr)
+    return module
+
+
 def _make_sandbox_db(monkeypatch, tmp_path: Path, *, create_schema: bool):
-    """Build a throwaway ``shared.database`` sandbox and restore state after.
+    """Build a throwaway database sandbox and restore state after.
 
     The production engine URL is built from ``DB_PATH`` at import time, so the
     engine swap below is what actually isolates database access; patching
@@ -1568,30 +1728,30 @@ def _make_sandbox_db(monkeypatch, tmp_path: Path, *, create_schema: bool):
     and the artifact writers (``DATA_DIR / "backtests"``) must land in the
     sandbox too.
     """
-    import shared.database as database
+    from shared.db import core as _db_core
 
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True)
     db_path = data_dir / "backtests.db"
 
-    engine = database.create_engine(
+    engine = _db_core.create_engine(
         f"sqlite:///{db_path.as_posix()}",
         connect_args={"check_same_thread": False},
     )
-    database.event.listen(engine, "connect", database._configure_sqlite_connection)
+    _db_core.event.listen(engine, "connect", _db_core._configure_sqlite_connection)
     if create_schema:
-        database.SQLModel.metadata.create_all(engine)
+        SQLModel.metadata.create_all(engine)
 
-    monkeypatch.setattr(database, "ENGINE", engine)
-    monkeypatch.setattr(database, "DB_PATH", db_path)
-    monkeypatch.setattr(database, "DATA_DIR", data_dir)
+    monkeypatch.setattr(_db_core, "ENGINE", engine)
+    monkeypatch.setattr(_db_core, "DB_PATH", db_path)
+    monkeypatch.setattr(_db_core, "DATA_DIR", data_dir)
     # False on purpose: tests (and production code paths) must still be able to
     # call init_db() and run _migrate_schema() — e.g. the per-deployment UNIQUE
-    # index migrations in shared/database.py.
-    monkeypatch.setattr(database, "_DB_INITIALIZED", False)
+    # index migrations in the store modules.
+    monkeypatch.setattr(_db_core, "_DB_INITIALIZED", False)
 
     try:
-        yield database, engine, data_dir
+        yield _live_database_namespace(), engine, data_dir
     finally:
         engine.dispose()
 
@@ -1647,13 +1807,14 @@ def _no_viewer_interrupted_task_resume():
     ``_no_dukascopy_sdk_network`` can only blunt, not prevent).
 
     Only the lifespan entry point is stubbed: tests that exercise resume call
-    ``viewer.main._resume_interrupted_tasks`` directly and still see the real
-    function. ``app.router.lifespan_context`` is what ``TestClient`` runs on
-    ``__enter__``, so wrapping it covers every ``with TestClient(app)`` in the
-    suite without touching production code. ``viewer.main`` is imported here so
-    a test that imports it lazily still gets the wrapped app.
+    ``viewer.tasks.recovery.resume_interrupted_tasks`` directly and still see
+    the real function. ``app.router.lifespan_context`` is what ``TestClient``
+    runs on ``__enter__``, so wrapping it covers every ``with TestClient(app)``
+    in the suite without touching production code. ``viewer.main`` is imported
+    here so a test that imports it lazily still gets the wrapped app.
     """
     import viewer.main as viewer_main_module
+    import viewer.tasks.recovery as recovery_module
 
     app = viewer_main_module.app
     original_lifespan = app.router.lifespan_context
@@ -1661,7 +1822,9 @@ def _no_viewer_interrupted_task_resume():
     @contextlib.asynccontextmanager
     async def _lifespan_without_task_resume(lifespan_app):
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(viewer_main_module, "_resume_interrupted_tasks", lambda: None)
+            patch.setattr(
+                recovery_module, "resume_interrupted_tasks", lambda: None
+            )
             async with original_lifespan(lifespan_app):
                 yield
 
@@ -1674,7 +1837,7 @@ def _no_viewer_interrupted_task_resume():
 
 @pytest.fixture
 def isolated_db_sandbox(monkeypatch, tmp_path: Path):
-    """Redirect ``shared.database`` at a throwaway SQLite database (pre-created
+    """Redirect the database stores at a throwaway SQLite database (pre-created
     schema). Yields ``(database_module, engine, data_dir)``."""
     yield from _make_sandbox_db(monkeypatch, tmp_path, create_schema=True)
 
@@ -1701,17 +1864,20 @@ def seed_live_deployments(
     its deployment first, exactly like production code does. One definition, because several modules
     write signals against synthetic ids and every one of them predates the constraint.
     """
-    database.init_db()
-    with database.get_session() as session:
-        if session.get(database.LiveAccountModel, account_id) is None:
+    from shared.db import core as _db_core
+    from shared.db.live_models import LiveAccountModel, LiveDeploymentModel
+
+    _db_core.init_db()
+    with _db_core.get_session() as session:
+        if session.get(LiveAccountModel, account_id) is None:
             session.add(
-                database.LiveAccountModel(id=account_id, broker="fixture", name=account_id)
+                LiveAccountModel(id=account_id, broker="fixture", name=account_id)
             )
             session.flush()
         for deployment_id in deployment_ids:
-            if session.get(database.LiveDeploymentModel, deployment_id) is None:
+            if session.get(LiveDeploymentModel, deployment_id) is None:
                 session.add(
-                    database.LiveDeploymentModel(
+                    LiveDeploymentModel(
                         id=deployment_id,
                         strategy_name=f"fixture-{deployment_id}",
                         account_id=account_id,
@@ -1784,10 +1950,14 @@ def _reset_viewer_runtime_state(viewer_main_module=None) -> None:
     legacy_module = (
         getattr(module, "legacy_viewer", None)
         if module is not None
-        else sys.modules.get("viewer.core")
+        else None
     )
+    if legacy_module is None:
+        legacy_module = sys.modules.get("viewer.core")
     if module is None and legacy_module is None:
         return
+    import viewer.http_helpers
+
     if module is not None:
         with _viewer_state_lock(state_module._STRATEGIES_CACHE_LOCK, "_STRATEGIES_CACHE_LOCK"):
             state_module._STRATEGIES_CACHE["payload"] = []
@@ -1818,7 +1988,7 @@ def _reset_viewer_runtime_state(viewer_main_module=None) -> None:
         ):
             state_module._TASK_CACHE_HYDRATED = False
         with _viewer_state_lock(state_module._DATA_VIEWS_CACHE_LOCK, "_DATA_VIEWS_CACHE_LOCK"):
-            module._invalidate_data_views_cache()
+            viewer.http_helpers._invalidate_data_views_cache()
             state_module._DATA_VIEWS_PREWARM_DONE = False
         with _viewer_state_lock(
             state_module._COALESCED_CLEANUP_STATE_LOCK, "_COALESCED_CLEANUP_STATE_LOCK"
@@ -1874,26 +2044,75 @@ def _playwright_browser_launchable(browser_name: str) -> tuple[bool, str]:
         return False, str(exc)
 
 
+#: Every dir constant the viewer fixtures know how to redirect. The
+#: per-module patch table below must cover exactly the live subset -
+#: ``tests/test_live_patch_guard.py`` asserts that reconciliation.
+VIEWER_DIR_NAMES = (
+    "DATA_DIR",
+    "BACKTESTS_DIR",
+    "LOG_DIR",
+    "LOGS_DIR",
+    "TASK_LOGS_DIR",
+    "OPTIMIZATIONS_DIR",
+    "PORTFOLIOS_DIR",
+)
+
+
+def viewer_dir_patch_specs() -> tuple[tuple[ModuleType, tuple[str, ...]], ...]:
+    """``(module, names)`` pairs the viewer dir fixtures patch.
+
+    Dir constants are bound per-module after the S07 router split: shared
+    ones live in ``viewer.http_helpers`` (read via ``_vh.<name>``), the
+    optimizations router keeps its own ``OPTIMIZATIONS_DIR`` alias, and the
+    legacy copies stay on ``viewer.core``. Patch exactly the names each
+    module binds — a missing attribute must fail loudly, not be skipped.
+    ``viewer.core`` gets no ``LOG_DIR`` patch: core reads it only at import
+    to compute ``LOGS_DIR`` (``LOGS_DIR = LOG_DIR``), so ``LOGS_DIR`` is the
+    live patch there.
+    """
+    import viewer.core as legacy_module
+    import viewer.http_helpers
+    import viewer.routers.optimizations
+
+    return (
+        (
+            viewer.http_helpers,
+            ("DATA_DIR", "BACKTESTS_DIR", "LOG_DIR", "TASK_LOGS_DIR", "PORTFOLIOS_DIR"),
+        ),
+        (viewer.routers.optimizations, ("OPTIMIZATIONS_DIR",)),
+        (legacy_module, tuple(name for name in VIEWER_DIR_NAMES if name != "LOG_DIR")),
+    )
+
+
+def patch_viewer_dir_constants(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Patch every viewer dir constant on the module that binds it."""
+    dir_values = {
+        "DATA_DIR": tmp_path,
+        "BACKTESTS_DIR": tmp_path / "backtests",
+        "LOG_DIR": tmp_path / "logs",
+        "LOGS_DIR": tmp_path / "logs",
+        "TASK_LOGS_DIR": tmp_path / "logs" / "tasks",
+        "OPTIMIZATIONS_DIR": tmp_path / "optimizations",
+        "PORTFOLIOS_DIR": tmp_path / "portfolios",
+    }
+    for module, names in viewer_dir_patch_specs():
+        for name in names:
+            monkeypatch.setattr(module, name, dir_values[name])
+
+
 @pytest.fixture
 def viewer_client(monkeypatch, tmp_path, viewer_app):
     """Shared viewer TestClient with DATA_DIR-scoped storage paths."""
     from fastapi.testclient import TestClient as _TestClient
 
+    import shared.backtest_store
+    import viewer.http_helpers
     import viewer.main as viewer_app_module
 
-    legacy_module = viewer_app_module.legacy_viewer
+    patch_viewer_dir_constants(monkeypatch, tmp_path)
 
-    for module in (viewer_app_module, legacy_module):
-        monkeypatch.setattr(module, "DATA_DIR", tmp_path)
-        monkeypatch.setattr(module, "BACKTESTS_DIR", tmp_path / "backtests")
-        monkeypatch.setattr(module, "LOGS_DIR", tmp_path / "logs")
-        monkeypatch.setattr(module, "TASK_LOGS_DIR", tmp_path / "logs" / "tasks")
-        monkeypatch.setattr(module, "OPTIMIZATIONS_DIR", tmp_path / "optimizations")
-        monkeypatch.setattr(module, "PORTFOLIOS_DIR", tmp_path / "portfolios")
-
-    monkeypatch.setattr(viewer_app_module, "list_backtest_ids", lambda: [])
-    monkeypatch.setattr(viewer_app_module, "load_backtest_result", lambda _backtest_id: None)
-    monkeypatch.setattr(viewer_app_module, "save_result_to_sqlite", lambda _result: None)
+    monkeypatch.setattr(viewer.http_helpers, "load_backtest_result", lambda _backtest_id: None)
+    monkeypatch.setattr(shared.backtest_store, "save_result_to_sqlite", lambda *_a, **_kw: True)
     monkeypatch.setattr(
         viewer_app_module,
         "migrate_json_to_sqlite",
@@ -2081,12 +2300,12 @@ def _isolate_loss_breaker_state():
     from sqlalchemy import text
 
     import live_runner.loss_breaker as loss_breaker
-    import shared.database as database
+    from shared.db import core as _db_core
 
     # init_db first: the deletes below must hit real tables, and a failure
     # here is an isolation failure worth surfacing, not swallowing.
-    database.init_db()
-    with database.get_engine().begin() as conn:
+    _db_core.init_db()
+    with _db_core.get_engine().begin() as conn:
         conn.execute(text("DELETE FROM live_loss_breaker_state"))
         # ``ledger_reconciliation_*`` audit rows also latch breaker behaviour
         # (deployment P&L fails closed) and, unlike the state table, nothing

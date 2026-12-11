@@ -348,13 +348,17 @@ _CONTROL_OUTCOME_DESCRIBE_LABELS = {
     "failed": "refused",
     "pending_cancel": "pending cancel",
     "unknown": "unknown",
+    "unmatched": "matched nothing",
+    "executed": "executed (not fill-less)",
 }
 
 #: ``ControlOutcome`` fields that never count against ``complete``: the
 #: success count itself and the tolerated ``pending_cancel`` bucket. Named
 #: once so a future outcome bucket is classified deliberately - a new field
 #: defaults to blocking ``complete``, never to tolerated.
-_COMPLETE_NEUTRAL_FIELDS = frozenset({"completed", "pending_cancel"})
+_COMPLETE_NEUTRAL_FIELDS = frozenset(
+    {"completed", "pending_cancel", "unmatched", "executed"}
+)
 
 
 @dataclass(frozen=True)
@@ -384,6 +388,20 @@ class ControlOutcome:
                       not refuse anything, it answered in a way that cannot be read. The
                       item is retried like a failure but an operator can tell "the broker
                       said no" from "we do not know".
+    ``unmatched``     refs a named cancel (``cancel_orders`` / ``cancel_orders_by_symbol``)
+                      was handed that named no listed working order this cancel could act
+                      on, on their symbol (attached position protections excluded). Not
+                      outstanding - nothing was found to rest - so it neither makes the
+                      sweep incomplete nor blocks a stamp. It exists so a caller can tell
+                      "cancelled" from "already gone": a ref that matched nothing may have
+                      FILLED just before the cancel, so it does not prove a retirement
+                      (#562, Opus bundle 129 B2). A row's refs carry both its signal id and
+                      its broker id, so one ref of a cancelled order is often unmatched.
+    ``executed``      refs naming an order this named cancel acted on that carried executed
+                      quantity - partially filled before the cancel, or filled instead of
+                      cancelling. Neutral like ``unmatched`` (the lot exists and is a
+                      position now), but not a fill-less retirement: the runner never
+                      frees such a row's cap slot (#562, Opus bundle 131 D1/D2).
 
     ``complete`` is the contract: a caller may only treat the account as stopped/flat when the
     sweep was complete. A partial sweep must be retried or escalated, never recorded as enforced.
@@ -403,6 +421,8 @@ class ControlOutcome:
     failed: tuple[str, ...] = ()
     pending_cancel: tuple[str, ...] = ()
     unknown: tuple[str, ...] = ()
+    unmatched: tuple[str, ...] = ()
+    executed: tuple[str, ...] = ()
 
     @property
     def complete(self) -> bool:
@@ -754,14 +774,24 @@ class BaseLiveAdapter(ABC):
     # raises a different exception, which callers treat as unreadable rather
     # than unsupported.
 
+    @abstractmethod
     async def disconnect(self) -> None:
         """Release broker clients and streams.
 
-        The daemon treats an adapter that does not override this method as
-        already disconnected (``adapter_implements`` reads the inherited
-        default as "unsupported"). An override that raises
-        ``NotImplementedError`` is a contract violation and counts as a
-        failed disconnect, not a clean one.
+        Required lifecycle surface, like ``connect``: every adapter must
+        implement it. The daemon's disconnect phase counts a session that
+        did not close as a failed phase, and
+        ``live_runner.daemon_supervisor.disconnect_adapter`` treats an
+        adapter without the method as a FAILED disconnect - never a clean
+        one. An implementation that raises ``NotImplementedError`` is a
+        contract violation and counts as a failed disconnect too.
+
+        A correct implementation releases everything the session opened:
+        stop websocket/data streams, drop REST and websocket client
+        references, clear cached broker state (symbol properties, order
+        mappings), and mark the adapter disconnected/authenticated flags
+        accordingly — the daemon's disconnect phase is the last chance to
+        close the broker session before the process exits.
         """
         raise NotImplementedError(f"{type(self).__name__} cannot disconnect")
 
@@ -946,7 +976,11 @@ class BaseLiveAdapter(ABC):
     #
     # Status semantics built on top of these:
     #   PAUSED  -> stop opening new positions; orders and positions are left untouched, and the
-    #              deployment can be resumed.
+    #              deployment can be resumed. The one exception is resting pending entries
+    #              (#527/#562): the internal strategy runner cancels them on PAUSED, on
+    #              opt-out, and on every skip branch (unusable config, unloadable strategy,
+    #              adapter without bars) because nothing would manage a later fill — each
+    #              cancelled pending is logged at WARNING with its reason.
     #   STOPPED -> stop opening new positions, cancel every open order, then flatten every open
     #              position. Deliberately not implicit in PAUSED, so pausing never liquidates.
     #
@@ -962,6 +996,40 @@ class BaseLiveAdapter(ABC):
     def supports_flatten(self) -> bool:
         """Whether :meth:`close_all_positions` is implemented for this broker."""
         return False
+
+    @property
+    def pending_entry_order_types(self) -> frozenset[str]:
+        """Resting entry order types this adapter can submit with protection (#527).
+
+        The values are the ``pending_entry_order_type`` spellings
+        (``"stop"``, ``"limit"``). An adapter declares a type only when the
+        resting order can carry the same protective SL/TP a market entry
+        gets — cTrader attaches relative SL/TP to STOP/LIMIT orders
+        directly; Alpaca can only do so for ``"limit"`` parents (its
+        bracket/OTO classes reject stop parents, so a stop entry would open
+        unprotected — the #241 split is the tracked follow-up). The empty
+        default refuses every pending entry loudly.
+        """
+        return frozenset()
+
+    def round_pending_entry_level(
+        self,
+        *,
+        symbol: str,
+        order_type: str,
+        action: str,
+        level: float,
+    ) -> float:
+        """Round a pending-entry trigger price onto the instrument's tick (#527).
+
+        Non-aggressive, so rounding can never make the order fill earlier or
+        on better terms than the strategy asked: a buy stop rounds UP (it
+        triggers later, never sooner), a buy limit rounds DOWN (it never
+        pays more than the level), a sell stop rounds DOWN and a sell limit
+        rounds UP. The identity default leaves the level untouched — an
+        adapter that cannot prove the instrument's tick must not guess one.
+        """
+        return float(level)
 
     async def cancel_open_orders(self) -> ControlOutcome:
         """Cancel every working order for this account.
@@ -985,6 +1053,15 @@ class BaseLiveAdapter(ABC):
         protections are never touched. Raises NotImplementedError when the
         broker cannot cancel a named subset, so a caller cannot mistake a
         silent no-op for "the orders are gone".
+
+        An implementation MUST report every ref that named no listed working
+        order it could act on in ``ControlOutcome.unmatched``, an accepted
+        cancel still listed as cancelling in ``pending_cancel``, and every
+        ref of an order it acted on that carried executed quantity (before
+        or instead of the cancel) in ``executed``. The
+        internal strategy runner treats a ref that is neither unmatched nor
+        outstanding as a proven retirement (#562, Opus bundle 130), so an
+        adapter that leaves ``unmatched`` empty fails open there.
         """
         raise NotImplementedError(
             f"{type(self).__name__} cannot cancel named orders"
@@ -1022,6 +1099,25 @@ class BaseLiveAdapter(ABC):
         Raises NotImplementedError when the broker cannot do this.
         """
         raise NotImplementedError(f"{type(self).__name__} cannot close positions")
+
+    async def flatten_symbols(self, symbols: Collection[str]) -> ControlOutcome:
+        """Cancel every working order on ``symbols`` and close their positions.
+
+        The netted shared-account counterpart of :meth:`close_all_positions`
+        (#422): on an account that cannot prove per-position ownership a
+        stopped deployment may only touch the symbols no other deployment
+        trades, so the sweep is scoped by symbol - every working order on a
+        named symbol is cancelled (position protections included, exactly as
+        the account-wide flatten's per-symbol pass does) and the symbol's
+        net position is closed. Every other symbol on the account is
+        untouched. A symbol that still has a working order or an open
+        position afterwards is reported in the outcome, so the caller can
+        refuse the enforcement stamp. Raises NotImplementedError when the
+        broker cannot scope a flatten to named symbols.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot flatten named symbols"
+        )
 
     async def resolve_owned_positions(
         self, owned_entry_signal_ids: Collection[str]

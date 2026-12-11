@@ -17,6 +17,7 @@ from live_runner.ctrader_adapter import (
     _is_terminal_auth_error,
 )
 from live_runner.ledger import writer as ledger_writer
+from shared.db import core as _db_core
 from shared.money import MoneyParseError
 
 
@@ -3538,7 +3539,7 @@ def test_get_balance_marks_terminal_auth_failure_for_not_authorized() -> None:
 def _seed_signal(database, signal_id: str, *, broker_order_id: str = "45678") -> None:
     from datetime import datetime, timezone
 
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(database.LiveAccountModel(id="acc-1", broker="ctrader", name="acc-1"))
         session.add(
             database.LiveDeploymentModel(
@@ -3617,7 +3618,7 @@ def _order_fill_event(*, signal_id: str, executed_volume: int, timestamp: int = 
 def _rows(database) -> list[tuple[str | None, int | None, float]]:
     import sqlite3
 
-    conn = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         return list(
             conn.execute(
@@ -3903,7 +3904,7 @@ def test_the_verdict_is_persisted_beside_the_price(isolated_db) -> None:
 
     import sqlite3
 
-    conn = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         rows = list(
             conn.execute(
@@ -3923,8 +3924,7 @@ def test_the_column_is_additive_nullable_and_has_no_default(isolated_db) -> None
     """No verdict is not a verdict of `observed`, so the column must be nullable and defaultless."""
     import sqlite3
 
-    database = isolated_db[0]
-    conn = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         columns = {row[1]: row for row in conn.execute("PRAGMA table_info(live_executions)")}
     finally:
@@ -3945,8 +3945,7 @@ def test_the_migration_adds_the_column_and_is_idempotent(isolated_db) -> None:
     """Staged by dropping the column, so this exercises the ALTER rather than `create_all`."""
     import sqlite3
 
-    database = isolated_db[0]
-    db_path = database.DB_PATH
+    db_path = _db_core.DB_PATH
     conn = sqlite3.connect(db_path)
     try:
         conn.execute("ALTER TABLE live_executions DROP COLUMN actual_price_observed")
@@ -3958,8 +3957,8 @@ def test_the_migration_adds_the_column_and_is_idempotent(isolated_db) -> None:
         conn.close()
     assert missing, "could not stage a table without the column, so this proves nothing"
 
-    with database.get_engine().connect() as writable:
-        database._add_live_executions_actual_price_observed(writable)
+    with _db_core.get_engine().connect() as writable:
+        _db_core._add_live_executions_actual_price_observed(writable)
         writable.commit()
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
@@ -3968,8 +3967,8 @@ def test_the_migration_adds_the_column_and_is_idempotent(isolated_db) -> None:
         conn.close()
     assert "actual_price_observed" in after, "the migration did not add the column"
 
-    with database.get_engine().connect() as writable:
-        database._add_live_executions_actual_price_observed(writable)
+    with _db_core.get_engine().connect() as writable:
+        _db_core._add_live_executions_actual_price_observed(writable)
         writable.commit()
 
 
@@ -4227,7 +4226,7 @@ def test_reconciliation_heals_an_out_of_order_stream(isolated_db) -> None:
 def _commission_rows(database) -> list[float]:
     import sqlite3
 
-    conn = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{_db_core.DB_PATH}?mode=ro", uri=True)
     try:
         return [row[0] for row in conn.execute("SELECT commission FROM live_executions")]
     finally:
@@ -5498,6 +5497,123 @@ def test_position_orders_cache_does_not_pin_unreadable_reads(monkeypatch) -> Non
     assert 10 not in adapter._position_orders_cache
 
 
+def test_resolve_exit_position_target_reads_orders_in_the_open_window(
+    monkeypatch,
+) -> None:
+    """The resolver's order-list read is anchored at the position's own
+    ``tradeData.openTimestamp`` (the ``_position_open_ms`` book map), the same
+    window ``resolve_owned_positions`` computes: the broker-default "recent"
+    list can miss a months-old opener, which reads as no-opening-order - a
+    false ``position_lot_missing`` on the reconciliation pass for exactly the
+    oldest legacy lots."""
+    import uuid as _uuid
+
+    from live_runner.reconciliation.ctrader_scan import (
+        BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
+    )
+
+    wanted = str(_uuid.uuid4())
+    open_ms = 1_700_000_000_000
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (10,)}
+    adapter._position_open_ms[10] = open_ms
+    calls: list[tuple[int, object]] = []
+
+    async def _orders(position_id: int, *, order_window=None):
+        calls.append((int(position_id), order_window))
+        return object()
+
+    async def _openers(orders):
+        return {wanted}
+
+    monkeypatch.setattr(adapter, "_position_orders_for_exit_target", _orders)
+    monkeypatch.setattr(adapter, "_position_opener_identities", _openers)
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", wanted)) == 10
+    assert len(calls) == 1
+    position_id, window = calls[0]
+    assert position_id == 10
+    assert window is not None
+    assert window[0] == open_ms - BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS
+    assert window[1] >= window[0]
+
+
+def test_resolve_exit_position_target_without_open_ms_keeps_default_window(
+    monkeypatch,
+) -> None:
+    """A position whose open timestamp the book map never recorded falls
+    back to the broker-default window (``None``), exactly as before."""
+    import uuid as _uuid
+
+    wanted = str(_uuid.uuid4())
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (10,)}
+    calls: list[object] = []
+
+    async def _orders(position_id: int, *, order_window=None):
+        calls.append(order_window)
+        return object()
+
+    async def _openers(orders):
+        return {wanted}
+
+    monkeypatch.setattr(adapter, "_position_orders_for_exit_target", _orders)
+    monkeypatch.setattr(adapter, "_position_opener_identities", _openers)
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", wanted)) == 10
+    assert calls == [None]
+
+
+def test_an_unreadable_open_timestamp_warns_once_per_position(caplog) -> None:
+    """A position whose ``tradeData.openTimestamp`` the book map never recorded
+    can never heal, so its warning fires ONCE per position per process: the
+    resolver runs once per reconciliation pass, and warning every pass would
+    bury the one line an operator needs among repeats."""
+    import logging
+
+    adapter = _resolver_adapter()
+    marker = "has no readable tradeData.openTimestamp"
+
+    with caplog.at_level(logging.WARNING, logger="live-runner"):
+        for _ in range(3):
+            assert adapter._order_window_for_open_ms(10, None) is None
+        # A DIFFERENT position is a different warning: the set is per position.
+        assert adapter._order_window_for_open_ms(11, None) is None
+        warnings = [
+            record
+            for record in caplog.records
+            if marker in record.getMessage()
+        ]
+
+    assert len(warnings) == 2
+    assert adapter._unreadable_open_ts_warned == {10, 11}
+
+
+def test_get_positions_records_open_timestamps_for_the_resolver_window() -> None:
+    """``get_positions`` carries each position's ``tradeData.openTimestamp``
+    into ``_position_open_ms`` so the exit-target resolver can anchor its
+    order window; an unreadable timestamp is simply absent."""
+    adapter = _positions_adapter(
+        [
+            _open_position(position_id=7, volume=5000),
+            _open_position(position_id=8, volume=5000),
+        ]
+    )
+    positions = adapter._fetch_open_positions
+
+    async def _fetch():
+        book = await positions()
+        book[0].tradeData.openTimestamp = 1_700_000_000_000
+        book[1].tradeData.openTimestamp = "junk"
+        return book
+
+    adapter._fetch_open_positions = _fetch
+
+    asyncio.run(adapter.get_positions())
+
+    assert adapter._position_open_ms == {7: 1_700_000_000_000}
+
+
 def test_account_type_maps_proto_values_and_caches(monkeypatch) -> None:
     adapter = CTraderLiveAdapter(
         app_id="app",
@@ -5740,6 +5856,62 @@ def test_cancel_orders_leaves_other_symbols_working_and_dead_orders(monkeypatch)
     # The GBPUSD order is named by a ref but is not provably this symbol's to
     # cancel: it is reported, never silently skipped (#422).
     assert outcome.unidentified == ("order:1",)
+    # No ref named a listed WORKING order on EURUSD (#562 B2).
+    assert outcome.unmatched == ("1", "2", "9")
+
+
+def test_cancel_orders_reports_only_refs_that_named_nothing_as_unmatched(
+    monkeypatch,
+) -> None:
+    """The cancelled order's refs are not ``unmatched``; a ref naming no
+    listed working order is - it may have filled before the cancel, so it
+    proves no retirement (#562, Opus bundle 129 B2)."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch, [_book_order(2, order_type=2, client_order_id="sig-2")]
+    )
+
+    outcome = asyncio.run(
+        adapter.cancel_orders({"2", "sig-2", "sig-gone"}, symbol="EURUSD")
+    )
+
+    assert cancelled == [2]
+    assert outcome.completed == 1
+    assert outcome.unmatched == ("sig-gone",)
+    assert outcome.outstanding is False
+
+
+def test_a_filled_pendings_protection_echo_is_not_a_named_match(monkeypatch) -> None:
+    """The pending FILLED before the cancel; its position's
+    ``STOP_LOSS_TAKE_PROFIT`` order echoes the entry's clientOrderId (#519).
+    The cancel acts on nothing, so every ref of the row is ``unmatched`` -
+    otherwise the runner counts the filled pending as retired (#562, Opus
+    bundle 130 C1)."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch, [_book_order(7, order_type=5, client_order_id="sig-1")]
+    )
+
+    outcome = asyncio.run(adapter.cancel_orders({"sig-1", "55"}, symbol="EURUSD"))
+
+    assert cancelled == []
+    assert not outcome.outstanding
+    assert set(outcome.unmatched) == {"sig-1", "55"}, outcome
+
+
+def test_cancel_orders_reports_a_partially_executed_pending_as_executed(
+    monkeypatch,
+) -> None:
+    """A pending with executed volume is cancelled (its remainder) but it is
+    not a fill-less retirement: its refs come back ``executed`` (#562, Opus
+    bundle 131 D1)."""
+    order = _book_order(3, order_type=2, client_order_id="sig-3")
+    order.executedVolume = 1000
+    adapter, cancelled = _cancel_test_adapter(monkeypatch, [order])
+
+    outcome = asyncio.run(adapter.cancel_orders({"sig-3", "3"}, symbol="EURUSD"))
+
+    assert cancelled == [3]
+    assert set(outcome.executed) == {"sig-3", "3"}
+    assert not outcome.outstanding
 
 
 def test_cancel_orders_unresolvable_symbol_is_unidentified(monkeypatch) -> None:
@@ -6641,6 +6813,54 @@ def test_order_cancel_rejected_close_submit_stays_an_unknown_outcome() -> None:
     assert not isinstance(excinfo.value, BrokerOrderRejectedError)
 
 
+# ── #527 review: pending-entry trigger rounding ──────────────────────────────
+
+
+@pytest.mark.parametrize("level", [float("nan"), float("inf"), float("-inf")])
+def test_round_pending_entry_level_refuses_a_non_finite_level(level: float) -> None:
+    """#562 code-review: a resting trigger that is not a real price can never
+    fire honestly. ``Decimal`` would raise ``InvalidOperation`` on NaN/inf -
+    an unhandled decimal error instead of a named refusal - so the rounding
+    hook fails closed here, the same direction the gate's finiteness guard
+    already refuses."""
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+    adapter._scale_for = lambda symbol: SimpleNamespace(price_digits=5)  # type: ignore[method-assign]
+
+    with pytest.raises(ValueError, match="must be finite"):
+        adapter.round_pending_entry_level(
+            symbol="EURUSD", order_type="limit", action="buy", level=level
+        )
+
+
+@pytest.mark.parametrize(
+    ("order_type", "action", "level", "expected"),
+    [
+        # EURUSD resolves to the fx fallback scale: price_digits=5.
+        # Buy limit rounds DOWN, sell limit UP, buy stop UP, sell stop DOWN.
+        ("limit", "buy", 1.123456, 1.12345),
+        ("limit", "sell", 1.123451, 1.12346),
+        ("stop", "buy", 1.123451, 1.12346),
+        ("stop", "sell", 1.123456, 1.12345),
+        # Already on the grid: unchanged.
+        ("limit", "buy", 1.12345, 1.12345),
+    ],
+)
+def test_round_pending_entry_level_uses_symbol_price_digits(
+    order_type: str, action: str, level: float, expected: float
+) -> None:
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+
+    rounded = adapter.round_pending_entry_level(
+        symbol="EURUSD", order_type=order_type, action=action, level=level
+    )
+
+    assert rounded == pytest.approx(expected)
+
+
 # ── Foreign fills (#429) ──────────────────────────────────────────────────────────────
 #
 # A second process trading the same cTrader account produces fills whose
@@ -6701,7 +6921,7 @@ def test_a_fill_for_another_accounts_signal_is_not_booked(
     from datetime import datetime, timezone
 
     database = isolated_db[0]
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(database.LiveAccountModel(id="acc-2", broker="ctrader", name="acc-2"))
         session.add(
             database.LiveDeploymentModel(
@@ -6783,6 +7003,58 @@ def test_a_foreign_deal_fill_redelivery_alerts_once_per_deal(
     data = errors[0].data
     assert data["deal_id"] == 9001
     assert data["alert_key"] == "foreign-fill:acc-1:deal:9001"
+
+
+def test_a_pending_entry_fill_for_another_accounts_signal_is_not_booked(
+    isolated_db, caplog
+) -> None:
+    """#521 + #527: the ownership refusal is order-type-agnostic. A resting
+    stop/limit entry's fill names its signal by clientOrderId exactly like a
+    market entry's, so a pending-entry signal persisted under another
+    account's deployment is refused and alerted, never booked."""
+    import logging
+    from datetime import datetime, timezone
+
+    database = isolated_db[0]
+    with database.get_session() as session:
+        session.add(database.LiveAccountModel(id="acc-2", broker="ctrader", name="acc-2"))
+        session.add(
+            database.LiveDeploymentModel(
+                id="dep-2",
+                strategy_name="other",
+                account_id="acc-2",
+                symbols_json=["EURUSD"],
+                timeframe="1m",
+            )
+        )
+        session.add(
+            database.LiveSignalModel(
+                id="99999999-9999-4999-8999-999999999999",
+                deployment_id="dep-2",
+                symbol="EURUSD",
+                action="BUY",
+                theoretical_price=1.2,
+                source="internal",
+                broker_order_id="",
+                timestamp=datetime.now(timezone.utc),
+                metadata_json={
+                    "pending_entry_order_type": "stop",
+                    "pending_entry_level": 1.25,
+                },
+            )
+        )
+        session.commit()
+    adapter = _execution_adapter()
+    event = _order_fill_event(
+        signal_id="99999999-9999-4999-8999-999999999999",
+        executed_volume=500_000,
+    )
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _rows(database) == []
+    assert len(_foreign_fill_errors(caplog)) == 1
 
 
 # ── #422 step 3: persisted positionId + order label ──────────────────────────
@@ -7006,7 +7278,7 @@ def test_resolve_exit_position_target_null_rows_fall_back_to_the_opener_read(
 
 def _seed_label_deployments(database, rows: list[tuple[str, str]]) -> None:
     """``(deployment_id, strategy_name)`` rows on account ``acc-label``."""
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         if session.get(database.LiveAccountModel, "acc-label") is None:
             session.add(
                 database.LiveAccountModel(id="acc-label", broker="ctrader", name="acc-label")
@@ -7606,12 +7878,17 @@ def test_close_positions_clears_book_maps_when_the_post_close_refetch_fails() ->
     """A failed post-close refetch must not reuse the known-stale pre-close
     snapshot: a sibling may have flattened a position during the close
     round-trips, and a lingering id could pin an exit to a dead - or
-    volume-coincidentally-live - position. The maps fail closed empty."""
+    volume-coincidentally-live - position. The book maps fail closed
+    empty, the open-timestamp map included."""
     positions = [
         _open_position(position_id=10, volume=5000),
         _open_position(position_id=11, volume=6000),
     ]
     adapter, _ = _close_positions_adapter(positions)
+    # The open-timestamp map is a position-book map too - #590's
+    # flatten_symbols shares this helper - so the failure branch must clear
+    # it as well: a surviving id may not keep serving an exit window.
+    adapter._position_open_ms = {10: 1_700_000_000_000, 11: 1_700_000_000_000}
     calls = {"n": 0}
     real_fetch = adapter._fetch_open_positions
 
@@ -7628,6 +7905,7 @@ def test_close_positions_clears_book_maps_when_the_post_close_refetch_fails() ->
     assert outcome.complete
     assert adapter._position_ids_by_symbol == {}
     assert adapter._position_volumes == {}
+    assert adapter._position_open_ms == {}
 
 
 def test_position_order_window_anchors_at_the_open_timestamp() -> None:

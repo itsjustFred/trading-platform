@@ -5,8 +5,10 @@ Step 4 of the shared-account plan: a STOPPED deployment on an account whose
 Its sweep cancels only its own unfilled order refs and closes only the
 positions whose opening orders resolve exclusively to its own entry signals -
 the sibling deployment's orders and positions are never named. Netted and
-unproven accounts keep the refusal, now logged once per STOPPED episode with
-a deployment-specific message instead of every tick.
+unproven accounts take the per-symbol sweep covered in
+``test_stopped_netted_shared.py``: exclusive symbols are flattened, shared
+ones keep the refusal, now logged once per STOPPED episode with a
+deployment-specific message instead of every tick.
 
 Every test uses the throwaway SQLite sandbox and fake adapters: no broker,
 network, service or production database is touched.
@@ -23,13 +25,14 @@ import pytest
 
 import live_runner.daemon as daemon
 from live_runner.base_adapter import ControlOutcome, OwnedPositionsResolution
-from live_runner.runtime import current_runtime
-from shared.database import (
-    get_live_deployment,
-    list_stopped_enforced_deployment_ids,
+from live_runner.control_state import list_stopped_enforced_deployment_ids
+from live_runner.deployments_store import get_live_deployment
+from live_runner.ledger.store import (
     save_live_execution,
     save_live_signal,
 )
+from live_runner.runtime import current_runtime
+from shared.db import core as _db_core
 from shared.models import LiveAccountConfig, LiveExecution
 from tests.builders import make_live_signal
 from tests.test_daemon_control_plane import (
@@ -52,6 +55,7 @@ class _ScopedAdapter(_ControlAdapter):
     cancel_refs: list[tuple[frozenset[str], str]] = field(default_factory=list)
     closed_ids: list[tuple[int, ...]] = field(default_factory=list)
     resolved_with: list[set[str]] = field(default_factory=list)
+    flattened_symbols: list[frozenset[str]] = field(default_factory=list)
 
     async def account_type(self) -> str | None:
         return self.account_kind
@@ -80,6 +84,13 @@ class _ScopedAdapter(_ControlAdapter):
         self.closed_ids.append(ids)
         return ControlOutcome(completed=len(ids))
 
+    async def flatten_symbols(self, symbols) -> ControlOutcome:
+        self.calls.append("flatten_symbols")
+        self.flattened_symbols.append(
+            frozenset(str(symbol).strip().upper() for symbol in symbols)
+        )
+        return ControlOutcome()
+
 
 @pytest.fixture(autouse=True)
 def _clear_episode_state():
@@ -106,15 +117,17 @@ def _clear_episode_state():
         scoped_alerted.clear()
 
 
-def _add_sibling(database, *, status: str = "ACTIVE") -> None:
+def _add_sibling(
+    database, *, symbols: list[str] | None = None, status: str = "ACTIVE"
+) -> None:
     """A second deployment on the same account - the sibling the sweep must spare."""
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveDeploymentModel(
                 id=SIBLING_ID,
                 strategy_name="sibling",
                 account_id=ACCOUNT_ID,
-                symbols_json=["MSFT"],
+                symbols_json=symbols if symbols is not None else ["MSFT"],
                 timeframe="1h",
                 status=status,
             )
@@ -308,7 +321,7 @@ def test_scoped_stop_escalation_resets_when_the_episode_ends(
     )
 
     def _set_status(status: str) -> None:
-        with database.get_session() as session:
+        with _db_core.get_session() as session:
             row = session.get(database.LiveDeploymentModel, DEPLOYMENT_ID)
             assert row is not None
             row.status = status
@@ -421,10 +434,16 @@ def test_scoped_stop_cancel_failure_on_one_symbol_still_cancels_the_rest(
 def test_netted_shared_account_refuses_once_per_episode(
     isolated_db_sandbox, caplog
 ) -> None:
-    """Netted keeps the account-wide refusal - but logged once, not every tick."""
+    """Netted refuses only the symbols a sibling also trades - logged once.
+
+    The deployment's exclusive symbols are still flattened per symbol; the
+    shared one is refused, named in the alert, and never touched.
+    """
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    _add_sibling(database)
+    _add_sibling(database, symbols=["AAPL"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    _entry_signal(database, SIBLING_ID, symbol="AAPL", broker_order_id="BRK-B-1")
     adapter = _ScopedAdapter(account_kind="netted")
 
     with caplog.at_level("WARNING"):
@@ -433,8 +452,11 @@ def test_netted_shared_account_refuses_once_per_episode(
 
     assert first == set()
     assert second == set()
+    assert adapter.flattened_symbols == [], (
+        "the only own symbol is shared; nothing may be flattened"
+    )
+    assert "flatten" not in adapter.calls
     assert not _stamped(database)
-    assert adapter.calls == [], "the refusal must touch nothing at the broker"
     errors = [
         record
         for record in caplog.records
@@ -445,7 +467,8 @@ def test_netted_shared_account_refuses_once_per_episode(
     message = errors[0].getMessage()
     assert DEPLOYMENT_ID in message
     assert ACCOUNT_ID in message
-    assert "not hedged" in errors[0].data["reason"]
+    assert "AAPL" in message
+    assert errors[0].data["symbols"] == ["AAPL"]
 
 
 def test_shared_account_refusal_alerts_again_on_a_new_stopped_episode(
@@ -454,11 +477,13 @@ def test_shared_account_refusal_alerts_again_on_a_new_stopped_episode(
     """Leaving STOPPED ends the episode: a later stop alerts again."""
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    _add_sibling(database)
+    _add_sibling(database, symbols=["AAPL"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    _entry_signal(database, SIBLING_ID, symbol="AAPL", broker_order_id="BRK-B-1")
     adapter = _ScopedAdapter(account_kind="netted")
 
     def _set_status(status: str) -> None:
-        with database.get_session() as session:
+        with _db_core.get_session() as session:
             row = session.get(database.LiveDeploymentModel, DEPLOYMENT_ID)
             assert row is not None
             row.status = status
@@ -481,13 +506,25 @@ def test_shared_account_refusal_alerts_again_on_a_new_stopped_episode(
     assert len(errors) == 2
 
 
-def test_unproven_account_type_refuses_the_same_way(
+def test_an_unreadable_account_type_refuses_rather_than_nets(
     isolated_db_sandbox, caplog
 ) -> None:
-    """An unreadable account type fails closed into the same refusal."""
+    """An unreadable account type is not proof the account nets positions.
+
+    cTrader exposes the account type, and it is the only proof of
+    per-position ownership: a hedged account read as anything else nets the
+    sweep, and the netted sweep closes every position on an exclusive
+    symbol - a sibling's separate hedged position on it included. The
+    adapter's 60 s negative cache after a broker outage is exactly how an
+    otherwise-provable account reads unreadable, so the sweep refuses
+    instead. Only an adapter whose broker exposes no account type at all
+    (Alpaca holds one netted position per symbol) may skip this refusal.
+    """
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    _add_sibling(database)
+    _add_sibling(database, symbols=["AAPL"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    _entry_signal(database, SIBLING_ID, symbol="AAPL", broker_order_id="BRK-B-1")
     adapter = _ScopedAdapter(account_kind=None)
 
     with caplog.at_level("WARNING"):
@@ -495,7 +532,9 @@ def test_unproven_account_type_refuses_the_same_way(
         _enforce_shared(database, adapter)
 
     assert not _stamped(database)
-    assert adapter.calls == []
+    assert adapter.flattened_symbols == []
+    assert adapter.cancel_refs == [], "nothing may be cancelled or closed"
+    assert adapter.closed_ids == []
     errors = [
         record
         for record in caplog.records
@@ -503,8 +542,29 @@ def test_unproven_account_type_refuses_the_same_way(
         and record.data.get("alert") == "stopped_shared_account_refused"
     ]
     assert len(errors) == 1
-    # The refusal names the cause: unreadable is transient, 'netted' is not.
-    assert errors[0].data["reason"] == "account type is unreadable"
+    assert "account type" in errors[0].data["reason"]
+
+
+def test_a_proven_netted_account_type_takes_the_per_symbol_sweep(
+    isolated_db_sandbox,
+) -> None:
+    """A proven netted account keeps the per-symbol sweep it is entitled to.
+
+    The complement of the unreadable case: ``netted`` is a proven answer,
+    so the sweep still runs and flattens the exclusive symbol.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database, symbols=["MSFT"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    _entry_signal(database, SIBLING_ID, symbol="MSFT", broker_order_id="BRK-B-1")
+    adapter = _ScopedAdapter(account_kind="netted")
+
+    ledger = _enforce_shared(database, adapter)
+
+    assert adapter.flattened_symbols == [frozenset({"AAPL"})]
+    assert ledger == {DEPLOYMENT_ID}
+    assert _stamped(database)
 
 
 def test_a_shared_account_without_scoped_capability_refuses(
@@ -888,7 +948,7 @@ def test_scoped_stop_blank_symbol_signal_row_blocks_the_stamp(
     _entry_signal(
         database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1"
     )
-    with database.get_session() as session:
+    with _db_core.get_session() as session:
         session.add(
             database.LiveSignalModel(
                 id="sig-blank",

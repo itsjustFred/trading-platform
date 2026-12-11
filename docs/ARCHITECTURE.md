@@ -13,9 +13,17 @@ Map of the top-level packages. Detail lives in the linked docs; decisions in
   runners, optimizer, walk-forward and `stats.py`. Contracts:
   `docs/cross-engine-backtest-contract.md`, `docs/sizing-semantics.md`,
   `docs/cleanup-16d1-money-path-semantics.md`.
-- `shared/` — canonical models (`models.py`), SQLite persistence
-  (`database.py`), constants (`DATA_DIR`, timeframes), money/fill-key/lot-grid
-  helpers, logging, Sentry, indicators. Largest and most depended-on package.
+- `shared/` — canonical models (`models.py`), SQLite persistence split by
+  owner: engine/session/migrations and the store ORM tables in `db/`
+  (`db/core.py`, `db/models.py`), backtest/portfolio/grid storage in
+  `backtest_store.py`, background-task/evidence storage in `tasks_store.py`,
+  live/service ORM tables in `db/live_models.py`, service storage in
+  `services_store.py`; constants (`DATA_DIR`, timeframes), money/fill-key/
+  lot-grid helpers, logging, Sentry, indicators. The live ledger, control
+  state, deployments and accounts live under `live_runner/`
+  (`ledger/store.py`, `control_state.py`, `deployments_store.py`,
+  `accounts_store.py`).
+  Largest and most depended-on package.
 - `data_tools/` — OHLCV data: `catalog_builder.py`, `validate.py`,
   `resample.py`, `auto_download.py`, `dolthub_manager.py`,
   `downloaders/`. Layout: `docs/DATA_SOURCES.md`.
@@ -29,9 +37,11 @@ Map of the top-level packages. Detail lives in the linked docs; decisions in
   reconciliation/kill-switch/loss-breaker, `signal_sources/`, preflight.
   Semantics: `docs/live-risk-consistency.md`; ops:
   `docs/live-deploy-runbook.md`, `docs/live-go-live-checklist.md`.
-- `viewer/` — FastAPI backend (`main.py` + `core.py`, with focused modules
-  such as `live_stats.py`, `live_control.py`, `state.py`, `utils.py` and `tasks/`)
-  serving the API, WebSocket task/live streams, and the built frontend.
+- `viewer/` — FastAPI backend (`main.py` app/bootstrap + `core.py`, with
+  `routers/` APIRouter modules per URL area, shared helpers in
+  `http_helpers.py`, and focused modules such as `live_stats.py`,
+  `live_control.py`, `state.py`, `utils.py` and `tasks/`) serving the API,
+  WebSocket task/live streams, and the built frontend.
 - `frontend/` — React + TypeScript + Vite SPA (`src/`).
 - `validation/` — imports external backtest reports (MT5 HTML,
   QuantConnect) into `ValidationReference` and compares them against
@@ -49,11 +59,11 @@ Map of the top-level packages. Detail lives in the linked docs; decisions in
 
 ```text
 strategy source -> runner/cli.py -> engine adapter -> shared.models.BacktestResult
-    -> $DATA_DIR/backtests.db -> viewer/main.py -> frontend/src/api/client.ts -> React pages
+    -> $DATA_DIR/backtests.db -> viewer/routers/ + viewer/http_helpers.py -> frontend/src/api/client.ts -> React pages
 ```
 
 Live signals flow the other direction: `signal_bots/`/`live_runner/signal_sources/`
--> `live_runner/daemon.py` -> broker adapter -> ledger in `shared/database.py`.
+-> `live_runner/daemon.py` -> broker adapter -> ledger in `live_runner/ledger/store.py`.
 
 ## Strategy layout
 
@@ -97,11 +107,15 @@ wall-clock timeout.
   `runner/run_request.py` (`EngineRunRequest`), shared by `run_job`, the
   CLI/grid/matrix/walk-forward/optimizer runners, the `scripts/`
   backtest utilities and the live runner's signal-evaluation config in
-  `live_runner/internal_strategy_runner.py` — the last configures the live
-  `TradeEngine` rather than a backtest run, but resolves through the same
-  builder (#556).
+  `live_runner/internal_strategy_runner.py` (#556) — the last configures the
+  live `TradeEngine` rather than a backtest run, but resolves through the same
+  builder. Optimizer and walk-forward window runs also express each window as
+  a single-job spec and build their config through the same
+  `runner/job.py::job_engine_request` (`runner/job_trials.py`), falling back
+  to the legacy request with a recorded reason.
 - Frontend↔backend contract: `frontend/src/api/client.ts` and `types.ts` mirror
-  `viewer/main.py`/`viewer/core.py` — keep them in sync when fields change.
+  `viewer/routers/` + `viewer/http_helpers.py`/`viewer/core.py` — keep them
+  in sync when fields change.
 - `trading-frontend.service` serves the built `frontend/dist` bundle, not the
   source tree: rebuild (`npm run build` in `frontend/`) on every deploy that
   touches `frontend/` (#514).

@@ -166,6 +166,55 @@ Lifecycle:
   final bar(s) has no next open to fill at and is dropped with a warning,
   not counted.
 
+Live parity (#527): the internal strategy runner honours the same contract
+on cTrader and Alpaca. A non-MARKET `entry_order_type` emits a resting-order
+signal whose metadata carries the resolved level as the entry
+(`theoretical_price`) plus `pending_entry_order_type` / `pending_entry_level`
+/ optional `pending_entry_expiry_bars` + `pending_entry_bar_open` /
+`pending_entry_expiry_time` (the contract lives in
+`live_runner/pending_entries.py`). The entry gate validates the spec, checks
+the level IS the resolved entry, and replaces the market-entry deviation
+gate with a quote-freshness check — a resting level is meant to sit away
+from the market, so deviation-vs-quote does not apply; pre-submit caps price
+the order at the level. Adapters declare `pending_entry_order_types`: cTrader
+submits STOP/LIMIT parents with the same relative SL/TP distances anchored
+at the fill (a wall-clock expiry rides `GOOD_TILL_DATE`/`expirationTimestamp`;
+a bar-count expiry is converted to an absolute instant at placement —
+`bar_open + (expiry_bars + 1)` bars — so both die on the same runner-side
+wall-clock sweep; the gate refuses a bar count above
+`live_runner/pending_entries.py::PENDING_ENTRY_MAX_EXPIRY_BARS`, which would
+overflow that instant, and the runner skips such an entry before building
+it — a documented divergence: the engine accepts a larger `entry_expiry_bars`), Alpaca submits LIMIT parents only — its
+bracket/OTO classes reject stop parents, so a stop entry would open
+unprotected and is refused loudly at the gate's capability check, before
+the crossed-stop market substitution can apply (an Alpaca stop pending is
+refused whether or not its level is already crossed), and crypto stays
+refused under the #241
+split. Lifecycle mirrors the engine: a new pending entry supersedes every
+resting pending for the symbol and a MARKET entry cancels only opposite-side
+pendings — the runner cancels the superseded refs INSIDE the submission
+section, immediately before ``adapter.submit_order`` and after every
+validation and halt re-check (the engine retires only once the superseding
+order exists; live chooses no-coexistence over keeping a stale pending
+through a refused submit), skips the new entry when the cancel cannot be
+proven complete, and
+sweeps expiry on every evaluation pass — wall-clock expiry even without a
+new bar. Documented divergences from the engine: on session-bound symbols
+a bar-count expiry is converted on the NOMINAL bar grid, approximating
+session gaps rather than counting trading bars (warned once per
+deployment per symbol; operators who need the engine's exact semantics
+there should emit
+`pending_entry_expiry_time` instead), and cTrader's relative SL/TP
+distances anchor at the fill, so the absolute levels can sit up to ~1 tick
+tighter than the strategy's while the risk distance is preserved or
+shrunk, never exceeded. An `exits` signal retires resting pendings created on earlier bars
+via the same unfilled-entry cancel path as #382. Restart-safe: pending
+entries persist as ordinary unfilled `live_signals` rows, so the working-
+order narrowing, open-entry caps and kill-switch sweeps cover them — an
+`entries`-mode halt cancels them by name via the dedicated pending-entry
+sweep, and the `orders`/`flatten` `cancel_open_orders` sweeps see their
+refs like any other working order.
+
 ### Protective exits (stop-loss / take-profit)
 
 - Trigger sides: a LONG stop triggers when `low <= stop`; a LONG take-profit
@@ -768,6 +817,13 @@ behavior**, not a bug to be fixed by silently changing one engine:
 | native | next-bar-open | Signal on bar *N* — entry **and** market signal exit — fills at bar *N+1* open (2026-11-13); `stop`/`limit` entry signals instead rest as pending orders that fill at their level (or the open on a gap / better open) from bar *N+1* on, per the pending-entry contract (§1, #525). Protective exits evaluated per bar, filling at the level on a touch and at the open on a gap. `exit_order_type="level"` exits fill at their level on the signal bar (§2). |
 | signal-replay | same-bar-close | External signal payloads fill at the signal bar's close (entries and signal exits alike); slippage/delay recorded in `trade.meta`. Protective exits fill at the level on a touch and at the open on a gap. |
 | pynecore | post-hoc restatement | Pine execution produces exit prices that are then *recontained* to the recorded protective levels. |
+
+**Signal-replay payload strictness (#601).** `ReplaySignal.from_payload`
+refuses a present-but-unusable `entry_price`, `stop_loss` or `take_profit`:
+booleans (`float(True)` is `1.0`), non-finite values and unparseable
+spelling all raise `ValueError`, and a NaN level raises too — it does NOT
+map to "absent". Only `None` means no level; a refused payload fails the
+run loudly instead of trading on a guessed stop.
 
 The `supertrend_flip` workflow was removed (2026-11-26): the replay leg that
 filled at the next bar's open is gone along with the live workflow. A
