@@ -137,7 +137,7 @@ Your final message is exactly this block, with no preamble and at most 1,000 wor
 - …
 
 ### Further scenarios
-- `path:line` · `tag` · <severity> · <level> · one sentence: trigger → harm (scenarios beyond those written in full)
+- `path:line` · `tag` · <severity> · <level> · one sentence: trigger → harm · Settle by: <test, command or log> (below L3 only; scenarios beyond those written in full)
 
 ### Noticed outside this diff
 - `path:line` · quoted line · one sentence (optional, at most one item, only fragility the diff relies on or makes worse; not counted)
@@ -159,7 +159,7 @@ Run this check silently; never print it.
 
 - Every hunk you reached got the pre-mortem question, and every changed symbol in one had its consumers read; every hunk the time budget cut short is listed under "Not verified" - procedure 8 stops the clock before a large diff is exhausted, so the report says what it finished and what it did not. This checklist may be stricter than the procedure about what was read, never about what was not.
 - Every cited line was re-read with `git show <head>:<path>` and the quote matches that line. Every claim about other code (imports, helpers, tests, rules) has a quoted source (rule 8).
-- Every scenario has location, quote, Trigger, Impact, Caught by, Mitigation, severity, tag and evidence level; every one below L3 has `Settle by:`; no level claims a step that is not quoted; every mitigation is small and concrete; every impact names one of the four harms.
+- Every scenario written in full has location, quote, Trigger, Impact, Caught by, Mitigation, severity, tag and evidence level, and every one below L3 has `Settle by:`; every line under "Further scenarios" has location, tag, severity, evidence level and the one-sentence trigger → harm, plus an inline `Settle by:` below L3; no level claims a step that is not quoted; every mitigation is small and concrete; every impact names one of the four harms.
 - No scenario was left out for its level or for the cap: beyond those written in full (eight, or more when SEVERE scenarios alone exceed eight), each one is a line under "Further scenarios".
 - Every scenario is grounded in the diff (rule 7); the dropped count and the mechanisms you dropped are stated under "Not verified"; at most one item sits under "Noticed outside this diff".
 - Nothing that is not a scenario sits under a severity heading. The list is final; only now write the summary counts, and they match the listed scenarios.
