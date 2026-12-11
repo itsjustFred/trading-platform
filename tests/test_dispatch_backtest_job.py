@@ -746,3 +746,46 @@ def test_default_out_inline_spec() -> None:
     other = dict(_VALID_SPEC)
     other["params"] = {"lookback": 99}
     assert dj._default_out(json.dumps(other)).name != out.name
+
+
+def test_failed_watch_with_a_completed_summary_still_returns_1(
+    tmp_path, fake_gh, capsys
+) -> None:
+    # The run itself failed (runner crash after upload, a later step
+    # failing) while the artifact claims completion: the dispatcher's own
+    # observation of the run must still fail the exit code.
+    fake_gh(watch_fails=True, artifact_files=dict(_ARTIFACT_FILES))
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "failed" in capsys.readouterr().err
+
+
+def test_summary_entry_with_an_empty_directory_name_is_refused(
+    tmp_path, fake_gh, capsys
+) -> None:
+    files = dict(_ARTIFACT_FILES)
+    files["summary.json"] = json.dumps(
+        {"run_status": "completed", "jobs": [{"directory": ""}]}
+    )
+    fake_gh(artifact_files=files)
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "directory name" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_nested_directory_inside_a_result_dir_is_refused(
+    tmp_path, fake_gh, capsys
+) -> None:
+    # Only depth-1 directories are job directories; anything nested below
+    # one is foreign to run_job's output set and must not reach --out.
+    files = dict(_ARTIFACT_FILES)
+    files[f"{_ARTIFACT_DIR}/nested/stats.json"] = "{}\n"
+    fake_gh(artifact_files=files)
+    out = tmp_path / "out"
+    rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
+    assert rc == 1
+    assert "unexpected" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())

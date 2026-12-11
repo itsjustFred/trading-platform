@@ -624,6 +624,22 @@ def test_run_job_mt5_raises_not_implemented(store, tmp_path):
 # ─── End-to-end ──────────────────────────────────────────────────────────────
 
 
+def test_run_job_writes_exactly_the_dispatchers_expected_outputs(store, tmp_path):
+    """The dispatcher's artifact check expects exactly the files ``run_job`` writes.
+
+    ``scripts/dispatch_backtest_job.py`` refuses a job directory with a missing
+    or unexpected file, so a new, renamed or dropped ``run_job`` output must
+    fail here, not after a full workflow run.
+    """
+    from scripts import dispatch_backtest_job as dj
+
+    data_root, sha = store
+    result = run_job(_spec(sha), tmp_path / "out", data_dir=data_root)
+
+    written = {path.name for path in result.directory.iterdir()}
+    assert written == set(dj._JOB_OUTPUT_NAMES)
+
+
 def test_run_job_end_to_end_writes_contract_outputs(store, tmp_path):
     data_root, sha = store
     spec = _spec(sha)
