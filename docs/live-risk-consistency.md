@@ -131,7 +131,14 @@ drops a symbol from that check only when every position on it is proven
 foreign by `resolve_owned_positions` (its opener is not one of the
 deployment's dead entries), so a sibling deployment's position no longer
 blocks re-entry. Anything unproven — an unresolved position, a row without
-a position id, a failed read — keeps the symbol-level check.
+a position id, a failed read — keeps the symbol-level check. It only runs
+for held symbols that carry a dead entry with a broker order id. The
+whole-book attribution holds the account's order-placement lock, so the
+lock wait is bounded to a few seconds and gives way to submissions.
+Positions proven foreign are cached (an opener never changes), and an
+attribution that leaves a symbol held is retried at most once a minute: a
+dead entry stays in the ledger's unfilled set indefinitely, so without
+this the attribution would run on every tick.
 
 **Superseded pendings at the account and deployment caps (#562 decision
 (k)(a)):** the internal runner's per-symbol cap (`internal_max_open_per_symbol`)
