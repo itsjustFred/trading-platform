@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1743,6 +1743,33 @@ def test_optimization_config_rejects_unsafe_base_backtest_id():
     assert exc_info.value.errors()[0]["loc"] == ("base_backtest_id",)
 
 
+def test_optimization_config_rejects_overlong_base_backtest_id():
+    """The id becomes part of the output filename — a >NAME_MAX stem would
+    let the study run for hours and then fail at the final write. Refuse it
+    at config validation, before any compute."""
+    long_id = "a" * (optimizer_module.MAX_BASE_BACKTEST_ID_LENGTH + 1)
+
+    with pytest.raises(ValidationError) as exc_info:
+        optimizer_module.OptimizationConfig(
+            base_backtest_id=long_id,
+            target_metric="sharpe",
+            n_trials=1,
+            parameter_ranges={"window": {"type": "int", "min": 2, "max": 2}},
+        )
+
+    assert exc_info.value.errors()[0]["loc"] == ("base_backtest_id",)
+
+    # The boundary itself stays acceptable.
+    boundary_id = "a" * optimizer_module.MAX_BASE_BACKTEST_ID_LENGTH
+    config = optimizer_module.OptimizationConfig(
+        base_backtest_id=boundary_id,
+        target_metric="sharpe",
+        n_trials=1,
+        parameter_ranges={"window": {"type": "int", "min": 2, "max": 2}},
+    )
+    assert config.base_backtest_id == boundary_id
+
+
 def test_load_base_backtest_refuses_unsafe_id_even_with_db_row():
     """#666 review: the SQLite lookup is a primary-key read with no charset
     check, so the safe-segment refusal must run before it — the id is
@@ -1931,3 +1958,36 @@ def test_runtime_config_rejects_blank_signal_exit_fill():
 
     with pytest.raises(ValueError, match="signal_exit_fill"):
         optimizer_module._runtime_config_from_base_result(result)
+
+
+def test_load_base_backtest_normalizes_padded_id_for_db_lookup(
+    monkeypatch, tmp_path: Path
+):
+    """``safe_path_segment`` strips, and the artifact branch resolves ids
+    through it — so the DB lookup must use the same normalized spelling, or
+    a row keyed on the stripped id is invisible to a caller that passed an
+    unstripped one (the CLI's ``--result-id`` is not validated)."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    result = _base_backtest_result("padded-base")
+    assert backtest_store.save_result_to_sqlite(result) is True
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    loaded = optimizer_module._load_base_backtest(" padded-base ")
+
+    assert loaded.meta.id == "padded-base"
+
+
+def test_output_run_id_never_carries_separators():
+    """The optimization output file stem is built from the base id — the
+    normalization must happen AT the interpolation site too, so even a
+    config that bypassed the field validators (``model_construct``) cannot
+    move the write outside ``OPTIMIZATIONS_DIR`` by construction."""
+    now = datetime(2026, 3, 11, 10, 0, 0, tzinfo=timezone.utc)
+
+    safe_id = optimizer_module._output_run_id("opt", "base-demo", now)
+    assert safe_id.startswith("opt_base-demo_20260311_100000_")
+
+    traversal_id = optimizer_module._output_run_id("opt", "a/b", now)
+    assert "/" not in traversal_id
+    assert traversal_id.startswith("opt__20260311_100000_")

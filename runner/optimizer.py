@@ -73,6 +73,13 @@ _INTERNAL_PARAM_PREFIX = "__internal_"
 # search space explode for large symbol lists.
 MAX_CANDIDATE_SYMBOL_UNIVERSES = 256
 
+# The base id becomes part of the optimization output filename
+# ("{prefix}_{id}_{ts}_{uuid}.json"); NAME_MAX is 255 bytes and the fixed
+# parts take ~60, so a longer id would let the study run for hours and then
+# fail at the final write. Refuse it at config validation instead — every
+# optimization entry point goes through OptimizationConfig.
+MAX_BASE_BACKTEST_ID_LENGTH = 128
+
 # No-trade trials must rank below every honest trial (including losing ones),
 # otherwise Optuna is steered toward parameter regions that avoid trading.
 # A finite, very negative floor keeps maximize-studies steerable while making
@@ -397,6 +404,12 @@ class OptimizationConfig(BaseModel):
                 "base_backtest_id must be a single path segment of "
                 "[A-Za-z0-9._-] (no separators or traversal)"
             )
+        if len(value) > MAX_BASE_BACKTEST_ID_LENGTH:
+            raise ValueError(
+                "base_backtest_id must be at most "
+                f"{MAX_BASE_BACKTEST_ID_LENGTH} characters (it becomes part "
+                "of the optimization output filename)"
+            )
         return value
 
     @field_validator("target_metric")
@@ -535,6 +548,22 @@ def _coverage_session_from_result(result: BacktestResult) -> Mapping[str, object
     if start is not None and end is not None:
         return {"start": start, "end": end}
     return None
+
+
+def _output_run_id(prefix: str, base_backtest_id: str, now: datetime) -> str:
+    """A new optimization's id and file stem: ``{prefix}_{base}_{ts}_{uuid}``.
+
+    The base id is re-normalized through :func:`safe_path_segment` here rather
+    than only validated on the config: for a validated config it is the id
+    unchanged, and it keeps a validator-bypassing config (``model_construct``
+    / ``model_copy``) — or a future call path that reaches the filename before
+    ``_load_base_backtest``'s refusal — from carrying separators into
+    ``OPTIMIZATIONS_DIR``.
+    """
+    return (
+        f"{prefix}_{safe_path_segment(base_backtest_id)}_"
+        f"{now.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex}"
+    )
 
 
 def run_optimization(
@@ -1007,9 +1036,7 @@ def _run_optimization(
     )
 
     now = datetime.now(timezone.utc)
-    optimization_id = (
-        f"opt_{config.base_backtest_id}_{now.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex}"
-    )
+    optimization_id = _output_run_id("opt", config.base_backtest_id, now)
     output_path = OPTIMIZATIONS_DIR / f"{optimization_id}.json"
     payload = {
         "id": optimization_id,
@@ -2060,8 +2087,14 @@ def _load_base_backtest(backtest_id: str) -> BacktestResult:
     # The id is interpolated into the optimization output filename, so refuse
     # anything that is not a single safe path segment BEFORE any lookup — the
     # DB row is a primary-key lookup with no charset check of its own, and the
-    # store's artifact_path applies this same check.
-    if not safe_path_segment(backtest_id):
+    # store's artifact_path applies this same check. safe_path_segment also
+    # strips, and normalizing ONCE here keeps the DB lookup and the artifact
+    # branch below on the same spelling of the id: the artifact branch
+    # resolves ids through safe_path_segment either way, so a raw id that
+    # only differs by surrounding whitespace would otherwise miss a row the
+    # store of record holds.
+    safe_id = safe_path_segment(backtest_id)
+    if not safe_id:
         raise FileNotFoundError(
             f"Base backtest id {backtest_id!r} is not a valid artifact id "
             "(expected a single segment of [A-Za-z0-9._-])"
@@ -2071,17 +2104,17 @@ def _load_base_backtest(backtest_id: str) -> BacktestResult:
     # is keyed on meta.id. A row that exists but fails to load raises — the
     # artifact is never substituted for a corrupt row. A DB error also fails
     # closed on purpose: do not turn it into a silent artifact fallback.
-    loaded = backtest_store.load_backtest_result(backtest_id)
+    loaded = backtest_store.load_backtest_result(safe_id)
     if loaded is not None:
         return loaded
     # The id goes through the store's contained id branch — a traversal-shaped
     # id resolves to None instead of joining a path outside BACKTESTS_DIR.
-    loaded = backtest_store.load(backtest_id, backtests_dir=BACKTESTS_DIR)
+    loaded = backtest_store.load(safe_id, backtests_dir=BACKTESTS_DIR)
     if loaded is None:
-        resolved = backtest_store.artifact_path(backtest_id, backtests_dir=BACKTESTS_DIR)
+        resolved = backtest_store.artifact_path(safe_id, backtests_dir=BACKTESTS_DIR)
         looked = f" at {resolved}" if resolved is not None else ""
         raise FileNotFoundError(
-            f"Base backtest {backtest_id!r} not found: no SQLite row for this "
+            f"Base backtest {safe_id!r} not found: no SQLite row for this "
             f"id and no artifact{looked}. A CLI-named {{strategy}}_{{ts}}"
             ".trades.json artifact without a row is only found after the "
             "startup migrate_json_to_sqlite back-fill (#665)."
@@ -2526,9 +2559,7 @@ def _run_risk_parity_covariance_optimization(
     )
 
     now = datetime.now(timezone.utc)
-    optimization_id = (
-        f"rp_cov_{config.base_backtest_id}_{now.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex}"
-    )
+    optimization_id = _output_run_id("rp_cov", config.base_backtest_id, now)
     output_path = OPTIMIZATIONS_DIR / f"{optimization_id}.json"
     payload = {
         "id": optimization_id,
