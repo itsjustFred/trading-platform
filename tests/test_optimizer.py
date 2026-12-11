@@ -1741,6 +1741,8 @@ def test_optimization_config_rejects_unsafe_base_backtest_id():
         )
 
     assert exc_info.value.errors()[0]["loc"] == ("base_backtest_id",)
+    # Pin the message: the caller needs to know the allowed charset.
+    assert "[A-Za-z0-9._-]" in str(exc_info.value)
 
 
 def test_optimization_config_rejects_overlong_base_backtest_id():
@@ -1814,6 +1816,7 @@ def test_load_base_backtest_not_found_message_names_row_and_artifact(
     message = str(exc_info.value)
     assert "no SQLite row" in message
     assert "missing-base.trades.json" in message
+    assert str(backtests_dir) in message
     assert "migrate_json_to_sqlite" in message
 
 
@@ -1976,6 +1979,21 @@ def test_runtime_config_rejects_blank_signal_exit_fill():
 
     with pytest.raises(ValueError, match="signal_exit_fill"):
         optimizer_module._runtime_config_from_base_result(result)
+
+
+def test_load_base_backtest_artifact_fallback_normalizes_padded_id(
+    monkeypatch, tmp_path: Path
+):
+    """The artifact branch must use the SAME normalized id as the DB lookup:
+    a padded id with no row still has to resolve ``{id}.trades.json``."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    _base_backtest_result("padded-artifact").save(backtests_dir / "padded-artifact.trades.json")
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+
+    loaded = optimizer_module._load_base_backtest(" padded-artifact ")
+
+    assert loaded.meta.id == "padded-artifact"
 
 
 def test_load_base_backtest_normalizes_padded_id_for_db_lookup(

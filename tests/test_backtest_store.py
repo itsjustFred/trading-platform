@@ -256,6 +256,32 @@ def test_backtests_dir_follows_redirected_data_dir(
     assert backtests_dir() != backtest_store.BACKTESTS_DIR
 
 
+def test_sqlite_row_restores_runtime_defaults_when_unset(
+    isolated_db, tmp_path: Path
+) -> None:
+    """A row written with default runtime values must restore those defaults.
+
+    ``_backtest_meta_from_record`` hardcodes a fallback per runtime field, and
+    the round-trip test above only sets non-defaults. A drift in one of those
+    fallbacks (e.g. ``modeling_resolution`` becoming ``"tick"``) silently
+    changes the fill model of every DB-first optimization of such a base.
+    """
+    written = _result("bt-runtime-defaults")
+    save(written, backtests_dir=tmp_path)
+
+    row_loaded = backtest_store.load_backtest_result("bt-runtime-defaults")
+    assert row_loaded is not None
+
+    for name in (
+        "modeling_resolution",
+        "signal_exit_fill",
+        "allow_fallback_stop",
+        "reject_missing_stop",
+        "require_explicit_column_roles",
+    ):
+        assert getattr(row_loaded.meta, name) == getattr(written.meta, name), name
+
+
 def test_sqlite_row_round_trips_every_runtime_meta_field(
     isolated_db, tmp_path: Path
 ) -> None:
