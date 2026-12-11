@@ -63,6 +63,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+import time
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -696,6 +697,28 @@ def _gate_scope(
 #: when the P&L becomes measurable again - is the surface an operator needs.
 _PNL_UNMEASURABLE_ALERTED: set[tuple[str, str]] = set()
 
+#: Grace before a POLL-side ``unusable_quote`` episode pages (#663). A
+#: cTrader quote request that times out at a busy bar boundary (the US cash
+#: open) recovers on the next poll; paging each one trains operators to
+#: ignore this alert. The measurement still returns ``None`` at once; only
+#: the ERROR of the daemon's balance poll (``page_grace=True``) waits until
+#: the per-account gap has lasted this long, i.e. survived the next poll -
+#: so it must stay below ``live_runner.daemon.BALANCE_POLL_INTERVAL_SECONDS``.
+#: A measurement on the entry path refuses an entry and pages at once.
+UNUSABLE_QUOTE_PAGE_GRACE_SECONDS = 45.0
+
+#: The ``reason`` of a quote-gap episode (the only graced reason, #663).
+UNUSABLE_QUOTE_REASON = "unusable_quote"
+
+#: ``account_id`` -> (monotonic time its current ``unusable_quote`` gap
+#: began, the symbol that opened it). One entry per account with a live gap;
+#: bounded by the account count and cleared on every measured P&L.
+_UNUSABLE_QUOTE_SINCE: dict[str, tuple[float, str]] = {}
+
+#: The grace's clock. Patched in tests instead of ``time.monotonic`` itself,
+#: which the event loop also reads.
+_monotonic = time.monotonic
+
 #: Pip values cached per ``(account_id, symbol, UTC day)``: the poll resolves
 #: the pip value of EVERY symbol the account ever traded, once a minute. The
 #: account id is part of the key because a pip value is in the ACCOUNT's
@@ -720,6 +743,10 @@ def _alert_pnl_unmeasurable(
     (``ledger_reconciliation``, ``unpriced_fills``, ``missing_pip_value``,
     ``unusable_quote``, ``flows_unreadable``).
     """
+    if reason != UNUSABLE_QUOTE_REASON:
+        # Another cause took over: a later quote gap is a new gap, so its
+        # ``account_gap_seconds`` must not include this episode (#663).
+        _UNUSABLE_QUOTE_SINCE.pop(str(account_id), None)
     key = (str(account_id), reason)
     if key in _PNL_UNMEASURABLE_ALERTED:
         return
@@ -740,8 +767,19 @@ def _alert_pnl_unmeasurable(
     )
 
 
+def forget_unusable_quote_gap(account_id: str) -> None:
+    """Drop ``account_id``'s quote-gap start (its adapter was dropped).
+
+    A gap that began before a reconnect must not age through the downtime:
+    the first failure after it would page at once with an inflated
+    ``account_gap_seconds`` (#663).
+    """
+    _UNUSABLE_QUOTE_SINCE.pop(str(account_id), None)
+
+
 def _clear_pnl_unmeasurable(account_id: str) -> None:
     """End every unmeasurable-P&L episode on ``account_id`` (P&L measured)."""
+    _UNUSABLE_QUOTE_SINCE.pop(str(account_id), None)
     _PNL_UNMEASURABLE_ALERTED.difference_update(
         {
             key
@@ -799,6 +837,8 @@ async def _pip_value_for_symbol(
 async def account_deployment_trading_pnls(
     adapter: Any,
     account_id: str,
+    *,
+    page_grace: bool = False,
 ) -> dict[str, float] | None:
     """Trading P&L per deployment on ``account_id``, in account currency.
 
@@ -820,7 +860,11 @@ async def account_deployment_trading_pnls(
     ledger may be missing fills, #277/#330), or an unreadable ledger. Callers
     treat ``None`` as "deployment scopes cannot be evaluated" and fail
     closed: an unmeasurable P&L is never "no loss". Every ``None`` also raises
-    one ERROR ``loss_breaker_pnl_unmeasurable`` alert per episode.
+    one ERROR ``loss_breaker_pnl_unmeasurable`` alert per episode. With
+    ``page_grace`` (the daemon's balance poll only, where no entry is
+    refused) an ``unusable_quote`` ERROR waits until the account's gap
+    outlasts :data:`UNUSABLE_QUOTE_PAGE_GRACE_SECONDS` (#663); every other
+    caller - the entry path, whose ``None`` refuses an entry - pages at once.
     """
     try:
         unresolved_flags = await asyncio.to_thread(
@@ -890,9 +934,20 @@ async def account_deployment_trading_pnls(
                 exc,
                 extra={"data": {"account_id": account_id, "symbol": symbol}},
             )
-            _alert_pnl_unmeasurable(
-                account_id, "unusable_quote", {"symbol": symbol}
+            now = _monotonic()
+            since, first_symbol = _UNUSABLE_QUOTE_SINCE.setdefault(
+                str(account_id), (now, symbol)
             )
+            if not page_grace or now - since >= UNUSABLE_QUOTE_PAGE_GRACE_SECONDS:
+                _alert_pnl_unmeasurable(
+                    account_id,
+                    UNUSABLE_QUOTE_REASON,
+                    {
+                        "symbol": symbol,
+                        "first_failed_symbol": first_symbol,
+                        "account_gap_seconds": round(now - since, 1),
+                    },
+                )
             return None
         marks[symbol] = (bid, ask)
     pnls: dict[str, float] = {}
