@@ -744,12 +744,22 @@ artifact into the same layout `run_job` writes locally
 `--out DIR`). `--out` must be empty or absent: a non-empty directory is
 refused before anything is dispatched, so stale job directories can never
 merge with a fresh download. A
-failed run still uploads its partial tree (the upload is gated on the
-sanitize step succeeding), so the script
-downloads it, prints the `failed_jobs` summary and exits non-zero; every
-downloaded `job.json` is verified against the dispatched spec inside the
-download temp dir — before anything is copied into `--out` — and a
-mismatch fails loudly leaving the destination untouched.
+failed run still uploads the jobs that finished before the failure (the
+upload is gated on the sanitize step succeeding), so the script downloads
+them, prints the `failed_jobs` summary and exits non-zero (also when the
+run itself concluded success but `summary.json` reports `run_status: failed`); a job directory
+the run was still writing when it died fails verification, and then
+nothing is kept. A `run_status` other than `completed` or `failed` (or
+none) is refused. Unless `summary.json` reports `run_status: failed`, the
+artifact must hold every job the dispatched spec expands to (a run at
+`--ref` that expands or deduplicates the spec differently is refused). The
+artifact is an allowlist — `summary.json` at the root and the four
+`run_job` output names one level down, nothing else — and every result
+directory must carry all four outputs (with `result.json` a JSON object), match the `summary.json` jobs
+index exactly (a truncated upload that dropped a whole directory is
+refused), and have its `job.json` verified against the dispatched spec,
+all inside the download temp dir — before anything is copied into
+`--out` — and a mismatch fails loudly leaving the destination untouched.
 
 ```bash
 python -m scripts.dispatch_backtest_job --spec specs/my_job.yaml
