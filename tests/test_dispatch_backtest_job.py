@@ -829,6 +829,18 @@ def test_summary_job_dirs_reads_the_directory_run_jobs_writes(tmp_path) -> None:
     payload = json.loads(json.dumps(job_module._summary_payload([result])))
     assert dj._summary_job_dirs(payload) == {_ARTIFACT_DIR}
     assert payload["run_status"] in dj._RUN_STATUSES
+    # Both _summary_payload spellings — a completed run and a failed one —
+    # must stay readable by the dispatcher's run_status allowlist: a new
+    # spelling or a rename on the producer side must fail here (the
+    # download refuses unknown run_status values, fail-closed).
+    completed = job_module._summary_payload([result])
+    failed = job_module._summary_payload(
+        [result], failure={"job": job, "error": "boom"}
+    )
+    assert completed["run_status"] == "completed"
+    assert failed["run_status"] == "failed"
+    assert completed["run_status"] in dj._RUN_STATUSES
+    assert failed["run_status"] in dj._RUN_STATUSES
 
 
 @pytest.mark.parametrize("body", ["not json", "[]"])
