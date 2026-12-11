@@ -9,7 +9,11 @@ deliberately accepted. Decision record: issue #298 (maintainer decision
 - **Dependabot** (`.github/dependabot.yml`): weekly, grouped, for the
   `github-actions` and `uv` ecosystems. Grouping means each run opens at
   most one PR per ecosystem containing every pending update, and nothing is
-  ever auto-merged - a human reviews and merges each batch.
+  ever auto-merged - a human reviews and merges each batch. **Paused since
+  2026-12-11** (maintainer): both ecosystems carry
+  `open-pull-requests-limit: 0`, which stops version-update PRs; Dependabot
+  security updates use their own limit and still open. Remove the two limits
+  in `.github/dependabot.yml` to resume.
 - **Weekly audit** (`.github/workflows/security-audit.yml`, Mondays 06:17
   UTC plus manual dispatch):
   - `pip-audit` scans `requirements.txt` - the locked `uv.lock` export, so
