@@ -7080,7 +7080,7 @@ def test_dead_entry_narrowing_backs_off_after_a_failed_attribution(
     import live_runner.internal_strategy_runner as runner_mod
 
     clock = [1000.0]
-    monkeypatch.setattr(runner_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(runner_mod, "_monotonic", lambda: clock[0])
     adapter = _OwnedResolvingAdapter(resolve_error=RuntimeError("order list unreadable"))
     adapter.positions = [{"symbol": "AAPL", "qty": 5.0, "position_id": 77}]
     orders = [_dead_order("sig-dead", "AAPL", broker_order_id="bo-dead")]
@@ -7222,7 +7222,7 @@ def test_dead_entry_narrowing_backs_off_after_an_unproven_attribution(
     from live_runner.base_adapter import OwnedPositionsResolution
 
     clock = [1000.0]
-    monkeypatch.setattr(runner_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(runner_mod, "_monotonic", lambda: clock[0])
     adapter = _OwnedResolvingAdapter(
         resolution=OwnedPositionsResolution(
             owned_position_ids=(77,), unresolved=(), foreign_position_ids=()
@@ -7288,3 +7288,40 @@ def test_dead_entry_narrowing_cache_is_keyed_on_the_dead_set(
 
     assert adapter.resolve_calls == [{"sig-a"}, {"sig-a", "sig-b"}]
     assert second == {"AAPL"}
+
+
+def test_dead_entry_narrowing_busy_lock_does_not_back_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A busy lock is not a broken read: the symbol stays held this pass,
+    but the next tick may attribute again (no back-off)."""
+    import live_runner.internal_strategy_runner as runner_mod
+    from live_runner.account_order_lock import account_order_placement
+
+    monkeypatch.setattr(
+        runner_mod, "_DEAD_ENTRY_ATTRIBUTION_LOCK_TIMEOUT_SECONDS", 0.05
+    )
+    adapter = _OwnedResolvingAdapter(resolution=_foreign(77))
+    adapter.positions = [{"symbol": "AAPL", "qty": 5.0, "position_id": 77}]
+    orders = [_dead_order("sig-dead", "AAPL", broker_order_id="bo-dead")]
+    monkeypatch.setattr(
+        runner_mod, "list_live_deployment_unfilled_entry_orders", lambda _d: orders
+    )
+    _, submit = _collect()
+    runner = _runner(
+        submit, path=_strategy_file(tmp_path, META), module=_module_with(_entry_strategy)
+    )
+    deployment = _deployment()
+
+    async def busy() -> set[str]:
+        async with account_order_placement("acct-1"):
+            return await runner._drop_proven_foreign_symbols(
+                adapter, deployment, {"AAPL"}, set()
+            )
+
+    assert asyncio.run(busy()) == {"AAPL"}
+    assert str(deployment.id) not in runner._dead_entry_attribution_retry_at
+    freed = asyncio.run(
+        runner._drop_proven_foreign_symbols(adapter, deployment, {"AAPL"}, set())
+    )
+    assert freed == set()

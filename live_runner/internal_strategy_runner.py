@@ -463,6 +463,35 @@ _DEAD_ENTRY_ATTRIBUTION_LOCK_TIMEOUT_SECONDS = 5.0
 _DEAD_ENTRY_ATTRIBUTION_RETRY_SECONDS = 60.0
 
 
+#: The #593 back-off clock. Patched in tests instead of ``time.monotonic``,
+#: which the event loop (and the lock's bounded wait) also reads.
+_monotonic = time.monotonic
+
+
+def _dead_entry_candidates(
+    unfilled: Iterable[Any],
+    working: set[str],
+    held: set[str],
+) -> tuple[frozenset[str], set[str]]:
+    """The #593 owned set and candidate symbols from the unfilled entries.
+
+    Owned: EVERY non-working unfilled entry - also one with no broker order
+    id (an outcome-unknown submission the broker accepted under
+    ``clientOrderId = signal.id``) or a differently spelled symbol: its own
+    fill must classify as owned, never as a foreign position that frees a
+    candidate. Candidates: held symbols carrying a dead entry with a broker
+    order id - the only entries the ledger counts through the held check
+    (``list_live_deployment_open_entry_counts_by_symbol``).
+    """
+    dead = [order for order in unfilled if not working.intersection(order.refs)]
+    candidates = {
+        str(order.symbol or "").strip().upper()
+        for order in dead
+        if any(ref != order.signal_id for ref in order.refs)
+    } & held
+    return frozenset(order.signal_id for order in dead), candidates
+
+
 def _symbols_without_proven_foreign(
     held: set[str],
     candidates: set[str],
@@ -2132,29 +2161,15 @@ class InternalStrategyRunner:
             datetime.now(timezone.utc).timestamp() // _CHRONIC_REPORT_BUCKET_SECONDS
         )
         try:
-            dead = [
-                order
-                for order in await asyncio.to_thread(
+            dead_ids, dead_symbols = _dead_entry_candidates(
+                await asyncio.to_thread(
                     list_live_deployment_unfilled_entry_orders, deployment_id
-                )
-                if not working.intersection(order.refs)
-            ]
-            # Candidates: held symbols carrying a dead entry with a broker
-            # order id - the only entries the ledger counts through the held
-            # check (``list_live_deployment_open_entry_counts_by_symbol``).
-            dead_symbols = {
-                str(order.symbol or "").strip().upper()
-                for order in dead
-                if any(ref != order.signal_id for ref in order.refs)
-            } & held
+                ),
+                working,
+                held,
+            )
             if not dead_symbols:
                 return held
-            # The owned set is EVERY non-working unfilled entry, also one
-            # with no broker order id (an outcome-unknown submission the
-            # broker accepted under ``clientOrderId = signal.id``) or a
-            # differently spelled symbol: its own fill must classify as
-            # owned, never as a foreign position that frees a candidate.
-            dead_ids = frozenset(order.signal_id for order in dead)
             cached_ids, cached_foreign = self._proven_foreign_positions.get(
                 deployment_id, (frozenset(), frozenset())
             )
@@ -2178,7 +2193,7 @@ class InternalStrategyRunner:
                 retry_at = self._dead_entry_attribution_retry_at.get(
                     deployment_id, 0.0
                 )
-                if time.monotonic() < retry_at:
+                if _monotonic() < retry_at:
                     return held if narrowed is None else narrowed
                 # ``owned_entry_signal_ids`` is the DEAD subset on purpose:
                 # this deployment's booked positions classify as foreign.
@@ -2187,10 +2202,9 @@ class InternalStrategyRunner:
         except Exception as exc:  # except-kind: money-decision
             if not isinstance(exc, AccountOrderLockTimeoutError):
                 # A broken broker or ledger read does not heal within a
-                # tick; do not re-run a whole-book read under the lock.
-                self._dead_entry_attribution_retry_at[deployment_id] = (
-                    time.monotonic() + _DEAD_ENTRY_ATTRIBUTION_RETRY_SECONDS
-                )
+                # tick; do not re-run a whole-book read under the lock. A
+                # busy lock is not broken: the next tick may try again.
+                self._back_off_dead_entry_attribution(deployment_id)
             self._report_once(
                 deployment_id,
                 f"dead_entry_attribution:{bucket}",
@@ -2215,10 +2229,14 @@ class InternalStrategyRunner:
             # deployment's own unbooked fill or an unattributable position.
             # Re-attributing the whole book every tick would not change that
             # sooner, so back off.
-            self._dead_entry_attribution_retry_at[deployment_id] = (
-                time.monotonic() + _DEAD_ENTRY_ATTRIBUTION_RETRY_SECONDS
-            )
+            self._back_off_dead_entry_attribution(deployment_id)
         return held if narrowed is None else narrowed
+
+    def _back_off_dead_entry_attribution(self, deployment_id: str) -> None:
+        """Skip the #593 whole-book attribution for the retry window."""
+        self._dead_entry_attribution_retry_at[deployment_id] = (
+            _monotonic() + _DEAD_ENTRY_ATTRIBUTION_RETRY_SECONDS
+        )
 
     async def _lot_position_map_blocks_entries(
         self,
